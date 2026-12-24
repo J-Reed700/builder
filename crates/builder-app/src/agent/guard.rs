@@ -131,35 +131,6 @@ pub(super) fn tool_phase(
     phase_of(&history[start..], outcomes)
 }
 
-/// Whether the newest model response since the latest user instruction
-/// changed a file, or asked for a change that was handed to the implementer
-/// (its results follow it). Only that round counts: what came before it is
-/// the routing's past, already acted on.
-pub(super) fn round_changed_files(
-    history: &[Message],
-    outcomes: &std::collections::HashMap<String, ToolOutcome>,
-) -> bool {
-    let Some(start) = history
-        .iter()
-        .rposition(|message| matches!(message.role, Role::Assistant | Role::User))
-    else {
-        return false;
-    };
-    let round = &history[start..];
-    round[0].role == Role::Assistant
-        && (round[0]
-            .tool_calls
-            .iter()
-            .any(|call| outcomes.get(&call.id) == Some(&ToolOutcome::Changed))
-            || round[1..].iter().any(|message| {
-                message.role == Role::Tool
-                    && message
-                        .content
-                        .as_deref()
-                        .is_some_and(super::hands_change_off)
-            }))
-}
-
 /// Whether `history`, a session's active original messages, shows that its
 /// implementation started: a todo list was saved, or a file changed (or was
 /// handed to the implementer), at any point. The router enters
@@ -185,8 +156,8 @@ fn phase_of(
     use builder_core::domain::research::{Phase, Request};
     let mut phase = Phase::Locate;
     for message in messages {
-        // A file change the planner or a review asked for, handed to the
-        // implementer, started implementation as surely as one that ran.
+        // A file change handed to the implementer started implementation as
+        // surely as one that ran.
         if message.role == Role::Tool
             && message
                 .content
@@ -440,50 +411,6 @@ pub(super) fn blocked_outcome_name(outcome: ToolOutcome) -> &'static str {
 mod tests {
     use super::*;
     use builder_core::domain::protocol::Function;
-
-    #[test]
-    fn only_the_newest_round_of_a_turn_tells_whether_files_changed() {
-        let call = |id: &str| {
-            let mut request = Message::text(Role::Assistant, "");
-            request.tool_calls.push(ToolCall {
-                id: id.into(),
-                kind: "function".into(),
-                function: Function {
-                    name: "write_file".into(),
-                    arguments: serde_json::json!({"path": "a.rs", "content": ""}).to_string(),
-                },
-            });
-            request
-        };
-        let mut outcomes = std::collections::HashMap::new();
-        let mut history = vec![Message::text(Role::User, "review it adversarially")];
-        assert!(!round_changed_files(&history, &outcomes));
-
-        // A change handed to the implementer from the plan (as journals kept
-        // before reviews handed changes over have it) or from a review.
-        for refusal in [
-            super::super::IMPLEMENTATION_HANDOFF_REFUSAL,
-            super::super::REVIEW_HANDOFF_REFUSAL,
-        ] {
-            let mut handed = history.clone();
-            handed.push(call("w1"));
-            handed.push(Message::tool("w1", refusal.into()));
-            assert!(round_changed_files(&handed, &outcomes), "{refusal}");
-        }
-
-        history.push(call("w2"));
-        history.push(Message::tool("w2", "wrote a.rs".into()));
-        assert!(!round_changed_files(&history, &outcomes), "no change made");
-        outcomes.insert("w2".to_owned(), ToolOutcome::Changed);
-        assert!(round_changed_files(&history, &outcomes));
-
-        // The next round's response, and the next turn, start afresh.
-        let mut answered = history.clone();
-        answered.push(Message::text(Role::Assistant, "Found two defects."));
-        assert!(!round_changed_files(&answered, &outcomes));
-        history.push(Message::text(Role::User, "and the tests?"));
-        assert!(!round_changed_files(&history, &outcomes));
-    }
 
     #[test]
     fn repeated_failing_non_shell_tools_are_detected_and_blocked() {

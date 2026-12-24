@@ -3,11 +3,11 @@ use super::calibration::{Calibration, RequestSize};
 use super::completion_gate::{CompletionGatePolicy, GateDecision};
 use super::execution::{ToolRunPolicy, WorkflowHandoffSignal};
 use super::guard::{
-    failed_tool_streak, invalid_tool_call_id, no_progress_streak, round_changed_files,
-    structurally_valid_tool_call, tool_guard_state, tool_phase,
+    failed_tool_streak, invalid_tool_call_id, no_progress_streak, structurally_valid_tool_call,
+    tool_guard_state, tool_phase,
 };
 use super::progress::{todo_continuation, todo_packet};
-use super::routing::{MacroPhase, MacroPhaseRouter, RoundSignal, RouteProposal, TransitionReason};
+use super::routing::{MacroPhaseRouter, RoundSignal, RouteProposal, TransitionReason};
 use super::usage;
 use super::workflow::{AutomatedPlanWorkflow, WorkflowDecision};
 use super::{
@@ -83,18 +83,13 @@ impl<P> Access<'_, P> {
     }
 
     /// The refusal a file change requested now meets when it goes to the
-    /// implementer instead ([`MacroPhaseRouter::implementation_moves`]):
-    /// from planning, or from a review the user asked for.
+    /// implementer instead ([`MacroPhaseRouter::implementation_moves`]).
     fn implementation_handoff(&self) -> Option<&'static str> {
         match self {
             Self::Fixed(_) => None,
-            Self::Routed { router, .. } => router.implementation_moves().then(|| {
-                if router.phase() == MacroPhase::Review {
-                    super::REVIEW_HANDOFF_REFUSAL
-                } else {
-                    super::IMPLEMENTATION_HANDOFF_REFUSAL
-                }
-            }),
+            Self::Routed { router, .. } => router
+                .implementation_moves()
+                .then_some(super::IMPLEMENTATION_HANDOFF_REFUSAL),
         }
     }
 
@@ -246,7 +241,6 @@ impl<'a> RoundFacts<'a> {
         RoundSignal {
             tool_phase: self.phase.clone(),
             has_todo_list: self.todos.is_some(),
-            changed_files: round_changed_files(self.history, self.outcomes),
             stall_recoveries: state.counters.stall_recoveries,
             failure_recoveries: state.counters.failure_recoveries,
         }

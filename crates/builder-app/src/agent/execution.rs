@@ -59,8 +59,7 @@ pub(super) struct ToolRunPolicy<'a> {
     /// A file change now would start implementation on another model
     /// ([`super::MacroPhaseRouter::implementation_moves`]): it is handed to
     /// that model instead of run, and told so with this refusal
-    /// ([`super::IMPLEMENTATION_HANDOFF_REFUSAL`] while planning,
-    /// [`super::REVIEW_HANDOFF_REFUSAL`] in a review).
+    /// ([`super::IMPLEMENTATION_HANDOFF_REFUSAL`]).
     pub implementation_handoff: Option<&'static str>,
     pub subagents: Option<&'a Arc<SubagentManager>>,
     pub workflow: Option<&'a AutomatedPlanWorkflow>,

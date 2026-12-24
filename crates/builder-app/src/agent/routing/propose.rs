@@ -186,8 +186,7 @@ impl MacroPhaseRouter {
         let mut notice = None;
         // Without roles there is nothing to route, except a review
         // `/escalate <profile>` asked for, which needs none: it is taken up
-        // again on resume, and the session's own model makes the changes it
-        // asks for.
+        // again on resume.
         if !self.is_configured() && !standing.reviewing {
             return Ok(self.proposal(standing, None, TransitionReason::PlanningStarted));
         }
@@ -242,21 +241,9 @@ impl MacroPhaseRouter {
         }
 
         let phase = match standing.phase {
-            // A review the user asked for ends in the first file change it
-            // asks for: the change is rework, and the implementer makes it.
-            MacroPhase::Review if standing.reviewing && signal.changed_files => {
-                let target = self.resolve_role(MacroPhase::Implement)?;
-                let next = Standing {
-                    refusal_told: standing.refusal_told,
-                    ..self.implementing()
-                };
-                return Ok(self
-                    .proposal(next, target, TransitionReason::ReviewReworkRequested)
-                    .with_notice(notice));
-            }
-            // Otherwise, once escalated to the reviewer, stay sticky until the
-            // user switches back. A review not yet entered (a resumed
-            // session's) takes the reviewer again below.
+            // Once escalated to the reviewer, stay until the user switches
+            // back: a file change it makes is no reason to move. A review not
+            // yet entered (a resumed session's) takes the reviewer again below.
             MacroPhase::Review if standing.entered => {
                 return Ok(self
                     .proposal(standing, None, TransitionReason::PlanningStarted)
@@ -316,43 +303,28 @@ impl MacroPhaseRouter {
     }
 
     /// Whether a file change now would start implementation on another
-    /// model: the session is planning outside `/plan`, or in a review the
-    /// user asked for with `/escalate`, and entering
+    /// model: the session is planning outside `/plan`, and entering
     /// [`MacroPhase::Implement`] would switch. A run then hands a requested
-    /// write to the implementer instead of letting the planner or the
-    /// reviewer make it, so the switch comes before the edits and never
-    /// between them. A stall escalation is no review: the reviewer it
-    /// brought in implements.
+    /// write to the implementer instead of letting the planner make it, so
+    /// the switch comes before the edits and never between them. A reviewer
+    /// makes its own changes, whether `/escalate` or a stall brought it in.
     pub fn implementation_moves(&self) -> bool {
-        let reason = match self.standing.phase {
-            _ if self.standing.plan_mode => return false,
-            MacroPhase::Plan => TransitionReason::ImplementationEntered,
-            MacroPhase::Review if self.standing.reviewing => {
-                TransitionReason::ReviewReworkRequested
-            }
-            MacroPhase::Review | MacroPhase::Implement => return false,
-        };
-        if !self.is_configured() && !self.standing.reviewing {
+        if self.standing.plan_mode
+            || self.standing.phase != MacroPhase::Plan
+            || !self.is_configured()
+        {
             return false;
         }
         let Ok(target) = self.resolve_role(MacroPhase::Implement) else {
             return false;
         };
-        self.proposal(self.implementing(), target, reason)
+        let next = Standing {
+            phase: MacroPhase::Implement,
+            ..self.standing
+        };
+        self.proposal(next, target, TransitionReason::ImplementationEntered)
             .transition
             .is_some()
-    }
-
-    /// Where the session stands once it implements: after planning, or for
-    /// the rework a review asked for. A review that ends this way is over.
-    fn implementing(&self) -> Standing {
-        Standing {
-            phase: MacroPhase::Implement,
-            escalated: false,
-            reviewing: false,
-            entered: true,
-            ..self.standing
-        }
     }
 
     fn proposal(
