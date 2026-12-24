@@ -2069,6 +2069,12 @@ fn cancelled_gate_message_preserves_plan_mode_state() {
     assert!(msg_off.contains("base-model"), "{msg_off}");
     assert!(msg_off.contains("/plan on"), "{msg_off}");
 
+    let msg_exec_off = super::modes::cancelled_gate_message(&exiting, false);
+    assert!(
+        msg_exec_off.contains("plan mode is still OFF") && msg_exec_off.contains("/plan execute"),
+        "{msg_exec_off}"
+    );
+
     let escalate = RouteTransition {
         reason: TransitionReason::ManualEscalation,
         ..exiting
@@ -2076,4 +2082,72 @@ fn cancelled_gate_message_preserves_plan_mode_state() {
     let msg_esc = super::modes::cancelled_gate_message(&escalate, false);
     assert!(!msg_esc.contains("plan mode"), "{msg_esc}");
     assert!(msg_esc.contains("base-model"), "{msg_esc}");
+}
+
+#[tokio::test]
+async fn plan_execute_auto_moves_to_implementer_when_plan_mode_is_already_off() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = Workspace::unenforced(home.path()).unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let session = store.create("s", "local", home.path(), "system").unwrap();
+    store
+        .append(&session, &Message::text(Role::User, "hello"))
+        .unwrap();
+    let cloud = Profile {
+        model: "cloud-model".into(),
+        ..Profile::default()
+    };
+    let local = Profile {
+        model: "local-model".into(),
+        routing: RoleRouting {
+            implementer: Some(RoleTarget {
+                profile: None,
+                model: Some("impl-model".into()),
+            }),
+            reviewer: Some(RoleTarget {
+                profile: Some("cloud".into()),
+                model: None,
+            }),
+            ..RoleRouting::default()
+        },
+        ..Profile::default()
+    };
+    let mut config = Config::default();
+    config.profiles.insert("local".into(), local.clone());
+    config.profiles.insert("cloud".into(), cloud);
+    config.save(home.path()).unwrap();
+    let mut state = crate::interactive::session_for_tests(
+        home.path(),
+        config,
+        "local",
+        ProfileOverrides::default(),
+    );
+    let mut agent = Agent::new(
+        Endpoint::new(local.clone()).unwrap(),
+        local,
+        workspace,
+        session,
+        ApprovalMode::Ask,
+        None,
+    );
+    // Enter Implement phase, then pick another model with plan mode off.
+    let _ = super::modes::handle_plan_command("off", &mut agent, &mut store, &mut state)
+        .await
+        .unwrap();
+    assert_eq!(agent.profile.model, "impl-model");
+    state.router.sync_external_model("manual-model".into());
+    agent.profile.model = "manual-model".into();
+    // `/plan off` leaves the manual model in place.
+    let _ = super::modes::handle_plan_command("off", &mut agent, &mut store, &mut state)
+        .await
+        .unwrap();
+    assert_eq!(agent.profile.model, "manual-model");
+
+    // `/plan execute --auto` moves to the implementer even with plan mode off.
+    let launched =
+        super::modes::handle_plan_command("execute --auto", &mut agent, &mut store, &mut state)
+            .await
+            .unwrap();
+    assert!(launched.is_some());
+    assert_eq!(agent.profile.model, "impl-model");
 }

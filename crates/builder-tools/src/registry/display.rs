@@ -165,6 +165,10 @@ pub fn result_note(name: &str, result: &str) -> Option<String> {
                 calls.to_owned()
             }
         }
+        "search" if result.starts_with(crate::workspace::NO_MATCHES) => "no matches".to_owned(),
+        "search" | "list_files" if result.starts_with(crate::workspace::NO_FILES) => {
+            "no files matched the glob".to_owned()
+        }
         "read_file" | "search" | "list_files" | "code_search" => {
             let lines = result.lines().filter(|line| !line.is_empty()).count();
             format!("{lines} lines")

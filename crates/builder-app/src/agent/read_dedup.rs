@@ -10,6 +10,10 @@
 //! hash is present), replacing the redundant body with a short pointer stops
 //! re-read loops and avoids duplicating kilobytes into context.
 //!
+//! A pointer is given once. A model that asks again for the same lines or the
+//! same query did not find them where the pointer sent it, and repeating the
+//! pointer only makes it ask a third time: it gets the text.
+//!
 //! [`TurnReadIndex`] builds a lightweight per-path index once from the messages
 //! already loaded for a tool batch and updates incrementally as reads and edits
 //! commit, avoiding repeated SQLite history queries on every `read_file`.
@@ -212,6 +216,27 @@ pub(super) struct TurnReadIndex {
     /// Active-turn exact query cache keyed by `(tool_name, canonical_args)` ->
     /// `(call_id, exact_output)`. Cleared on any workspace change or shell call.
     exact_queries: HashMap<(String, String), (String, String)>,
+    /// Line ranges, by path, that an earlier round asked for and got a pointer
+    /// to. Asked for again, they are served.
+    pointed_reads: HashMap<String, Vec<(usize, usize)>>,
+    /// Queries answered with a pointer in an earlier round.
+    pointed_queries: HashSet<(String, String)>,
+}
+
+/// The lines a [`DuplicateRead`] pointer stands for: every line when it names
+/// none.
+fn pointed_range(pointer: &str) -> (usize, usize) {
+    let parse = || {
+        let (_, rest) = pointer.split_once(" (lines ")?;
+        let (first, rest) = rest.split_once('-')?;
+        let end = rest.find(|c: char| !c.is_ascii_digit())?;
+        Some((first.parse().ok()?, rest[..end].parse().ok()?))
+    };
+    parse().unwrap_or((0, usize::MAX))
+}
+
+fn overlap(a: (usize, usize), b: (usize, usize)) -> bool {
+    a.0 <= b.1 && b.0 <= a.1
 }
 
 impl TurnReadIndex {
@@ -333,12 +358,21 @@ impl TurnReadIndex {
         index
     }
 
-    /// Record a freshly returned verbatim `read_file` output in the active turn.
+    /// Record a freshly returned verbatim `read_file` output in the active turn,
+    /// or, from the history, that a pointer was returned in place of one.
     pub(super) fn record_read(&mut self, call_id: &str, path: &str, content: &str) {
-        self.by_path
-            .entry(normalize_tool_path(path))
-            .or_default()
-            .push(IndexedRead::from_output(call_id, content));
+        let path = normalize_tool_path(path);
+        if content.starts_with(POINTER_PREFIX) {
+            let range = pointed_range(content);
+            self.pointed_reads.entry(path).or_default().push(range);
+            return;
+        }
+        let read = IndexedRead::from_output(call_id, content);
+        if let Some(pointed) = self.pointed_reads.get_mut(&path) {
+            let served = read.returned_range.unwrap_or((0, usize::MAX));
+            pointed.retain(|range| !overlap(*range, served));
+        }
+        self.by_path.entry(path).or_default().push(read);
     }
 
     /// Record a freshly returned verbatim read-only workspace query output.
@@ -349,12 +383,15 @@ impl TurnReadIndex {
         raw_args: &str,
         content: &str,
     ) {
-        // A pointer is not the result: indexing it would hide the result it
-        // stands for from the next repeat.
-        if content.len() < QUERY_DEDUP_MIN_BYTES || content.starts_with(POINTER_PREFIX) {
+        let key = (tool_name.to_owned(), canonical_args(raw_args));
+        if content.starts_with(POINTER_PREFIX) {
+            self.pointed_queries.insert(key);
             return;
         }
-        let key = (tool_name.to_owned(), canonical_args(raw_args));
+        self.pointed_queries.remove(&key);
+        if content.len() < QUERY_DEDUP_MIN_BYTES {
+            return;
+        }
         self.exact_queries
             .insert(key, (call_id.to_owned(), content.to_owned()));
     }
@@ -362,14 +399,17 @@ impl TurnReadIndex {
     /// Invalidate all indexed reads for `path` and clear cached workspace
     /// queries after a `Changed` file mutation.
     pub(super) fn record_mutation(&mut self, path: &str) {
-        self.by_path.remove(&normalize_tool_path(path));
-        self.exact_queries.clear();
+        let path = normalize_tool_path(path);
+        self.by_path.remove(&path);
+        self.pointed_reads.remove(&path);
+        self.clear_queries();
     }
 
     /// Clear cached workspace queries after a call that changed, or as a shell
     /// command may have changed, files on disk.
     pub(super) fn clear_queries(&mut self) {
         self.exact_queries.clear();
+        self.pointed_queries.clear();
     }
 
     /// Look up an identical active-turn read-only query whose stored output
@@ -384,6 +424,9 @@ impl TurnReadIndex {
             return None;
         }
         let key = (tool_name.to_owned(), canonical_args(raw_args));
+        if self.pointed_queries.contains(&key) {
+            return None;
+        }
         let (earlier_call_id, earlier_content) = self.exact_queries.get(&key)?;
         (earlier_content == fresh_content).then(|| DuplicateQuery {
             tool_name: tool_name.to_owned(),
@@ -396,9 +439,18 @@ impl TurnReadIndex {
         if fresh_content.len() < READ_DEDUP_MIN_BYTES {
             return None;
         }
-        let entries = self.by_path.get(&normalize_tool_path(path))?;
+        let path_key = normalize_tool_path(path);
+        let entries = self.by_path.get(&path_key)?;
         let fresh_hash = parse_source_hash(fresh_content);
         let fresh_range = parse_returned_line_range(fresh_content);
+        let asked = fresh_range.unwrap_or((0, usize::MAX));
+        if self
+            .pointed_reads
+            .get(&path_key)
+            .is_some_and(|pointed| pointed.iter().any(|range| overlap(*range, asked)))
+        {
+            return None;
+        }
 
         // Scan newest-first so a later wider read takes precedence over an
         // older narrow read that micro-compaction might collapse as superseded.
@@ -742,9 +794,10 @@ mod tests {
     }
 
     /// A pointer that names a saved result is longer than
-    /// [`QUERY_DEDUP_MIN_BYTES`], so it must not be taken for the result.
+    /// [`QUERY_DEDUP_MIN_BYTES`], so it must not be taken for the result. Asked
+    /// a third time, the query is answered; that answer can be pointed at.
     #[test]
-    fn a_pointer_does_not_replace_the_result_it_stands_for() {
+    fn a_query_is_pointed_at_once_and_then_answered() {
         let mut messages = vec![Message::text(Role::User, "find handlers")];
         let result = "a.rs:10: fn handle_a()\n".repeat(40);
         let args = json!({"pattern": "handle_a"});
@@ -755,11 +808,39 @@ mod tests {
         }
         .format_pointer(Some(7));
         assert!(pointer.len() >= QUERY_DEDUP_MIN_BYTES);
+        let find = |messages: &[Message]| {
+            TurnReadIndex::from_messages(messages, &outcomes_for(messages), &HashSet::new())
+                .find_duplicate_query("search", &args.to_string(), &result)
+        };
         round(&mut messages, "s2", "search", args.clone(), pointer);
-        let outcomes = outcomes_for(&messages);
-        let dup = TurnReadIndex::from_messages(&messages, &outcomes, &HashSet::new())
-            .find_duplicate_query("search", &args.to_string(), &result)
-            .expect("the third identical query still finds the first");
-        assert_eq!(dup.earlier_call_id, "s1");
+        assert_eq!(find(&messages), None);
+        round(&mut messages, "s3", "search", args.clone(), result.clone());
+        assert_eq!(find(&messages).unwrap().earlier_call_id, "s3");
+    }
+
+    /// One model asked eight times for lines a pointer said it already had.
+    #[test]
+    fn lines_asked_for_again_after_a_pointer_are_served() {
+        let mut messages = vec![Message::text(Role::User, "review")];
+        let read = |first, last| numbered_file("src/a.rs", "hash-v1", first, last);
+        let args = json!({"path": "src/a.rs"});
+        round(&mut messages, "r1", "read_file", args.clone(), read(1, 200));
+        let find = |messages: &[Message], first, last| {
+            TurnReadIndex::from_messages(messages, &outcomes_for(messages), &HashSet::new())
+                .find_duplicate("src/a.rs", &read(first, last))
+        };
+        let pointer = find(&messages, 99, 160).unwrap().format_pointer(Some(7));
+        round(&mut messages, "r2", "read_file", args.clone(), pointer);
+
+        assert_eq!(find(&messages, 99, 160), None, "the same lines");
+        assert_eq!(find(&messages, 150, 190), None, "some of the same lines");
+        assert!(find(&messages, 20, 60).is_some(), "other lines");
+
+        round(&mut messages, "r3", "read_file", args, read(99, 160));
+        let again = find(&messages, 99, 160).unwrap();
+        assert_eq!(
+            again.earlier_call_id, "r3",
+            "served, so pointed at once more"
+        );
     }
 }

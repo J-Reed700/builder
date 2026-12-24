@@ -3,8 +3,9 @@ use super::calibration::RequestSize;
 use super::{
     Agent, AgentEvent, estimate_history_text_tokens, estimate_image_tokens, estimate_tokens,
 };
-use crate::agent::instructions::ReportedWarnings;
+use crate::agent::{allowance::OutputAllowance, instructions::ReportedWarnings};
 use anyhow::{Result, ensure};
+use builder_config::ReasoningHistory;
 use builder_core::{
     domain::code_index::CodeIndexRepository,
     domain::execution::{ExecutionRepository, ToolOutcome},
@@ -41,6 +42,15 @@ pub(super) struct RequestContext<'a> {
     pub reported_warnings: &'a mut ReportedWarnings,
 }
 
+/// A request ready to send.
+pub(super) struct PreparedRequest {
+    pub messages: Vec<Message>,
+    /// Its raw size, which the server's usage report can anchor.
+    pub size: RequestSize,
+    /// The output limit to send with it.
+    pub max_output_tokens: usize,
+}
+
 /// Picks one optional packet out of a [`RuntimeBlock`].
 type Slot = fn(&mut RuntimeBlock) -> &mut Option<Message>;
 
@@ -50,6 +60,8 @@ type Slot = fn(&mut RuntimeBlock) -> &mut Option<Message>;
 /// same count.
 struct RuntimeBlock {
     plan_notice: Option<Message>,
+    /// Set when the model's own reasoning is not sent back to it.
+    reasoning_notice: Option<Message>,
     guidance: Option<Message>,
     completion_gate_notice: Option<Message>,
     /// The `/review` under way: its checklist ids and the calls it may cite.
@@ -74,6 +86,7 @@ impl RuntimeBlock {
     fn message(&self) -> Option<Message> {
         let text: Vec<&str> = [
             &self.plan_notice,
+            &self.reasoning_notice,
             &self.guidance,
             &self.completion_gate_notice,
             &self.review_packet,
@@ -106,6 +119,7 @@ impl RuntimeBlock {
 
 /// Packets gathered to assemble the trailing [`RuntimeBlock`] for one round.
 struct RuntimeBlockInputs<'a> {
+    messages: &'a [Message],
     journal: &'a [Message],
     outcomes: &'a HashMap<String, ToolOutcome>,
     remaining: Option<usize>,
@@ -131,6 +145,7 @@ impl<P: Provider> Agent<P> {
         emit: &mut dyn FnMut(AgentEvent),
     ) -> Result<RuntimeBlock> {
         let RuntimeBlockInputs {
+            messages,
             journal,
             outcomes,
             remaining,
@@ -193,6 +208,21 @@ impl<P: Provider> Agent<P> {
             )));
         let plan_notice =
             plan_mode.then(|| Message::text(Role::System, super::PLAN_MODE_NOTICE.to_owned()));
+        // Provider state carries the reasoning back on the APIs that have it.
+        // Check the latest assistant message in the active window (not the
+        // archived journal) so switching to a non-reasoning model clears the
+        // notice as soon as that model replies.
+        let reasoning_notice = (self.profile.tools
+            && self.profile.reasoning_history == ReasoningHistory::Strip
+            && messages
+                .iter()
+                .rev()
+                .find(|m| m.role == Role::Assistant)
+                .is_some_and(|m| {
+                    m.provider_state.is_none()
+                        && m.reasoning.as_deref().is_some_and(|r| !r.trim().is_empty())
+                }))
+        .then(|| Message::text(Role::System, super::REASONING_DROPPED_NOTICE));
         let touched_paths = crate::agent::instructions::touched_paths_from_messages(journal);
         let dynamic =
             crate::agent::instructions::InstructionLoader::for_workspace(self.workspace.root())
@@ -217,6 +247,7 @@ impl<P: Provider> Agent<P> {
             .map(|brief| crate::review::report::packet(brief, journal, outcomes));
         Ok(RuntimeBlock {
             plan_notice,
+            reasoning_notice,
             guidance,
             completion_gate_notice,
             review_packet,
@@ -243,9 +274,9 @@ impl<P: Provider> Agent<P> {
                  + CodeIndexRepository
              ),
         context: RequestContext<'_>,
-        output_budget: usize,
+        allowance: &OutputAllowance,
         emit: &mut dyn FnMut(AgentEvent),
-    ) -> Result<(Vec<Message>, RequestSize)> {
+    ) -> Result<PreparedRequest> {
         let RequestContext {
             mut messages,
             history: journal,
@@ -262,6 +293,11 @@ impl<P: Provider> Agent<P> {
             plan_mode,
             reported_warnings,
         } = context;
+        // The request must leave room for the configured output, and that is
+        // what decides when to compact. An allowance grown past it is used
+        // where the window has the room, not set aside on every request.
+        let output_budget = self.fitted_output(effective_context_tokens);
+        let reserved = allowance.reserve(output_budget);
         // Pictures are chosen before anything is measured, so the budget and
         // the calibration only ever see the ones that are sent.
         self.load_images(store, &mut messages, emit)?;
@@ -283,6 +319,7 @@ impl<P: Provider> Agent<P> {
             .assemble_runtime_block(
                 store,
                 RuntimeBlockInputs {
+                    messages: &messages,
                     journal,
                     outcomes,
                     remaining,
@@ -324,11 +361,11 @@ impl<P: Provider> Agent<P> {
         // Below the threshold no checkpoint is due, so one that failed earlier
         // is tried again as soon as the request next crosses it, whatever
         // brought it down: a manual /compact, /undo, a larger model.
-        if current_size.total() + output_budget < threshold {
+        if current_size.total() + reserved < threshold {
             self.checkpoint_failed.store(false, Ordering::Relaxed);
             self.trim_reported.store(false, Ordering::Relaxed);
         }
-        if self.profile.auto_compact && current_size.total() + output_budget >= threshold {
+        if self.profile.auto_compact && current_size.total() + reserved >= threshold {
             // Discrete watermark observation masking: commit ONE batch targeting
             // ~45–50% of the window and pin those exact masked replacements in
             // `mask_watermark` so subsequent rounds keep a byte-identical KV
@@ -337,7 +374,7 @@ impl<P: Provider> Agent<P> {
                 effective_context_tokens,
                 self.profile.compact_at_percent,
             );
-            let calibrated_excess = (current_size.total() + output_budget).saturating_sub(target);
+            let calibrated_excess = (current_size.total() + reserved).saturating_sub(target);
             let raw_to_shed = calibration
                 .raw_reduction_for(raw(&messages, block_tokens).conversation, calibrated_excess)
                 .max(1);
@@ -376,18 +413,18 @@ impl<P: Provider> Agent<P> {
             // failed checkpoint is not fatal: the run goes on with this
             // context, and after one failure the next try waits until the
             // request no longer fits, rather than summarizing again every round.
-            let fits = size.total() + output_budget <= effective_context_tokens;
+            let fits = size.total() + reserved <= effective_context_tokens;
             let deferred = fits && self.checkpoint_failed.load(Ordering::Relaxed);
-            if size.total() + output_budget >= threshold && !deferred {
+            if size.total() + reserved >= threshold && !deferred {
                 emit(AgentEvent::AutoCompact {
                     conversation: size.conversation,
                     overhead: size.overhead,
-                    reserved: output_budget,
+                    reserved,
                     threshold,
                     context_tokens: effective_context_tokens,
                 });
                 match self
-                    .checkpoint_context(store, emit, effective_context_tokens)
+                    .checkpoint_context(store, emit, effective_context_tokens, reserved)
                     .await
                 {
                     Ok(_) => {
@@ -430,7 +467,7 @@ impl<P: Provider> Agent<P> {
             ),
         ];
         for (slot, notice) in omissions {
-            if counted(&messages, block_tokens).total() + output_budget > effective_context_tokens
+            if counted(&messages, block_tokens).total() + reserved > effective_context_tokens
                 && slot(&mut block).take().is_some()
             {
                 block_tokens = block.estimate_tokens();
@@ -467,6 +504,13 @@ impl<P: Provider> Agent<P> {
         messages.extend(block.message());
         messages.extend(continuation);
         emit(AgentEvent::PromptSize { tokens: sending });
-        Ok((messages, estimate))
+        Ok(PreparedRequest {
+            messages,
+            size: estimate,
+            max_output_tokens: allowance.limit(
+                effective_context_tokens.saturating_sub(sending),
+                output_budget,
+            ),
+        })
     }
 }

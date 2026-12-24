@@ -10,10 +10,11 @@ use builder_core::domain::{
     execution::ToolOutcome,
     protocol::{Message, Role},
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-/// The history as the summarizer reads it: answers and tool traffic, not
-/// reasoning streams or the opaque provider state that goes with them. A
+/// The history as the summarizer reads it: answers and tool traffic, not the
+/// opaque provider state that goes with them. Reasoning is added back only
+/// where it is the one record of the work ([`unreported_reasoning`]). A
 /// picture is its text marker: a summary never carries image bytes.
 pub(super) fn summarizer_view(messages: &[Message]) -> Vec<Message> {
     messages
@@ -39,6 +40,81 @@ pub(super) fn ensure_no_pending_tool_batch(original: &[Message]) -> Result<()> {
         "Pause and /cancel the pending tool batch before manual compaction; no tools were executed"
     );
     Ok(())
+}
+
+/// The agent's own working notes since it last answered in plain text: the
+/// reasoning of each message satisfying `include`, by index, within `limit`
+/// bytes in all.
+///
+/// A model that only thinks and calls tools writes its findings nowhere else.
+/// Left out of the summary they are gone, and it does the same work again
+/// after every checkpoint. What came before its last answer is in that answer.
+/// Notes that will not be sent to the summarizer are excluded before dividing
+/// `limit`, so they never shrink the notes that are kept. When there are too
+/// many notes for each to keep a useful tail, the newest notes are kept;
+/// remaining excess is cut evenly from the longest, each keeping its end,
+/// where a model settles what it found.
+pub(super) fn unreported_reasoning(
+    messages: &[Message],
+    limit: usize,
+    include: impl Fn(usize) -> bool,
+) -> BTreeMap<usize, String> {
+    const CUT: &str = "[start left out] ";
+    const MIN_NOTE: usize = CUT.len() + 32;
+    if limit == 0 {
+        return BTreeMap::new();
+    }
+    let since = messages
+        .iter()
+        .rposition(|m| {
+            m.role == Role::Assistant
+                && m.tool_calls.is_empty()
+                && m.content.as_deref().is_some_and(|c| !c.trim().is_empty())
+        })
+        .map_or(0, |answer| answer + 1);
+    let mut notes: Vec<(usize, &str)> = messages
+        .iter()
+        .enumerate()
+        .skip(since)
+        .filter(|(i, m)| m.role == Role::Assistant && include(*i))
+        .filter_map(|(i, m)| Some((i, m.reasoning.as_deref()?.trim())))
+        .filter(|(_, text)| !text.is_empty())
+        .collect();
+    if notes.is_empty() {
+        return BTreeMap::new();
+    }
+    let max_notes = (limit / MIN_NOTE).max(1);
+    if notes.len() > max_notes {
+        notes.drain(..notes.len() - max_notes);
+    }
+    let mut lengths: Vec<usize> = notes.iter().map(|(_, text)| text.len()).collect();
+    lengths.sort_unstable();
+    let mut left = limit;
+    let mut most = usize::MAX;
+    for (i, length) in lengths.iter().enumerate() {
+        let share = left / (lengths.len() - i);
+        if *length > share {
+            most = share;
+            break;
+        }
+        left -= length;
+    }
+    notes
+        .into_iter()
+        .filter_map(|(i, text)| {
+            if text.len() <= most {
+                return Some((i, text.to_owned()));
+            }
+            if most <= CUT.len() {
+                let start = text.ceil_char_boundary(text.len().saturating_sub(most));
+                let tail = &text[start..];
+                return (!tail.is_empty()).then(|| (i, tail.to_owned()));
+            }
+            let room = most - CUT.len();
+            let start = text.ceil_char_boundary(text.len() - room);
+            Some((i, format!("{CUT}{}", &text[start..])))
+        })
+        .collect()
 }
 
 /// Find the starting index of the verbatim tail while keeping assistant tool

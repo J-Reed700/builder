@@ -20,7 +20,8 @@ pub enum Action {
         request: builder_core::domain::research::Request,
     },
     ListFiles {
-        #[serde(default)]
+        /// Also read as `path`, the name `read_file` gives it.
+        #[serde(default, alias = "path")]
         glob: Option<String>,
     },
     ReadFile {
@@ -34,7 +35,8 @@ pub enum Action {
     },
     Search {
         query: String,
-        #[serde(default)]
+        /// Also read as `path`, the name `read_file` gives it.
+        #[serde(default, alias = "path")]
         glob: Option<String>,
         #[serde(default)]
         regex: bool,

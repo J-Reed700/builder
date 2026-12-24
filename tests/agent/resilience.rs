@@ -4922,6 +4922,133 @@ fn cut_off_with_usage(prompt_tokens: usize) -> (StatusCode, String) {
     )
 }
 
+fn cut_off() -> (StatusCode, String) {
+    (
+        StatusCode::OK,
+        format!(
+            "{}{}",
+            delta(json!({"content":"partial"})),
+            finish("length")
+        ),
+    )
+}
+
+/// Run `agent`, returning the prompt sizes it announced and how many times it
+/// set out to compact.
+async fn sizes_and_compactions(agent: &Agent<Endpoint>, store: &mut Store) -> (Vec<usize>, usize) {
+    let (mut sizes, mut compactions) = (Vec::new(), 0);
+    agent
+        .run(
+            store,
+            &mut |event| match event {
+                builder_app::agent::AgentEvent::PromptSize { tokens } => sizes.push(tokens),
+                builder_app::agent::AgentEvent::AutoCompact { .. } => compactions += 1,
+                _ => {}
+            },
+            &mut |_| true,
+        )
+        .await
+        .unwrap();
+    (sizes, compactions)
+}
+
+#[tokio::test]
+async fn an_allowance_grown_by_a_cut_off_does_not_compact_sooner() {
+    let server = server(vec![cut_off(), text_reply("done")]).await;
+    let mut profile = calibration_profile(&server);
+    profile.max_output_tokens = 2_000;
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let session = store
+        .create("grown", "local", home.path(), "system")
+        .unwrap();
+    let agent = session_agent(&profile, home.path(), &session, 2);
+    agent.submit(&mut store, &"a".repeat(23_000)).unwrap();
+    let (sizes, compactions) = sizes_and_compactions(&agent, &mut store).await;
+    // The threshold is 15,000. The prompt is under it with the configured
+    // output, and over it with the doubled one, which the window still holds.
+    assert!(
+        sizes[0] + 2_000 < 15_000 && sizes[0] + 4_000 >= 15_000,
+        "premise: {sizes:?}"
+    );
+    assert_eq!(compactions, 0);
+    let requests = server.mock.requests.lock().unwrap();
+    let limits: Vec<_> = requests.iter().map(|r| r["max_tokens"].clone()).collect();
+    assert_eq!(limits, [2_000, 4_000]);
+}
+
+#[tokio::test]
+async fn a_response_cut_off_by_a_full_window_compacts_and_gets_the_whole_allowance() {
+    // A 40,000 token window that compacts at 90%. The allowance grows to
+    // 12,000 in the first response; the read then leaves the second about
+    // 10,500, which is cut off too.
+    const WINDOW: usize = 40_000;
+    const FIRST_PROMPT: usize = 26_000;
+    let read = (
+        StatusCode::OK,
+        format!(
+            "{}{}",
+            delta(
+                json!({"tool_calls":[{"index":0,"id":"read","type":"function",
+                "function":{"name":"read_file","arguments":"{\"path\":\"a.txt\"}"}}]})
+            ),
+            finish("tool_calls")
+        ),
+    );
+    let mut replies = vec![text_reply("probed"), cut_off(), read, cut_off()];
+    replies.extend((0..4).map(|_| text_reply("Handoff: a.txt was read. Next: answer.")));
+    let server = server(replies).await;
+    let mut profile = calibration_profile(&server);
+    profile.tools = true;
+    profile.pipeline.enabled = false;
+    profile.pipeline.todos = false;
+    profile.context_tokens = Some(WINDOW);
+    profile.compact_at_percent = 90;
+    profile.max_output_tokens = 6_000;
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("a.txt"), "a line of text\n".repeat(180)).unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let start = |store: &mut Store, evidence: usize| {
+        let session = store
+            .create("full window", "local", home.path(), "system")
+            .unwrap();
+        for message in [
+            Message::text(Role::User, "earlier"),
+            Message::text(Role::Assistant, "e".repeat(evidence)),
+        ] {
+            store.append(&session, &message).unwrap();
+        }
+        let agent = session_agent(&profile, home.path(), &session, 6);
+        agent.submit(store, "read a.txt and answer").unwrap();
+        agent
+    };
+    // The tool definitions' size is measured, not assumed.
+    let probe = start(&mut store, 2_000);
+    let (sizes, _) = sizes_and_compactions(&probe, &mut store).await;
+    let agent = start(&mut store, 2_000 + 2 * (FIRST_PROMPT - sizes[0]));
+    let (sizes, compactions) = sizes_and_compactions(&agent, &mut store).await;
+    let full = sizes[2];
+    assert!(
+        full + 6_000 < WINDOW * 9 / 10 && full + 12_000 > WINDOW,
+        "premise: {sizes:?}"
+    );
+    assert_eq!(compactions, 1, "{sizes:?}");
+    let requests = server.mock.requests.lock().unwrap();
+    let limits: Vec<_> = requests
+        .iter()
+        .skip(1)
+        .filter(|request| request.get("tools").is_some())
+        .map(|request| request["max_tokens"].as_u64().unwrap() as usize)
+        .collect();
+    assert_eq!(limits.len(), 4, "{limits:?}");
+    assert_eq!(limits[..2], [6_000, 12_000]);
+    assert!(
+        limits[2] > 6_000 && full + limits[2] < WINDOW,
+        "it uses the room there is: {limits:?}"
+    );
+    assert_eq!(limits[3], 12_000);
+}
+
 /// Run `agent` and collect the sizes it announces for each request.
 async fn prompt_sizes(agent: &Agent<Endpoint>, store: &mut Store) -> Vec<usize> {
     let mut sizes = Vec::new();

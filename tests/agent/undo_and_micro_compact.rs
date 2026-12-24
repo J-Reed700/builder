@@ -513,6 +513,105 @@ async fn active_turn_evidence_triggers_real_checkpoint_instead_of_folding_live_r
 }
 
 #[tokio::test]
+async fn a_checkpoint_measures_and_summarizes_the_history_as_the_model_sees_it() {
+    let server = start_mock_server(vec![
+        text_response("Factual handoff: the log was read and six files inspected."),
+        text_response("Factual handoff: the log was read and six files inspected."),
+        text_response("done"),
+    ])
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    let workspace_dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let session = store
+        .create("folded", "local", workspace_dir.path(), "system prompt")
+        .unwrap();
+    // The threshold is 18,000 of 24,000. The log goes first and is folded; the
+    // reads of the turn in progress are kept, and are over it on their own.
+    let profile = test_profile(&server.url, 24_000);
+    let agent = Agent::new(
+        Endpoint::new(profile.clone()).unwrap(),
+        profile,
+        Workspace::unenforced(workspace_dir.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(3),
+    );
+    let finished = |store: &mut Store, id: &str, name: &str, args: Value, result: String| {
+        store
+            .append(&session, &assistant_tool_call(id, name, args))
+            .unwrap();
+        store.claim_tool(&session, id).unwrap();
+        store
+            .complete_tool_with_outcome(&session, id, &result, ToolOutcome::Succeeded)
+            .unwrap();
+    };
+    let log = format!(
+        "exit: 0\n{0}MIDDLE_OF_THE_LOG\n{0}",
+        "a line of build output\n".repeat(400)
+    );
+    store
+        .append(&session, &Message::text(Role::User, "build it"))
+        .unwrap();
+    finished(&mut store, "log", "shell", json!({"command": "make"}), log);
+    store
+        .append(&session, &Message::text(Role::Assistant, "built"))
+        .unwrap();
+    store
+        .append(&session, &Message::text(Role::User, "review it"))
+        .unwrap();
+    for i in 1..=6 {
+        let path = format!("src/file_{i}.rs");
+        let mut body = format!(
+            "File: \"{path}\" · 7000 bytes\nSource-SHA256: deadbeef\nLine format: number|source.\n"
+        );
+        for line in 1..=120 {
+            body.push_str(&format!(
+                "{line:>5}|pub fn symbol_{line}() {{ call_{line}(); }} // pad\n"
+            ));
+        }
+        finished(
+            &mut store,
+            &format!("read_{i}"),
+            "read_file",
+            json!({"path": path}),
+            body,
+        );
+    }
+    let (mut triggered, mut summarizing, mut compacted) = (None, None, None);
+    agent
+        .run(
+            &mut store,
+            &mut |event| match event {
+                AgentEvent::AutoCompact { conversation, .. } => triggered = Some(conversation),
+                AgentEvent::Compacting { before, .. } => summarizing = Some(before),
+                AgentEvent::Compacted { before, .. } => compacted = Some(before),
+                _ => {}
+            },
+            &mut |_| true,
+        )
+        .await
+        .unwrap();
+    // One size from the trigger to the end, and it is the folded one.
+    assert!(triggered.is_some());
+    assert_eq!(summarizing, triggered);
+    assert_eq!(compacted, triggered);
+    let requests = server.requests.lock().unwrap();
+    let summary = requests[0]["messages"].to_string();
+    assert!(summary.contains("folded shell output"), "{summary}");
+    assert!(!summary.contains("MIDDLE_OF_THE_LOG"));
+    // The saved history still holds the whole log.
+    assert!(
+        store
+            .history_messages(&session)
+            .unwrap()
+            .iter()
+            .filter_map(|m| m.content.as_deref())
+            .any(|text| text.contains("MIDDLE_OF_THE_LOG"))
+    );
+}
+
+#[tokio::test]
 async fn agent_deduplicates_unchanged_subrange_reread_in_the_same_turn() {
     let server = start_mock_server(vec![
         tool_calls_response(&[(

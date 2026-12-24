@@ -1,7 +1,7 @@
 //! Compaction must leave an agent able to edit from exact source, without
 //! asking the model to reconstruct it from a lossy summary.
-use builder_app::agent::{Agent, ApprovalMode, estimate_tokens};
-use builder_config::Profile;
+use builder_app::agent::{Agent, ApprovalMode, REASONING_DROPPED_NOTICE, estimate_tokens};
+use builder_config::{Profile, ReasoningHistory};
 use builder_core::domain::execution::ExecutionRepository;
 use builder_core::domain::protocol::{Function, Message, Role, ToolCall};
 use builder_core::domain::session::{JournalRepository, SessionRepository};
@@ -423,5 +423,61 @@ async fn exact_edits_roll_forward_without_accumulating_across_checkpoints() {
             .collect();
         assert!(estimate_tokens(&pairs) <= 2048);
         f.store = Store::open(f.home.path()).unwrap();
+    }
+}
+
+/// What a model worked out only in its reasoning is in no answer and no tool
+/// result: a checkpoint must hand it to the summarizer, and a model whose
+/// reasoning is dropped after every round must be told to write it down.
+#[tokio::test]
+async fn findings_made_only_in_reasoning_survive_a_checkpoint() {
+    for history in [ReasoningHistory::Strip, ReasoningHistory::CurrentTurn] {
+        let mut fixture = Fixture::new();
+        fixture.agent.profile.reasoning_history = history;
+        *fixture.agent.provider.edit.lock().unwrap() = true;
+        let finding = "rate.txt:1 never rounds, a confirmed defect";
+        let think = |fixture: &mut Fixture, id: &str| {
+            let mut message = call(id, "search", json!({"query":"rate"}));
+            message.reasoning = Some(finding.into());
+            let session = fixture.agent.session.clone();
+            fixture.store.append(&session, &message).unwrap();
+            fixture.store.claim_tool(&session, id).unwrap();
+            fixture
+                .store
+                .complete_tool_with_outcome(&session, id, "rate.txt:1", ToolOutcome::Succeeded)
+                .unwrap();
+        };
+        think(&mut fixture, "before");
+        fixture.compact().await;
+        let taken = |fixture: &Fixture| {
+            let requests = std::mem::take(&mut *fixture.agent.provider.requests.lock().unwrap());
+            serde_json::to_string(&requests).unwrap()
+        };
+        assert!(taken(&fixture).contains(finding), "{history:?}");
+
+        think(&mut fixture, "after");
+        fixture
+            .agent
+            .run(&mut fixture.store, &mut |_| {}, &mut |_| true)
+            .await
+            .unwrap();
+        assert_eq!(
+            taken(&fixture).contains(REASONING_DROPPED_NOTICE),
+            history == ReasoningHistory::Strip,
+            "{history:?}"
+        );
+        // Once a non-reasoning reply lands, the notice stops being sent.
+        if history == ReasoningHistory::Strip {
+            fixture
+                .agent
+                .submit(&mut fixture.store, "follow up")
+                .unwrap();
+            fixture
+                .agent
+                .run(&mut fixture.store, &mut |_| {}, &mut |_| true)
+                .await
+                .unwrap();
+            assert!(!taken(&fixture).contains(REASONING_DROPPED_NOTICE));
+        }
     }
 }

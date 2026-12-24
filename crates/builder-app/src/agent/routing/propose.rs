@@ -43,6 +43,12 @@ impl MacroPhaseRouter {
                 .proposal(next, None, TransitionReason::PlanModeExited)
                 .ending_workflow());
         }
+        self.propose_execution()
+    }
+
+    /// Move to the implementer, as `/plan execute` asks: unlike leaving plan
+    /// mode, also from a model chosen since the implement phase began.
+    pub fn propose_execution(&self) -> Result<RouteProposal> {
         let next = Standing {
             phase: MacroPhase::Implement,
             plan_mode: false,

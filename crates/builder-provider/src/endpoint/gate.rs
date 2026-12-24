@@ -1,7 +1,9 @@
 //! Dedicated `llama-gate` wire protocol, status parsing, and `/gate/switch`
 //! transport with typed errors and bounded retry/backoff.
 use crate::endpoint::Endpoint;
-use crate::endpoint::failure::{extract_http_error_detail, parse_retry_after};
+use crate::endpoint::failure::{
+    extract_http_error_detail, parse_retry_after, retry_after_delay_ms,
+};
 use anyhow::{Context, Result, ensure};
 use reqwest::{StatusCode, header::HeaderMap};
 use serde_json::{Value, json};
@@ -399,7 +401,7 @@ pub(crate) async fn switch_model(
 
 fn backoff_delay_ms(attempt: u32, retry_after_secs: Option<u64>) -> u64 {
     if let Some(secs) = retry_after_secs {
-        return secs.min(MAX_SWITCH_RETRY_DELAY_SECS).saturating_mul(1000);
+        return retry_after_delay_ms(secs, MAX_SWITCH_RETRY_DELAY_SECS);
     }
     let ceiling = (500u64 * 2u64.pow(attempt.saturating_sub(1))).min(15_000);
     rand::random_range(ceiling / 2..=ceiling)

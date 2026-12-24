@@ -91,6 +91,20 @@ impl Session {
         Ok(transition.is_some_and(|transition| changes_trust_boundary(transition.same_endpoint)))
     }
 
+    /// Move to the implementer for `/plan execute` / web `auto_execute`, even
+    /// when plan mode is already off or another model was chosen in the
+    /// implement phase. Returns whether the session's approvals ended with a
+    /// move to another endpoint.
+    pub async fn execute_for_run(
+        &mut self,
+        agent: &mut Agent<Endpoint>,
+        store: &mut dyn SessionProfileRepository,
+    ) -> Result<bool> {
+        let proposal = self.router.propose_execution()?;
+        let transition = self.carry_out(agent, store, proposal, &Directly).await?;
+        Ok(transition.is_some_and(|transition| changes_trust_boundary(transition.same_endpoint)))
+    }
+
     /// `/escalate` for a chat kept in the store, which has no agent to move:
     /// the router's decision from where the chat's routing was left
     /// ([`Self::load_routing`]), with the shape [`Self::carry_out`] gives the

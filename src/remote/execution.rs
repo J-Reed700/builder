@@ -970,16 +970,19 @@ async fn begin(
     // A run that does not say leaves it as it stands, as do a compaction and
     // a delivery of subagent reports; executing a plan ends it.
     let by_person = request.reports.is_empty() && !matches!(request.operation, RunAction::Compact);
-    let plan_mode = if request.auto_execute {
-        Some(false)
-    } else {
-        request.plan_mode
-    };
-    if by_person && let Some(on) = plan_mode {
-        let carried = state.plan_mode_for_run(agent, store, on).await;
-        tell(run, state);
-        if carried? {
-            locked(policy).clear_session_grants();
+    if by_person {
+        let carried = if request.auto_execute {
+            Some(state.execute_for_run(agent, store).await)
+        } else if let Some(on) = request.plan_mode {
+            Some(state.plan_mode_for_run(agent, store, on).await)
+        } else {
+            None
+        };
+        if let Some(carried) = carried {
+            tell(run, state);
+            if carried? {
+                locked(policy).clear_session_grants();
+            }
         }
     }
     // The workflow is the router's and saved with the chat's routing:
