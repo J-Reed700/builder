@@ -524,7 +524,9 @@ async fn choose(
     let ModelPick::Selected { profile, model } = picked else {
         return Ok(said(format!("{label} unchanged.")));
     };
-    let target = if profile == state.profile_name {
+    // A bare model is one on the profile whose roles route the session, which
+    // is not the session's own after a routed move to another profile.
+    let target = if profile == state.router.home_profile_name() {
         model
     } else {
         format!("{profile}/{model}")
@@ -918,6 +920,87 @@ mod tests {
         assert_eq!(stored.completion.temperature, Some(0.3));
         assert!(f.state.overrides().is_empty());
         assert_eq!(returning_home(&f), ("local-model".to_owned(), Some(0.3)));
+    }
+
+    /// The fixture's session after `/escalate` to its reviewer, `cloud`, which
+    /// the session follows: `cloud` is its own profile now, and the roles are
+    /// still those of `local`, the profile it came from.
+    async fn escalated_to_cloud() -> Fixture {
+        let mut f = fixture();
+        run(&mut f, "planner cloud/big").await.unwrap();
+        run(&mut f, "reviewer cloud/").await.unwrap();
+        run(&mut f, "save").await.unwrap();
+        escalate(&mut f).await;
+        assert_eq!(f.state.profile_name, "cloud");
+        assert!(f.state.router.is_away_from_home());
+        f
+    }
+
+    async fn escalate(f: &mut Fixture) {
+        super::super::session_commands::handle_escalate_command(
+            "",
+            &mut f.agent,
+            &mut f.store,
+            &mut f.state,
+        )
+        .await
+        .unwrap();
+    }
+
+    /// The profile, model and server the session goes back to.
+    fn way_home(f: &Fixture) -> (String, String, String) {
+        let proposal = f.state.router.propose_plan_mode(false).unwrap();
+        let transition = proposal.transition().unwrap();
+        let target = &transition.target_profile;
+        (
+            transition.to_profile.clone(),
+            target.model.clone(),
+            target.base_url.clone(),
+        )
+    }
+
+    fn targets(f: &Fixture) -> [Option<String>; 2] {
+        ["planner", "reviewer"].map(|role| row(f, role).target)
+    }
+
+    #[tokio::test]
+    async fn a_setting_changed_after_escalating_is_the_reviewers_and_leaves_the_way_home() {
+        let mut f = escalated_to_cloud().await;
+        let (roles, home) = (targets(&f), way_home(&f));
+        assert_eq!(home.0, "local");
+        assert_eq!(home.1, "local-model");
+
+        set(&mut f, "temperature=0.3").await;
+        // The setting is on the model that answers, not kept for later.
+        assert_eq!(f.agent.profile.model, "cloud-model");
+        assert_eq!(f.agent.profile.base_url, "https://cloud.example/v1");
+        assert_eq!(f.agent.profile.completion.temperature, Some(0.3));
+        assert_eq!(f.state.session_model(), "cloud-model");
+        // The roles, and the server the session returns to, are untouched.
+        assert_eq!(targets(&f), roles);
+        assert_eq!(way_home(&f), home);
+
+        // Saving it writes the reviewer's profile, and moves nothing either.
+        set(&mut f, "save").await;
+        let stored = Config::load(f.home.path()).unwrap();
+        assert_eq!(stored.profiles["cloud"].completion.temperature, Some(0.3));
+        assert_eq!(stored.profiles["local"].completion.temperature, None);
+        assert_eq!(targets(&f), roles);
+    }
+
+    #[tokio::test]
+    async fn a_role_changed_after_escalating_leaves_the_others() {
+        let mut f = escalated_to_cloud().await;
+        let target = |name: &str| Some(name.to_owned());
+        run(&mut f, "planner local-planner").await.unwrap();
+        assert_eq!(targets(&f), [target("local-planner"), target("cloud/")]);
+        // A bare model is one on the profile the roles belong to.
+        assert_eq!(row(&f, "planner").resolved.unwrap().profile, "local");
+        run(&mut f, "reviewer unset").await.unwrap();
+        assert_eq!(targets(&f), [target("local-planner"), None]);
+        // Reset is back to what config.toml says for that profile.
+        run(&mut f, "reset").await.unwrap();
+        assert_eq!(targets(&f), [target("cloud/big"), target("cloud/")]);
     }
 
     #[tokio::test]
