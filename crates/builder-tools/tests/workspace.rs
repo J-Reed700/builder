@@ -267,11 +267,16 @@ async fn a_folder_or_an_absolute_path_selects_the_files_it_names() {
         ("src".to_owned(), vec!["a.txt", "b.txt"]),
         ("./src/".to_owned(), vec!["a.txt", "b.txt"]),
         ("src/[id]".to_owned(), vec!["b.txt"]),
+        ("src/[id]/b.txt".to_owned(), vec!["b.txt"]),
         ("./src/a.txt".to_owned(), vec!["a.txt"]),
         (absolute("src"), vec!["a.txt", "b.txt"]),
         (absolute("src/a.txt"), vec!["a.txt"]),
+        (absolute(""), vec!["a.txt", "b.txt", "top.txt"]),
         (".".to_owned(), vec!["a.txt", "b.txt", "top.txt"]),
+        ("./".to_owned(), vec!["a.txt", "b.txt", "top.txt"]),
         ("src/*.txt".to_owned(), vec!["a.txt", "b.txt"]),
+        ("/".to_owned(), vec![]),
+        ("../outside".to_owned(), vec![]),
     ] {
         let search = Action::Search {
             query: "needle".into(),

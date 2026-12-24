@@ -1128,13 +1128,38 @@ fn notes_since_the_last_answer_go_to_the_summarizer_within_the_limit() {
         working("b", &format!("{}so b.rs:9 is fine", "\u{e9}".repeat(500))),
         Message::tool("b", "hits".into()),
     ];
-    let notes = super::unreported_reasoning(&messages, 200);
+    let notes = super::unreported_reasoning(&messages, 200, |_| true);
     assert_eq!(notes.keys().copied().collect::<Vec<_>>(), [3, 5]);
     assert_eq!(notes[&3], "a.rs:7 is wrong", "a short note is whole");
     assert!(notes[&5].starts_with("[start left out] \u{e9}"));
     assert!(notes[&5].ends_with("so b.rs:9 is fine"));
     assert!(notes[&5].len() <= 200, "{}", notes[&5].len());
 
-    let whole = super::unreported_reasoning(&messages, 10_000);
+    let whole = super::unreported_reasoning(&messages, 10_000, |_| true);
     assert!(whole[&5].starts_with('\u{e9}') && whole[&5].len() > 1_000);
+
+    // Excluded tail notes must not shrink the byte budget for kept notes.
+    let filtered = super::unreported_reasoning(&messages, 50, |i| i < 5);
+    assert_eq!(filtered.keys().copied().collect::<Vec<_>>(), [3]);
+    assert_eq!(filtered[&3], "a.rs:7 is wrong");
+
+    // Many notes on a tight budget keep the newest and never exceed `limit`.
+    let mut many = vec![Message::text(Role::User, "review")];
+    for i in 0..40 {
+        many.push(working(
+            &format!("c{i}"),
+            &format!("{}conclusion {i}", "x".repeat(120)),
+        ));
+    }
+    let bounded = super::unreported_reasoning(&many, 200, |_| true);
+    let total_bytes: usize = bounded.values().map(String::len).sum();
+    assert!(total_bytes <= 200, "total {total_bytes} exceeded 200");
+    assert!(bounded.values().any(|v| v.ends_with("conclusion 39")));
+    assert!(bounded.values().all(|v| v != "[start left out] "));
+
+    let tiny = super::unreported_reasoning(&many, 10, |_| true);
+    let tiny_bytes: usize = tiny.values().map(String::len).sum();
+    assert!(tiny_bytes <= 10, "total {tiny_bytes} exceeded 10");
+    assert!(tiny.values().any(|v| v.ends_with("39")));
+    assert!(super::unreported_reasoning(&many, 0, |_| true).is_empty());
 }

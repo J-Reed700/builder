@@ -248,6 +248,11 @@ pub(super) fn working_reads(
         .collect();
     let visible: std::collections::HashSet<_> = tail
         .iter()
+        .filter(|m| {
+            m.content
+                .as_deref()
+                .is_some_and(|c| parse_source_hash(c).is_some())
+        })
         .filter_map(|m| m.tool_call_id.as_deref())
         .collect();
     let mut hashes = std::collections::HashMap::new();

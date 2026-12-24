@@ -119,6 +119,7 @@ impl RuntimeBlock {
 
 /// Packets gathered to assemble the trailing [`RuntimeBlock`] for one round.
 struct RuntimeBlockInputs<'a> {
+    messages: &'a [Message],
     journal: &'a [Message],
     outcomes: &'a HashMap<String, ToolOutcome>,
     remaining: Option<usize>,
@@ -144,6 +145,7 @@ impl<P: Provider> Agent<P> {
         emit: &mut dyn FnMut(AgentEvent),
     ) -> Result<RuntimeBlock> {
         let RuntimeBlockInputs {
+            messages,
             journal,
             outcomes,
             remaining,
@@ -207,12 +209,19 @@ impl<P: Provider> Agent<P> {
         let plan_notice =
             plan_mode.then(|| Message::text(Role::System, super::PLAN_MODE_NOTICE.to_owned()));
         // Provider state carries the reasoning back on the APIs that have it.
+        // Check the latest assistant message in the active window (not the
+        // archived journal) so switching to a non-reasoning model clears the
+        // notice as soon as that model replies.
         let reasoning_notice = (self.profile.tools
             && self.profile.reasoning_history == ReasoningHistory::Strip
-            && journal.iter().any(|m| {
-                m.provider_state.is_none()
-                    && m.reasoning.as_deref().is_some_and(|r| !r.trim().is_empty())
-            }))
+            && messages
+                .iter()
+                .rev()
+                .find(|m| m.role == Role::Assistant)
+                .is_some_and(|m| {
+                    m.provider_state.is_none()
+                        && m.reasoning.as_deref().is_some_and(|r| !r.trim().is_empty())
+                }))
         .then(|| Message::text(Role::System, super::REASONING_DROPPED_NOTICE));
         let touched_paths = crate::agent::instructions::touched_paths_from_messages(journal);
         let dynamic =
@@ -310,6 +319,7 @@ impl<P: Provider> Agent<P> {
             .assemble_runtime_block(
                 store,
                 RuntimeBlockInputs {
+                    messages: &messages,
                     journal,
                     outcomes,
                     remaining,
@@ -403,7 +413,7 @@ impl<P: Provider> Agent<P> {
             // failed checkpoint is not fatal: the run goes on with this
             // context, and after one failure the next try waits until the
             // request no longer fits, rather than summarizing again every round.
-            let fits = size.total() + output_budget <= effective_context_tokens;
+            let fits = size.total() + reserved <= effective_context_tokens;
             let deferred = fits && self.checkpoint_failed.load(Ordering::Relaxed);
             if size.total() + reserved >= threshold && !deferred {
                 emit(AgentEvent::AutoCompact {
@@ -414,7 +424,7 @@ impl<P: Provider> Agent<P> {
                     context_tokens: effective_context_tokens,
                 });
                 match self
-                    .checkpoint_context(store, emit, effective_context_tokens)
+                    .checkpoint_context(store, emit, effective_context_tokens, reserved)
                     .await
                 {
                     Ok(_) => {
@@ -457,7 +467,7 @@ impl<P: Provider> Agent<P> {
             ),
         ];
         for (slot, notice) in omissions {
-            if counted(&messages, block_tokens).total() + output_budget > effective_context_tokens
+            if counted(&messages, block_tokens).total() + reserved > effective_context_tokens
                 && slot(&mut block).take().is_some()
             {
                 block_tokens = block.estimate_tokens();

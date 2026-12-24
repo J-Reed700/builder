@@ -28,7 +28,7 @@ pub(crate) const NO_MATCHES: &str = "No matches for ";
 pub(crate) const NO_FILES: &str = "No files matched glob ";
 /// Most entries looked at to say whether a glob that named no file names an
 /// ignored one.
-const MAX_IGNORED_WALK: usize = 100_000;
+const MAX_IGNORED_WALK: usize = 10_000;
 /// Room kept for range notes after the numbered lines.
 const READ_NOTE_RESERVE: usize = 640;
 const OUTLINE_ENTRIES: usize = 80;
@@ -262,23 +262,76 @@ impl Workspace {
     }
 
     /// The files a model means by `glob`, matched against paths relative to the
-    /// workspace: a folder is every file under it, and an absolute path inside
-    /// the workspace or one starting `./` is the relative path it stands for.
+    /// workspace: a folder is every file under it, a literal file inside the
+    /// workspace is escaped so bracketed names like `src/[id]/b.txt` match,
+    /// and an absolute path inside the workspace or one starting `./` is
+    /// turned into the relative path it stands for. Paths outside the
+    /// workspace (such as `/` or `../other`) are never probed or widened.
     fn selection(&self, glob: &str) -> String {
-        let relative = Path::new(glob)
-            .strip_prefix(&self.root)
-            .ok()
-            .and_then(Path::to_str)
-            .unwrap_or(glob);
-        let relative = relative.strip_prefix("./").unwrap_or(relative);
-        let folder = relative.trim_end_matches('/');
-        if folder.is_empty() || folder == "." {
-            "**".to_owned()
-        } else if self.root.join(folder).is_dir() {
-            format!("{}/**", globset::escape(folder))
+        let path = Path::new(glob);
+        let owned_relative;
+        let relative = if path.is_absolute() {
+            let stripped = match path.strip_prefix(&self.root) {
+                Ok(rel) => Some(rel.to_path_buf()),
+                Err(_) => super::paths::canonicalize_existing_prefix(path)
+                    .strip_prefix(&self.root)
+                    .ok()
+                    .map(Path::to_path_buf),
+            };
+            let Some(rel) = stripped else {
+                return glob.to_owned();
+            };
+            if rel.as_os_str().is_empty() {
+                return "**".to_owned();
+            }
+            let Some(text) = rel.to_str() else {
+                return glob.to_owned();
+            };
+            owned_relative = if cfg!(windows) {
+                text.replace('\\', "/")
+            } else {
+                text.to_owned()
+            };
+            owned_relative.as_str()
+        } else if cfg!(windows) {
+            owned_relative = glob.replace('\\', "/");
+            owned_relative.as_str()
         } else {
-            relative.to_owned()
+            glob
+        };
+        let mut relative = relative;
+        let mut had_dot_prefix = false;
+        while let Some(rest) = relative.strip_prefix("./") {
+            relative = rest;
+            had_dot_prefix = true;
         }
+        let trimmed = relative.trim_end_matches('/');
+        if trimmed == "." || (trimmed.is_empty() && had_dot_prefix) {
+            return "**".to_owned();
+        }
+        let safe_to_stat = !trimmed.is_empty()
+            && !Path::new(trimmed).components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            });
+        if safe_to_stat {
+            let candidate = self.root.join(trimmed);
+            if let Ok(meta) = std::fs::symlink_metadata(&candidate)
+                && !meta.file_type().is_symlink()
+            {
+                if meta.is_dir() {
+                    return format!("{}/**", globset::escape(trimmed));
+                }
+                if !relative.ends_with('/') && meta.is_file() {
+                    return globset::escape(trimmed);
+                }
+            }
+        }
+        relative.to_owned()
     }
 
     /// Stream non-ignored, non-protected regular files in deterministic path
@@ -554,14 +607,42 @@ impl Workspace {
     }
 
     /// The first file `glob` names among those the walk leaves out, protected
-    /// files excepted.
+    /// and gated files excepted.
     fn ignored_match(&self, glob: &str) -> Option<PathBuf> {
-        let matcher = Glob::new(&self.selection(glob)).ok()?.compile_matcher();
-        WalkBuilder::new(&self.root)
+        let selected = self.selection(glob);
+        let matcher = Glob::new(&selected).ok()?.compile_matcher();
+        let mut walk_root = self.root.clone();
+        let mut prefix = PathBuf::new();
+        for segment in selected.split('/') {
+            if segment.is_empty()
+                || segment == "."
+                || segment == ".."
+                || segment.eq_ignore_ascii_case(".git")
+                || segment.eq_ignore_ascii_case(".builder")
+                || segment.contains(['*', '?', '[', ']', '{', '}', '\\'])
+            {
+                break;
+            }
+            let next_prefix = prefix.join(segment);
+            let next_path = self.root.join(&next_prefix);
+            let Ok(meta) = std::fs::symlink_metadata(&next_path) else {
+                break;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                break;
+            }
+            prefix = next_prefix;
+            walk_root = next_path;
+        }
+        WalkBuilder::new(&walk_root)
             .standard_filters(false)
             .follow_links(false)
             .sort_by_file_name(|a, b| a.cmp(b))
-            .filter_entry(|entry| entry.file_name() != ".git" && entry.file_name() != ".builder")
+            .filter_entry(|entry| {
+                !entry.file_name().to_str().is_some_and(|name| {
+                    name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case(".builder")
+                })
+            })
             .build()
             .take(MAX_IGNORED_WALK)
             .filter_map(Result::ok)
@@ -570,7 +651,12 @@ impl Workspace {
                 let relative = entry.path().strip_prefix(&self.root).ok()?;
                 Some(relative.to_path_buf())
             })
-            .find(|relative| matcher.is_match(relative) && !self.is_protected(relative))
+            .find(|relative| {
+                matcher.is_match(relative)
+                    && !self.is_protected(relative)
+                    && !builder_config::trust::is_gated_path(relative)
+                    && !builder_config::trust::is_protected_git_path(relative)
+            })
     }
 
     /// One pass over the files `glob` names for lines that match `matcher`,
@@ -925,8 +1011,11 @@ mod tests {
                 && ignored.contains(&Path::new("out/problem.json").display().to_string()),
             "{ignored}"
         );
-        // A protected file is not named.
+        // A protected or gated file is not named.
+        std::fs::create_dir(root.join(".builder")).unwrap();
+        std::fs::write(root.join(".builder/hooks.toml"), "secret = true\n").unwrap();
         assert!(!search("KEY", Some("**/.env"), false).contains("such as"));
+        assert!(!search("secret", Some("**/hooks.toml"), false).contains("such as"));
         let listed = workspace
             .inspect(&Action::ListFiles {
                 glob: Some("**/problem.json".into()),

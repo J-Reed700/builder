@@ -919,7 +919,9 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
             // is what the window still has free.
             let mut larger = None;
             if self.access.agent().profile.auto_compact {
-                larger = self.allowance.make_room(sent_output);
+                larger = self
+                    .allowance
+                    .make_room(sent_output, effective_context_tokens / 2);
             }
             let larger = larger.or_else(|| {
                 self.allowance

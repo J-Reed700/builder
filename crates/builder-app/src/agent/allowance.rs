@@ -34,8 +34,8 @@ pub(super) struct OutputAllowance {
     tokens: usize,
     retried: bool,
     /// The response was cut off with less than `tokens` because the prompt
-    /// left no more, so its retry needs that room made.
-    short_of_room: bool,
+    /// left no more, so its retry needs this much room made.
+    short_of_room: Option<usize>,
 }
 
 impl OutputAllowance {
@@ -43,7 +43,7 @@ impl OutputAllowance {
         Self {
             tokens,
             retried: false,
-            short_of_room: false,
+            short_of_room: None,
         }
     }
 
@@ -58,14 +58,10 @@ impl OutputAllowance {
     }
 
     /// The output the next request sets aside when deciding whether the
-    /// conversation must be compacted: the `configured` budget, or the whole
-    /// allowance for the retry of a response the prompt left too little room.
+    /// conversation must be compacted: the `configured` budget, or the room
+    /// requested for the retry of a response the prompt left too little room.
     pub(super) fn reserve(&self, configured: usize) -> usize {
-        if self.short_of_room {
-            self.tokens.max(configured)
-        } else {
-            configured
-        }
+        self.short_of_room.unwrap_or(configured).max(configured)
     }
 
     /// The output limit to send with a prompt that leaves `room` tokens of the
@@ -111,17 +107,18 @@ impl OutputAllowance {
     }
 
     /// After an `OutputLimit` on a request that could carry only `sent`
-    /// tokens of a larger allowance: the retry gets the whole allowance, and
-    /// [`Self::reserve`] makes the room for it. Returns the allowance, or
-    /// `None` when the request already had all of it or this response already
-    /// retried.
-    pub(super) fn make_room(&mut self, sent: usize) -> Option<usize> {
-        if self.retried || sent >= self.tokens {
+    /// tokens of a larger allowance: the retry reserves up to `max_room` of
+    /// the allowance so [`Self::reserve`] makes room for it. Returns the
+    /// target budget, or `None` when the request already had that much or this
+    /// response already retried.
+    pub(super) fn make_room(&mut self, sent: usize, max_room: usize) -> Option<usize> {
+        let target = self.tokens.min(max_room);
+        if self.retried || sent >= target {
             return None;
         }
         self.retried = true;
-        self.short_of_room = true;
-        Some(self.tokens)
+        self.short_of_room = Some(target);
+        Some(target)
     }
 
     /// Ends the current response and re-arms its one retry, at the allowance
@@ -132,7 +129,7 @@ impl OutputAllowance {
     /// allow unbounded growth.
     pub(super) fn next_response(&mut self) {
         self.retried = false;
-        self.short_of_room = false;
+        self.short_of_room = None;
     }
 }
 
@@ -246,16 +243,25 @@ mod tests {
     #[test]
     fn a_response_cut_off_for_lack_of_room_has_it_made_once() {
         let mut allowance = OutputAllowance::new(4096);
-        assert_eq!(allowance.make_room(4096), None, "it had the allowance");
+        assert_eq!(
+            allowance.make_room(4096, ROOM),
+            None,
+            "it had the allowance"
+        );
         allowance.grow(ROOM);
-        assert_eq!(allowance.make_room(6000), None, "already retried");
+        assert_eq!(allowance.make_room(6000, ROOM), None, "already retried");
         allowance.next_response();
-        assert_eq!(allowance.make_room(6000), Some(8192));
+        assert_eq!(allowance.make_room(6000, ROOM), Some(8192));
         assert_eq!(allowance.reserve(4096), 8192);
-        assert_eq!(allowance.make_room(6000), None, "once per response");
+        assert_eq!(allowance.make_room(6000, ROOM), None, "once per response");
         assert_eq!(allowance.grow(ROOM), None, "that was the retry");
         allowance.next_response();
         assert_eq!(allowance.reserve(4096), 4096);
+        // Capped to what a compacted window can actually leave free.
+        assert_eq!(allowance.make_room(6000, 7000), Some(7000));
+        assert_eq!(allowance.reserve(4096), 7000);
+        allowance.next_response();
+        assert_eq!(allowance.make_room(7000, 7000), None, "already at cap");
     }
 
     #[test]

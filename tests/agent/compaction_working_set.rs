@@ -466,5 +466,18 @@ async fn findings_made_only_in_reasoning_survive_a_checkpoint() {
             history == ReasoningHistory::Strip,
             "{history:?}"
         );
+        // Once a non-reasoning reply lands, the notice stops being sent.
+        if history == ReasoningHistory::Strip {
+            fixture
+                .agent
+                .submit(&mut fixture.store, "follow up")
+                .unwrap();
+            fixture
+                .agent
+                .run(&mut fixture.store, &mut |_| {}, &mut |_| true)
+                .await
+                .unwrap();
+            assert!(!taken(&fixture).contains(REASONING_DROPPED_NOTICE));
+        }
     }
 }

@@ -171,11 +171,9 @@ pub(in crate::interactive) async fn handle_plan_command(
     };
 
     state.refresh_config_from_disk();
-    // With `--auto` the plan starts on the model in use.
-    let execute = auto_opts.is_none()
-        && args
-            .first()
-            .is_some_and(|arg| arg.eq_ignore_ascii_case("execute"));
+    let execute = args
+        .first()
+        .is_some_and(|arg| arg.eq_ignore_ascii_case("execute"));
     let proposal = if execute {
         state.router.propose_execution()?
     } else {
@@ -314,9 +312,9 @@ pub(super) fn cancelled_gate_message(
         (TransitionReason::PlanModeEntered, false) => format!(
             "Cancelled · plan mode is still OFF (staying on {from}; run `/plan on` to retry)."
         ),
-        (TransitionReason::PlanModeExited, false) => {
-            format!("Cancelled · plan mode is still OFF (staying on {from}).")
-        }
+        (TransitionReason::PlanModeExited, false) => format!(
+            "Cancelled · plan mode is still OFF (staying on {from}; run `/plan execute` to retry)."
+        ),
         _ => format!("Cancelled · staying on {from}."),
     }
 }

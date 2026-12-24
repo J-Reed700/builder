@@ -74,6 +74,10 @@ fn every_tool_name_decodes_to_its_typed_action() {
         Action::Search { glob: Some(glob), .. } if glob == "src/a.rs"
     ));
     assert!(matches!(
+        action("list_files", json!({"path":"src"})),
+        Action::ListFiles { glob: Some(glob) } if glob == "src"
+    ));
+    assert!(matches!(
         action(
             "apply_patch",
             json!({"path":"a.rs","patch":"@@ -1,1 +1,1 @@\n-a\n+b\n"})

@@ -43,15 +43,27 @@ pub(super) fn ensure_no_pending_tool_batch(original: &[Message]) -> Result<()> {
 }
 
 /// The agent's own working notes since it last answered in plain text: the
-/// reasoning of each message, by index, within `limit` bytes in all.
+/// reasoning of each message satisfying `include`, by index, within `limit`
+/// bytes in all.
 ///
 /// A model that only thinks and calls tools writes its findings nowhere else.
 /// Left out of the summary they are gone, and it does the same work again
 /// after every checkpoint. What came before its last answer is in that answer.
-/// Too much is cut evenly from the longest, each keeping its end, where a
-/// model settles what it found.
-pub(super) fn unreported_reasoning(messages: &[Message], limit: usize) -> BTreeMap<usize, String> {
+/// Notes that will not be sent to the summarizer are excluded before dividing
+/// `limit`, so they never shrink the notes that are kept. When there are too
+/// many notes for each to keep a useful tail, the newest notes are kept;
+/// remaining excess is cut evenly from the longest, each keeping its end,
+/// where a model settles what it found.
+pub(super) fn unreported_reasoning(
+    messages: &[Message],
+    limit: usize,
+    include: impl Fn(usize) -> bool,
+) -> BTreeMap<usize, String> {
     const CUT: &str = "[start left out] ";
+    const MIN_NOTE: usize = CUT.len() + 32;
+    if limit == 0 {
+        return BTreeMap::new();
+    }
     let since = messages
         .iter()
         .rposition(|m| {
@@ -60,14 +72,21 @@ pub(super) fn unreported_reasoning(messages: &[Message], limit: usize) -> BTreeM
                 && m.content.as_deref().is_some_and(|c| !c.trim().is_empty())
         })
         .map_or(0, |answer| answer + 1);
-    let notes: Vec<(usize, &str)> = messages
+    let mut notes: Vec<(usize, &str)> = messages
         .iter()
         .enumerate()
         .skip(since)
-        .filter(|(_, m)| m.role == Role::Assistant)
+        .filter(|(i, m)| m.role == Role::Assistant && include(*i))
         .filter_map(|(i, m)| Some((i, m.reasoning.as_deref()?.trim())))
         .filter(|(_, text)| !text.is_empty())
         .collect();
+    if notes.is_empty() {
+        return BTreeMap::new();
+    }
+    let max_notes = (limit / MIN_NOTE).max(1);
+    if notes.len() > max_notes {
+        notes.drain(..notes.len() - max_notes);
+    }
     let mut lengths: Vec<usize> = notes.iter().map(|(_, text)| text.len()).collect();
     lengths.sort_unstable();
     let mut left = limit;
@@ -82,13 +101,18 @@ pub(super) fn unreported_reasoning(messages: &[Message], limit: usize) -> BTreeM
     }
     notes
         .into_iter()
-        .map(|(i, text)| {
+        .filter_map(|(i, text)| {
             if text.len() <= most {
-                return (i, text.to_owned());
+                return Some((i, text.to_owned()));
             }
-            let room = most.saturating_sub(CUT.len());
+            if most <= CUT.len() {
+                let start = text.ceil_char_boundary(text.len().saturating_sub(most));
+                let tail = &text[start..];
+                return (!tail.is_empty()).then(|| (i, tail.to_owned()));
+            }
+            let room = most - CUT.len();
             let start = text.ceil_char_boundary(text.len() - room);
-            (i, format!("{CUT}{}", &text[start..]))
+            Some((i, format!("{CUT}{}", &text[start..])))
         })
         .collect()
 }

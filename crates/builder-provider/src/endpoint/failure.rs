@@ -241,10 +241,10 @@ pub(crate) fn parse_retry_after(raw: &str) -> Option<u64> {
     parse_retry_after_at(raw, Utc::now())
 }
 
-/// How long to wait for a server that asked for `seconds`, at most `most`.
-/// `Retry-After` is in whole seconds, and a server that rounds 29.9 down to 29
-/// refuses a request sent at 29.0, so the wait runs a second longer. Zero
-/// means now.
+/// How long to wait for a server that asked for `seconds`, capped at `most`
+/// seconds plus one second. `Retry-After` is in whole seconds, and a server
+/// that rounds 29.9 down to 29 refuses a request sent at 29.0, so the wait
+/// runs a second longer. Zero means now.
 pub(crate) fn retry_after_delay_ms(seconds: u64, most: u64) -> u64 {
     match seconds {
         0 => 0,

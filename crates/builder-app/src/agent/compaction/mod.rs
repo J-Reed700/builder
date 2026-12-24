@@ -74,7 +74,10 @@ impl<P: Provider> Agent<P> {
         emit: &mut dyn FnMut(AgentEvent),
     ) -> Result<bool> {
         let context_tokens = self.effective_context().await;
-        let compacted = self.checkpoint_context(store, emit, context_tokens).await?;
+        let reserved = self.fitted_output(context_tokens);
+        let compacted = self
+            .checkpoint_context(store, emit, context_tokens, reserved)
+            .await?;
         // A checkpoint that works again ends the wait after a failed one.
         self.checkpoint_failed
             .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -82,12 +85,14 @@ impl<P: Provider> Agent<P> {
     }
 
     /// Checkpoint against a window of `context_tokens`: what the server
-    /// offers now, which a run has already resolved for its round.
+    /// offers now, which a run has already resolved for its round, reserving
+    /// at least `reserved_output` tokens for the next response.
     pub(super) async fn checkpoint_context(
         &self,
         store: &mut (impl JournalRepository + ExecutionRepository + UsageRepository),
         emit: &mut dyn FnMut(AgentEvent),
         context_tokens: usize,
+        reserved_output: usize,
     ) -> Result<bool> {
         let original = store.messages(&self.session)?;
         ensure_no_pending_tool_batch(&original)?;
@@ -96,9 +101,10 @@ impl<P: Provider> Agent<P> {
         };
         // The history as the model has been reading it, with superseded reads
         // and old bulky output already shortened. It is what this replaces, so
-        // it is what is measured and summarized: the full text would cost a
-        // summary several times longer over file contents a later read or edit
-        // replaced. The saved history keeps every original.
+        // it is what is measured, split, and summarized: re-inflating already
+        // folded tail results would compare masked `before` against unmasked
+        // `after` and could fail compaction. The saved history keeps every
+        // original.
         let mut visible = original.clone();
         self.mask_watermark
             .lock()
@@ -111,7 +117,7 @@ impl<P: Provider> Agent<P> {
         // The same server count the request budget uses, so these notices
         // agree with the automatic-compaction trigger that precedes them.
         let calibration = self.load_calibration(store);
-        let boundary = find_tail_boundary(&original, &self.profile, context_tokens, before);
+        let boundary = find_tail_boundary(&visible, &self.profile, context_tokens, before);
 
         // Do not shrink a single new user prompt or silently shorten instructions.
         let (older_at, older): (Vec<_>, Vec<_>) = visible[..boundary]
@@ -127,6 +133,7 @@ impl<P: Provider> Agent<P> {
         // The output a request may reserve in this window, not the configured
         // one: the server's window can be the smaller.
         let max_output_tokens = self.fitted_output(context_tokens);
+        let reserved_output = reserved_output.max(max_output_tokens);
         let outcomes = store.tool_outcomes(&self.session)?;
         let systems = collect_preserved_systems(&original, &older, &outcomes)?;
         // Generation includes hidden reasoning on some providers. Give that
@@ -170,7 +177,7 @@ impl<P: Provider> Agent<P> {
             .largest_output()
             .min(context_tokens / 2);
         let retained =
-            collect_retained_messages(&systems, &protected_users, &original, latest_user, boundary);
+            collect_retained_messages(&systems, &protected_users, &visible, latest_user, boundary);
         ensure!(
             sent(&retained) + max_output_tokens + summary_limit + inventory_cost + CONTEXT_HEADROOM
                 < context_tokens,
@@ -178,30 +185,30 @@ impl<P: Provider> Agent<P> {
         );
 
         let latest_user_text = original[latest_user].content.as_deref().unwrap_or("");
+        // Exclude kept-tail notes whose reasoning will still be resent so they
+        // never steal byte budget from notes the summarizer must carry.
+        let include_reasoning = |at: usize| {
+            at < boundary
+                || match self.profile.reasoning_history {
+                    ReasoningHistory::Send => false,
+                    ReasoningHistory::CurrentTurn => at < latest_user,
+                    ReasoningHistory::Strip => true,
+                }
+        };
         // A byte for each token of the window: about a quarter of it.
-        let mut reasoning = unreported_reasoning(&original, summary_window);
+        let mut reasoning = unreported_reasoning(&original, summary_window, include_reasoning);
         let mut transcript = summarizer_view(&older);
         for (at, message) in older_at.iter().zip(&mut transcript) {
             message.reasoning = reasoning.remove(at);
         }
         // The kept tail goes back without its reasoning unless the profile
         // sends it, so those notes are the summary's to carry as well.
-        transcript.extend(
-            reasoning
-                .into_iter()
-                .filter(|(at, _)| {
-                    *at >= boundary
-                        && match self.profile.reasoning_history {
-                            ReasoningHistory::Send => false,
-                            ReasoningHistory::CurrentTurn => *at < latest_user,
-                            ReasoningHistory::Strip => true,
-                        }
-                })
-                .map(|(_, text)| Message {
-                    reasoning: Some(text),
-                    ..Message::text(Role::Assistant, "")
-                }),
-        );
+        transcript.extend(reasoning.into_iter().filter(|(at, _)| *at >= boundary).map(
+            |(_, text)| Message {
+                reasoning: Some(text),
+                ..Message::text(Role::Assistant, "")
+            },
+        ));
         let budget = SummaryBudget {
             context_tokens: summary_window,
             initial_budget,
@@ -220,18 +227,18 @@ impl<P: Provider> Agent<P> {
             sent(&retained) + estimate_tokens(std::slice::from_ref(&handoff)),
             context_tokens,
             self.profile.compact_at_percent,
-            max_output_tokens,
+            reserved_output,
         );
         // Validate source freshness after summarization, right before committing.
         let edits = working_edits(
             &history,
-            &original[boundary..],
+            &visible[boundary..],
             &outcomes,
             (working_budget / 2).min(2048),
         );
         let working = working_reads(
             &history,
-            &original[boundary..],
+            &visible[boundary..],
             &self.workspace,
             working_budget.saturating_sub(estimate_tokens(&edits)),
         );
@@ -242,10 +249,10 @@ impl<P: Provider> Agent<P> {
             edits,
             working,
         }
-        .assemble(&original, latest_user, boundary);
+        .assemble(&visible, latest_user, boundary);
         let after = sent(&context);
         ensure!(
-            after < before && after + max_output_tokens < context_tokens,
+            after < before && after + reserved_output < context_tokens,
             "Compaction did not free enough context; original history is intact"
         );
         ensure!(
