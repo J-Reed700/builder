@@ -176,9 +176,18 @@ pub fn all_presets() -> &'static [ProviderPreset] {
     PRESETS
 }
 
-/// The preset named `name`, by id or alias, ignoring case and outer spaces.
+/// Names presets used to have, with their ids now. [`find_preset`] still takes
+/// them, so a script or a habit keeps working; no list or help shows them.
+const FORMER_NAMES: &[(&str, &str)] = &[("llama-gate", "llama-cpp"), ("llama_gate", "llama-cpp")];
+
+/// The preset named `name`, by id, alias or former name, ignoring case and
+/// outer spaces.
 pub fn find_preset(name: &str) -> Option<&'static ProviderPreset> {
     let name = name.trim();
+    let name = FORMER_NAMES
+        .iter()
+        .find(|(former, _)| former.eq_ignore_ascii_case(name))
+        .map_or(name, |(_, id)| id);
     PRESETS.iter().find(|preset| {
         [preset.id]
             .into_iter()
@@ -297,6 +306,10 @@ mod tests {
         }
         assert_eq!(find_preset("Claude").unwrap().api, Api::Anthropic);
         assert!(find_preset("nonsense").is_none());
+        for (former, id) in FORMER_NAMES {
+            assert_eq!(find_preset(former).map(|p| p.id), Some(*id), "{former}");
+            assert!(all_presets().iter().all(|p| !p.aliases.contains(former)));
+        }
     }
 
     #[test]
