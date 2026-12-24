@@ -171,7 +171,16 @@ pub(in crate::interactive) async fn handle_plan_command(
     };
 
     state.refresh_config_from_disk();
-    let proposal = state.router.propose_plan_mode(next_enabled)?;
+    // With `--auto` the plan starts on the model in use.
+    let execute = auto_opts.is_none()
+        && args
+            .first()
+            .is_some_and(|arg| arg.eq_ignore_ascii_case("execute"));
+    let proposal = if execute {
+        state.router.propose_execution()?
+    } else {
+        state.router.propose_plan_mode(next_enabled)?
+    };
     if let Some(transition) = proposal.transition() {
         println!(
             "\n  {}\n",

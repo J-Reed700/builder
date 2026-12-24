@@ -167,6 +167,9 @@ pub(crate) fn hands_change_off(result: &str) -> bool {
 pub(crate) fn handed_off(result: &str) -> bool {
     hands_change_off(result) || result.starts_with(IMPLEMENTATION_HANDOFF_FOLLOWUP)
 }
+/// Told to a model whose reasoning the profile strips: it cannot tell, and one
+/// that keeps its findings there works them out again every round.
+pub const REASONING_DROPPED_NOTICE: &str = "Your reasoning is discarded after each response; you will not see it again. Beside your next tool calls, write down in plain text what you have established and would otherwise have to work out again: findings with file and line, what you checked and found sound, and decisions. A few lines are enough. Do not repeat what you already wrote.";
 /// Trailing runtime instruction injected while interactive `/plan` mode is active.
 /// Keeps system prompt and tool JSON schemas 100% static for KV prefix caching.
 pub const PLAN_MODE_NOTICE: &str = "Plan mode is active. Inspect the workspace, analyze requirements, design the approach, and present a clear, concrete plan (files to change, design decisions, and verification steps). Do NOT modify files or run mutating/executing shell commands; all write and execute tools are mechanically blocked until the user runs /plan off.";

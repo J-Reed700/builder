@@ -261,11 +261,31 @@ impl Workspace {
         Ok(hasher.finish())
     }
 
+    /// The files a model means by `glob`, matched against paths relative to the
+    /// workspace: a folder is every file under it, and an absolute path inside
+    /// the workspace or one starting `./` is the relative path it stands for.
+    fn selection(&self, glob: &str) -> String {
+        let relative = Path::new(glob)
+            .strip_prefix(&self.root)
+            .ok()
+            .and_then(Path::to_str)
+            .unwrap_or(glob);
+        let relative = relative.strip_prefix("./").unwrap_or(relative);
+        let folder = relative.trim_end_matches('/');
+        if folder.is_empty() || folder == "." {
+            "**".to_owned()
+        } else if self.root.join(folder).is_dir() {
+            format!("{}/**", globset::escape(folder))
+        } else {
+            relative.to_owned()
+        }
+    }
+
     /// Stream non-ignored, non-protected regular files in deterministic path
     /// order without eagerly collecting the whole tree into memory.
     fn walk_files(&self, glob: Option<&str>) -> Result<impl Iterator<Item = PathBuf> + '_> {
         let matcher = glob
-            .map(|s| Glob::new(s).map(|g| g.compile_matcher()))
+            .map(|s| Glob::new(&self.selection(s)).map(|g| g.compile_matcher()))
             .transpose()?;
         let walker = WalkBuilder::new(&self.root)
             .hidden(true)
@@ -536,7 +556,7 @@ impl Workspace {
     /// The first file `glob` names among those the walk leaves out, protected
     /// files excepted.
     fn ignored_match(&self, glob: &str) -> Option<PathBuf> {
-        let matcher = Glob::new(glob).ok()?.compile_matcher();
+        let matcher = Glob::new(&self.selection(glob)).ok()?.compile_matcher();
         WalkBuilder::new(&self.root)
             .standard_filters(false)
             .follow_links(false)

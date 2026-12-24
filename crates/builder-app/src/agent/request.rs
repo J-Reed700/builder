@@ -5,6 +5,7 @@ use super::{
 };
 use crate::agent::{allowance::OutputAllowance, instructions::ReportedWarnings};
 use anyhow::{Result, ensure};
+use builder_config::ReasoningHistory;
 use builder_core::{
     domain::code_index::CodeIndexRepository,
     domain::execution::{ExecutionRepository, ToolOutcome},
@@ -59,6 +60,8 @@ type Slot = fn(&mut RuntimeBlock) -> &mut Option<Message>;
 /// same count.
 struct RuntimeBlock {
     plan_notice: Option<Message>,
+    /// Set when the model's own reasoning is not sent back to it.
+    reasoning_notice: Option<Message>,
     guidance: Option<Message>,
     completion_gate_notice: Option<Message>,
     /// The `/review` under way: its checklist ids and the calls it may cite.
@@ -83,6 +86,7 @@ impl RuntimeBlock {
     fn message(&self) -> Option<Message> {
         let text: Vec<&str> = [
             &self.plan_notice,
+            &self.reasoning_notice,
             &self.guidance,
             &self.completion_gate_notice,
             &self.review_packet,
@@ -202,6 +206,14 @@ impl<P: Provider> Agent<P> {
             )));
         let plan_notice =
             plan_mode.then(|| Message::text(Role::System, super::PLAN_MODE_NOTICE.to_owned()));
+        // Provider state carries the reasoning back on the APIs that have it.
+        let reasoning_notice = (self.profile.tools
+            && self.profile.reasoning_history == ReasoningHistory::Strip
+            && journal.iter().any(|m| {
+                m.provider_state.is_none()
+                    && m.reasoning.as_deref().is_some_and(|r| !r.trim().is_empty())
+            }))
+        .then(|| Message::text(Role::System, super::REASONING_DROPPED_NOTICE));
         let touched_paths = crate::agent::instructions::touched_paths_from_messages(journal);
         let dynamic =
             crate::agent::instructions::InstructionLoader::for_workspace(self.workspace.root())
@@ -226,6 +238,7 @@ impl<P: Provider> Agent<P> {
             .map(|brief| crate::review::report::packet(brief, journal, outcomes));
         Ok(RuntimeBlock {
             plan_notice,
+            reasoning_notice,
             guidance,
             completion_gate_notice,
             review_packet,

@@ -252,6 +252,50 @@ async fn search_respects_ignore_files() {
     assert!(!out.contains("ignored.txt"));
 }
 
+/// Models name a folder, or a path from the root of the disk, where a pattern
+/// is asked for. Matching nothing read as proof the text was not there.
+#[tokio::test]
+async fn a_folder_or_an_absolute_path_selects_the_files_it_names() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("src/[id]")).unwrap();
+    for file in ["top.txt", "src/a.txt", "src/[id]/b.txt"] {
+        std::fs::write(dir.path().join(file), "needle").unwrap();
+    }
+    let workspace = Workspace::unenforced(dir.path()).unwrap();
+    let absolute = |path: &str| workspace.root().join(path).to_str().unwrap().to_owned();
+    for (glob, expected) in [
+        ("src".to_owned(), vec!["a.txt", "b.txt"]),
+        ("./src/".to_owned(), vec!["a.txt", "b.txt"]),
+        ("src/[id]".to_owned(), vec!["b.txt"]),
+        ("./src/a.txt".to_owned(), vec!["a.txt"]),
+        (absolute("src"), vec!["a.txt", "b.txt"]),
+        (absolute("src/a.txt"), vec!["a.txt"]),
+        (".".to_owned(), vec!["a.txt", "b.txt", "top.txt"]),
+        ("src/*.txt".to_owned(), vec!["a.txt", "b.txt"]),
+    ] {
+        let search = Action::Search {
+            query: "needle".into(),
+            glob: Some(glob.clone()),
+            regex: false,
+            case_insensitive: false,
+            context_lines: 0,
+        };
+        let list = Action::ListFiles {
+            glob: Some(glob.clone()),
+        };
+        for action in [search, list] {
+            let out = workspace.execute(&action).await.unwrap();
+            for file in ["a.txt", "b.txt", "top.txt"] {
+                assert_eq!(
+                    out.contains(file),
+                    expected.contains(&file),
+                    "{glob}: {file} in {out}"
+                );
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn large_files_open_with_an_outline_and_ranges_guide_continuation() {
     let dir = tempfile::tempdir().unwrap();

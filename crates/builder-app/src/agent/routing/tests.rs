@@ -1022,6 +1022,10 @@ fn plan_execute_re_resolves_implementer_when_routing_changed_in_implement_phase(
     router.sync_external_model("manual-override".into());
     let off_again = router.propose_plan_mode(false).unwrap();
     assert!(off_again.transition().is_none());
+
+    // `/plan execute` asks for the implementer by name, so it goes there.
+    let execute = router.propose_execution().unwrap();
+    assert_eq!(execute.transition().unwrap().to_model, "qwen4-35b");
 }
 
 #[test]

@@ -1097,3 +1097,44 @@ async fn manual_compact_clears_pinned_mask_watermark() {
         "manual /compact must clear pinned mask watermark after checkpointing"
     );
 }
+
+/// A reviewer that only thought and called tools lost its findings at every
+/// checkpoint and worked them out again.
+#[test]
+fn notes_since_the_last_answer_go_to_the_summarizer_within_the_limit() {
+    use builder_core::domain::protocol::{Function, Message, Role, ToolCall};
+    let thought = |reasoning: &str, content: &str| Message {
+        reasoning: Some(reasoning.into()),
+        ..Message::text(Role::Assistant, content)
+    };
+    let working = |id: &str, reasoning: &str| {
+        let mut message = thought(reasoning, "");
+        message.tool_calls.push(ToolCall {
+            id: id.into(),
+            kind: "function".into(),
+            function: Function {
+                name: "search".into(),
+                arguments: "{}".into(),
+            },
+        });
+        message
+    };
+    let messages = [
+        Message::text(Role::User, "review"),
+        thought("already reported", "The report."),
+        Message::text(Role::User, "again"),
+        working("a", "a.rs:7 is wrong"),
+        Message::tool("a", "hits".into()),
+        working("b", &format!("{}so b.rs:9 is fine", "\u{e9}".repeat(500))),
+        Message::tool("b", "hits".into()),
+    ];
+    let notes = super::unreported_reasoning(&messages, 200);
+    assert_eq!(notes.keys().copied().collect::<Vec<_>>(), [3, 5]);
+    assert_eq!(notes[&3], "a.rs:7 is wrong", "a short note is whole");
+    assert!(notes[&5].starts_with("[start left out] \u{e9}"));
+    assert!(notes[&5].ends_with("so b.rs:9 is fine"));
+    assert!(notes[&5].len() <= 200, "{}", notes[&5].len());
+
+    let whole = super::unreported_reasoning(&messages, 10_000);
+    assert!(whole[&5].starts_with('\u{e9}') && whole[&5].len() > 1_000);
+}
