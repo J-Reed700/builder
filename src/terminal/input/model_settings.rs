@@ -225,6 +225,9 @@ pub fn summarize(settings: &ModelSettings) -> Option<String> {
     if let Some(tools) = settings.tools {
         parts.push(format!("tools={}", if tools { "on" } else { "off" }));
     }
+    if !settings.completion.stop.is_empty() {
+        parts.push(format!("stop({})", settings.completion.stop.len()));
+    }
     if !settings.extra_body.is_empty() {
         parts.push(format!("extra_body({})", settings.extra_body.len()));
     }
@@ -287,6 +290,12 @@ impl ModelSettingsMenu {
                 return Ok(outcome);
             }
         }
+    }
+
+    /// Say why the settings [`Self::run`] returned were not saved. The edit is
+    /// still there for the next [`Self::run`].
+    pub fn refuse(&mut self, reason: impl Into<String>) {
+        self.report(reason, true);
     }
 
     fn entries() -> Vec<Entry> {
@@ -1067,5 +1076,29 @@ mod tests {
         menu.key(key(KeyCode::Right));
         assert!(menu.changed());
         assert_eq!(menu.key(key(KeyCode::Esc)), Some(EditOutcome::Cancel));
+    }
+
+    #[test]
+    fn a_refused_save_keeps_the_edit_and_says_why() {
+        let base = base_profile();
+        let mut menu =
+            ModelSettingsMenu::new("local", "nemochonk-ultra", &base, ModelSettings::default());
+        menu.key(key(KeyCode::Right));
+        let Some(EditOutcome::Save(sent)) = menu.key(key(KeyCode::Char('s'))) else {
+            panic!("s saves");
+        };
+        menu.refuse("changed elsewhere");
+        assert_eq!(menu.detail(), ("changed elsewhere".to_owned(), true));
+        assert_eq!(
+            menu.key(key(KeyCode::Char('s'))),
+            Some(EditOutcome::Save(sent))
+        );
+    }
+
+    #[test]
+    fn a_summary_names_settings_the_editor_does_not_list() {
+        let mut settings = ModelSettings::default();
+        settings.completion.stop = vec!["END".into()];
+        assert_eq!(summarize(&settings).as_deref(), Some("stop(1)"));
     }
 }

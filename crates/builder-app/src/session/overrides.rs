@@ -1,7 +1,7 @@
 //! The session's own settings: its overrides as the agent runs them, saving
 //! them to the session profile in config.toml, and the pipeline.
 
-use super::{Session, targets};
+use super::{Notice, Session, targets};
 use crate::agent::Agent;
 use anyhow::{Context, Result, ensure};
 use builder_config::{
@@ -113,10 +113,14 @@ impl Session {
         Ok(warning)
     }
 
-    /// Save per-model tuned settings (`[profiles.<profile_name>.models."<model>"]`)
-    /// to `config.toml` and refresh the session's config, router, and live agent.
-    /// An empty `settings` removes the model's entry so it inherits cleanly from
-    /// its profile.
+    /// Save `settings` as `[profiles.<profile_name>.models."<model>"]` in
+    /// `config.toml`, and have the session, the router and the agent's utility
+    /// calls use it from here on. An empty `settings` removes the entry, so the
+    /// model inherits from its profile again.
+    ///
+    /// Nothing is written when the session could not run on the result, with
+    /// its own overrides over it, nor when the entry changed in the file since
+    /// the session read it. An error after that says the settings were saved.
     pub async fn save_model_settings(
         &mut self,
         profile_name: &str,
@@ -127,6 +131,16 @@ impl Session {
         ensure!(!model.trim().is_empty(), "Model name cannot be empty");
         let warning = if profile_name == self.profile_name {
             let mut base = self.stack.base().clone();
+            apply_model_settings_entry(&mut base, model, &settings)?;
+            // The model it runs now, and the one routing returns it to.
+            let returns_here = self.router.home_profile_name() == self.profile_name;
+            let home = returns_here.then(|| self.router.home_model());
+            for runs in std::iter::once(self.session_model()).chain(home) {
+                effective_profile(&base, self.overrides(), runs).context(
+                    "Nothing was saved: these values do not fit what this session sets itself",
+                )?;
+            }
+            base.clone_from(self.stack.base());
             let warning = persist_profile_update(
                 &self.config_home,
                 &self.profile_name,
@@ -137,39 +151,65 @@ impl Session {
             self.stack = self.stack.clone().with_base(base);
             warning
         } else {
+            let entry = |config: &Config| {
+                let profile = config.profiles.get(profile_name)?;
+                profile.models.get(model).cloned()
+            };
+            let known = entry(&self.config);
             let ((), warning) = self.config.update(&self.config_home, None, |latest| {
+                ensure!(
+                    entry(latest) == known,
+                    "The settings of '{model}' on '{profile_name}' changed in config.toml meanwhile; nothing was saved. Save again to replace them"
+                );
                 let profile = latest
                     .profiles
                     .get_mut(profile_name)
                     .with_context(|| format!("Profile '{profile_name}' no longer exists"))?;
                 apply_model_settings_entry(profile, model, &settings)?;
-                profile.validate()?;
-                Ok(())
+                profile.validate()
             })?;
             warning
         };
 
-        let admission = targets::admission(
+        self.router.refresh_profiles(self.config.profiles.clone());
+        self.router.set_admission(targets::admission(
             &self.stack,
             &self.config,
             self.inputs.clone(),
             self.fixed.as_deref(),
-        );
-        self.router.refresh_profiles(self.config.profiles.clone());
-        self.router.set_admission(admission);
-
-        if profile_name == self.profile_name {
-            let effective = self.home_profile()?;
-            self.refresh_agent(agent, effective).await?;
-        } else if self.router.is_away_from_home()
-            && self.router.active_profile_name() == profile_name
-            && self.router.active_model() == model
-            && let Some(active) = self.config.profiles.get(profile_name)
+        ));
+        let running = self.home_profile()?;
+        let taken = if profile_name == self.profile_name {
+            self.refresh_agent(agent, running).await
+        } else {
+            // The agent stays as it is, but `routing.small` may name the model.
+            self.route_utility_for(agent, &running)
+        };
+        taken.context("Saved to config.toml, but this session could not take the settings")?;
+        if profile_name == self.router.home_profile_name()
+            && let Err(error) = self.refresh_router_home()
         {
-            let effective = active.effective_for_model(model);
-            self.switch_agent(agent, effective).await?;
+            self.notices.push(Notice::Problem(error.context(
+                "Saved, but the profile routing returns to could not be refreshed",
+            )));
         }
         Ok(warning)
+    }
+
+    /// Give the router its home profile as `config.toml` has it now, on the
+    /// model and with the roles it has. A run that returns there from another
+    /// profile takes the router's copy.
+    fn refresh_router_home(&mut self) -> Result<()> {
+        let name = self.router.home_profile_name();
+        let model = self.router.home_model();
+        let mut home = if name == self.profile_name {
+            effective_profile(self.stack.base(), self.overrides(), model)?
+        } else {
+            self.derive_switch(name, Some(model), false)?.profile
+        };
+        home.routing.clone_from(self.router.routing());
+        self.router.sync_external_home(&home);
+        Ok(())
     }
 
     /// The model the session's own profile runs: the one routing has put the
