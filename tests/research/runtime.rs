@@ -1334,8 +1334,10 @@ async fn a_needs_work_review_can_run_again_after_every_fix() {
 }
 
 /// Answers every review as adequate and keeps the checks it was shown.
+#[cfg(unix)]
 #[derive(Default)]
 struct Reviewer(std::sync::Mutex<Vec<Value>>);
+#[cfg(unix)]
 impl Provider for Reviewer {
     async fn complete(
         &self,
