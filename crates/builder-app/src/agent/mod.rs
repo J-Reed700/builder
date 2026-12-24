@@ -133,6 +133,8 @@ macro_rules! plan_mode_refusal_prefix {
 }
 /// Prefix shared by plan-mode mechanical tool refusals.
 pub const PLAN_MODE_REFUSAL_PREFIX: &str = plan_mode_refusal_prefix!();
+/// How the result of every call Builder answered without running it starts.
+const REFUSAL_PREFIX: &str = "NOT RUN: ";
 /// Tool refusal returned when a model attempts a write or shell call during `/plan` mode.
 pub const PLAN_MODE_REFUSAL: &str = concat!(
     plan_mode_refusal_prefix!(),

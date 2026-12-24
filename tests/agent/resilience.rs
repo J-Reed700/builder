@@ -654,6 +654,79 @@ async fn repeated_shell_loop_is_answered_not_run_at_the_fourth_request_after_res
 }
 
 #[tokio::test]
+async fn a_repeat_is_nudged_when_it_happens_and_not_on_every_later_round() {
+    let shell = |id: &str, command: &str| {
+        (
+            StatusCode::OK,
+            format!(
+                "{}{}",
+                delta(json!({"tool_calls":[{
+                    "index":0, "id":id, "type":"function",
+                    "function":{"name":"shell","arguments":json!({"command":command}).to_string()}
+                }]})),
+                finish("tool_calls")
+            ),
+        )
+    };
+    let server = server(vec![
+        shell("same_0", "printf stable"),
+        shell("same_1", "printf stable"),
+        shell("same_2", "printf stable"),
+        shell("other_0", "printf one"),
+        shell("other_1", "printf two"),
+        // Asked for again and refused: a repeat, but not one more run of it.
+        shell("same_3", "printf stable"),
+        shell("other_2", "printf three"),
+        text_reply("Done."),
+    ])
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let session = store
+        .create("moved on", "local", home.path(), "system")
+        .unwrap();
+    let agent = Agent::new(
+        Endpoint::new(server.profile.clone()).unwrap(),
+        server.profile.clone(),
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::Trust,
+        None,
+    );
+    agent.submit(&mut store, "Look around").unwrap();
+    let mut nudges = Vec::new();
+    agent
+        .run(
+            &mut store,
+            &mut |event| {
+                if let builder_app::agent::AgentEvent::RepetitionNotice { count, .. } = event {
+                    nudges.push(count);
+                }
+            },
+            &mut |_| false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(nudges, [3, 3]);
+    let nudged = server
+        .mock
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| {
+            request["messages"]
+                .to_string()
+                .contains("Runtime repetition check")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        nudged,
+        [false, false, false, true, false, false, true, false]
+    );
+}
+
+#[tokio::test]
 async fn repeated_calls_inside_one_batch_run_to_the_limit_and_the_rest_are_answered() {
     let calls = (0..4)
         .map(|index| {

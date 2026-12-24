@@ -374,14 +374,15 @@ pub(super) fn tool_guard_state(
             continue;
         };
         let outcome = outcomes.get(id).copied().unwrap_or(ToolOutcome::Unknown);
-        let is_non_shell_failure = !call.shell
-            && outcome == ToolOutcome::Failed
-            && !message.content.as_deref().is_some_and(|text| {
-                text.starts_with(super::PLAN_MODE_REFUSAL_PREFIX) || super::handed_off(text)
-            });
+        // A call Builder refused never ran, so it repeats nothing.
+        let refused = outcome == ToolOutcome::Failed
+            && message
+                .content
+                .as_deref()
+                .is_some_and(|text| text.starts_with(super::REFUSAL_PREFIX));
         if outcome == ToolOutcome::Changed {
             state.repetitions.clear();
-        } else if call.shell || is_non_shell_failure {
+        } else if !refused && (call.shell || outcome == ToolOutcome::Failed) {
             let repetition =
                 state
                     .repetitions
@@ -397,6 +398,23 @@ pub(super) fn tool_guard_state(
         }
     }
     state
+}
+
+/// The most repeated call that the newest round asked for and that has run
+/// `limit` times. Earlier rounds do not count: a model that went on to other
+/// work repeats nothing, however often it ran a call before.
+pub(super) fn repeated_in_newest_round<'a>(
+    history: &[Message],
+    state: &'a ToolGuardState,
+    limit: usize,
+) -> Option<&'a ToolRepetition> {
+    let round = history.iter().rfind(|m| m.role == Role::Assistant)?;
+    round
+        .tool_calls
+        .iter()
+        .filter_map(|call| state.repetitions.get(&tracked_call(call)?.signature))
+        .filter(|repetition| repetition.count >= limit)
+        .max_by_key(|repetition| repetition.count)
 }
 
 pub(super) fn blocked_outcome_name(outcome: ToolOutcome) -> &'static str {

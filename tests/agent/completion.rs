@@ -132,6 +132,40 @@ fn only_a_failed_check_or_an_edit_never_redone_fails_the_task() {
     );
     assert_eq!(outcome(&store), Outcome::Unverified);
 
+    // Reviews of other checks are one review done again: the newest verdict
+    // stands, and one that ended without a verdict replaces none.
+    let citing = |ids: &[&str]| serde_json::json!({"request": {"operation": "review", "verification_ids": ids}});
+    for (id, checks) in [("cites_two", ["a", "b"]), ("cites_others", ["b", "c"])] {
+        record(
+            &mut store,
+            &session,
+            id,
+            "research",
+            citing(&checks),
+            (r#"{"verdict":"needs_work"}"#, ToolOutcome::Succeeded),
+        );
+    }
+    record(
+        &mut store,
+        &session,
+        "stale_review",
+        "research",
+        citing(&["d"]),
+        ("ERROR: recheck stale ones first", ToolOutcome::Failed),
+    );
+    let assessment = assess_in_detail(&store, &session, &workspace, &settings).unwrap();
+    assert_eq!(assessment.failed_work, ["research review"]);
+    assert_eq!(assessment.failed_calls, Vec::<String>::new());
+    record(
+        &mut store,
+        &session,
+        "cites_all",
+        "research",
+        citing(&["a", "b", "c"]),
+        (r#"{"verdict":"adequate"}"#, ToolOutcome::Succeeded),
+    );
+    assert_eq!(outcome(&store), Outcome::Unverified);
+
     // A failed read or command is named, not judged: an investigation that
     // hit a dead end and routed around it has not failed.
     record(

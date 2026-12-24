@@ -514,7 +514,7 @@ pub async fn candidate_with_settings(
     let unchanged = Snapshot::capture(workspace)?.hash == baseline.hash;
     let stable = tested.hash == after.hash && unchanged;
     Ok(
-        json!({"baseline":baseline.summary(),"tested":tested.summary(),"stable":stable,"passed":passed(&output)&&stable,"output":clip(&output,8000),"patches":patches,"warning":"Disposable copy; commands retain user permissions. A passing candidate still needs real-workspace verification after apply."}),
+        json!({"baseline":baseline.summary(),"tested":tested.summary(),"stable":stable,"passed":passed(&output)&&stable,"output":clip_output(&output,8000),"patches":patches,"warning":"Disposable copy; commands retain user permissions. A passing candidate still needs real-workspace verification after apply."}),
     )
 }
 pub async fn check(workspace: &Workspace, command: &str, timeout: Option<u64>) -> Result<String> {
@@ -552,6 +552,12 @@ pub fn passed(output: &str) -> bool {
 /// `text` as a preview of at most `limit` bytes, a cut marked as one.
 pub fn clip(text: &str, limit: usize) -> String {
     builder_core::text::clip_marked(text, limit, "\n[preview limited]").into_owned()
+}
+
+/// A command's output within `limit` bytes. A cut leaves out the middle: the
+/// exit status comes first, and test results and errors come last.
+pub fn clip_output(output: &str, limit: usize) -> String {
+    builder_core::text::excerpt(output, limit, "\n[middle left out by Builder]\n").into_owned()
 }
 
 pub fn symbols(workspace: &Workspace, query: &str, glob: Option<&str>) -> Result<Value> {
@@ -745,7 +751,7 @@ fn definition_with_operations(settings: &PipelineSettings, operations: &[&str]) 
             "candidate_test"=>"candidate_test(hypothesis_id,criterion,patches,command, optional timeout_secs): approved disposable-copy experiment; patches have path,source_hash (from observe, search, or read_file's Source-SHA256),old,new; commands retain user permissions",
             "candidate_apply"=>"candidate_apply(candidate_id): approved apply of passing candidate only if baseline matches; verify afterward",
             "recheck"=>"recheck(verification_id): rerun one verify check this session recorded, unchanged, on the current workspace after edits stale it; one call per stale check",
-            "review"=>"review(verification_ids): independent assessment of current passing check coverage, not measured proof; after needs_work, fix the gap, recheck and review again",
+            "review"=>"review(verification_ids): independent assessment of current passing check coverage, not measured proof; the reviewer sees only each check's command, output and dependency excerpts, so have a check print what must be judged; after needs_work, fix the gap, recheck and review again",
             "finish"=>"finish(outcome,explanation): only these two fields plus operation; no verification_ids; explanation at most 1600 bytes. For an active plan, verified requires current research verify records and any configured review; shell call IDs are not research verification records",
             "learn"=>"learn(key,phase,procedure,applicability,verification_ids, optional supersedes): provisional procedure from fresh passing checks",
             "recall"=>"recall(query,phase): current procedures or stale leads; phases locate/diagnose/implement/verify",

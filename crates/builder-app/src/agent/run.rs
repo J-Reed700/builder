@@ -3,8 +3,8 @@ use super::calibration::{Calibration, RequestSize};
 use super::completion_gate::{CompletionGatePolicy, GateDecision};
 use super::execution::{ToolRunPolicy, WorkflowHandoffSignal};
 use super::guard::{
-    failed_tool_streak, invalid_tool_call_id, no_progress_streak, structurally_valid_tool_call,
-    tool_guard_state, tool_phase,
+    failed_tool_streak, invalid_tool_call_id, no_progress_streak, repeated_in_newest_round,
+    structurally_valid_tool_call, tool_guard_state, tool_phase,
 };
 use super::progress::{todo_continuation, todo_packet};
 use super::routing::{MacroPhaseRouter, RoundSignal, RouteProposal, TransitionReason};
@@ -1036,11 +1036,7 @@ fn analyze_round<P>(
     }
     let identical_shell_calls = pipeline.identical_shell_calls;
     let tool_guards = tool_guard_state(history, outcomes);
-    let repeated = tool_guards
-        .repetitions
-        .values()
-        .filter(|repetition| repetition.count >= identical_shell_calls)
-        .max_by_key(|repetition| repetition.count);
+    let repeated = repeated_in_newest_round(history, &tool_guards, identical_shell_calls);
     let failed_calls = failed_tool_streak(history, outcomes);
     let todos = facts.todos.as_ref();
 

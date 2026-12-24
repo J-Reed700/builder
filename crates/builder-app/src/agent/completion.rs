@@ -254,7 +254,23 @@ pub fn assess_in_detail(
                 }
             };
             let label = label(&call.function.name, action.as_ref());
-            latest.insert(key, (weight, outcome, position, label));
+            let entry = (weight, outcome, position, label);
+            // The newest review stands for the work, whichever checks it
+            // cites, as it does for a verified finish. One that ended without
+            // a verdict replaces none.
+            if let Some(builder_tools::Action::Research {
+                request: builder_core::domain::research::Request::Review { .. },
+            }) = &action
+            {
+                let key = ("research review".to_owned(), String::new());
+                if matches!(entry.0, Weight::Other) && outcome == ToolOutcome::Failed {
+                    latest.entry(key).or_insert(entry);
+                } else {
+                    latest.insert(key, entry);
+                }
+                continue;
+            }
+            latest.insert(key, entry);
         }
     }
     if blocked {
