@@ -79,7 +79,8 @@ pub(super) enum ProbeOutcome {
     /// Authoritative for the probed model; safe to cache under that model key.
     Resolved(Option<ServerProps>),
     /// Transient error or active-model mismatch during a lazy swap; do not cache.
-    Transient,
+    /// Holds what the half that did answer said about the probed model.
+    Transient(Option<ServerProps>),
 }
 
 impl Endpoint {
@@ -249,7 +250,7 @@ impl Endpoint {
         match gate {
             HttpProbe::Ok(gate) => {
                 if is_model_mismatch(&gate, model) {
-                    return ProbeOutcome::Transient;
+                    return ProbeOutcome::Transient(None);
                 }
                 if gate.switching_to.is_some()
                     && gate
@@ -257,12 +258,12 @@ impl Endpoint {
                         .as_deref()
                         .is_none_or(|active| !active.eq_ignore_ascii_case(model))
                 {
-                    return ProbeOutcome::Transient;
+                    return ProbeOutcome::Transient(None);
                 }
+                let props_failed = matches!(raw_props, HttpProbe::Transient);
                 let (props_slots, props_context) = match raw_props {
                     HttpProbe::Ok((slots, context)) => (Some(slots), context),
-                    HttpProbe::Unsupported => (None, None),
-                    HttpProbe::Transient => return ProbeOutcome::Transient,
+                    HttpProbe::Unsupported | HttpProbe::Transient => (None, None),
                 };
                 let context = match (props_context, gate.per_slot_context) {
                     (Some(p), Some(g)) => Some(p.min(g)),
@@ -271,19 +272,22 @@ impl Endpoint {
                     (None, None) => None,
                 };
                 let slots = gate.total_slots.or(props_slots);
-                if slots.is_none() && context.is_none() {
-                    return ProbeOutcome::Resolved(None);
+                let known = (slots.is_some() || context.is_some())
+                    .then_some(ServerProps { slots, context });
+                if props_failed {
+                    ProbeOutcome::Transient(known)
+                } else {
+                    ProbeOutcome::Resolved(known)
                 }
-                ProbeOutcome::Resolved(Some(ServerProps { slots, context }))
             }
-            HttpProbe::Transient => ProbeOutcome::Transient,
+            HttpProbe::Transient => ProbeOutcome::Transient(None),
             HttpProbe::Unsupported => match raw_props {
                 HttpProbe::Ok((slots, context)) => ProbeOutcome::Resolved(Some(ServerProps {
                     slots: Some(slots),
                     context,
                 })),
                 HttpProbe::Unsupported => ProbeOutcome::Resolved(None),
-                HttpProbe::Transient => ProbeOutcome::Transient,
+                HttpProbe::Transient => ProbeOutcome::Transient(None),
             },
         }
     }
@@ -312,7 +316,7 @@ impl Endpoint {
         let generation = self.probe_generation.load(Ordering::Acquire);
         let outcome = tokio::time::timeout(PROBE_TIMEOUT, self.discover_props(model))
             .await
-            .unwrap_or(ProbeOutcome::Transient);
+            .unwrap_or(ProbeOutcome::Transient(None));
         match outcome {
             ProbeOutcome::Resolved(props) => {
                 let mut guard = self.props.write().await;
@@ -324,7 +328,7 @@ impl Endpoint {
                 }
                 props
             }
-            ProbeOutcome::Transient => None,
+            ProbeOutcome::Transient(known) => known,
         }
     }
 
@@ -387,7 +391,7 @@ mod tests {
                 let (status, body) = if path.starts_with("/gate/status") {
                     (
                         "200 OK",
-                        r#"{"active_model":"m1","total_slots":2,"per_slot_context":32768}"#,
+                        r#"{"backends":[{"up":true,"reported_model":"m1","layout":{"per_slot":32768},"slots":[{},{}]}]}"#,
                     )
                 } else if path.starts_with("/props") {
                     let hit = hits_clone.fetch_add(1, AtomicOrdering::SeqCst);
@@ -417,8 +421,15 @@ mod tests {
         })
         .unwrap();
 
-        // First probe sees /props 500 -> transient, must NOT cache partial result.
-        assert_eq!(endpoint.props_for_model("m1").await, None);
+        // First probe sees /props 500 -> transient: what the gate said is used
+        // for now, but the partial result is NOT cached.
+        assert_eq!(
+            endpoint.props_for_model("m1").await,
+            Some(ServerProps {
+                slots: Some(2),
+                context: Some(32768)
+            })
+        );
         assert!(endpoint.props.read().await.is_none());
 
         // Second probe succeeds and merges min(16384, 32768) = 16384.
