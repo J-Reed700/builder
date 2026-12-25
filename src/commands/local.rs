@@ -6,14 +6,15 @@ use anyhow::{Context, Result, bail, ensure};
 use builder::terminal::ui;
 use builder_config::{Api, Config, ConfigBaseline, LocalServerConfig, Profile};
 use builder_provider::local_server::{
-    DaemonStatus, LaunchSpec, LocalServerManager, StopOutcome, default_model_search_dirs,
-    discover_gguf_models, expand_tilde, resolve_binary,
+    DaemonStatus, DiscoveredModel, LaunchSpec, LocalServerManager, StopOutcome,
+    default_model_search_dirs, discover_gguf_models, expand_tilde, resolve_binary,
 };
 use console::style;
-use std::path::Path;
+use std::io::{self, BufRead, IsTerminal, Write};
+use std::path::{Path, PathBuf};
 
 pub(crate) async fn run(
-    command: &LocalCommand,
+    command: Option<&LocalCommand>,
     cli: &Cli,
     config: &mut Config,
     baseline: &mut ConfigBaseline,
@@ -21,12 +22,12 @@ pub(crate) async fn run(
     home: &Path,
 ) -> Result<()> {
     match command {
-        LocalCommand::Status => status(config, home).await,
-        LocalCommand::Start => start(cli, config, home).await,
-        LocalCommand::Stop => stop(home).await,
-        LocalCommand::Logs { lines } => logs(home, *lines),
-        LocalCommand::Models => list_models(home),
-        LocalCommand::Setup(args) => setup(args, config, baseline, config_home, home),
+        None | Some(LocalCommand::Status) => status(config, home).await,
+        Some(LocalCommand::Start) => start(cli, config, home).await,
+        Some(LocalCommand::Stop) => stop(home).await,
+        Some(LocalCommand::Logs { lines }) => logs(home, *lines),
+        Some(LocalCommand::Models) => list_models(home),
+        Some(LocalCommand::Setup(args)) => setup(args, config, baseline, config_home, home),
     }
 }
 
@@ -97,7 +98,7 @@ async fn status(config: &Config, home: &Path) -> Result<()> {
                 .collect();
             if configured.is_empty() {
                 println!(
-                    "No profile has [profiles.<name>.local_server] configured yet. Run `builder local setup --model <path.gguf>`."
+                    "No profile has [profiles.<name>.local_server] configured yet. Run `builder local setup`."
                 );
             } else {
                 println!(
@@ -193,7 +194,7 @@ fn list_models(home: &Path) -> Result<()> {
     let models = discover_gguf_models(&dirs);
     if models.is_empty() {
         println!("No local .gguf models found in standard directories.");
-        println!("Pass an explicit path with `builder local setup --model /path/to/model.gguf`.");
+        println!("Run `builder local setup /path/to/model.gguf` to configure one.");
         return Ok(());
     }
     println!("Discovered local .gguf models:");
@@ -226,7 +227,19 @@ fn setup(
     config_home: &Path,
     home: &Path,
 ) -> Result<()> {
-    let model_path = expand_tilde(&args.model);
+    let interactive = io::stdin().is_terminal() && io::stderr().is_terminal();
+    let (raw_model, auto_mmproj) = match &args.model {
+        Some(path) => (path.clone(), None),
+        None => {
+            ensure!(
+                interactive,
+                "Pass a .gguf model path: `builder local setup /path/to/model.gguf`"
+            );
+            prompt_for_model(home)?
+        }
+    };
+
+    let model_path = expand_tilde(&raw_model);
     let meta = std::fs::metadata(&model_path)
         .with_context(|| format!("Model file not found: {}", model_path.display()))?;
     ensure!(
@@ -236,8 +249,12 @@ fn setup(
     );
     let canonical_model = dunce::canonicalize(&model_path).unwrap_or(model_path);
 
-    let canonical_mmproj = args
+    let chosen_mmproj = args
         .mmproj
+        .clone()
+        .or(auto_mmproj)
+        .or_else(|| find_sibling_mmproj(&canonical_model));
+    let canonical_mmproj = chosen_mmproj
         .as_deref()
         .map(|raw| {
             let expanded = expand_tilde(raw);
@@ -252,15 +269,24 @@ fn setup(
         })
         .transpose()?;
 
-    let explicit_binary = args
+    let mut explicit_binary = args
         .binary
         .as_deref()
         .map(|raw| resolve_binary(Some(raw), Some(home)))
         .transpose()?;
-    let discovered_binary = match &explicit_binary {
+    let mut discovered_binary = match &explicit_binary {
         Some(bin) => Ok(bin.clone()),
         None => resolve_binary(None, Some(home)),
     };
+    if explicit_binary.is_none()
+        && discovered_binary.is_err()
+        && interactive
+        && let Some(entered) = prompt_for_binary()?
+    {
+        let resolved = resolve_binary(Some(&entered), Some(home))?;
+        discovered_binary = Ok(resolved.clone());
+        explicit_binary = Some(resolved);
+    }
 
     let model_alias = args
         .name
@@ -280,13 +306,13 @@ fn setup(
 
     let local_cfg = LocalServerConfig {
         model_path: canonical_model.clone(),
-        mmproj_path: canonical_mmproj,
+        mmproj_path: canonical_mmproj.clone(),
         binary: explicit_binary,
         port: args.port,
         ctx_size: args.ctx_size,
         gpu_layers: args.gpu_layers,
         parallel_slots: args.slots,
-        kv_cache_quant: args.kv_quant,
+        kv_cache_quant: !args.no_kv_quant,
         flash_attention: None,
         startup_timeout_secs: builder_config::DEFAULT_STARTUP_TIMEOUT_SECS,
         extra_args: Vec::new(),
@@ -319,6 +345,9 @@ fn setup(
         "  gguf:   {}",
         ui::safe(&canonical_model.display().to_string())
     );
+    if let Some(mmproj) = &canonical_mmproj {
+        println!("  vision: {}", ui::safe(&mmproj.display().to_string()));
+    }
     match discovered_binary {
         Ok(binary) => println!("  binary: {}", ui::safe(&binary.display().to_string())),
         Err(error) => println!(
@@ -328,11 +357,120 @@ fn setup(
         ),
     }
     println!(
-        "Run `builder --profile {}` (starts automatically) or `builder local start --profile {}`.",
-        ui::safe(&profile_name),
+        "Run `builder --profile {}` (starts automatically) or `builder local start`.",
         ui::safe(&profile_name)
     );
     Ok(())
+}
+
+fn prompt_for_model(home: &Path) -> Result<(PathBuf, Option<PathBuf>)> {
+    let models = discover_gguf_models(&default_model_search_dirs(Some(home)));
+    if !models.is_empty() {
+        eprintln!("Local .gguf models found:");
+        for (idx, model) in models.iter().enumerate() {
+            let gib = model.size_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+            eprintln!(
+                "  {}. {} ({gib:.2} GiB) — {}",
+                idx + 1,
+                ui::safe(&model.name),
+                ui::safe(&model.path.display().to_string())
+            );
+        }
+        let raw = prompt_line("Pick a number [1] or drag/paste a .gguf path: ")?;
+        return parse_model_choice(&raw, &models);
+    }
+    let raw = prompt_line("Path to .gguf model (you can drag the file here): ")?;
+    let path = unquote_dragged_path(&raw);
+    ensure!(!path.is_empty(), "Setup cancelled (no model path entered)");
+    Ok((PathBuf::from(path), None))
+}
+
+fn prompt_for_binary() -> Result<Option<PathBuf>> {
+    eprintln!(
+        "{} `llama-server` was not found on PATH (you can install it with `brew install llama.cpp`).",
+        style("!").yellow()
+    );
+    let raw = prompt_line("Path to existing llama-server binary (or Enter to install it later): ")?;
+    let cleaned = unquote_dragged_path(&raw);
+    if cleaned.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(PathBuf::from(cleaned)))
+    }
+}
+
+fn prompt_line(prompt: &str) -> Result<String> {
+    let mut err = io::stderr().lock();
+    write!(err, "{prompt}")?;
+    err.flush()?;
+    let mut line = String::new();
+    io::stdin().lock().read_line(&mut line)?;
+    Ok(line)
+}
+
+fn parse_model_choice(raw: &str, models: &[DiscoveredModel]) -> Result<(PathBuf, Option<PathBuf>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        let first = models
+            .first()
+            .context("No discovered models available; pass a .gguf path")?;
+        return Ok((first.path.clone(), first.mmproj_path.clone()));
+    }
+    if let Ok(index) = trimmed.parse::<usize>() {
+        ensure!(
+            (1..=models.len()).contains(&index),
+            "Selection {index} is out of range (1..={})",
+            models.len()
+        );
+        let picked = &models[index - 1];
+        return Ok((picked.path.clone(), picked.mmproj_path.clone()));
+    }
+    let path = unquote_dragged_path(trimmed);
+    ensure!(!path.is_empty(), "Model path cannot be empty");
+    Ok((PathBuf::from(path), None))
+}
+
+/// Strip surrounding quotes and macOS Terminal backslash-escaped spaces from
+/// paths dragged and dropped into a terminal prompt.
+fn unquote_dragged_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('\'') && trimmed.ends_with('\''))
+            || (trimmed.starts_with('"') && trimmed.ends_with('"')))
+    {
+        return trimmed[1..trimmed.len() - 1].to_owned();
+    }
+    #[cfg(unix)]
+    {
+        trimmed.replace("\\ ", " ")
+    }
+    #[cfg(not(unix))]
+    {
+        trimmed.to_owned()
+    }
+}
+
+fn find_sibling_mmproj(model_path: &Path) -> Option<PathBuf> {
+    let parent = model_path.parent()?;
+    let mut matches = Vec::new();
+    for entry in std::fs::read_dir(parent).ok()?.flatten() {
+        let path = entry.path();
+        if path == model_path || !path.is_file() {
+            continue;
+        }
+        let is_gguf = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+        let is_mmproj = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.to_ascii_lowercase().contains("mmproj"));
+        if is_gguf && is_mmproj {
+            matches.push(path);
+        }
+    }
+    (matches.len() == 1).then(|| matches.remove(0))
 }
 
 fn select_managed_profile<'a>(
@@ -347,7 +485,7 @@ fn select_managed_profile<'a>(
         let local = profile.local_server.as_ref().with_context(|| {
             format!(
                 "Profile '{name}' does not have [profiles.{name}.local_server] configured. \
-                 Run `builder local setup --profile {name} --model <path.gguf>`."
+                 Run `builder local setup --profile {name}`."
             )
         })?;
         return Ok((key.as_str(), profile, local));
@@ -367,14 +505,13 @@ fn select_managed_profile<'a>(
     }
     bail!(
         "No profile has [profiles.<name>.local_server] configured. \
-         Run `builder local setup --model <path.gguf>` first."
+         Run `builder local setup` first."
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     #[test]
     fn select_managed_profile_prefers_explicit_then_default_then_first_managed() {
@@ -396,5 +533,53 @@ mod tests {
         assert_eq!(name, "local-gguf");
 
         assert!(select_managed_profile(Some("local"), &config).is_err());
+    }
+
+    #[test]
+    fn parse_model_choice_accepts_default_index_and_dragged_paths() {
+        let models = vec![
+            DiscoveredModel {
+                path: PathBuf::from("/models/a.gguf"),
+                name: "a".into(),
+                size_bytes: 1024,
+                mmproj_path: Some(PathBuf::from("/models/mmproj.gguf")),
+            },
+            DiscoveredModel {
+                path: PathBuf::from("/models/b.gguf"),
+                name: "b".into(),
+                size_bytes: 2048,
+                mmproj_path: None,
+            },
+        ];
+
+        assert_eq!(
+            parse_model_choice("", &models).unwrap(),
+            (
+                PathBuf::from("/models/a.gguf"),
+                Some(PathBuf::from("/models/mmproj.gguf"))
+            )
+        );
+        assert_eq!(
+            parse_model_choice("2", &models).unwrap(),
+            (PathBuf::from("/models/b.gguf"), None)
+        );
+        assert!(parse_model_choice("3", &models).is_err());
+        assert_eq!(
+            parse_model_choice("'/custom/path/my model.gguf'", &models).unwrap(),
+            (PathBuf::from("/custom/path/my model.gguf"), None)
+        );
+    }
+
+    #[test]
+    fn unquote_dragged_path_handles_quotes_and_escaped_spaces() {
+        assert_eq!(
+            unquote_dragged_path("  '/Users/me/My Models/qwen.gguf'  "),
+            "/Users/me/My Models/qwen.gguf"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            unquote_dragged_path("/Users/me/My\\ Models/qwen.gguf"),
+            "/Users/me/My Models/qwen.gguf"
+        );
     }
 }

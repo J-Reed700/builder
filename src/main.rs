@@ -119,7 +119,7 @@ async fn app(cli: Cli) -> Result<()> {
         }
         Some(Command::Local { command }) => {
             return commands::local::run(
-                command,
+                command.as_ref(),
                 &cli,
                 &mut config,
                 &mut baseline,

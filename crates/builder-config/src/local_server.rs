@@ -46,8 +46,12 @@ const RESERVED_LONG_FLAGS: &[&str] = &[
 
 const RESERVED_SHORT_FLAGS: &[&str] = &["-m"];
 
-fn is_false(value: &bool) -> bool {
-    !*value
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 fn default_startup_timeout_secs() -> u64 {
@@ -82,8 +86,9 @@ pub struct LocalServerConfig {
     /// (`-kvu`) is enabled automatically so `--ctx-size` is shared cleanly.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parallel_slots: Option<u16>,
-    /// Quantize the KV cache (`-ctk q8_0 -ctv q8_0`) to reduce memory pressure.
-    #[serde(default, skip_serializing_if = "is_false")]
+    /// Quantize the KV cache (`-ctk q8_0 -ctv q8_0`) to halve KV memory usage.
+    /// Defaults to `true`; set `false` for f16 KV cache.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub kv_cache_quant: bool,
     /// Explicit flash-attention switch (`-fa on` / `-fa off`); `None` uses the
     /// server default.
@@ -107,7 +112,7 @@ impl Default for LocalServerConfig {
             ctx_size: None,
             gpu_layers: None,
             parallel_slots: None,
-            kv_cache_quant: false,
+            kv_cache_quant: true,
             flash_attention: None,
             startup_timeout_secs: DEFAULT_STARTUP_TIMEOUT_SECS,
             extra_args: Vec::new(),
@@ -338,7 +343,7 @@ mod tests {
             local_server: Some(sample_local()),
             ..Profile::default()
         };
-        profile.local_server.as_mut().unwrap().kv_cache_quant = true;
+        profile.local_server.as_mut().unwrap().kv_cache_quant = false;
         let encoded = toml::to_string_pretty(&profile).unwrap();
         let decoded: Profile = toml::from_str(&encoded).unwrap();
         assert_eq!(decoded.local_server, profile.local_server);

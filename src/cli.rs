@@ -170,13 +170,13 @@ pub enum Command {
     /// Manage Builder's shared local llama-server daemon and local GGUF profiles.
     Local {
         #[command(subcommand)]
-        command: LocalCommand,
+        command: Option<LocalCommand>,
     },
 }
 
 #[derive(Subcommand)]
 pub enum LocalCommand {
-    /// Show whether the managed local llama-server daemon is running.
+    /// Show whether the managed local llama-server daemon is running (default).
     Status,
     /// Start (or reuse) the managed local llama-server daemon for a profile.
     Start,
@@ -195,9 +195,9 @@ pub enum LocalCommand {
 
 #[derive(clap::Args)]
 pub struct LocalSetupArgs {
-    /// Path to the .gguf model file.
-    #[arg(long, value_name = "PATH")]
-    pub model: PathBuf,
+    /// Path to a .gguf model file (omit for an interactive picker).
+    #[arg(value_name = "MODEL_GGUF")]
+    pub model: Option<PathBuf>,
     /// Model alias exposed by llama-server (defaults to the .gguf file stem).
     #[arg(long)]
     pub name: Option<String>,
@@ -219,9 +219,9 @@ pub struct LocalSetupArgs {
     /// Parallel slots (-np; values > 1 enable unified KV).
     #[arg(long)]
     pub slots: Option<u16>,
-    /// Quantize KV cache to q8_0 (-ctk q8_0 -ctv q8_0).
+    /// Keep f16 KV cache instead of default q8_0 quantization.
     #[arg(long)]
-    pub kv_quant: bool,
+    pub no_kv_quant: bool,
     /// Fixed loopback port on 127.0.0.1 (omit for an ephemeral free port).
     #[arg(long)]
     pub port: Option<u16>,
