@@ -423,7 +423,9 @@ fn decayed_confidence(memory: &Memory, age_days: i64, half_life_days: f32) -> f3
 }
 
 /// The survivor with the verified `duplicate`'s higher confidence and extra
-/// evidence merged in, or `None` if the survivor would not change. Every event
+/// evidence merged in, or `None` if the survivor would not change. A survivor
+/// that states no confidence has the one its evidence implies, which a lower
+/// one never replaces: two notes that agree make neither less certain. Every event
 /// the merged evidence cites is active, and the survivor's own are: it is the
 /// better or equal note, so it is verified or the duplicate lends nothing. A
 /// store error is returned, stopping the pass.
@@ -435,7 +437,7 @@ fn absorb(
     let mut merged = survivor.clone();
     let mut changed = false;
     if let Some(other) = duplicate.confidence
-        && merged.confidence.is_none_or(|c| other > c)
+        && other > survivor.base_confidence()
     {
         merged.confidence = Some(other);
         changed = true;
@@ -1128,7 +1130,7 @@ mod tests {
     }
 
     #[test]
-    fn post_absorb_confidence_governs_capacity_eviction() {
+    fn a_less_certain_duplicate_does_not_cost_the_survivor_its_place() {
         let mut fx = Fixture::new();
         fx.write("a.rs", "pub fn a() {}\n");
         fx.write("b.rs", "pub fn b() {}\n");
@@ -1137,10 +1139,9 @@ mod tests {
             fx.read_evidence("a.rs", "ra2"),
             fx.read_evidence("b.rs", "rb"),
         );
-        // `alpha` starts with implicit FileRead base confidence (0.75), while
-        // its verified duplicate carries explicit confidence 0.50. After Pass 1
-        // absorbs the duplicate, `alpha`'s stored confidence becomes 0.50,
-        // which is lower than `beta`'s 0.65. Pass 3 must evict `alpha`, not `beta`.
+        // `alpha` states no confidence, so it has the 0.75 its file evidence
+        // implies. Its verified duplicate states 0.50, which must not replace
+        // that: `alpha` still outranks `beta`, and pass 3 evicts `beta`.
         fx.note(
             "alpha",
             "a.rs registers the primary startup pipeline handler for requests",
@@ -1171,6 +1172,10 @@ mod tests {
             consolidate_memories_at(&mut fx.store, &fx.workspace, Utc::now(), &policy).unwrap();
         assert_eq!(report.merged_duplicates, 1, "{report:?}");
         assert_eq!(report.pruned_capacity, 1, "{report:?}");
-        assert_eq!(fx.keys(), ["beta"]);
+        assert_eq!(fx.keys(), ["alpha"]);
+        let survivor = fx.store.memory_list(&fx.scope).unwrap().remove(0);
+        assert_eq!(survivor.evidence.len(), 2);
+        assert_eq!(survivor.confidence, None);
+        assert_eq!(survivor.base_confidence(), 0.75);
     }
 }
