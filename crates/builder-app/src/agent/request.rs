@@ -609,6 +609,7 @@ impl<P: Provider> Agent<P> {
 
         let unmasked_messages = self.load_and_mask_history(store, &mut messages, emit)?;
 
+        let mut said = Vec::new();
         let mut block = self
             .assemble_runtime_block(
                 store,
@@ -626,7 +627,12 @@ impl<P: Provider> Agent<P> {
                     plan_mode,
                     reported_warnings,
                 },
-                emit,
+                &mut |event| {
+                    if let AgentEvent::MemoryNotice(notice) = &event {
+                        said.push(notice.clone());
+                    }
+                    emit(event);
+                },
             )
             .await?;
         let mut block_tokens = block.estimate_tokens();
@@ -672,7 +678,14 @@ impl<P: Provider> Agent<P> {
                         plan_mode,
                         reported_warnings,
                     },
-                    emit,
+                    // A lookup that fails again for this same request was
+                    // reported the first time.
+                    &mut |event| {
+                        if !matches!(&event, AgentEvent::MemoryNotice(notice) if said.contains(notice))
+                        {
+                            emit(event);
+                        }
+                    },
                 )
                 .await?;
             block_tokens = block.estimate_tokens();
