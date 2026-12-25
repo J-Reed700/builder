@@ -12,7 +12,7 @@ pub mod todo;
 use builder_tools::Action;
 use console::style;
 pub use help::{HelpRequest, command_detail, find_for_help, help, parse_help_request};
-pub use renderer::Renderer;
+pub use renderer::{Renderer, compaction_notice, summary_stage};
 use std::io::{self, IsTerminal, Write};
 
 pub fn safe(text: &str) -> String {

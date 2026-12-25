@@ -170,7 +170,7 @@ pub fn evaluate_idle_extraction_guard(
             reason: format!("multi-slot server ({slots} slots); idle LLM extraction permitted"),
         },
         None => IdleExtractionDecision::Allow {
-            reason: "server advertised no slot limit or llama-gate constraint".into(),
+            reason: "server advertised no slot limit".into(),
         },
     }
 }

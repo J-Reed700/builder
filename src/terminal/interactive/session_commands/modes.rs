@@ -258,7 +258,7 @@ pub(in crate::interactive) async fn handle_escalate_command(
         return Ok(());
     };
     println!(
-        "\n  Escalated to reviewer: {} · {} ({}) · conversation preserved\n",
+        "\n  Escalated to reviewer: {} · {} ({}) · conversation preserved\n  It stays on the reviewer until you move it; /plan execute goes to the implementer.\n",
         ui::safe(&state.profile_name),
         ui::safe(&agent.profile.model),
         switch_kind(transition.same_endpoint),

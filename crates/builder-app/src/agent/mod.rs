@@ -133,6 +133,8 @@ macro_rules! plan_mode_refusal_prefix {
 }
 /// Prefix shared by plan-mode mechanical tool refusals.
 pub const PLAN_MODE_REFUSAL_PREFIX: &str = plan_mode_refusal_prefix!();
+/// How the result of every call Builder answered without running it starts.
+const REFUSAL_PREFIX: &str = "NOT RUN: ";
 /// Tool refusal returned when a model attempts a write or shell call during `/plan` mode.
 pub const PLAN_MODE_REFUSAL: &str = concat!(
     plan_mode_refusal_prefix!(),
@@ -144,19 +146,16 @@ pub const PLAN_MODE_REFUSAL: &str = concat!(
 /// with ([`HANDOFF_MARK`]) mark the request durably, so routing reads it from
 /// the journal.
 pub const IMPLEMENTATION_HANDOFF_REFUSAL: &str = "NOT RUN: a file change starts the implementation phase, which runs on the implementer model. Nothing was written. Implementer: make this change now, from the plan above.";
-/// The same for a file change the reviewer asked for in a review the user
-/// requested with `/escalate`: the change is rework, the implementer's.
-pub const REVIEW_HANDOFF_REFUSAL: &str = "NOT RUN: a file change starts the implementation phase, which runs on the implementer model. Nothing was written. Implementer: make this change now, from the review above.";
 /// What every refusal that hands a file change to the implementer starts
-/// with, a journal written before reviews handed changes over included.
+/// with. Journals from when a requested review also handed its changes over
+/// hold one that differs only after these words.
 const HANDOFF_MARK: &str = "NOT RUN: a file change starts the implementation phase, which runs on the implementer model. Nothing was written.";
 /// What a write or a command requested after such a file change, in the same
 /// batch, is told: it may have counted on the change, which did not happen.
 pub const IMPLEMENTATION_HANDOFF_FOLLOWUP: &str = "NOT RUN: an earlier call in this batch hands the work to the implementer model, and this one came after it. Implementer: run it after making that change, if it is still needed.";
 
 /// Whether a tool result is the refusal of a file change that was handed to
-/// the implementer ([`IMPLEMENTATION_HANDOFF_REFUSAL`],
-/// [`REVIEW_HANDOFF_REFUSAL`]).
+/// the implementer ([`IMPLEMENTATION_HANDOFF_REFUSAL`]).
 pub(crate) fn hands_change_off(result: &str) -> bool {
     result.starts_with(HANDOFF_MARK)
 }

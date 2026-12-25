@@ -148,15 +148,15 @@ const PRESETS: &[ProviderPreset] = &[
         description: "Local or LAN vLLM inference server",
     },
     ProviderPreset {
-        id: "llama-gate",
-        aliases: &["llamacpp", "llama.cpp", "llama_gate"],
-        display_name: "llama-gate / llama.cpp",
+        id: "llama-cpp",
+        aliases: &["llamacpp", "llama.cpp", "llama_cpp"],
+        display_name: "llama.cpp (Local)",
         api: Api::OpenAi,
         base_url: "http://127.0.0.1:8080/v1",
         model: "default",
         context_tokens: None,
         max_output_tokens: 16_384,
-        description: "Local llama-gate / llama.cpp server",
+        description: "Local llama.cpp server (llama-server)",
     },
     ProviderPreset {
         id: "lmstudio",
@@ -176,9 +176,18 @@ pub fn all_presets() -> &'static [ProviderPreset] {
     PRESETS
 }
 
-/// The preset named `name`, by id or alias, ignoring case and outer spaces.
+/// Names presets used to have, with their ids now. [`find_preset`] still takes
+/// them, so a script or a habit keeps working; no list or help shows them.
+const FORMER_NAMES: &[(&str, &str)] = &[("llama-gate", "llama-cpp"), ("llama_gate", "llama-cpp")];
+
+/// The preset named `name`, by id, alias or former name, ignoring case and
+/// outer spaces.
 pub fn find_preset(name: &str) -> Option<&'static ProviderPreset> {
     let name = name.trim();
+    let name = FORMER_NAMES
+        .iter()
+        .find(|(former, _)| former.eq_ignore_ascii_case(name))
+        .map_or(name, |(_, id)| id);
     PRESETS.iter().find(|preset| {
         [preset.id]
             .into_iter()
@@ -297,6 +306,10 @@ mod tests {
         }
         assert_eq!(find_preset("Claude").unwrap().api, Api::Anthropic);
         assert!(find_preset("nonsense").is_none());
+        for (former, id) in FORMER_NAMES {
+            assert_eq!(find_preset(former).map(|p| p.id), Some(*id), "{former}");
+            assert!(all_presets().iter().all(|p| !p.aliases.contains(former)));
+        }
     }
 
     #[test]
@@ -318,7 +331,7 @@ mod tests {
             .filter(|p| p.is_local())
             .map(|p| p.id)
             .collect();
-        assert_eq!(local, ["ollama", "vllm", "llama-gate", "lmstudio"]);
+        assert_eq!(local, ["ollama", "vllm", "llama-cpp", "lmstudio"]);
     }
 
     #[test]
@@ -333,7 +346,7 @@ mod tests {
             ("xai", &["XAI_API_KEY"]),
             ("ollama", &[]),
             ("vllm", &[]),
-            ("llama-gate", &[]),
+            ("llama-cpp", &[]),
             ("lmstudio", &[]),
         ] {
             let preset = find_preset(id).unwrap();
