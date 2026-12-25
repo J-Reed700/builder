@@ -68,158 +68,154 @@ pub(in crate::interactive) struct AutoExecutePlan {
 const PLAN_USAGE: &str =
     "Usage: /plan [on|off|execute [--auto [--max-cycles N] [instructions]]|status]";
 
-/// Handle `/plan [on|off|execute [--auto [--max-cycles N] [instructions]]|status]`:
-/// interactive planning mode with mechanical write/execute blocking, seamless
-/// macro-phase handoff, and opt-in automated Implement <-> Review execution.
-pub(in crate::interactive) async fn handle_plan_command(
-    arg_str: &str,
-    agent: &mut Agent<Endpoint>,
-    store: &mut Store,
-    state: &mut session::Session,
-) -> Result<Option<AutoExecutePlan>> {
-    let args = split_args(arg_str)?;
-    let was_enabled = state.router.plan_mode();
-    let toggled = args.is_empty();
-    let (next_enabled, auto_opts) = match args.first().map(|s| s.to_ascii_lowercase()).as_deref() {
-        None => (!was_enabled, None),
+#[derive(Debug, PartialEq, Eq)]
+struct AutoExecuteArgs {
+    max_cycles: Option<u8>,
+    instructions: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PlanCommand {
+    Toggle,
+    On,
+    Off,
+    Status,
+    Execute(Option<AutoExecuteArgs>),
+}
+
+fn parse_plan_command(args: &[String]) -> Result<PlanCommand> {
+    match args.first().map(|s| s.to_ascii_lowercase()).as_deref() {
+        None => Ok(PlanCommand::Toggle),
         Some("on") => {
             ensure!(args.len() == 1, "{PLAN_USAGE}");
-            (true, None)
+            Ok(PlanCommand::On)
         }
         Some("off") => {
             ensure!(args.len() == 1, "{PLAN_USAGE}");
-            (false, None)
-        }
-        Some("execute") => {
-            let rest = &args[1..];
-            if rest.is_empty() {
-                (false, None)
-            } else {
-                let mut auto = false;
-                let mut max_cycles: Option<u8> = None;
-                let mut instructions: Vec<String> = Vec::new();
-                let mut i = 0;
-                while i < rest.len() {
-                    match rest[i].as_str() {
-                        "--auto" => {
-                            auto = true;
-                            i += 1;
-                        }
-                        "--max-cycles" => {
-                            let raw = rest.get(i + 1).ok_or_else(|| {
-                                anyhow::anyhow!("--max-cycles requires a value (1..={MAX_REVIEW_CYCLES_LIMIT}). {PLAN_USAGE}")
-                            })?;
-                            let parsed: u8 = raw.parse().map_err(|_| {
-                                anyhow::anyhow!(
-                                    "Invalid --max-cycles value '{raw}'; expected 1..={MAX_REVIEW_CYCLES_LIMIT}."
-                                )
-                            })?;
-                            ensure!(
-                                (1..=MAX_REVIEW_CYCLES_LIMIT).contains(&parsed),
-                                "--max-cycles must be between 1 and {MAX_REVIEW_CYCLES_LIMIT}."
-                            );
-                            max_cycles = Some(parsed);
-                            i += 2;
-                        }
-                        other if other.starts_with("--max-cycles=") => {
-                            let raw = &other["--max-cycles=".len()..];
-                            let parsed: u8 = raw.parse().map_err(|_| {
-                                anyhow::anyhow!(
-                                    "Invalid --max-cycles value '{raw}'; expected 1..={MAX_REVIEW_CYCLES_LIMIT}."
-                                )
-                            })?;
-                            ensure!(
-                                (1..=MAX_REVIEW_CYCLES_LIMIT).contains(&parsed),
-                                "--max-cycles must be between 1 and {MAX_REVIEW_CYCLES_LIMIT}."
-                            );
-                            max_cycles = Some(parsed);
-                            i += 1;
-                        }
-                        other if other.starts_with('-') => {
-                            bail!("Unknown /plan execute option '{other}'. {PLAN_USAGE}");
-                        }
-                        word => {
-                            instructions.push(word.to_owned());
-                            i += 1;
-                        }
-                    }
-                }
-                ensure!(
-                    auto,
-                    "Extra arguments on `/plan execute` require `--auto`. {PLAN_USAGE}"
-                );
-                (false, Some((max_cycles, instructions.join(" "))))
-            }
+            Ok(PlanCommand::Off)
         }
         Some("status") => {
             ensure!(args.len() == 1, "{PLAN_USAGE}");
-            println!(
-                "Plan mode is {} (active: {} · {}).",
-                if state.router.plan_mode() {
-                    "ON"
-                } else {
-                    "OFF"
-                },
-                ui::safe(&state.profile_name),
-                ui::safe(&agent.profile.model),
-            );
-            return Ok(None);
+            Ok(PlanCommand::Status)
         }
-        Some(other) => {
-            bail!("Unknown /plan argument '{other}'. {PLAN_USAGE}")
-        }
-    };
+        Some("execute") => Ok(PlanCommand::Execute(parse_execute_args(&args[1..])?)),
+        Some(other) => bail!("Unknown /plan argument '{other}'. {PLAN_USAGE}"),
+    }
+}
 
-    state.refresh_config_from_disk();
-    let execute = args
-        .first()
-        .is_some_and(|arg| arg.eq_ignore_ascii_case("execute"));
-    let proposal = if execute {
-        state.router.propose_execution()?
-    } else {
-        state.router.propose_plan_mode(next_enabled)?
-    };
-    if let Some(transition) = proposal.transition() {
+fn parse_execute_args(rest: &[String]) -> Result<Option<AutoExecuteArgs>> {
+    if rest.is_empty() {
+        return Ok(None);
+    }
+    let mut auto = false;
+    let mut max_cycles: Option<u8> = None;
+    let mut instructions: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--auto" => {
+                auto = true;
+                i += 1;
+            }
+            "--max-cycles" => {
+                let raw = rest.get(i + 1).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "--max-cycles requires a value (1..={MAX_REVIEW_CYCLES_LIMIT}). {PLAN_USAGE}"
+                    )
+                })?;
+                max_cycles = Some(parse_max_cycles(raw)?);
+                i += 2;
+            }
+            other if other.starts_with("--max-cycles=") => {
+                let raw = &other["--max-cycles=".len()..];
+                max_cycles = Some(parse_max_cycles(raw)?);
+                i += 1;
+            }
+            other if other.starts_with('-') => {
+                bail!("Unknown /plan execute option '{other}'. {PLAN_USAGE}");
+            }
+            word => {
+                instructions.push(word.to_owned());
+                i += 1;
+            }
+        }
+    }
+    ensure!(
+        auto,
+        "Extra arguments on `/plan execute` require `--auto`. {PLAN_USAGE}"
+    );
+    Ok(Some(AutoExecuteArgs {
+        max_cycles,
+        instructions: instructions.join(" "),
+    }))
+}
+
+fn parse_max_cycles(raw: &str) -> Result<u8> {
+    let parsed: u8 = raw.parse().map_err(|_| {
+        anyhow::anyhow!(
+            "Invalid --max-cycles value '{raw}'; expected 1..={MAX_REVIEW_CYCLES_LIMIT}."
+        )
+    })?;
+    ensure!(
+        (1..=MAX_REVIEW_CYCLES_LIMIT).contains(&parsed),
+        "--max-cycles must be between 1 and {MAX_REVIEW_CYCLES_LIMIT}."
+    );
+    Ok(parsed)
+}
+
+fn print_plan_status(agent: &Agent<Endpoint>, state: &session::Session) {
+    println!(
+        "Plan mode is {} (active: {} · {}).",
+        if state.router.plan_mode() {
+            "ON"
+        } else {
+            "OFF"
+        },
+        ui::safe(&state.profile_name),
+        ui::safe(&agent.profile.model),
+    );
+}
+
+fn build_auto_execute_plan(
+    agent: &Agent<Endpoint>,
+    state: &session::Session,
+    opts: AutoExecuteArgs,
+) -> AutoExecutePlan {
+    let max_cycles = opts
+        .max_cycles
+        .unwrap_or(state.router.routing().max_review_cycles);
+    let reviewer_target = state.router.routing().reviewer.as_ref();
+    let has_reviewer = reviewer_target.is_some();
+    if let Some(reviewer) = reviewer_target {
         println!(
-            "\n  {}\n",
-            plan_transition_notice(was_enabled, next_enabled, toggled, transition)
+            "\n  Auto-executing plan: {} · {} → reviewer {}, max {max_cycles} cycle{}.\n",
+            ui::safe(&state.profile_name),
+            ui::safe(&agent.profile.model),
+            ui::safe(&reviewer.to_string()),
+            if max_cycles == 1 { "" } else { "s" },
+        );
+    } else {
+        println!(
+            "\n  Auto-executing plan: {} · {} (no reviewer configured).\n",
+            ui::safe(&state.profile_name),
+            ui::safe(&agent.profile.model),
         );
     }
-    carry_out(agent, store, state, proposal).await?;
-
-    if let Some((override_cycles, extra)) = auto_opts {
-        let max_cycles = override_cycles.unwrap_or(state.router.routing().max_review_cycles);
-        let reviewer_target = state.router.routing().reviewer.as_ref();
-        let has_reviewer = reviewer_target.is_some();
-        if let Some(reviewer) = reviewer_target {
-            println!(
-                "\n  Auto-executing plan: {} · {} → reviewer {}, max {max_cycles} cycle{}.\n",
-                ui::safe(&state.profile_name),
-                ui::safe(&agent.profile.model),
-                ui::safe(&reviewer.to_string()),
-                if max_cycles == 1 { "" } else { "s" },
-            );
-        } else {
-            println!(
-                "\n  Auto-executing plan: {} · {} (no reviewer configured).\n",
-                ui::safe(&state.profile_name),
-                ui::safe(&agent.profile.model),
-            );
-        }
-        let prompt = if extra.trim().is_empty() {
-            "Execute the approved plan cleanly and verify your changes.".to_owned()
-        } else {
-            format!(
-                "Execute the approved plan cleanly and verify your changes.\n\nAdditional instructions: {}",
-                extra.trim()
-            )
-        };
-        return Ok(Some(AutoExecutePlan {
-            prompt,
-            workflow: AutomatedPlanWorkflow::new(max_cycles, has_reviewer),
-        }));
+    let prompt = if opts.instructions.trim().is_empty() {
+        "Execute the approved plan cleanly and verify your changes.".to_owned()
+    } else {
+        format!(
+            "Execute the approved plan cleanly and verify your changes.\n\nAdditional instructions: {}",
+            opts.instructions.trim()
+        )
+    };
+    AutoExecutePlan {
+        prompt,
+        workflow: AutomatedPlanWorkflow::new(max_cycles, has_reviewer),
     }
+}
 
+fn print_plan_mode_banner(agent: &Agent<Endpoint>, state: &session::Session) {
     if state.router.plan_mode() {
         println!(
             "\n  Plan mode ON — read-only until /plan off ({} · {}).\n",
@@ -233,6 +229,52 @@ pub(in crate::interactive) async fn handle_plan_command(
             ui::safe(&agent.profile.model),
         );
     }
+}
+
+/// Handle `/plan [on|off|execute [--auto [--max-cycles N] [instructions]]|status]`:
+/// interactive planning mode with mechanical write/execute blocking, seamless
+/// macro-phase handoff, and opt-in automated Implement <-> Review execution.
+pub(in crate::interactive) async fn handle_plan_command(
+    arg_str: &str,
+    agent: &mut Agent<Endpoint>,
+    store: &mut Store,
+    state: &mut session::Session,
+) -> Result<Option<AutoExecutePlan>> {
+    let args = split_args(arg_str)?;
+    let command = parse_plan_command(&args)?;
+    if matches!(command, PlanCommand::Status) {
+        print_plan_status(agent, state);
+        return Ok(None);
+    }
+
+    let was_enabled = state.router.plan_mode();
+    let toggled = matches!(command, PlanCommand::Toggle);
+    let (next_enabled, execute, auto_opts) = match command {
+        PlanCommand::Toggle => (!was_enabled, false, None),
+        PlanCommand::On => (true, false, None),
+        PlanCommand::Off => (false, false, None),
+        PlanCommand::Execute(opts) => (false, true, opts),
+        PlanCommand::Status => unreachable!("handled above"),
+    };
+
+    state.refresh_config_from_disk();
+    let proposal = if execute {
+        state.router.propose_execution()?
+    } else {
+        state.router.propose_plan_mode(next_enabled)?
+    };
+    if let Some(transition) = proposal.transition() {
+        println!(
+            "\n  {}\n",
+            plan_transition_notice(was_enabled, next_enabled, toggled, transition)
+        );
+    }
+    carry_out(agent, store, state, proposal).await?;
+
+    if let Some(opts) = auto_opts {
+        return Ok(Some(build_auto_execute_plan(agent, state, opts)));
+    }
+    print_plan_mode_banner(agent, state);
     Ok(None)
 }
 
@@ -365,5 +407,45 @@ impl ApplyTransition for GateProgress {
                 None => bail!("{}", cancelled_gate_message(transition, plan_mode_before)),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(input: &str) -> Result<PlanCommand> {
+        parse_plan_command(&split_args(input)?)
+    }
+
+    #[test]
+    fn plan_command_parser_handles_subcommands_flags_and_errors() {
+        assert_eq!(parse("").unwrap(), PlanCommand::Toggle);
+        assert_eq!(parse("ON").unwrap(), PlanCommand::On);
+        assert_eq!(parse("Off").unwrap(), PlanCommand::Off);
+        assert_eq!(parse("STATUS").unwrap(), PlanCommand::Status);
+        assert_eq!(parse("execute").unwrap(), PlanCommand::Execute(None));
+        assert_eq!(
+            parse("EXECUTE --auto --max-cycles 2 run tests").unwrap(),
+            PlanCommand::Execute(Some(AutoExecuteArgs {
+                max_cycles: Some(2),
+                instructions: "run tests".into(),
+            }))
+        );
+        assert_eq!(
+            parse("execute --auto --max-cycles=3").unwrap(),
+            PlanCommand::Execute(Some(AutoExecuteArgs {
+                max_cycles: Some(3),
+                instructions: String::new(),
+            }))
+        );
+        assert!(parse("on extra").is_err());
+        assert!(parse("off extra").is_err());
+        assert!(parse("status extra").is_err());
+        assert!(parse("execute run tests").is_err());
+        assert!(parse("execute --auto --unknown").is_err());
+        assert!(parse("execute --auto --max-cycles 0").is_err());
+        assert!(parse("execute --auto --max-cycles").is_err());
+        assert!(parse("bogus").is_err());
     }
 }
