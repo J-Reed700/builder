@@ -102,6 +102,7 @@ fn finish(
             profiles,
             aliases: Default::default(),
             favorites: Default::default(),
+            review_panel: Default::default(),
         },
         warnings,
     })

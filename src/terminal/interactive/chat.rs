@@ -435,6 +435,7 @@ impl<'a> Chat<'a> {
             _ if let Some(args) = arguments(line, "/review") => reported(
                 review::handle_review_command(
                     args,
+                    self.plain,
                     self.agent,
                     self.store,
                     &mut self.state,

@@ -7,6 +7,8 @@ import { app, workspaceQuery } from '../core/state.js';
 let browsePath = '', browseVersion = 0, fileVersion = 0;
 export async function browse(path) {
   const version = ++browseVersion;
+  // Until the listing arrives, the button would still pick the folder before it.
+  $('folder-use').disabled = true;
   try {
     const listing = await api('folders?path=' + encodeURIComponent(path));
     if (version !== browseVersion) return;
@@ -18,11 +20,12 @@ export async function browse(path) {
     $('folder-list').replaceChildren(...buttons);
     if (!$('folder-dialog').open) $('folder-dialog').showModal();
   } catch (e) { if (version !== browseVersion) return; error(e.message); if (!$('folder-dialog').open) app.newFolder = ''; }
+  $('folder-use').disabled = false;
 }
 $('folder').onclick = () => browse(app.newFolder);
 $('folder-cancel').onclick = () => { browseVersion++; $('folder-dialog').close(); };
 $('folder-dialog').oncancel = () => { browseVersion++; };
-$('folder-use').onclick = () => { browseVersion++; app.newFolder = browsePath; $('folder-dialog').close(); controls(); $('prompt').focus(); };
+$('folder-use').onclick = () => { app.newFolder = browsePath; $('folder-dialog').close(); controls(); $('prompt').focus(); };
 export function renderAttachments() {
   $('attachments').hidden = !app.attachments.length;
   $('attachments').replaceChildren(...app.attachments.map(path => {

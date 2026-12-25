@@ -360,6 +360,27 @@ impl Session {
         self.save_record(store, &agent.session)
             .context("Session overrides could not be saved")
     }
+
+    /// Save the user's default multi-model `/review --panel` selection
+    /// (`profile/model` entries) to `config.toml`.
+    pub fn save_review_panel(&mut self, entries: Vec<String>) -> Result<Option<String>> {
+        let mut deduped = Vec::new();
+        for entry in entries {
+            let trimmed = entry.trim().to_owned();
+            if !trimmed.is_empty()
+                && !deduped
+                    .iter()
+                    .any(|existing: &String| existing.eq_ignore_ascii_case(&trimmed))
+            {
+                deduped.push(trimmed);
+            }
+        }
+        let ((), warning) = self.config.update(&self.config_home, None, |latest| {
+            latest.review_panel = deduped.clone();
+            Ok(())
+        })?;
+        Ok(warning)
+    }
 }
 
 /// Insert or remove `[profiles.<name>.models."<model>"]` on `profile`,

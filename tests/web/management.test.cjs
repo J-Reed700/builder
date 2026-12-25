@@ -178,6 +178,16 @@ test('folder browsing navigates up and down, handles empty folders, and scopes n
   expect(app.posts()[0].body.workspace).toBe('src');
 });
 
+test('a folder can be used only once its listing has arrived', async () => {
+  await ready(); await app.click('new'); await app.click('folder');
+  const pending = deferred(); app.override(c => c.path === '/api/folders', () => pending.promise);
+  app.get('folder-list').querySelector('button').click(); await app.flush();
+  expect(app.get('folder-use').disabled).toBe(true);
+  pending.resolve(response({ path: 'src', parent: '', folders: [] })); await app.flush();
+  expect(app.get('folder-use').disabled).toBe(false);
+  await app.click('folder-use'); expect(app.get('folder').textContent).toBe('src');
+});
+
 test('stale folder responses cannot overwrite more recent navigation', async () => {
   await ready(); await app.click('new'); await app.click('folder');
   const pending = deferred();
@@ -190,12 +200,13 @@ test('stale folder responses cannot overwrite more recent navigation', async () 
   app.override(c => c.path === '/api/folders' && c.query.get('path') === 'docs/nested', () => { throw new Error('Cannot read folder'); });
   app.get('folder-list').querySelector('button').click(); await app.flush();
   expect(app.get('error').textContent).toBe('Cannot read folder');
+  expect(app.get('folder-use').disabled).toBe(false);
   await app.click('folder-cancel'); expect(app.get('folder-dialog').open).toBe(false);
   app.override(c => c.path === '/api/folders', () => { throw new Error('gone'); });
   await app.click('folder'); expect(app.get('error').textContent).toBe('gone');
 });
 
-test.each(['folder-cancel', 'folder-use', 'disconnect'])('late folder listings cannot reopen a dialog after %s', async action => {
+test.each(['folder-cancel', 'disconnect'])('late folder listings cannot reopen a dialog after %s', async action => {
   await ready(); await app.click('new'); await app.click('folder');
   const pending = deferred();
   app.override(c => c.path === '/api/folders' && c.query.get('path') === 'src', () => pending.promise);

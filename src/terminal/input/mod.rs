@@ -8,6 +8,7 @@ pub mod menu;
 pub mod model;
 pub mod model_settings;
 pub mod pipeline;
+pub mod review_panel;
 pub mod routing;
 pub mod sessions;
 pub mod subagents;
