@@ -167,6 +167,66 @@ pub enum Command {
         #[arg(long)]
         all: bool,
     },
+    /// Manage Builder's shared local llama-server daemon and local GGUF profiles.
+    Local {
+        #[command(subcommand)]
+        command: Option<LocalCommand>,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum LocalCommand {
+    /// Show whether the managed local llama-server daemon is running (default).
+    Status,
+    /// Start (or reuse) the managed local llama-server daemon for a profile.
+    Start,
+    /// Gracefully stop the managed local llama-server daemon.
+    Stop,
+    /// Print recent lines from the local llama-server log file.
+    Logs {
+        #[arg(long, default_value_t = 50)]
+        lines: usize,
+    },
+    /// Scan standard local model directories for .gguf files and llama-server.
+    Models,
+    /// Configure a profile backed by a managed local llama-server: `local`, or
+    /// the one --profile names. Run again, it changes only what you pass.
+    Setup(LocalSetupArgs),
+}
+
+#[derive(clap::Args)]
+pub struct LocalSetupArgs {
+    /// Path to a .gguf model file (omit for an interactive picker).
+    // Not `model`: that is the global `--model`, and clap keeps one value per name.
+    #[arg(value_name = "MODEL_GGUF")]
+    pub gguf: Option<PathBuf>,
+    /// Model alias exposed by llama-server (defaults to the .gguf file stem).
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Explicit path to the llama-server executable.
+    #[arg(long, value_name = "PATH")]
+    pub binary: Option<PathBuf>,
+    /// Optional multimodal projector .gguf for vision models (--mmproj).
+    #[arg(long, value_name = "PATH")]
+    pub mmproj: Option<PathBuf>,
+    /// Context window passed to --ctx-size (32768 when the profile sets none).
+    #[arg(long)]
+    pub ctx_size: Option<usize>,
+    /// GPU offload layers (-ngl; defaults to 99, 0 for CPU-only).
+    #[arg(long)]
+    pub gpu_layers: Option<i32>,
+    /// Parallel slots (-np; values > 1 enable unified KV).
+    #[arg(long)]
+    pub slots: Option<u16>,
+    /// Keep f16 KV cache instead of default q8_0 quantization.
+    #[arg(long)]
+    pub no_kv_quant: bool,
+    /// Fixed loopback port on 127.0.0.1 (omit it and Builder picks a free one).
+    #[arg(long)]
+    pub port: Option<u16>,
+    /// Set this profile as default_profile in config.toml.
+    #[arg(long)]
+    pub default: bool,
 }
 
 #[derive(Subcommand)]
@@ -367,6 +427,25 @@ mod tests {
             );
         }
         assert!(Cli::try_parse_from(["builder", "--auto", "--approval", "read-only"]).is_err());
+    }
+
+    #[test]
+    fn local_setup_takes_a_model_file_beside_the_global_flags() {
+        for argv in [
+            ["builder", "--profile", "mine", "local", "setup", "/x.gguf"],
+            ["builder", "local", "setup", "/x.gguf", "--profile", "mine"],
+        ] {
+            let cli = Cli::try_parse_from(argv).unwrap();
+            assert_eq!(cli.profile.as_deref(), Some("mine"));
+            assert_eq!(cli.model, None);
+            let Some(Command::Local {
+                command: Some(LocalCommand::Setup(args)),
+            }) = cli.command
+            else {
+                panic!("not a setup");
+            };
+            assert_eq!(args.gguf, Some(PathBuf::from("/x.gguf")));
+        }
     }
 
     #[test]

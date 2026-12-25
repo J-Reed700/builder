@@ -207,6 +207,81 @@ impl Failure {
     }
 }
 
+/// Format a transport failure with its underlying OS/network cause while never
+/// embedding the endpoint URL (which may carry credentials or internal hosts
+/// visible to remote browser clients).
+pub(crate) fn describe_transport_error(
+    error: reqwest::Error,
+    base_url: &str,
+    managed_local: bool,
+) -> String {
+    let is_status = error.is_status();
+    let is_refused = connection_refused(&error);
+    let cause = (!is_status).then(|| root_error_cause(&error)).flatten();
+    let summary = error.without_url().to_string();
+    let base = match cause.as_deref() {
+        Some(cause) if !summary.contains(cause) => format!("{summary}: {cause}"),
+        _ => summary,
+    };
+    if is_refused && !managed_local && builder_config::host::is_local_url(base_url) {
+        format!(
+            "{base} — no local model server is listening; start one or run `builder local setup`"
+        )
+    } else {
+        base
+    }
+}
+
+/// Asks for the kind of error, since its text differs between systems.
+fn connection_refused(error: &reqwest::Error) -> bool {
+    use std::error::Error;
+    std::iter::successors(error.source(), |&source| source.source())
+        .filter_map(|source| source.downcast_ref::<std::io::Error>())
+        .any(|io| io.kind() == std::io::ErrorKind::ConnectionRefused)
+}
+
+fn root_error_cause(error: &reqwest::Error) -> Option<String> {
+    use std::error::Error;
+    let mut deepest: Option<String> = None;
+    let mut current = error.source();
+    while let Some(source) = current {
+        let text = source.to_string();
+        if !text.trim().is_empty() {
+            deepest = Some(text);
+        }
+        current = source.source();
+    }
+    deepest
+}
+
+#[cfg(test)]
+mod transport_error_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn local_connection_refused_surfaces_cause_and_setup_hint_without_leaking_url() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let url = format!("http://127.0.0.1:{port}/v1/chat/completions?secret=never");
+        let err = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(&url)
+            .send()
+            .await
+            .unwrap_err();
+        let described = describe_transport_error(err, &url, false);
+        // Every system words the refusal its own way, and gives its number.
+        assert!(described.contains("(os error "), "{described}");
+        assert!(described.contains("builder local setup"), "{described}");
+        assert!(!described.contains(&port.to_string()), "{described}");
+        assert!(!described.contains("never"), "{described}");
+    }
+}
+
 /// Parse an HTTP `Retry-After` header value in either delta-seconds (`"5"`) or
 /// HTTP-date format (IMF-fixdate / RFC 2822 / RFC 850 / asctime) relative to `now`.
 pub(crate) fn parse_retry_after_at(raw: &str, now: DateTime<Utc>) -> Option<u64> {

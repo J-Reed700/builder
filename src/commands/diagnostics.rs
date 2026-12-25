@@ -4,9 +4,13 @@ use builder_app::{
     agent::mcp_bridge::ExtensionStatus,
     diagnostics::doctor::{Check, CheckStatus},
 };
-use builder_config::{Gate, Profile, Resolved, Stack, TrustedWorkspace};
+use builder_config::{Gate, LocalServerConfig, Profile, Resolved, Stack, TrustedWorkspace};
 use builder_core::domain::image::ImageRepository;
-use builder_provider::{Endpoint, discover_profile_models, merge_model_catalog};
+use builder_provider::{
+    Endpoint, discover_profile_models,
+    local_server::{self, DaemonStatus, LaunchSpec, LocalServerManager},
+    merge_model_catalog,
+};
 use builder_store::Store;
 use builder_tools::{Workspace, WorkspacePolicy};
 use std::path::Path;
@@ -57,6 +61,9 @@ pub(crate) async fn list_all(stack: &Stack, resolved: &Resolved) -> Result<()> {
 /// own, so a profile pointed at a gateway says it has none.
 pub(crate) fn credential_source(profile: &builder_config::Profile) -> String {
     use builder_config::{default_api_key_envs_for_profile, display_env_name};
+    if profile.local_server.is_some() {
+        return "ephemeral local bearer token (LLAMA_API_KEY)".into();
+    }
     if profile.api_key.is_some() {
         return "a key stored in config.toml".into();
     }
@@ -129,6 +136,77 @@ fn terminal_line(
     })
 }
 
+/// Print the files a managed local server needs, and return whether they are
+/// all there.
+fn print_local_files(local: &LocalServerConfig, home: &Path) -> bool {
+    let mut ok = true;
+    match local_server::resolve_binary(local.binary.as_deref(), Some(home)) {
+        Ok(binary) => println!(
+            "  local binary: {}",
+            ui::safe(&binary.display().to_string())
+        ),
+        Err(error) => {
+            println!("✗ local binary: {}", ui::safe(&format!("{error:#}")));
+            ok = false;
+        }
+    }
+    let files = [
+        ("model", Some(&local.model_path)),
+        ("vision", local.mmproj_path.as_ref()),
+    ];
+    for (what, path) in files {
+        let Some(path) = path.map(|path| local_server::expand_tilde(path)) else {
+            continue;
+        };
+        let shown = ui::safe(&path.display().to_string());
+        match std::fs::metadata(&path) {
+            Ok(meta) if meta.is_file() => {
+                let gib = meta.len() as f64 / (1024.0 * 1024.0 * 1024.0);
+                println!("  local {what}: {shown} ({gib:.2} GiB)");
+            }
+            _ => {
+                println!("✗ local {what} missing: {shown}");
+                ok = false;
+            }
+        }
+    }
+    ok
+}
+
+/// Why `profile`'s managed local server cannot be asked anything, or `None`
+/// when it is up.
+async fn stopped_local_server(profile: &Profile, home: &Path) -> Result<Option<String>> {
+    let manager = LocalServerManager::new(home.to_owned());
+    if let Ok(spec) = LaunchSpec::from_profile(profile, Some(home))
+        && manager.attach(&spec).await.is_some()
+    {
+        return Ok(None);
+    }
+    Ok(Some(match manager.status().await? {
+        DaemonStatus::Stopped | DaemonStatus::Stale { .. } => {
+            "stopped; it starts with the next session".into()
+        }
+        DaemonStatus::Starting { model_alias, .. } => {
+            format!("loading '{model_alias}'; try again when it is ready")
+        }
+        DaemonStatus::Unresponsive { .. } => {
+            "running, but it does not answer; `builder local stop` stops it".into()
+        }
+        DaemonStatus::Running {
+            model_alias,
+            in_use,
+            ..
+        } => {
+            let then = if in_use {
+                "a Builder session is using it, so this profile's cannot start until that session closes"
+            } else {
+                "no session is using it, so the next session replaces it with this profile's"
+            };
+            format!("running '{model_alias}' as another profile or other settings have it; {then}")
+        }
+    }))
+}
+
 /// What `builder models` and `builder doctor` look at.
 pub(crate) struct Diagnosis<'a> {
     /// `doctor` runs the checks and the probes; `models` only lists.
@@ -157,6 +235,7 @@ pub(crate) async fn run(
         resolved,
     } = diagnosis;
     let (profile_name, profile) = (stack.name(), &resolved.profile);
+    let mut local_files_ok = true;
     if doctor {
         let workspace = Workspace::open(
             gate.root(),
@@ -173,10 +252,12 @@ pub(crate) async fn run(
             },
         )
         .await;
+        let endpoint = match &profile.local_server {
+            Some(_) => "a local llama-server that Builder manages",
+            None => &profile.base_url,
+        };
         for check in &report.checks {
-            if let Some(line) =
-                terminal_line(check, home, &profile.base_url, report.extensions.as_ref())
-            {
+            if let Some(line) = terminal_line(check, home, endpoint, report.extensions.as_ref()) {
                 println!("{line}");
             }
             if check.name == "durable storage" {
@@ -188,12 +269,31 @@ pub(crate) async fn run(
             }
             // The effective settings belong right under the profile.
             if check.name == "endpoint" {
+                if let Some(local) = &profile.local_server {
+                    local_files_ok = print_local_files(local, home);
+                }
                 println!("  credential: {}", ui::safe(&credential_source(profile)));
                 super::config::print_effective(stack, resolved)?;
             }
         }
         for warning in bare_trust_warnings(&stack.config().trusted_workspaces) {
             println!("! {}", ui::safe(&warning));
+        }
+    }
+    if profile.local_server.is_some() {
+        ensure!(
+            local_files_ok,
+            "doctor found a problem; see the lines marked ✗ above"
+        );
+        if let Some(stopped) = stopped_local_server(profile, home).await? {
+            // Neither command loads a model that takes gigabytes and minutes.
+            if doctor {
+                println!("  local server: {}", ui::safe(&stopped));
+            } else {
+                eprintln!("The local llama-server is {}.", ui::safe(&stopped));
+                println!("{}", ui::safe(&profile.model));
+            }
+            return Ok(());
         }
     }
     let (models_result, gate) = tokio::join!(provider.models(), provider.gate_status());
