@@ -1050,7 +1050,6 @@ async fn begin(
     // A run that does not say leaves it as it stands, as do a compaction and
     // a delivery of subagent reports; executing a plan ends it.
     let by_person = request.reports.is_empty() && !matches!(request.operation, RunAction::Compact);
-    let mut clear_grants = false;
     if by_person {
         let carried = if request.auto_execute {
             Some(state.execute_for_run(agent, store).await)
@@ -1061,8 +1060,10 @@ async fn begin(
         };
         if let Some(carried) = carried {
             tell(run, state);
+            // At once: what follows can still refuse the request, and the
+            // profile has moved by then.
             if carried? {
-                clear_grants = true;
+                locked(policy).clear_session_grants();
             }
         }
     }
@@ -1081,9 +1082,6 @@ async fn begin(
     // The browser's context meter shows the fitted window through the
     // compaction events, so no separate notice is needed here.
     let Some((prompt, images)) = prepared_message else {
-        if clear_grants {
-            locked(policy).clear_session_grants();
-        }
         return Ok(None);
     };
     let submitted = agent.submit_with_images_and_context(
@@ -1097,9 +1095,6 @@ async fn begin(
     // the reason.
     if !builder_app::agent::in_journal(&submitted) {
         return Err(submitted.unwrap_err());
-    }
-    if clear_grants {
-        locked(policy).clear_session_grants();
     }
     // Delivered with the message that carries them, under the chat's lock, so
     // no other delivery or recovery takes them again.
