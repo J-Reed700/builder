@@ -12,7 +12,7 @@
 
 use super::{
     TerminalSession,
-    driver::{drive_foreground, drive_isolated},
+    driver::{Paused, drive_foreground, drive_isolated},
     model_menu,
     overrides::split_args,
     start_idle_work,
@@ -24,7 +24,7 @@ use builder::terminal::{
 };
 use builder_app::maintenance::{self, IdleWorker};
 use builder_app::{
-    agent::{Agent, ApprovalMode, pending},
+    agent::{Agent, ApprovalMode, pending, permissions::PermissionPolicy},
     review::{
         self, Brief, checklist, derive, intake,
         panel::{self, PanelEntry, PanelOutcome},
@@ -32,7 +32,7 @@ use builder_app::{
     },
     session,
 };
-use builder_config::RoleTarget;
+use builder_config::{Profile, RoleTarget};
 use builder_core::domain::{
     protocol::{Message, Role},
     session::{JournalRepository, SessionRepository, TurnRepository},
@@ -43,7 +43,8 @@ use builder_store::Store;
 use console::style;
 use std::collections::BTreeSet;
 use std::io::{self, IsTerminal};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::path::Path;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The diff the review's request carries, at most; the model reads the
 /// rest from the checkout.
@@ -233,7 +234,12 @@ async fn run_panel_review(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
+    eprintln!(
+        "{}",
+        style("ctrl+c stops the panel and compares the reviews that are done.").dim()
+    );
 
+    let mut stopped = false;
     for (index, (profile_name, profile)) in resolved.into_iter().enumerate() {
         let model_name = profile.model.clone();
         let label = if multi_profile {
@@ -241,6 +247,16 @@ async fn run_panel_review(
         } else {
             model_name.clone()
         };
+        if stopped {
+            entries.push(PanelEntry {
+                label,
+                profile: profile_name,
+                model: model_name,
+                elapsed: Duration::ZERO,
+                outcome: PanelOutcome::Incomplete("not run: the panel was stopped".to_owned()),
+            });
+            continue;
+        }
         println!(
             "\n{} {}",
             theme::accent(&format!("━━ Reviewer {}/{total}", index + 1)),
@@ -248,115 +264,24 @@ async fn run_panel_review(
         );
 
         let started = Instant::now();
-        let call_id = format!("review_panel_{nonce}_{}", index + 1);
-        let child_title = format!("Review panel ({}/{}): {label}", index + 1, total);
-        let child_session = match store.create_subagent(
-            &agent.session,
-            &call_id,
-            &child_title,
-            builder_app::agent::SYSTEM,
-        ) {
-            Ok(id) => id,
-            Err(err) => {
-                entries.push(PanelEntry {
-                    label,
-                    profile: profile_name,
-                    model: model_name,
-                    elapsed: started.elapsed(),
-                    outcome: PanelOutcome::Failed(format!(
-                        "Could not create review session: {err:#}"
-                    )),
-                });
-                continue;
-            }
-        };
-
-        let provider = match Endpoint::new(profile.clone()) {
-            Ok(endpoint) => endpoint,
-            Err(err) => {
-                entries.push(PanelEntry {
-                    label,
-                    profile: profile_name,
-                    model: model_name,
-                    elapsed: started.elapsed(),
-                    outcome: PanelOutcome::Failed(format!(
-                        "Could not initialize endpoint: {err:#}"
-                    )),
-                });
-                continue;
-            }
-        };
-
-        let review_workspace = match checkout.as_deref() {
-            Some(path) => agent.workspace.child_at(path)?,
-            None => agent.workspace.clone(),
-        };
-        let mut reviewer = Agent::new(
-            provider,
+        let run = ReviewerRun {
             profile,
-            review_workspace,
-            child_session.clone(),
-            ApprovalMode::ReadOnly,
-            agent.max_rounds,
-        );
-        // `review_workspace` is already scoped to the detached checkout when
-        // present, so `enter` only attaches the review brief & clears state.
-        let saved = review::enter(&mut reviewer, brief.clone(), None)?;
-        let submitted = reviewer.submit(store, &prompt);
-        let outcome = match submitted {
-            Ok(()) => {
-                let run_res =
-                    drive_isolated(&mut reviewer, store, !plain, &mut state.permissions).await;
-                let accepted = review::take_report(&reviewer);
-                match (run_res, accepted) {
-                    (_, Some(report)) => PanelOutcome::Accepted(report),
-                    (Ok(()), None) => PanelOutcome::Incomplete(
-                        "finished without an accepted review_report".to_owned(),
-                    ),
-                    (Err(err), None) => {
-                        let msg = format!("{err:#}");
-                        if msg.starts_with("Paused.") {
-                            PanelOutcome::Incomplete("interrupted before review_report".to_owned())
-                        } else {
-                            PanelOutcome::Failed(msg)
-                        }
-                    }
-                }
-            }
-            Err(err) => PanelOutcome::Failed(format!("{err:#}")),
+            call_id: format!("review_panel_{nonce}_{}", index + 1),
+            title: format!("Review panel ({}/{}): {label}", index + 1, total),
+            brief: &brief,
+            prompt: &prompt,
+            checkout: checkout.as_deref(),
+            plain,
         };
-        review::leave(&mut reviewer, saved);
-        if pending(&store.messages(&child_session).unwrap_or_default()) {
-            let _ = store.interrupt_turn(&child_session, None);
-        }
-
+        // One reviewer that cannot run must not cost the others' reviews.
+        let outcome = match run_reviewer(run, agent, store, &mut state.permissions).await {
+            Ok((outcome, interrupted)) => {
+                stopped = interrupted;
+                outcome
+            }
+            Err(error) => PanelOutcome::Failed(format!("{error:#}")),
+        };
         let elapsed = started.elapsed();
-        let (sub_status, sub_summary, sub_error) = match &outcome {
-            PanelOutcome::Accepted(report) => (
-                SubagentStatus::Completed,
-                Some(report.summary.as_str()),
-                None,
-            ),
-            PanelOutcome::Incomplete(reason) => {
-                (SubagentStatus::Stopped, None, Some(reason.as_str()))
-            }
-            PanelOutcome::Failed(reason) => (SubagentStatus::Failed, None, Some(reason.as_str())),
-        };
-        let _ = store.finish_subagent(
-            &child_session,
-            &SubagentFinishMeta {
-                status: sub_status,
-                actions: 0,
-                context_used: 0,
-                context_window: None,
-                total_tokens: 0,
-                elapsed_ms: elapsed.as_millis() as u64,
-                summary: sub_summary,
-                error: sub_error,
-                report: None,
-            },
-        );
-        let _ = store.set_subagents_delivered(std::slice::from_ref(&child_session), true);
         let summary_line = match &outcome {
             PanelOutcome::Accepted(report) => format!(
                 "✓ {} accepted ({} findings) in {}",
@@ -391,6 +316,16 @@ async fn run_panel_review(
     // Drop the intake now so the temporary review worktree is cleaned up before
     // printing the final synthesis and restarting background upkeep.
     drop(gathered);
+    if idle_work.is_none() {
+        *idle_work = start_idle_work(agent, state);
+    }
+    if stopped && entries.iter().all(|entry| entry.report().is_none()) {
+        eprintln!(
+            "{} The review panel stopped before any reviewer finished.",
+            style("!").yellow()
+        );
+        return Ok(());
+    }
 
     let markdown = panel::render_markdown(&brief, &entries);
     if plain {
@@ -398,31 +333,120 @@ async fn run_panel_review(
     } else {
         print_styled_comparison(&brief, &entries);
     }
-
-    // Record the consolidated panel review in the parent chat journal so the
-    // user can immediately follow up ("fix consensus finding #1") in context.
-    let reviewer_list = entries
-        .iter()
-        .map(|e| e.label.as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let user_note = format!(
-        "Multi-model /review panel of {} ({reviewer_list})",
-        brief.label
+    let reviewers: Vec<&str> = entries.iter().map(|entry| entry.label.as_str()).collect();
+    let note = format!(
+        "Multi-model /review panel of {} ({})",
+        brief.label,
+        reviewers.join(", ")
     );
-    store.append(&agent.session, &Message::text(Role::User, user_note))?;
-    store.append(&agent.session, &Message::text(Role::Assistant, markdown))?;
+    record_panel(store, &agent.session, note, markdown)
+}
 
-    if idle_work.is_none() {
-        *idle_work = start_idle_work(agent, state);
-    }
+/// Put the comparison into the conversation, so the user can follow up on it
+/// ("fix consensus finding 1"). Like a message the user sends, it ends a turn
+/// that was still open: every tool call of that turn gets its result first.
+fn record_panel(store: &mut Store, session: &str, note: String, comparison: String) -> Result<()> {
+    store.interrupt_with(session, Some(Message::text(Role::User, note)), None)?;
+    store.append(session, &Message::text(Role::Assistant, comparison))?;
     Ok(())
 }
 
-fn prepare_brief(
-    gathered: &intake::Intake,
-    workspace_root: &std::path::Path,
-) -> Result<(Brief, String)> {
+/// One reviewer of a panel and what it is to review.
+struct ReviewerRun<'a> {
+    profile: Profile,
+    call_id: String,
+    title: String,
+    brief: &'a Brief,
+    prompt: &'a str,
+    checkout: Option<&'a Path>,
+    plain: bool,
+}
+
+/// Run one reviewer in a session of its own, under `agent`'s. Returns how it
+/// ended, and whether the user stopped it with Ctrl+C.
+async fn run_reviewer(
+    run: ReviewerRun<'_>,
+    agent: &Agent<Endpoint>,
+    store: &mut Store,
+    permissions: &mut PermissionPolicy,
+) -> Result<(PanelOutcome, bool)> {
+    let started = Instant::now();
+    let provider =
+        Endpoint::new(run.profile.clone()).context("Could not initialize the endpoint")?;
+    let workspace = match run.checkout {
+        Some(path) => agent.workspace.child_at(path)?,
+        None => agent.workspace.clone(),
+    };
+    let session = store
+        .create_subagent(
+            &agent.session,
+            &run.call_id,
+            &run.title,
+            builder_app::agent::SYSTEM,
+        )
+        .context("Could not create the review session")?;
+    let mut reviewer = Agent::new(
+        provider,
+        run.profile,
+        workspace,
+        session.clone(),
+        ApprovalMode::ReadOnly,
+        agent.max_rounds,
+    );
+    // The workspace is already the detached checkout when there is one, so
+    // `enter` only attaches the brief.
+    let (report, driven) = match review::enter(&mut reviewer, run.brief.clone(), None) {
+        Ok(saved) => {
+            let driven = match reviewer.submit(store, run.prompt) {
+                Ok(()) => drive_isolated(&mut reviewer, store, !run.plain, permissions).await,
+                Err(error) => Err(error),
+            };
+            let report = review::take_report(&reviewer);
+            review::leave(&mut reviewer, saved);
+            (report, driven)
+        }
+        Err(error) => (None, Err(error)),
+    };
+    let interrupted = driven.as_ref().is_err_and(|error| error.is::<Paused>());
+    let outcome = match (report, driven) {
+        (Some(report), _) => PanelOutcome::Accepted(report),
+        (None, _) if interrupted => PanelOutcome::Incomplete("stopped with ctrl+c".to_owned()),
+        (None, Ok(())) => {
+            PanelOutcome::Incomplete("finished without an accepted review_report".to_owned())
+        }
+        (None, Err(error)) => PanelOutcome::Failed(format!("{error:#}")),
+    };
+    if pending(&store.messages(&session).unwrap_or_default()) {
+        let _ = store.interrupt_turn(&session, None);
+    }
+    let (status, summary, error) = match &outcome {
+        PanelOutcome::Accepted(report) => (
+            SubagentStatus::Completed,
+            Some(report.summary.as_str()),
+            None,
+        ),
+        PanelOutcome::Incomplete(reason) => (SubagentStatus::Stopped, None, Some(reason.as_str())),
+        PanelOutcome::Failed(reason) => (SubagentStatus::Failed, None, Some(reason.as_str())),
+    };
+    let _ = store.finish_subagent(
+        &session,
+        &SubagentFinishMeta {
+            status,
+            actions: 0,
+            context_used: 0,
+            context_window: None,
+            total_tokens: 0,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            summary,
+            error,
+            report: None,
+        },
+    );
+    let _ = store.set_subagents_delivered(std::slice::from_ref(&session), true);
+    Ok((outcome, interrupted))
+}
+
+fn prepare_brief(gathered: &intake::Intake, workspace_root: &Path) -> Result<(Brief, String)> {
     let mut notices = Vec::new();
     let items = checklist::items(workspace_root, derive::items(&gathered.diff), &mut notices)?;
     for notice in notices {
@@ -898,8 +922,49 @@ fn lesson(arguments: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ReviewInvocation, lesson, parse_invocation};
-    use builder_app::review::intake::Target;
+    use super::{ReviewInvocation, lesson, parse_invocation, record_panel};
+    use builder_app::{agent::pending, review::intake::Target};
+    use builder_core::domain::{
+        protocol::{Function, Message, Role, ToolCall},
+        session::{JournalRepository, SessionRepository},
+    };
+    use builder_store::Store;
+
+    #[test]
+    fn a_comparison_after_a_paused_turn_leaves_no_call_unanswered() {
+        let home = tempfile::tempdir().unwrap();
+        let mut store = Store::open(home.path()).unwrap();
+        let id = store
+            .create("paused", "local", home.path(), "instructions")
+            .unwrap();
+        store
+            .append(&id, &Message::text(Role::User, "Fix the bug"))
+            .unwrap();
+        let mut asked = Message::text(Role::Assistant, "");
+        asked.tool_calls = vec![ToolCall {
+            id: "call_1".into(),
+            kind: "function".into(),
+            function: Function {
+                name: "read_file".into(),
+                arguments: "{\"path\":\"a.rs\"}".into(),
+            },
+        }];
+        store.append(&id, &asked).unwrap();
+        assert!(pending(&store.messages(&id).unwrap()));
+
+        record_panel(&mut store, &id, "Panel".into(), "Comparison".into()).unwrap();
+        let messages = store.messages(&id).unwrap();
+        let at = |text: &str| {
+            let found = |message: &Message| message.content.as_deref() == Some(text);
+            messages.iter().position(found).unwrap()
+        };
+        let answered = messages
+            .iter()
+            .position(|message| message.tool_call_id.as_deref() == Some("call_1"))
+            .expect("the paused call has a result");
+        assert!(answered < at("Panel") && at("Panel") < at("Comparison"));
+        assert!(!pending(&messages));
+    }
 
     #[test]
     fn a_lesson_is_the_text_after_the_word_with_its_quotes_dropped() {
@@ -941,13 +1006,13 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_invocation("feat/demo -m llama-gate/glimmer,llama-gate/27b,llama-gate/nano")
+            parse_invocation("feat/demo -m workstation/glimmer,workstation/27b,workstation/nano")
                 .unwrap(),
             ReviewInvocation::PanelExplicit {
                 models: vec![
-                    "llama-gate/glimmer".into(),
-                    "llama-gate/27b".into(),
-                    "llama-gate/nano".into()
+                    "workstation/glimmer".into(),
+                    "workstation/27b".into(),
+                    "workstation/nano".into()
                 ],
                 target: Target::Revision("feat/demo".into())
             }

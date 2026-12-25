@@ -490,50 +490,58 @@ fn significant_tokens(text: &str) -> HashSet<String> {
     text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .map(|w| w.to_ascii_lowercase())
         .filter(|w| w.len() >= 3 && !stop.contains(w.as_str()))
+        .map(|w| stem(&w).to_owned())
         .collect()
 }
 
+/// `word` without its ending, so that "skips" and "skipped" count as one word.
+fn stem(word: &str) -> &str {
+    ["ing", "ed", "es", "s"]
+        .iter()
+        .filter(|ending| **ending != "s" || !word.ends_with("ss"))
+        .filter_map(|ending| word.strip_suffix(ending))
+        .find(|root| root.len() >= 4)
+        .unwrap_or(word)
+}
+
+/// How far apart two reviewers may place one issue.
+const NEARBY_LINES: usize = 15;
+
 /// Returns a positive match score when two findings from different reviewers
-/// refer to the same underlying issue, or `None` when they are distinct.
+/// refer to the same underlying issue, or `None` when they are distinct. Being
+/// near each other is never enough: two problems in one function are still two
+/// problems, and calling them agreement would lend both a weight that neither
+/// has. When in doubt they stay separate, where the user sees both.
 fn match_score(
     a_loc: &ParsedLocation,
     a_tok: &HashSet<String>,
     b_loc: &ParsedLocation,
     b_tok: &HashSet<String>,
 ) -> Option<usize> {
-    let shared = a_tok.intersection(b_tok).count();
-    match (&a_loc.path, &b_loc.path) {
-        (Some(pa), Some(pb)) if paths_match(pa, pb) => match (a_loc.line, b_loc.line) {
-            (Some(la), Some(lb)) => {
-                let dist = la.abs_diff(lb);
-                if dist <= 15 {
-                    Some(100 + shared * 10 - dist)
-                } else if shared >= 2 {
-                    Some(40 + shared * 10)
-                } else {
-                    None
-                }
-            }
-            _ => {
-                // Same file, at least one lacks a line number: require some lexical overlap.
-                if shared >= 2 {
-                    Some(60 + shared * 10)
-                } else {
-                    None
-                }
-            }
-        },
-        (Some(_), Some(_)) => None,
-        _ => {
-            // At least one finding omitted a file path: require strong token overlap.
-            let min_len = a_tok.len().min(b_tok.len());
-            if shared >= 3 && min_len > 0 && shared * 2 >= min_len {
-                Some(20 + shared * 10)
-            } else {
-                None
-            }
-        }
+    let same_file = match (&a_loc.path, &b_loc.path) {
+        (Some(a), Some(b)) if paths_match(a, b) => true,
+        (Some(_), Some(_)) => return None,
+        _ => false,
+    };
+    // Every finding in a file may name it, so its name says nothing.
+    let file = a_loc.path.as_deref().filter(|_| same_file).unwrap_or("");
+    let file_words = significant_tokens(file);
+    let counted = |tokens: &HashSet<String>| tokens.difference(&file_words).count();
+    let shared = a_tok
+        .intersection(b_tok)
+        .filter(|word| !file_words.contains(*word))
+        .count();
+    let distance = match (a_loc.line, b_loc.line) {
+        (Some(a), Some(b)) if same_file => Some(a.abs_diff(b)),
+        _ => None,
+    };
+    if let Some(distance) = distance.filter(|distance| *distance <= NEARBY_LINES) {
+        return (shared >= 2).then_some(100 + shared * 10 - distance);
     }
+    // Apart, or without a line or file to compare: the wording must carry it.
+    let smaller = counted(a_tok).min(counted(b_tok));
+    let base = if same_file { 40 } else { 20 };
+    (shared >= 3 && shared * 2 >= smaller).then_some(base + shared * 10)
 }
 
 fn paths_match(a: &str, b: &str) -> bool {
@@ -608,7 +616,7 @@ mod tests {
     fn entry(label: &str, outcome: PanelOutcome, secs: u64) -> PanelEntry {
         PanelEntry {
             label: label.into(),
-            profile: "llama-gate".into(),
+            profile: "workstation".into(),
             model: label.into(),
             elapsed: Duration::from_secs(secs),
             outcome,
@@ -696,6 +704,90 @@ mod tests {
         assert!(md.contains("qwen3.8-27b-ud-q4_k_xl"));
         assert!(md.contains("nemochonk-ultra"));
         assert!(md.contains("| P1 | ✓ | ✗ | ✓ |"));
+    }
+
+    /// How many findings two reviewers agree on when each reports one.
+    fn agreed(a: (&str, &str, &str), b: (&str, &str, &str)) -> usize {
+        let one = |label: &str, (title, claim, location): (&str, &str, &str)| {
+            entry(
+                label,
+                PanelOutcome::Accepted(report(
+                    "One issue.",
+                    vec![finding(Severity::Major, title, claim, location)],
+                    Status::Checked,
+                    Status::Checked,
+                )),
+                10,
+            )
+        };
+        let analysis = analyze(&brief(), &[one("one", a), one("two", b)]);
+        assert_eq!(analysis.consensus.len() * 2 + analysis.unique.len(), 2);
+        analysis.consensus.len()
+    }
+
+    #[test]
+    fn two_issues_near_each_other_are_not_agreement() {
+        let password = (
+            "Password written to the log",
+            "login() logs the raw password",
+            "src/login.rs:40",
+        );
+        for (other, same) in [
+            (
+                (
+                    "Typo in a comment",
+                    "The comment says recieve",
+                    "src/login.rs:52",
+                ),
+                0,
+            ),
+            // The file's own name is no evidence, nor is one word in common.
+            (
+                (
+                    "Login leaks a handle",
+                    "login.rs never closes the password file",
+                    "src/login.rs:41",
+                ),
+                0,
+            ),
+            (
+                (
+                    "Logging exposes passwords",
+                    "Plain password ends up in the logs",
+                    "src/login.rs:44",
+                ),
+                1,
+            ),
+            // Another file, however alike the wording.
+            (
+                (
+                    "Password written to the log",
+                    "login() logs the raw password",
+                    "src/signup.rs:40",
+                ),
+                0,
+            ),
+            // Far apart, or no line at all: the same words settle it.
+            (
+                (
+                    "Raw password written to log",
+                    "The log has the raw password",
+                    "src/login.rs:240",
+                ),
+                1,
+            ),
+            (
+                (
+                    "Raw password written to log",
+                    "The log has the raw password",
+                    "",
+                ),
+                1,
+            ),
+        ] {
+            assert_eq!(agreed(password, other), same, "{other:?}");
+            assert_eq!(agreed(other, password), same, "{other:?}");
+        }
     }
 
     #[test]

@@ -67,8 +67,21 @@ pub(super) async fn drive_session(
     result
 }
 
+/// Ctrl+C stopped the response. The turn is saved as it stood.
+#[derive(Debug)]
+pub(super) struct Paused;
+
+impl std::fmt::Display for Paused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Paused. Send a follow-up to change direction, /retry to continue, /cancel to end the response, or /rewind to edit your previous message.")
+    }
+}
+
+impl std::error::Error for Paused {}
+
 /// Drive an isolated child agent (such as one reviewer inside `/review --panel`)
-/// without macro-phase routing or background subagents.
+/// without macro-phase routing or background subagents. Ctrl+C ends it with
+/// [`Paused`].
 pub(super) async fn drive_isolated(
     agent: &mut Agent<Endpoint>,
     store: &mut Store,
@@ -138,7 +151,7 @@ async fn drive_with_options(
                 signal = tokio::signal::ctrl_c() => {
                     signal?;
                     interrupted = true;
-                    break Err(anyhow::anyhow!("Paused. Send a follow-up to change direction, /retry to continue, /cancel to end the response, or /rewind to edit your previous message."));
+                    break Err(Paused.into());
                 }
             }
         }

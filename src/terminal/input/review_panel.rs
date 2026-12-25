@@ -154,7 +154,7 @@ fn entry_note(entry: &ModelOption, current: Current, order: Option<usize>) -> St
     if entry.active {
         parts.push("loaded now (no swap)".to_owned());
     } else if entry.switchable {
-        parts.push("switchable via llama-gate".to_owned());
+        parts.push("loaded when its turn comes".to_owned());
     }
     if let Some(ctx) = entry.context_tokens {
         parts.push(format!("ctx: {ctx}"));
@@ -307,7 +307,7 @@ mod tests {
     fn catalog() -> ModelPickerCatalog {
         let model = |id: &str, active: bool| ModelOption {
             id: id.into(),
-            profile: "llama-gate".into(),
+            profile: "workstation".into(),
             active,
             switchable: !active,
             context_tokens: Some(262_144),
@@ -332,7 +332,7 @@ mod tests {
     fn space_toggles_multiple_models_in_order_and_enter_runs_all_three() {
         let cat = catalog();
         let cur = Current {
-            profile: "llama-gate",
+            profile: "workstation",
             model: "muse-glimmer-1.5-30b",
         };
         let state = build_state(&cat, cur, &[]);
@@ -395,7 +395,7 @@ mod tests {
     fn save_requires_selection_and_probe_row_returns_probe() {
         let cat = catalog();
         let cur = Current {
-            profile: "llama-gate",
+            profile: "workstation",
             model: "muse-glimmer-1.5-30b",
         };
         let state = build_state(&cat, cur, &[]);
