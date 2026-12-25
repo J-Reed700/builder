@@ -131,7 +131,7 @@ pub fn redact_secrets(input: &str) -> Cow<'_, str> {
         apply!(re, *replacement);
     }
     apply!(p.url_userinfo, |caps: &Captures<'_>| {
-        if is_placeholder_reference(&caps[2]) {
+        if is_reference(&caps[2], "password") {
             caps[0].to_owned()
         } else {
             format!("{}[REDACTED:URL_PASSWORD]{}", &caps[1], &caps[3])
@@ -275,12 +275,12 @@ pub fn redact_json_value(value: &mut serde_json::Value) {
 
 fn redact_auth_header_value(value: &str) -> Option<String> {
     let trimmed = value.trim();
-    if trimmed.is_empty() || is_placeholder_reference(trimmed) {
+    if trimmed.is_empty() || is_reference(trimmed, "token") {
         return None;
     }
     if let Some((scheme, rest)) = trimmed.split_once(char::is_whitespace) {
         let cred = rest.trim_start();
-        if cred.is_empty() || is_placeholder_reference(cred) {
+        if cred.is_empty() || is_reference(cred, "token") {
             return None;
         }
         let label = if scheme.eq_ignore_ascii_case("basic") {
@@ -296,75 +296,189 @@ fn redact_auth_header_value(value: &str) -> Option<String> {
     }
 }
 
-/// A value that refers to a secret instead of containing one: a template or
-/// environment reference, or text this engine already replaced.
-fn is_placeholder_reference(value: &str) -> bool {
-    if value.starts_with("[REDACTED") {
+/// The shortest value redacted as a secret. A value with less text than this
+/// around its references holds no secret of its own.
+const MIN_SECRET_CHARS: usize = 8;
+
+/// A value that refers to a secret instead of containing one: a template, a
+/// variable, a command substitution or a format string (`${{ secrets.TOKEN }}`,
+/// `{{ .Values.password }}`, `$db_password`, `$(cat token)`, `%s:%s`), or text
+/// this engine already replaced. `key` is the name the value is assigned to.
+///
+/// The value has to start with a reference, and what is left between its
+/// references has to be too short to be a secret, so a real password that only
+/// starts like one (`$uperSecret`, `%21SuperSecret`, a `$2b$12$...` hash) is
+/// not taken for a reference.
+fn is_reference(value: &str, key: &str) -> bool {
+    if value.starts_with("[REDACTED") || (value.starts_with('<') && value.ends_with('>')) {
         return true;
     }
-    // Shell/template variable references: `${VAR}`, `${VAR:-default}`, `$HOME`,
-    // `$DB_PASSWORD`. Note that unquoted `env_assignment` stops before `}`, so
-    // `${VAR}` may arrive as `${VAR`. Real passwords such as `$uperSecret` or
-    // bcrypt hashes `$2b$12$...` are NOT treated as placeholders.
-    if let Some(rest) = value.strip_prefix("${") {
-        let inner = rest.strip_suffix('}').unwrap_or(rest);
-        let name = inner
-            .split_once([':', '-', '+', '?', '='])
-            .map_or(inner, |(name, _)| name);
-        return !name.is_empty()
-            && name
-                .as_bytes()
-                .first()
-                .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
-            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-    }
-    if let Some(rest) = value.strip_prefix('$') {
-        return !rest.is_empty()
-            && rest
-                .as_bytes()
-                .first()
-                .is_some_and(|b| b.is_ascii_uppercase() || *b == b'_')
-            && rest
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
-    }
-    // Windows `%VAR%` or printf/Python `%(var)s` placeholders. Real passwords
-    // such as `%21SuperSecret` or `%p@ssword` are NOT skipped.
-    if let Some(rest) = value.strip_prefix('%') {
-        if let Some(inner) = rest.strip_suffix('%') {
-            return !inner.is_empty()
-                && inner
-                    .as_bytes()
-                    .first()
-                    .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
-                && inner
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_');
-        }
-        if let Some(inner) = rest.strip_prefix('(') {
-            return inner.ends_with(")s") || inner.ends_with(")r") || inner.ends_with(")d");
-        }
+    let Some(mut rest) = strip_reference(value, key) else {
         return false;
+    };
+    let mut literal = 0;
+    while let Some(next) = rest.chars().next() {
+        if let Some(after) = strip_reference(rest, key) {
+            rest = after;
+            continue;
+        }
+        if !matches!(
+            next,
+            ':' | '/' | '@' | '.' | ',' | ';' | '=' | '-' | '_' | '|' | '&' | '+' | ' '
+        ) {
+            literal += 1;
+            if literal >= MIN_SECRET_CHARS {
+                return false;
+            }
+        }
+        rest = &rest[next.len_utf8()..];
     }
-    if value.starts_with('<') && value.ends_with('>') {
-        return true;
+    true
+}
+
+/// What follows the reference `text` starts with, or `None` when it starts
+/// with none. An unquoted value is cut at its first `}`, so a brace left open
+/// at the end of the text still closes a reference.
+fn strip_reference<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    let after =
+        |inner: &'a str, close: &str| inner.split_once(close).map_or("", |(_, after)| after);
+    if let Some(inner) = text.strip_prefix("${{").or_else(|| text.strip_prefix("{{")) {
+        return Some(after(inner, "}}"));
     }
-    if let Some(rest) = value.strip_prefix('{') {
-        let inner = rest
-            .strip_prefix('{')
-            .unwrap_or(rest)
-            .trim_end_matches('}')
-            .trim();
-        return !inner.is_empty()
-            && inner
-                .as_bytes()
-                .first()
-                .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
-            && inner
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+    if let Some(inner) = text.strip_prefix("{%") {
+        return Some(after(inner, "%}"));
     }
-    false
+    if let Some(inner) = text.strip_prefix("${") {
+        return starts_with_parameter(inner).then(|| after_balanced(inner, '{', '}').unwrap_or(""));
+    }
+    if let Some(inner) = text.strip_prefix("$(") {
+        return after_balanced(inner, '(', ')');
+    }
+    if let Some(name) = text.strip_prefix('$') {
+        return strip_variable(name, key);
+    }
+    if let Some(verb) = text.strip_prefix('%') {
+        return strip_format_verb(verb);
+    }
+    text.strip_prefix('{').and_then(strip_format_field)
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+fn starts_a_name(text: &str) -> bool {
+    text.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+}
+
+/// `text` split after its leading letters, digits and underscores.
+fn split_word(text: &str) -> (&str, &str) {
+    text.split_at(text.find(|c| !is_word_char(c)).unwrap_or(text.len()))
+}
+
+/// The inside of a `${...}`: a name or expression (`DB_PASSWORD:-none`,
+/// `cfg.password`), or a script's argument (`1:?usage`).
+fn starts_with_parameter(inner: &str) -> bool {
+    let name = inner.strip_prefix(['!', '#']).unwrap_or(inner);
+    let (word, _) = split_word(name);
+    starts_a_name(name) || (word.len() == 1 && word.as_bytes()[0].is_ascii_digit())
+}
+
+/// What follows the `close` that ends a group whose `open` came just before
+/// `inner`, or `None` when nothing ends it.
+fn after_balanced(inner: &str, open: char, close: char) -> Option<&str> {
+    let mut depth = 1usize;
+    for (at, c) in inner.char_indices() {
+        if c == open {
+            depth += 1;
+        } else if c == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(&inner[at + close.len_utf8()..]);
+            }
+        }
+    }
+    None
+}
+
+/// What follows a variable whose `$` came just before `name`: `$TOKEN`,
+/// `$db_password`, `$1`, `$env:API_KEY`, an escaped `$$TOKEN`, a member of one
+/// (`$this->token`).
+fn strip_variable<'a>(name: &'a str, key: &str) -> Option<&'a str> {
+    let name = name.strip_prefix('$').unwrap_or(name);
+    let name = name.strip_prefix("env:").unwrap_or(name);
+    let (word, mut after) = split_word(name);
+    if !is_variable_name(word, key) {
+        return None;
+    }
+    while let Some(member) = after.strip_prefix("->") {
+        let (word, rest) = split_word(member);
+        if !starts_a_name(word) || word.contains(|c: char| c.is_ascii_digit()) {
+            break;
+        }
+        after = rest;
+    }
+    Some(after)
+}
+
+/// Whether `word`, found after a `$`, is a variable's name and not the rest of
+/// a password: `TOKEN`, `gh_token`, `password` or a script's argument `1`. A
+/// name in mixed case (`dbPassword`) says nothing by its shape, so it has to
+/// name what `key` does; `uperSecret` for a `password` does not.
+fn is_variable_name(word: &str, key: &str) -> bool {
+    if !starts_a_name(word) {
+        return word.len() == 1 && word.as_bytes()[0].is_ascii_digit();
+    }
+    let has = |class: fn(&char) -> bool| word.chars().any(|c| class(&c));
+    let digits = has(char::is_ascii_digit);
+    match (has(char::is_ascii_uppercase), has(char::is_ascii_lowercase)) {
+        (_, false) => true,
+        (false, true) => !digits || word.contains('_'),
+        (true, true) => {
+            let plain = |name: &str| name.to_ascii_lowercase().replace(['_', '-'], "");
+            !digits && plain(word).contains(&plain(key))
+        }
+    }
+}
+
+/// What follows a printf verb (`%s`), a Python field (`%(password)s`) or a
+/// Windows variable (`%DB_PASSWORD%`) whose `%` came just before `verb`.
+fn strip_format_verb(verb: &str) -> Option<&str> {
+    if let Some(rest) = verb.strip_prefix(['s', 'd', 'v', 'q', 'x', '@'])
+        && !rest.starts_with(is_word_char)
+    {
+        return Some(rest);
+    }
+    if let Some(field) = verb.strip_prefix('(') {
+        let (_, rest) = field.split_once(')')?;
+        return rest.strip_prefix(['s', 'r', 'd']);
+    }
+    let (word, rest) = split_word(verb);
+    starts_a_name(word)
+        .then(|| rest.strip_prefix('%'))
+        .flatten()
+}
+
+/// What follows a format string's field whose `{` came just before `field`:
+/// `{}`, `{0}`, `{password}`, `{cfg.password!r}`, `{token:?}`.
+fn strip_format_field(field: &str) -> Option<&str> {
+    let path = field
+        .find(|c| !(is_word_char(c) || matches!(c, '.' | '-')))
+        .unwrap_or(field.len());
+    let (name, rest) = field.split_at(path);
+    let index = name.chars().all(|c| c.is_ascii_digit());
+    if !(starts_a_name(name) || index) {
+        return None;
+    }
+    if rest.is_empty() {
+        return (!name.is_empty()).then_some(rest);
+    }
+    if let Some(after) = rest.strip_prefix('}') {
+        return Some(after);
+    }
+    let spec = rest.strip_prefix([':', '!'])?;
+    let end = spec.find(|c: char| c == '{' || c == '}' || c == '"' || c.is_whitespace())?;
+    spec[end..].strip_prefix('}')
 }
 
 /// Unquoted source expressions such as `self.password`, `config::TOKEN`,
@@ -394,7 +508,6 @@ fn looks_like_code_expression(value: &str) -> bool {
 /// A credential is never mistaken for one: a CamelCase identifier holds no
 /// digits and does not alternate case from one letter to the next.
 fn starts_with_type_expression(text: &str) -> bool {
-    let is_word_char = |c: char| c.is_ascii_alphanumeric() || c == '_';
     let mut rest = text;
     let last = loop {
         let end = rest.find(|c: char| !is_word_char(c)).unwrap_or(rest.len());
@@ -459,10 +572,10 @@ fn is_camel_case_identifier(word: &str) -> bool {
 
 fn should_redact_assignment(key: &str, value: &str, unquoted: bool) -> bool {
     let trimmed = value.trim();
-    if trimmed.len() < 8 {
+    if trimmed.len() < MIN_SECRET_CHARS {
         return false;
     }
-    if is_placeholder_reference(trimmed) || trimmed.starts_with("env:") {
+    if is_reference(trimmed, key) || trimmed.starts_with("env:") {
         return false;
     }
     if unquoted && looks_like_code_expression(trimmed) {
@@ -510,15 +623,22 @@ fn should_redact_assignment(key: &str, value: &str, unquoted: bool) -> bool {
         || key_upper.ends_with("TOKEN");
 
     if explicit_secret_key {
-        // Uppercase env-style keys, hyphenated header/config keys (e.g.
-        // `X-API-Key`), and quoted literals redact outright; any other unquoted
-        // value needs mixed characters or high entropy.
+        // Uppercase env-style keys, hyphenated names of a credential
+        // (`X-API-Key`, `client-secret`) and quoted literals redact outright;
+        // any other unquoted value needs mixed characters or high entropy. A
+        // lowercase `next-token` is as often a cursor or a design token, where
+        // a header is written `Private-Token`.
+        let names_a_credential = key.contains('-')
+            && (key_upper.starts_with("X_")
+                || key_upper.ends_with("AUTH_TOKEN")
+                || !key_upper.ends_with("TOKEN")
+                || key.contains(|c: char| c.is_ascii_uppercase()));
         let is_env_key = key
             .chars()
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
         // A quoted literal assigned to a secret-named key is a secret whatever
         // its shape: `"password": "correct horse battery staple"`.
-        if is_env_key || !unquoted || key.contains('-') {
+        if is_env_key || !unquoted || names_a_credential {
             return true;
         }
         return looks_high_entropy(trimmed) || has_mixed_classes(trimmed);
@@ -1007,6 +1127,82 @@ mod tests {
             assert!(
                 matches!(redact_secrets(template), Cow::Borrowed(_)),
                 "{template} was redacted"
+            );
+        }
+    }
+
+    #[test]
+    fn references_to_a_secret_stay_readable_and_editable() {
+        for line in [
+            r#"token: "${{ secrets.GITHUB_TOKEN }}""#,
+            "GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}",
+            "NPM_TOKEN: ${{secrets.NPM_TOKEN}}",
+            r#"password = "${var.db_password}""#,
+            r#"password="${project.property}""#,
+            "password: ${spring.datasource.password}",
+            r#"password: "{{ .Values.db.password }}""#,
+            r#"password: "{{ lookup('env', 'DB_PASSWORD') }}""#,
+            r#"password: "{{ db.password | b64encode }}""#,
+            r#"TOKEN="$token_value""#,
+            r#"API_KEY="$api_key""#,
+            "export GITHUB_TOKEN=$gh_token",
+            "DB_PASSWORD=$db_password2",
+            r#"TOKEN="${1:?usage: deploy TOKEN}""#,
+            r#"TOKEN="${TOKEN:-${CI_TOKEN:-}}""#,
+            r#"PASSWORD="$(cat /run/secrets/db)""#,
+            r#"password = "$dbPassword""#,
+            r#"$token = "$this->token""#,
+            r#"$API_KEY = "$env:API_KEY""#,
+            "login(password: $password) { id }",
+            r#""password": "%s:%s:%s""#,
+            r#"password = "{user}:{password!r}""#,
+            r#"AUTH_TOKEN="$user:$password""#,
+            r#"psql "postgres://$db_user:$db_password@localhost/app""#,
+            "const url = `postgres://${user}:${cfg.password}@${host}/db`",
+            r#"format!("postgres://{user}:{password}@{host}/db")"#,
+            "next-token: pagination-cursor",
+        ] {
+            assert!(
+                matches!(redact_secrets(line), Cow::Borrowed(_)),
+                "{line} became {}",
+                redact_secrets(line)
+            );
+        }
+    }
+
+    #[test]
+    fn a_secret_that_only_starts_like_a_reference_is_redacted() {
+        for value in [
+            "$uperSecret123",
+            "$uperSecretPassphrase",
+            "$dbPassword2024",
+            "$ecret99password",
+            "$6$rounds=5000$saltsalt$Zk3Qf9XtLm2Np7Rs",
+            "$argon2id$v=19$m=65536,t=3,p=4$c29tZXNhbHQ",
+            "${9f8e7d6c5b4a}",
+            "$HOME-Zk3Qf9XtLm2Np7Rs",
+            "${PREFIX}Zk3Qf9XtLm2Np7Rs",
+            "{{ prefix }}Zk3Qf9XtLm2Np7Rs",
+            "%s3cretPassw0rd",
+            "%p@ssword-2024",
+            "{9f8e7d6c5b4a!}",
+        ] {
+            let line = format!("password = \"{value}\"");
+            assert_eq!(
+                redact_secrets(&line),
+                "password = \"[REDACTED:SECRET]\"",
+                "{value}"
+            );
+        }
+        for key in [
+            "client-secret",
+            "PRIVATE-TOKEN",
+            "Private-Token",
+            "x-vault-token",
+        ] {
+            assert_eq!(
+                redact_secrets(&format!("{key}: plain-words-only")),
+                format!("{key}: [REDACTED:SECRET]")
             );
         }
     }
