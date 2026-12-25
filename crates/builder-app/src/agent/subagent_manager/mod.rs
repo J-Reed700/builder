@@ -26,7 +26,7 @@ pub use types::{
 use approvals::{ApprovalBroker, ApprovalRequestMeta};
 use endpoint::EndpointCoordinator;
 use format::{COMPLETION_SEPARATOR, live_snapshot};
-use types::{ActiveWorkerGuard, Deliveries, FinalizePayload, LiveEntry};
+use types::{ActiveWorkerGuard, Deliveries, FinalizePayload, FinalizeResources, LiveEntry};
 use worker::{
     FollowupWorkerContext, SpawnWorkerContext, panic_message, run_followup_worker,
     run_spawned_worker,
@@ -617,7 +617,6 @@ impl SubagentManager {
         let spawn_result = spawn_thread(
             "builder-subagent",
             Box::new(move || {
-                let _held = held;
                 let Some(mut child_store) = worker_store
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -637,7 +636,8 @@ impl SubagentManager {
                     started_at,
                     fg_tx,
                     detach_rx: detach_for_thread,
-                    _endpoint_run: endpoint_run,
+                    session_lock: Some(Box::new(held)),
+                    endpoint_run: Some(endpoint_run),
                     disarmed: false,
                 };
                 let panic_result = catch_unwind(AssertUnwindSafe(|| {
@@ -824,7 +824,6 @@ impl SubagentManager {
         let spawn_result = spawn_thread(
             "builder-subagent-msg",
             Box::new(move || {
-                let _held = held;
                 let mut guard = ActiveWorkerGuard {
                     manager: Arc::clone(&manager),
                     session_id: child_session.clone(),
@@ -838,7 +837,8 @@ impl SubagentManager {
                     started_at,
                     fg_tx: None,
                     detach_rx,
-                    _endpoint_run: endpoint_run,
+                    session_lock: Some(Box::new(held)),
+                    endpoint_run: Some(endpoint_run),
                     disarmed: false,
                 };
                 let panic_result = catch_unwind(AssertUnwindSafe(|| {
@@ -885,20 +885,21 @@ impl SubagentManager {
         &self,
         child_store: &mut S,
         payload: FinalizePayload<'_>,
-        fg_tx: Option<oneshot::Sender<ForegroundWaitOutcome>>,
+        resources: FinalizeResources,
         detach_rx: &watch::Receiver<bool>,
     ) {
-        if *detach_rx.borrow() {
+        let detached = *detach_rx.borrow();
+        if detached {
             let _ = with_retries(|| {
                 child_store.update_subagent_mode(payload.session_id, SubagentMode::Background)
             });
         }
-        self.close_entry(&payload);
-        let handed = self.hand_to_foreground(&payload, fg_tx, detach_rx);
-        // One write makes the record final, with the report delivered when
-        // the foreground call has it, else undelivered until the parent's
-        // journal has it, so a restart finds it. It is written before the
-        // report is queued: a delivery that marks it delivered comes after.
+        // One write makes the record final while we still hold the session
+        // lock, with the report marked delivered when a live foreground waiter
+        // is ready to receive it. Releasing the OS session lock and endpoint
+        // slot *before* publishing terminal status or waking any caller
+        // ensures an immediate follow-up cannot race against our own lock file.
+        let will_hand = !detached && resources.fg_tx.as_ref().is_some_and(|tx| !tx.is_closed());
         let finish_meta = SubagentFinishMeta {
             status: payload.status,
             actions: payload.actions,
@@ -910,7 +911,7 @@ impl SubagentManager {
             error: payload.error,
             report: Some(SavedReport {
                 text: &payload.report,
-                delivered: handed,
+                delivered: will_hand,
             }),
         };
         if let Err(error) =
@@ -923,11 +924,30 @@ impl SubagentManager {
                 crate::short_id(payload.session_id)
             );
         }
+        drop(resources.session_lock);
+        drop(resources.endpoint_run);
+
+        self.close_entry(&payload);
         let session_id = payload.session_id.to_owned();
+        let handed = self.hand_to_foreground(&payload, resources.fg_tx, detach_rx);
+        if will_hand && !handed {
+            if *detach_rx.borrow() {
+                let _ = with_retries(|| {
+                    child_store.update_subagent_mode(&session_id, SubagentMode::Background)
+                });
+            }
+            let _ = with_retries(|| {
+                child_store.set_subagents_delivered(std::slice::from_ref(&session_id), false)
+            });
+        }
         if !handed {
             self.queue_completion(payload);
         }
-        self.update_entry(&session_id, |entry| entry.settled = true);
+        self.update_entry(&session_id, |entry| {
+            if entry.snapshot.status.is_terminal() {
+                entry.settled = true;
+            }
+        });
     }
 
     /// Settle a worker that ended without saying how ([`ActiveWorkerGuard`]):
@@ -944,7 +964,11 @@ impl SubagentManager {
         if !self.hand_to_foreground(&payload, fg_tx, detach_rx) {
             self.queue_completion(payload);
         }
-        self.update_entry(&session_id, |entry| entry.settled = true);
+        self.update_entry(&session_id, |entry| {
+            if entry.snapshot.status.is_terminal() {
+                entry.settled = true;
+            }
+        });
     }
 
     /// Show the live entry as finished, with what the run ended with.
@@ -1191,5 +1215,90 @@ mod spawn_failure_tests {
         assert!(format!("{followup_err:#}").contains("Failed to spawn subagent follow-up thread"));
         assert!(manager.take_completions(Some(&parent)).is_empty());
         assert_eq!(manager.active_on_endpoint(&endpoint_key), 0);
+    }
+
+    #[test]
+    fn finish_releases_session_lock_and_endpoint_before_completion_is_visible() {
+        use builder_core::domain::execution::ToolOutcome;
+        use builder_core::domain::session::SessionLocks;
+        use types::WorkerEnd;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let mut parent_store = Store::open(home.path()).unwrap();
+        let parent = parent_store
+            .create("parent", "local", dir.path(), "sys")
+            .unwrap();
+        let mut child_store = Store::open(home.path()).unwrap();
+        let child = child_store
+            .create_subagent(&parent, "call-lock", "child", "sys")
+            .unwrap();
+        let profile = Profile::default();
+        let endpoint_key = profile.endpoint_key();
+        child_store
+            .record_subagent_start(
+                &child,
+                &SubagentStartMeta {
+                    description: "inspect",
+                    model: &profile.model,
+                    isolation: SubagentIsolation::ReadOnly,
+                    mode: SubagentMode::Background,
+                    context_window: profile.context_tokens,
+                },
+            )
+            .unwrap();
+
+        let manager = SubagentManager::new(false);
+        let endpoint_run = manager
+            .endpoints
+            .register_run(&endpoint_key, &profile.model, false)
+            .unwrap();
+        let held = child_store.lock(&child).unwrap();
+        assert!(
+            parent_store.lock(&child).is_err(),
+            "session lock must be held while worker is active"
+        );
+        assert_eq!(manager.active_on_endpoint(&endpoint_key), 1);
+
+        let (_detach_tx, detach_rx) = watch::channel(true);
+        let mut guard = ActiveWorkerGuard {
+            manager: Arc::clone(&manager),
+            session_id: child.clone(),
+            call_id: "call-lock".into(),
+            parent_id: parent.clone(),
+            description: "inspect".into(),
+            model: profile.model.clone(),
+            isolation: SubagentIsolation::ReadOnly,
+            context_window: profile.context_tokens,
+            started_at: Instant::now(),
+            fg_tx: None,
+            detach_rx,
+            session_lock: Some(Box::new(held)),
+            endpoint_run: Some(endpoint_run),
+            disarmed: false,
+        };
+
+        guard.finish(
+            &mut child_store,
+            WorkerEnd {
+                status: SubagentStatus::Completed,
+                metrics: None,
+                summary: Some("done"),
+                error: None,
+                report: "All good.".into(),
+                tool_outcome: ToolOutcome::Succeeded,
+            },
+        );
+
+        // Even before `guard` itself drops, completion is visible AND both the
+        // OS session lock and endpoint slot are already released so an
+        // immediate follow-up cannot race on Windows or Unix.
+        assert!(manager.has_pending_completions(Some(&parent)));
+        assert_eq!(manager.active_on_endpoint(&endpoint_key), 0);
+        let relock = parent_store
+            .lock(&child)
+            .expect("session lock must already be released once completion is visible");
+        drop(relock);
+        drop(guard);
     }
 }
