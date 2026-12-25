@@ -36,6 +36,7 @@ use builder_config::RoleTarget;
 use builder_core::domain::{
     protocol::{Message, Role},
     session::{JournalRepository, SessionRepository, TurnRepository},
+    subagent::{SubagentFinishMeta, SubagentRepository, SubagentStatus},
 };
 use builder_provider::{Endpoint, ModelCatalog, ModelEntry};
 use builder_store::Store;
@@ -330,6 +331,32 @@ async fn run_panel_review(
         }
 
         let elapsed = started.elapsed();
+        let (sub_status, sub_summary, sub_error) = match &outcome {
+            PanelOutcome::Accepted(report) => (
+                SubagentStatus::Completed,
+                Some(report.summary.as_str()),
+                None,
+            ),
+            PanelOutcome::Incomplete(reason) => {
+                (SubagentStatus::Stopped, None, Some(reason.as_str()))
+            }
+            PanelOutcome::Failed(reason) => (SubagentStatus::Failed, None, Some(reason.as_str())),
+        };
+        let _ = store.finish_subagent(
+            &child_session,
+            &SubagentFinishMeta {
+                status: sub_status,
+                actions: 0,
+                context_used: 0,
+                context_window: None,
+                total_tokens: 0,
+                elapsed_ms: elapsed.as_millis() as u64,
+                summary: sub_summary,
+                error: sub_error,
+                report: None,
+            },
+        );
+        let _ = store.set_subagents_delivered(std::slice::from_ref(&child_session), true);
         let summary_line = match &outcome {
             PanelOutcome::Accepted(report) => format!(
                 "✓ {} accepted ({} findings) in {}",
@@ -532,7 +559,10 @@ fn default_initial_members(state: &session::Session, current_model: &str) -> Vec
 fn parse_explicit_members(specs: &[String], state: &session::Session) -> Result<Vec<PanelMember>> {
     let mut members = Vec::with_capacity(specs.len());
     for raw in specs {
-        let target = RoleTarget::parse(raw).with_context(|| format!("Invalid reviewer '{raw}'"))?;
+        let target = match state.config.resolve_alias(raw)? {
+            Some(aliased) => aliased,
+            None => RoleTarget::parse(raw).with_context(|| format!("Invalid reviewer '{raw}'"))?,
+        };
         let profile = target.profile.unwrap_or_else(|| state.profile_name.clone());
         let model = match target.model {
             Some(model) => model,
