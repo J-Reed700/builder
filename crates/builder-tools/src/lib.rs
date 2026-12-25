@@ -15,7 +15,9 @@ pub use registry::action::{
     SUBAGENT_DESCRIPTION_BYTES, SUBAGENT_EVIDENCE, SUBAGENT_PROMPT_BYTES, SUBAGENT_TOOL,
 };
 pub use registry::display::{call_summary, result_note};
-pub use registry::memory::definitions as memory_definitions;
+pub use registry::memory::{
+    definitions as memory_definitions, read_definitions as memory_read_definitions,
+};
 pub(crate) use registry::schema;
 pub use registry::{
     definitions, definitions_with_pipeline, definitions_with_pipeline_and_phase,

@@ -169,7 +169,8 @@ struct RunSetup {
     /// invalidate Strata/llama.cpp and Anthropic KV prefix caches; all
     /// constraints are enforced via trailing runtime context and runtime call
     /// guards. Only a change of profile, which changes the model and so the
-    /// cache, rebuilds them.
+    /// cache, rebuilds them. A read-only run starts without the tools that
+    /// write memory, and stays read-only to its end.
     definitions: Vec<Value>,
     parallel_notice: Option<Message>,
 }
@@ -181,7 +182,11 @@ impl RunSetup {
         } else {
             None
         };
-        let mut definitions = build_static_tool_definitions(&agent.profile, agent.memory.is_some());
+        let mut definitions = build_static_tool_definitions(
+            &agent.profile,
+            agent.memory.is_some(),
+            agent.approval == ApprovalMode::ReadOnly,
+        );
         if agent.profile.tools && agent.review.is_some() {
             definitions.push(builder_tools::review_definition());
         }
@@ -988,7 +993,11 @@ fn build_parallel_notice(profile: &Profile, capacity: Option<usize>) -> Option<M
     })
 }
 
-fn build_static_tool_definitions(profile: &Profile, has_memory: bool) -> Vec<Value> {
+fn build_static_tool_definitions(
+    profile: &Profile,
+    has_memory: bool,
+    read_only: bool,
+) -> Vec<Value> {
     if !profile.tools {
         return vec![];
     }
@@ -998,7 +1007,11 @@ fn build_static_tool_definitions(profile: &Profile, has_memory: bool) -> Vec<Val
     }
     let mut tools = builder_tools::definitions_with_pipeline_and_phase(&tool_pipeline, None);
     if has_memory {
-        tools.extend(crate::memory::definitions());
+        tools.extend(if read_only {
+            builder_tools::memory_read_definitions()
+        } else {
+            crate::memory::definitions()
+        });
     }
     tools
 }
@@ -1457,6 +1470,33 @@ fn outside_code(content: &str) -> String {
         out.push_str(rest);
     }
     out
+}
+
+#[cfg(test)]
+mod definition_tests {
+    use super::*;
+
+    #[test]
+    fn a_read_only_run_is_not_offered_the_tools_that_write_memory() {
+        let offered = |read_only| {
+            build_static_tool_definitions(&Profile::default(), true, read_only)
+                .iter()
+                .filter_map(|tool| tool["function"]["name"].as_str())
+                .filter(|name| name.starts_with("memory_"))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(offered(true), ["memory_search", "memory_get"]);
+        assert_eq!(
+            offered(false),
+            [
+                "memory_search",
+                "memory_get",
+                "memory_upsert",
+                "memory_forget"
+            ]
+        );
+    }
 }
 
 #[cfg(test)]
