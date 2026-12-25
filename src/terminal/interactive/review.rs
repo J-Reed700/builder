@@ -149,8 +149,12 @@ async fn run_single_review(
         Err(error) => Err(error),
     };
     review::leave(agent, saved);
+    // Dropping the intake removes the review's checkout.
     let had_checkout = gathered.worktree.is_some();
     drop(gathered);
+    // A review paused or stopped before its end must not go on as an
+    // ordinary turn: with a checkout of its own, its tools would read the
+    // user's checkout, not the change.
     if pending(&store.messages(&agent.session)?) {
         store.interrupt_turn(&agent.session, None)?;
         let command = if raw_arguments.is_empty() {
@@ -316,30 +320,31 @@ async fn run_panel_review(
     // Drop the intake now so the temporary review worktree is cleaned up before
     // printing the final synthesis and restarting background upkeep.
     drop(gathered);
-    if idle_work.is_none() {
-        *idle_work = start_idle_work(agent, state);
-    }
-    if stopped && entries.iter().all(|entry| entry.report().is_none()) {
+    let recorded = if stopped && entries.iter().all(|entry| entry.report().is_none()) {
         eprintln!(
             "{} The review panel stopped before any reviewer finished.",
             style("!").yellow()
         );
-        return Ok(());
-    }
-
-    let markdown = panel::render_markdown(&brief, &entries);
-    if plain {
-        println!("\n{markdown}");
+        Ok(())
     } else {
-        print_styled_comparison(&brief, &entries);
+        let markdown = panel::render_markdown(&brief, &entries);
+        if plain {
+            println!("\n{markdown}");
+        } else {
+            print_styled_comparison(&brief, &entries);
+        }
+        let reviewers: Vec<&str> = entries.iter().map(|entry| entry.label.as_str()).collect();
+        let note = format!(
+            "Multi-model /review panel of {} ({})",
+            brief.label,
+            reviewers.join(", ")
+        );
+        record_panel(store, &agent.session, note, markdown)
+    };
+    if idle_work.is_none() {
+        *idle_work = start_idle_work(agent, state);
     }
-    let reviewers: Vec<&str> = entries.iter().map(|entry| entry.label.as_str()).collect();
-    let note = format!(
-        "Multi-model /review panel of {} ({})",
-        brief.label,
-        reviewers.join(", ")
-    );
-    record_panel(store, &agent.session, note, markdown)
+    recorded
 }
 
 /// Put the comparison into the conversation, so the user can follow up on it
