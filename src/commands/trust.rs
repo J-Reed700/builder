@@ -279,6 +279,9 @@ struct Review {
     settings: Vec<Vec<String>>,
     /// Files that are there but will not load, and what trusting them does.
     unloadable: Vec<Vec<String>>,
+    /// The skill directories that trusting also loads (see
+    /// [`Gate::skill_dirs`]).
+    skill_dirs: String,
 }
 
 impl Review {
@@ -289,6 +292,7 @@ impl Review {
             files: gate.present().join(", "),
             changed: gate.state() == TrustState::Changed,
             changes: gate.changes().map(<[String]>::to_vec),
+            skill_dirs: gate.skill_dirs().join(" and "),
             ..Self::default()
         };
         for file in gate.present() {
@@ -402,6 +406,15 @@ impl Review {
             bail!(
                 "This workspace's configuration is too long to review here ({lines} lines). \
                  Read {files} yourself; then `builder trust --yes` trusts them as they are."
+            );
+        }
+        if !self.skill_dirs.is_empty() {
+            let _ = write!(
+                out,
+                "\nTrusting it also loads the skills in {}: instructions the model may \
+                 follow. They are not part of the pin, so a later change to them does \
+                 not ask again.\n",
+                self.skill_dirs
             );
         }
         // Nothing the files said may reach the terminal as a sequence. Escaping
