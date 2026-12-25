@@ -26,17 +26,23 @@ fn sample(definition: &Value) -> Option<Action> {
     let required = schema.get("required")?.as_array()?;
     let mut arguments = serde_json::Map::new();
     for key in required.iter().filter_map(Value::as_str) {
-        let kind = properties.get(key)?.get("type")?.as_str()?;
-        arguments.insert(
-            key.to_owned(),
-            match kind {
+        let property = properties.get(key)?;
+        let value = if let Some(first_enum) = property
+            .get("enum")
+            .and_then(Value::as_array)
+            .and_then(|values| values.first())
+        {
+            first_enum.clone()
+        } else {
+            match property.get("type")?.as_str()? {
                 "string" => json!("a"),
                 "integer" | "number" => json!(1),
                 "boolean" => json!(false),
                 "array" => json!([]),
                 _ => json!({}),
-            },
-        );
+            }
+        };
+        arguments.insert(key.to_owned(), value);
     }
     Action::from_call(&ToolCall {
         id: "sample".into(),
@@ -49,11 +55,13 @@ fn sample(definition: &Value) -> Option<Action> {
     .ok()
 }
 
-/// Every built-in tool definition, memory tools included.
+/// Every built-in tool definition, including memory, skill, review, and handoff tools.
 fn defined() -> Vec<Value> {
     let mut tools = crate::definitions();
     tools.extend(crate::memory_definitions());
     tools.push(crate::extensions::skills::read_skill_tool_definition());
+    tools.push(crate::review_definition());
+    tools.push(crate::phase_handoff_definition());
     tools
 }
 
@@ -205,14 +213,23 @@ mod tests {
             "code_search",
             "memory_search",
             "memory_get",
-            "memory_upsert",
             "todo_write",
             "shell_logs",
             "read_skill",
+            "review_report",
+            "phase_handoff",
         ] {
             assert!(reads.contains(tool), "{tool} is a read: {reads:?}");
         }
-        for tool in ["shell", "shell_bg", "write_file", "research", "subagent"] {
+        for tool in [
+            "shell",
+            "shell_bg",
+            "write_file",
+            "memory_upsert",
+            "memory_forget",
+            "research",
+            "subagent",
+        ] {
             assert!(!reads.contains(tool), "{tool} is not read-only");
         }
         assert_eq!(
@@ -224,13 +241,27 @@ mod tests {
     #[test]
     fn an_ask_for_a_tool_that_only_reads_is_reported_as_inert() {
         let warnings = permission_warnings(&config(
-            &["Read_File", "memory_upsert", "research", "shell"],
+            &[
+                "Read_File",
+                "memory_get",
+                "memory_upsert",
+                "review_report",
+                "phase_handoff",
+                "research",
+                "shell",
+            ],
             &[],
         ));
-        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert_eq!(warnings.len(), 5, "{warnings:?}");
         assert!(warnings[0].contains("Read_File") && warnings[0].contains("no effect"));
-        assert!(warnings[1].contains("memory_upsert"));
-        assert!(warnings[2].contains("research") && warnings[2].contains("only asks"));
+        assert!(warnings[1].contains("memory_get") && warnings[1].contains("no effect"));
+        assert!(warnings[2].contains("review_report") && warnings[2].contains("no effect"));
+        assert!(warnings[3].contains("phase_handoff") && warnings[3].contains("no effect"));
+        assert!(warnings[4].contains("research") && warnings[4].contains("only asks"));
+        assert!(
+            !warnings.iter().any(|w| w.contains("memory_upsert")),
+            "memory_upsert is Risk::Write so ask_tools is active: {warnings:?}"
+        );
         assert!(permission_warnings(&PermissionsConfig::default()).is_empty());
     }
 
@@ -250,7 +281,16 @@ mod tests {
 
     #[test]
     fn a_name_that_is_no_tool_is_reported_with_a_hint() {
-        let warnings = permission_warnings(&config(&[], &["shel", "mcp__x__y", "shell_bg"]));
+        let warnings = permission_warnings(&config(
+            &[],
+            &[
+                "shel",
+                "mcp__x__y",
+                "shell_bg",
+                "review_report",
+                "phase_handoff",
+            ],
+        ));
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("`shel`") && warnings[0].contains("Did you mean `shell`"));
     }

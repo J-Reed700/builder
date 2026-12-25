@@ -60,9 +60,14 @@ pub(super) struct Lexed {
 }
 
 pub(super) fn lex(input: &str) -> Lexed {
+    lex_at(input, 0)
+}
+
+fn lex_at(input: &str, depth: usize) -> Lexed {
     let mut lexer = Lexer {
         chars: input.chars().collect(),
         at: 0,
+        depth,
         out: Lexed::default(),
         heredocs: Vec::new(),
     };
@@ -79,6 +84,7 @@ pub(super) struct Heredoc {
 pub(super) struct Lexer {
     pub(super) chars: Vec<char>,
     pub(super) at: usize,
+    pub(super) depth: usize,
     pub(super) out: Lexed,
     pub(super) heredocs: Vec<Heredoc>,
 }
@@ -220,9 +226,14 @@ impl Lexer {
     /// Record the substitutions in text the shell expands without word
     /// splitting, such as a here-document body.
     fn expansions_in(&mut self, text: &str) {
+        if self.depth >= super::resolver::MAX_DEPTH {
+            self.out.malformed = true;
+            return;
+        }
         let mut inner = Lexer {
             chars: text.chars().collect(),
             at: 0,
+            depth: self.depth + 1,
             out: Lexed::default(),
             heredocs: Vec::new(),
         };
@@ -332,10 +343,14 @@ impl Lexer {
             self.at = self.chars.len();
             return source;
         }
-        let inner: String = self.chars[start..end].iter().collect();
-        let lexed = lex(&inner);
-        self.out.nested.extend(lexed.nested);
-        self.out.malformed |= lexed.malformed;
+        if self.depth >= super::resolver::MAX_DEPTH {
+            self.out.malformed = true;
+        } else {
+            let inner: String = self.chars[start..end].iter().collect();
+            let lexed = lex_at(&inner, self.depth + 1);
+            self.out.nested.extend(lexed.nested);
+            self.out.malformed |= lexed.malformed;
+        }
         let source = self.chars[self.at..=end].iter().collect();
         self.at = end + 1;
         source

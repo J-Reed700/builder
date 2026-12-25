@@ -49,12 +49,19 @@ const HIDDEN_HOME_DIRS: &[&str] = &[
     ".terraform.d",
 ];
 
+/// Credential directories under `$XDG_CONFIG_HOME` when set outside `$HOME/.config`.
+const HIDDEN_XDG_CONFIG_DIRS: &[&str] = &["gcloud", "gh", "hub"];
+
+/// Credential files under `$CARGO_HOME` when set outside `$HOME/.cargo`.
+const HIDDEN_CARGO_FILES: &[&str] = &["credentials.toml", "credentials"];
+
 /// Credential files under `$HOME`, replaced by an empty read-only file.
 const HIDDEN_HOME_FILES: &[&str] = &[
     ".netrc",
     ".git-credentials",
     ".npmrc",
     ".pypirc",
+    ".config/hub",
     ".cargo/credentials.toml",
     ".cargo/credentials",
 ];
@@ -82,6 +89,9 @@ fn submodule_git_dirs(git: &Path) -> Vec<PathBuf> {
         if depth == 0 {
             return;
         }
+        if !std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) {
+            return;
+        }
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
@@ -90,7 +100,7 @@ fn submodule_git_dirs(git: &Path) -> Vec<PathBuf> {
                 continue;
             }
             let path = entry.path();
-            if path.join("HEAD").is_file() {
+            if std::fs::symlink_metadata(path.join("HEAD")).is_ok_and(|meta| meta.is_file()) {
                 collect(&path.join("modules"), depth - 1, found);
                 found.push(path);
             } else {
@@ -103,10 +113,87 @@ fn submodule_git_dirs(git: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// Create the protected directories a sandboxed command could otherwise create
-/// and fill itself, since only a path that exists can be bound read-only:
-/// the directories of the gated files (`.builder`) always, and `hooks` in `.git` and in each submodule's git
-/// directory when `.git` is a repository directory. A `.git` file (a linked
+fn verify_real_dir(path: &Path) -> Result<()> {
+    let meta = std::fs::symlink_metadata(path)?;
+    ensure!(
+        !meta.file_type().is_symlink(),
+        "Refusing to traverse symlink at protected path {}",
+        path.display()
+    );
+    ensure!(
+        meta.is_dir(),
+        "Expected directory at protected path {}",
+        path.display()
+    );
+    Ok(())
+}
+
+/// Ensure `base.join(relative)` exists as a real (non-symlink) directory,
+/// checking every path component with `symlink_metadata` so a planted symlink
+/// can never redirect directory creation outside the workspace.
+fn ensure_real_dir_under(base: &Path, relative: &Path) -> Result<()> {
+    let mut current = base.to_path_buf();
+    for component in relative.components() {
+        current.push(component);
+        match std::fs::symlink_metadata(&current) {
+            Ok(_) => verify_real_dir(&current)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::create_dir(&current) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                        verify_real_dir(&current)?;
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+fn verify_real_file(path: &Path) -> Result<()> {
+    let meta = std::fs::symlink_metadata(path)?;
+    ensure!(
+        !meta.file_type().is_symlink(),
+        "Refusing symlink at protected path {}",
+        path.display()
+    );
+    ensure!(
+        meta.is_file(),
+        "Expected regular file at protected path {}",
+        path.display()
+    );
+    Ok(())
+}
+
+/// Ensure `path` exists as a real (non-symlink) regular file, creating an
+/// empty one if absent and refusing symlinks or non-file entries.
+fn ensure_real_file(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => verify_real_file(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+            {
+                Ok(_) => Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    verify_real_file(path)
+                }
+                Err(err) => Err(err.into()),
+            }
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Create the protected directories and placeholder files a sandboxed command
+/// could otherwise create and fill itself, since only a path that exists can be
+/// bound read-only: the directories of the gated files (`.builder`) always, and
+/// `hooks`, `config`, and `info/attributes` in `.git` and in each submodule's
+/// git directory when `.git` is a repository directory. A `.git` file (a linked
 /// worktree) points outside the workspace, which the read-only root already
 /// covers. A workspace with no `.git` at all stays unprotected: a sandboxed
 /// `git init` can create one, so do not run git there outside the sandbox on a
@@ -114,29 +201,43 @@ fn submodule_git_dirs(git: &Path) -> Vec<PathBuf> {
 fn create_protected_dirs(workspace_root: &Path) -> Result<()> {
     for (entry, is_dir) in trust::gated_top_level() {
         if is_dir {
-            std::fs::create_dir_all(workspace_root.join(entry))?;
+            ensure_real_dir_under(workspace_root, Path::new(entry))?;
         }
     }
     let git = workspace_root.join(".git");
-    if git.is_dir() {
-        std::fs::create_dir_all(git.join("hooks"))?;
-        // An empty file, so there is something to bind read-only: otherwise a
-        // sandboxed command could create `info/attributes` itself.
-        std::fs::create_dir_all(git.join("info"))?;
-        let attributes = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(git.join("info/attributes"));
-        if let Err(error) = attributes
-            && error.kind() != std::io::ErrorKind::AlreadyExists
-        {
-            return Err(error.into());
+    let git_meta = match std::fs::symlink_metadata(&git) {
+        Ok(meta) => {
+            ensure!(
+                !meta.file_type().is_symlink(),
+                "Refusing symlink at protected path {}",
+                git.display()
+            );
+            Some(meta)
         }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    if git_meta.is_some_and(|meta| meta.is_dir()) {
+        ensure_real_dir_under(&git, Path::new("hooks"))?;
+        // Empty placeholder files, so there is always something to bind
+        // read-only: otherwise a sandboxed command could create them itself.
+        ensure_real_dir_under(&git, Path::new("info"))?;
+        ensure_real_file(&git.join("info/attributes"))?;
+        ensure_real_file(&git.join("config"))?;
         for module in submodule_git_dirs(&git) {
-            std::fs::create_dir_all(module.join("hooks"))?;
+            ensure_real_dir_under(&module, Path::new("hooks"))?;
+            ensure_real_dir_under(&module, Path::new("info"))?;
+            ensure_real_file(&module.join("info/attributes"))?;
+            ensure_real_file(&module.join("config"))?;
         }
     }
     Ok(())
+}
+
+/// Canonicalize `path` when possible so bind arguments stay consistent with
+/// canonical `starts_with` checks.
+fn canonical_mount_path(path: &Path) -> PathBuf {
+    dunce::canonicalize(path).unwrap_or_else(|_| path.to_owned())
 }
 
 /// The workspace paths to re-bind read-only on top of the writable workspace.
@@ -144,23 +245,33 @@ fn protected_workspace_paths(workspace_root: &Path) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = protected_relative_paths()
         .into_iter()
         .map(|relative| workspace_root.join(relative))
-        .filter(|path| path.exists())
+        .filter(|path| {
+            std::fs::symlink_metadata(path).is_ok_and(|meta| !meta.file_type().is_symlink())
+        })
+        .map(|path| canonical_mount_path(&path))
         .collect();
-    for module in submodule_git_dirs(&workspace_root.join(".git")) {
-        let hooks = module.join("hooks");
-        if hooks.is_dir() {
-            paths.push(hooks);
-        }
-        let config = module.join("config");
-        if config.is_file() {
-            paths.push(config);
+    let git = workspace_root.join(".git");
+    if std::fs::symlink_metadata(&git).is_ok_and(|meta| meta.is_dir()) {
+        for module in submodule_git_dirs(&git) {
+            let hooks = module.join("hooks");
+            if std::fs::symlink_metadata(&hooks).is_ok_and(|meta| meta.is_dir()) {
+                paths.push(canonical_mount_path(&hooks));
+            }
+            let config = module.join("config");
+            if std::fs::symlink_metadata(&config).is_ok_and(|meta| meta.is_file()) {
+                paths.push(canonical_mount_path(&config));
+            }
+            let attributes = module.join("info/attributes");
+            if std::fs::symlink_metadata(&attributes).is_ok_and(|meta| meta.is_file()) {
+                paths.push(canonical_mount_path(&attributes));
+            }
         }
     }
     paths
 }
 
 /// Whether, and how, shell commands are sandboxed.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub enum SandboxMode {
     /// Commands run as ordinary scrubbed-environment shell commands.
     #[default]
@@ -208,7 +319,7 @@ impl SandboxMode {
 }
 
 /// Policy governing optional OS sandboxing of shell commands.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct SandboxPolicy {
     /// Whether shell commands run under `bwrap` (Linux only).
     pub mode: SandboxMode,
@@ -223,6 +334,12 @@ pub struct SandboxPolicy {
     /// [`HIDDEN_HOME_FILES`] are hidden when sandboxed. `None` hides nothing
     /// under it.
     pub home: Option<PathBuf>,
+    /// Custom `XDG_CONFIG_HOME` directory whose credential subdirectories
+    /// (`gcloud`, `gh`, `hub`) are also hidden when sandboxed.
+    pub xdg_config_home: Option<PathBuf>,
+    /// Custom `CARGO_HOME` directory whose credential files
+    /// (`credentials.toml`, `credentials`) are also hidden when sandboxed.
+    pub cargo_home: Option<PathBuf>,
     /// Builder's user configuration directory (provider keys, the trusted
     /// workspace list, user hooks and MCP servers), hidden when sandboxed
     /// wherever it lives. `None` hides nothing.
@@ -235,6 +352,8 @@ impl SandboxPolicy {
         Self {
             mode: SandboxMode::Enabled,
             home: home_dir(),
+            xdg_config_home: xdg_config_home_dir(),
+            cargo_home: cargo_home_dir(),
             ..Self::default()
         }
     }
@@ -268,6 +387,8 @@ impl SandboxPolicy {
             mode: SandboxMode::resolve(sandbox_env, config.enabled),
             allow_network,
             home: home_dir(),
+            xdg_config_home: xdg_config_home_dir(),
+            cargo_home: cargo_home_dir(),
             ..Self::default()
         }
     }
@@ -279,17 +400,49 @@ impl SandboxPolicy {
     }
 
     /// The existing credential directories to hide, and the existing
-    /// credential files to blank out.
+    /// credential files to blank out, canonicalized and deduplicated.
     fn hidden_paths(&self) -> (Vec<PathBuf>, Vec<PathBuf>) {
-        let mut dirs = Vec::new();
-        let mut files = Vec::new();
+        let mut raw_dirs = Vec::new();
+        let mut raw_files = Vec::new();
         if let Some(home) = &self.home {
-            dirs.extend(HIDDEN_HOME_DIRS.iter().map(|relative| home.join(relative)));
-            files.extend(HIDDEN_HOME_FILES.iter().map(|relative| home.join(relative)));
+            raw_dirs.extend(HIDDEN_HOME_DIRS.iter().map(|relative| home.join(relative)));
+            raw_files.extend(HIDDEN_HOME_FILES.iter().map(|relative| home.join(relative)));
         }
-        dirs.extend(self.config_dir.clone());
-        dirs.retain(|path| path.is_dir());
-        files.retain(|path| path.is_file());
+        if let Some(xdg) = &self.xdg_config_home {
+            raw_dirs.extend(
+                HIDDEN_XDG_CONFIG_DIRS
+                    .iter()
+                    .map(|relative| xdg.join(relative)),
+            );
+            raw_files.push(xdg.join("hub"));
+        }
+        if let Some(cargo) = &self.cargo_home {
+            raw_files.extend(
+                HIDDEN_CARGO_FILES
+                    .iter()
+                    .map(|relative| cargo.join(relative)),
+            );
+        }
+        raw_dirs.extend(self.config_dir.clone());
+
+        let mut dirs = Vec::new();
+        for path in raw_dirs {
+            if path.is_dir() {
+                let canonical = canonical_mount_path(&path);
+                if !dirs.contains(&canonical) {
+                    dirs.push(canonical);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        for path in raw_files {
+            if path.is_file() {
+                let canonical = canonical_mount_path(&path);
+                if !files.contains(&canonical) {
+                    files.push(canonical);
+                }
+            }
+        }
         (dirs, files)
     }
 }
@@ -297,6 +450,19 @@ impl SandboxPolicy {
 fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+}
+
+fn xdg_config_home_dir() -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+}
+
+fn cargo_home_dir() -> Option<PathBuf> {
+    std::env::var_os("CARGO_HOME")
+        .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
 }
 
@@ -333,31 +499,16 @@ fn functional_bwrap() -> Option<&'static Path> {
     None
 }
 
-/// Build the `bwrap` argument list for running `command` inside `workspace_root`.
-///
-/// Mounts apply in order, and a later mount covers anything it overlaps, so
-/// the order is the security property: the broad binds (extra paths, then the
-/// workspace) come first, then the read-only protected workspace paths, and
-/// the credential hiding comes last so no bind can re-expose it. A workspace
-/// that is inside, or equal to, a hidden directory cannot be sandboxed
-/// (hiding would hide the workspace, skipping would expose the credentials),
-/// so that is an error. A workspace that is `$HOME` or an ancestor still gets
-/// the credential directories hidden.
-pub fn bwrap_args(
-    workspace_root: &Path,
-    policy: &SandboxPolicy,
-    command: &str,
-) -> Result<Vec<OsString>> {
+/// Shared `bwrap` mount, namespace, and credential-hiding arguments up to `--`.
+fn bwrap_mount_args(workspace_root: &Path, policy: &SandboxPolicy) -> Result<Vec<OsString>> {
     let (hidden_dirs, hidden_files) = policy.hidden_paths();
-    let workspace =
-        dunce::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_owned());
-    for dir in &hidden_dirs {
-        let hidden = dunce::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+    let workspace = canonical_mount_path(workspace_root);
+    for hidden in &hidden_dirs {
         ensure!(
-            !workspace.starts_with(&hidden),
+            !workspace.starts_with(hidden),
             "The workspace {} is inside {}, which the shell sandbox hides because it holds credentials or Builder's configuration. Refusing to run the command; run Builder from another directory or unset BUILDER_SANDBOX.",
             workspace.display(),
-            dir.display()
+            hidden.display()
         );
     }
 
@@ -387,25 +538,27 @@ pub fn bwrap_args(
 
     for path in &policy.extra_ro_binds {
         if path.exists() {
+            let canonical = canonical_mount_path(path);
             args.push("--ro-bind".into());
-            args.push(path.as_os_str().to_owned());
-            args.push(path.as_os_str().to_owned());
+            args.push(canonical.as_os_str().to_owned());
+            args.push(canonical.into_os_string());
         }
     }
     for path in &policy.extra_rw_binds {
         if path.exists() {
+            let canonical = canonical_mount_path(path);
             args.push("--bind".into());
-            args.push(path.as_os_str().to_owned());
-            args.push(path.as_os_str().to_owned());
+            args.push(canonical.as_os_str().to_owned());
+            args.push(canonical.into_os_string());
         }
     }
 
     // Bind workspace root read-write after the read-only `/`, then re-bind the
     // paths that later run outside the sandbox read-only on top of it.
     args.push("--bind".into());
-    args.push(workspace_root.as_os_str().to_owned());
-    args.push(workspace_root.as_os_str().to_owned());
-    for path in protected_workspace_paths(workspace_root) {
+    args.push(workspace.as_os_str().to_owned());
+    args.push(workspace.as_os_str().to_owned());
+    for path in protected_workspace_paths(&workspace) {
         args.push("--ro-bind".into());
         args.push(path.as_os_str().to_owned());
         args.push(path.into_os_string());
@@ -425,16 +578,49 @@ pub fn bwrap_args(
     }
 
     args.push("--chdir".into());
-    args.push(workspace_root.as_os_str().to_owned());
+    args.push(workspace.into_os_string());
 
     if !policy.allow_network {
         args.push("--unshare-net".into());
     }
 
     args.push("--".into());
+    Ok(args)
+}
+
+/// Build the `bwrap` argument list for running `command` inside `workspace_root`.
+///
+/// Mounts apply in order, and a later mount covers anything it overlaps, so
+/// the order is the security property: the broad binds (extra paths, then the
+/// workspace) come first, then the read-only protected workspace paths, and
+/// the credential hiding comes last so no bind can re-expose it. A workspace
+/// that is inside, or equal to, a hidden directory cannot be sandboxed
+/// (hiding would hide the workspace, skipping would expose the credentials),
+/// so that is an error. A workspace that is `$HOME` or an ancestor still gets
+/// the credential directories hidden.
+pub fn bwrap_args(
+    workspace_root: &Path,
+    policy: &SandboxPolicy,
+    command: &str,
+) -> Result<Vec<OsString>> {
+    let mut args = bwrap_mount_args(workspace_root, policy)?;
     args.push("sh".into());
     args.push("-c".into());
     args.push(command.into());
+    Ok(args)
+}
+
+/// Build the `bwrap` argument list for running `program` with `program_args`
+/// directly (without an intermediate shell) inside `workspace_root`.
+pub fn bwrap_program_args(
+    workspace_root: &Path,
+    policy: &SandboxPolicy,
+    program: &str,
+    program_args: &[String],
+) -> Result<Vec<OsString>> {
+    let mut args = bwrap_mount_args(workspace_root, policy)?;
+    args.push(program.into());
+    args.extend(program_args.iter().map(OsString::from));
     Ok(args)
 }
 
@@ -496,6 +682,46 @@ pub fn wrap_shell_command(
     Ok((process, false))
 }
 
+/// Build a scrubbed-environment [`tokio::process::Command`] for directly
+/// executing `program` with `program_args` (e.g. a language server), wrapping
+/// it in `bwrap` when the policy enables the sandbox.
+pub fn wrap_program_command(
+    workspace_root: &Path,
+    program: &str,
+    program_args: &[String],
+    policy: &SandboxPolicy,
+) -> Result<(tokio::process::Command, bool)> {
+    match &policy.mode {
+        SandboxMode::Disabled => {}
+        SandboxMode::Unrecognized(value) => bail!(
+            "BUILDER_SANDBOX={value:?} is not a recognized value (use 1, true, yes or on to enable the sandbox; 0, false, no, off or unset to disable it). Refusing to run the command."
+        ),
+        SandboxMode::Enabled => {
+            let Some(bwrap) = functional_bwrap() else {
+                bail!(
+                    "The shell sandbox is enabled (BUILDER_SANDBOX), but bubblewrap (`bwrap`) is not installed or cannot create namespaces here, and it is Linux-only. Refusing to run the command unsandboxed; install or fix bwrap, or unset BUILDER_SANDBOX."
+                );
+            };
+            create_protected_dirs(workspace_root)?;
+            let mut process = tokio::process::Command::new(bwrap);
+            process.args(bwrap_program_args(
+                workspace_root,
+                policy,
+                program,
+                program_args,
+            )?);
+            env::apply_scrubbed_env(&mut process);
+            process.current_dir(workspace_root);
+            return Ok((process, true));
+        }
+    }
+
+    let mut process = tokio::process::Command::new(program);
+    env::apply_scrubbed_env(&mut process);
+    process.args(program_args).current_dir(workspace_root);
+    Ok((process, false))
+}
+
 /// The first `name` on `PATH`. Only absolute `PATH` entries count: a relative
 /// one would resolve against the workspace, where a command could plant it.
 #[cfg(target_os = "linux")]
@@ -520,7 +746,7 @@ mod tests {
     }
 
     fn text(path: &Path) -> String {
-        path.to_string_lossy().into_owned()
+        canonical_mount_path(path).to_string_lossy().into_owned()
     }
 
     /// Where the mount `flag source dest` appears in `args`.
@@ -539,6 +765,8 @@ mod tests {
     fn policy_with_home(home: &Path) -> SandboxPolicy {
         SandboxPolicy {
             home: Some(home.to_owned()),
+            xdg_config_home: None,
+            cargo_home: None,
             ..SandboxPolicy::strict()
         }
     }
@@ -604,9 +832,13 @@ mod tests {
         for protected in [
             lib.join("hooks"),
             lib.join("config"),
+            lib.join("info/attributes"),
             deep.join("hooks"),
+            deep.join("config"),
+            deep.join("info/attributes"),
             inner.join("hooks"),
             inner.join("config"),
+            inner.join("info/attributes"),
         ] {
             let path = text(&protected);
             assert!(
@@ -614,9 +846,6 @@ mod tests {
                 "{path} must be bound read-only"
             );
         }
-        // `deep` has no config file, so there is nothing to bind there.
-        let missing = text(&deep.join("config"));
-        assert!(!args.contains(&missing));
         let junk = text(&git.join("modules/junk/hooks"));
         assert!(!args.contains(&junk));
     }
@@ -987,6 +1216,170 @@ mod tests {
                 .contains("Refusing to run the command unsandboxed"),
             "{error:#}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_protected_dirs_refuses_symlinks_at_protected_paths() {
+        let outside = tempfile::tempdir().unwrap();
+        let target_dir = outside.path().join("outside_dir");
+        std::fs::create_dir(&target_dir).unwrap();
+        let target_file = outside.path().join("outside_file");
+        std::fs::write(&target_file, "").unwrap();
+
+        // Symlinked `.builder`
+        let ws = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(&target_dir, ws.path().join(".builder")).unwrap();
+        let err = create_protected_dirs(ws.path()).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err:#}");
+
+        // Symlinked `.git`
+        let ws2 = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(&target_dir, ws2.path().join(".git")).unwrap();
+        let err = create_protected_dirs(ws2.path()).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err:#}");
+
+        // Symlinked `.git/info/attributes`
+        let ws3 = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws3.path().join(".git/info")).unwrap();
+        std::os::unix::fs::symlink(&target_file, ws3.path().join(".git/info/attributes")).unwrap();
+        let err = create_protected_dirs(ws3.path()).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err:#}");
+
+        // Symlinked submodule `hooks`
+        let ws4 = tempfile::tempdir().unwrap();
+        let git4 = ws4.path().join(".git");
+        std::fs::create_dir(&git4).unwrap();
+        let sub = fake_module(&git4, "sub");
+        std::os::unix::fs::symlink(&target_dir, sub.join("hooks")).unwrap();
+        let err = create_protected_dirs(ws4.path()).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err:#}");
+
+        // Symlinked `.git/modules -> outside` must never be traversed by `submodule_git_dirs`
+        // or written into by `create_protected_dirs`.
+        let ws5 = tempfile::tempdir().unwrap();
+        let git5 = ws5.path().join(".git");
+        std::fs::create_dir(&git5).unwrap();
+        let outside_sub = outside.path().join("outside_modules/escaped");
+        std::fs::create_dir_all(&outside_sub).unwrap();
+        std::fs::write(outside_sub.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::os::unix::fs::symlink(outside.path().join("outside_modules"), git5.join("modules"))
+            .unwrap();
+        assert!(
+            submodule_git_dirs(&git5).is_empty(),
+            "symlinked .git/modules must not be traversed"
+        );
+        create_protected_dirs(ws5.path()).unwrap();
+        assert!(
+            !outside_sub.join("hooks").exists() && !outside_sub.join("config").exists(),
+            "create_protected_dirs must not create files through symlinked .git/modules"
+        );
+    }
+
+    #[test]
+    fn create_protected_dirs_handles_concurrent_creation_cleanly() {
+        let ws = tempfile::tempdir().unwrap();
+        let git = ws.path().join(".git");
+        std::fs::create_dir(&git).unwrap();
+        let _sub = fake_module(&git, "sub");
+
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..8 {
+                let root = ws.path().to_path_buf();
+                handles.push(scope.spawn(move || create_protected_dirs(&root)));
+            }
+            for handle in handles {
+                handle.join().unwrap().unwrap();
+            }
+        });
+
+        assert!(ws.path().join(".builder").is_dir());
+        assert!(git.join("hooks").is_dir());
+        assert!(git.join("config").is_file());
+        assert!(git.join("info/attributes").is_file());
+        assert!(git.join("modules/sub/hooks").is_dir());
+        assert!(git.join("modules/sub/config").is_file());
+        assert!(git.join("modules/sub/info/attributes").is_file());
+    }
+
+    #[test]
+    fn custom_xdg_config_home_and_cargo_home_credentials_are_hidden() {
+        let home = tempfile::tempdir().unwrap();
+        let xdg = tempfile::tempdir().unwrap();
+        let cargo = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+
+        std::fs::create_dir_all(xdg.path().join("gcloud")).unwrap();
+        std::fs::create_dir_all(xdg.path().join("gh")).unwrap();
+        std::fs::write(xdg.path().join("hub"), "oauth_token: secret").unwrap();
+        std::fs::write(cargo.path().join("credentials.toml"), "token = \"x\"").unwrap();
+        std::fs::write(cargo.path().join("credentials"), "token = \"y\"").unwrap();
+
+        let policy = SandboxPolicy {
+            xdg_config_home: Some(xdg.path().to_owned()),
+            cargo_home: Some(cargo.path().to_owned()),
+            ..policy_with_home(home.path())
+        };
+        let args = args_for(ws.path(), &policy);
+        assert!(tmpfs_at(&args, &xdg.path().join("gcloud")).is_some());
+        assert!(tmpfs_at(&args, &xdg.path().join("gh")).is_some());
+        assert!(
+            mount_at(
+                &args,
+                "--ro-bind",
+                "/dev/null",
+                &text(&xdg.path().join("hub"))
+            )
+            .is_some()
+        );
+        assert!(
+            mount_at(
+                &args,
+                "--ro-bind",
+                "/dev/null",
+                &text(&cargo.path().join("credentials.toml"))
+            )
+            .is_some()
+        );
+        assert!(
+            mount_at(
+                &args,
+                "--ro-bind",
+                "/dev/null",
+                &text(&cargo.path().join("credentials"))
+            )
+            .is_some()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bwrap_args_canonicalizes_symlinked_workspace_and_program_args_work() {
+        let base = tempfile::tempdir().unwrap();
+        let real_ws = base.path().join("real_ws");
+        std::fs::create_dir(&real_ws).unwrap();
+        let link_ws = base.path().join("link_ws");
+        std::os::unix::fs::symlink(&real_ws, &link_ws).unwrap();
+
+        let args = bwrap_program_args(
+            &link_ws,
+            &SandboxPolicy {
+                home: None,
+                xdg_config_home: None,
+                cargo_home: None,
+                ..SandboxPolicy::strict()
+            },
+            "rust-analyzer",
+            &["--stdio".into()],
+        )
+        .unwrap()
+        .into_iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+        let canonical_ws = text(&real_ws);
+        assert!(mount_at(&args, "--bind", &canonical_ws, &canonical_ws).is_some());
+        assert!(args.ends_with(&["--".into(), "rust-analyzer".into(), "--stdio".into()]));
     }
 
     /// Runs `command` sandboxed in `workspace` with `policy`, returning whether

@@ -12,7 +12,7 @@ use std::{collections::BTreeSet, io::Read, path::Path};
 use crate::Workspace;
 
 // Bump when extraction changes so unchanged checkouts rebuild their artifacts.
-const SNAPSHOT_FORMAT_VERSION: u32 = 2;
+const SNAPSHOT_FORMAT_VERSION: u32 = 3;
 const CHUNK_LINES: usize = 120;
 const CHUNK_BYTES: usize = 7_000;
 const CHUNK_OVERLAP: usize = 12;
@@ -165,8 +165,20 @@ fn chunk_file(
     if content.is_empty() {
         return Ok(Vec::new());
     }
-    let lines = content.lines().collect::<Vec<_>>();
-    let mut declarations = syntax_declarations(language, content).unwrap_or_else(|| {
+    // Redact secrets line-by-line before storing chunks or extracting
+    // identifier references so credentials never enter the code index and
+    // multi-line PEM blocks preserve exact line numbers for later chunks.
+    let mut redactor = crate::security::redact::LineRedactor::default();
+    let redacted_lines = content
+        .lines()
+        .map(|line| redactor.redact_line(line))
+        .collect::<Vec<_>>();
+    let redacted = redacted_lines.join("\n");
+    let lines = redacted_lines
+        .iter()
+        .map(std::borrow::Cow::as_ref)
+        .collect::<Vec<_>>();
+    let mut declarations = syntax_declarations(language, &redacted).unwrap_or_else(|| {
         lines
             .iter()
             .enumerate()
@@ -738,6 +750,72 @@ mod tests {
                 "{language}: {declarations:?}"
             );
         }
+    }
+
+    #[test]
+    fn code_chunks_redact_secrets_while_preserving_file_hash() {
+        let root = tempfile::tempdir().unwrap();
+        let source = "pub fn connect() {\n    let key = \"sk-ant-api03-abcdefghijklmnop1234567890\";\n    let _ = key;\n}\n";
+        std::fs::write(root.path().join("client.rs"), source).unwrap();
+        let workspace = Workspace::unenforced(root.path()).unwrap();
+        let snapshot = capture(&workspace, &PipelineSettings::default()).unwrap();
+        assert_eq!(snapshot.files.len(), 1);
+        assert_eq!(snapshot.files[0].hash, digest(source.as_bytes()));
+        assert!(!snapshot.chunks.is_empty());
+        for chunk in &snapshot.chunks {
+            assert!(
+                !chunk.content.contains("sk-ant-api03"),
+                "secret leaked into chunk content: {}",
+                chunk.content
+            );
+            assert!(
+                chunk.content.contains("[REDACTED:ANTHROPIC_KEY]"),
+                "expected redaction marker: {}",
+                chunk.content
+            );
+            assert!(
+                !chunk
+                    .references
+                    .iter()
+                    .any(|r| r.contains("abcdefghijklmnop")),
+                "secret token leaked into chunk references: {:?}",
+                chunk.references
+            );
+        }
+    }
+
+    #[test]
+    fn multiline_pem_redaction_preserves_exact_chunk_line_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = concat!(
+            "const KEY: &str = \"\\\n",
+            "-----BEGIN RSA PRIVATE KEY-----\n",
+            "MIIEpAIBAAKCAQEA1234567890abcdef\n",
+            "-----END RSA PRIVATE KEY-----\n",
+            "\";\n",
+            "\n",
+            "pub fn after_key() -> u32 {\n",
+            "    42\n",
+            "}\n",
+        );
+        std::fs::write(dir.path().join("keys.rs"), source).unwrap();
+        let workspace = Workspace::unenforced(dir.path()).unwrap();
+        let snapshot = capture(&workspace, &PipelineSettings::default()).unwrap();
+        assert_eq!(snapshot.files[0].hash, digest(source.as_bytes()));
+        for chunk in &snapshot.chunks {
+            assert!(
+                !chunk.content.contains("MIIEpAIBAAKCAQEA"),
+                "PEM body leaked into chunk: {}",
+                chunk.content
+            );
+        }
+        let after = snapshot
+            .chunks
+            .iter()
+            .find(|c| c.symbols.iter().any(|s| s == "after_key"))
+            .expect("after_key chunk missing");
+        assert_eq!(after.start_line, 7);
+        assert_eq!(after.end_line, 9);
     }
 }
 

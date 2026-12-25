@@ -367,3 +367,81 @@ fn a_git_for_windows_command_is_a_known_subcommand_only_on_windows() {
         assert_eq!(is_git_subcommand(name), cfg!(windows), "{name}");
     }
 }
+
+#[test]
+fn deeply_nested_parameter_expansions_do_not_stack_overflow() {
+    let mut line = String::from("echo ");
+    for _ in 0..500 {
+        line.push_str("${a:-");
+    }
+    line.push_str("$(rm x)");
+    for _ in 0..500 {
+        line.push('}');
+    }
+    let resolved = resolve(&line);
+    assert!(
+        !resolved.opaque.is_empty(),
+        "deeply nested parameter expansion must be marked opaque: {resolved:?}"
+    );
+}
+
+#[test]
+fn windows_backslash_paths_reduce_to_program_name() {
+    assert_eq!(program_name(r"C:\bin\rm.exe"), "rm");
+    assert_eq!(program_name(r"C:\Windows\System32\CMD.EXE"), "CMD");
+    assert_eq!(program_name(r"C:/tools\git.bat"), "git");
+    assert!(runs(r#""C:\bin\rm.exe" -rf x"#, "rm -rf x"));
+    assert!(runs(r#"'C:\bin\RM.EXE' x"#, "rm x"));
+}
+
+#[test]
+fn git_config_env_exec_path_and_clone_config_are_resolved_or_flagged() {
+    // Space-separated `--config-env` must be flagged opaque just like `--config-env=`.
+    for line in [
+        "git --config-env core.pager=P log",
+        "git --config-env core.sshCommand=CMD fetch",
+        "git --config-env=core.pager=P log",
+    ] {
+        assert!(is_opaque(line), "{line}: {:?}", resolve(line));
+    }
+
+    // `--exec-path=...` and `--exec-path <dir>` must NEVER be skipped as benign flags.
+    for line in [
+        "git --exec-path=/tmp/evil status",
+        "git --exec-path /tmp/evil status",
+        "git --exec-path",
+    ] {
+        let resolved = resolve(line);
+        assert!(
+            !resolved.blind.is_empty(),
+            "{line} must be flagged blind: {resolved:?}"
+        );
+    }
+    // `--exec-path=/tmp/evil push` still resolves `git push` AND flags blind.
+    let exec_push = resolve("git --exec-path=/tmp/evil push");
+    assert!(!exec_push.blind.is_empty(), "{exec_push:?}");
+    assert!(
+        exec_push.commands.iter().any(|c| c == &["git", "push"]),
+        "{exec_push:?}"
+    );
+
+    // `git clone -c` / `--config` must resolve command-running config keys.
+    for line in [
+        "git clone -c core.sshCommand='rm x' https://example.com/repo",
+        "git clone -ccore.sshCommand='rm x' https://example.com/repo",
+        "git clone --config core.fsmonitor='rm x' https://example.com/repo",
+        "git clone --config=core.pager='rm x' https://example.com/repo",
+    ] {
+        assert!(runs(line, "rm x"), "{line}: {:?}", resolve(line));
+    }
+    // `core.hooksPath` overrides where git runs hooks -> flagged blind.
+    assert!(
+        !resolve("git clone -c core.hooksPath=/tmp/evil https://example.com/repo")
+            .blind
+            .is_empty()
+    );
+    // Benign clone config stays clean.
+    assert!(!is_opaque(
+        "git clone -c user.name=alice https://example.com/repo"
+    ));
+}

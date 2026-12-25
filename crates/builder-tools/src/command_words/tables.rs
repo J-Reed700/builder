@@ -467,6 +467,7 @@ pub(super) fn git_key_runs_value(key: &str) -> bool {
     matches!(
         key,
         "core.fsmonitor"
+            | "core.hookspath"
             | "core.sshcommand"
             | "core.pager"
             | "core.editor"
@@ -816,7 +817,6 @@ pub(super) const GIT: Options = Options {
         "icase-pathspecs",
         "no-optional-locks",
         "no-lazy-fetch",
-        "exec-path",
         "html-path",
         "man-path",
         "info-path",

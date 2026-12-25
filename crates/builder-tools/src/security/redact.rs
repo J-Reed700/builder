@@ -30,6 +30,10 @@ const TOKEN_RULES: &[(&str, &str)] = &[
         r"(?i)(\bBearer\s+)[A-Za-z0-9._~+/-]{16,}=*",
         "${1}[REDACTED:BEARER_TOKEN]",
     ),
+    (
+        r#"(?i)((?:Proxy-)?Authorization["']?\s*:\s*["']?Basic\s+)[A-Za-z0-9+/=_-]{6,}"#,
+        "${1}[REDACTED:BASIC_AUTH]",
+    ),
     // Three base64url segments whose header and payload are encoded JSON.
     (
         r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",
@@ -37,8 +41,9 @@ const TOKEN_RULES: &[(&str, &str)] = &[
     ),
 ];
 
-/// Identifier names whose assigned value is treated as a secret.
-const SECRET_KEY_NAME: &str = r"[A-Z0-9_]*(?:API_KEY|ACCESS_KEY|SECRET_KEY|PRIVATE_KEY|BASIC_AUTH|AUTH_TOKEN|SECRET|TOKEN|PASSWORD|PASSWD|KEY)";
+/// Identifier names (including hyphenated HTTP/config headers like `X-API-Key`)
+/// whose assigned value is treated as a secret.
+const SECRET_KEY_NAME: &str = r"(?:[A-Z0-9_][A-Z0-9_-]*)?(?:API[_-]KEY|ACCESS[_-]KEY|SECRET[_-]KEY|PRIVATE[_-]KEY|BASIC[_-]AUTH|AUTH[_-]TOKEN|SECRET|TOKEN|PASSWORD|PASSWD|KEY)";
 
 struct SecretPatterns {
     pem_private_key: Regex,
@@ -49,6 +54,8 @@ struct SecretPatterns {
     env_assignment: Regex,
     /// A line that ends in `KEY:` or `KEY=` with its value on a later line.
     dangling_assignment: Regex,
+    /// Exact match for a JSON object key name that carries a secret value.
+    secret_key_exact: Regex,
 }
 
 fn patterns() -> &'static SecretPatterns {
@@ -74,16 +81,18 @@ fn patterns() -> &'static SecretPatterns {
         // hold `@`, so it runs to the last `@` before the path.
         url_userinfo: Regex::new(r"(\b[A-Za-z][A-Za-z0-9+.-]*://[^\s/:@]*:)([^\s/]+)(@)")
             .expect("valid URL userinfo regex"),
-        // Matches KEY=value, key: value and JSON-style "password": "value"
-        // assignments (an optional closing quote sits between key and
-        // separator) for secret-bearing identifier names. Value filtering
-        // further rejects placeholders and source expressions.
+        // Matches KEY=value, key: value, X-API-Key: value and JSON-style
+        // "password": "value" assignments (an optional closing quote sits
+        // between key and separator) for secret-bearing identifier names.
+        // Value filtering further rejects placeholders and source expressions.
         env_assignment: Regex::new(&format!(
             r#"(?i)\b({SECRET_KEY_NAME})(["']?\s*[:=]\s*)(?:"([^"\r\n]{{8,}})"|'([^'\r\n]{{8,}})'|([^\s"'`,;)}}\]]{{8,}}))"#
         ))
         .expect("valid secret assignment regex"),
         dangling_assignment: Regex::new(&format!(r#"(?i)\b{SECRET_KEY_NAME}["']?\s*[:=]\s*$"#))
             .expect("valid dangling assignment regex"),
+        secret_key_exact: Regex::new(&format!(r"^(?i){SECRET_KEY_NAME}$"))
+            .expect("valid secret key regex"),
     })
 }
 
@@ -222,14 +231,140 @@ pub fn contains_secret(input: &str) -> bool {
     matches!(redact_secrets(input), Cow::Owned(_))
 }
 
+/// Recursively redact secrets in every string leaf of a JSON value in-place,
+/// preserving JSON structure without ever failing open on serialization/parsing.
+pub fn redact_json_value(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(s) => {
+            if let Cow::Owned(redacted) = redact_secrets(s) {
+                *s = redacted;
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                redact_json_value(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            let p = patterns();
+            for (key, val) in map.iter_mut() {
+                match val {
+                    serde_json::Value::String(s) => {
+                        if let Cow::Owned(redacted) = redact_secrets(s) {
+                            *s = redacted;
+                        }
+                        if key.eq_ignore_ascii_case("authorization")
+                            || key.eq_ignore_ascii_case("proxy-authorization")
+                        {
+                            if let Some(redacted) = redact_auth_header_value(s) {
+                                *s = redacted;
+                            }
+                        } else if p.secret_key_exact.is_match(key)
+                            && should_redact_assignment(key, s, false)
+                        {
+                            *s = "[REDACTED:SECRET]".to_owned();
+                        }
+                    }
+                    other => redact_json_value(other),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn redact_auth_header_value(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || is_placeholder_reference(trimmed) {
+        return None;
+    }
+    if let Some((scheme, rest)) = trimmed.split_once(char::is_whitespace) {
+        let cred = rest.trim_start();
+        if cred.is_empty() || is_placeholder_reference(cred) {
+            return None;
+        }
+        let label = if scheme.eq_ignore_ascii_case("basic") {
+            "[REDACTED:BASIC_AUTH]"
+        } else if scheme.eq_ignore_ascii_case("bearer") {
+            "[REDACTED:BEARER_TOKEN]"
+        } else {
+            "[REDACTED:SECRET]"
+        };
+        Some(format!("{scheme} {label}"))
+    } else {
+        Some("[REDACTED:SECRET]".to_owned())
+    }
+}
+
 /// A value that refers to a secret instead of containing one: a template or
 /// environment reference, or text this engine already replaced.
 fn is_placeholder_reference(value: &str) -> bool {
-    value.starts_with("[REDACTED")
-        || value.starts_with('$')
-        || value.starts_with('<')
-        || value.starts_with('{')
-        || value.starts_with('%')
+    if value.starts_with("[REDACTED") {
+        return true;
+    }
+    // Shell/template variable references: `${VAR}`, `${VAR:-default}`, `$HOME`,
+    // `$DB_PASSWORD`. Note that unquoted `env_assignment` stops before `}`, so
+    // `${VAR}` may arrive as `${VAR`. Real passwords such as `$uperSecret` or
+    // bcrypt hashes `$2b$12$...` are NOT treated as placeholders.
+    if let Some(rest) = value.strip_prefix("${") {
+        let inner = rest.strip_suffix('}').unwrap_or(rest);
+        let name = inner
+            .split_once([':', '-', '+', '?', '='])
+            .map_or(inner, |(name, _)| name);
+        return !name.is_empty()
+            && name
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    }
+    if let Some(rest) = value.strip_prefix('$') {
+        return !rest.is_empty()
+            && rest
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_uppercase() || *b == b'_')
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    }
+    // Windows `%VAR%` or printf/Python `%(var)s` placeholders. Real passwords
+    // such as `%21SuperSecret` or `%p@ssword` are NOT skipped.
+    if let Some(rest) = value.strip_prefix('%') {
+        if let Some(inner) = rest.strip_suffix('%') {
+            return !inner.is_empty()
+                && inner
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+                && inner
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        }
+        if let Some(inner) = rest.strip_prefix('(') {
+            return inner.ends_with(")s") || inner.ends_with(")r") || inner.ends_with(")d");
+        }
+        return false;
+    }
+    if value.starts_with('<') && value.ends_with('>') {
+        return true;
+    }
+    if let Some(rest) = value.strip_prefix('{') {
+        let inner = rest
+            .strip_prefix('{')
+            .unwrap_or(rest)
+            .trim_end_matches('}')
+            .trim();
+        return !inner.is_empty()
+            && inner
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+            && inner
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+    }
+    false
 }
 
 /// Unquoted source expressions such as `self.password`, `config::TOKEN`,
@@ -361,7 +496,7 @@ fn should_redact_assignment(key: &str, value: &str, unquoted: bool) -> bool {
         return false;
     }
 
-    let key_upper = key.to_ascii_uppercase();
+    let key_upper = key.to_ascii_uppercase().replace('-', "_");
     // Avoid false positives on generic `key = ...` unless the key name is a
     // clearly secret-bearing suffix or the value has genuinely high entropy.
     let explicit_secret_key = key_upper.ends_with("API_KEY")
@@ -375,14 +510,15 @@ fn should_redact_assignment(key: &str, value: &str, unquoted: bool) -> bool {
         || key_upper.ends_with("TOKEN");
 
     if explicit_secret_key {
-        // Uppercase env-style keys and quoted literals redact outright; any
-        // other unquoted value needs mixed characters or high entropy.
+        // Uppercase env-style keys, hyphenated header/config keys (e.g.
+        // `X-API-Key`), and quoted literals redact outright; any other unquoted
+        // value needs mixed characters or high entropy.
         let is_env_key = key
             .chars()
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
         // A quoted literal assigned to a secret-named key is a secret whatever
         // its shape: `"password": "correct horse battery staple"`.
-        if is_env_key || !unquoted {
+        if is_env_key || !unquoted || key.contains('-') {
             return true;
         }
         return looks_high_entropy(trimmed) || has_mixed_classes(trimmed);
@@ -779,5 +915,160 @@ mod tests {
         let clean = "fn main() { println!(\"hello world\"); }";
         assert!(!contains_secret(clean));
         assert!(matches!(redact_secrets(clean), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn redacts_basic_auth_and_hyphenated_secret_headers() {
+        let basic = "Authorization: Basic dXNlcjpzZWNyZXRwYXNz\nProxy-Authorization: Basic YWRtaW46cGFzc3dvcmQ=";
+        let redacted = redact_secrets(basic);
+        assert_eq!(
+            redacted,
+            "Authorization: Basic [REDACTED:BASIC_AUTH]\nProxy-Authorization: Basic [REDACTED:BASIC_AUTH]"
+        );
+        assert_eq!(
+            redact_secrets(r#"{"Authorization": "Basic dXNlcjpzZWNyZXQ="}"#),
+            r#"{"Authorization": "Basic [REDACTED:BASIC_AUTH]"}"#
+        );
+        // Harmless prose and placeholders are untouched.
+        for harmless in [
+            "Basic authentication is disabled",
+            "Authorization: Basic ${BASIC_CREDS}",
+            "Authorization: Basic <base64>",
+        ] {
+            assert!(
+                matches!(redact_secrets(harmless), Cow::Borrowed(_)),
+                "{harmless} was redacted"
+            );
+        }
+
+        // Hyphenated headers like X-API-Key and X-Auth-Token are redacted.
+        for (input, expected) in [
+            (
+                "X-API-Key: supersecretkey123",
+                "X-API-Key: [REDACTED:SECRET]",
+            ),
+            (
+                "X-Auth-Token: aB3dE6gH9jK2mN5p",
+                "X-Auth-Token: [REDACTED:SECRET]",
+            ),
+            ("api-key: my-secret-value", "api-key: [REDACTED:SECRET]"),
+        ] {
+            assert_eq!(redact_secrets(input), expected, "{input}");
+        }
+        // Generic hyphenated non-secret keys and template placeholders stay intact.
+        for harmless in [
+            "sort-key: created_at_timestamp",
+            "X-API-Key: ${API_KEY}",
+            "X-API-Key: $API_KEY",
+            "X-API-Key: your_api_key_here",
+        ] {
+            assert!(
+                matches!(redact_secrets(harmless), Cow::Borrowed(_)),
+                "{harmless} was redacted"
+            );
+        }
+    }
+
+    #[test]
+    fn dollar_and_percent_prefixed_real_secrets_are_redacted_while_templates_stay_intact() {
+        let bcrypt = "$2b$12$R9h/cIPz0gi.URNNX3kh2OPST9/PgBkqquzi.Ss7KIUgO2t0jWMUW";
+        let bcrypt_line = format!("PASSWORD={bcrypt}");
+        assert_eq!(redact_secrets(&bcrypt_line), "PASSWORD=[REDACTED:SECRET]");
+        assert_eq!(
+            redact_secrets("postgres://user:$uperSecret@db.internal/app"),
+            "postgres://user:[REDACTED:URL_PASSWORD]@db.internal/app"
+        );
+        assert_eq!(
+            redact_secrets("postgres://user:%21SuperSecret@db.internal/app"),
+            "postgres://user:[REDACTED:URL_PASSWORD]@db.internal/app"
+        );
+        assert_eq!(
+            redact_secrets("DB_PASSWORD=$uperSecret123"),
+            "DB_PASSWORD=[REDACTED:SECRET]"
+        );
+        assert_eq!(
+            redact_secrets("DB_PASSWORD=%21SuperSecret"),
+            "DB_PASSWORD=[REDACTED:SECRET]"
+        );
+
+        // Template variables and env references still stay untouched.
+        for template in [
+            "DB_PASSWORD=$HOME",
+            "DB_PASSWORD=$DB_PASSWORD",
+            "DB_PASSWORD=${DB_PASSWORD}",
+            "DB_PASSWORD=${DB_PASSWORD:-fallback}",
+            "DB_PASSWORD=%DB_PASSWORD%",
+            "DB_PASSWORD=%(password)s",
+            "postgres://user:$DB_PASSWORD@host/db",
+            "postgres://user:${DB_PASSWORD}@host/db",
+            "postgres://user:%DB_PASSWORD%@host/db",
+            "postgres://user:<password>@host/db",
+        ] {
+            assert!(
+                matches!(redact_secrets(template), Cow::Borrowed(_)),
+                "{template} was redacted"
+            );
+        }
+    }
+
+    #[test]
+    fn redact_json_value_redacts_in_place_without_failing_open() {
+        let mut value = serde_json::json!({
+            "message": "bad \"quoted\" token=sk-ant-api03-abcdefghijklmnop1234567890\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA\n-----END RSA PRIVATE KEY-----",
+            "nested": [{"api_key": "plain-secret-value-12345", "ok": "hello"}],
+            "count": 42
+        });
+        redact_json_value(&mut value);
+        let msg = value["message"].as_str().unwrap();
+        assert!(!msg.contains("sk-ant-api03"), "{msg}");
+        assert!(!msg.contains("MIIEpAIBAAKCAQEA"), "{msg}");
+        assert!(msg.contains("[REDACTED:ANTHROPIC_KEY]"), "{msg}");
+        assert!(msg.contains("[REDACTED:PEM_PRIVATE_KEY]"), "{msg}");
+        assert_eq!(value["nested"][0]["api_key"], "[REDACTED:SECRET]");
+        assert_eq!(value["nested"][0]["ok"], "hello");
+        assert_eq!(value["count"], 42);
+    }
+
+    #[test]
+    fn redact_json_value_redacts_authorization_and_proxy_authorization_headers() {
+        let mut value = serde_json::json!({
+            "headers": {
+                "Authorization": "Basic dXNlcjpzZWNyZXQ=",
+                "Proxy-Authorization": "Basic cHJveHk6c2VjcmV0",
+                "authorization": "Bearer short-secret",
+                "raw": {
+                    "Authorization": "raw-credential-value"
+                },
+                "template": {
+                    "Authorization": "Bearer ${API_TOKEN}",
+                    "Proxy-Authorization": "${PROXY_AUTH}"
+                }
+            }
+        });
+        redact_json_value(&mut value);
+        assert_eq!(
+            value["headers"]["Authorization"],
+            "Basic [REDACTED:BASIC_AUTH]"
+        );
+        assert_eq!(
+            value["headers"]["Proxy-Authorization"],
+            "Basic [REDACTED:BASIC_AUTH]"
+        );
+        assert_eq!(
+            value["headers"]["authorization"],
+            "Bearer [REDACTED:BEARER_TOKEN]"
+        );
+        assert_eq!(
+            value["headers"]["raw"]["Authorization"],
+            "[REDACTED:SECRET]"
+        );
+        assert_eq!(
+            value["headers"]["template"]["Authorization"],
+            "Bearer ${API_TOKEN}"
+        );
+        assert_eq!(
+            value["headers"]["template"]["Proxy-Authorization"],
+            "${PROXY_AUTH}"
+        );
     }
 }

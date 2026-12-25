@@ -5,9 +5,13 @@ use super::tables::*;
 use super::{Resolution, is_shell, program_name, runs_other_commands};
 
 /// The index of the first word at or after `from` that is not one of the
-/// options in `spec`, or `Err` for an option `spec` does not describe, whose
-/// arity is therefore unknown.
-pub(super) fn skip_options(spec: &Options, words: &[&Word], from: usize) -> Result<usize, String> {
+/// options in `spec`, or `Err((index, description))` for an option `spec` does
+/// not describe, whose arity is therefore unknown.
+pub(super) fn skip_options(
+    spec: &Options,
+    words: &[&Word],
+    from: usize,
+) -> Result<usize, (usize, String)> {
     let mut index = from;
     while let Some(word) = words.get(index) {
         let text = word.text.as_str();
@@ -24,7 +28,7 @@ pub(super) fn skip_options(spec: &Options, words: &[&Word], from: usize) -> Resu
             } else if spec.long_values.contains(&name) {
                 index += 2;
             } else {
-                return Err(format!("the option `{text}`"));
+                return Err((index, format!("the option `{text}`")));
             }
             continue;
         }
@@ -48,7 +52,7 @@ pub(super) fn skip_options(spec: &Options, words: &[&Word], from: usize) -> Resu
             if spec.short_values.contains(flag) {
                 next = if attached { index + 1 } else { index + 2 };
             } else if !spec.short_optional.contains(flag) {
-                return Err(format!("the option `{text}`"));
+                return Err((index, format!("the option `{text}`")));
             }
             break;
         }
@@ -339,7 +343,7 @@ impl Resolver {
     fn wrapper(&mut self, wrapper: &Wrapper, words: &[&Word], depth: usize) {
         let mut at = match skip_options(&wrapper.options, words, 1) {
             Ok(at) => at,
-            Err(what) => {
+            Err((_, what)) => {
                 self.opaque(format!(
                     "{what} of `{}`, which is not understood",
                     wrapper.name
@@ -412,22 +416,42 @@ impl Resolver {
     }
 
     fn subcommand(&mut self, program: &str, options: &Options, words: &[&Word], depth: usize) {
-        let at = match skip_options(options, words, 1) {
-            Ok(at) => at.min(words.len()),
-            Err(what) => {
-                self.opaque(format!(
-                    "{what} before the `{program}` subcommand, which is not understood"
-                ));
-                return;
+        let mut cursor = 1;
+        let at = loop {
+            match skip_options(options, words, cursor) {
+                Ok(at) => {
+                    let at = at.min(words.len());
+                    if program == "git" {
+                        self.git_config_options(&words[cursor..at], depth);
+                    }
+                    break at;
+                }
+                Err((fail_idx, what)) => {
+                    if program == "git" {
+                        self.git_config_options(&words[cursor..fail_idx], depth);
+                        let text = words[fail_idx].text.as_str();
+                        if text == "--exec-path" || text.starts_with("--exec-path=") {
+                            self.blind(
+                                "`git --exec-path`, which overrides where git finds subcommand executables",
+                            );
+                            if text.starts_with("--exec-path=") {
+                                cursor = fail_idx + 1;
+                                continue;
+                            }
+                            return;
+                        }
+                    }
+                    self.opaque(format!(
+                        "{what} before the `{program}` subcommand, which is not understood"
+                    ));
+                    return;
+                }
             }
         };
         if at > 1 {
             self.out
                 .commands
                 .push(argv(program, words[at..].iter().copied()));
-        }
-        if program == "git" {
-            self.git_config_options(&words[1..at], depth);
         }
         let Some(subcommand) = words.get(at) else {
             return;
@@ -467,15 +491,31 @@ impl Resolver {
                 let value = options.get(at).copied();
                 at += 1;
                 value.map(|value| (value.text.as_str(), value.dynamic))
-            } else if text == "-C" {
+            } else if matches!(
+                text,
+                "-C" | "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix"
+            ) {
                 at += 1;
                 None
             } else if let Some(attached) = text.strip_prefix("-c") {
                 Some((attached, word.dynamic))
+            } else if text == "--config-env" {
+                let value = options.get(at).copied();
+                at += 1;
+                match value {
+                    Some(arg) => {
+                        let key = arg.text.split('=').next().unwrap_or(&arg.text);
+                        if arg.dynamic || git_key_runs_value(&key.to_ascii_lowercase()) {
+                            self.opaque("a git setting taken from the environment");
+                        }
+                    }
+                    None => self.opaque("a git setting taken from the environment"),
+                }
+                None
             } else if let Some(attached) = text.strip_prefix("--config-env=") {
                 // The value is read from the environment.
                 let key = attached.split('=').next().unwrap_or(attached);
-                if git_key_runs_value(&key.to_ascii_lowercase()) {
+                if word.dynamic || git_key_runs_value(&key.to_ascii_lowercase()) {
                     self.opaque("a git setting taken from the environment");
                 }
                 None
@@ -501,6 +541,8 @@ impl Resolver {
             self.opaque(format!("the git setting `{key}` built by an expansion"));
         } else if key == "protocol.ext.allow" {
             self.opaque("`protocol.ext.allow`, which lets a URL run a command");
+        } else if key == "core.hookspath" {
+            self.blind("`core.hooksPath`, which directs git to run hooks from another directory");
         } else if key.starts_with("alias.") && !value.starts_with('!') {
             let mut command = vec!["git".to_owned()];
             command.extend(value.split_whitespace().map(str::to_owned));
@@ -512,7 +554,7 @@ impl Resolver {
 
     /// The git subcommands that take a command to run: `rebase --exec`,
     /// `submodule foreach`, `bisect run`, `difftool --extcmd`, `filter-branch`
-    /// filters, `--upload-pack` and `--receive-pack`.
+    /// filters, `clone -c`/`--config`, `--upload-pack` and `--receive-pack`.
     fn git_commands(&mut self, subcommand: &str, args: &[&Word], depth: usize) {
         let option_value = |word: &Word, next: Option<&&Word>, names: &[&str]| -> Option<String> {
             for name in names {
@@ -525,6 +567,29 @@ impl Resolver {
             }
             None
         };
+        if subcommand == "clone" {
+            let mut at = 0;
+            while let Some(word) = args.get(at) {
+                let text = word.text.as_str();
+                at += 1;
+                if text == "--" {
+                    break;
+                }
+                let entry = if text == "-c" || text == "--config" {
+                    let value = args.get(at).copied();
+                    at += 1;
+                    value.map(|v| (v.text.as_str(), v.dynamic))
+                } else if let Some(attached) = text.strip_prefix("-c").filter(|s| !s.is_empty()) {
+                    Some((attached, word.dynamic))
+                } else {
+                    text.strip_prefix("--config=")
+                        .map(|attached| (attached, word.dynamic))
+                };
+                if let Some((config, dynamic)) = entry {
+                    self.git_config(config, dynamic, depth);
+                }
+            }
+        }
         if let Some(at) = args
             .iter()
             .position(|word| subcommand == "submodule" && word.text == "foreach")

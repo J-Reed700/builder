@@ -65,16 +65,51 @@ impl std::error::Error for ShellFailure {}
 
 /// Own the process group for exactly the lifetime of this tool. Cancellation,
 /// timeout, and normal completion all clean up non-detached descendants.
+///
+/// Calling [`Self::release`] immediately after reaping the group leader kills
+/// any remaining descendants and disarms the guard so [`Drop`] never signals a
+/// recycled PGID.
 #[cfg(unix)]
-pub(crate) struct ProcessGroup(pub(crate) u32);
+pub(crate) struct ProcessGroup(Option<u32>);
+
+#[cfg(unix)]
+impl ProcessGroup {
+    pub(crate) fn new(pgid: u32) -> Self {
+        Self(Some(pgid))
+    }
+
+    /// Kill every process still in the group and disarm the guard so [`Drop`]
+    /// will not signal a recycled PGID. Call right after the leader is reaped.
+    pub(crate) fn release(&mut self) {
+        if let Some(pgid) = self.0.take() {
+            let _ = nix::sys::signal::killpg(
+                nix::unistd::Pid::from_raw(pgid as i32),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+    }
+
+    /// Send `SIGKILL` to the group without disarming (used before waiting on
+    /// the leader to exit so cancellation during the wait still cleans up).
+    pub(crate) fn kill_now(&self) {
+        if let Some(pgid) = self.0 {
+            let _ = nix::sys::signal::killpg(
+                nix::unistd::Pid::from_raw(pgid as i32),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_armed(&self) -> bool {
+        self.0.is_some()
+    }
+}
 
 #[cfg(unix)]
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
-        let _ = nix::sys::signal::killpg(
-            nix::unistd::Pid::from_raw(self.0 as i32),
-            nix::sys::signal::Signal::SIGKILL,
-        );
+        self.release();
     }
 }
 
@@ -101,7 +136,7 @@ pub(super) async fn run(
         .kill_on_drop(true)
         .spawn()?;
     #[cfg(unix)]
-    let group = ProcessGroup(child.id().context("Missing child process ID")?);
+    let mut group = ProcessGroup::new(child.id().context("Missing child process ID")?);
     let stdout = child.stdout.take().context("Missing child stdout")?;
     let stderr = child.stderr.take().context("Missing child stderr")?;
     let mut out = Capture::default();
@@ -122,21 +157,31 @@ pub(super) async fn run(
         None => Ok(work.await),
     };
     let (status, failure, diagnostic) = match completed {
-        Ok(Ok(status)) => (Some(status), None, String::new()),
+        Ok(Ok(status)) => {
+            #[cfg(unix)]
+            group.release();
+            (Some(status), None, String::new())
+        }
         failure => {
             let _ = child.start_kill();
             #[cfg(unix)]
             {
                 // Kill descendants now so inherited pipe handles close and
                 // their already captured output remains available.
-                let _ = nix::sys::signal::killpg(
-                    nix::unistd::Pid::from_raw(group.0 as i32),
-                    nix::sys::signal::Signal::SIGKILL,
-                );
+                group.kill_now();
             }
             // Do not await inherited pipe handles after the deadline. Detached
             // descendants may keep them open, including on non-Unix systems.
-            let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
+            let reaped = matches!(
+                tokio::time::timeout(Duration::from_secs(1), child.wait()).await,
+                Ok(Ok(_))
+            );
+            #[cfg(unix)]
+            if reaped {
+                group.release();
+            }
+            #[cfg(not(unix))]
+            let _ = reaped;
             match failure {
                 Err(_) => (None, Some(ShellFailureKind::Timeout), String::new()),
                 Ok(Err(error)) => (
@@ -381,5 +426,19 @@ mod tests {
         small.push(&vec![b'x'; MAX_STREAM_OUTPUT - 1]);
         assert_eq!(small.text().len(), MAX_STREAM_OUTPUT - 1);
         assert!(!small.text().contains("truncated"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_group_release_disarms_guard_idempotently() {
+        // Use a harmless nonexistent high PGID so killpg is an ESRCH no-op,
+        // verifying that `release` disarms the guard before Drop runs.
+        let mut group = ProcessGroup::new(999_999);
+        assert!(group.is_armed());
+        group.release();
+        assert!(!group.is_armed());
+        // Calling release a second time and dropping are both safe no-ops.
+        group.release();
+        assert!(!group.is_armed());
     }
 }
