@@ -111,7 +111,12 @@ impl CompletionGatePolicy {
                 let Some(&outcome) = outcomes.get(&call.id) else {
                     continue;
                 };
-                if matches!(outcome, ToolOutcome::Denied | ToolOutcome::Uncertain) {
+                if matches!(outcome, ToolOutcome::Denied | ToolOutcome::Uncertain)
+                    || super::completion::is_mechanical_refusal(
+                        outcome,
+                        results.get(call.id.as_str()).copied(),
+                    )
+                {
                     continue;
                 }
                 let Ok(action) = Action::from_call(call) else {
@@ -687,5 +692,71 @@ mod tests {
         assert!(is_verifiable_code_path("Cargo.toml"));
         assert!(!is_verifiable_code_path("result.txt"));
         assert!(!is_verifiable_code_path("README.md"));
+    }
+
+    #[test]
+    fn mechanical_handoff_plan_and_review_refusals_do_not_trigger_completion_gate() {
+        use crate::agent::{
+            IMPLEMENTATION_HANDOFF_FOLLOWUP, IMPLEMENTATION_HANDOFF_REFUSAL, PLAN_MODE_REFUSAL,
+            REVIEW_MODE_WRITE_REFUSAL,
+        };
+
+        let history = vec![
+            Message::text(Role::User, "Implement and review the fix"),
+            call_msg(
+                "handoff_edit",
+                "edit_file",
+                json!({"path": "src/lib.rs", "old": "a", "new": "b"}),
+            ),
+            Message::tool("handoff_edit", IMPLEMENTATION_HANDOFF_REFUSAL.into()),
+            call_msg("handoff_test", "shell", json!({"command": "cargo test"})),
+            Message::tool("handoff_test", IMPLEMENTATION_HANDOFF_FOLLOWUP.into()),
+            call_msg(
+                "review_write",
+                "write_file",
+                json!({"path": "src/other.rs", "content": "fn x() {}\n"}),
+            ),
+            Message::tool("review_write", REVIEW_MODE_WRITE_REFUSAL.into()),
+            call_msg(
+                "plan_edit",
+                "edit_file",
+                json!({"path": "src/plan.rs", "old": "a", "new": "b"}),
+            ),
+            Message::tool("plan_edit", PLAN_MODE_REFUSAL.into()),
+        ];
+        let outcomes = HashMap::from([
+            ("handoff_edit".into(), ToolOutcome::Failed),
+            ("handoff_test".into(), ToolOutcome::Failed),
+            ("review_write".into(), ToolOutcome::Failed),
+            ("plan_edit".into(), ToolOutcome::Failed),
+        ]);
+
+        let facts = CompletionGatePolicy::collect_facts(&history, &outcomes, true);
+        assert!(facts.is_clean(), "expected clean facts, got {facts:?}");
+        assert_eq!(
+            CompletionGatePolicy::evaluate(&history, &outcomes, true, 0),
+            GateDecision::Allow
+        );
+
+        // A genuine edit failure on the same turn still blocks completion.
+        let mut with_real_failure = history;
+        with_real_failure.push(call_msg(
+            "real_fail",
+            "edit_file",
+            json!({"path": "src/real.rs", "old": "missing", "new": "fixed"}),
+        ));
+        with_real_failure.push(Message::tool(
+            "real_fail",
+            "ERROR: old text not found".into(),
+        ));
+        let mut outcomes_with_fail = outcomes;
+        outcomes_with_fail.insert("real_fail".into(), ToolOutcome::Failed);
+        let facts =
+            CompletionGatePolicy::collect_facts(&with_real_failure, &outcomes_with_fail, true);
+        assert_eq!(facts.unresolved_failed_edits, vec!["src/real.rs"]);
+        assert!(matches!(
+            CompletionGatePolicy::evaluate(&with_real_failure, &outcomes_with_fail, true, 0),
+            GateDecision::Block(_)
+        ));
     }
 }
