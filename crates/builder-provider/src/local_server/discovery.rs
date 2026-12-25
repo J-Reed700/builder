@@ -169,15 +169,6 @@ pub fn default_model_search_dirs(data_dir: Option<&Path>) -> Vec<PathBuf> {
         dirs.push(home.join("Models"));
         dirs.push(home.join(".cache").join("lm-studio").join("models"));
         dirs.push(home.join(".lmstudio").join("models"));
-        #[cfg(target_os = "macos")]
-        {
-            dirs.push(
-                home.join("Library")
-                    .join("Application Support")
-                    .join("tech.lattice.app")
-                    .join("models"),
-            );
-        }
     }
     dirs
 }

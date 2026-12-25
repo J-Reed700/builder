@@ -1,29 +1,50 @@
 //! Cross-process lifecycle manager for Builder's shared local `llama-server`
-//! daemon: on-demand startup, lock-free reuse, clean model switching, health
-//! readiness polling, and RAII cleanup on aborted startup.
+//! daemon: on-demand startup, lock-free reuse, replacing a server no session
+//! uses, health readiness polling, and RAII cleanup on aborted startup.
 
+use super::lease::{self, Lease};
+use super::process::{is_our_server, kill_now, process_alive, stop_process};
 use super::spec::{LaunchSpec, hex_encode};
 use super::state::{
-    DaemonState, acquire_lock, load_state, log_path, open_fresh_log, process_alive, read_log_tail,
-    remove_state, save_state, stop_process,
+    DaemonState, acquire_lock, load_state, log_path, open_fresh_log, read_log_tail, remove_state,
+    save_state,
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
+use builder_config::MAX_STARTUP_TIMEOUT_SECS;
 use rand::RngCore;
 use serde_json::Value;
 use std::fmt;
-use std::net::TcpListener;
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(180);
+/// As long as another Builder may take to start its server, and a little more.
+const LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(MAX_STARTUP_TIMEOUT_SECS + 30);
+/// How long `stop` waits its turn before it stops a server that another
+/// Builder is still starting.
+const STOP_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(120);
+/// How long a running server may leave its health check unanswered before it
+/// counts as hung. One that has only just started may not be listening yet.
+const UNANSWERED_GRACE: Duration = Duration::from_secs(8);
 const STOP_GRACE_PERIOD: Duration = Duration::from_secs(5);
 const STARTUP_ERROR_LOG_LINES: usize = 25;
 
-/// Live connection handle to the shared local `llama-server` daemon.
-#[derive(Clone, PartialEq, Eq)]
+static DEFAULT_RUNTIME_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// Make `dir`, the home this process was started with (`--home`), the one its
+/// managed server is recorded in. Every endpoint opened without a directory of
+/// its own uses it, so a whole process shares one server. The first call wins.
+pub fn set_default_home(dir: PathBuf) {
+    let _ = DEFAULT_RUNTIME_DIR.set(dir);
+}
+
+/// Live connection handle to the shared local `llama-server` daemon. While it,
+/// or a clone of it, exists, no other Builder replaces the server.
+#[derive(Clone)]
 pub struct RunningServer {
     pub endpoint: String,
     pub api_token: String,
@@ -34,6 +55,9 @@ pub struct RunningServer {
     pub binary_path: PathBuf,
     /// `true` when an already-running daemon matching the exact launch spec was reused.
     pub reused: bool,
+    /// The model of the server that was stopped to make room for this one.
+    pub replaced: Option<String>,
+    pub(crate) lease: Lease,
 }
 
 impl fmt::Debug for RunningServer {
@@ -47,7 +71,25 @@ impl fmt::Debug for RunningServer {
             .field("model_path", &self.model_path)
             .field("binary_path", &self.binary_path)
             .field("reused", &self.reused)
-            .finish()
+            .field("replaced", &self.replaced)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RunningServer {
+    fn reused(state: DaemonState, lease: Lease) -> Self {
+        Self {
+            endpoint: state.endpoint,
+            api_token: state.api_token,
+            pid: state.pid,
+            port: state.port,
+            model_alias: state.model_alias,
+            model_path: state.model_path,
+            binary_path: state.binary_path,
+            reused: true,
+            replaced: None,
+            lease,
+        }
     }
 }
 
@@ -55,7 +97,20 @@ impl fmt::Debug for RunningServer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DaemonStatus {
     Stopped,
+    /// The recorded server is gone: it crashed, or the machine restarted.
     Stale {
+        pid: u32,
+        model_alias: String,
+        model_path: PathBuf,
+    },
+    /// Loading its model.
+    Starting {
+        pid: u32,
+        model_alias: String,
+        model_path: PathBuf,
+    },
+    /// Running, but its health check goes unanswered.
+    Unresponsive {
         pid: u32,
         model_alias: String,
         model_path: PathBuf,
@@ -70,14 +125,22 @@ pub enum DaemonStatus {
         started_at_unix: u64,
         context_tokens: Option<usize>,
         total_slots: Option<usize>,
+        /// A Builder session is using it.
+        in_use: bool,
     },
 }
 
 /// Outcome returned by [`LocalServerManager::stop`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StopOutcome {
-    Stopped { pid: u32 },
-    CleanedStale { pid: u32 },
+    Stopped {
+        pid: u32,
+        /// A Builder session was using it.
+        in_use: bool,
+    },
+    CleanedStale {
+        pid: u32,
+    },
     NotRunning,
 }
 
@@ -86,29 +149,48 @@ enum Health {
     Ready,
     Loading,
     Unreachable,
+    /// Something answers, but not a server that checks our token.
+    Foreign,
 }
 
-/// RAII guard that terminates a freshly spawned `llama-server` if readiness
-/// fails or the caller future is cancelled/dropped before publication.
-struct SpawnGuard {
-    pid: Option<u32>,
+/// Ends a freshly started `llama-server`, and forgets it, when readiness fails
+/// or the caller stops waiting for it.
+struct SpawnGuard<'a> {
+    child: Option<tokio::process::Child>,
+    pid: u32,
+    runtime_dir: &'a Path,
 }
 
-impl SpawnGuard {
-    fn new(pid: u32) -> Self {
-        Self { pid: Some(pid) }
-    }
-
-    fn disarm(&mut self) {
-        self.pid = None;
-    }
-}
-
-impl Drop for SpawnGuard {
-    fn drop(&mut self) {
-        if let Some(pid) = self.pid.take() {
-            stop_process(pid, Duration::from_secs(2));
+impl SpawnGuard<'_> {
+    /// How the server ended, if it has.
+    fn exited(&mut self) -> Result<Option<std::process::ExitStatus>> {
+        match &mut self.child {
+            Some(child) => Ok(child.try_wait()?),
+            None => Ok(None),
         }
+    }
+
+    /// Leave the server running.
+    fn release(mut self) {
+        self.child = None;
+    }
+}
+
+impl Drop for SpawnGuard<'_> {
+    fn drop(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        if matches!(child.try_wait(), Ok(None)) {
+            kill_now(self.pid);
+            let _ = child.start_kill();
+            // Collected here, so the memory is free once the caller moves on.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        remove_state(self.runtime_dir, self.pid);
     }
 }
 
@@ -125,9 +207,12 @@ impl LocalServerManager {
         Self { runtime_dir }
     }
 
-    /// Resolve the default runtime directory (`BUILDER_HOME` if set, otherwise
-    /// Builder's platform data home).
+    /// The runtime directory of this process: the one [`set_default_home`]
+    /// named, else `BUILDER_HOME`, else Builder's platform data home.
     pub fn for_default_home() -> Result<Self> {
+        if let Some(dir) = DEFAULT_RUNTIME_DIR.get() {
+            return Ok(Self::new(dir.clone()));
+        }
         let override_home = std::env::var_os("BUILDER_HOME")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
@@ -151,62 +236,120 @@ impl LocalServerManager {
         read_log_tail(&self.runtime_dir, max_lines)
     }
 
-    /// Lock-free check for an already-running healthy daemon matching `spec`.
-    /// Never spawns a process, so callers like model listing stay side-effect free.
-    pub async fn running_for_spec(&self, spec: &LaunchSpec) -> Option<RunningServer> {
+    /// Use the server running for `spec`, if there is one and it is ready.
+    /// Never starts or stops anything, and waits for nobody.
+    pub async fn attach(&self, spec: &LaunchSpec) -> Option<RunningServer> {
         let state = load_state(&self.runtime_dir)?;
         if state.spec_hash != spec.spec_hash || !process_alive(state.pid) {
             return None;
         }
         let client = probe_client().ok()?;
-        if probe_health(&client, &state.endpoint, &state.api_token).await == Health::Ready {
-            return Some(RunningServer {
-                endpoint: state.endpoint,
-                api_token: state.api_token,
-                pid: state.pid,
-                port: state.port,
-                model_alias: state.model_alias,
-                model_path: state.model_path,
-                binary_path: state.binary_path,
-                reused: true,
-            });
+        if probe_health(&client, &state.endpoint, &state.api_token).await != Health::Ready {
+            return None;
         }
-        None
+        let lease = lease::hold(&self.runtime_dir, state.pid).await.ok()??;
+        // Whoever replaces a server forgets it before letting go of its lease,
+        // so one still recorded now cannot be replaced while we hold ours.
+        if load_state(&self.runtime_dir).is_none_or(|current| current.pid != state.pid) {
+            lease::remove(&self.runtime_dir, state.pid);
+            return None;
+        }
+        Some(RunningServer::reused(state, lease))
     }
 
     /// Ensure a shared `llama-server` matching `spec` is running and healthy.
     /// Reuses an existing matching daemon immediately; otherwise serializes
-    /// startup across processes, stops any outdated managed daemon, spawns the
-    /// new one with an ephemeral bearer token in `LLAMA_API_KEY`, waits for
-    /// `/health`, and publishes its state atomically.
+    /// startup across processes, stops an outdated daemon that no session uses,
+    /// spawns the new one with an ephemeral bearer token in `LLAMA_API_KEY`,
+    /// and waits for `/health`. Dropping the future ends what it started.
+    ///
+    /// # Errors
+    /// A Builder session is using a server with another model or other
+    /// settings (it is left alone), or the new one does not become ready.
     pub async fn ensure_running(&self, spec: &LaunchSpec) -> Result<RunningServer> {
-        if let Some(existing) = self.running_for_spec(spec).await {
+        if let Some(existing) = self.attach(spec).await {
             return Ok(existing);
         }
-
-        let dir = self.runtime_dir.clone();
-        let _lock = tokio::task::spawn_blocking(move || acquire_lock(&dir, LOCK_ACQUIRE_TIMEOUT))
-            .await
-            .context("Local server lock task panicked")??;
-
-        // Double-check after acquiring the cross-process lock: another Builder
-        // process may have finished starting the exact same spec while we waited.
-        if let Some(existing) = self.running_for_spec(spec).await {
+        let _lock = acquire_lock(&self.runtime_dir, LOCK_ACQUIRE_TIMEOUT).await?;
+        // Another Builder process may have finished starting the exact same
+        // spec while we waited, or left its own server loading and ended.
+        if let Some(existing) = self.adopt(spec).await {
             return Ok(existing);
         }
-
-        // Stop any older managed daemon before claiming RAM/VRAM for the new spec.
-        if let Some(previous) = load_state(&self.runtime_dir) {
-            self.stop_recorded(&previous).await;
-            remove_state(&self.runtime_dir);
+        // Before anything is stopped, unless it is our own server that has it.
+        if let Some(port) = spec.port
+            && load_state(&self.runtime_dir).is_none_or(|state| state.port != port)
+        {
+            ensure_port_free(port)?;
         }
+        let replaced = self.make_room(spec).await?;
+        self.launch(spec, replaced).await
+    }
 
+    /// Wait for the recorded server when it matches `spec` and is still coming
+    /// up. `None` when there is no such server, or it has stopped answering.
+    async fn adopt(&self, spec: &LaunchSpec) -> Option<RunningServer> {
+        let state = load_state(&self.runtime_dir)
+            .filter(|state| state.spec_hash == spec.spec_hash && is_running_state(state))?;
+        let client = probe_client().ok()?;
+        let deadline = Instant::now() + spec.startup_timeout;
+        let mut answered = Instant::now();
+        while process_alive(state.pid) && Instant::now() < deadline {
+            match probe_health(&client, &state.endpoint, &state.api_token).await {
+                Health::Ready => return self.attach(spec).await,
+                Health::Loading => answered = Instant::now(),
+                Health::Foreign => return None,
+                Health::Unreachable if answered.elapsed() >= UNANSWERED_GRACE => return None,
+                Health::Unreachable => {}
+            }
+            tokio::time::sleep(HEALTH_POLL_INTERVAL).await;
+        }
+        None
+    }
+
+    /// Stop the recorded server before the new one claims its memory, unless a
+    /// session is using it. Returns the model it was running.
+    async fn make_room(&self, spec: &LaunchSpec) -> Result<Option<String>> {
+        let Some(state) = load_state(&self.runtime_dir) else {
+            return Ok(None);
+        };
+        if !is_running_state(&state) {
+            remove_state(&self.runtime_dir, state.pid);
+            return Ok(None);
+        }
+        let Some(_claimed) = lease::claim(&self.runtime_dir, state.pid).await? else {
+            let has_it = if state.spec_hash == spec.spec_hash {
+                format!("'{}' has stopped answering", state.model_alias)
+            } else if state.model_path == spec.model_path {
+                format!("it runs '{}' with other settings", state.model_alias)
+            } else {
+                format!(
+                    "it runs '{}' ({})",
+                    state.model_alias,
+                    state.model_path.display()
+                )
+            };
+            bail!(
+                "The local llama-server is in use by a Builder session that is still open, maybe this one: {has_it}. Only one local model runs at a time, so '{}' was not started. Close that session, or run `builder local stop` to stop the server anyway, then try again",
+                spec.model_alias
+            );
+        };
+        stop_server(&state).await?;
+        remove_state(&self.runtime_dir, state.pid);
+        Ok(Some(state.model_alias))
+    }
+
+    async fn launch(&self, spec: &LaunchSpec, replaced: Option<String>) -> Result<RunningServer> {
         let port = match spec.port {
-            Some(fixed) => fixed,
+            Some(fixed) => {
+                ensure_port_free(fixed)?;
+                fixed
+            }
             None => allocate_ephemeral_port()?,
         };
         let api_token = generate_api_token();
         let endpoint = format!("http://127.0.0.1:{port}/v1");
+        let client = probe_client()?;
 
         let log_stdout = open_fresh_log(&self.runtime_dir)?;
         let log_stderr = log_stdout
@@ -222,7 +365,7 @@ impl LocalServerManager {
             .stderr(Stdio::from(log_stderr));
         detach_process_group(&mut command);
 
-        let mut child = command.spawn().with_context(|| {
+        let child = command.spawn().with_context(|| {
             format!(
                 "Failed to launch local llama-server at {}",
                 spec.binary.display()
@@ -231,72 +374,73 @@ impl LocalServerManager {
         let pid = child
             .id()
             .context("Launched llama-server exited before reporting a PID")?;
-        let mut guard = SpawnGuard::new(pid);
-
-        let client = probe_client()?;
-        let deadline = Instant::now() + spec.startup_timeout;
-        loop {
-            if let Some(exit) = child.try_wait()? {
-                let tail = read_log_tail(&self.runtime_dir, STARTUP_ERROR_LOG_LINES);
-                let detail = if tail.is_empty() {
-                    String::new()
-                } else {
-                    format!("\n--- llama-server log ---\n{tail}")
-                };
-                bail!(
-                    "Local llama-server exited during startup ({exit}) for model '{}'{}",
-                    spec.model_alias,
-                    detail
-                );
-            }
-            if probe_health(&client, &endpoint, &api_token).await == Health::Ready {
-                break;
-            }
-            if Instant::now() >= deadline {
-                let tail = read_log_tail(&self.runtime_dir, STARTUP_ERROR_LOG_LINES);
-                let detail = if tail.is_empty() {
-                    String::new()
-                } else {
-                    format!("\n--- llama-server log ---\n{tail}")
-                };
-                bail!(
-                    "Local llama-server did not become ready within {}s for model '{}'{}",
-                    spec.startup_timeout.as_secs(),
-                    spec.model_alias,
-                    detail
-                );
-            }
-            tokio::time::sleep(HEALTH_POLL_INTERVAL).await;
-        }
-
-        let started_at_unix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let mut guard = SpawnGuard {
+            child: Some(child),
+            pid,
+            runtime_dir: &self.runtime_dir,
+        };
+        // Recorded before it is ready: if this Builder is killed while the
+        // model loads, the next one still finds the server.
         let state = DaemonState {
             pid,
             port,
-            endpoint: endpoint.clone(),
-            api_token: api_token.clone(),
+            endpoint,
+            api_token,
             spec_hash: spec.spec_hash.clone(),
             model_alias: spec.model_alias.clone(),
             model_path: spec.model_path.clone(),
             binary_path: spec.binary.clone(),
-            started_at_unix,
+            started_at_unix: unix_now(),
         };
         save_state(&self.runtime_dir, &state)?;
-        guard.disarm();
+        let lease = lease::hold(&self.runtime_dir, pid)
+            .await?
+            .context("Another Builder process took the local server while it was starting")?;
 
+        let deadline = Instant::now() + spec.startup_timeout;
+        loop {
+            let health = probe_health(&client, &state.endpoint, &state.api_token).await;
+            // Asked after the probe: with a fixed port, the answer may be
+            // another program's while our server is ending for want of it.
+            if let Some(exit) = guard.exited()? {
+                bail!(
+                    "Local llama-server exited during startup ({exit}) for model '{}'{}",
+                    spec.model_alias,
+                    self.startup_log()
+                );
+            }
+            ensure!(
+                health != Health::Foreign,
+                "Port {port} answers, but not as the llama-server Builder started for '{}'; another program may be using it{}",
+                spec.model_alias,
+                self.startup_log()
+            );
+            if health == Health::Ready {
+                break;
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "Local llama-server did not become ready within {}s for model '{}'. A large model may need more: raise local_server.startup_timeout_secs{}",
+                spec.startup_timeout.as_secs(),
+                spec.model_alias,
+                self.startup_log()
+            );
+            tokio::time::sleep(HEALTH_POLL_INTERVAL).await;
+        }
+        guard.release();
         Ok(RunningServer {
-            endpoint,
-            api_token,
-            pid,
-            port,
-            model_alias: spec.model_alias.clone(),
-            model_path: spec.model_path.clone(),
-            binary_path: spec.binary.clone(),
             reused: false,
+            replaced,
+            ..RunningServer::reused(state, lease)
         })
+    }
+
+    /// The end of the server's log, to follow an error about starting it.
+    fn startup_log(&self) -> String {
+        match read_log_tail(&self.runtime_dir, STARTUP_ERROR_LOG_LINES) {
+            tail if tail.is_empty() => String::new(),
+            tail => format!("\n--- llama-server log ---\n{tail}"),
+        }
     }
 
     /// Inspect the current state of the managed local daemon without starting it.
@@ -304,77 +448,129 @@ impl LocalServerManager {
         let Some(state) = load_state(&self.runtime_dir) else {
             return Ok(DaemonStatus::Stopped);
         };
-        if !process_alive(state.pid) {
+        let (pid, model_alias, model_path) = (state.pid, state.model_alias, state.model_path);
+        if !is_running(pid, state.port, &state.binary_path) {
             return Ok(DaemonStatus::Stale {
-                pid: state.pid,
-                model_alias: state.model_alias,
-                model_path: state.model_path,
+                pid,
+                model_alias,
+                model_path,
             });
         }
         let client = probe_client()?;
-        if probe_health(&client, &state.endpoint, &state.api_token).await == Health::Unreachable {
-            return Ok(DaemonStatus::Stale {
-                pid: state.pid,
-                model_alias: state.model_alias,
-                model_path: state.model_path,
-            });
+        let started = Duration::from_secs(unix_now().saturating_sub(state.started_at_unix));
+        match probe_health(&client, &state.endpoint, &state.api_token).await {
+            Health::Ready => {}
+            Health::Loading => {
+                return Ok(DaemonStatus::Starting {
+                    pid,
+                    model_alias,
+                    model_path,
+                });
+            }
+            Health::Unreachable if started <= UNANSWERED_GRACE => {
+                return Ok(DaemonStatus::Starting {
+                    pid,
+                    model_alias,
+                    model_path,
+                });
+            }
+            Health::Unreachable | Health::Foreign => {
+                return Ok(DaemonStatus::Unresponsive {
+                    pid,
+                    model_alias,
+                    model_path,
+                });
+            }
         }
         let (context_tokens, total_slots) =
             probe_props(&client, &state.endpoint, &state.api_token).await;
         Ok(DaemonStatus::Running {
-            pid: state.pid,
+            pid,
             port: state.port,
             endpoint: state.endpoint,
-            model_alias: state.model_alias,
-            model_path: state.model_path,
+            model_alias,
+            model_path,
             binary_path: state.binary_path,
             started_at_unix: state.started_at_unix,
             context_tokens,
             total_slots,
+            in_use: lease::in_use(&self.runtime_dir, pid),
         })
     }
 
-    /// Gracefully stop the managed local daemon if running and clean up its state file.
+    /// Stop the managed local daemon, whether or not a session uses it or it
+    /// still answers, and forget it.
+    ///
+    /// # Errors
+    /// The server is still running after it was killed; it stays recorded.
     pub async fn stop(&self) -> Result<StopOutcome> {
-        let dir = self.runtime_dir.clone();
-        let _lock =
-            tokio::task::spawn_blocking(move || acquire_lock(&dir, Duration::from_secs(15)))
-                .await
-                .context("Local server lock task panicked")??;
+        // Held by a Builder that is starting a server, maybe for minutes. That
+        // server is recorded, and its starter notices that it ended.
+        let lock = acquire_lock(&self.runtime_dir, STOP_LOCK_TIMEOUT).await;
         let Some(state) = load_state(&self.runtime_dir) else {
-            return Ok(StopOutcome::NotRunning);
+            return lock.map(|_| StopOutcome::NotRunning);
         };
         let pid = state.pid;
-        let was_stopped = self.stop_recorded(&state).await;
-        remove_state(&self.runtime_dir);
-        if was_stopped {
-            Ok(StopOutcome::Stopped { pid })
-        } else {
-            Ok(StopOutcome::CleanedStale { pid })
+        if !is_running_state(&state) {
+            remove_state(&self.runtime_dir, pid);
+            return Ok(StopOutcome::CleanedStale { pid });
         }
+        let in_use = lease::in_use(&self.runtime_dir, pid);
+        stop_server(&state).await?;
+        remove_state(&self.runtime_dir, pid);
+        Ok(StopOutcome::Stopped { pid, in_use })
     }
+}
 
-    async fn stop_recorded(&self, state: &DaemonState) -> bool {
-        if !process_alive(state.pid) {
-            return false;
-        }
-        // Guard against PID reuse: only signal the PID if our authenticated
-        // loopback endpoint is still answered by this daemon (or is mid-load).
-        let is_ours = match probe_client() {
-            Ok(client) => {
-                probe_health(&client, &state.endpoint, &state.api_token).await
-                    != Health::Unreachable
-            }
-            Err(_) => false,
-        };
-        if !is_ours {
-            return false;
-        }
-        let pid = state.pid;
-        tokio::task::spawn_blocking(move || stop_process(pid, STOP_GRACE_PERIOD))
-            .await
-            .unwrap_or(false)
-    }
+fn is_running_state(state: &DaemonState) -> bool {
+    is_running(state.pid, state.port, &state.binary_path)
+}
+
+/// Whether `pid` is still the server Builder recorded. A pid that now belongs
+/// to another program is not, and is never signalled. Where the system cannot
+/// tell, whoever answers on the server's port does.
+fn is_running(pid: u32, port: u16, binary: &Path) -> bool {
+    process_alive(pid)
+        && is_our_server(pid, port, binary).unwrap_or_else(|| {
+            TcpStream::connect_timeout(&loopback(port), Duration::from_millis(500)).is_ok()
+        })
+}
+
+async fn stop_server(state: &DaemonState) -> Result<()> {
+    let pid = state.pid;
+    let stopped = tokio::task::spawn_blocking(move || stop_process(pid, STOP_GRACE_PERIOD))
+        .await
+        .context("Local server stop task panicked")?;
+    ensure!(
+        stopped,
+        "The local llama-server (pid {pid}) is still running after it was told to stop. End that process yourself, then try again"
+    );
+    Ok(())
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+fn loopback(port: u16) -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], port))
+}
+
+/// Refuse a configured port that another program has. Binding alone does not
+/// show it everywhere: a program listening on every address leaves the
+/// loopback address free to bind on macOS.
+fn ensure_port_free(port: u16) -> Result<()> {
+    let address = loopback(port);
+    let taken = TcpStream::connect_timeout(&address, Duration::from_millis(500)).is_ok()
+        || TcpListener::bind(address)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::AddrInUse);
+    ensure!(
+        !taken,
+        "Port {port} is already in use by another program, so the local llama-server cannot use it. Free that port, or remove local_server.port so Builder picks a free one"
+    );
+    Ok(())
 }
 
 fn allocate_ephemeral_port() -> Result<u16> {
@@ -427,9 +623,28 @@ async fn probe_health(client: &reqwest::Client, endpoint: &str, api_token: &str)
         return Health::Unreachable;
     };
     match response.status().as_u16() {
-        200 => Health::Ready,
+        200 => token_check(client, endpoint, api_token).await,
         503 => Health::Loading,
-        _ => Health::Unreachable,
+        _ => Health::Foreign,
+    }
+}
+
+/// Whether a server that says it is healthy is ours: it lets our token in and
+/// nobody without one. `/health` is open to everyone, so any `llama-server`
+/// answers it; `/props` is not.
+async fn token_check(client: &reqwest::Client, endpoint: &str, api_token: &str) -> Health {
+    let url = format!("{}/props", root_from_endpoint(endpoint));
+    let (Ok(ours), Ok(anyone)) = tokio::join!(
+        client.get(&url).bearer_auth(api_token).send(),
+        client.get(&url).send()
+    ) else {
+        return Health::Unreachable;
+    };
+    let refused = |status: reqwest::StatusCode| matches!(status.as_u16(), 401 | 403);
+    if !refused(ours.status()) && refused(anyone.status()) {
+        Health::Ready
+    } else {
+        Health::Foreign
     }
 }
 
@@ -574,71 +789,84 @@ server.serve_forever()
         script
     }
 
+    /// A profile served by the mock server, with nothing set but its window.
+    fn mock_profile(dir: &Path, model: &str, ctx_size: usize) -> Profile {
+        let binary = dir.join("mock-llama-server.py");
+        if !binary.exists() {
+            write_mock_llama_server(dir, false);
+        }
+        let model_path = dir.join(format!("{model}.gguf"));
+        std::fs::write(&model_path, b"fake-gguf-bytes").unwrap();
+        Profile {
+            model: model.into(),
+            stream: false,
+            local_server: Some(LocalServerConfig {
+                model_path,
+                binary: Some(binary),
+                ctx_size: Some(ctx_size),
+                startup_timeout_secs: 15,
+                ..LocalServerConfig::default()
+            }),
+            ..Profile::default()
+        }
+    }
+
+    fn spec(profile: &Profile) -> LaunchSpec {
+        LaunchSpec::from_profile(profile, None).unwrap()
+    }
+
     #[tokio::test]
     async fn lifecycle_starts_reuses_switches_reports_status_and_stops_cleanly() {
         let dir = tempfile::tempdir().unwrap();
-        let runtime = dir.path().join("runtime");
-        let bin = write_mock_llama_server(dir.path(), false);
-        let model = dir.path().join("qwen3-8b.gguf");
-        std::fs::write(&model, b"fake-gguf-bytes").unwrap();
-
-        let local = LocalServerConfig {
-            model_path: model.clone(),
-            binary: Some(bin.clone()),
-            ctx_size: Some(32_768),
-            startup_timeout_secs: 15,
-            ..LocalServerConfig::default()
-        };
-        let profile = Profile {
-            model: "qwen3:8b".into(),
-            local_server: Some(local.clone()),
-            ..Profile::default()
-        };
-        let spec = LaunchSpec::from_profile(&profile, &local, None).unwrap();
-        let manager = LocalServerManager::new(runtime);
-
+        let small = spec(&mock_profile(dir.path(), "qwen3-8b", 32_768));
+        let manager = LocalServerManager::new(dir.path().join("runtime"));
         assert_eq!(manager.status().await.unwrap(), DaemonStatus::Stopped);
 
         // Cold start waits through initial 503 loading -> 200 ready.
-        let started = manager.ensure_running(&spec).await.unwrap();
+        let started = manager.ensure_running(&small).await.unwrap();
         assert!(!started.reused);
         assert!(process_alive(started.pid));
 
         // Second call reuses the exact same daemon.
-        let reused = manager.ensure_running(&spec).await.unwrap();
+        let reused = manager.ensure_running(&small).await.unwrap();
         assert!(reused.reused);
-        assert_eq!(reused.pid, started.pid);
-        assert_eq!(reused.port, started.port);
+        assert_eq!((reused.pid, reused.port), (started.pid, started.port));
 
-        // Status reports live props from `/props`.
-        match manager.status().await.unwrap() {
+        // Status reports live props from `/props`, and who is using it.
+        let running = |status| match status {
             DaemonStatus::Running {
                 pid,
                 context_tokens,
                 total_slots,
+                in_use,
                 ..
-            } => {
-                assert_eq!(pid, started.pid);
-                assert_eq!(context_tokens, Some(32_768));
-                assert_eq!(total_slots, Some(2));
-            }
+            } => (pid, context_tokens, total_slots, in_use),
             other => panic!("expected Running, got {other:?}"),
-        }
+        };
+        assert_eq!(
+            running(manager.status().await.unwrap()),
+            (started.pid, Some(32_768), Some(2), true)
+        );
+        let first = started.pid;
+        drop((started, reused));
+        assert!(!running(manager.status().await.unwrap()).3);
 
-        // Changing ctx_size replaces the old daemon with a fresh one.
-        let mut updated_local = local.clone();
-        updated_local.ctx_size = Some(65_536);
-        let updated_spec = LaunchSpec::from_profile(&profile, &updated_local, None).unwrap();
-        let switched = manager.ensure_running(&updated_spec).await.unwrap();
+        // Nobody uses it any more, so other settings replace it.
+        let large = spec(&mock_profile(dir.path(), "qwen3-8b", 65_536));
+        let switched = manager.ensure_running(&large).await.unwrap();
         assert!(!switched.reused);
-        assert_ne!(switched.pid, started.pid);
-        assert!(!process_alive(started.pid));
+        assert_eq!(switched.replaced.as_deref(), Some("qwen3-8b"));
+        assert_ne!(switched.pid, first);
+        assert!(!process_alive(first));
         assert!(process_alive(switched.pid));
 
-        // Explicit stop terminates the daemon and clears state.
+        // Explicit stop terminates the daemon, used or not, and clears state.
         assert_eq!(
             manager.stop().await.unwrap(),
-            StopOutcome::Stopped { pid: switched.pid }
+            StopOutcome::Stopped {
+                pid: switched.pid,
+                in_use: true
+            }
         );
         assert!(!process_alive(switched.pid));
         assert_eq!(manager.status().await.unwrap(), DaemonStatus::Stopped);
@@ -646,26 +874,144 @@ server.serve_forever()
     }
 
     #[tokio::test]
+    async fn a_server_in_use_is_never_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = LocalServerManager::new(dir.path().join("runtime"));
+        let ours = spec(&mock_profile(dir.path(), "ours", 32_768));
+        let theirs = spec(&mock_profile(dir.path(), "theirs", 32_768));
+        let in_use = manager.ensure_running(&ours).await.unwrap();
+
+        let refused = manager.ensure_running(&theirs).await.unwrap_err();
+        let said = format!("{refused:#}");
+        assert!(said.contains("it runs 'ours'"), "{said}");
+        assert!(said.contains("`builder local stop`"), "{said}");
+        assert!(process_alive(in_use.pid));
+        assert_eq!(
+            manager.attach(&ours).await.map(|server| server.pid),
+            Some(in_use.pid)
+        );
+
+        // What the message offers works while the other session is still open.
+        manager.stop().await.unwrap();
+        let started = manager.ensure_running(&theirs).await.unwrap();
+        assert_eq!(started.model_alias, "theirs");
+        let _ = manager.stop().await;
+    }
+
+    #[tokio::test]
+    async fn giving_up_on_a_start_leaves_no_server_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path().join("runtime");
+        let manager = LocalServerManager::new(runtime.clone());
+        // Never ready: it runs until it is stopped.
+        let mut profile = mock_profile(dir.path(), "slow", 32_768);
+        let slow = dir.path().join("slow.sh");
+        std::fs::write(&slow, "#!/bin/sh\nsleep 600\n").unwrap();
+        std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+        profile.local_server.as_mut().unwrap().binary = Some(slow);
+        let spec = spec(&profile);
+
+        let mut start = Box::pin(manager.ensure_running(&spec));
+        let pid = loop {
+            tokio::select! {
+                result = &mut start => panic!("it cannot become ready: {result:?}"),
+                () = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+            // Recorded at once, for whoever comes after a Builder that is killed.
+            if let Some(state) = load_state(&runtime) {
+                break state.pid;
+            }
+        };
+        assert!(matches!(
+            manager.status().await.unwrap(),
+            DaemonStatus::Starting { .. }
+        ));
+        drop(start);
+        assert!(!process_alive(pid));
+        assert_eq!(manager.status().await.unwrap(), DaemonStatus::Stopped);
+        assert!(!lease::in_use(&runtime, pid));
+    }
+
+    #[tokio::test]
+    async fn a_hung_server_is_stopped_rather_than_forgotten() {
+        use nix::sys::signal::{Signal, kill};
+        let dir = tempfile::tempdir().unwrap();
+        let manager = LocalServerManager::new(dir.path().join("runtime"));
+        let spec = spec(&mock_profile(dir.path(), "hung", 32_768));
+        let pid = manager.ensure_running(&spec).await.unwrap().pid;
+        let raw = nix::unistd::Pid::from_raw(i32::try_from(pid).unwrap());
+        kill(raw, Signal::SIGSTOP).unwrap();
+        assert!(manager.attach(&spec).await.is_none());
+        assert_eq!(
+            manager.stop().await.unwrap(),
+            StopOutcome::Stopped { pid, in_use: false }
+        );
+        assert!(!process_alive(pid));
+    }
+
+    #[tokio::test]
+    async fn a_recorded_pid_that_is_another_program_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path().join("runtime");
+        let manager = LocalServerManager::new(runtime.clone());
+        let mut other = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let spec = spec(&mock_profile(dir.path(), "gone", 32_768));
+        save_state(
+            &runtime,
+            &DaemonState {
+                pid: other.id(),
+                port: 9,
+                endpoint: "http://127.0.0.1:9/v1".into(),
+                api_token: "t".into(),
+                spec_hash: spec.spec_hash.clone(),
+                model_alias: "gone".into(),
+                model_path: spec.model_path.clone(),
+                binary_path: spec.binary.clone(),
+                started_at_unix: 0,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            manager.status().await.unwrap(),
+            DaemonStatus::Stale { .. }
+        ));
+        assert_eq!(
+            manager.stop().await.unwrap(),
+            StopOutcome::CleanedStale { pid: other.id() }
+        );
+        assert!(other.try_wait().unwrap().is_none(), "it still runs");
+        other.kill().unwrap();
+        other.wait().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_port_another_program_has_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = LocalServerManager::new(dir.path().join("runtime"));
+        for address in ["127.0.0.1:0", "0.0.0.0:0"] {
+            let taken = TcpListener::bind(address).unwrap();
+            let port = taken.local_addr().unwrap().port();
+            let mut profile = mock_profile(dir.path(), "fixed", 32_768);
+            profile.local_server.as_mut().unwrap().port = Some(port);
+            let error = manager.ensure_running(&spec(&profile)).await.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("Port {port} is already in use")),
+                "{error:#}"
+            );
+            assert_eq!(manager.status().await.unwrap(), DaemonStatus::Stopped);
+        }
+    }
+
+    #[tokio::test]
     async fn concurrent_starts_serialize_and_share_one_daemon() {
         let dir = tempfile::tempdir().unwrap();
         let runtime = dir.path().join("runtime");
-        let bin = write_mock_llama_server(dir.path(), false);
-        let model = dir.path().join("qwen3-8b.gguf");
-        std::fs::write(&model, b"fake-gguf-bytes").unwrap();
-
-        let local = LocalServerConfig {
-            model_path: model,
-            binary: Some(bin),
-            ctx_size: Some(32_768),
-            startup_timeout_secs: 15,
-            ..LocalServerConfig::default()
-        };
-        let profile = Profile {
-            model: "qwen3:8b".into(),
-            local_server: Some(local.clone()),
-            ..Profile::default()
-        };
-        let spec = LaunchSpec::from_profile(&profile, &local, None).unwrap();
+        let spec = spec(&mock_profile(dir.path(), "qwen3-8b", 32_768));
         let m1 = LocalServerManager::new(runtime.clone());
         let m2 = LocalServerManager::new(runtime);
 
@@ -682,24 +1028,9 @@ server.serve_forever()
     #[tokio::test]
     async fn early_exit_surfaces_stderr_tail_and_leaves_no_state() {
         let dir = tempfile::tempdir().unwrap();
-        let runtime = dir.path().join("runtime");
-        let bin = write_mock_llama_server(dir.path(), true);
-        let model = dir.path().join("broken.gguf");
-        std::fs::write(&model, b"bad").unwrap();
-
-        let local = LocalServerConfig {
-            model_path: model,
-            binary: Some(bin),
-            startup_timeout_secs: 10,
-            ..LocalServerConfig::default()
-        };
-        let profile = Profile {
-            model: "broken".into(),
-            local_server: Some(local.clone()),
-            ..Profile::default()
-        };
-        let spec = LaunchSpec::from_profile(&profile, &local, None).unwrap();
-        let manager = LocalServerManager::new(runtime);
+        write_mock_llama_server(dir.path(), true);
+        let spec = spec(&mock_profile(dir.path(), "broken", 32_768));
+        let manager = LocalServerManager::new(dir.path().join("runtime"));
 
         let err = manager.ensure_running(&spec).await.unwrap_err();
         let text = format!("{err:#}");
@@ -717,45 +1048,56 @@ server.serve_forever()
 
         let dir = tempfile::tempdir().unwrap();
         let runtime = dir.path().join("runtime");
-        let bin = write_mock_llama_server(dir.path(), false);
-        let model = dir.path().join("qwen3-8b.gguf");
-        std::fs::write(&model, b"fake-gguf-bytes").unwrap();
-
-        let local = LocalServerConfig {
-            model_path: model,
-            binary: Some(bin),
-            ctx_size: Some(24_576),
-            startup_timeout_secs: 15,
-            ..LocalServerConfig::default()
-        };
         let profile = Profile {
-            model: "qwen3:8b".into(),
-            stream: false,
-            local_server: Some(local),
-            ..Profile::default()
+            // Where the profile pointed before: no message may go there.
+            base_url: "http://192.0.2.1:9/v1".into(),
+            ..mock_profile(dir.path(), "qwen3-8b", 24_576)
         };
-        let endpoint = Endpoint::new(profile)
+        let small = spec(&profile);
+        let mut endpoint = Endpoint::new(profile)
             .unwrap()
             .with_local_runtime_dir(runtime.clone());
+        let manager = LocalServerManager::new(runtime);
         assert!(endpoint.is_managed_local());
 
+        // Listing the model does not load it.
+        let catalog = endpoint.discover_models().await.unwrap();
+        assert_eq!(catalog.models[0].id, "qwen3-8b");
+        assert_eq!(catalog.models[0].context_tokens, Some(24_576));
+        assert!(endpoint.models().await.is_err());
+        assert_eq!(manager.status().await.unwrap(), DaemonStatus::Stopped);
+        assert_eq!(endpoint.effective_base_url_str(), "http://127.0.0.1:1/v1");
+
         // Endpoint::complete lazily boots the managed daemon and answers via Bearer auth.
-        let mut events = Vec::new();
-        let reply = endpoint
-            .complete(&[Message::text(Role::User, "hi")], &[], &mut |ev| {
-                events.push(ev);
-            })
-            .await
-            .unwrap();
-        assert_eq!(reply.content.as_deref(), Some("hello from qwen3:8b"));
+        let hi = [Message::text(Role::User, "hi")];
+        let reply = endpoint.complete(&hi, &[], &mut |_| {}).await.unwrap();
+        assert_eq!(reply.content.as_deref(), Some("hello from qwen3-8b"));
 
         // `/props` and `/v1/models` automatically hit the live daemon with Bearer auth.
         assert_eq!(endpoint.context_capacity().await, Some(24_576));
         assert_eq!(endpoint.parallel_capacity().await, Some(2));
         let catalog = endpoint.discover_models().await.unwrap();
-        assert!(catalog.models.iter().any(|m| m.id == "qwen3:8b"));
+        assert!(catalog.models.iter().any(|m| m.id == "qwen3-8b"));
 
-        let manager = LocalServerManager::new(runtime);
+        // It answers for one model only, whatever name a request gives.
+        assert!(endpoint.switch_model("another").await.is_err());
+        let mut renamed = endpoint.runtime();
+        renamed.model = "another".into();
+        let error = endpoint
+            .complete_with_runtime(&renamed, &hi, &[], 64, &mut |_| {})
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("one local model"), "{error:#}");
+
+        // The endpoint holds the server for as long as it is on that profile.
+        let other = mock_profile(dir.path(), "other", 24_576);
+        assert!(manager.ensure_running(&spec(&other)).await.is_err());
+        endpoint.switch_profile(&other).await.unwrap();
+        let reply = endpoint.complete(&hi, &[], &mut |_| {}).await.unwrap();
+        assert_eq!(reply.content.as_deref(), Some("hello from other"));
+        assert!(manager.ensure_running(&small).await.is_err());
+        drop(endpoint);
+        assert!(manager.ensure_running(&small).await.is_ok());
         let _ = manager.stop().await;
     }
 }

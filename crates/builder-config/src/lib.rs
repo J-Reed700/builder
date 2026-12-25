@@ -28,8 +28,8 @@ pub use layers::{
     Source, Stack, Switched, TypedFlags, dropped_flags_notice, endpoint_id, load_project,
 };
 pub use local_server::{
-    DEFAULT_LOCAL_CTX_SIZE, DEFAULT_LOCAL_GPU_LAYERS, DEFAULT_STARTUP_TIMEOUT_SECS,
-    LocalServerConfig,
+    DEFAULT_LOCAL_CTX_SIZE, DEFAULT_LOCAL_GPU_LAYERS, DEFAULT_STARTUP_TIMEOUT_SECS, LocalLaunch,
+    LocalServerConfig, MAX_STARTUP_TIMEOUT_SECS,
 };
 pub use model_settings::ModelSettings;
 pub use overrides::{

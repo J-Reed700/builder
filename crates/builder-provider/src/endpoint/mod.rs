@@ -7,7 +7,7 @@ use crate::endpoint::failure::{
     retry_after_delay_ms,
 };
 use crate::endpoint::gate::{SWITCH_READ_TIMEOUT_SECS, SWITCH_REQUEST_TIMEOUT_SECS};
-use crate::local_server::{self, LaunchSpec, LocalServerManager, RunningServer};
+use crate::local_server::{self, LaunchSpec, Lease, LocalServerManager, RunningServer};
 use crate::protocol::reply::Reply;
 use crate::protocol::{Options, Protocol};
 use crate::{Event, GateStatus, OutputLimit, Provider, TransientFailure};
@@ -41,6 +41,11 @@ pub use discovery::discover_profile_models;
 use probes::{CachedProps, HttpProbe};
 
 const ERROR_BODY_LIMIT: usize = 64 * 1024;
+
+/// Where a request to a managed local server goes while none is bound: nobody
+/// listens there, so it fails and the next attempt starts the server. Never the
+/// profile's own `base_url`, which may still name a remote server.
+const NO_LOCAL_SERVER: &str = "http://127.0.0.1:1/v1";
 
 /// A profile's proxy and extra root certificate, as the client was built from
 /// them: the certificate's bytes, not just its path, so a replaced file forces
@@ -166,7 +171,14 @@ impl TransportConfig {
                 .read_timeout(Duration::from_secs(idle_timeout_secs))
                 .timeout(Duration::from_secs(request_timeout_secs))
                 .redirect(reqwest::redirect::Policy::none());
-            network.apply(builder)?.build().map_err(|e| {
+            // A managed server is on this machine: no proxy, the system's
+            // included, stands between.
+            let builder = if profile.local_server.is_some() {
+                builder.no_proxy()
+            } else {
+                network.apply(builder)?
+            };
+            builder.build().map_err(|e| {
                 anyhow::anyhow!("Could not build the HTTP client: {}", e.without_url())
             })
         };
@@ -223,6 +235,7 @@ impl TransportConfig {
 /// filled in once the daemon is running.
 struct LocalServerBinding {
     profile: Profile,
+    /// What the server runs with, whatever a session changes on its profile.
     config: LocalServerConfig,
     live: StdRwLock<Option<LiveLocalTarget>>,
     start_lock: AsyncMutex<()>,
@@ -233,11 +246,13 @@ struct LiveLocalTarget {
     base_url: String,
     auth_header: HeaderValue,
     pid: u32,
+    /// Keeps other Builders from replacing the server while it is in use here.
+    _lease: Lease,
 }
 
 impl LocalServerBinding {
     fn from_profile(profile: &Profile) -> Option<Self> {
-        let config = profile.local_server.clone()?;
+        let config = profile.launched_local_server()?;
         Some(Self {
             profile: profile.clone(),
             config,
@@ -452,31 +467,55 @@ impl Endpoint {
     /// this endpoint. Returns `Ok(None)` for remote/external endpoints or when
     /// already bound to a live daemon; returns `Ok(Some(RunningServer))` when
     /// freshly attached or started.
+    ///
+    /// # Errors
+    /// The server cannot start, or a Builder session is using it for another
+    /// model ([`LocalServerManager::ensure_running`]).
     pub async fn ensure_local_ready(&self) -> Result<Option<RunningServer>> {
+        self.bind_local(async |manager, spec| manager.ensure_running(&spec).await)
+            .await
+    }
+
+    /// Bind the managed local server only if it is already running: a listing
+    /// or a check must not load a model that takes gigabytes and minutes.
+    ///
+    /// # Errors
+    /// This profile's server is not running.
+    pub(super) async fn attach_local(&self) -> Result<()> {
+        self.bind_local(async |manager, spec| {
+            manager.attach(&spec).await.context(
+                "This profile's local llama-server is not running. It starts with the next session, or with `builder local start`",
+            )
+        })
+        .await
+        .map(drop)
+    }
+
+    async fn bind_local(
+        &self,
+        find: impl AsyncFnOnce(LocalServerManager, LaunchSpec) -> Result<RunningServer>,
+    ) -> Result<Option<RunningServer>> {
         let Some(binding) = &self.local_server else {
             return Ok(None);
         };
-        if let Some(live) = binding.live_snapshot()
-            && local_server::process_alive(live.pid)
-        {
+        let bound = || {
+            binding
+                .live_snapshot()
+                .is_some_and(|live| local_server::process_alive(live.pid))
+        };
+        if bound() {
             return Ok(None);
         }
         let _guard = binding.start_lock.lock().await;
-        if let Some(live) = binding.live_snapshot()
-            && local_server::process_alive(live.pid)
-        {
+        if bound() {
             return Ok(None);
         }
         let manager = match &self.local_runtime_dir {
             Some(dir) => LocalServerManager::new(dir.clone()),
             None => LocalServerManager::for_default_home()?,
         };
-        let spec = LaunchSpec::from_profile(
-            &binding.profile,
-            &binding.config,
-            Some(manager.runtime_dir()),
-        )?;
-        let running = manager.ensure_running(&spec).await?;
+        let spec = LaunchSpec::from_profile(&binding.profile, Some(manager.runtime_dir()))?;
+        let running = find(manager, spec).await?;
         let mut auth_header = HeaderValue::from_str(&format!("Bearer {}", running.api_token))
             .context("Invalid local server bearer token header")?;
         auth_header.set_sensitive(true);
@@ -484,9 +523,19 @@ impl Endpoint {
             base_url: running.endpoint.clone(),
             auth_header,
             pid: running.pid,
+            _lease: running.lease.clone(),
         }));
         self.invalidate_props().await;
         Ok(Some(running))
+    }
+
+    /// Refuse a request for a model the managed local server does not run: it
+    /// would answer with its own, under the other one's name.
+    fn check_served(&self, model: &str) -> Result<()> {
+        match &self.local_server {
+            Some(binding) => binding.profile.check_served(model),
+            None => Ok(()),
+        }
     }
 
     fn invalidate_local_live(&self) {
@@ -496,14 +545,12 @@ impl Endpoint {
     }
 
     pub(super) fn effective_base_url_str(&self) -> String {
-        if let Some(live) = self
-            .local_server
-            .as_ref()
-            .and_then(LocalServerBinding::live_snapshot)
-        {
-            return live.base_url;
+        match &self.local_server {
+            Some(binding) => binding
+                .live_snapshot()
+                .map_or_else(|| NO_LOCAL_SERVER.to_owned(), |live| live.base_url),
+            None => self.transport.base_url.clone(),
         }
-        self.transport.base_url.clone()
     }
 
     pub(super) fn effective_endpoint(&self, suffix: &str) -> String {
@@ -553,15 +600,8 @@ impl Endpoint {
     /// Whether `profile` can reuse this endpoint's existing HTTP transport
     /// (`reqwest::Client`, URL, auth, and timeouts) without rebuilding it.
     pub fn can_reuse_transport(&self, profile: &Profile) -> bool {
-        let same_local = match (&self.local_server, &profile.local_server) {
-            (None, None) => true,
-            (Some(binding), Some(next)) => {
-                binding.config == *next
-                    && binding.profile.model == profile.model
-                    && binding.profile.context_tokens == profile.context_tokens
-            }
-            _ => false,
-        };
+        let same_local = self.local_server.as_ref().map(|binding| &binding.config)
+            == profile.launched_local_server().as_ref();
         same_local && self.transport.is_compatible_with(profile)
     }
 
@@ -782,6 +822,7 @@ impl Endpoint {
         json_mode: bool,
         emit: &mut dyn FnMut(Event),
     ) -> Result<Reply> {
+        self.check_served(&runtime.model)?;
         // A swap that never finished or was never swapped back (a cancelled
         // subagent's) may have left the host on another model. Asking for this
         // request's model is a no-op when it is already loaded.
@@ -1027,6 +1068,7 @@ impl Provider for Endpoint {
     }
 
     async fn switch_model(&self, model: &str) -> Result<bool> {
+        self.check_served(model)?;
         let _one_swap_at_a_time = self.swap_lock.lock().await;
         // Unknown until the swap has finished: a swap that is dropped or fails
         // leaves it so.

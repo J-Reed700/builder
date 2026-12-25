@@ -24,13 +24,19 @@ const MIN_LOCAL_CTX_SIZE: usize = 4_096;
 const MAX_LOCAL_CTX_SIZE: usize = 2_097_152;
 const MAX_PARALLEL_SLOTS: u16 = 64;
 const MIN_STARTUP_TIMEOUT_SECS: u64 = 5;
-const MAX_STARTUP_TIMEOUT_SECS: u64 = 600;
+/// The longest `startup_timeout_secs` a profile may set.
+pub const MAX_STARTUP_TIMEOUT_SECS: u64 = 600;
 
 /// Flags owned by Builder's security, binding, and model-identity invariants.
 /// `extra_args` cannot pass these (exact or `--flag=value`).
 const RESERVED_LONG_FLAGS: &[&str] = &[
     "--model",
+    "--model-url",
+    "--hf-repo",
+    "--hf-file",
     "--mmproj",
+    "--mmproj-url",
+    "--no-mmproj",
     "--alias",
     "--host",
     "--port",
@@ -44,7 +50,9 @@ const RESERVED_LONG_FLAGS: &[&str] = &[
     "--ssl-cert-file",
 ];
 
-const RESERVED_SHORT_FLAGS: &[&str] = &["-m"];
+/// Short forms of the flags above. llama.cpp takes their value as a separate
+/// argument, so only the exact spelling is one of them.
+const RESERVED_SHORT_FLAGS: &[&str] = &["-m", "-mu", "-a", "-mm", "-mmu", "-hf", "-hfr", "-hff"];
 
 fn default_true() -> bool {
     true
@@ -56,6 +64,16 @@ fn is_true(value: &bool) -> bool {
 
 fn default_startup_timeout_secs() -> u64 {
     DEFAULT_STARTUP_TIMEOUT_SECS
+}
+
+/// What a managed server is launched for that the profile itself sets: the
+/// name it serves its model under and the window the profile asks for. Taken
+/// from the profile as `config.toml` has it, before a session's flags and
+/// overrides change either, so those never describe a different server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalLaunch {
+    pub model: String,
+    pub context_tokens: Option<usize>,
 }
 
 /// Settings for a shared local `llama-server` daemon managed by Builder.
@@ -100,6 +118,12 @@ pub struct LocalServerConfig {
     /// Additional CLI flags appended to the `llama-server` invocation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_args: Vec<String>,
+    /// Filled in when a session works out the profile it runs
+    /// ([`Profile::effective_for_model`](super::Profile::effective_for_model));
+    /// never written to `config.toml`. Read it through
+    /// [`Profile::launched_local_server`](super::Profile::launched_local_server).
+    #[serde(skip)]
+    pub launch: Option<LocalLaunch>,
 }
 
 impl Default for LocalServerConfig {
@@ -116,6 +140,7 @@ impl Default for LocalServerConfig {
             flash_attention: None,
             startup_timeout_secs: DEFAULT_STARTUP_TIMEOUT_SECS,
             extra_args: Vec::new(),
+            launch: None,
         }
     }
 }
@@ -297,6 +322,11 @@ mod tests {
             "--mmproj=/tmp/mm.gguf",
             "--webui",
             "--alias=foo",
+            "-a",
+            "-mm",
+            "-hf",
+            "--hf-repo=someone/model",
+            "--model-url",
         ] {
             let mut cfg = sample_local();
             cfg.extra_args = vec![forbidden.to_owned()];
@@ -334,6 +364,37 @@ mod tests {
 
         profile.api = Api::Anthropic;
         assert!(profile.validate().is_err());
+    }
+
+    #[test]
+    fn a_session_never_changes_what_the_server_is_launched_for() {
+        let mut stored = Profile {
+            model: "qwen3-8b".into(),
+            context_tokens: Some(32_768),
+            max_output_tokens: 4_096,
+            local_server: Some(sample_local()),
+            ..Profile::default()
+        };
+        let launched = stored.launched_local_server();
+
+        let mut overrides = crate::ProfileOverrides::default();
+        overrides.parse_and_apply("context_tokens=60000").unwrap();
+        let session = overrides.apply_to(&stored).unwrap();
+        assert_eq!(session.context_tokens, Some(60_000));
+        assert_eq!(session.launched_local_server(), launched);
+
+        // Another model name would still get this server's one model.
+        overrides.set_model("other").unwrap();
+        let error = overrides.apply_to(&stored).unwrap_err().to_string();
+        assert!(error.contains("one local model, 'qwen3-8b'"), "{error}");
+        let child = stored.effective_for_model("other");
+        assert!(child.check_served("other").is_err());
+        assert!(child.check_served("Qwen3-8B").is_ok());
+
+        // The profile's own file does: the name, the window, its model entry.
+        stored.context_tokens = Some(60_000);
+        assert_ne!(stored.launched_local_server(), launched);
+        assert!(!toml::to_string(&session).unwrap().contains("launch"));
     }
 
     #[test]

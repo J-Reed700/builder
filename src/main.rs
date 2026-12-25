@@ -56,6 +56,7 @@ async fn run() {
 
 async fn app(cli: Cli) -> Result<()> {
     let home = config::home(cli.home.clone())?;
+    builder_provider::local_server::set_default_home(home.clone());
     let config_home = config::location::directory(cli.home.as_deref())?;
     if config::location::migrate_legacy(&home, &config_home)? {
         eprintln!(

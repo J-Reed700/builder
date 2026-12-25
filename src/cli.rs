@@ -189,28 +189,27 @@ pub enum LocalCommand {
     },
     /// Scan standard local model directories for .gguf files and llama-server.
     Models,
-    /// Configure a profile backed by a managed local llama-server.
+    /// Configure a profile backed by a managed local llama-server: `local`, or
+    /// the one --profile names. Run again, it changes only what you pass.
     Setup(LocalSetupArgs),
 }
 
 #[derive(clap::Args)]
 pub struct LocalSetupArgs {
     /// Path to a .gguf model file (omit for an interactive picker).
+    // Not `model`: that is the global `--model`, and clap keeps one value per name.
     #[arg(value_name = "MODEL_GGUF")]
-    pub model: Option<PathBuf>,
+    pub gguf: Option<PathBuf>,
     /// Model alias exposed by llama-server (defaults to the .gguf file stem).
     #[arg(long)]
     pub name: Option<String>,
-    /// Profile name to create or update in config.toml.
-    #[arg(long, default_value = "local")]
-    pub profile: String,
     /// Explicit path to the llama-server executable.
     #[arg(long, value_name = "PATH")]
     pub binary: Option<PathBuf>,
     /// Optional multimodal projector .gguf for vision models (--mmproj).
     #[arg(long, value_name = "PATH")]
     pub mmproj: Option<PathBuf>,
-    /// Context window passed to --ctx-size (defaults to 32768).
+    /// Context window passed to --ctx-size (32768 when the profile sets none).
     #[arg(long)]
     pub ctx_size: Option<usize>,
     /// GPU offload layers (-ngl; defaults to 99, 0 for CPU-only).
@@ -428,6 +427,25 @@ mod tests {
             );
         }
         assert!(Cli::try_parse_from(["builder", "--auto", "--approval", "read-only"]).is_err());
+    }
+
+    #[test]
+    fn local_setup_takes_a_model_file_beside_the_global_flags() {
+        for argv in [
+            ["builder", "--profile", "mine", "local", "setup", "/x.gguf"],
+            ["builder", "local", "setup", "/x.gguf", "--profile", "mine"],
+        ] {
+            let cli = Cli::try_parse_from(argv).unwrap();
+            assert_eq!(cli.profile.as_deref(), Some("mine"));
+            assert_eq!(cli.model, None);
+            let Some(Command::Local {
+                command: Some(LocalCommand::Setup(args)),
+            }) = cli.command
+            else {
+                panic!("not a setup");
+            };
+            assert_eq!(args.gguf, Some(PathBuf::from("/x.gguf")));
+        }
     }
 
     #[test]

@@ -2,8 +2,9 @@
 
 use super::{Endpoint, probes::HttpProbe};
 use crate::endpoint::failure::describe_transport_error;
-use crate::endpoint::models::{ModelCatalog, ProfileCatalog, ProfileModel, merge_model_catalog};
-use crate::local_server::{LaunchSpec, LocalServerManager};
+use crate::endpoint::models::{
+    ModelCatalog, ModelEntry, ProfileCatalog, ProfileModel, merge_model_catalog,
+};
 use anyhow::Result;
 use builder_config::Profile;
 use serde_json::Value;
@@ -11,9 +12,10 @@ use std::time::Duration;
 
 impl Endpoint {
     /// The endpoint's model list as the server serves it (`GET /models`);
-    /// [`merge_model_catalog`] reads both the OpenAI and the Gemini shape.
+    /// [`merge_model_catalog`] reads both the OpenAI and the Gemini shape. A
+    /// managed local server is never started to be asked.
     pub async fn models(&self) -> Result<Value> {
-        self.ensure_local_ready().await?;
+        self.attach_local().await?;
         let base_url = self.effective_base_url_str();
         let managed_local = self.is_managed_local();
         // Errors drop query strings and credentials while preserving safe origin + OS cause.
@@ -30,9 +32,31 @@ impl Endpoint {
             .map_err(sanitize)
     }
 
-    /// Fetches `/v1/models` and optional `/gate/status` concurrently and merges them.
+    /// Fetches `/v1/models` and optional `/gate/status` concurrently and merges
+    /// them. A managed local server that is not running is not started for it:
+    /// the one model it would serve is listed as its profile has it.
     pub async fn discover_models(&self) -> Result<ModelCatalog> {
-        self.ensure_local_ready().await?;
+        if let Some(binding) = &self.local_server
+            && self.attach_local().await.is_err()
+        {
+            let asked = binding.config.launch.as_ref();
+            return Ok(ModelCatalog {
+                models: vec![ModelEntry {
+                    id: binding.profile.model.clone(),
+                    owned_by: None,
+                    active: false,
+                    switching: false,
+                    switchable: false,
+                    context_tokens: Some(
+                        binding
+                            .config
+                            .effective_ctx_size(asked.and_then(|launch| launch.context_tokens)),
+                    ),
+                    max_output_tokens: Some(binding.profile.max_output_tokens),
+                }],
+                gate: None,
+            });
+        }
         let (models_result, gate) = tokio::join!(self.models(), self.gate_status());
         let raw_models = models_result?;
         Ok(merge_model_catalog(&raw_models, gate))
@@ -47,7 +71,7 @@ impl Endpoint {
         if query.is_empty() || query == "." || query == ".." {
             return None;
         }
-        self.ensure_local_ready().await.ok()?;
+        self.attach_local().await.ok()?;
         let url =
             Self::append_segments(self.effective_base_url().ok()?, &["models", query]).ok()?;
         let HttpProbe::Ok(value) = self.probe_json_status(url).await else {
@@ -73,32 +97,9 @@ async fn discover_one(name: &str, profile: &Profile) -> (Vec<ProfileModel>, Opti
         model: profile.model.clone(),
         active: false,
         switching: false,
-        context_tokens: profile
-            .local_server
-            .as_ref()
-            .map_or(profile.context_tokens, |local| {
-                Some(local.effective_ctx_size(profile.context_tokens))
-            }),
+        context_tokens: profile.context_tokens,
         max_output_tokens: Some(profile.max_output_tokens),
     };
-    // Never cold-start a multi-GB local GGUF just to populate `/model` or
-    // `builder models --all`. Query it only when the matching daemon is already up.
-    if let Some(local) = &profile.local_server {
-        let already_running = LocalServerManager::for_default_home()
-            .ok()
-            .and_then(|manager| {
-                let spec =
-                    LaunchSpec::from_profile(profile, local, Some(manager.runtime_dir())).ok()?;
-                Some((manager, spec))
-            });
-        let running = match already_running {
-            Some((manager, spec)) => manager.running_for_spec(&spec).await.is_some(),
-            None => false,
-        };
-        if !running {
-            return (vec![configured()], None);
-        }
-    }
     let listed = async {
         let endpoint = Endpoint::new(profile.clone())?;
         endpoint.discover_models().await

@@ -1,5 +1,5 @@
-//! Private daemon state persistence, cross-process advisory locking, safe OS
-//! process liveness/shutdown helpers, and bounded log tailing.
+//! Private daemon state persistence, cross-process advisory locking, and
+//! bounded log tailing.
 
 use anyhow::{Context, Result, ensure};
 use builder_config::ensure_home;
@@ -59,7 +59,8 @@ pub(crate) fn log_path(runtime_dir: &Path) -> PathBuf {
 }
 
 /// Acquire the cross-process advisory lock serializing local daemon start/stop.
-pub(crate) fn acquire_lock(runtime_dir: &Path, timeout: Duration) -> Result<File> {
+/// Dropping the future stops waiting at once.
+pub(crate) async fn acquire_lock(runtime_dir: &Path, timeout: Duration) -> Result<File> {
     use fs2::FileExt;
     ensure_home(runtime_dir)?;
     let lock_path = runtime_dir.join(LOCK_FILE_NAME);
@@ -75,7 +76,7 @@ pub(crate) fn acquire_lock(runtime_dir: &Path, timeout: Duration) -> Result<File
                     Instant::now() < deadline,
                     "Timed out waiting for another Builder process to finish starting or stopping the local server"
                 );
-                std::thread::sleep(Duration::from_millis(40));
+                tokio::time::sleep(Duration::from_millis(40)).await;
             }
             Err(error) => return Err(error.into()),
         }
@@ -123,8 +124,12 @@ pub(crate) fn save_state(runtime_dir: &Path, state: &DaemonState) -> Result<()> 
     write_result
 }
 
-pub(crate) fn remove_state(runtime_dir: &Path) {
-    let _ = std::fs::remove_file(state_path(runtime_dir));
+/// Forget the server `pid`, unless another one is recorded by now.
+pub(crate) fn remove_state(runtime_dir: &Path, pid: u32) {
+    if load_state(runtime_dir).is_some_and(|state| state.pid == pid) {
+        let _ = std::fs::remove_file(state_path(runtime_dir));
+    }
+    super::lease::remove(runtime_dir, pid);
 }
 
 /// Open/truncate the private daemon log file for a fresh `llama-server` launch.
@@ -168,84 +173,6 @@ pub(crate) fn read_log_tail(runtime_dir: &Path, max_lines: usize) -> String {
     lines[keep_from..].join("\n")
 }
 
-/// Check whether OS process `pid` currently exists.
-#[cfg(unix)]
-pub(crate) fn process_alive(pid: u32) -> bool {
-    let Ok(raw) = i32::try_from(pid) else {
-        return false;
-    };
-    if raw <= 0 {
-        return false;
-    }
-    match nix::sys::signal::kill(nix::unistd::Pid::from_raw(raw), None) {
-        Ok(()) => true,
-        Err(nix::errno::Errno::EPERM) => true,
-        Err(_) => false,
-    }
-}
-
-#[cfg(windows)]
-pub(crate) fn process_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    let filter = format!("PID eq {pid}");
-    let Ok(output) = std::process::Command::new("tasklist")
-        .args(["/FI", &filter, "/NH", "/FO", "CSV"])
-        .output()
-    else {
-        return false;
-    };
-    let text = String::from_utf8_lossy(&output.stdout);
-    text.contains(&format!("\"{pid}\""))
-}
-
-/// Gracefully terminate `pid` (`SIGTERM`, waiting up to `grace`, then `SIGKILL`).
-/// Returns `true` if a live process was signalled.
-#[cfg(unix)]
-pub(crate) fn stop_process(pid: u32, grace: Duration) -> bool {
-    use nix::sys::signal::{Signal, kill};
-    use nix::unistd::Pid;
-
-    let Ok(raw) = i32::try_from(pid) else {
-        return false;
-    };
-    if raw <= 0 {
-        return false;
-    }
-    let target = Pid::from_raw(raw);
-    if !process_alive(pid) {
-        return false;
-    }
-    let _ = kill(target, Signal::SIGTERM);
-    let deadline = Instant::now() + grace;
-    while Instant::now() < deadline {
-        if !process_alive(pid) {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    if process_alive(pid) {
-        let _ = kill(target, Signal::SIGKILL);
-        let kill_deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < kill_deadline && process_alive(pid) {
-            std::thread::sleep(Duration::from_millis(40));
-        }
-    }
-    true
-}
-
-#[cfg(windows)]
-pub(crate) fn stop_process(pid: u32, _grace: Duration) -> bool {
-    if !process_alive(pid) {
-        return false;
-    }
-    let _ = std::process::Command::new("taskkill")
-        .args(["/PID", &pid.to_string(), "/T", "/F"])
-        .status();
-    true
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -281,7 +208,10 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
 
-        remove_state(dir.path());
+        // A server that was replaced must not take its successor's record along.
+        remove_state(dir.path(), 1);
+        assert!(load_state(dir.path()).is_some());
+        remove_state(dir.path(), 4242);
         assert_eq!(load_state(dir.path()), None);
     }
 

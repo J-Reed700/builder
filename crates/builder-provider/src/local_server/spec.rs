@@ -3,7 +3,7 @@
 
 use super::discovery::{expand_tilde, resolve_binary};
 use anyhow::{Context, Result, ensure};
-use builder_config::{LocalServerConfig, Profile};
+use builder_config::Profile;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
@@ -28,12 +28,21 @@ pub struct LaunchSpec {
 }
 
 impl LaunchSpec {
-    /// Resolve paths, verify required files exist, and fingerprint the launch spec.
-    pub fn from_profile(
-        profile: &Profile,
-        local: &LocalServerConfig,
-        data_dir: Option<&Path>,
-    ) -> Result<Self> {
+    /// Resolve paths, verify required files exist, and fingerprint the launch
+    /// spec of the server `profile` manages. A session's own window or flags do
+    /// not enter into it ([`Profile::launched_local_server`]), so they never
+    /// ask for a different server.
+    ///
+    /// # Errors
+    /// The profile manages no server, or its binary or model file is missing.
+    pub fn from_profile(profile: &Profile, data_dir: Option<&Path>) -> Result<Self> {
+        let local = profile
+            .launched_local_server()
+            .context("This profile has no local_server settings")?;
+        let launch = local
+            .launch
+            .clone()
+            .context("This profile's local_server is not resolved")?;
         local.validate()?;
         let binary = resolve_binary(local.binary.as_deref(), data_dir)?;
         let model_path = resolve_existing_file(&local.model_path, "local_server.model_path")?;
@@ -42,14 +51,14 @@ impl LaunchSpec {
             .as_deref()
             .map(|p| resolve_existing_file(p, "local_server.mmproj_path"))
             .transpose()?;
-        let ctx_size = local.effective_ctx_size(profile.context_tokens);
+        let ctx_size = local.effective_ctx_size(launch.context_tokens);
         let gpu_layers = local.effective_gpu_layers();
         let startup_timeout = Duration::from_secs(local.startup_timeout_secs);
         let mut spec = Self {
             binary,
             model_path,
             mmproj_path,
-            model_alias: profile.model.clone(),
+            model_alias: launch.model,
             ctx_size,
             gpu_layers,
             parallel_slots: local.parallel_slots,
@@ -188,6 +197,7 @@ pub(crate) fn hex_encode(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use builder_config::LocalServerConfig;
 
     #[cfg(unix)]
     fn make_stub_bin(path: &Path) {
@@ -227,10 +237,10 @@ mod tests {
         };
         let profile = Profile {
             model: "qwen3:8b".into(),
-            local_server: Some(local.clone()),
+            local_server: Some(local),
             ..Profile::default()
         };
-        let spec = LaunchSpec::from_profile(&profile, &local, None).unwrap();
+        let spec = LaunchSpec::from_profile(&profile, None).unwrap();
         let args = spec.build_args(18_420);
 
         assert!(args.windows(2).any(|w| w == ["--host", "127.0.0.1"]));
@@ -257,26 +267,29 @@ mod tests {
         make_stub_bin(&bin);
         std::fs::write(&model, b"gguf-v1").unwrap();
 
-        let mut local = LocalServerConfig {
-            model_path: model.clone(),
-            binary: Some(bin),
-            ctx_size: Some(32_768),
-            ..LocalServerConfig::default()
-        };
-        let profile = Profile {
+        let profile = |ctx_size, context_tokens| Profile {
             model: "qwen3:8b".into(),
-            local_server: Some(local.clone()),
+            context_tokens,
+            local_server: Some(LocalServerConfig {
+                model_path: model.clone(),
+                binary: Some(bin.clone()),
+                ctx_size,
+                ..LocalServerConfig::default()
+            }),
             ..Profile::default()
         };
-        let first = LaunchSpec::from_profile(&profile, &local, None).unwrap();
+        let hash = |profile: &Profile| LaunchSpec::from_profile(profile, None).unwrap().spec_hash;
+        let stored = profile(None, Some(32_768));
+        let first = hash(&stored);
+        assert_ne!(first, hash(&profile(Some(65_536), Some(32_768))));
+        assert_ne!(first, hash(&profile(None, Some(65_536))));
 
-        local.ctx_size = Some(65_536);
-        let second = LaunchSpec::from_profile(&profile, &local, None).unwrap();
-        assert_ne!(first.spec_hash, second.spec_hash);
+        // A session with a window of its own asks for the same server.
+        let mut session = stored.effective_for_model("qwen3:8b");
+        session.context_tokens = Some(60_000);
+        assert_eq!(first, hash(&session));
 
-        local.ctx_size = Some(32_768);
         std::fs::write(&model, b"gguf-v2-longer").unwrap();
-        let third = LaunchSpec::from_profile(&profile, &local, None).unwrap();
-        assert_ne!(first.spec_hash, third.spec_hash);
+        assert_ne!(first, hash(&stored));
     }
 }
