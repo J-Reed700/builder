@@ -496,10 +496,18 @@ pub const COMMANDS: &[Command] = &[
     row(
         "/review",
         Conversation,
-        "Review a PR, branch, or local changes",
-        "/review [PR|URL|BRANCH|lesson TEXT]",
+        "Review a PR, branch, or local changes (single or multi-model panel)",
+        "/review [--panel|--models m1,m2,...] [PR|URL|BRANCH|lesson TEXT]",
         false,
         &[
+            opt(
+                "--panel",
+                "Pick 2+ models interactively for a side-by-side panel review (alias: panel)",
+            ),
+            opt(
+                "--models m1,m2,...",
+                "Run a side-by-side review across comma-separated models (profile/model or id)",
+            ),
             opt("PR", "PR number like 37 or #37 (omit for uncommitted diff)"),
             opt("URL", "GitHub pull request URL"),
             opt("BRANCH", "Branch, tag, or commit vs default branch"),

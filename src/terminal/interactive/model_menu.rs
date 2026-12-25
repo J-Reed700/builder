@@ -11,6 +11,7 @@ use builder::{
     terminal::input::{
         menu::Screen,
         model::{Chosen, Current, Framing, ModelOption, ModelPick, ModelPickerCatalog, choose},
+        review_panel::{self, PanelMember, PanelPick},
     },
 };
 use builder_config::{Config, Profile};
@@ -151,6 +152,56 @@ pub(crate) async fn pick_with(
                 notice = probe(&name, profile, probed).await;
             }
             Chosen::Pick(pick) => return Ok(pick),
+        }
+    }
+}
+
+/// Interactive multi-model selector for `/review --panel`. Keeps the user's
+/// toggles across profile probes and saves via `on_save`.
+pub(crate) async fn pick_review_panel<F>(
+    config: &Config,
+    active: &str,
+    active_catalog: &ModelCatalog,
+    current: Current<'_>,
+    initial: Vec<PanelMember>,
+    mut on_save: F,
+) -> Result<Option<Vec<PanelMember>>>
+where
+    F: FnMut(Vec<String>) -> Result<Option<String>>,
+{
+    let _screen = Screen::enter()?;
+    let mut probed = Probed::new();
+    let mut selected = initial;
+    let mut notice: Option<String> = None;
+    loop {
+        let catalog = picker_catalog(config, active, active_catalog, &probed);
+        match review_panel::choose(&catalog, current, &mut selected, notice.as_deref())? {
+            PanelPick::Probe(name) => {
+                let Some(profile) = config.profiles.get(&name) else {
+                    continue;
+                };
+                notice = probe(&name, profile, &mut probed).await;
+            }
+            PanelPick::Save(members) => {
+                let keys: Vec<String> = members.iter().map(PanelMember::key).collect();
+                let count = keys.len();
+                match on_save(keys) {
+                    Ok(Some(warn)) => {
+                        notice = Some(format!("Saved {count} models to config.toml ({warn})"));
+                    }
+                    Ok(None) => {
+                        notice = Some(format!(
+                            "Saved {count} default panel {} to config.toml",
+                            if count == 1 { "model" } else { "models" }
+                        ));
+                    }
+                    Err(err) => {
+                        notice = Some(format!("! Could not save panel: {err:#}"));
+                    }
+                }
+            }
+            PanelPick::Run(members) => return Ok(Some(members)),
+            PanelPick::Cancelled => return Ok(None),
         }
     }
 }

@@ -67,6 +67,17 @@ pub(super) async fn drive_session(
     result
 }
 
+/// Drive an isolated child agent (such as one reviewer inside `/review --panel`)
+/// without macro-phase routing or background subagents.
+pub(super) async fn drive_isolated(
+    agent: &mut Agent<Endpoint>,
+    store: &mut Store,
+    interactive: bool,
+    permissions: &mut PermissionPolicy,
+) -> Result<()> {
+    drive_with_options(agent, store, interactive, permissions, None, None).await
+}
+
 async fn drive_with_options(
     agent: &mut Agent<Endpoint>,
     store: &mut Store,

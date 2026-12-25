@@ -1230,7 +1230,7 @@ impl<P: Provider> Agent<P> {
         let result = async {
             let history = store.history_messages(&self.session)?;
             let outcomes = store.tool_outcomes(&self.session)?;
-            crate::review::report::submit(
+            let accepted = crate::review::report::submit_detailed(
                 &metered,
                 crate::review::report::Room {
                     context_tokens: self.effective_context().await,
@@ -1241,7 +1241,13 @@ impl<P: Provider> Agent<P> {
                 &outcomes,
                 report,
             )
-            .await
+            .await?;
+            let rendered = accepted.rendered.clone();
+            *self
+                .review_report
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(accepted);
+            Ok(rendered)
         }
         .await;
         self.finish_metered(store, metered, result)

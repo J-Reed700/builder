@@ -175,7 +175,7 @@ pub fn packet(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Status {
+pub enum Status {
     Checked,
     NotApplicable,
     NotChecked,
@@ -196,11 +196,22 @@ struct ItemStatus {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Severity {
+pub enum Severity {
     Blocker,
     Major,
     Minor,
     Nit,
+}
+
+impl Severity {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Blocker => "Blocker",
+            Self::Major => "Major",
+            Self::Minor => "Minor",
+            Self::Nit => "Nit",
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -226,12 +237,46 @@ fn distinct(ids: &mut Vec<String>) {
 }
 
 /// What the second check said of one finding.
-#[derive(Debug, Clone)]
-enum Check {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Check {
     Supported(String),
     Unsupported(String),
     /// The check itself could not be run; the finding stands unchecked.
     NotRun(String),
+}
+
+/// One checklist item's settled status in an [`AcceptedReport`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcceptedItem {
+    pub id: String,
+    pub text: String,
+    pub status: Option<Status>,
+    pub evidence_call_ids: Vec<String>,
+    pub note: String,
+}
+
+/// One finding in an [`AcceptedReport`], paired with its second-check verdict.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcceptedFinding {
+    pub title: String,
+    pub severity: Severity,
+    pub claim: String,
+    pub location: String,
+    pub evidence_call_ids: Vec<String>,
+    pub check: Check,
+}
+
+/// The structured form of an accepted `review_report`, alongside its rendered
+/// tool output so multi-model review panels can compare reports without
+/// re-parsing prose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcceptedReport {
+    pub label: String,
+    pub summary: String,
+    pub items: Vec<AcceptedItem>,
+    pub findings: Vec<AcceptedFinding>,
+    pub problems: Vec<String>,
+    pub rendered: String,
 }
 
 /// The second check's answer.
@@ -268,6 +313,21 @@ pub async fn submit<P: Provider>(
     outcomes: &HashMap<String, ToolOutcome>,
     report: Report<'_>,
 ) -> Result<String> {
+    submit_detailed(provider, room, brief, history, outcomes, report)
+        .await
+        .map(|accepted| accepted.rendered)
+}
+
+/// Like [`submit`], returning both the structured [`AcceptedReport`] and its
+/// rendered text so multi-model review panels can compare findings directly.
+pub async fn submit_detailed<P: Provider>(
+    provider: &P,
+    room: Room<'_>,
+    brief: &Brief,
+    history: &[Message],
+    outcomes: &HashMap<String, ToolOutcome>,
+    report: Report<'_>,
+) -> Result<AcceptedReport> {
     let Report {
         summary,
         items,
@@ -313,9 +373,52 @@ pub async fn submit<P: Provider>(
     if !unsupported.is_empty() && !last_chance {
         bail!(sent_back(&unsupported, rejected));
     }
-    Ok(render(
-        brief, summary, &statuses, &findings, &checks, &problems,
-    ))
+    let rendered = render(brief, summary, &statuses, &findings, &checks, &problems);
+    let mut order: Vec<usize> = (0..findings.len()).collect();
+    order.sort_by_key(|&index| findings[index].1.severity);
+    let accepted_findings = order
+        .into_iter()
+        .map(|index| {
+            let finding = &findings[index].1;
+            AcceptedFinding {
+                title: finding.title.trim().to_owned(),
+                severity: finding.severity,
+                claim: finding.claim.trim().to_owned(),
+                location: finding.location.trim().to_owned(),
+                evidence_call_ids: finding.evidence_call_ids.clone(),
+                check: checks[index].clone(),
+            }
+        })
+        .collect();
+    let accepted_items = brief
+        .items
+        .iter()
+        .map(|item| match statuses.get(item.id.as_str()) {
+            Some(status) => AcceptedItem {
+                id: item.id.clone(),
+                text: item.text.clone(),
+                status: Some(status.status),
+                evidence_call_ids: status.evidence_call_ids.clone(),
+                note: status.note.trim().to_owned(),
+            },
+            None => AcceptedItem {
+                id: item.id.clone(),
+                text: item.text.clone(),
+                status: None,
+                evidence_call_ids: Vec::new(),
+                note: String::new(),
+            },
+        })
+        .collect();
+    let problem_notes = problems.iter().map(ToString::to_string).collect();
+    Ok(AcceptedReport {
+        label: brief.label.clone(),
+        summary: summary.trim().to_owned(),
+        items: accepted_items,
+        findings: accepted_findings,
+        problems: problem_notes,
+        rendered,
+    })
 }
 
 fn sent_back(problems: &[Problem], rejected: usize) -> String {

@@ -290,6 +290,28 @@ impl Config {
                 ),
             }
         }
+        for entry in &self.review_panel {
+            match entry.split_once('/') {
+                Some((profile, model))
+                    if !profile.trim().is_empty() && !model.trim().is_empty() =>
+                {
+                    if !self.profiles.contains_key(profile) {
+                        report(
+                            error,
+                            "review_panel".into(),
+                            format!(
+                                "Review panel entry '{entry}' names unknown profile '{profile}'"
+                            ),
+                        );
+                    }
+                }
+                _ => report(
+                    error,
+                    "review_panel".into(),
+                    format!("Review panel entry '{entry}' is not in the form profile/model"),
+                ),
+            }
+        }
         if let Err(problem) = self.permissions.validate() {
             report(error, "permissions".into(), format!("{problem:#}"));
         }
