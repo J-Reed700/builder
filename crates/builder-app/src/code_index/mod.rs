@@ -9,15 +9,8 @@ pub use indexing::{coverage, maintain, query_summary, refresh, status};
 pub use query::{packet, search, search_with_trace};
 pub use watcher::CodeIndexWatch;
 
-use builder_tools::Workspace;
-
-fn scope(workspace: &Workspace) -> String {
-    workspace.root().to_string_lossy().into_owned()
-}
-
-/// What ends an excerpt the code index cut, for whoever must tell a cut one
-/// from a whole one.
-pub(crate) const EXCERPT_LIMITED: &str = "\n[excerpt limited]";
+pub(crate) use crate::retrieval::EXCERPT_LIMITED;
+use crate::retrieval::text::scope;
 
 /// `text` as an excerpt of at most `limit` bytes, a cut marked with
 /// [`EXCERPT_LIMITED`].
@@ -26,7 +19,9 @@ fn clip(text: &str, limit: usize) -> String {
 }
 
 #[cfg(test)]
-use query::{query_terms, reciprocal};
+use crate::retrieval::text::query_terms;
+#[cfg(test)]
+use query::reciprocal;
 #[cfg(test)]
 use watcher::should_refresh;
 #[cfg(test)]
