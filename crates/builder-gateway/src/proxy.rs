@@ -65,16 +65,24 @@ pub(super) async fn proxy(State(shared): State<Arc<Shared>>, request: Request) -
             );
         }
     };
-    let device = locked(&shared.device).clone();
-    let connection = locked(&shared.connection).clone();
-    let Some(connection) = connection.filter(|connection| {
-        connection.owner == owner
-            && device.as_ref().is_some_and(|device| {
-                device.id == connection.device_id
-                    && device.owner == owner
-                    && constant_time_equal(&device.token_hash, &connection.token_hash)
+    // Under the device's lock, so a host unpaired or paired anew meanwhile is
+    // never sent a request on the connection it had before.
+    let connection = {
+        let device = locked(&shared.device);
+        let connection = locked(&shared.connection);
+        connection
+            .as_ref()
+            .filter(|connection| {
+                connection.owner == owner
+                    && device.as_ref().is_some_and(|device| {
+                        device.id == connection.device_id
+                            && device.owner == owner
+                            && constant_time_equal(&device.token_hash, &connection.token_hash)
+                    })
             })
-    }) else {
+            .cloned()
+    };
+    let Some(connection) = connection else {
         return problem(StatusCode::SERVICE_UNAVAILABLE, "Builder host is offline");
     };
     let request_id = Uuid::new_v4().to_string();

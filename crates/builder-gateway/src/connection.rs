@@ -1,7 +1,7 @@
 //! Host WebSocket lifecycle, heartbeats, and connection generation ownership.
 use super::pairing::authenticate_host;
-use super::security::{constant_time_equal, problem};
-use super::{Connection, DeviceResponse, MAX_PENDING_REQUESTS, Shared};
+use super::security::constant_time_equal;
+use super::{Connection, DeviceResponse, MAX_PENDING_REQUESTS, MAX_PREAUTH_CONNECTIONS, Shared};
 use crate::locked;
 use anyhow::{Result, ensure};
 use axum::{
@@ -9,16 +9,15 @@ use axum::{
         State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
-    http::StatusCode,
     response::Response,
 };
 use builder_remote_protocol::{
     GatewayMessage, HostMessage, MAX_RESPONSE_BODY, MAX_WIRE_MESSAGE, PROTOCOL_VERSION,
 };
 use futures_util::SinkExt;
-use std::{sync::Arc, time::Duration};
+use std::{collections::VecDeque, sync::Arc, time::Duration};
 use tokio::{
-    sync::{OwnedSemaphorePermit, mpsc},
+    sync::{mpsc, oneshot},
     time::Instant,
 };
 use uuid::Uuid;
@@ -44,28 +43,77 @@ pub(super) const HOST_LIMITS: HostLimits = HostLimits {
     write: Duration::from_secs(15),
 };
 
+/// How long a new connection may take to say who it is.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The connections that have not authenticated yet, oldest first, at most
+/// [`MAX_PREAUTH_CONNECTIONS`]. Anyone who can reach the gateway can open one, so
+/// a full list drops its oldest rather than refuse the newest: a host says hello
+/// at once, and connections held open in silence cannot keep it out.
+#[derive(Default)]
+pub(super) struct Preauth {
+    opened: u64,
+    waiting: VecDeque<(u64, oneshot::Sender<()>)>,
+}
+
+/// A connection's place in [`Preauth`], given up when it is dropped.
+struct PreauthSlot {
+    shared: Arc<Shared>,
+    id: u64,
+    /// Resolves when a newer connection took the place.
+    displaced: oneshot::Receiver<()>,
+}
+
+impl PreauthSlot {
+    fn take(shared: &Arc<Shared>) -> Self {
+        let (place, displaced) = oneshot::channel();
+        let mut preauth = locked(&shared.preauth);
+        if preauth.waiting.len() >= MAX_PREAUTH_CONNECTIONS {
+            preauth.waiting.pop_front();
+        }
+        let id = preauth.opened;
+        preauth.opened += 1;
+        preauth.waiting.push_back((id, place));
+        Self {
+            shared: shared.clone(),
+            id,
+            displaced,
+        }
+    }
+
+    /// Tell a connection that cannot authenticate why, while it has its place.
+    async fn refuse(mut self, mut socket: WebSocket, message: &str) {
+        tokio::select! {
+            () = send_error(&mut socket, message) => {}
+            _ = &mut self.displaced => {}
+        }
+    }
+}
+
+impl Drop for PreauthSlot {
+    fn drop(&mut self) {
+        locked(&self.shared.preauth)
+            .waiting
+            .retain(|(id, _)| *id != self.id);
+    }
+}
+
 pub(super) async fn connect_host(
     State(shared): State<Arc<Shared>>,
     upgrade: WebSocketUpgrade,
 ) -> Response {
-    let Ok(permit) = shared.preauth.clone().try_acquire_owned() else {
-        return problem(
-            StatusCode::TOO_MANY_REQUESTS,
-            "Too many pending host connections",
-        );
-    };
+    let slot = PreauthSlot::take(&shared);
     upgrade
         .max_message_size(MAX_WIRE_MESSAGE)
         .max_frame_size(MAX_WIRE_MESSAGE)
-        .on_upgrade(move |socket| host_socket(shared, socket, permit))
+        .on_upgrade(move |socket| host_socket(shared, socket, slot))
 }
 
-async fn host_socket(
-    shared: Arc<Shared>,
-    mut socket: WebSocket,
-    preauth_permit: OwnedSemaphorePermit,
-) {
-    let first = tokio::time::timeout(Duration::from_secs(10), socket.recv()).await;
+async fn host_socket(shared: Arc<Shared>, mut socket: WebSocket, mut slot: PreauthSlot) {
+    let first = tokio::select! {
+        first = tokio::time::timeout(HELLO_TIMEOUT, socket.recv()) => first,
+        _ = &mut slot.displaced => return,
+    };
     let hello = match first {
         Ok(Some(Ok(Message::Text(text)))) if text.len() <= MAX_WIRE_MESSAGE => {
             serde_json::from_str::<HostMessage>(&text).ok()
@@ -79,26 +127,27 @@ async fn host_socket(
         credential,
     }) = hello
     else {
-        send_error(&mut socket, "Expected a Builder host hello message").await;
-        return;
+        return slot
+            .refuse(socket, "Expected a Builder host hello message")
+            .await;
     };
     if protocol != PROTOCOL_VERSION
         || Uuid::parse_str(&device_id).is_err()
         || device_name.is_empty()
         || device_name.len() > 128
     {
-        send_error(&mut socket, "Unsupported or invalid Builder host identity").await;
-        return;
+        return slot
+            .refuse(socket, "Unsupported or invalid Builder host identity")
+            .await;
     }
     let authenticated = match authenticate_host(&shared, &device_id, &device_name, credential).await
     {
         Ok(authenticated) => authenticated,
         Err(error) => {
-            send_error(&mut socket, &format!("{error:#}")).await;
-            return;
+            return slot.refuse(socket, &format!("{error:#}")).await;
         }
     };
-    drop(preauth_permit);
+    drop(slot);
     let ready = GatewayMessage::Ready {
         protocol: PROTOCOL_VERSION,
         device_id: device_id.clone(),

@@ -1095,7 +1095,7 @@ async fn pre_pairing_invitation_from_another_owner_cannot_hijack_gateway_after_e
 }
 
 #[tokio::test]
-async fn preauth_websocket_cap_rejects_excess_connections_until_slot_frees() {
+async fn silent_connections_give_way_to_newer_ones_and_are_bounded() {
     let (_data, origin, server) = start().await;
     let socket_url = origin.replace("http://", "ws://") + "/api/gateway/connect";
     let mut held = Vec::new();
@@ -1103,27 +1103,26 @@ async fn preauth_websocket_cap_rejects_excess_connections_until_slot_frees() {
         let (ws, _) = connect_async(&socket_url).await.unwrap();
         held.push(ws);
     }
-    let excess = connect_async(&socket_url).await;
-    match excess {
-        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
-            assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
-        }
-        other => panic!("expected 429 Too Many Requests, got {other:?}"),
-    }
-    // Dropping one idle socket releases its pre-auth permit so a new socket can connect.
-    held.pop();
-    let mut reconnected = false;
-    for _ in 0..40 {
-        if let Ok((ws, _)) = connect_async(&socket_url).await {
-            held.push(ws);
-            reconnected = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    // One more is heard: it gets an answer to what it says, and the oldest of
+    // the silent ones is closed for it.
+    let (mut newest, _) = connect_async(&socket_url).await.unwrap();
+    newest
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            "not a hello".into(),
+        ))
+        .await
+        .unwrap();
+    let answer = newest.next().await.unwrap().unwrap().into_text().unwrap();
+    assert!(answer.contains("Expected a Builder host hello"), "{answer}");
+    let closed = tokio::time::timeout(Duration::from_secs(5), held[0].next())
+        .await
+        .expect("the oldest silent connection was kept");
+    assert!(!matches!(closed, Some(Ok(_))), "{closed:?}");
+    // The others still wait.
     assert!(
-        reconnected,
-        "dropping an idle socket should free a pre-auth slot"
+        tokio::time::timeout(Duration::from_millis(100), held[1].next())
+            .await
+            .is_err()
     );
     drop(held);
     server.abort();
