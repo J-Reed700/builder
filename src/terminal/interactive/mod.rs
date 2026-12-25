@@ -67,10 +67,12 @@ pub(crate) async fn run(
     if let Some(prompt) = initial_prompt {
         chat.send_initial(&prompt, &initial_images).await;
     }
-    chat.restore_draft()?;
-    chat.converse().await?;
+    let result = match chat.restore_draft() {
+        Ok(()) => chat.converse().await,
+        Err(error) => Err(error),
+    };
     chat.close().await;
-    Ok(())
+    result
 }
 
 fn print_help_request(request: ui::HelpRequest) {

@@ -21,6 +21,12 @@ pub fn safe(text: &str) -> String {
     out
 }
 
+/// Return up to the first 8 Unicode scalar values of an identifier without
+/// ever panicking on short strings or multi-byte UTF-8 boundaries.
+pub fn short_id(id: &str) -> &str {
+    id.char_indices().nth(8).map_or(id, |(idx, _)| &id[..idx])
+}
+
 /// Shorten a path under the user's home so panels and the banner stay narrow.
 pub fn short_path(path: &std::path::Path) -> String {
     std::env::var_os("HOME")

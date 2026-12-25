@@ -77,6 +77,7 @@ pub(in crate::interactive) fn handle_rewind_command(
         !keep_files,
         true,
     )?;
+    agent.clear_mask_watermark();
     editor.set_draft(&outcome.prompt)?;
     if keep_files {
         println!("Rewound last turn (files kept). Edit and press Enter to resend.");
@@ -110,6 +111,7 @@ pub(in crate::interactive) fn handle_undo_command(
     let turns = parse_undo_args(command)?;
     let outcome =
         UndoManager::new(&agent.workspace).undo_turns(store, &agent.session, turns, true, false)?;
+    agent.clear_mask_watermark();
     let label = if outcome.turns_undone == 1 {
         "last turn".to_owned()
     } else {

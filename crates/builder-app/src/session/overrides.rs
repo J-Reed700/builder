@@ -353,8 +353,8 @@ impl Session {
         base.pipeline = settings;
         let mut overrides = self.overrides().clone();
         overrides.reset_key("pipeline")?;
-        let effective = effective_profile(&base, &overrides, self.router.active_model())?;
-        self.switch_agent(agent, effective).await?;
+        let effective = effective_profile(&base, &overrides, self.session_model())?;
+        self.refresh_agent(agent, effective).await?;
         self.stack = self.stack.clone().with_base(base);
         *self.overrides_mut() = overrides;
         self.save_record(store, &agent.session)

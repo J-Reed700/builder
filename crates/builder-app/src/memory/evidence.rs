@@ -257,15 +257,17 @@ impl MemoryRuntime {
         if memory.evidence.is_empty() {
             return EvidenceStatus::Unverifiable;
         }
-        let active =
-            |session: &str, seq: i64| store.memory_event_active(session, seq).unwrap_or(false);
-        if !active(&memory.origin_session, memory.origin_seq) {
-            return EvidenceStatus::Stale;
-        }
         let mut status = EvidenceStatus::Verified;
+        match store.memory_event_active(&memory.origin_session, memory.origin_seq) {
+            Ok(true) => {}
+            Ok(false) => return EvidenceStatus::Stale,
+            Err(_) => status = EvidenceStatus::Unverifiable,
+        }
         for e in &memory.evidence {
-            if !active(&e.session, e.seq) {
-                return EvidenceStatus::Stale;
+            match store.memory_event_active(&e.session, e.seq) {
+                Ok(true) => {}
+                Ok(false) => return EvidenceStatus::Stale,
+                Err(_) => status = EvidenceStatus::Unverifiable,
             }
             if e.kind != EvidenceKind::FileRead {
                 continue;
@@ -553,5 +555,123 @@ mod tests {
         assert_eq!(pairs[0].failed_call_id, "sh1");
         assert_eq!(pairs[0].failed_command, "cargo test");
         assert_eq!(pairs[0].passed_command, "cargo test --workspace");
+    }
+
+    #[test]
+    fn transient_store_error_marks_evidence_unverifiable_never_stale() {
+        use builder_core::domain::memory::TaskState;
+
+        struct FailingEventStore;
+        impl MemoryRepository for FailingEventStore {
+            fn memory_list(&self, _: &str) -> Result<Vec<Memory>> {
+                Ok(Vec::new())
+            }
+            fn memory_get(&self, _: &str, _: &str, _: Option<i64>) -> Result<Option<Memory>> {
+                Ok(None)
+            }
+            fn memory_put(&mut self, _: &str, _: i64, m: Memory) -> Result<Memory> {
+                Ok(m)
+            }
+            fn memory_forget(&mut self, _: &str, _: &str, _: i64) -> Result<()> {
+                Ok(())
+            }
+            fn memory_keywords(&self, _: &str, _: &str) -> Result<Vec<String>> {
+                Ok(Vec::new())
+            }
+            fn memory_vector(&self, _: &str, _: &str, _: i64, _: &str) -> Result<Option<Vec<f32>>> {
+                Ok(None)
+            }
+            fn memory_set_vector(
+                &mut self,
+                _: &str,
+                _: &str,
+                _: i64,
+                _: &str,
+                _: &[f32],
+            ) -> Result<()> {
+                Ok(())
+            }
+            fn memory_task(&self, _: &str) -> Result<Option<TaskState>> {
+                Ok(None)
+            }
+            fn memory_save_task(&mut self, _: &str, _: &TaskState) -> Result<()> {
+                Ok(())
+            }
+            fn memory_events(&self, _: &str, _: i64, _: usize) -> Result<Vec<(i64, Message)>> {
+                Ok(Vec::new())
+            }
+            fn memory_latest_user(&self, _: &str) -> Result<Option<(i64, Message)>> {
+                Ok(None)
+            }
+            fn memory_latest_seq(&self, _: &str) -> Result<i64> {
+                Ok(0)
+            }
+            fn memory_source_reads(
+                &self,
+                _: &str,
+                _: i64,
+                _: Option<&str>,
+                _: usize,
+            ) -> Result<Vec<(i64, Message, ToolCall)>> {
+                Ok(Vec::new())
+            }
+            fn memory_user_messages(
+                &self,
+                _: &str,
+                _: i64,
+                _: usize,
+            ) -> Result<Vec<(i64, Message)>> {
+                Ok(Vec::new())
+            }
+            fn memory_shell_runs(
+                &self,
+                _: &str,
+                _: i64,
+                _: Option<&str>,
+                _: usize,
+            ) -> Result<Vec<(i64, Message, ToolCall)>> {
+                Ok(Vec::new())
+            }
+            fn memory_event_active(&self, _: &str, _: i64) -> Result<bool> {
+                anyhow::bail!("database is locked")
+            }
+            fn memory_extraction_cursor(&self, _: &str) -> Result<i64> {
+                Ok(0)
+            }
+            fn memory_extraction_done(&mut self, _: &str, _: i64) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.rs"), "fn a() {}\n").unwrap();
+        let workspace = Workspace::unenforced(dir.path()).unwrap();
+        let hash = workspace.source_hash("a.rs").unwrap();
+        let memory = Memory {
+            key: "k".into(),
+            revision: 1,
+            kind: MemoryKind::Finding,
+            text: "fact".into(),
+            evidence: vec![Evidence {
+                session: "s1".into(),
+                seq: 2,
+                call_id: "c1".into(),
+                path: "a.rs".into(),
+                hash,
+                kind: EvidenceKind::FileRead,
+            }],
+            origin_session: "s1".into(),
+            origin_seq: 3,
+            created_at: String::new(),
+            pinned: false,
+            confidence: Some(0.9),
+            last_verified_at: None,
+        };
+        let mut hashes = HashMap::new();
+        assert_eq!(
+            MemoryRuntime::evidence_status(&FailingEventStore, &workspace, &memory, &mut hashes),
+            EvidenceStatus::Unverifiable,
+            "SQLite errors must never coerce to Stale"
+        );
     }
 }

@@ -1,9 +1,9 @@
 //! Idle extraction and vector maintenance from committed source
 //! reads, explicit user corrections, and resolved shell failure→fix sequences.
-use super::{MemoryRuntime, bounded, consolidation::normalized_tokens};
+use super::{ExtractionBackoff, MemoryRuntime, bounded, consolidation::normalized_tokens};
 use crate::agent::usage;
 use crate::structured::{self, Answer, Entries, Problem};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use builder_config::Profile;
 use builder_core::domain::{
     memory::{Evidence, EvidenceKind, Memory, MemoryKind, MemoryRepository, TaskState},
@@ -16,7 +16,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::{
     collections::{HashMap, HashSet},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// Maximum number of relevance-ranked existing workspace notes supplied to the
@@ -25,6 +25,19 @@ pub const EXTRACTION_EXISTING_NOTES_LIMIT: usize = 24;
 const MAX_EXTRACTED_FINDINGS: usize = 5;
 /// Every request of one extraction, corrections included, ends within this.
 const EXTRACTION_DEADLINE: Duration = Duration::from_secs(180);
+/// Base backoff after a failed extraction attempt (doubled on each consecutive
+/// failure) so a broken provider is not hammered on every 30-second idle tick.
+const EXTRACTION_BACKOFF_BASE_SECS: u64 = 60;
+const EXTRACTION_BACKOFF_MAX_SECS: u64 = 3600;
+const MAX_CONSECUTIVE_EXTRACTION_FAILURES: u32 = 5;
+
+fn extraction_retry_delay(failures: u32) -> Duration {
+    let shift = failures.saturating_sub(1).min(16);
+    let secs = EXTRACTION_BACKOFF_BASE_SECS
+        .saturating_mul(1u64 << shift)
+        .min(EXTRACTION_BACKOFF_MAX_SECS);
+    Duration::from_secs(secs)
+}
 
 /// The extractor's answer. `findings` is its product, so a reply without it
 /// is asked for it rather than read as "nothing found"; the task state is
@@ -164,7 +177,10 @@ impl MemoryRuntime {
         workspace: &Workspace,
         profile: &Profile,
     ) -> Result<()> {
-        self.reset_network();
+        // Retry embeddings each idle pass so one transient embedding timeout
+        // never permanently disables vector indexing, while keeping the
+        // extraction backoff intact across 30s idle ticks.
+        self.embeddings.reset();
         // Preserve findings before spending the idle window on embeddings.
         let extraction = self
             .extract(
@@ -192,11 +208,24 @@ impl MemoryRuntime {
     /// local indexing still proceeds safely. Notes are never merged or pruned
     /// here; that happens only when the user asks.
     pub async fn maintain_index(&self, store: &mut dyn MemoryRepository, workspace: &Workspace) {
+        self.embeddings.reset();
         let _ = tokio::time::timeout(
             Duration::from_secs(12),
             self.index_pending(store, workspace),
         )
         .await;
+    }
+
+    fn record_extraction_failure(&self, through: i64) {
+        let prev = self.extraction_backoff.get();
+        let failures = prev.failures.saturating_add(1);
+        let next_retry = (failures < MAX_CONSECUTIVE_EXTRACTION_FAILURES)
+            .then(|| Instant::now() + extraction_retry_delay(failures));
+        self.extraction_backoff.set(ExtractionBackoff {
+            attempted_through: through,
+            failures,
+            next_retry,
+        });
     }
 
     pub async fn extract<P: Provider>(
@@ -205,7 +234,7 @@ impl MemoryRuntime {
         store: &mut (impl MemoryRepository + UsageRepository),
         session: &str,
         workspace: &Workspace,
-        _force: bool,
+        force: bool,
         context: (&Profile, &mut dyn FnMut(builder_provider::Event)),
     ) -> Result<bool> {
         let (profile, emit) = context;
@@ -214,8 +243,14 @@ impl MemoryRuntime {
         };
 
         let through = store.memory_latest_seq(session)?;
-        if self.extraction_attempt.get() > 0 {
-            return Ok(false);
+        let backoff = self.extraction_backoff.get();
+        if !force && backoff.attempted_through >= through {
+            let may_retry = backoff
+                .next_retry
+                .is_some_and(|until| Instant::now() >= until);
+            if !may_retry {
+                return Ok(false);
+            }
         }
 
         let latest_user = store
@@ -234,8 +269,6 @@ impl MemoryRuntime {
             EXTRACTION_EXISTING_NOTES_LIMIT,
         )?;
 
-        self.extraction_attempt.set(through);
-
         let payload = build_extraction_payload(&batch, latest_user.as_deref(), &snapshot);
         let request = [
             Message::text(
@@ -246,10 +279,10 @@ impl MemoryRuntime {
         ];
         let window = profile.context_window(provider.context_capacity().await);
         let request_tokens = crate::agent::estimate_tokens(&request);
-        ensure!(
-            request_tokens + 2048 <= window,
-            "Extraction input exceeds profile context budget; deferred"
-        );
+        if request_tokens + 2048 > window {
+            self.record_extraction_failure(through);
+            anyhow::bail!("Extraction input exceeds profile context budget; deferred");
+        }
         let call = structured::Call {
             messages: &request,
             output_tokens: 2048,
@@ -274,21 +307,33 @@ impl MemoryRuntime {
         let extraction = match reply {
             Ok(Ok(answered)) => answered.answer,
             Ok(Err(error)) => {
+                self.record_extraction_failure(through);
                 return Err(error).context("Memory extraction failed; source history retained");
             }
-            Err(_) => anyhow::bail!(
-                "Memory extraction exceeded its {}-second deadline; source history retained",
-                EXTRACTION_DEADLINE.as_secs()
-            ),
+            Err(_) => {
+                self.record_extraction_failure(through);
+                anyhow::bail!(
+                    "Memory extraction exceeded its {}-second deadline; source history retained",
+                    EXTRACTION_DEADLINE.as_secs()
+                );
+            }
         };
-        self.persist_extraction(
+        if let Err(error) = self.persist_extraction(
             store,
             session,
             workspace,
             through,
             &extraction,
             &batch.eligible_map,
-        )?;
+        ) {
+            self.record_extraction_failure(through);
+            return Err(error);
+        }
+        self.extraction_backoff.set(ExtractionBackoff {
+            attempted_through: through,
+            failures: 0,
+            next_retry: None,
+        });
         Ok(true)
     }
 
@@ -585,4 +630,146 @@ fn rank_existing_notes_for_batch(
         .take(limit)
         .map(|(_, _, memory)| memory)
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use builder_core::domain::{
+        embedding::{BoxedEmbedding, Embedder},
+        session::{JournalRepository, SessionRepository},
+    };
+    use builder_store::Store;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct AlwaysFailProvider(AtomicUsize);
+
+    impl Provider for AlwaysFailProvider {
+        async fn complete(
+            &self,
+            _: &[Message],
+            _: &[serde_json::Value],
+            _: &mut dyn FnMut(builder_provider::Event),
+        ) -> Result<Message> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            anyhow::bail!("simulated provider outage")
+        }
+    }
+
+    #[tokio::test]
+    async fn failing_extraction_backs_off_instead_of_hammering_the_llm() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let workspace = Workspace::unenforced(dir.path()).unwrap();
+        let mut store = Store::open(home.path()).unwrap();
+        let session = store.create("extract", "local", dir.path(), "sys").unwrap();
+        store
+            .append(
+                &session,
+                &Message::text(Role::User, "Always run cargo fmt before committing."),
+            )
+            .unwrap();
+        let memory = MemoryRuntime::lexical();
+        let provider = AlwaysFailProvider(AtomicUsize::new(0));
+        let profile = Profile {
+            context_tokens: Some(32_768),
+            ..Profile::default()
+        };
+
+        assert!(
+            memory
+                .maintain(&provider, &mut store, &session, &workspace, &profile)
+                .await
+                .is_err()
+        );
+        let calls_after_first = provider.0.load(Ordering::SeqCst);
+        assert!(calls_after_first >= 1);
+
+        // Immediate next 30s idle tick must back off without calling the LLM.
+        assert!(
+            memory
+                .maintain(&provider, &mut store, &session, &workspace, &profile)
+                .await
+                .is_ok()
+        );
+        assert_eq!(provider.0.load(Ordering::SeqCst), calls_after_first);
+
+        // A foreground reset_network() allows a fresh attempt.
+        memory.reset_network();
+        assert!(
+            memory
+                .maintain(&provider, &mut store, &session, &workspace, &profile)
+                .await
+                .is_err()
+        );
+        assert!(provider.0.load(Ordering::SeqCst) > calls_after_first);
+    }
+
+    #[tokio::test]
+    async fn maintain_index_resets_transient_embedding_failure_and_recovers() {
+        struct FlakyEmbedder(AtomicUsize);
+        impl Embedder for FlakyEmbedder {
+            fn embed<'a>(&'a self, _: &'a str) -> BoxedEmbedding<'a, Vec<f32>> {
+                let n = self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    if n == 0 {
+                        anyhow::bail!("transient embedding timeout");
+                    }
+                    Ok(vec![1.0, 0.0])
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let workspace = Workspace::unenforced(dir.path()).unwrap();
+        let mut store = Store::open(home.path()).unwrap();
+        let session = store.create("idx", "local", dir.path(), "sys").unwrap();
+        let scope = MemoryRuntime::scope(&workspace);
+        store
+            .memory_put(
+                &scope,
+                0,
+                Memory {
+                    key: "fact".into(),
+                    revision: 0,
+                    kind: MemoryKind::Finding,
+                    text: "indexed text".into(),
+                    evidence: vec![],
+                    origin_session: session,
+                    origin_seq: 1,
+                    created_at: String::new(),
+                    pinned: false,
+                    confidence: Some(0.9),
+                    last_verified_at: None,
+                },
+            )
+            .unwrap();
+        let memory = MemoryRuntime {
+            embeddings: crate::retrieval::embedding::EmbeddingRuntime::from_test_embedder(
+                Box::new(FlakyEmbedder(AtomicUsize::new(0))),
+                "flaky",
+            ),
+            extraction_backoff: std::cell::Cell::new(ExtractionBackoff::default()),
+        };
+        // First pass fails transiently.
+        memory.maintain_index(&mut store, &workspace).await;
+        assert!(memory.embeddings().failed());
+        assert!(
+            store
+                .memory_vector(&scope, "fact", 1, "flaky")
+                .unwrap()
+                .is_none()
+        );
+        // Second pass resets the transient failure and indexes the pending vector.
+        memory.maintain_index(&mut store, &workspace).await;
+        assert!(!memory.embeddings().failed());
+        assert_eq!(
+            store
+                .memory_vector(&scope, "fact", 1, "flaky")
+                .unwrap()
+                .as_deref(),
+            Some(&[1.0, 0.0][..])
+        );
+    }
 }

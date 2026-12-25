@@ -555,6 +555,18 @@ impl<P: Provider> Agent<P> {
     }
 }
 
+impl<P> Agent<P> {
+    /// Clear pinned outbound observation masks (e.g. after checkpoint
+    /// compaction, `/undo`, `/rewind`, or `/clear`) so rewound history never
+    /// keeps false superseded-read tombstones.
+    pub fn clear_mask_watermark(&self) {
+        self.mask_watermark
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+}
+
 impl Agent<Endpoint> {
     /// Equip a new agent the way every frontend starts one: memory as
     /// `config` sets it up, utility calls on `small` (the profile
@@ -575,11 +587,15 @@ impl Agent<Endpoint> {
     ) -> Result<(Self, Option<anyhow::Error>)> {
         let mut agent = self.with_memory(crate::memory::MemoryRuntime::from_config(config)?);
         agent.route_utility_to(small)?;
+        let workspace_trusted =
+            builder_config::Gate::read(agent.workspace.root(), &config.trusted_workspaces)
+                .is_ok_and(|gate| gate.is_trusted());
         Ok(
-            match mcp_bridge::ExtensionRuntime::load(
+            match mcp_bridge::ExtensionRuntime::load_with_trust(
                 Some(config_home),
                 agent.workspace.root(),
                 agent.workspace.honored_mcp(),
+                workspace_trusted,
             ) {
                 Ok(extensions) => (agent.with_extensions(extensions), None),
                 Err(error) => (agent, Some(error)),

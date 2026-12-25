@@ -908,7 +908,7 @@ pub(super) fn finalize_readonly_outcome(
     match written {
         Ok(report) => {
             let trimmed = report.trim().to_owned();
-            let short = &session[..8.min(session.len())];
+            let short = crate::short_id(session);
             let full = format!(
                 "Subagent report · {} · {calls} tool calls · session {short}\n\n{}",
                 description.trim(),
@@ -1143,7 +1143,7 @@ impl WorktreeReport<'_> {
             self.header_prefix,
             self.description,
             self.calls,
-            &self.session[..8],
+            crate::short_id(self.session),
             self.summary.trim()
         );
         out.push_str(&format!("- Applied to parent: {}\n", self.apply));
@@ -1269,7 +1269,7 @@ pub(super) fn evidence(
         "{} · {} · {calls} tool calls · session {}\n\nThe subagent did not write a report ({}). Builder returns the evidence it gathered so the work need not be repeated. Excerpts are clipped; read cited paths for exact current source.\n",
         builder_tools::SUBAGENT_EVIDENCE,
         description.trim(),
-        &session[..8],
+        crate::short_id(session),
         one_line(reason, 300)
     );
     if !reads.is_empty() {

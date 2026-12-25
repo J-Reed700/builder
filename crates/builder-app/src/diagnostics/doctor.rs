@@ -81,10 +81,17 @@ pub async fn static_checks(input: StaticChecks<'_>) -> StaticReport {
         checks.push(Check::new("workspace notice", Warn, notice));
     }
     let mut listed = None;
-    match ExtensionRuntime::load(
+    let workspace_trusted = builder_config::Config::load(input.config_home)
+        .ok()
+        .and_then(|config| {
+            builder_config::Gate::read(input.workspace.root(), &config.trusted_workspaces).ok()
+        })
+        .is_some_and(|gate| gate.is_trusted());
+    match ExtensionRuntime::load_with_trust(
         Some(input.config_home),
         input.workspace.root(),
         input.workspace.honored_mcp(),
+        workspace_trusted,
     ) {
         Err(error) => checks.push(Check::new(
             "extensions",

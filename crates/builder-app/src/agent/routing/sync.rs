@@ -101,6 +101,7 @@ impl MacroPhaseRouter {
     /// it (see the module policy).
     pub fn sync_external_profile_switch(&mut self, profile_name: String, profile: Profile) {
         self.generation += 1;
+        self.resumed = false;
         self.unavailable.clear();
         self.stall_handoff = 0;
         self.workflow = None;
@@ -127,6 +128,7 @@ impl MacroPhaseRouter {
     /// role to apply.
     pub fn sync_external_model(&mut self, model: String) {
         self.generation += 1;
+        self.resumed = false;
         self.active_model = model.clone();
         if self.active_profile_name == self.home_profile_name {
             self.home_profile.model = model;
@@ -137,6 +139,7 @@ impl MacroPhaseRouter {
     /// Reset macro-phase state when starting a fresh conversation (`/clear`).
     pub fn reset_for_new_conversation(&mut self) {
         self.generation += 1;
+        self.resumed = false;
         self.stall_handoff = 0;
         self.workflow = None;
         self.standing = Standing {
@@ -147,5 +150,40 @@ impl MacroPhaseRouter {
             ..self.standing
         };
         self.review_profile = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn resumed_router() -> MacroPhaseRouter {
+        let home = Profile {
+            base_url: "http://127.0.0.1:8080/v1".into(),
+            model: "home-model".into(),
+            ..Profile::default()
+        };
+        let mut profiles = BTreeMap::new();
+        profiles.insert("local".into(), home.clone());
+        let mut router = MacroPhaseRouter::new("local".into(), home, profiles);
+        let saved = router.record();
+        router.restore(&saved);
+        assert!(router.resumed);
+        router
+    }
+
+    #[test]
+    fn external_syncs_and_clear_reset_the_resumed_flag() {
+        let mut r1 = resumed_router();
+        r1.sync_external_profile_switch("other".into(), Profile::default());
+        assert!(!r1.resumed);
+
+        let mut r2 = resumed_router();
+        r2.sync_external_model("new-model".into());
+        assert!(!r2.resumed);
+
+        let mut r3 = resumed_router();
+        r3.reset_for_new_conversation();
+        assert!(!r3.resumed);
     }
 }

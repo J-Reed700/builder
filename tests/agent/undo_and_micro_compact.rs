@@ -696,3 +696,111 @@ async fn agent_deduplicates_unchanged_subrange_reread_in_the_same_turn() {
         tool_body("r_after_edit")
     );
 }
+
+#[tokio::test]
+async fn clear_mask_watermark_removes_superseded_read_tombstones_after_undo() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("lib.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
+    let workspace = Workspace::unenforced(dir.path()).unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let session = store.create("wm", "local", dir.path(), "sys").unwrap();
+
+    // Simulate a pinned superseded-read mask on an earlier read call.
+    let agent = Agent::new(
+        Endpoint::new(Profile::default()).unwrap(),
+        Profile::default(),
+        workspace,
+        session.clone(),
+        ApprovalMode::ReadOnly,
+        None,
+    );
+    let mut msgs = vec![
+        Message::text(Role::User, "turn 1"),
+        Message {
+            role: Role::Assistant,
+            content: None,
+            reasoning: None,
+            provider_state: None,
+            images: Vec::new(),
+            tool_calls: vec![ToolCall {
+                id: "r1".into(),
+                kind: "function".into(),
+                function: Function {
+                    name: "read_file".into(),
+                    arguments: json!({"path": "lib.rs"}).to_string(),
+                },
+            }],
+            tool_call_id: None,
+        },
+        Message {
+            role: Role::Tool,
+            content: Some("lib.rs\nSource-SHA256: abc\n    1|pub fn v() -> u32 { 1 }\n".repeat(10)),
+            reasoning: None,
+            provider_state: None,
+            images: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some("r1".into()),
+        },
+        Message {
+            role: Role::Assistant,
+            content: None,
+            reasoning: None,
+            provider_state: None,
+            images: Vec::new(),
+            tool_calls: vec![ToolCall {
+                id: "e1".into(),
+                kind: "function".into(),
+                function: Function {
+                    name: "edit_file".into(),
+                    arguments: json!({"path": "lib.rs", "old": "1", "new": "2"}).to_string(),
+                },
+            }],
+            tool_call_id: None,
+        },
+        Message {
+            role: Role::Tool,
+            content: Some("Edited lib.rs".into()),
+            reasoning: None,
+            provider_state: None,
+            images: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some("e1".into()),
+        },
+    ];
+    for i in 0..5 {
+        msgs.push(Message::text(Role::Assistant, format!("step {i}")));
+    }
+    let outcomes = std::collections::HashMap::from([
+        ("r1".to_owned(), ToolOutcome::Succeeded),
+        ("e1".to_owned(), ToolOutcome::Changed),
+    ]);
+    let mut outbound = msgs.clone();
+    agent.mask_watermark.lock().unwrap().plan_and_pin_batch(
+        &msgs,
+        &mut outbound,
+        &std::collections::HashMap::new(),
+        &outcomes,
+        100,
+    );
+    assert!(
+        !agent.mask_watermark.lock().unwrap().is_empty(),
+        "r1 should be pinned as a superseded read"
+    );
+
+    // Clearing the watermark on /undo removes the tombstone so r1 is readable again.
+    agent.clear_mask_watermark();
+    assert!(agent.mask_watermark.lock().unwrap().is_empty());
+    let mut after_undo = vec![msgs[0].clone(), msgs[1].clone(), msgs[2].clone()];
+    assert_eq!(
+        agent.mask_watermark.lock().unwrap().apply(&mut after_undo),
+        0
+    );
+    assert!(
+        after_undo[2]
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("pub fn v() -> u32 { 1 }")
+    );
+}

@@ -328,7 +328,7 @@ impl<P: Provider> Agent<P> {
                     .gate(action)
                     .await
                     .err()
-                    .map(|error| format!("ERROR: {error:#}")),
+                    .map(|error| Refusal::failed(format!("ERROR: {error:#}"))),
                 _ => None,
             }
         }))
@@ -480,15 +480,19 @@ impl<P: Provider> Agent<P> {
                 if !group_open {
                     break;
                 }
-            } else {
-                // A request the guards will not run is answered with the
-                // reason instead of ending the run, so the model can adapt.
-                if let Some(violation) = tool_guard_violation(
-                    [*call],
-                    &guards,
-                    self.profile.pipeline.identical_shell_calls,
-                ) && store.claim_side_effect_free_tool(&self.session, &call.id)?
-                {
+            }
+            // Enforce tool_guard_violation on EVERY call in the batch, not just
+            // the first: a later violating call stops the parallel group so it
+            // becomes the first call of the next group and is refused cleanly.
+            if let Some(violation) = tool_guard_violation(
+                [*call],
+                &guards,
+                self.profile.pipeline.identical_shell_calls,
+            ) {
+                if !admitted.is_empty() {
+                    break;
+                }
+                if store.claim_side_effect_free_tool(&self.session, &call.id)? {
                     let detail =
                         builder_tools::call_summary(&call.function.name, &call.function.arguments);
                     emit(AgentEvent::ToolStarted {
@@ -500,7 +504,7 @@ impl<P: Provider> Agent<P> {
                             call,
                             action,
                             detail,
-                            refusal: Some(refusal(&violation)),
+                            refusal: Some(Refusal::failed(refusal(&violation))),
                             asked: None,
                             feedback: None,
                         }],
@@ -542,13 +546,15 @@ impl<P: Provider> Agent<P> {
             // may count on that change: it is the implementer's too.
             let refusal = match (refusal, &action) {
                 (Some(refusal), _) => {
-                    handing_off |= super::hands_change_off(&refusal);
+                    handing_off |= super::hands_change_off(&refusal.message);
                     Some(refusal)
                 }
                 (None, Ok(action))
                     if handing_off && matches!(action.risk(), Risk::Write | Risk::Execute) =>
                 {
-                    Some(super::IMPLEMENTATION_HANDOFF_FOLLOWUP.to_owned())
+                    Some(Refusal::failed(
+                        super::IMPLEMENTATION_HANDOFF_FOLLOWUP.to_owned(),
+                    ))
                 }
                 (None, _) => None,
             };
@@ -592,18 +598,18 @@ impl<P: Provider> Agent<P> {
     /// The workspace judges a shell command again where it runs, which is the
     /// check no caller can skip; this one lets the call be refused or asked
     /// about before that.
-    fn admission(&self, action: &Action, blocks: Blocks) -> (Option<String>, Option<String>) {
+    fn admission(&self, action: &Action, blocks: Blocks) -> (Option<Refusal>, Option<String>) {
         let verdict = self.workspace.permissions().verdict(action);
         if let Verdict::Deny(reason) = verdict {
             return (
-                Some(format!(
+                Some(Refusal::denied(format!(
                     "DENIED: {reason}. The user's configuration refuses this in every approval mode. Do not retry it or work around it; choose a different action or ask the user."
-                )),
+                ))),
                 None,
             );
         }
         let refusal = if blocks.plan_mode && matches!(action.risk(), Risk::Write | Risk::Execute) {
-            Some(super::PLAN_MODE_REFUSAL.to_owned())
+            Some(Refusal::failed(super::PLAN_MODE_REFUSAL.to_owned()))
         } else if let Some(refusal) = blocks.write
             && (action.risk() == Risk::Write
                 || matches!(
@@ -614,14 +620,14 @@ impl<P: Provider> Agent<P> {
                     }
                 ))
         {
-            Some(refusal.to_owned())
+            Some(Refusal::failed(refusal.to_owned()))
         } else if let Some(refusal) = blocks.handoff
             && self.approval != ApprovalMode::ReadOnly
             && changes_files(action)
         {
             // Read-only refuses the change wherever it runs, so it is refused
             // as that below, without a move to the implementer for nothing.
-            Some(refusal.to_owned())
+            Some(Refusal::failed(refusal.to_owned()))
         } else {
             None
         };
@@ -732,7 +738,7 @@ impl<P: Provider> Agent<P> {
                 gate_active,
             },
         )?;
-        let short_id = &session_id[..8.min(session_id.len())];
+        let short_id = crate::short_id(&session_id);
         let pin_note = resolved
             .pinned_from
             .as_deref()
@@ -818,8 +824,8 @@ impl<P: Provider> Agent<P> {
         };
         let slots = tokio::sync::Semaphore::new(subagent_slots(&self.profile, capacity));
         let runs = admitted.iter().map(|entry| async {
-            if let Some(reason) = &entry.refusal {
-                return (reason.clone(), ToolOutcome::Failed);
+            if let Some(refusal) = &entry.refusal {
+                return (refusal.message.clone(), refusal.outcome);
             }
             if let Ok(Action::Subagent {
                 description,
@@ -959,8 +965,8 @@ impl<P: Provider> Agent<P> {
         approve: &mut dyn FnMut(&Approval<'_>) -> bool,
         policy: ToolRunPolicy<'_>,
     ) -> (String, ToolOutcome, Option<WorkflowHandoffSignal>) {
-        if let Some(reason) = &entry.refusal {
-            return (reason.clone(), ToolOutcome::Failed, None);
+        if let Some(refusal) = &entry.refusal {
+            return (refusal.message.clone(), refusal.outcome, None);
         }
         let action = match &entry.action {
             Ok(action) => action,
@@ -1471,13 +1477,37 @@ impl std::ops::Deref for Approval<'_> {
     }
 }
 
+/// Why a claimed call was refused before execution and what durable outcome it
+/// commits (`ToolOutcome::Denied` for `[permissions]` deny rules vs
+/// `ToolOutcome::Failed` for guard/hook/mode refusals).
+struct Refusal {
+    message: String,
+    outcome: ToolOutcome,
+}
+
+impl Refusal {
+    fn failed(message: String) -> Self {
+        Self {
+            message,
+            outcome: ToolOutcome::Failed,
+        }
+    }
+
+    fn denied(message: String) -> Self {
+        Self {
+            message,
+            outcome: ToolOutcome::Denied,
+        }
+    }
+}
+
 /// A claimed call awaiting execution.
 struct Admitted<'a> {
     call: &'a ToolCall,
     action: Result<Action>,
     detail: String,
     /// Why the guards answer this call instead of running it.
-    refusal: Option<String>,
+    refusal: Option<Refusal>,
     /// Why a `[permissions]` ask applies: the user answers before it runs.
     asked: Option<String>,
     /// What the `PostToolUse` hooks said about the result, for the model.

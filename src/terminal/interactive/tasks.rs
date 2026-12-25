@@ -261,7 +261,7 @@ pub(super) fn inspect_subagent_transcript(
         ),
         None => (
             session_id.to_owned(),
-            format!("Subagent {}", &session_id[..8.min(session_id.len())]),
+            format!("Subagent {}", builder::terminal::ui::short_id(session_id)),
             agent.profile.model.clone(),
             "completed".to_owned(),
             false,

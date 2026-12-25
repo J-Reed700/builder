@@ -5,7 +5,9 @@ use crate::{
     memory::MemoryRuntime,
 };
 use anyhow::{Context, Result, ensure};
-use builder_config::{Config, ProfileOverrides, SessionInputs, TypedFlags};
+use builder_config::{
+    Config, ProfileOverrides, SessionInputs, SessionProfileRepository, TypedFlags,
+};
 use builder_core::domain::{
     markers::SCHEDULED_PROMPT_HEADER,
     schedule::{Access, Run, RunStatus, Schedule, ScheduleRepository},
@@ -33,7 +35,7 @@ pub async fn serve<S>(
     safe: fn(&str) -> String,
 ) -> Result<()>
 where
-    S: Repositories + ScheduleRepository + SessionLocks,
+    S: Repositories + ScheduleRepository + SessionLocks + SessionProfileRepository,
 {
     let owner = store.scheduler_lock()?;
     let recovered = store.schedule_recover(&owner, now())?;
@@ -47,7 +49,7 @@ where
         if let Some((schedule, run)) = store.schedule_claim(&owner, now())? {
             eprintln!(
                 "Running {} · {}",
-                &run.id[..8],
+                crate::short_id(&run.id),
                 safe(&schedule.definition.name)
             );
             let outcome = {
@@ -78,7 +80,12 @@ where
                 Some(Ok((status, detail))) => (*status, detail.clone()),
             };
             store.schedule_finish(&run.id, status, &detail, now())?;
-            eprintln!("{} · {:?} · {}", &run.id[..8], status, safe(&detail));
+            eprintln!(
+                "{} · {:?} · {}",
+                crate::short_id(&run.id),
+                status,
+                safe(&detail)
+            );
             if outcome.is_none() || once {
                 return Ok(());
             }
@@ -98,7 +105,7 @@ async fn execute<S>(
     run: &Run,
 ) -> Result<(RunStatus, String)>
 where
-    S: Repositories + ScheduleRepository + SessionLocks,
+    S: Repositories + ScheduleRepository + SessionLocks + SessionProfileRepository,
 {
     let definition = &schedule.definition;
     let config = Config::load(config_home)?;
@@ -192,6 +199,16 @@ where
             },
         )
         .await;
+    // If cross-profile routing moved the agent during the run, persist the
+    // updated session profile record alongside routing so `builder resume`
+    // reopens on the profile where the run ended.
+    let profile_saved = sync_scheduled_profile(
+        store,
+        &agent.session,
+        &definition.profile,
+        stack.config(),
+        &router,
+    );
     // What `builder resume` of this session picks up: where routing stood
     // (also saved as it changed) and what the model has read.
     let saved = crate::session::SavedState::default().save(
@@ -202,6 +219,7 @@ where
         None,
     );
     ran?;
+    profile_saved?;
     saved?;
     ensure!(
         !pending(&store.messages(&agent.session)?),
@@ -247,6 +265,23 @@ where
         ),
     ))
 }
+fn sync_scheduled_profile(
+    store: &mut dyn SessionProfileRepository,
+    session: &str,
+    starting_profile: &str,
+    config: &Config,
+    router: &crate::agent::MacroPhaseRouter,
+) -> Result<()> {
+    let active = router.active_profile_name();
+    if active == starting_profile {
+        return Ok(());
+    }
+    if let Some(base) = config.profiles.get(active) {
+        crate::session::save_record(store, session, active, base, &ProfileOverrides::default())?;
+    }
+    Ok(())
+}
+
 async fn shutdown_signal() -> Result<()> {
     #[cfg(unix)]
     {
@@ -261,4 +296,67 @@ async fn shutdown_signal() -> Result<()> {
     tokio::signal::ctrl_c()
         .await
         .context("Could not listen for Ctrl-C")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use builder_config::{Profile, RoleRouting, RoleTarget};
+    use builder_core::domain::session::SessionRepository;
+    use builder_store::Store;
+
+    #[test]
+    fn sync_scheduled_profile_persists_moved_profile_record() {
+        let home = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let mut store = Store::open(home.path()).unwrap();
+        let session = store.create("sched", "local", ws.path(), "system").unwrap();
+
+        let local = Profile {
+            base_url: "http://127.0.0.1:8080/v1".into(),
+            model: "local-m".into(),
+            routing: RoleRouting {
+                reviewer: Some(RoleTarget::parse("cloud/cloud-m").unwrap()),
+                ..Default::default()
+            },
+            ..Profile::default()
+        };
+        let cloud = Profile {
+            base_url: "https://cloud.example/v1".into(),
+            model: "cloud-m".into(),
+            ..Profile::default()
+        };
+        let mut config = Config::default();
+        config.profiles.insert("local".into(), local.clone());
+        config.profiles.insert("cloud".into(), cloud.clone());
+
+        let stack = builder_config::Stack::open(&config, &[], Some("local")).unwrap();
+        let inputs = SessionInputs::shared(&ProfileOverrides::default(), TypedFlags::default());
+        let mut router = crate::session::router_for(
+            "local",
+            &local,
+            &config,
+            &ProfileOverrides::default(),
+            crate::session::targets::admission(&stack, &config, inputs, None),
+        );
+        let proposal = router.propose_escalation(None).unwrap();
+        router.commit(proposal).unwrap();
+        assert_eq!(router.active_profile_name(), "cloud");
+
+        sync_scheduled_profile(&mut store, &session, "local", &config, &router).unwrap();
+        let loaded = store.session(&session).unwrap();
+        assert_eq!(loaded.profile, "cloud");
+        assert_eq!(
+            store.session_endpoint(&session).unwrap(),
+            cloud.endpoint_key()
+        );
+    }
+
+    #[test]
+    fn short_id_is_panic_safe_for_short_and_multibyte_ids() {
+        assert_eq!(crate::short_id("1234567890"), "12345678");
+        assert_eq!(crate::short_id("abc"), "abc");
+        assert_eq!(crate::short_id(""), "");
+        assert_eq!(crate::short_id("ééééééééé"), "éééééééé");
+    }
 }

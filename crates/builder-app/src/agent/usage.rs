@@ -67,6 +67,20 @@ impl<P: Provider> Provider for Metered<'_, P> {
             .await
     }
 
+    async fn complete_json(
+        &self,
+        messages: &[Message],
+        max_output_tokens: usize,
+        emit: &mut dyn FnMut(Event),
+    ) -> Result<Message> {
+        self.inner
+            .complete_json(messages, max_output_tokens, &mut |event| {
+                self.tally.borrow_mut().observe(&event);
+                emit(event);
+            })
+            .await
+    }
+
     async fn complete(
         &self,
         messages: &[Message],
@@ -101,9 +115,26 @@ mod tests {
     use super::*;
     use builder_core::domain::protocol::Role;
 
-    struct Reports;
+    struct Reports {
+        json_calls: std::sync::atomic::AtomicUsize,
+    }
 
     impl Provider for Reports {
+        async fn complete_json(
+            &self,
+            _: &[Message],
+            _: usize,
+            emit: &mut dyn FnMut(Event),
+        ) -> Result<Message> {
+            self.json_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            emit(Event::Usage(Usage {
+                prompt_tokens: Some(7),
+                ..Usage::default()
+            }));
+            Ok(Message::text(Role::Assistant, "{}"))
+        }
+
         async fn complete(
             &self,
             _: &[Message],
@@ -121,16 +152,27 @@ mod tests {
 
     #[tokio::test]
     async fn a_metered_provider_collects_the_usage_of_every_call_through_it() {
-        let provider = Reports;
+        let provider = Reports {
+            json_calls: std::sync::atomic::AtomicUsize::new(0),
+        };
         let metered = Metered::new(&provider);
         metered.complete(&[], &[], &mut |_| {}).await.unwrap();
         metered
             .complete_with_budget(&[], &[], 1, &mut |_| {})
             .await
             .unwrap();
+        let json_reply = metered.complete_json(&[], 128, &mut |_| {}).await.unwrap();
+        assert_eq!(json_reply.content.as_deref(), Some("{}"));
+        assert_eq!(
+            provider
+                .json_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "Metered::complete_json must forward to inner.complete_json"
+        );
         assert_eq!(
             metered.into_tally().0.len(),
-            2,
+            3,
             "empty reports are not recorded"
         );
     }

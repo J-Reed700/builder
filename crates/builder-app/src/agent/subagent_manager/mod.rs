@@ -473,7 +473,7 @@ impl SubagentManager {
     /// immediately if `Ctrl+B` promotes it to background.
     pub fn spawn_subagent<S: Repositories + Send + 'static>(
         self: &Arc<Self>,
-        mut child_store: S,
+        child_store: S,
         req: SpawnSubagentRequest,
     ) -> Result<(
         String,
@@ -487,6 +487,28 @@ impl SubagentManager {
                 "Subagent model override must not be empty"
             );
         }
+        self.spawn_subagent_with(child_store, req, |name, task| {
+            std::thread::Builder::new()
+                .name(name.into())
+                .spawn(task)
+                .map(|_| ())
+        })
+    }
+
+    fn spawn_subagent_with<S, F>(
+        self: &Arc<Self>,
+        mut child_store: S,
+        req: SpawnSubagentRequest,
+        spawn_thread: F,
+    ) -> Result<(
+        String,
+        Option<oneshot::Receiver<ForegroundWaitOutcome>>,
+        watch::Receiver<bool>,
+    )>
+    where
+        S: Repositories + Send + 'static,
+        F: FnOnce(&str, Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+    {
         let mut profile = match req.requested_model.as_deref().map(str::trim) {
             Some(model) if !model.is_empty() && model != req.profile.model => {
                 req.profile.effective_for_model(model)
@@ -584,27 +606,40 @@ impl SubagentManager {
         let manager = Arc::clone(self);
         let session_for_thread = session_id.clone();
         let detach_for_thread = detach_rx.clone();
-        let guard = ActiveWorkerGuard {
-            manager: Arc::clone(self),
-            session_id: session_id.clone(),
-            call_id: req.call_id.clone(),
-            parent_id: req.parent_session.clone(),
-            description: req.description.trim().to_owned(),
-            model: profile.model.clone(),
-            isolation: req.isolation,
-            context_window: profile.context_tokens,
-            started_at,
-            fg_tx,
-            detach_rx: detach_for_thread.clone(),
-            _endpoint_run: endpoint_run,
-            disarmed: false,
-        };
+        let store_slot = Arc::new(Mutex::new(Some(child_store)));
+        let worker_store = Arc::clone(&store_slot);
+        let context_window = profile.context_tokens;
 
-        let spawn_result = std::thread::Builder::new()
-            .name("builder-subagent".into())
-            .spawn(move || {
+        // Construct `ActiveWorkerGuard` *inside* the spawned thread so a thread
+        // spawn failure never drops an armed guard (which would queue a fake
+        // crash completion) and lets us recover `child_store` to close the
+        // SQLite row cleanly.
+        let spawn_result = spawn_thread(
+            "builder-subagent",
+            Box::new(move || {
                 let _held = held;
-                let mut guard = guard;
+                let Some(mut child_store) = worker_store
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                else {
+                    return;
+                };
+                let mut guard = ActiveWorkerGuard {
+                    manager: Arc::clone(&manager),
+                    session_id: session_for_thread.clone(),
+                    call_id: req.call_id.clone(),
+                    parent_id: req.parent_session.clone(),
+                    description: req.description.trim().to_owned(),
+                    model: profile.model.clone(),
+                    isolation: req.isolation,
+                    context_window,
+                    started_at,
+                    fg_tx,
+                    detach_rx: detach_for_thread,
+                    _endpoint_run: endpoint_run,
+                    disarmed: false,
+                };
                 let panic_result = catch_unwind(AssertUnwindSafe(|| {
                     run_spawned_worker(
                         &manager,
@@ -632,11 +667,35 @@ impl SubagentManager {
                     let msg = format!("Subagent worker crashed: {}", panic_message(&payload));
                     guard.fail(&mut child_store, &msg);
                 }
-            });
+            }),
+        );
 
         if let Err(err) = spawn_result {
-            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            entries.retain(|e| e.snapshot.session_id != session_id);
+            {
+                let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+                entries.retain(|e| e.snapshot.session_id != session_id);
+            }
+            if let Some(mut child_store) =
+                store_slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+            {
+                let msg = format!("Failed to spawn subagent worker thread: {err}");
+                let report = format!("ERROR: {msg}");
+                let finish_meta = SubagentFinishMeta {
+                    status: SubagentStatus::Failed,
+                    actions: 0,
+                    context_used: 0,
+                    context_window,
+                    total_tokens: 0,
+                    elapsed_ms: started_at.elapsed().as_millis() as u64,
+                    summary: None,
+                    error: Some(&msg),
+                    report: Some(SavedReport {
+                        text: &report,
+                        delivered: true,
+                    }),
+                };
+                let _ = with_retries(|| child_store.finish_subagent(&session_id, &finish_meta));
+            }
             self.bump();
             return Err(err).context("Failed to spawn subagent worker thread");
         }
@@ -648,9 +707,27 @@ impl SubagentManager {
     /// run a background turn on it (used from the transcript viewer).
     pub fn send_followup_message<S: Repositories + Send + 'static>(
         self: &Arc<Self>,
-        mut child_store: S,
+        child_store: S,
         req: FollowupSubagentRequest,
     ) -> Result<()> {
+        self.send_followup_message_with(child_store, req, |name, task| {
+            std::thread::Builder::new()
+                .name(name.into())
+                .spawn(task)
+                .map(|_| ())
+        })
+    }
+
+    fn send_followup_message_with<S, F>(
+        self: &Arc<Self>,
+        mut child_store: S,
+        req: FollowupSubagentRequest,
+        spawn_thread: F,
+    ) -> Result<()>
+    where
+        S: Repositories + Send + 'static,
+        F: FnOnce(&str, Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+    {
         ensure!(!req.message.trim().is_empty(), "Message is empty");
         let running = self
             .entries
@@ -741,28 +818,29 @@ impl SubagentManager {
         let parent_session = req.parent_session.clone();
         let description = req.description.clone();
         let model_name = child_profile.model.clone();
-        let guard = ActiveWorkerGuard {
-            manager: Arc::clone(self),
-            session_id: child_session.clone(),
-            call_id: call_id.clone(),
-            parent_id: parent_session.clone(),
-            description: description.clone(),
-            model: model_name.clone(),
-            isolation: SubagentIsolation::ReadOnly,
-            // Until the worker measures the window it is what the profile sets.
-            context_window: child_profile.context_tokens,
-            started_at,
-            fg_tx: None,
-            detach_rx: detach_rx.clone(),
-            _endpoint_run: endpoint_run,
-            disarmed: false,
-        };
 
-        let spawn_result = std::thread::Builder::new()
-            .name("builder-subagent-msg".into())
-            .spawn(move || {
+        // Construct `ActiveWorkerGuard` inside the spawned thread so a spawn
+        // failure never drops an armed guard or queues a fake crash report.
+        let spawn_result = spawn_thread(
+            "builder-subagent-msg",
+            Box::new(move || {
                 let _held = held;
-                let mut guard = guard;
+                let mut guard = ActiveWorkerGuard {
+                    manager: Arc::clone(&manager),
+                    session_id: child_session.clone(),
+                    call_id: call_id.clone(),
+                    parent_id: parent_session.clone(),
+                    description: description.clone(),
+                    model: model_name,
+                    isolation: SubagentIsolation::ReadOnly,
+                    // Until the worker measures the window it is what the profile sets.
+                    context_window: child_profile.context_tokens,
+                    started_at,
+                    fg_tx: None,
+                    detach_rx,
+                    _endpoint_run: endpoint_run,
+                    disarmed: false,
+                };
                 let panic_result = catch_unwind(AssertUnwindSafe(|| {
                     run_followup_worker(
                         &manager,
@@ -787,7 +865,8 @@ impl SubagentManager {
                     );
                     guard.fail(&mut child_store, &msg);
                 }
-            });
+            }),
+        );
 
         if let Err(err) = spawn_result {
             self.update_entry(&req.child_session, |entry| {
@@ -795,6 +874,7 @@ impl SubagentManager {
                 entry.snapshot.error = Some(format!("Failed to spawn worker thread: {err}"));
                 entry.snapshot.activity = "failed".to_owned();
                 entry.finished_at = Some(Instant::now());
+                entry.settled = true;
             });
             return Err(err).context("Failed to spawn subagent follow-up thread");
         }
@@ -840,7 +920,7 @@ impl SubagentManager {
             // stays as it was, and a later process reports it interrupted.
             eprintln!(
                 "  Subagent {} could not be saved as finished: {error:#}",
-                &payload.session_id[..8.min(payload.session_id.len())]
+                crate::short_id(payload.session_id)
             );
         }
         let session_id = payload.session_id.to_owned();
@@ -1010,5 +1090,106 @@ fn with_retries<T>(mut write: impl FnMut() -> Result<T>) -> Result<T> {
                 std::thread::sleep(Duration::from_millis(50 << attempt));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod spawn_failure_tests {
+    use super::*;
+    use builder_config::Profile;
+    use builder_core::domain::session::SessionRepository;
+    use builder_provider::{Event, Provider};
+    use builder_store::Store;
+    use builder_tools::Workspace;
+    use serde_json::Value;
+
+    struct DummyProvider;
+    impl Provider for DummyProvider {
+        async fn complete(
+            &self,
+            _: &[Message],
+            _: &[Value],
+            _: &mut dyn FnMut(Event),
+        ) -> Result<Message> {
+            Ok(Message::text(Role::Assistant, "ok"))
+        }
+    }
+
+    #[test]
+    fn spawn_thread_failure_leaves_no_fake_crash_or_orphaned_running_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let mut parent_store = Store::open(home.path()).unwrap();
+        let parent = parent_store
+            .create("parent", "local", dir.path(), "sys")
+            .unwrap();
+        let child_store = Store::open(home.path()).unwrap();
+        let workspace = Workspace::unenforced(dir.path()).unwrap();
+        let profile = Profile::default();
+        let endpoint_key = profile.endpoint_key();
+
+        let manager = SubagentManager::new(false);
+        let err = manager
+            .spawn_subagent_with(
+                child_store,
+                SpawnSubagentRequest {
+                    parent_session: parent.clone(),
+                    call_id: "call-1".into(),
+                    description: "inspect".into(),
+                    prompt: "check".into(),
+                    isolation: SubagentIsolation::ReadOnly,
+                    apply_patch: false,
+                    mode: SubagentMode::Background,
+                    profile: profile.clone(),
+                    requested_model: None,
+                    workspace: workspace.clone(),
+                    provider: Box::new(DummyProvider),
+                    parallel_capacity: None,
+                    gate_active: false,
+                },
+                |_, _| Err(std::io::Error::other("simulated thread exhaustion")),
+            )
+            .err()
+            .expect("spawn failure must propagate");
+        assert!(format!("{err:#}").contains("Failed to spawn subagent worker thread"));
+
+        // No fake crash completion queued, no leaked endpoint count, and no
+        // orphaned Running SQLite row.
+        assert!(manager.take_completions(Some(&parent)).is_empty());
+        assert_eq!(manager.active_on_endpoint(&endpoint_key), 0);
+        assert!(manager.snapshots_for_parent(&parent).is_empty());
+        let records = parent_store.list_subagents(&parent).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].status, SubagentStatus::Failed);
+        assert!(
+            parent_store
+                .undelivered_reports(&parent)
+                .unwrap()
+                .is_empty(),
+            "spawn error was returned synchronously, so recovery must not queue a duplicate report"
+        );
+
+        // Same invariant for follow-up thread spawn failure.
+        let followup_store = Store::open(home.path()).unwrap();
+        let followup_err = manager
+            .send_followup_message_with(
+                followup_store,
+                FollowupSubagentRequest {
+                    parent_session: parent.clone(),
+                    child_session: records[0].session_id.clone(),
+                    description: "inspect".into(),
+                    message: "follow up".into(),
+                    profile,
+                    workspace,
+                    provider: Box::new(DummyProvider),
+                    parallel_capacity: None,
+                    gate_active: false,
+                },
+                |_, _| Err(std::io::Error::other("simulated thread exhaustion")),
+            )
+            .expect_err("followup spawn failure must propagate");
+        assert!(format!("{followup_err:#}").contains("Failed to spawn subagent follow-up thread"));
+        assert!(manager.take_completions(Some(&parent)).is_empty());
+        assert_eq!(manager.active_on_endpoint(&endpoint_key), 0);
     }
 }

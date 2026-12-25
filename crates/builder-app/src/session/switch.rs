@@ -380,13 +380,11 @@ impl Session {
     /// Put the agent, and the router with it, back on the session's own
     /// profile, as it stands, after a run left them somewhere the session
     /// could not follow.
-    async fn return_agent(&mut self, agent: &mut Agent<Endpoint>) {
+    pub(super) async fn return_agent(&mut self, agent: &mut Agent<Endpoint>) {
+        // `self.overrides` already incorporates `self.flags` (and any `/set`
+        // edits made over them), consistent with `running()` and `home_profile()`.
         let profile =
-            effective_profile(self.stack.base(), &self.overrides, &self.stack.base().model)
-                .and_then(|profile| {
-                    // The flags are part of what the session runs.
-                    self.flags.apply_to(&profile)
-                });
+            effective_profile(self.stack.base(), &self.overrides, &self.stack.base().model);
         match profile {
             Ok(profile) => {
                 if let Err(error) = agent.switch_profile(profile).await {

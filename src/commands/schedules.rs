@@ -245,7 +245,7 @@ fn schedule_rows(schedule: &Schedule, detail: bool) -> Vec<panel::Row> {
     let mut rows = vec![
         panel::note(format!(
             "{} · {}",
-            &schedule.id[..8],
+            ui::short_id(&schedule.id),
             ui::safe(&definition.name)
         )),
         panel::field(
@@ -315,7 +315,7 @@ fn render(report: &Report) -> String {
         }
         for run in runs {
             rows.push(panel::field(
-                &run.id[..8],
+                ui::short_id(&run.id),
                 format!("{:?} · {}", run.status, format_timestamp(run.occurrence)),
             ));
             if let Some(session) = &run.session_id {
@@ -442,5 +442,44 @@ mod tests {
         }
         // A flag the row does not document is refused, not ignored.
         assert!(parse_slash("/schedule add --every 1h --nonsense 'task'").is_err());
+    }
+
+    #[test]
+    fn render_handles_short_and_multibyte_schedule_and_run_ids_without_panicking() {
+        use super::{Report, render};
+        use builder_core::domain::schedule::{
+            Access, Cadence, Definition, Run, RunStatus, Schedule, ScheduleState,
+        };
+        let report = Report {
+            schedules: Some(vec![Schedule {
+                id: "é1".into(),
+                definition: Definition {
+                    name: "short".into(),
+                    prompt: "check".into(),
+                    workspace: "/tmp".into(),
+                    profile: "local".into(),
+                    cadence: Cadence::Every { seconds: 60 },
+                    access: Access::ReadOnly,
+                    timeout_seconds: 60,
+                },
+                state: ScheduleState::Active,
+                next_due: 0,
+            }]),
+            runs: Some(vec![Run {
+                id: "🔥2".into(),
+                schedule_id: "é1".into(),
+                occurrence: 0,
+                manual: false,
+                status: RunStatus::Succeeded,
+                session_id: None,
+                detail: Some("ok".into()),
+                started_at: Some(0),
+                finished_at: Some(0),
+            }]),
+            ..Report::default()
+        };
+        let rendered = render(&report);
+        assert!(rendered.contains("é1"));
+        assert!(rendered.contains("🔥2"));
     }
 }

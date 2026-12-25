@@ -12,6 +12,10 @@ use std::{
     time::Duration,
 };
 
+/// Upper bound on stored embedding error strings so an oversized HTTP error
+/// body can never bloat retrieval packets or trigger unbounded trimming.
+const MAX_EMBEDDING_ERROR_BYTES: usize = 512;
+
 pub struct EmbeddingRuntime {
     embedder: Option<Box<dyn Embedder>>,
     fingerprint: String,
@@ -124,8 +128,7 @@ impl EmbeddingRuntime {
                 Some(vector)
             }
             Err(error) => {
-                *self.embedding_error.borrow_mut() = Some(error.to_string());
-                self.embedding_failed.set(true);
+                self.record_failure(&error.to_string());
                 None
             }
         }
@@ -148,17 +151,21 @@ impl EmbeddingRuntime {
         match result {
             Ok(vectors) if vectors.len() == texts.len() => Some(vectors),
             Ok(_) => {
-                *self.embedding_error.borrow_mut() =
-                    Some("Embedding provider returned an unexpected batch".into());
-                self.embedding_failed.set(true);
+                self.record_failure("Embedding provider returned an unexpected batch");
                 None
             }
             Err(error) => {
-                *self.embedding_error.borrow_mut() = Some(error.to_string());
-                self.embedding_failed.set(true);
+                self.record_failure(&error.to_string());
                 None
             }
         }
+    }
+    fn record_failure(&self, message: &str) {
+        let bounded = builder_core::text::clip(message, MAX_EMBEDDING_ERROR_BYTES)
+            .0
+            .to_owned();
+        *self.embedding_error.borrow_mut() = Some(bounded);
+        self.embedding_failed.set(true);
     }
     pub fn fingerprint(&self) -> Option<&str> {
         (!self.fingerprint.is_empty()).then_some(self.fingerprint.as_str())
@@ -172,6 +179,16 @@ impl EmbeddingRuntime {
 
     pub fn failed(&self) -> bool {
         self.embedding_failed.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_test_embedder(embedder: Box<dyn Embedder>, fingerprint: &str) -> Self {
+        Self {
+            embedder: Some(embedder),
+            fingerprint: fingerprint.to_owned(),
+            deadline: Duration::from_secs(1),
+            ..Self::lexical()
+        }
     }
 }
 
@@ -242,6 +259,26 @@ mod tests {
         assert_eq!(runtime.embed("slow", true).await, None);
         assert!(runtime.failed());
         assert!(runtime.error().unwrap().contains("deadline exceeded"));
+    }
+
+    #[tokio::test]
+    async fn oversized_embedding_error_is_capped_at_character_boundary() {
+        struct HugeError;
+        impl Embedder for HugeError {
+            fn embed<'a>(&'a self, _text: &'a str) -> BoxedEmbedding<'a, Vec<f32>> {
+                Box::pin(async move { anyhow::bail!("{}", "é".repeat(10_000)) })
+            }
+        }
+        let runtime = EmbeddingRuntime {
+            embedder: Some(Box::new(HugeError)),
+            fingerprint: "huge".into(),
+            deadline: Duration::from_secs(1),
+            ..EmbeddingRuntime::lexical()
+        };
+        assert_eq!(runtime.embed("q", true).await, None);
+        let err = runtime.error().expect("error recorded");
+        assert!(err.len() <= MAX_EMBEDDING_ERROR_BYTES, "len={}", err.len());
+        assert!(!err.is_empty());
     }
 
     /// Stored vectors are keyed by the fingerprint, so a changed digest would

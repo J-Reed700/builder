@@ -5,7 +5,7 @@ use crate::terminal::input::{
     menu::{self, Row, Screen, Value, View},
     subagents::{compact_tokens, format_context, format_elapsed},
 };
-use crate::terminal::ui::{safe, theme};
+use crate::terminal::ui::{safe, short_id, theme};
 use crossterm::{
     cursor,
     event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
@@ -193,7 +193,7 @@ pub fn view_transcript(view: &TranscriptView, plain: bool) -> io::Result<Transcr
             safe(&view.status_label)
         );
         for (role, body) in &view.messages {
-            println!("\n  [{role}]\n{}", safe(body));
+            println!("\n  [{}]\n{}", safe(role), safe(body));
         }
         return Ok(TranscriptOutcome::Close);
     }
@@ -289,7 +289,10 @@ pub fn view_transcript(view: &TranscriptView, plain: bool) -> io::Result<Transcr
 fn build_transcript_lines(messages: &[(String, String)], width: usize) -> Vec<String> {
     let mut out = Vec::new();
     for (role, body) in messages {
-        out.push(format!("  {}", theme::accent(&format!("── {role} ──"))));
+        out.push(format!(
+            "  {}",
+            theme::accent(&format!("── {} ──", safe(role)))
+        ));
         for raw in body.lines() {
             let cleaned = safe(raw);
             if cleaned.is_empty() {
@@ -359,10 +362,7 @@ fn draw_transcript(
         out,
         "  {} {}\r\n  {}\r\n  {}\r\n",
         theme::title(&safe(&view.description)),
-        theme::muted(&format!(
-            "({})",
-            &view.session_id[..8.min(view.session_id.len())]
-        )),
+        theme::muted(&format!("({})", safe(short_id(&view.session_id)))),
         theme::muted(&safe(&meta)),
         theme::border(&"─".repeat(width.saturating_sub(4)))
     )?;
@@ -423,5 +423,21 @@ mod tests {
         assert!(meta.contains("7 actions"));
         assert!(meta.contains("18k/64k"));
         assert!(meta.contains("3m 21s"));
+    }
+
+    #[test]
+    fn transcript_lines_sanitize_escape_sequences_in_roles_and_bodies() {
+        let lines = build_transcript_lines(
+            &[(
+                "Tool \u{1b}[31mcall_1\u{1b}[0m".into(),
+                "hello \u{1b}]0;evil\u{7}world".into(),
+            )],
+            80,
+        );
+        let joined = console::strip_ansi_codes(&lines.join("\n")).into_owned();
+        assert!(!joined.contains("evil"), "{joined:?}");
+        assert!(!joined.contains('\u{1b}'), "{joined:?}");
+        assert!(joined.contains("call_1"), "{joined:?}");
+        assert!(joined.contains("world"), "{joined:?}");
     }
 }
