@@ -8,8 +8,8 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use builder_config::{Config, Gate, Gated, PermissionsConfig, SandboxConfig, trust};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
-    io::Write,
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -19,6 +19,8 @@ mod bg_shell;
 pub mod diagnostics;
 mod edit;
 pub mod hashline;
+mod lines;
+mod managed_dir;
 mod patch;
 mod paths;
 mod policy;
@@ -40,7 +42,7 @@ pub use shell::{ShellFailure, ShellFailureKind};
 pub(crate) use spill::maybe_spill;
 pub use spill::{SPILL_THRESHOLD_BYTES, SpilledOutput};
 
-use edit::{format_patch_receipt, replace_with_note};
+use edit::{read_regular_file_bounded, replace_with_note};
 use paths::verify_no_symlink_ancestors;
 
 /// Largest file the file tools write, edit, back up or restore (reads stream
@@ -169,9 +171,14 @@ impl Workspace {
         Self::build(root, gate, config_dir, policy)
     }
 
-    fn build(root: &Path, gate: &Gate, config_dir: &Path, policy: WorkspacePolicy) -> Result<Self> {
+    fn canonicalize_root(root: &Path) -> Result<PathBuf> {
         let root = dunce::canonicalize(root).context("Workspace does not exist")?;
         ensure!(root.is_dir(), "Workspace must be a directory");
+        Ok(root)
+    }
+
+    fn build(root: &Path, gate: &Gate, config_dir: &Path, policy: WorkspacePolicy) -> Result<Self> {
+        let root = Self::canonicalize_root(root)?;
         ensure!(
             gate.root() == root,
             "The trust gate was read for {}, not for {}",
@@ -199,21 +206,26 @@ impl Workspace {
 
     /// A workspace rooted at `root` (a worktree or scratch copy) that runs
     /// under this workspace's rules: the same hooks, permission rules, sandbox
-    /// policy and user configuration directory. Its observed-file and undo state is its own,
-    /// and its own `.builder` configuration is never honored, so only what
-    /// this workspace already enforces applies.
+    /// policy, backup retention policy, and user configuration directory. Its
+    /// observed-file and undo state is its own, and its own `.builder`
+    /// configuration is never honored, so only what this workspace already
+    /// enforces applies.
     pub fn child_at(&self, root: &Path) -> Result<Self> {
-        let mut child = Self::build(
+        let root = Self::canonicalize_root(root)?;
+        Ok(Self {
+            observed: Arc::new(Mutex::new(HashMap::new())),
+            protected_backups: Arc::new(Mutex::new(HashSet::new())),
+            backup_policy: self.backup_policy,
+            sandbox: self.sandbox.clone(),
+            bg_shells: Arc::new(BgShellManager::new()),
+            hooks: self.hooks.clone(),
+            mcp: Gated::Absent,
+            trust_notice: None,
+            permissions: self.permissions.clone(),
+            read_only: self.read_only,
+            config_dir: self.config_dir.clone(),
             root,
-            &Gate::unread(root)?,
-            &self.config_dir,
-            WorkspacePolicy::none(),
-        )?
-        .with_hooks(self.hooks.clone())
-        .with_permission_rules(self.permissions.clone())
-        .with_sandbox(self.sandbox.clone());
-        child.read_only = self.read_only;
-        Ok(child)
+        })
     }
 
     /// Builder's user configuration directory.
@@ -319,19 +331,15 @@ impl Workspace {
     pub fn create_file_backup(&self, relative_path: &str) -> Result<(String, String)> {
         let resolved = self.validate_restore_target(relative_path)?;
         let _lock = self.write_lock()?;
-        let meta = std::fs::symlink_metadata(&resolved)?;
-        ensure!(
-            !meta.file_type().is_symlink(),
-            "Refusing to back up a symlink: {relative_path}"
-        );
-        ensure!(meta.is_file(), "Not a regular file: {relative_path}");
-        ensure!(
-            meta.len() <= MAX_FILE,
-            "Existing file exceeds 2 MiB; refusing an unbounded backup"
-        );
-        let bytes = std::fs::read(&resolved)?;
+        let bytes = read_regular_file_bounded(
+            &resolved,
+            MAX_FILE,
+            &format!("Refusing to back up a symlink: {relative_path}"),
+            "Existing file exceeds 2 MiB; refusing an unbounded backup",
+        )?
+        .with_context(|| format!("Not a regular file: {relative_path}"))?;
         let before_sha256 = builder_core::domain::memory::digest(&bytes);
-        let (_, backup_rel) = backups::create_backup(&self.root, &resolved)?;
+        let (_, backup_rel) = backups::create_backup(&self.root, &bytes)?;
         Ok((backup_rel, before_sha256))
     }
 
@@ -376,49 +384,20 @@ impl Workspace {
         ensure!(bytes.len() as u64 <= MAX_FILE, "Restore exceeds 2 MiB");
         let resolved = self.validate_restore_target(relative_path)?;
         let _lock = self.write_lock()?;
-        if let Some(parent) = resolved.parent()
-            && !parent.exists()
-        {
-            ensure!(
-                parent.starts_with(&self.root),
-                "Parent directory escapes the workspace"
-            );
-            verify_no_symlink_ancestors(&self.root, parent)?;
-            std::fs::create_dir_all(parent)?;
-            let canonical_parent = dunce::canonicalize(parent)?;
-            ensure!(
-                canonical_parent.starts_with(&self.root),
-                "Created parent directory escapes the workspace"
-            );
-        }
-        let tmp = resolved.with_file_name(format!(".builder-undo-{}.tmp", uuid::Uuid::new_v4()));
-        let write_res =
-            (|| -> Result<Option<String>> {
-                let mut file = std::fs::File::options()
-                    .write(true)
-                    .create_new(true)
-                    .open(&tmp)?;
-                if resolved.exists() {
-                    let meta = std::fs::symlink_metadata(&resolved)?;
-                    ensure!(
-                        !meta.file_type().is_symlink(),
-                        "Refusing to restore over a symlink"
-                    );
-                    file.set_permissions(meta.permissions())?;
-                }
-                file.write_all(bytes)?;
-                file.sync_all()?;
-                Ok(builder_config::files::atomic_file::replace_file(&tmp, &resolved)?.map(|error| {
+        let warning = self
+            .atomic_write_file(
+                &resolved,
+                bytes,
+                ".builder-undo",
+                "Refusing to restore over a symlink",
+                || Ok(()),
+            )?
+            .map(|error| {
                 format!(
                     "`{}` was restored but its directory could not be flushed to disk: {error}",
                     resolved.display()
                 )
-            }))
-            })();
-        if write_res.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        let warning = write_res?;
+            });
         self.remember(&resolved, builder_core::domain::memory::digest(bytes));
         Ok(warning)
     }
@@ -668,18 +647,8 @@ impl Workspace {
                 todos.receipt()
             }
             Action::WriteFile { path, content } => {
-                let resolved = self.resolve(path)?;
-                let expected = self.observed_hash(&resolved);
-                let before_muts = mutations.len();
-                let receipt =
-                    self.record_write(&resolved, content, expected.as_deref(), mutations)?;
-                self.append_post_edit_diagnostics(
-                    receipt,
-                    &resolved,
-                    content,
-                    mutations.len() > before_muts,
-                )
-                .await
+                self.mutate_file(path, mutations, |_| Ok(PlannedWrite::direct(content)))
+                    .await?
             }
             Action::EditFile {
                 path,
@@ -689,103 +658,57 @@ impl Workspace {
                 start_anchor,
                 end_anchor,
             } => {
-                let path = self.resolve(path)?;
-                let expected = self.observed_hash(&path);
-                let content = self.read_bounded(&path, Some(MAX_FILE))?;
-                let (updated, match_note) = if start_anchor.is_some() || end_anchor.is_some() {
-                    let file_edit = FileEdit {
-                        start_anchor: start_anchor.clone(),
-                        end_anchor: end_anchor.clone(),
-                        old: (!old.is_empty()).then_some(old.clone()),
-                        new: new.clone(),
-                        replace_all: replace_all.unwrap_or(false),
-                        ..FileEdit::default()
-                    };
-                    (patch::apply_edits(&content, &[file_edit])?.content, None)
-                } else {
-                    let outcome =
-                        replace_with_note(&content, old, new, replace_all.unwrap_or(false))?;
-                    (outcome.content, outcome.match_note)
-                };
-                let before_muts = mutations.len();
-                let mut receipt =
-                    self.record_write(&path, &updated, expected.as_deref(), mutations)?;
-                if mutations.len() > before_muts
-                    && let Some(note) = match_note
-                {
-                    receipt.push_str(&format!(" ({note})"));
-                }
-                self.append_post_edit_diagnostics(
-                    receipt,
-                    &path,
-                    &updated,
-                    mutations.len() > before_muts,
-                )
-                .await
+                self.mutate_existing_file(path, mutations, |content| {
+                    if start_anchor.is_some() || end_anchor.is_some() {
+                        let file_edit = FileEdit {
+                            start_anchor: start_anchor.clone(),
+                            end_anchor: end_anchor.clone(),
+                            old: (!old.is_empty()).then_some(old.clone()),
+                            new: new.clone(),
+                            replace_all: replace_all.unwrap_or(false),
+                            ..FileEdit::default()
+                        };
+                        Ok(PlannedWrite::owned(
+                            patch::apply_edits(content, &[file_edit])?.content,
+                        ))
+                    } else {
+                        let outcome =
+                            replace_with_note(content, old, new, replace_all.unwrap_or(false))?;
+                        Ok(PlannedWrite::with_change_note(
+                            outcome.content,
+                            outcome.match_note,
+                        ))
+                    }
+                })
+                .await?
             }
             Action::MultiEdit { path, edits } => {
-                ensure!(
-                    (1..=crate::MAX_EDITS).contains(&edits.len()),
-                    "multi_edit takes 1–{} edits",
-                    crate::MAX_EDITS
-                );
-                let path = self.resolve(path)?;
-                let expected = self.observed_hash(&path);
-                let content =
-                    patch::apply_edits(&self.read_bounded(&path, Some(MAX_FILE))?, edits)?.content;
-                let before_muts = mutations.len();
-                let receipt = self.record_write(&path, &content, expected.as_deref(), mutations)?;
-                self.append_post_edit_diagnostics(
-                    receipt,
-                    &path,
-                    &content,
-                    mutations.len() > before_muts,
-                )
-                .await
+                patch::validate_edit_count(edits.len())?;
+                self.mutate_existing_file(path, mutations, |content| {
+                    Ok(PlannedWrite::owned(
+                        patch::apply_edits(content, edits)?.content,
+                    ))
+                })
+                .await?
             }
             Action::ApplyPatch { path, patch, edits } => match (patch.as_deref(), edits.as_deref())
             {
                 (Some(diff), None) => {
-                    let resolved = self.resolve(path)?;
-                    let content = self.read_bounded(&resolved, Some(MAX_FILE))?;
-                    let outcome = patch::apply_unified_diff(&content, diff)?;
-                    let expected = self.observed_hash(&resolved);
-                    let before_muts = mutations.len();
-                    let receipt = self.record_write(
-                        &resolved,
-                        &outcome.content,
-                        expected.as_deref(),
-                        mutations,
-                    )?;
-                    let receipt = format_patch_receipt(receipt, &outcome);
-                    self.append_post_edit_diagnostics(
-                        receipt,
-                        &resolved,
-                        &outcome.content,
-                        mutations.len() > before_muts,
-                    )
-                    .await
+                    self.mutate_existing_file(path, mutations, |content| {
+                        Ok(PlannedWrite::from_patch(patch::apply_unified_diff(
+                            content, diff,
+                        )?))
+                    })
+                    .await?
                 }
                 (None, Some(line_edits)) => {
-                    let resolved = self.resolve(path)?;
-                    let content = self.read_bounded(&resolved, Some(MAX_FILE))?;
-                    let outcome = patch::apply_edits(&content, line_edits)?;
-                    let expected = self.observed_hash(&resolved);
-                    let before_muts = mutations.len();
-                    let receipt = self.record_write(
-                        &resolved,
-                        &outcome.content,
-                        expected.as_deref(),
-                        mutations,
-                    )?;
-                    let receipt = format_patch_receipt(receipt, &outcome);
-                    self.append_post_edit_diagnostics(
-                        receipt,
-                        &resolved,
-                        &outcome.content,
-                        mutations.len() > before_muts,
-                    )
-                    .await
+                    patch::validate_edit_count(line_edits.len())?;
+                    self.mutate_existing_file(path, mutations, |content| {
+                        Ok(PlannedWrite::from_patch(patch::apply_edits(
+                            content, line_edits,
+                        )?))
+                    })
+                    .await?
                 }
                 (Some(_), Some(_)) => {
                     bail!("apply_patch accepts either `patch` or `edits`, not both")
@@ -823,6 +746,50 @@ impl Workspace {
         Ok(truncate(output, MAX_OUTPUT))
     }
 
+    /// Unified resolve -> OCC hash -> plan -> atomic write -> receipt note ->
+    /// post-edit diagnostics pipeline shared by every mutating file tool.
+    async fn mutate_file<'a>(
+        &self,
+        path: &str,
+        mutations: &mut Vec<FileMutationRecord>,
+        plan: impl FnOnce(&Path) -> Result<PlannedWrite<'a>>,
+    ) -> Result<String> {
+        let resolved = self.resolve(path)?;
+        let expected = self.observed_hash(&resolved);
+        let planned = plan(&resolved)?;
+        let before_muts = mutations.len();
+        let mut receipt =
+            self.record_write(&resolved, &planned.content, expected.as_deref(), mutations)?;
+        let changed = mutations.len() > before_muts;
+        match planned.receipt_note {
+            Some(ReceiptNote::OnChange(note)) if changed => {
+                receipt.push_str(&format!(" ({note})"));
+            }
+            Some(ReceiptNote::Always(note)) => {
+                receipt.push_str(&format!(" ({note})"));
+            }
+            _ => {}
+        }
+        Ok(self
+            .append_post_edit_diagnostics(receipt, &resolved, &planned.content, changed)
+            .await)
+    }
+
+    /// [`Self::mutate_file`] for tools that read and transform an existing
+    /// bounded file before writing it back.
+    async fn mutate_existing_file(
+        &self,
+        path: &str,
+        mutations: &mut Vec<FileMutationRecord>,
+        transform: impl FnOnce(&str) -> Result<PlannedWrite<'static>>,
+    ) -> Result<String> {
+        self.mutate_file(path, mutations, |resolved| {
+            let current = self.read_bounded(resolved, Some(MAX_FILE))?;
+            transform(&current)
+        })
+        .await
+    }
+
     async fn append_post_edit_diagnostics(
         &self,
         receipt: String,
@@ -836,6 +803,49 @@ impl Workspace {
         match diagnostics::collect_post_edit_diagnostics(&self.root, resolved, content).await {
             Some(diag) => format!("{receipt}\n\n{diag}"),
             None => receipt,
+        }
+    }
+}
+
+enum ReceiptNote {
+    OnChange(&'static str),
+    Always(String),
+}
+
+struct PlannedWrite<'a> {
+    content: Cow<'a, str>,
+    receipt_note: Option<ReceiptNote>,
+}
+
+impl<'a> PlannedWrite<'a> {
+    fn direct(content: &'a str) -> Self {
+        Self {
+            content: Cow::Borrowed(content),
+            receipt_note: None,
+        }
+    }
+}
+
+impl PlannedWrite<'static> {
+    fn owned(content: String) -> Self {
+        Self {
+            content: Cow::Owned(content),
+            receipt_note: None,
+        }
+    }
+
+    fn with_change_note(content: String, note: Option<&'static str>) -> Self {
+        Self {
+            content: Cow::Owned(content),
+            receipt_note: note.map(ReceiptNote::OnChange),
+        }
+    }
+
+    fn from_patch(outcome: patch::PatchOutcome) -> Self {
+        let suffix = outcome.receipt_suffix();
+        Self {
+            content: Cow::Owned(outcome.content),
+            receipt_note: Some(ReceiptNote::Always(suffix)),
         }
     }
 }
@@ -858,4 +868,111 @@ fn truncate(text: String, limit: usize) -> String {
         return text;
     }
     builder_core::text::clip_marked(&text, limit, "\n[output truncated]").into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn child_at_preserves_backup_policy_and_does_not_reload_hooks_from_disk() {
+        let parent_dir = tempfile::tempdir().unwrap();
+        let child_dir = tempfile::tempdir().unwrap();
+        let config_dir = tempfile::tempdir().unwrap();
+
+        let custom_policy = BackupRetentionPolicy {
+            max_count: 7,
+            max_bytes: 4096,
+        };
+        let parent = Workspace::open(
+            parent_dir.path(),
+            &Gate::unread(parent_dir.path()).unwrap(),
+            config_dir.path(),
+            WorkspacePolicy::unenforced(),
+        )
+        .unwrap()
+        .with_backup_policy(custom_policy);
+        assert!(parent.hooks().load_error().is_none());
+
+        // Write invalid TOML into config_dir/hooks.toml AFTER parent opened.
+        // If child_at reloads hooks from disk it would see a broken config or do
+        // redundant disk I/O; it must reuse parent's hooks and preserve policy.
+        std::fs::write(config_dir.path().join("hooks.toml"), "not = [valid toml").unwrap();
+
+        let child = parent.child_at(child_dir.path()).unwrap();
+        assert_eq!(child.backup_policy, custom_policy);
+        assert!(child.hooks().load_error().is_none());
+        assert_eq!(child.honored_mcp(), &Gated::Absent);
+        assert!(child.notices().is_empty());
+        assert!(child.observed().is_empty());
+        assert_eq!(child.config_dir(), parent.config_dir());
+    }
+
+    #[tokio::test]
+    async fn apply_patch_and_multi_edit_validate_edit_count_before_reading_file() {
+        let dir = tempfile::tempdir().unwrap();
+        // Create a file larger than MAX_FILE: if edit-count validation ran AFTER
+        // reading, the error would complain about file size instead of edit count.
+        let oversized = dir.path().join("big.txt");
+        std::fs::write(&oversized, vec![b'a'; (MAX_FILE as usize) + 64]).unwrap();
+        let workspace = Workspace::unenforced(dir.path()).unwrap();
+
+        let too_many: Vec<FileEdit> = (0..=MAX_PATCH_EDITS)
+            .map(|i| FileEdit::text(format!("old_{i}"), format!("new_{i}")))
+            .collect();
+
+        for action in [
+            Action::ApplyPatch {
+                path: "big.txt".into(),
+                patch: None,
+                edits: Some(Vec::new()),
+            },
+            Action::ApplyPatch {
+                path: "big.txt".into(),
+                patch: None,
+                edits: Some(too_many.clone()),
+            },
+            Action::MultiEdit {
+                path: "big.txt".into(),
+                edits: Vec::new(),
+            },
+            Action::MultiEdit {
+                path: "big.txt".into(),
+                edits: too_many,
+            },
+        ] {
+            let err = workspace.execute(&action).await.unwrap_err().to_string();
+            assert!(
+                err.contains(&format!("Takes 1–{MAX_PATCH_EDITS} edits")),
+                "expected fast edit-count error before reading big.txt, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn restore_file_bytes_creates_parent_dirs_and_records_observed_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::unenforced(dir.path()).unwrap();
+
+        let warning = workspace
+            .restore_file_bytes("nested/dir/restored.txt", b"restored bytes")
+            .unwrap();
+        assert!(warning.is_none());
+        let restored_path = dir.path().join("nested/dir/restored.txt");
+        assert_eq!(std::fs::read(&restored_path).unwrap(), b"restored bytes");
+        assert_eq!(
+            workspace.observed_hash(&dunce::canonicalize(&restored_path).unwrap()),
+            Some(builder_core::domain::memory::digest(b"restored bytes"))
+        );
+
+        let (backup_rel, before_sha) = workspace
+            .create_file_backup("nested/dir/restored.txt")
+            .unwrap();
+        assert_eq!(
+            before_sha,
+            builder_core::domain::memory::digest(b"restored bytes")
+        );
+        let backup_abs = validate_backup_path(workspace.root(), &backup_rel).unwrap();
+        assert_eq!(std::fs::read(&backup_abs).unwrap(), b"restored bytes");
+    }
 }

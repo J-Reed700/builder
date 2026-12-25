@@ -8,11 +8,12 @@
 //! those the caller keeps (the current session's newest turn that changed
 //! files), so undo reaches as far back as the caps allow.
 
-use anyhow::{Context, Result, ensure};
+use super::managed_dir::{ManagedDir, RetentionCaps};
+use anyhow::{Context, Result};
 use std::{
     collections::HashSet,
+    io::Write,
     path::{Path, PathBuf},
-    time::SystemTime,
 };
 
 /// Relative directory inside the workspace where file backup snapshots live.
@@ -21,6 +22,12 @@ pub const BACKUPS_REL_DIR: &str = ".builder/backups";
 pub const DEFAULT_MAX_BACKUP_COUNT: usize = 1024;
 /// Default maximum total bytes retained across `.builder/backups/` (128 MiB).
 pub const DEFAULT_MAX_BACKUP_BYTES: u64 = 128 * 1024 * 1024;
+
+const BACKUPS_DIR: ManagedDir = ManagedDir {
+    subdir: "backups",
+    label: "Backup",
+    required_suffix: None,
+};
 
 /// Bounded retention caps for `.builder/backups/`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,36 +71,28 @@ pub struct FileMutationRecord {
 
 /// Ensure `.builder/backups/` exists without following symlinks.
 pub(crate) fn ensure_backups_dir(workspace_root: &Path) -> Result<PathBuf> {
-    let builder_dir = workspace_root.join(".builder");
-    let backups_dir = builder_dir.join("backups");
-    for path in [&builder_dir, &backups_dir] {
-        if let Ok(meta) = std::fs::symlink_metadata(path) {
-            ensure!(
-                !meta.file_type().is_symlink(),
-                "Backup directory cannot be a symlink"
-            );
-        }
-    }
-    std::fs::create_dir_all(&backups_dir)?;
-    Ok(backups_dir)
+    BACKUPS_DIR.ensure_dir(workspace_root)
 }
 
-/// Copy `source_path` into a new unique file under `.builder/backups/` and sync it.
+/// Write `bytes` into a new unique file under `.builder/backups/` and sync it.
 /// Returns `(absolute_backup_path, relative_backup_path)`.
-pub(crate) fn create_backup(
-    workspace_root: &Path,
-    source_path: &Path,
-) -> Result<(PathBuf, String)> {
+pub(crate) fn create_backup(workspace_root: &Path, bytes: &[u8]) -> Result<(PathBuf, String)> {
     let dir = ensure_backups_dir(workspace_root)?;
     let filename = uuid::Uuid::new_v4().to_string();
     let dest = dir.join(&filename);
-    let mut source = std::fs::File::open(source_path)?;
-    let mut copy = std::fs::File::options()
-        .write(true)
-        .create_new(true)
-        .open(&dest)?;
-    std::io::copy(&mut source, &mut copy)?;
-    copy.sync_all()?;
+    let write_res = (|| -> Result<()> {
+        let mut copy = std::fs::File::options()
+            .write(true)
+            .create_new(true)
+            .open(&dest)?;
+        copy.write_all(bytes)?;
+        copy.sync_all()?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&dest);
+    }
+    write_res?;
     let rel = format!("{BACKUPS_REL_DIR}/{filename}");
     Ok((dest, rel))
 }
@@ -106,48 +105,10 @@ pub(crate) fn create_backup(
 /// from a security violation (which always returns `Err`).
 pub fn validate_backup_path(workspace_root: &Path, backup_rel: &str) -> Result<PathBuf> {
     let normalized = backup_rel.replace('\\', "/");
-    let filename = normalized
-        .strip_prefix(".builder/backups/")
-        .or_else(|| normalized.strip_prefix("./.builder/backups/"))
+    let filename = BACKUPS_DIR
+        .strip_relative_prefix(&normalized)
         .context("Invalid backup path: must be inside .builder/backups/")?;
-    ensure!(
-        !filename.is_empty()
-            && !filename.contains('/')
-            && !filename.contains('\\')
-            && !filename.contains("..")
-            && filename != "."
-            && filename
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')),
-        "Invalid backup filename: {filename:?}"
-    );
-
-    let builder_dir = workspace_root.join(".builder");
-    let backups_dir = builder_dir.join("backups");
-    for path in [&builder_dir, &backups_dir] {
-        if let Ok(meta) = std::fs::symlink_metadata(path) {
-            ensure!(
-                !meta.file_type().is_symlink(),
-                "Backup directory cannot be a symlink"
-            );
-        }
-    }
-    let candidate = backups_dir.join(filename);
-    if let Ok(meta) = std::fs::symlink_metadata(&candidate) {
-        ensure!(
-            !meta.file_type().is_symlink(),
-            "Backup file cannot be a symlink"
-        );
-        ensure!(meta.is_file(), "Backup path is not a regular file");
-        let canonical_dir = dunce::canonicalize(&backups_dir)?;
-        let canonical_file = dunce::canonicalize(&candidate)?;
-        ensure!(
-            canonical_file.starts_with(&canonical_dir),
-            "Backup file escapes backup directory"
-        );
-        return Ok(canonical_file);
-    }
-    Ok(candidate)
+    BACKUPS_DIR.resolve_member(workspace_root, filename, false)
 }
 
 /// Prune the oldest backup files in `.builder/backups/` until both
@@ -160,65 +121,19 @@ pub fn prune_backups_with_policy(
     policy: BackupRetentionPolicy,
     protected: &HashSet<String>,
 ) -> Result<BackupPruneStats> {
-    let builder_dir = workspace_root.join(".builder");
-    let backups_dir = builder_dir.join("backups");
-    for path in [&builder_dir, &backups_dir] {
-        if let Ok(meta) = std::fs::symlink_metadata(path) {
-            ensure!(
-                !meta.file_type().is_symlink(),
-                "Backup directory cannot be a symlink"
-            );
-        }
-    }
-    let Ok(entries) = std::fs::read_dir(&backups_dir) else {
-        return Ok(BackupPruneStats::default());
-    };
-
-    let mut files: Vec<(PathBuf, String, SystemTime, u64)> = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if !meta.is_file() || meta.file_type().is_symlink() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
-            continue;
-        };
-        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        files.push((path, name, mtime, meta.len()));
-    }
-
-    // Oldest first; tie-break by filename for deterministic pruning.
-    files.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.1.cmp(&b.1)));
-
-    let mut remaining_files = files.len();
-    let mut remaining_bytes: u64 = files.iter().map(|(_, _, _, len)| *len).sum();
-    let mut removed_files = 0usize;
-    let mut freed_bytes = 0u64;
-
-    for (path, name, _, len) in files {
-        if remaining_files <= policy.max_count && remaining_bytes <= policy.max_bytes {
-            break;
-        }
-        let rel = format!("{BACKUPS_REL_DIR}/{name}");
-        if protected.contains(&rel) || protected.contains(&name) {
-            continue;
-        }
-        if std::fs::remove_file(&path).is_ok() {
-            removed_files += 1;
-            freed_bytes += len;
-            remaining_files = remaining_files.saturating_sub(1);
-            remaining_bytes = remaining_bytes.saturating_sub(len);
-        }
-    }
-
+    let stats = BACKUPS_DIR.prune(
+        workspace_root,
+        RetentionCaps {
+            max_count: policy.max_count,
+            max_bytes: policy.max_bytes,
+        },
+        |name| protected.contains(name) || protected.contains(&format!("{BACKUPS_REL_DIR}/{name}")),
+    )?;
     Ok(BackupPruneStats {
-        removed_files,
-        freed_bytes,
-        remaining_files,
-        remaining_bytes,
+        removed_files: stats.removed_files,
+        freed_bytes: stats.freed_bytes,
+        remaining_files: stats.remaining_files,
+        remaining_bytes: stats.remaining_bytes,
     })
 }
 

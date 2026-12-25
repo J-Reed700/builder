@@ -7,12 +7,10 @@
 //! inspect specific slices via `read_file` without losing data or blowing KV
 //! context.
 
-use anyhow::{Result, ensure};
+use super::managed_dir::{ManagedDir, RetentionCaps};
+use anyhow::Result;
 use builder_core::text::{clip, excerpt};
-use std::{
-    path::{Path, PathBuf},
-    time::SystemTime,
-};
+use std::path::{Path, PathBuf};
 
 /// Outputs strictly larger than 12 KiB are spilled to `.builder/tool-outputs/`.
 pub const SPILL_THRESHOLD_BYTES: usize = 12 * 1024;
@@ -24,6 +22,12 @@ const MAX_SPILL_FILES: usize = 32;
 const MAX_SPILL_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
 /// Relative directory inside the workspace where tool output logs are stored.
 pub const TOOL_OUTPUTS_REL_DIR: &str = ".builder/tool-outputs";
+
+const SPILL_DIR: ManagedDir = ManagedDir {
+    subdir: "tool-outputs",
+    label: "Tool output",
+    required_suffix: Some(".log"),
+};
 
 /// Result of writing a spilled tool output artifact.
 #[derive(Debug, Clone)]
@@ -57,8 +61,15 @@ pub(crate) fn maybe_spill(
         return Ok(None);
     }
 
-    let dir = ensure_spill_dir(workspace_root)?;
-    prune_spill_dir(&dir);
+    let dir = SPILL_DIR.ensure_dir(workspace_root)?;
+    let _ = SPILL_DIR.prune(
+        workspace_root,
+        RetentionCaps {
+            max_count: MAX_SPILL_FILES.saturating_sub(1),
+            max_bytes: MAX_SPILL_TOTAL_BYTES,
+        },
+        |_| false,
+    );
 
     let safe_prefix: String = prefix
         .chars()
@@ -116,93 +127,12 @@ fn build_head_tail_excerpt(
 /// `.builder/tool-outputs/<name>.log` and return its canonical path.
 pub(crate) fn resolve_spill_read(workspace_root: &Path, relative: &str) -> Result<Option<PathBuf>> {
     let normalized = relative.replace('\\', "/");
-    let Some(filename) = normalized
-        .strip_prefix(".builder/tool-outputs/")
-        .or_else(|| normalized.strip_prefix("./.builder/tool-outputs/"))
-    else {
+    let Some(filename) = SPILL_DIR.strip_relative_prefix(&normalized) else {
         return Ok(None);
     };
-    ensure!(
-        !filename.is_empty()
-            && !filename.contains('/')
-            && !filename.contains('\\')
-            && !filename.contains("..")
-            && filename.ends_with(".log")
-            && filename
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')),
-        "Invalid tool output artifact path"
-    );
-    let builder_dir = workspace_root.join(".builder");
-    let spill_dir = builder_dir.join("tool-outputs");
-    for p in [&builder_dir, &spill_dir] {
-        if let Ok(meta) = std::fs::symlink_metadata(p) {
-            ensure!(
-                !meta.file_type().is_symlink(),
-                "Tool output directory cannot be a symlink"
-            );
-        }
-    }
-    let candidate = spill_dir.join(filename);
-    if let Ok(meta) = std::fs::symlink_metadata(&candidate) {
-        ensure!(
-            !meta.file_type().is_symlink(),
-            "Tool output artifact cannot be a symlink"
-        );
-    }
-    let canonical = dunce::canonicalize(&candidate)?;
-    let canonical_dir = dunce::canonicalize(&spill_dir)?;
-    ensure!(
-        canonical.starts_with(&canonical_dir),
-        "Tool output artifact escapes spill directory"
-    );
-    Ok(Some(canonical))
-}
-
-fn ensure_spill_dir(workspace_root: &Path) -> Result<PathBuf> {
-    let builder_dir = workspace_root.join(".builder");
-    let spill_dir = builder_dir.join("tool-outputs");
-    for p in [&builder_dir, &spill_dir] {
-        if let Ok(meta) = std::fs::symlink_metadata(p) {
-            ensure!(
-                !meta.file_type().is_symlink(),
-                "Tool output directory cannot be a symlink"
-            );
-        }
-    }
-    std::fs::create_dir_all(&spill_dir)?;
-    Ok(spill_dir)
-}
-
-/// Best-effort retention: a file that cannot be listed or removed is left alone.
-fn prune_spill_dir(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut files: Vec<(PathBuf, SystemTime, u64)> = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if let Ok(meta) = entry.metadata()
-            && meta.is_file()
-        {
-            let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            files.push((path, mtime, meta.len()));
-        }
-    }
-    // Sort oldest first.
-    files.sort_by_key(|(_, mtime, _)| *mtime);
-    let mut total_bytes: u64 = files.iter().map(|(_, _, len)| *len).sum();
-    let mut remaining = files.len();
-
-    for (path, _, len) in files {
-        if remaining < MAX_SPILL_FILES && total_bytes <= MAX_SPILL_TOTAL_BYTES {
-            break;
-        }
-        if std::fs::remove_file(&path).is_ok() {
-            remaining = remaining.saturating_sub(1);
-            total_bytes = total_bytes.saturating_sub(len);
-        }
-    }
+    SPILL_DIR
+        .resolve_member(workspace_root, filename, true)
+        .map(Some)
 }
 
 #[cfg(test)]
@@ -273,5 +203,48 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn spill_pruning_enforces_file_count_cap_and_rejects_symlink_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let payload = "x".repeat(SPILL_THRESHOLD_BYTES + 16);
+        for i in 0..(MAX_SPILL_FILES + 4) {
+            maybe_spill(
+                dir.path(),
+                &format!("job-{i:02}"),
+                &payload,
+                SPILL_THRESHOLD_BYTES,
+                1024,
+            )
+            .unwrap()
+            .expect("should spill");
+        }
+        let count = std::fs::read_dir(dir.path().join(TOOL_OUTPUTS_REL_DIR))
+            .unwrap()
+            .count();
+        assert!(
+            count <= MAX_SPILL_FILES,
+            "expected <= {MAX_SPILL_FILES}, got {count}"
+        );
+
+        #[cfg(unix)]
+        {
+            let link_ws = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(link_ws.path().join(".builder")).unwrap();
+            std::os::unix::fs::symlink(outside.path(), link_ws.path().join(TOOL_OUTPUTS_REL_DIR))
+                .unwrap();
+            assert!(
+                maybe_spill(
+                    link_ws.path(),
+                    "shell",
+                    &payload,
+                    SPILL_THRESHOLD_BYTES,
+                    1024,
+                )
+                .is_err()
+            );
+        }
     }
 }

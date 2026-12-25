@@ -5,6 +5,10 @@
 //! fuzz recovery, and [`FileEdit`]s: exact-text or 1-based line-anchored
 //! replacements, with optional verification and clear mismatch diagnostics.
 
+use super::{
+    hashline::{AnchorVerifier, parse_anchor},
+    lines::{OwnedLine, split_owned},
+};
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +16,16 @@ use serde::{Deserialize, Serialize};
 pub const MAX_PATCH_EDITS: usize = 50;
 /// Maximum line offset distance when searching for a unique fuzzy hunk match.
 const MAX_FUZZ_OFFSET: usize = 50;
+
+/// Single source of truth for edit-count validation shared by `multi_edit`,
+/// `apply_patch(edits)`, and direct callers of [`apply_edits`].
+pub(super) fn validate_edit_count(count: usize) -> Result<()> {
+    ensure!(
+        (1..=MAX_PATCH_EDITS).contains(&count),
+        "Takes 1–{MAX_PATCH_EDITS} edits"
+    );
+    Ok(())
+}
 
 /// One edit of a file, in either of two shapes, for `multi_edit` and
 /// `apply_patch` alike: models carry one tool's argument names to the other,
@@ -135,6 +149,19 @@ pub struct PatchOutcome {
     pub fuzzy_hunks: usize,
 }
 
+impl PatchOutcome {
+    pub(super) fn receipt_suffix(&self) -> String {
+        if self.fuzzy_hunks > 0 {
+            format!(
+                "applied {} hunk(s), {} with fuzzy offset",
+                self.hunks_applied, self.fuzzy_hunks
+            )
+        } else {
+            format!("applied {} hunk(s)", self.hunks_applied)
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 enum HunkOp {
     Context(String),
@@ -154,76 +181,6 @@ struct UnifiedHunk {
     new_unterminated: bool,
 }
 
-/// One line of a file: its text without the terminator, and that terminator.
-#[derive(Debug, Clone)]
-struct Line {
-    text: String,
-    /// The terminator the line had in the original file. `None` for lines the
-    /// patch introduces and for an unterminated final line; both take the file's
-    /// dominant ending if they end up terminated.
-    eol: Option<&'static str>,
-}
-
-impl Line {
-    fn new(text: &str) -> Self {
-        Self {
-            text: text.to_owned(),
-            eol: None,
-        }
-    }
-}
-
-/// Split `text` into lines, remembering each line's own terminator so lines a
-/// patch does not touch are written back byte for byte.
-fn split_lines(text: &str) -> Vec<Line> {
-    text.split_inclusive('\n')
-        .map(|segment| match segment.strip_suffix('\n') {
-            Some(body) => match body.strip_suffix('\r') {
-                Some(body) => Line {
-                    text: body.to_owned(),
-                    eol: Some("\r\n"),
-                },
-                None => Line {
-                    text: body.to_owned(),
-                    eol: Some("\n"),
-                },
-            },
-            None => Line::new(segment),
-        })
-        .collect()
-}
-
-/// How to write lines back: the file's dominant line ending for lines without
-/// one of their own, and whether the final line is terminated.
-#[derive(Debug, Clone, Copy)]
-struct Layout {
-    /// `"\r\n"` when most of the file's terminated lines end in CRLF, otherwise `"\n"`.
-    eol: &'static str,
-    trailing_newline: bool,
-}
-
-impl Layout {
-    fn detect(text: &str, lines: &[Line]) -> Self {
-        let terminated = lines.iter().filter(|l| l.eol.is_some()).count();
-        let crlf = lines.iter().filter(|l| l.eol == Some("\r\n")).count();
-        Self {
-            eol: if crlf * 2 > terminated { "\r\n" } else { "\n" },
-            trailing_newline: text.ends_with('\n'),
-        }
-    }
-
-    fn join(self, lines: &[Line]) -> String {
-        let mut text = String::new();
-        for (i, line) in lines.iter().enumerate() {
-            text.push_str(&line.text);
-            if i + 1 < lines.len() || self.trailing_newline {
-                text.push_str(line.eol.unwrap_or(self.eol));
-            }
-        }
-        text
-    }
-}
-
 /// Apply a unified-diff patch string to `original`, returning the updated file
 /// contents or a diagnostic error without modifying anything on disk.
 pub fn apply_unified_diff(original: &str, patch: &str) -> Result<PatchOutcome> {
@@ -233,8 +190,7 @@ pub fn apply_unified_diff(original: &str, patch: &str) -> Result<PatchOutcome> {
         "Patch contains no hunks (expected one or more `@@ ... @@` sections)"
     );
 
-    let mut lines = split_lines(original);
-    let mut layout = Layout::detect(original, &lines);
+    let (mut lines, mut layout) = split_owned(original);
     let mut line_delta: isize = 0;
     let mut fuzzy_hunks = 0usize;
 
@@ -300,10 +256,7 @@ pub fn apply_unified_diff(original: &str, patch: &str) -> Result<PatchOutcome> {
 /// numbered against `original`, then the text edits in order, each to the
 /// result of the one before. Any failure applies none.
 pub fn apply_edits(original: &str, edits: &[FileEdit]) -> Result<PatchOutcome> {
-    ensure!(
-        (1..=MAX_PATCH_EDITS).contains(&edits.len()),
-        "Takes 1–{MAX_PATCH_EDITS} edits"
-    );
+    validate_edit_count(edits.len())?;
     let mut content = apply_line_edits(original, edits)?;
     for (index, edit) in edits.iter().enumerate().filter(|(_, e)| !e.by_line()) {
         let Some(old) = edit.old.as_deref() else {
@@ -341,49 +294,55 @@ struct LineSpan {
     in_place_substring: bool,
 }
 
+fn resolve_anchor_bound(
+    verifier: &mut AnchorVerifier<'_>,
+    raw_anchor: Option<&str>,
+    explicit_line: Option<usize>,
+    edit_number: usize,
+    bound: &str,
+) -> Result<Option<usize>> {
+    let Some(raw) = raw_anchor else {
+        return Ok(None);
+    };
+    let parsed = parse_anchor(raw)?;
+    verifier.verify(&parsed)?;
+    if let Some(explicit) = explicit_line {
+        ensure!(
+            explicit == parsed.line,
+            "Edit {edit_number} has conflicting {bound}_line {explicit} and {bound}_anchor {}",
+            parsed.display()
+        );
+    }
+    Ok(Some(parsed.line))
+}
+
 /// Apply the line edits among `edits` to `original`; text edits are left for
 /// [`apply_edits`].
 fn apply_line_edits(original: &str, edits: &[FileEdit]) -> Result<String> {
-    let mut lines = split_lines(original);
-    let layout = Layout::detect(original, &lines);
+    let (mut lines, layout) = split_owned(original);
     let total_lines = lines.len();
 
     let line_texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+    let mut verifier = AnchorVerifier::new(&line_texts);
     // Resolve and validate every range first, then reject overlaps.
     let mut spans = Vec::new();
     for (index, edit) in edits.iter().enumerate().filter(|(_, e)| e.by_line()) {
         let expected = edit.expected();
         let number = index + 1;
-        let anchor_start = match edit.start_anchor.as_deref() {
-            Some(raw) => {
-                let parsed = super::hashline::parse_anchor(raw)?;
-                super::hashline::verify_anchor(&line_texts, &parsed)?;
-                if let Some(explicit) = edit.start_line {
-                    ensure!(
-                        explicit == parsed.line,
-                        "Edit {number} has conflicting start_line {explicit} and start_anchor {}",
-                        parsed.display()
-                    );
-                }
-                Some(parsed.line)
-            }
-            None => None,
-        };
-        let anchor_end = match edit.end_anchor.as_deref() {
-            Some(raw) => {
-                let parsed = super::hashline::parse_anchor(raw)?;
-                super::hashline::verify_anchor(&line_texts, &parsed)?;
-                if let Some(explicit) = edit.end_line {
-                    ensure!(
-                        explicit == parsed.line,
-                        "Edit {number} has conflicting end_line {explicit} and end_anchor {}",
-                        parsed.display()
-                    );
-                }
-                Some(parsed.line)
-            }
-            None => None,
-        };
+        let anchor_start = resolve_anchor_bound(
+            &mut verifier,
+            edit.start_anchor.as_deref(),
+            edit.start_line,
+            number,
+            "start",
+        )?;
+        let anchor_end = resolve_anchor_bound(
+            &mut verifier,
+            edit.end_anchor.as_deref(),
+            edit.end_line,
+            number,
+            "end",
+        )?;
         let spanned = expected.as_ref().map_or(1, |old| old.split('\n').count());
         let (start, end) = match (
             edit.start_line.or(anchor_start),
@@ -455,10 +414,10 @@ fn apply_line_edits(original: &str, edits: &[FileEdit]) -> Result<String> {
 
     // Apply from bottom to top so earlier line numbers stay valid.
     for span in spans.into_iter().rev() {
-        let replacement: Vec<Line> = if span.in_place_substring {
+        let replacement: Vec<OwnedLine> = if span.in_place_substring {
             span.text
                 .split('\n')
-                .map(|l| Line::new(l.strip_suffix('\r').unwrap_or(l)))
+                .map(|l| OwnedLine::new(l.strip_suffix('\r').unwrap_or(l)))
                 .collect()
         } else if span.text.is_empty() {
             Vec::new()
@@ -466,7 +425,7 @@ fn apply_line_edits(original: &str, edits: &[FileEdit]) -> Result<String> {
             let stripped = span.text.strip_suffix('\n').unwrap_or(&span.text);
             stripped
                 .split('\n')
-                .map(|l| Line::new(l.strip_suffix('\r').unwrap_or(l)))
+                .map(|l| OwnedLine::new(l.strip_suffix('\r').unwrap_or(l)))
                 .collect()
         };
         lines.splice(span.start - 1..span.end, replacement);
@@ -476,7 +435,7 @@ fn apply_line_edits(original: &str, edits: &[FileEdit]) -> Result<String> {
 
 /// The lines a hunk leaves in place of the `old` lines it matched. Context
 /// keeps the file's own line, terminator included; only inserted lines are new.
-fn new_side(hunk: &UnifiedHunk, old: &[Line]) -> Vec<Line> {
+fn new_side(hunk: &UnifiedHunk, old: &[OwnedLine]) -> Vec<OwnedLine> {
     let mut old = old.iter();
     hunk.ops
         .iter()
@@ -486,7 +445,7 @@ fn new_side(hunk: &UnifiedHunk, old: &[Line]) -> Vec<Line> {
                 old.next();
                 None
             }
-            HunkOp::Insert(text) => Some(Line::new(text)),
+            HunkOp::Insert(text) => Some(OwnedLine::new(text)),
         })
         .collect()
 }
@@ -577,7 +536,7 @@ fn parse_hunk_header(line: &str) -> Result<Option<usize>> {
 }
 
 fn locate_hunk(
-    lines: &[Line],
+    lines: &[OwnedLine],
     expected: &[&str],
     target_idx: Option<usize>,
     hunk_num: usize,
@@ -650,14 +609,14 @@ fn locate_hunk(
     );
 }
 
-fn slice_matches_exact(actual: &[Line], expected: &[&str]) -> bool {
+fn slice_matches_exact(actual: &[OwnedLine], expected: &[&str]) -> bool {
     actual
         .iter()
         .zip(expected.iter())
         .all(|(a, e)| a.text == *e)
 }
 
-fn slice_matches_trim_end(actual: &[Line], expected: &[&str]) -> bool {
+fn slice_matches_trim_end(actual: &[OwnedLine], expected: &[&str]) -> bool {
     actual
         .iter()
         .zip(expected.iter())
