@@ -30,6 +30,10 @@ pub struct RoleLine {
     pub refusal: Option<String>,
     /// Set in this session rather than read from config.toml.
     pub session: bool,
+    /// Number of tuned per-model settings on the resolved target, if any.
+    pub tuned_count: usize,
+    /// Concise summary of the resolved target's tuned settings, if any.
+    pub tuned: Option<String>,
 }
 
 /// The session's routing, as the screen shows it.
@@ -51,6 +55,8 @@ pub struct RoutingView {
 pub enum Command {
     /// Choose the role's target from the model menu.
     Choose(String),
+    /// Open the per-model settings editor for the role's target.
+    Tune(String),
     Unset(String),
     Stall(bool),
     Cycles(u8),
@@ -118,13 +124,19 @@ fn plural(count: usize) -> &'static str {
 
 fn role_value(line: &RoleLine) -> Value {
     let marker = if line.session { SESSION } else { "" };
+    let tuned = if line.tuned_count > 0 {
+        format!(" · tuned ({})", line.tuned_count)
+    } else {
+        String::new()
+    };
     let Some(target) = &line.target else {
-        return Value::Text(format!("unset{marker}"));
+        return Value::Text(format!("unset{tuned}{marker}"));
     };
     match (&line.resolved, &line.refusal) {
-        (Some(resolved), None) => {
-            Value::Number(format!("{} · {}{marker}", resolved.profile, resolved.model))
-        }
+        (Some(resolved), None) => Value::Number(format!(
+            "{} · {}{tuned}{marker}",
+            resolved.profile, resolved.model
+        )),
         (Some(resolved), Some(_)) => Value::Text(format!(
             "{} · {} · refused{marker}",
             resolved.profile, resolved.model
@@ -271,11 +283,20 @@ impl RoutingMenu {
                     return (format!("Refused: {reason}"), true);
                 }
                 match (&line.target, &line.resolved) {
-                    (None, _) => format!("{routes} {unset}"),
-                    (Some(_), Some(resolved)) => format!(
-                        "{} on '{}' @ {}. {routes}",
-                        resolved.model, resolved.profile, resolved.base_url
-                    ),
+                    (None, _) => match &line.tuned {
+                        Some(summary) => format!("{routes} {unset} Tuned: {summary}."),
+                        None => format!("{routes} {unset}"),
+                    },
+                    (Some(_), Some(resolved)) => match &line.tuned {
+                        Some(summary) => format!(
+                            "{} on '{}' · tuned: {summary}.",
+                            resolved.model, resolved.profile
+                        ),
+                        None => format!(
+                            "{} on '{}' @ {}. {routes}",
+                            resolved.model, resolved.profile, resolved.base_url
+                        ),
+                    },
                     (Some(target), None) => format!("{target} does not resolve. {routes}"),
                 }
             }
@@ -358,6 +379,10 @@ impl RoutingMenu {
             }
             KeyCode::Char('s') => Some(Command::Save),
             KeyCode::Char('r') => Some(Command::Reset),
+            KeyCode::Char('t' | 'e') => match entry {
+                Entry::Role(index) => Some(Command::Tune(view.roles[index].role.clone())),
+                _ => None,
+            },
             KeyCode::Char('u') | KeyCode::Backspace | KeyCode::Delete => self.unset(entry, view),
             KeyCode::Left | KeyCode::Char('h' | '-') => self.adjust(entry, -1, view),
             KeyCode::Right | KeyCode::Char('l' | '+' | '=') => self.adjust(entry, 1, view),
@@ -419,7 +444,7 @@ fn subtitle(view: &RoutingView) -> String {
 
 fn hint(entry: Entry) -> &'static str {
     match entry {
-        Entry::Role(_) => "↑↓ move · enter choose model · u unset · s save · r reset · esc done",
+        Entry::Role(_) => "↑↓ move · enter choose · t tune · u unset · s save · r reset · esc done",
         Entry::Stall => "↑↓ move · space toggle · s save · r reset · esc done",
         Entry::Cycles => "↑↓ move · ←→ change · s save · r reset · esc done",
         Entry::Save | Entry::Reset | Entry::Done => "↑↓ move · enter select · esc done",
@@ -642,5 +667,38 @@ mod tests {
         );
         let (note, alert) = menu.detail(&view);
         assert!(alert && note.contains("ghost"), "{note}");
+    }
+
+    #[test]
+    fn t_key_opens_model_settings_for_the_selected_role_and_badges_tuned_roles() {
+        let mut v = view();
+        v.roles[2].tuned_count = 3;
+        v.roles[2].tuned = Some("effort=high · history=strip · budget=2560".into());
+
+        let mut menu = RoutingMenu::default();
+        menu.key(key(KeyCode::Char('3')), &v);
+        assert_eq!(
+            menu.key(key(KeyCode::Char('t')), &v),
+            Some(Command::Tune("reviewer".into()))
+        );
+        assert_eq!(
+            menu.key(key(KeyCode::Char('e')), &v),
+            Some(Command::Tune("reviewer".into()))
+        );
+
+        let (rows, selected) = menu.rows(&v);
+        let Row::Item { value, .. } = &rows[selected] else {
+            panic!("selected row must be an item");
+        };
+        assert!(plain(value).contains("tuned (3)"), "{}", plain(value));
+        let (detail, alert) = menu.detail(&v);
+        assert!(!alert);
+        assert!(
+            detail.contains("effort=high · history=strip · budget=2560"),
+            "{detail}"
+        );
+
+        menu.select(Entry::Stall, &v);
+        assert_eq!(menu.key(key(KeyCode::Char('t')), &v), None);
     }
 }
