@@ -285,7 +285,7 @@ impl Session {
         if !self.agent_is_elsewhere() {
             return self.switch_agent(agent, profile).await;
         }
-        profile.validate()?;
+        profile.validate_effective()?;
         self.route_utility_for(agent, &profile)?;
         self.router.sync_external_home(&profile);
         Ok(())
