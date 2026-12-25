@@ -122,6 +122,9 @@ pub struct Config {
     /// Models the picker lists first, as `profile/model`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub favorites: Vec<String>,
+    /// Default models pre-selected for multi-model `/review --panel`, as `profile/model`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub review_panel: Vec<String>,
 }
 /// How long an unused picture is kept by default.
 pub const DEFAULT_IMAGE_RETENTION_DAYS: u32 = 30;
@@ -140,6 +143,7 @@ impl Default for Config {
             profiles: BTreeMap::from([("local".into(), Profile::default())]),
             aliases: BTreeMap::new(),
             favorites: Vec::new(),
+            review_panel: Vec::new(),
         }
     }
 }

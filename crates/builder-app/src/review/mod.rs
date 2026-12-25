@@ -12,6 +12,7 @@
 pub mod checklist;
 pub mod derive;
 pub mod intake;
+pub mod panel;
 pub mod report;
 #[cfg(test)]
 mod tests;
@@ -151,7 +152,21 @@ pub fn enter<P>(
         saved.memory = Some(agent.memory.take());
     }
     agent.review = Some(brief);
+    *agent
+        .review_report
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     Ok(saved)
+}
+
+/// Take the structured [`report::AcceptedReport`] captured during the most
+/// recent `/review` run on `agent`, if one was accepted.
+pub fn take_report<P>(agent: &Agent<P>) -> Option<report::AcceptedReport> {
+    agent
+        .review_report
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
 }
 
 /// Ends the review [`enter`] started and puts back what it set aside.

@@ -148,21 +148,25 @@ impl Config {
             let target = RoleTarget::parse(target).ok()?;
             (target.profile.as_deref() == Some(profile)).then(|| format!("aliases.{alias}"))
         });
-        let favorites = self
-            .favorites
-            .iter()
-            .any(|favorite| {
-                favorite
+        let lists = [
+            ("favorites", &self.favorites),
+            ("review_panel", &self.review_panel),
+        ]
+        .into_iter()
+        .filter(|(_, entries)| {
+            entries.iter().any(|entry| {
+                entry
                     .split_once('/')
-                    .is_some_and(|(name, _)| name == profile)
+                    .is_some_and(|(name, _)| name.trim() == profile)
             })
-            .then(|| "favorites".to_owned());
+        })
+        .map(|(setting, _)| setting.to_owned());
         let default = (self.default_profile == profile).then(|| "default_profile".to_owned());
         profiles
             .filter(|reference| reference.profile == profile)
             .map(|reference| reference.setting)
             .chain(aliases)
-            .chain(favorites)
+            .chain(lists)
             .chain(default)
             .collect()
     }
@@ -287,6 +291,28 @@ impl Config {
                     error,
                     "favorites".into(),
                     format!("Favorite '{favorite}' is not in the form profile/model"),
+                ),
+            }
+        }
+        for entry in &self.review_panel {
+            match entry.split_once('/') {
+                Some((profile, model))
+                    if !profile.trim().is_empty() && !model.trim().is_empty() =>
+                {
+                    if !self.profiles.contains_key(profile.trim()) {
+                        report(
+                            error,
+                            "review_panel".into(),
+                            format!(
+                                "Review panel entry '{entry}' names unknown profile '{profile}'"
+                            ),
+                        );
+                    }
+                }
+                _ => report(
+                    error,
+                    "review_panel".into(),
+                    format!("Review panel entry '{entry}' is not in the form profile/model"),
                 ),
             }
         }

@@ -849,6 +849,7 @@ fn references_to_a_profile_name_every_setting_that_would_dangle() {
         "default_profile = \"local\"\n[profiles.local]\n[profiles.local.routing.reviewer]\nprofile = \"claude\"\n[[profiles.local.fallback]]\nprofile = \"claude\"\n[profiles.claude]\n[aliases]\nbig = \"claude/opus\"\nplain = \"opus\"\n",
     );
     config.favorites = vec!["claude/opus".into(), "local/small".into()];
+    config.review_panel = vec!["claude/opus".into(), "claude/sonnet".into()];
     config.default_profile = "claude".into();
     assert_eq!(
         config.references_to("claude"),
@@ -857,6 +858,7 @@ fn references_to_a_profile_name_every_setting_that_would_dangle() {
             "profiles.local.fallback[0].profile",
             "aliases.big",
             "favorites",
+            "review_panel",
             "default_profile",
         ]
     );

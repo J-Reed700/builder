@@ -58,6 +58,9 @@ jobs:
       - name: Real terminal memory settings regression
         if: runner.os != 'Windows'
         run: python3 tests/terminal/memory.py
+      - name: Real terminal review panel regression
+        if: runner.os != 'Windows'
+        run: python3 tests/terminal/review_panel.py
       - name: Docker remote-to-host regression
         if: runner.os == 'Linux'
         run: python3 tests/remote/container.py target/debug/builder
