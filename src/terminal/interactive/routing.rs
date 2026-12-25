@@ -12,22 +12,26 @@ use super::{
     model_menu::{self, Probed},
     overrides::split_args,
 };
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use builder::terminal::{
     input::{
         menu::Screen,
         model::{Current, Framing, ModelPick},
+        model_settings::{self, EditOutcome, ModelSettingsMenu},
         routing::{Command, Resolved, RoleLine, RoutingMenu, RoutingView, role_label},
     },
     ui,
 };
-use builder_app::{agent::Agent, session};
-use builder_config::{ROUTING_KEYS, ROUTING_ROLES};
+use builder_app::{
+    agent::{Agent, RoleRow},
+    session,
+};
+use builder_config::{ModelSettings, ROUTING_KEYS, ROUTING_ROLES};
 use builder_provider::{Endpoint, ModelCatalog};
 use builder_store::Store;
 use std::io::{self, IsTerminal};
 
-const USAGE: &str = "Usage: /routing [<role> <target>|<role> unset|stall on|off|cycles <1-10>|reset|save] (roles: planner, implementer, reviewer, small)";
+const USAGE: &str = "Usage: /routing [<role> <target>|<role> unset|tune [role]|stall on|off|cycles <1-10>|reset|save] (roles: planner, implementer, reviewer, small)";
 
 fn key_of(role: &str) -> Result<String> {
     let role = role.to_ascii_lowercase();
@@ -92,6 +96,11 @@ pub(super) async fn handle_routing_command(
         ["cycles", value] => {
             let set = [format!("routing.max_review_cycles={value}")];
             apply(&set, &[], agent, store, state).await
+        }
+        ["tune"] => tune_standalone(None, plain, agent, state).await,
+        ["tune", role] => {
+            key_of(role)?;
+            tune_standalone(Some(role), plain, agent, state).await
         }
         [role, "unset"] => apply(&[], &[key_of(role)?], agent, store, state).await,
         [role, target] => {
@@ -211,6 +220,11 @@ fn print_table(state: &session::Session) {
         );
         if let Some(reason) = &row.refusal {
             println!("    {:<12} refused: {}", "", ui::safe(reason));
+        } else if let Some(resolved) = &row.resolved
+            && let Some(summary) = model_settings_for(state, &resolved.profile, &resolved.model)
+                .and_then(|s| model_settings::summarize(&s))
+        {
+            println!("    {:<12} tuned: {}", "", ui::safe(&summary));
         }
     }
     println!(
@@ -277,7 +291,7 @@ fn plan_mode_note(state: &session::Session) -> Option<String> {
 
 /// The table line of one role, with `marker` after its target (or after
 /// `(unset)`, since an unset role can be the session's own change too).
-fn row_line(row: &builder_app::agent::RoleRow, marker: &str) -> String {
+fn row_line(row: &RoleRow, marker: &str) -> String {
     let Some(target) = &row.target else {
         return format!("    {:<12} (unset){marker}", row.role);
     };
@@ -308,16 +322,24 @@ fn view_of(state: &session::Session) -> RoutingView {
         roles: table
             .rows
             .into_iter()
-            .map(|row| RoleLine {
-                session: set(&format!("routing.{}", row.role)),
-                role: row.role.to_owned(),
-                target: row.target,
-                resolved: row.resolved.map(|resolved| Resolved {
-                    profile: resolved.profile,
-                    model: resolved.model,
-                    base_url: resolved.base_url,
-                }),
-                refusal: row.refusal,
+            .map(|row| {
+                let settings = runs_on(&row, state)
+                    .and_then(|(profile, model)| model_settings_for(state, &profile, &model));
+                let tuned_count = settings.as_ref().map_or(0, |s| s.set_keys().len());
+                let tuned = settings.as_ref().and_then(model_settings::summarize);
+                RoleLine {
+                    session: set(&format!("routing.{}", row.role)),
+                    role: row.role.to_owned(),
+                    target: row.target,
+                    resolved: row.resolved.map(|resolved| Resolved {
+                        profile: resolved.profile,
+                        model: resolved.model,
+                        base_url: resolved.base_url,
+                    }),
+                    refusal: row.refusal,
+                    tuned_count,
+                    tuned,
+                }
             })
             .collect(),
         stall: table.escalate_on_stall,
@@ -326,6 +348,19 @@ fn view_of(state: &session::Session) -> RoutingView {
         cycles_session: set("routing.max_review_cycles"),
         session_changes: session.len(),
     }
+}
+
+fn model_settings_for(
+    state: &session::Session,
+    profile_name: &str,
+    model: &str,
+) -> Option<ModelSettings> {
+    let profile = if profile_name == state.profile_name {
+        state.stack.base()
+    } else {
+        state.config.profiles.get(profile_name)?
+    };
+    profile.models.get(model).cloned()
 }
 
 /// What the screen's footer says after a command, and whether it alerts.
@@ -354,6 +389,7 @@ async fn edit(
             Command::Choose(role) => {
                 choose(&role, &mut menu, &mut models, agent, store, state).await
             }
+            Command::Tune(role) => tune_role(&role, agent, state).await,
             Command::Unset(role) => change(&[], &[key_of(&role)?], agent, store, state)
                 .await
                 .map(|()| said(format!("{} unset.", role_label(&role)))),
@@ -489,13 +525,160 @@ async fn choose(
     let ModelPick::Selected { profile, model } = picked else {
         return Ok(said(format!("{label} unchanged.")));
     };
-    let target = if profile == state.profile_name {
+    // A bare model is one on the profile whose roles route the session, which
+    // is not the session's own after a routed move to another profile.
+    let target = if profile == state.router.home_profile_name() {
         model
     } else {
         format!("{profile}/{model}")
     };
     change(&[format!("{key}={target}")], &[], agent, store, state).await?;
     Ok(chosen(role, &target, state))
+}
+
+/// The profile and model a role runs on: its target's, or, for a role that is
+/// unset, the model of the profile whose roles these are. `None` when its
+/// target does not resolve, and for an unset reviewer, which nothing runs on.
+fn runs_on(row: &RoleRow, state: &session::Session) -> Option<(String, String)> {
+    match (&row.target, &row.resolved) {
+        (_, Some(resolved)) => Some((resolved.profile.clone(), resolved.model.clone())),
+        (None, None) if row.role != "reviewer" => Some((
+            state.router.home_profile_name().to_owned(),
+            state.router.home_model().to_owned(),
+        )),
+        _ => None,
+    }
+}
+
+/// The profile and model whose settings `/routing tune [role]` edits: the ones
+/// the role runs on ([`runs_on`]), or without a role the session's own.
+fn resolve_tune_target(role: Option<&str>, state: &session::Session) -> Result<(String, String)> {
+    let Some(role) = role else {
+        return Ok((state.profile_name.clone(), state.session_model().to_owned()));
+    };
+    let table = state.router.role_table();
+    let row = table
+        .rows
+        .iter()
+        .find(|row| row.role.eq_ignore_ascii_case(role))
+        .with_context(|| format!("Unknown role '{role}'"))?;
+    runs_on(row, state).with_context(|| match &row.target {
+        Some(target) => format!(
+            "{}'s target '{target}' does not resolve; choose a model first.",
+            role_label(row.role)
+        ),
+        None => format!("{} is unset; choose a model first.", role_label(row.role)),
+    })
+}
+
+/// Open the interactive per-model settings editor from inside `/routing` and
+/// persist any saved change to `config.toml` immediately.
+async fn tune_role(
+    role: &str,
+    agent: &mut Agent<Endpoint>,
+    state: &mut session::Session,
+) -> Result<Report> {
+    let (profile_name, model) = resolve_tune_target(Some(role), state)?;
+    run_tune_editor(&profile_name, &model, agent, state).await
+}
+
+/// Handle `/routing tune [role]` directly from chat.
+async fn tune_standalone(
+    role: Option<&str>,
+    plain: bool,
+    agent: &mut Agent<Endpoint>,
+    state: &mut session::Session,
+) -> Result<()> {
+    let (profile_name, model) = resolve_tune_target(role, state)?;
+    if plain || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        let current = model_settings_for(state, &profile_name, &model).unwrap_or_default();
+        match model_settings::summarize(&current) {
+            Some(summary) => println!(
+                "\n  Model settings for '{}' on '{}': {}\n",
+                ui::safe(&model),
+                ui::safe(&profile_name),
+                ui::safe(&summary)
+            ),
+            None => println!(
+                "\n  Model '{}' on '{}' inherits all profile defaults (open `/routing` in an interactive terminal to tune).\n",
+                ui::safe(&model),
+                ui::safe(&profile_name)
+            ),
+        }
+        return Ok(());
+    }
+    let (note, alert) = run_tune_editor(&profile_name, &model, agent, state).await?;
+    if alert {
+        println!("\n  Warning: {}\n", ui::safe(&note));
+    } else {
+        println!("\n  {}\n", ui::safe(&note));
+    }
+    print_table(state);
+    Ok(())
+}
+
+/// Edit the settings of `model` on `profile_name` until they are saved or the
+/// edit is cancelled. A save that is refused says why in the editor, with the
+/// edit still there.
+async fn run_tune_editor(
+    profile_name: &str,
+    model: &str,
+    agent: &mut Agent<Endpoint>,
+    state: &mut session::Session,
+) -> Result<Report> {
+    state.reload_config()?;
+    let base = if profile_name == state.profile_name {
+        state.stack.base().clone()
+    } else {
+        let profile = state.config.profiles.get(profile_name).cloned();
+        profile.with_context(|| format!("Profile '{profile_name}' not found in config.toml"))?
+    };
+    let current = base.models.get(model).cloned().unwrap_or_default();
+    let mut editor = ModelSettingsMenu::new(profile_name, model, &base, current);
+    let _screen = Screen::enter()?;
+    loop {
+        let EditOutcome::Save(next) = editor.run()? else {
+            return Ok(said(format!("Settings for '{model}' unchanged.")));
+        };
+        match state
+            .save_model_settings(profile_name, model, next.clone(), agent)
+            .await
+        {
+            Ok(warning) => return Ok(tuned(profile_name, model, &next, warning, state)),
+            Err(error) => editor.refuse(format!("{error:#}")),
+        }
+    }
+}
+
+/// The report for settings saved for `model` on `profile_name`. It alerts when
+/// config.toml may not have reached the disk, and when the session sets some
+/// of them itself, which then still win.
+fn tuned(
+    profile_name: &str,
+    model: &str,
+    saved: &ModelSettings,
+    warning: Option<String>,
+    state: &session::Session,
+) -> Report {
+    let mut note = match model_settings::summarize(saved) {
+        Some(summary) => format!("Saved settings for '{model}' on '{profile_name}': {summary}."),
+        None => format!(
+            "Cleared tuned settings for '{model}' on '{profile_name}' (now inherits profile)."
+        ),
+    };
+    let mut kept = saved.set_keys();
+    kept.retain(|key| profile_name == state.profile_name && state.overrides().get(key).is_some());
+    if !kept.is_empty() {
+        note.push_str(&format!(
+            " This session sets {} itself, and that still wins here.",
+            kept.join(", ")
+        ));
+    }
+    let alert = warning.is_some() || !kept.is_empty();
+    if let Some(warning) = warning {
+        note = format!("{note} {warning}");
+    }
+    (note, alert)
 }
 
 /// The report for `role` set to `target`. A target the router refuses is
@@ -582,7 +765,7 @@ mod tests {
         handle_routing_command(args, true, &mut f.agent, &mut f.store, &mut f.state).await
     }
 
-    fn row(f: &Fixture, role: &str) -> builder_app::agent::RoleRow {
+    fn row(f: &Fixture, role: &str) -> RoleRow {
         let table = f.state.router.role_table();
         table.rows.into_iter().find(|r| r.role == role).unwrap()
     }
@@ -770,6 +953,87 @@ mod tests {
         assert_eq!(returning_home(&f), ("local-model".to_owned(), Some(0.3)));
     }
 
+    /// The fixture's session after `/escalate` to its reviewer, `cloud`, which
+    /// the session follows: `cloud` is its own profile now, and the roles are
+    /// still those of `local`, the profile it came from.
+    async fn escalated_to_cloud() -> Fixture {
+        let mut f = fixture();
+        run(&mut f, "planner cloud/big").await.unwrap();
+        run(&mut f, "reviewer cloud/").await.unwrap();
+        run(&mut f, "save").await.unwrap();
+        escalate(&mut f).await;
+        assert_eq!(f.state.profile_name, "cloud");
+        assert!(f.state.router.is_away_from_home());
+        f
+    }
+
+    async fn escalate(f: &mut Fixture) {
+        super::super::session_commands::handle_escalate_command(
+            "",
+            &mut f.agent,
+            &mut f.store,
+            &mut f.state,
+        )
+        .await
+        .unwrap();
+    }
+
+    /// The profile, model and server the session goes back to.
+    fn way_home(f: &Fixture) -> (String, String, String) {
+        let proposal = f.state.router.propose_plan_mode(false).unwrap();
+        let transition = proposal.transition().unwrap();
+        let target = &transition.target_profile;
+        (
+            transition.to_profile.clone(),
+            target.model.clone(),
+            target.base_url.clone(),
+        )
+    }
+
+    fn targets(f: &Fixture) -> [Option<String>; 2] {
+        ["planner", "reviewer"].map(|role| row(f, role).target)
+    }
+
+    #[tokio::test]
+    async fn a_setting_changed_after_escalating_is_the_reviewers_and_leaves_the_way_home() {
+        let mut f = escalated_to_cloud().await;
+        let (roles, home) = (targets(&f), way_home(&f));
+        assert_eq!(home.0, "local");
+        assert_eq!(home.1, "local-model");
+
+        set(&mut f, "temperature=0.3").await;
+        // The setting is on the model that answers, not kept for later.
+        assert_eq!(f.agent.profile.model, "cloud-model");
+        assert_eq!(f.agent.profile.base_url, "https://cloud.example/v1");
+        assert_eq!(f.agent.profile.completion.temperature, Some(0.3));
+        assert_eq!(f.state.session_model(), "cloud-model");
+        // The roles, and the server the session returns to, are untouched.
+        assert_eq!(targets(&f), roles);
+        assert_eq!(way_home(&f), home);
+
+        // Saving it writes the reviewer's profile, and moves nothing either.
+        set(&mut f, "save").await;
+        let stored = Config::load(f.home.path()).unwrap();
+        assert_eq!(stored.profiles["cloud"].completion.temperature, Some(0.3));
+        assert_eq!(stored.profiles["local"].completion.temperature, None);
+        assert_eq!(targets(&f), roles);
+    }
+
+    #[tokio::test]
+    async fn a_role_changed_after_escalating_leaves_the_others() {
+        let mut f = escalated_to_cloud().await;
+        let target = |name: &str| Some(name.to_owned());
+        run(&mut f, "planner local-planner").await.unwrap();
+        assert_eq!(targets(&f), [target("local-planner"), target("cloud/")]);
+        // A bare model is one on the profile the roles belong to.
+        assert_eq!(row(&f, "planner").resolved.unwrap().profile, "local");
+        run(&mut f, "reviewer unset").await.unwrap();
+        assert_eq!(targets(&f), [target("local-planner"), None]);
+        // Reset is back to what config.toml says for that profile.
+        run(&mut f, "reset").await.unwrap();
+        assert_eq!(targets(&f), [target("cloud/big"), target("cloud/")]);
+    }
+
     #[tokio::test]
     async fn a_session_override_is_marked_on_an_unset_role_too() {
         let mut f = fixture();
@@ -930,5 +1194,244 @@ mod tests {
         assert!(note.contains("planner-model"), "{note}");
         assert!(!note.contains("next turn"), "{note}");
         assert!(note.contains("run `/plan on`"), "{note}");
+    }
+
+    #[tokio::test]
+    async fn saving_and_clearing_per_model_settings_persists_and_surfaces_in_routing_view() {
+        let mut f = fixture();
+        run(&mut f, "reviewer nemochonk-ultra").await.unwrap();
+
+        let (profile, model) = resolve_tune_target(Some("reviewer"), &f.state).unwrap();
+        assert_eq!(profile, "local");
+        assert_eq!(model, "nemochonk-ultra");
+
+        // An unset role runs on the session's own model.
+        let (unset_prof, unset_model) = resolve_tune_target(Some("planner"), &f.state).unwrap();
+        assert_eq!(unset_prof, "local");
+        assert_eq!(unset_model, "local-model");
+
+        let mut tuned = ModelSettings {
+            reasoning_effort: Some(builder_config::ReasoningEffort::High),
+            reasoning_history: Some(builder_config::ReasoningHistory::Strip),
+            reasoning_budget_tokens: Some(2560),
+            ..ModelSettings::default()
+        };
+        tuned.completion.temperature = Some(1.0);
+        tuned.completion.min_p = Some(0.005);
+
+        f.state
+            .save_model_settings("local", "nemochonk-ultra", tuned.clone(), &mut f.agent)
+            .await
+            .unwrap();
+
+        let view = view_of(&f.state);
+        let reviewer = view.roles.iter().find(|r| r.role == "reviewer").unwrap();
+        assert_eq!(reviewer.tuned_count, 5);
+        let summary = reviewer.tuned.as_deref().expect("tuned summary");
+        assert!(summary.contains("history=strip"), "{summary}");
+        assert!(summary.contains("budget=2560"), "{summary}");
+        assert!(summary.contains("min_p=0.005"), "{summary}");
+
+        // Persisted to disk cleanly.
+        let on_disk = Config::load(&f.state.config_home).unwrap();
+        assert_eq!(
+            on_disk.profiles["local"].models.get("nemochonk-ultra"),
+            Some(&tuned)
+        );
+
+        // Clearing removes the entry from config.toml completely.
+        f.state
+            .save_model_settings(
+                "local",
+                "nemochonk-ultra",
+                ModelSettings::default(),
+                &mut f.agent,
+            )
+            .await
+            .unwrap();
+        let cleared = Config::load(&f.state.config_home).unwrap();
+        assert!(
+            !cleared.profiles["local"]
+                .models
+                .contains_key("nemochonk-ultra")
+        );
+        let after = view_of(&f.state);
+        let reviewer_after = after.roles.iter().find(|r| r.role == "reviewer").unwrap();
+        assert_eq!(reviewer_after.tuned_count, 0);
+        assert!(reviewer_after.tuned.is_none());
+    }
+
+    fn temperature(value: f64) -> ModelSettings {
+        let mut settings = ModelSettings::default();
+        settings.completion.temperature = Some(value);
+        settings
+    }
+
+    async fn tune(f: &mut Fixture, target: (&str, &str), settings: ModelSettings) -> Result<()> {
+        let (profile, model) = target;
+        f.state
+            .save_model_settings(profile, model, settings, &mut f.agent)
+            .await
+            .map(|_| ())
+    }
+
+    fn stored(f: &Fixture, (profile, model): (&str, &str)) -> Option<ModelSettings> {
+        let config = Config::load(f.home.path()).unwrap();
+        config.profiles[profile].models.get(model).cloned()
+    }
+
+    #[tokio::test]
+    async fn a_role_is_tuned_by_any_spelling_of_its_name_and_only_where_something_runs() {
+        let mut f = fixture();
+        let unset = resolve_tune_target(Some("reviewer"), &f.state).unwrap_err();
+        assert!(format!("{unset:#}").contains("Reviewer is unset"));
+        run(&mut f, "reviewer cloud/").await.unwrap();
+        let cloud = ("cloud".to_owned(), "cloud-model".to_owned());
+        for name in ["reviewer", "Reviewer", "REVIEWER"] {
+            assert_eq!(resolve_tune_target(Some(name), &f.state).unwrap(), cloud);
+        }
+        run(&mut f, "reviewer ghost/").await.unwrap();
+        let ghost = resolve_tune_target(Some("reviewer"), &f.state).unwrap_err();
+        assert!(format!("{ghost:#}").contains("does not resolve"));
+    }
+
+    #[tokio::test]
+    async fn an_unset_role_shows_the_settings_of_the_model_it_runs_on() {
+        let mut f = fixture();
+        tune(&mut f, ("local", "local-model"), temperature(0.2))
+            .await
+            .unwrap();
+        let tuned = view_of(&f.state).roles.into_iter().map(|r| r.tuned_count);
+        // planner, implementer, reviewer (nothing runs on an unset one), small.
+        assert_eq!(tuned.collect::<Vec<_>>(), [1, 1, 0, 1]);
+    }
+
+    #[tokio::test]
+    async fn settings_the_session_could_not_run_on_are_not_written() {
+        let mut f = fixture();
+        let local = ("local", "local-model");
+        set(&mut f, "context_tokens=60000").await;
+        // They fit together, but not with the window the session set.
+        let settings = ModelSettings {
+            context_tokens: Some(200_000),
+            max_output_tokens: Some(100_000),
+            ..ModelSettings::default()
+        };
+        let error = tune(&mut f, local, settings).await.unwrap_err();
+        assert!(format!("{error:#}").starts_with("Nothing was saved"));
+        assert_eq!(stored(&f, local), None);
+        // The session goes on as it was.
+        set(&mut f, "temperature=0.3").await;
+        assert_eq!(f.agent.profile.completion.temperature, Some(0.3));
+    }
+
+    #[tokio::test]
+    async fn tuning_the_reviewer_after_escalating_applies_to_it_and_leaves_the_routing() {
+        let mut f = escalated_to_cloud().await;
+        let (roles, home) = (targets(&f), way_home(&f));
+        assert_eq!(
+            resolve_tune_target(None, &f.state).unwrap(),
+            ("cloud".to_owned(), "cloud-model".to_owned())
+        );
+        tune(&mut f, ("cloud", "cloud-model"), temperature(0.2))
+            .await
+            .unwrap();
+        assert_eq!(f.agent.profile.model, "cloud-model");
+        assert_eq!(f.agent.profile.completion.temperature, Some(0.2));
+        assert_eq!((targets(&f), way_home(&f)), (roles.clone(), home.clone()));
+
+        // The implementer is unset, so it is the model the session returns to,
+        // which takes its settings along.
+        let (profile, model) = resolve_tune_target(Some("implementer"), &f.state).unwrap();
+        assert_eq!((&*profile, &*model), ("local", "local-model"));
+        tune(&mut f, (&profile, &model), temperature(0.4))
+            .await
+            .unwrap();
+        assert_eq!((targets(&f), way_home(&f)), (roles, home));
+        assert_eq!(returning_home(&f), ("local-model".to_owned(), Some(0.4)));
+        assert_eq!(f.agent.profile.completion.temperature, Some(0.2));
+    }
+
+    #[tokio::test]
+    async fn tuning_a_model_on_another_profile_reaches_the_utility_calls_on_it() {
+        let mut f = fixture();
+        run(&mut f, "small cloud/").await.unwrap();
+        tune(&mut f, ("cloud", "cloud-model"), temperature(0.2))
+            .await
+            .unwrap();
+        let small = f.agent.utility.as_ref().unwrap();
+        assert_eq!(small.profile.model, "cloud-model");
+        assert_eq!(small.profile.completion.temperature, Some(0.2));
+        assert_eq!(f.agent.profile.model, "local-model");
+    }
+
+    #[tokio::test]
+    async fn an_entry_changed_elsewhere_is_replaced_only_on_a_second_save() {
+        let mut f = fixture();
+        let cloud = ("cloud", "cloud-model");
+        let mut other = Config::load(f.home.path()).unwrap();
+        let profile = other.profiles.get_mut("cloud").unwrap();
+        profile
+            .models
+            .insert("cloud-model".into(), temperature(0.9));
+        other.save(f.home.path()).unwrap();
+
+        let error = tune(&mut f, cloud, temperature(0.2)).await.unwrap_err();
+        assert!(format!("{error:#}").contains("changed in config.toml"));
+        assert_eq!(stored(&f, cloud), Some(temperature(0.9)));
+        tune(&mut f, cloud, temperature(0.2)).await.unwrap();
+        assert_eq!(stored(&f, cloud), Some(temperature(0.2)));
+    }
+
+    #[tokio::test]
+    async fn the_report_names_what_the_session_sets_over_the_saved_settings() {
+        let mut f = fixture();
+        set(&mut f, "temperature=0.7").await;
+        let settings = temperature(0.2);
+        tune(&mut f, ("local", "local-model"), settings.clone())
+            .await
+            .unwrap();
+        assert_eq!(f.agent.profile.completion.temperature, Some(0.7));
+        let (note, alert) = tuned("local", "local-model", &settings, None, &f.state);
+        assert!(
+            alert && note.contains("sets completion.temperature itself"),
+            "{note}"
+        );
+        let (note, alert) = tuned("cloud", "cloud-model", &settings, None, &f.state);
+        assert!(!alert && note.ends_with("temp=0.2."), "{note}");
+    }
+
+    #[tokio::test]
+    async fn a_model_routing_put_the_session_on_keeps_its_own_settings() {
+        let mut f = fixture();
+        tune(&mut f, ("local", "big"), temperature(0.2))
+            .await
+            .unwrap();
+        run(&mut f, "reviewer big").await.unwrap();
+        escalate(&mut f).await;
+        // Another setting rebuilds the agent's profile from the session's.
+        set(&mut f, "top_p=0.5").await;
+        assert_eq!(f.agent.profile.model, "big");
+        assert_eq!(f.agent.profile.completion.temperature, Some(0.2));
+        assert_eq!(f.agent.profile.completion.top_p, Some(0.5));
+    }
+
+    #[tokio::test]
+    async fn after_escalating_settings_are_checked_for_the_reviewers_model_only() {
+        let mut f = escalated_to_cloud().await;
+        let cloud = ("cloud", "cloud-model");
+        let wide = ModelSettings {
+            context_tokens: Some(400_000),
+            ..ModelSettings::default()
+        };
+        tune(&mut f, cloud, wide.clone()).await.unwrap();
+        // Fits the window of the reviewer's model, and not its profile's own.
+        set(&mut f, "max_output_tokens=300000").await;
+        let mut warmer = wide;
+        warmer.completion.temperature = Some(0.2);
+        tune(&mut f, cloud, warmer.clone()).await.unwrap();
+        assert_eq!(stored(&f, cloud), Some(warmer));
+        assert_eq!(f.agent.profile.max_output_tokens, 300_000);
+        assert_eq!(f.agent.profile.completion.temperature, Some(0.2));
     }
 }

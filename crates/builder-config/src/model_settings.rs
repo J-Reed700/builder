@@ -34,6 +34,11 @@ pub struct ModelSettings {
 }
 
 impl ModelSettings {
+    /// True when no field is set (all settings inherit from the profile).
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
     /// Check what this entry says on its own. Whether its window and output
     /// budget fit together once laid over the profile is checked by
     /// [`Profile::validate`], which sees both.
@@ -59,7 +64,7 @@ impl ModelSettings {
 
     /// The override keys (`context_tokens`, `completion.top_p`, ...) this
     /// entry sets, for saying where an effective value came from.
-    pub(super) fn set_keys(&self) -> Vec<String> {
+    pub fn set_keys(&self) -> Vec<String> {
         let flags = [
             ("context_tokens", self.context_tokens.is_some()),
             ("max_output_tokens", self.max_output_tokens.is_some()),
