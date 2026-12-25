@@ -290,7 +290,7 @@ pub(crate) async fn run(
             if doctor {
                 println!("  local server: {}", ui::safe(&stopped));
             } else {
-                eprintln!("{}", ui::safe(&stopped));
+                eprintln!("The local llama-server is {}.", ui::safe(&stopped));
                 println!("{}", ui::safe(&profile.model));
             }
             return Ok(());
