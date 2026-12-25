@@ -92,6 +92,9 @@ builder-provider            chat/embedding transport
 ├── endpoint/               Endpoint; probes.rs asks the server for slots, context and gate status, discovery.rs lists
 │                           models, gate.rs is the llama-gate client, models.rs merges the model catalog, failure.rs
 │                           says why an attempt failed and whether another may succeed
+├── local_server/           shared on-demand local llama-server daemon: binary/GGUF discovery (discovery.rs),
+│                           safe launch spec & spec fingerprinting (spec.rs), private 0o600 state & advisory lock
+│                           (state.rs), and cross-process lifecycle manager (manager.rs)
 └── protocol/               wire protocols (Chat Completions, Responses, Anthropic, Gemini); effort.rs translates a
                             reasoning level by the `DESCRIPTOR` defined beside each, reply.rs checks a decoded reply,
                             sse.rs decodes server-sent events

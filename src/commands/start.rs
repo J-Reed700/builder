@@ -72,7 +72,32 @@ pub(crate) async fn run(
     if let Some(Command::Models { all: true }) = &cli.command {
         return diagnostics::list_all(&selection.stack, &selection.resolved).await;
     }
-    let mut provider = Endpoint::new(selection.profile().clone())?;
+    let mut provider =
+        Endpoint::new(selection.profile().clone())?.with_local_runtime_dir(home.clone());
+    if let Some(local) = &selection.profile().local_server {
+        let manager = builder_provider::local_server::LocalServerManager::new(home.clone());
+        if let Ok(spec) = builder_provider::local_server::LaunchSpec::from_profile(
+            selection.profile(),
+            local,
+            Some(&home),
+        ) && manager.running_for_spec(&spec).await.is_none()
+        {
+            eprintln!(
+                "Starting local llama-server for '{}' ({})…",
+                ui::safe(selection.name()),
+                ui::safe(&selection.profile().model)
+            );
+        }
+        if let Some(running) = provider.ensure_local_ready().await?
+            && !running.reused
+        {
+            eprintln!(
+                "Local llama-server ready (pid {}, {}).",
+                running.pid,
+                ui::safe(&running.endpoint)
+            );
+        }
+    }
     selection.canonical_model(cli, &mut provider).await?;
     // What was typed, and the endpoint it was typed for: a session that moves
     // to another profile keeps only the portable part, and gets all of it

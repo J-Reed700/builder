@@ -3,8 +3,9 @@
 //! to a profile and model.
 
 use super::{
-    Api, CompletionOptions, Config, ModelRole, ModelSettings, PipelineSettings, ReasoningEffort,
-    ReasoningHistory, RoleRouting, RoleTarget, Secret, TransportOptions, all_presets, host, secret,
+    Api, CompletionOptions, Config, LocalServerConfig, ModelRole, ModelSettings, PipelineSettings,
+    ReasoningEffort, ReasoningHistory, RoleRouting, RoleTarget, Secret, TransportOptions,
+    all_presets, host, secret,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -65,6 +66,10 @@ pub struct Profile {
     /// HTTP proxy and extra CA certificate for this profile's requests.
     #[serde(skip_serializing_if = "TransportOptions::is_empty")]
     pub transport: TransportOptions,
+    /// Optional Builder-managed local `llama-server` daemon backing this
+    /// profile. Configured only in user-global `config.toml`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_server: Option<LocalServerConfig>,
     pub stream: bool,
     /// Ask streamed Chat Completions responses (`api = "openai"`) to include
     /// token usage (`stream_options.include_usage`), which calibrates the
@@ -114,6 +119,7 @@ impl Default for Profile {
             reasoning_effort: None,
             reasoning_budget_tokens: None,
             transport: TransportOptions::default(),
+            local_server: None,
             stream: true,
             stream_usage: true,
             tools: true,
@@ -133,7 +139,7 @@ impl Default for Profile {
 impl Profile {
     /// Whether the endpoint is on this machine or its own network.
     pub fn is_local(&self) -> bool {
-        host::is_local_url(&self.base_url)
+        self.local_server.is_some() || host::is_local_url(&self.base_url)
     }
 
     pub fn supports_chat(&self) -> bool {
@@ -208,6 +214,13 @@ impl Profile {
             self.api.check_body_key(name)?;
         }
         self.transport.validate()?;
+        if let Some(local) = &self.local_server {
+            ensure!(
+                self.api == Api::OpenAi,
+                "local_server requires api = \"openai\" (llama-server speaks OpenAI Chat Completions)"
+            );
+            local.validate()?;
+        }
         for (index, target) in self.fallback.iter().enumerate() {
             target.validate(&format!("fallback[{index}]"))?;
         }
@@ -233,6 +246,9 @@ impl Profile {
     /// profile has been pointed somewhere else since.
     #[must_use]
     pub fn endpoint_key(&self) -> String {
+        if let Some(local) = &self.local_server {
+            return format!("local-server {}", local.endpoint_identity());
+        }
         format!("{} {}", self.api.as_str(), self.base_url_key())
     }
 
@@ -338,10 +354,14 @@ impl Profile {
     /// the configured model, those with a `models` entry, and the model of the
     /// built-in preset for its endpoint.
     pub fn known_models(&self) -> Vec<String> {
-        let endpoint = self.base_url.trim_end_matches('/');
-        let preset = all_presets().iter().find(|preset| {
-            preset.api == self.api && preset.base_url.trim_end_matches('/') == endpoint
-        });
+        let preset = if self.local_server.is_some() {
+            None
+        } else {
+            let endpoint = self.base_url.trim_end_matches('/');
+            all_presets().iter().find(|preset| {
+                preset.api == self.api && preset.base_url.trim_end_matches('/') == endpoint
+            })
+        };
         let mut models = vec![self.model.clone()];
         for model in self
             .models

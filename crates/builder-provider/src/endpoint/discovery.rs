@@ -1,7 +1,9 @@
 //! Asking an endpoint, or each configured profile, which models it serves.
 
 use super::{Endpoint, probes::HttpProbe};
+use crate::endpoint::failure::describe_transport_error;
 use crate::endpoint::models::{ModelCatalog, ProfileCatalog, ProfileModel, merge_model_catalog};
+use crate::local_server::{LaunchSpec, LocalServerManager};
 use anyhow::Result;
 use builder_config::Profile;
 use serde_json::Value;
@@ -11,8 +13,13 @@ impl Endpoint {
     /// The endpoint's model list as the server serves it (`GET /models`);
     /// [`merge_model_catalog`] reads both the OpenAI and the Gemini shape.
     pub async fn models(&self) -> Result<Value> {
-        // Errors drop the URL: it may carry credentials in its query string.
-        let sanitize = |e: reqwest::Error| anyhow::Error::new(e.without_url());
+        self.ensure_local_ready().await?;
+        let base_url = self.effective_base_url_str();
+        let managed_local = self.is_managed_local();
+        // Errors drop query strings and credentials while preserving safe origin + OS cause.
+        let sanitize = |e: reqwest::Error| {
+            anyhow::anyhow!(describe_transport_error(e, &base_url, managed_local))
+        };
         self.request(reqwest::Method::GET, self.transport.protocol.models_path())
             .send()
             .await
@@ -25,6 +32,7 @@ impl Endpoint {
 
     /// Fetches `/v1/models` and optional `/gate/status` concurrently and merges them.
     pub async fn discover_models(&self) -> Result<ModelCatalog> {
+        self.ensure_local_ready().await?;
         let (models_result, gate) = tokio::join!(self.models(), self.gate_status());
         let raw_models = models_result?;
         Ok(merge_model_catalog(&raw_models, gate))
@@ -39,8 +47,9 @@ impl Endpoint {
         if query.is_empty() || query == "." || query == ".." {
             return None;
         }
+        self.ensure_local_ready().await.ok()?;
         let url =
-            Self::append_segments(self.transport.base_url().ok()?, &["models", query]).ok()?;
+            Self::append_segments(self.effective_base_url().ok()?, &["models", query]).ok()?;
         let HttpProbe::Ok(value) = self.probe_json_status(url).await else {
             return None;
         };
@@ -64,9 +73,32 @@ async fn discover_one(name: &str, profile: &Profile) -> (Vec<ProfileModel>, Opti
         model: profile.model.clone(),
         active: false,
         switching: false,
-        context_tokens: profile.context_tokens,
+        context_tokens: profile
+            .local_server
+            .as_ref()
+            .map_or(profile.context_tokens, |local| {
+                Some(local.effective_ctx_size(profile.context_tokens))
+            }),
         max_output_tokens: Some(profile.max_output_tokens),
     };
+    // Never cold-start a multi-GB local GGUF just to populate `/model` or
+    // `builder models --all`. Query it only when the matching daemon is already up.
+    if let Some(local) = &profile.local_server {
+        let already_running = LocalServerManager::for_default_home()
+            .ok()
+            .and_then(|manager| {
+                let spec =
+                    LaunchSpec::from_profile(profile, local, Some(manager.runtime_dir())).ok()?;
+                Some((manager, spec))
+            });
+        let running = match already_running {
+            Some((manager, spec)) => manager.running_for_spec(&spec).await.is_some(),
+            None => false,
+        };
+        if !running {
+            return (vec![configured()], None);
+        }
+    }
     let listed = async {
         let endpoint = Endpoint::new(profile.clone())?;
         endpoint.discover_models().await

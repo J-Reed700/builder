@@ -57,6 +57,9 @@ pub(crate) async fn list_all(stack: &Stack, resolved: &Resolved) -> Result<()> {
 /// own, so a profile pointed at a gateway says it has none.
 pub(crate) fn credential_source(profile: &builder_config::Profile) -> String {
     use builder_config::{default_api_key_envs_for_profile, display_env_name};
+    if profile.local_server.is_some() {
+        return "ephemeral local bearer token (LLAMA_API_KEY)".into();
+    }
     if profile.api_key.is_some() {
         return "a key stored in config.toml".into();
     }
@@ -188,6 +191,35 @@ pub(crate) async fn run(
             }
             // The effective settings belong right under the profile.
             if check.name == "endpoint" {
+                if let Some(local) = &profile.local_server {
+                    match builder_provider::local_server::resolve_binary(
+                        local.binary.as_deref(),
+                        Some(home),
+                    ) {
+                        Ok(binary) => println!(
+                            "  local binary: {}",
+                            ui::safe(&binary.display().to_string())
+                        ),
+                        Err(error) => {
+                            println!("✗ local binary: {}", ui::safe(&format!("{error:#}")))
+                        }
+                    }
+                    let model_path =
+                        builder_provider::local_server::expand_tilde(&local.model_path);
+                    match std::fs::metadata(&model_path) {
+                        Ok(meta) if meta.is_file() => {
+                            let gib = meta.len() as f64 / (1024.0 * 1024.0 * 1024.0);
+                            println!(
+                                "  local model:  {} ({gib:.2} GiB)",
+                                ui::safe(&model_path.display().to_string())
+                            );
+                        }
+                        _ => println!(
+                            "✗ local model missing: {}",
+                            ui::safe(&model_path.display().to_string())
+                        ),
+                    }
+                }
                 println!("  credential: {}", ui::safe(&credential_source(profile)));
                 super::config::print_effective(stack, resolved)?;
             }

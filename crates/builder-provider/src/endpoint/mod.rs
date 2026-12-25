@@ -3,15 +3,18 @@
 //! The wire format is delegated to the profile's [`Protocol`], so every API
 //! shares the same guarantees.
 use crate::endpoint::failure::{
-    Failure, extract_http_error_detail, parse_retry_after, retry_after_delay_ms,
+    Failure, describe_transport_error, extract_http_error_detail, parse_retry_after,
+    retry_after_delay_ms,
 };
 use crate::endpoint::gate::{SWITCH_READ_TIMEOUT_SECS, SWITCH_REQUEST_TIMEOUT_SECS};
+use crate::local_server::{self, LaunchSpec, LocalServerManager, RunningServer};
 use crate::protocol::reply::Reply;
 use crate::protocol::{Options, Protocol};
 use crate::{Event, GateStatus, OutputLimit, Provider, TransientFailure};
 use anyhow::{Context, Result, bail, ensure};
 use builder_config::{
-    Api, Profile, ReasoningEffort, Secret, SessionRuntimeConfig, ToolChoice, TransportOptions,
+    Api, LocalServerConfig, Profile, ReasoningEffort, Secret, SessionRuntimeConfig, ToolChoice,
+    TransportOptions,
 };
 use builder_core::domain::{
     embedding::{BoxedEmbedding, Embedder},
@@ -212,25 +215,56 @@ impl TransportConfig {
             && self.headers == headers
             && Network::load(&profile.transport).is_ok_and(|network| network == self.network)
     }
+}
 
-    fn endpoint(&self, suffix: &str) -> String {
-        format!("{}/{}", self.base_url.trim_end_matches('/'), suffix)
+/// Active loopback binding for a profile backed by a Builder-managed local
+/// `llama-server` daemon. `TransportConfig` keeps its immutable HTTP client
+/// and timeouts; only the live loopback URL and per-launch bearer token are
+/// filled in once the daemon is running.
+struct LocalServerBinding {
+    profile: Profile,
+    config: LocalServerConfig,
+    live: StdRwLock<Option<LiveLocalTarget>>,
+    start_lock: AsyncMutex<()>,
+}
+
+#[derive(Clone)]
+struct LiveLocalTarget {
+    base_url: String,
+    auth_header: HeaderValue,
+    pid: u32,
+}
+
+impl LocalServerBinding {
+    fn from_profile(profile: &Profile) -> Option<Self> {
+        let config = profile.local_server.clone()?;
+        Some(Self {
+            profile: profile.clone(),
+            config,
+            live: StdRwLock::new(None),
+            start_lock: AsyncMutex::new(()),
+        })
     }
 
-    fn base_url(&self) -> Result<reqwest::Url> {
-        let base = self.base_url.trim_end_matches('/');
-        reqwest::Url::parse(base).context("Invalid profile base_url")
+    fn live_snapshot(&self) -> Option<LiveLocalTarget> {
+        self.live
+            .read()
+            .expect("local server live lock poisoned")
+            .clone()
     }
 
-    fn root_url(&self) -> Result<reqwest::Url> {
-        let base = self.base_url.trim_end_matches('/');
-        let root = base.strip_suffix("/v1").unwrap_or(base);
-        reqwest::Url::parse(root).context("Invalid profile base_url")
+    fn set_live(&self, target: Option<LiveLocalTarget>) {
+        *self.live.write().expect("local server live lock poisoned") = target;
     }
 }
 
 pub struct Endpoint {
     transport: TransportConfig,
+    /// Optional managed local `llama-server` lifecycle binding.
+    local_server: Option<LocalServerBinding>,
+    /// Explicit runtime directory for managed local server state/locks (survives
+    /// switching from a remote profile to a managed local profile).
+    local_runtime_dir: Option<std::path::PathBuf>,
     /// Request-scoped runtime configuration (model, budgets, sampling, extra_body).
     /// Updated in place without rebuilding `reqwest::Client`.
     runtime: StdRwLock<SessionRuntimeConfig>,
@@ -383,9 +417,12 @@ impl Endpoint {
     pub fn new(profile: Profile) -> Result<Self> {
         profile.validate()?;
         let transport = TransportConfig::from_profile(&profile)?;
+        let local_server = LocalServerBinding::from_profile(&profile);
         let runtime = SessionRuntimeConfig::from_profile(&profile);
         Ok(Self {
             transport,
+            local_server,
+            local_runtime_dir: None,
             runtime: StdRwLock::new(runtime),
             props: AsyncRwLock::new(None),
             probe_lock: AsyncMutex::new(()),
@@ -395,6 +432,110 @@ impl Endpoint {
             host: StdMutex::new(HostModel::Unmoved),
             state_declined: AtomicBool::new(false),
         })
+    }
+
+    /// Override the runtime directory used for managed local `llama-server`
+    /// locks, state, and logs (used by CLI `--home` and isolated tests).
+    #[must_use]
+    pub fn with_local_runtime_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.local_runtime_dir = Some(dir);
+        self
+    }
+
+    /// Whether this endpoint is backed by a Builder-managed local `llama-server`.
+    #[must_use]
+    pub fn is_managed_local(&self) -> bool {
+        self.local_server.is_some()
+    }
+
+    /// Ensure the managed local `llama-server` daemon is running and bound on
+    /// this endpoint. Returns `Ok(None)` for remote/external endpoints or when
+    /// already bound to a live daemon; returns `Ok(Some(RunningServer))` when
+    /// freshly attached or started.
+    pub async fn ensure_local_ready(&self) -> Result<Option<RunningServer>> {
+        let Some(binding) = &self.local_server else {
+            return Ok(None);
+        };
+        if let Some(live) = binding.live_snapshot()
+            && local_server::process_alive(live.pid)
+        {
+            return Ok(None);
+        }
+        let _guard = binding.start_lock.lock().await;
+        if let Some(live) = binding.live_snapshot()
+            && local_server::process_alive(live.pid)
+        {
+            return Ok(None);
+        }
+        let manager = match &self.local_runtime_dir {
+            Some(dir) => LocalServerManager::new(dir.clone()),
+            None => LocalServerManager::for_default_home()?,
+        };
+        let spec = LaunchSpec::from_profile(
+            &binding.profile,
+            &binding.config,
+            Some(manager.runtime_dir()),
+        )?;
+        let running = manager.ensure_running(&spec).await?;
+        let mut auth_header = HeaderValue::from_str(&format!("Bearer {}", running.api_token))
+            .context("Invalid local server bearer token header")?;
+        auth_header.set_sensitive(true);
+        binding.set_live(Some(LiveLocalTarget {
+            base_url: running.endpoint.clone(),
+            auth_header,
+            pid: running.pid,
+        }));
+        self.invalidate_props().await;
+        Ok(Some(running))
+    }
+
+    fn invalidate_local_live(&self) {
+        if let Some(binding) = &self.local_server {
+            binding.set_live(None);
+        }
+    }
+
+    pub(super) fn effective_base_url_str(&self) -> String {
+        if let Some(live) = self
+            .local_server
+            .as_ref()
+            .and_then(LocalServerBinding::live_snapshot)
+        {
+            return live.base_url;
+        }
+        self.transport.base_url.clone()
+    }
+
+    pub(super) fn effective_endpoint(&self, suffix: &str) -> String {
+        format!(
+            "{}/{}",
+            self.effective_base_url_str().trim_end_matches('/'),
+            suffix
+        )
+    }
+
+    pub(super) fn effective_base_url(&self) -> Result<reqwest::Url> {
+        let base = self.effective_base_url_str();
+        reqwest::Url::parse(base.trim_end_matches('/')).context("Invalid profile base_url")
+    }
+
+    pub(super) fn effective_root_url(&self) -> Result<reqwest::Url> {
+        let base = self.effective_base_url_str();
+        let trimmed = base.trim_end_matches('/');
+        let root = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
+        reqwest::Url::parse(root).context("Invalid profile base_url")
+    }
+
+    pub(super) fn effective_headers(&self) -> HeaderMap {
+        let mut headers = self.transport.headers.clone();
+        if let Some(live) = self
+            .local_server
+            .as_ref()
+            .and_then(LocalServerBinding::live_snapshot)
+        {
+            headers.insert(reqwest::header::AUTHORIZATION, live.auth_header);
+        }
+        headers
     }
 
     /// Snapshot of the current request-scoped runtime configuration.
@@ -412,7 +553,16 @@ impl Endpoint {
     /// Whether `profile` can reuse this endpoint's existing HTTP transport
     /// (`reqwest::Client`, URL, auth, and timeouts) without rebuilding it.
     pub fn can_reuse_transport(&self, profile: &Profile) -> bool {
-        self.transport.is_compatible_with(profile)
+        let same_local = match (&self.local_server, &profile.local_server) {
+            (None, None) => true,
+            (Some(binding), Some(next)) => {
+                binding.config == *next
+                    && binding.profile.model == profile.model
+                    && binding.profile.context_tokens == profile.context_tokens
+            }
+            _ => false,
+        };
+        same_local && self.transport.is_compatible_with(profile)
     }
 
     /// Update request-scoped runtime configuration in place without rebuilding
@@ -450,11 +600,12 @@ impl Endpoint {
         profile.validate()?;
         let next_runtime = SessionRuntimeConfig::from_profile(profile);
         let prev_model = self.runtime().model;
-        let reused = if self.transport.is_compatible_with(profile) {
+        let reused = if self.can_reuse_transport(profile) {
             self.update_runtime(next_runtime);
             true
         } else {
             self.transport = TransportConfig::from_profile(profile)?;
+            self.local_server = LocalServerBinding::from_profile(profile);
             // A different server: nothing is known of the model it serves.
             *self.host.get_mut().expect("endpoint host lock poisoned") = HostModel::Unmoved;
             self.update_runtime(next_runtime);
@@ -503,8 +654,8 @@ impl Endpoint {
     fn request(&self, method: reqwest::Method, suffix: &str) -> reqwest::RequestBuilder {
         self.transport
             .client
-            .request(method, self.transport.endpoint(suffix))
-            .headers(self.transport.headers.clone())
+            .request(method, self.effective_endpoint(suffix))
+            .headers(self.effective_headers())
     }
 
     /// A bounded, read-only embedding request. Never logs response bodies or credentials.
@@ -517,6 +668,7 @@ impl Endpoint {
             !input.is_empty() && input.len() <= 8192,
             "Embedding input must be 1–8192 bytes"
         );
+        self.ensure_local_ready().await?;
         let model = self.runtime().model;
         let response = self
             .request(reqwest::Method::POST, "embeddings")
@@ -524,7 +676,16 @@ impl Endpoint {
             .json(&json!({"model": model, "input": input, "encoding_format": "float"}))
             .send()
             .await
-            .map_err(|e| anyhow::anyhow!("Embedding transport: {}", e.without_url()))?;
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "Embedding transport: {}",
+                    describe_transport_error(
+                        e,
+                        &self.effective_base_url_str(),
+                        self.is_managed_local(),
+                    )
+                )
+            })?;
         ensure!(
             response.status().is_success(),
             "Embedding endpoint returned HTTP {}",
@@ -563,12 +724,25 @@ impl Endpoint {
         runtime: &SessionRuntimeConfig,
         emit: &mut dyn FnMut(Event),
     ) -> std::result::Result<Reply, Failure> {
+        if let Err(error) = self.ensure_local_ready().await {
+            return Err(Failure::permanent(format!("{error:#}")));
+        }
         let response = self
             .request(reqwest::Method::POST, path)
             .json(body)
             .send()
             .await
-            .map_err(|e| Failure::transient(e.without_url().to_string()))?;
+            .map_err(|e| {
+                let reason = describe_transport_error(
+                    e,
+                    &self.effective_base_url_str(),
+                    self.is_managed_local(),
+                );
+                if self.is_managed_local() {
+                    self.invalidate_local_live();
+                }
+                Failure::transient(reason)
+            })?;
         let status = response.status();
         if !status.is_success() {
             let retry_after = response
@@ -786,6 +960,7 @@ impl Endpoint {
                         reason.push_str(". Asking it to carry on from there");
                         options.suppress_thinking = true;
                         options.llama_cpp = options.llama_cpp
+                            || self.is_managed_local()
                             || self.props_for_model(&runtime.model).await.is_some();
                         let mut nudged = messages.to_vec();
                         nudged.push(carry_on(&reply.was, &last_reasoning, can_call_tools));
@@ -880,7 +1055,11 @@ impl Provider for Endpoint {
         &self,
         profile: &Profile,
     ) -> Result<Option<Box<dyn crate::DynProvider + Send + Sync>>> {
-        Ok(Some(Box::new(Endpoint::new(profile.clone())?)))
+        let mut endpoint = Endpoint::new(profile.clone())?;
+        if let Some(dir) = &self.local_runtime_dir {
+            endpoint = endpoint.with_local_runtime_dir(dir.clone());
+        }
+        Ok(Some(Box::new(endpoint)))
     }
 
     async fn gate_status(&self) -> Option<GateStatus> {

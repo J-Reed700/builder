@@ -117,6 +117,17 @@ async fn app(cli: Cli) -> Result<()> {
         Some(Command::Daemon { once, service }) => {
             return daemon(&cli, *once, service.as_ref(), &home, &config_home, &config).await;
         }
+        Some(Command::Local { command }) => {
+            return commands::local::run(
+                command,
+                &cli,
+                &mut config,
+                &mut baseline,
+                &config_home,
+                &home,
+            )
+            .await;
+        }
         _ => {}
     }
     let mut store = Store::open(&home)?;

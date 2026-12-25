@@ -167,6 +167,67 @@ pub enum Command {
         #[arg(long)]
         all: bool,
     },
+    /// Manage Builder's shared local llama-server daemon and local GGUF profiles.
+    Local {
+        #[command(subcommand)]
+        command: LocalCommand,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum LocalCommand {
+    /// Show whether the managed local llama-server daemon is running.
+    Status,
+    /// Start (or reuse) the managed local llama-server daemon for a profile.
+    Start,
+    /// Gracefully stop the managed local llama-server daemon.
+    Stop,
+    /// Print recent lines from the local llama-server log file.
+    Logs {
+        #[arg(long, default_value_t = 50)]
+        lines: usize,
+    },
+    /// Scan standard local model directories for .gguf files and llama-server.
+    Models,
+    /// Configure a profile backed by a managed local llama-server.
+    Setup(LocalSetupArgs),
+}
+
+#[derive(clap::Args)]
+pub struct LocalSetupArgs {
+    /// Path to the .gguf model file.
+    #[arg(long, value_name = "PATH")]
+    pub model: PathBuf,
+    /// Model alias exposed by llama-server (defaults to the .gguf file stem).
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Profile name to create or update in config.toml.
+    #[arg(long, default_value = "local")]
+    pub profile: String,
+    /// Explicit path to the llama-server executable.
+    #[arg(long, value_name = "PATH")]
+    pub binary: Option<PathBuf>,
+    /// Optional multimodal projector .gguf for vision models (--mmproj).
+    #[arg(long, value_name = "PATH")]
+    pub mmproj: Option<PathBuf>,
+    /// Context window passed to --ctx-size (defaults to 32768).
+    #[arg(long)]
+    pub ctx_size: Option<usize>,
+    /// GPU offload layers (-ngl; defaults to 99, 0 for CPU-only).
+    #[arg(long)]
+    pub gpu_layers: Option<i32>,
+    /// Parallel slots (-np; values > 1 enable unified KV).
+    #[arg(long)]
+    pub slots: Option<u16>,
+    /// Quantize KV cache to q8_0 (-ctk q8_0 -ctv q8_0).
+    #[arg(long)]
+    pub kv_quant: bool,
+    /// Fixed loopback port on 127.0.0.1 (omit for an ephemeral free port).
+    #[arg(long)]
+    pub port: Option<u16>,
+    /// Set this profile as default_profile in config.toml.
+    #[arg(long)]
+    pub default: bool,
 }
 
 #[derive(Subcommand)]

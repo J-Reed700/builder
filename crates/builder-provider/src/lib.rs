@@ -4,6 +4,7 @@
 //! format it speaks (Chat Completions, the Responses API, Anthropic Messages
 //! or Gemini) is chosen by the profile's `api` and implemented in `protocol`.
 mod endpoint;
+pub mod local_server;
 mod protocol;
 
 use anyhow::Result;
