@@ -1,7 +1,7 @@
 //! Owns terminal modes and repaints only the bounded composer region.
 use super::{
     buffer::{self, Buffer},
-    layout::{Layout, clip},
+    layout::{Layout, clip, wrap},
 };
 use crate::terminal::ui::{safe, theme};
 use crossterm::{
@@ -51,6 +51,21 @@ impl Screen {
         }
         queue!(out, Clear(ClearType::FromCursorDown))?;
         self.row = 0;
+        out.flush()
+    }
+    /// Leave `lines` in the scrollback where the composer was; the next
+    /// [`Self::draw`] puts it below them.
+    pub(super) fn print_above(&mut self, lines: &[String]) -> io::Result<()> {
+        self.clear()?;
+        let mut out = io::stdout().lock();
+        for line in lines {
+            write!(out, "\r\n")?;
+            // The terminal does not wrap while the composer is up.
+            for row in wrap(&safe(line), self.width.saturating_sub(4) as usize) {
+                write!(out, "  {}\r\n", theme::muted(&row))?;
+            }
+        }
+        write!(out, "\r\n")?;
         out.flush()
     }
     pub(super) fn draw(

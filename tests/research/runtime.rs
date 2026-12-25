@@ -1333,6 +1333,73 @@ async fn a_needs_work_review_can_run_again_after_every_fix() {
     assert!(status.get("review_rounds_left").is_none(), "{status}");
 }
 
+/// Answers every review as adequate and keeps the checks it was shown.
+#[cfg(unix)]
+#[derive(Default)]
+struct Reviewer(std::sync::Mutex<Vec<Value>>);
+#[cfg(unix)]
+impl Provider for Reviewer {
+    async fn complete(
+        &self,
+        messages: &[Message],
+        _: &[Value],
+        _: &mut dyn FnMut(Event),
+    ) -> anyhow::Result<Message> {
+        let shown = messages.last().unwrap().content.as_deref().unwrap();
+        *self.0.lock().unwrap() = serde_json::from_str::<Value>(shown)?["checks"]
+            .as_array()
+            .unwrap()
+            .clone();
+        Ok(Message::text(
+            Role::Assistant,
+            r#"{"verdict":"adequate","reason":"shown"}"#,
+        ))
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_reviewer_sees_whole_outputs_and_both_ends_of_ones_that_do_not_fit() {
+    let mut f = Fixture::new();
+    let settings = PipelineSettings::default();
+    f.run("plan", plan()).await.unwrap();
+    let ids = (0..10).map(|n| format!("check{n}")).collect::<Vec<_>>();
+    for id in &ids {
+        f.run(id, verify("echo FIRST; seq 1 1800; echo LAST"))
+            .await
+            .unwrap();
+    }
+    let reviewer = Reviewer::default();
+    let review = |verification_ids: &[String]| Request::Review {
+        verification_ids: verification_ids.to_vec(),
+    };
+    f.run_with(&reviewer, &settings, "one", review(&ids[..1]))
+        .await
+        .unwrap();
+    let shown = reviewer.0.lock().unwrap()[0]["output"].clone();
+    let shown = shown.as_str().unwrap();
+    assert!(
+        shown.contains("\n900\n") && !shown.contains("left out"),
+        "{shown}"
+    );
+
+    // Ten such outputs do not fit the reviewer's context together.
+    f.run_with(&reviewer, &settings, "all", review(&ids))
+        .await
+        .unwrap();
+    let shown = reviewer.0.lock().unwrap().clone();
+    assert_eq!(shown.len(), 10);
+    for check in shown {
+        let output = check["output"].as_str().unwrap();
+        assert!(output.len() >= 1_500, "{output}");
+        assert!(
+            output.contains("FIRST") && output.contains("LAST"),
+            "{output}"
+        );
+        assert!(output.contains("[middle left out by Builder]"), "{output}");
+    }
+}
+
 #[tokio::test]
 async fn a_plan_takes_every_criterion_the_task_has_and_status_tracks_every_check() {
     let mut f = Fixture::new();

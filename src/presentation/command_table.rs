@@ -150,7 +150,10 @@ pub const COMMANDS: &[Command] = &[
         &[
             opt("name", "Model ID or alias (omit to open picker)"),
             opt("profile/model", "Switch profile and model together"),
-            opt("--no-switch", "Select without pre-warming llama-gate"),
+            opt(
+                "--no-switch",
+                "Select without asking the server to load it first",
+            ),
             opt("--lazy", "Alias for --no-switch"),
             opt("--save", "Save the chosen model to config.toml"),
             opt("reset", "Revert session model to config.toml"),

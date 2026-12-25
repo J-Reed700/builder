@@ -81,6 +81,12 @@ pub enum Input {
 /// Live background callbacks polled by [`Composer::read_interactive`] while
 /// the user is at the prompt.
 pub trait ComposerPoll {
+    /// Finished lines of background work, each given once. The composer prints
+    /// them above the draft: anything else writing to the terminal while it is
+    /// up would land on the text being typed.
+    fn notices(&mut self) -> Vec<String> {
+        Vec::new()
+    }
     fn status_update(&mut self) -> Option<String> {
         None
     }
@@ -96,7 +102,17 @@ pub trait ComposerPoll {
     fn background_foreground(&mut self) -> usize {
         0
     }
+    /// Cancel running background work on Ctrl+C without clearing the user's
+    /// draft. Returns `true` when active work was cancelled.
+    fn cancel_background(&mut self) -> bool {
+        false
+    }
 }
+
+#[cfg(test)]
+struct NoopPoll;
+#[cfg(test)]
+impl ComposerPoll for NoopPoll {}
 
 struct StatusOnlyPoll<F>(F);
 impl<F: FnMut() -> Option<String>> ComposerPoll for StatusOnlyPoll<F> {
@@ -241,7 +257,11 @@ impl Composer {
                 screen.clear()?;
                 return Ok(Input::SubagentCompleted);
             }
-            let mut dirty = false;
+            let notices = poll.notices();
+            let mut dirty = !notices.is_empty();
+            if dirty {
+                screen.print_above(&notices)?;
+            }
             if let Some(updated) = poll.status_update()
                 && updated != current_status
             {
@@ -278,14 +298,14 @@ impl Composer {
             }
             let event = event::read()?;
             let start = Instant::now();
-            let mut outcome = self.handle(event, screen.content_width);
+            let mut outcome = self.handle_with(event, screen.content_width, poll);
             // Drain an input burst within one frame, avoiding a full repaint per
             // keystroke. A bracketed paste is one insertion and one repaint.
             while matches!(outcome, Outcome::Continue)
                 && start.elapsed() < Duration::from_millis(8)
                 && event::poll(Duration::ZERO)?
             {
-                outcome = self.handle(event::read()?, screen.content_width);
+                outcome = self.handle_with(event::read()?, screen.content_width, poll);
             }
             match outcome {
                 Outcome::Clipboard => {
@@ -301,7 +321,7 @@ impl Composer {
                             self.note = "Clipboard is empty or contains no text".into();
                         }
                         Ok(text) => {
-                            self.handle(Event::Paste(text), screen.content_width);
+                            self.handle_with(Event::Paste(text), screen.content_width, poll);
                         }
                         Err(error) => self.note = error.to_string(),
                     }
@@ -511,7 +531,11 @@ impl Composer {
             self.completion = 0;
         }
     }
+    #[cfg(test)]
     fn handle(&mut self, event: Event, width: usize) -> Outcome {
+        self.handle_with(event, width, &mut NoopPoll)
+    }
+    fn handle_with(&mut self, event: Event, width: usize, poll: &mut dyn ComposerPoll) -> Outcome {
         match event {
             Event::Paste(text) => {
                 self.completion = 0;
@@ -563,6 +587,10 @@ impl Composer {
                     KeyCode::Char('j') if ctrl => self.insert("\n"),
                     KeyCode::Char('v') if ctrl => return Outcome::Clipboard,
                     KeyCode::Char('c') if ctrl => {
+                        if poll.cancel_background() {
+                            self.note = "Cancelling compaction…".into();
+                            return Outcome::Continue;
+                        }
                         if self.buffer.is_empty() {
                             return Outcome::Interrupt;
                         }
@@ -784,5 +812,41 @@ mod tests {
         assert!(editor.buffer.is_empty());
         editor.buffer.undo();
         assert_eq!(editor.buffer.content(), "keep me");
+    }
+
+    #[test]
+    fn control_c_cancels_background_work_without_clearing_draft() {
+        struct RunningPoll(bool);
+        impl ComposerPoll for RunningPoll {
+            fn cancel_background(&mut self) -> bool {
+                std::mem::replace(&mut self.0, false)
+            }
+        }
+        let mut editor = Composer::default();
+        editor
+            .buffer
+            .insert("draft while compacting", false)
+            .unwrap();
+        let mut poll = RunningPoll(true);
+        assert!(matches!(
+            editor.handle_with(
+                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                80,
+                &mut poll
+            ),
+            Outcome::Continue
+        ));
+        assert!(!poll.0, "background work was cancelled");
+        assert_eq!(editor.buffer.content(), "draft while compacting");
+        // Once background work is gone, Ctrl+C falls back to clearing the draft.
+        assert!(matches!(
+            editor.handle_with(
+                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                80,
+                &mut poll
+            ),
+            Outcome::Continue
+        ));
+        assert!(editor.buffer.is_empty());
     }
 }

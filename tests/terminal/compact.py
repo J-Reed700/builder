@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 import tempfile
 import threading
+import time
 from smoke import Terminal
 
 
@@ -24,6 +25,9 @@ class Endpoint(http.server.BaseHTTPRequestHandler):
         if summary:
             assert "tools" not in request
             self.__class__.summaries += 1
+            if self.summaries == 4:
+                # The manual /compact: long enough to type a draft meanwhile.
+                time.sleep(1)
             text = "x" * 10000 if self.summaries == 2 else "Source inspection completed. Preserve the user's requested scope and verify current files."
         else:
             self.__class__.normal += 1
@@ -84,8 +88,18 @@ max_output_tokens = 4096
             terminal.expect("Ask Builder", after)
             mark = len(terminal.output)
             terminal.send("/compact\r")
-            after = terminal.expect("Compacted ·", mark)
-            terminal.expect("Ask Builder", after)
+            started = terminal.expect("Compaction started", mark)
+            terminal.expect("Ask Builder", started)
+            terminal.send("draft while compacting")
+            terminal.expect("draft while compacting", started)
+            after = terminal.expect("Compacted ·", started)
+            # The composer alone draws while it is up: a progress bar of its
+            # own would land on the draft, which the finished line leaves whole.
+            assert b"Summarizing" not in terminal.output[started:], "a progress bar drew over the composer"
+            terminal.expect("draft while compacting", after)
+            cleared = len(terminal.output)
+            terminal.send("\x15")
+            terminal.expect("Ask Builder", cleared)
             assert Endpoint.normal == 2, "Manual compaction executed the task"
             mark = len(terminal.output)
             terminal.send("/history archived\r")
@@ -108,7 +122,7 @@ max_output_tokens = 4096
             assert not any("evidence evidence" in (m.get("content") or "") for m in context)
             terminal.send("/exit\r")
             terminal.expect("Saved. Continue with", mark)
-            print("PASS: compaction output-limit and oversized-handoff recovery, default auto-compaction, manual /compact, original history, checkpoint resume, latest instruction retained")
+            print("PASS: compaction output-limit and oversized-handoff recovery, default auto-compaction, manual /compact with a draft kept, original history, checkpoint resume, latest instruction retained")
         finally:
             if terminal is not None:
                 terminal.close()

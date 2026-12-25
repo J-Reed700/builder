@@ -1568,6 +1568,50 @@ async fn an_escalation_chosen_in_plan_mode_is_not_undone_by_the_next_round() {
 }
 
 #[tokio::test]
+async fn a_reviewer_edits_files_itself_without_a_model_switch() {
+    let local = routed_local_profile();
+    let mut router = MacroPhaseRouter::new("local".into(), local.clone(), routed_profiles(&local));
+    let proposal = router.propose_escalation(None).unwrap();
+    let target = proposal.transition().unwrap().target_profile.clone();
+    router.commit(proposal).unwrap();
+    let mut fixture = routed_fixture(
+        target,
+        vec![
+            tool_call_msg("c1", "read_file", read_a()),
+            tool_call_msg(
+                "c2",
+                "edit_file",
+                json!({"path": "a.txt", "old": "alpha", "new": "beta"}),
+            ),
+            tool_call_msg("c3", "list_files", json!({})),
+            answer_msg("fixed one defect, nothing else found"),
+        ],
+    );
+    let events = fixture.run(&mut router).await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(fixture.agent.workspace.root().join("a.txt")).unwrap(),
+        "beta\n"
+    );
+    let state = fixture.state.lock().unwrap();
+    assert!(
+        state
+            .models_seen
+            .iter()
+            .all(|model| model == "claude-sonnet-4-5"),
+        "{:?}",
+        state.models_seen
+    );
+    assert!(state.switch_profile_calls.is_empty());
+    assert!(state.switch_model_calls.is_empty());
+    assert!(router.reviewing());
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::PhaseRouted { .. }))
+    );
+}
+
+#[tokio::test]
 async fn an_explicit_model_in_implement_is_not_reverted_by_routing() {
     let local = routed_local_profile();
     let mut router = MacroPhaseRouter::new("local".into(), local.clone(), routed_profiles(&local));

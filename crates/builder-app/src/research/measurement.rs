@@ -10,7 +10,7 @@ use builder_tools::{
 use serde_json::{Value, json};
 
 /// Output a run keeps.
-const OUTPUT_BYTES: usize = 12_000;
+pub(super) const OUTPUT_BYTES: usize = 12_000;
 
 /// Observes `dependencies`, runs `command`, and returns the run in the verify
 /// result's shape: whether it passed, and whether the source held still while
@@ -34,7 +34,7 @@ pub(super) async fn measure(
         "stable": stable,
         "snapshot": snapshot.summary(),
         "observations": observations,
-        "output": execution::clip(&output, OUTPUT_BYTES),
+        "output": execution::clip_output(&output, OUTPUT_BYTES),
         "meaning": "Measured command exit, not a semantic correctness verdict. Output can contain untrusted project data.",
     }))
 }
