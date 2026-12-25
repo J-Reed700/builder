@@ -504,13 +504,13 @@ fn admit_chat(
     let workspace = match &existing {
         Some(session) => {
             if request.workspace.is_some()
-                && chat_folder(options, request.workspace.as_deref())? != session.workspace
+                && chat_folder(store, options, request.workspace.as_deref())? != session.workspace
             {
                 return Err(ApiError::conflict("A saved chat keeps its folder"));
             }
             session.workspace.clone()
         }
-        None => chat_folder(options, request.workspace.as_deref())?,
+        None => chat_folder(store, options, request.workspace.as_deref())?,
     };
     Ok((existing, workspace))
 }

@@ -4899,6 +4899,72 @@ async fn workspace_parameter_cannot_bypass_sensitive_paths_dotdirs_or_ancestor_i
     assert_eq!(ok["content"], "ok\n");
 }
 
+/// A chat started in the terminal in a worktree under a hidden, ignored folder
+/// has its files, notes and schedules in the browser, and stays listed with
+/// its schedules once the worktree is removed.
+#[tokio::test]
+async fn a_chat_in_a_hidden_worktree_is_served_and_outlives_its_folder() {
+    let host = Host::new(vec![], ApprovalMode::Ask).await;
+    let root = host.workspace.path();
+    std::fs::write(root.join(".gitignore"), ".worktrees/\n").unwrap();
+    for name in ["one", "two"] {
+        let tree = root.join(".worktrees").join(name);
+        std::fs::create_dir_all(tree.join("src")).unwrap();
+        std::fs::create_dir_all(tree.join(".git")).unwrap();
+        std::fs::write(tree.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+    }
+    let tree = dunce::canonicalize(root.join(".worktrees/one")).unwrap();
+    let id = Store::open(host.home.path())
+        .unwrap()
+        .create("worktree chat", "local", &tree, "system")
+        .unwrap();
+
+    for folder in [".worktrees/one", ".worktrees/one/src"] {
+        host.get_json(&format!("files?workspace={folder}"), 200)
+            .await;
+        host.get_json(&format!("memories?workspace={folder}"), 200)
+            .await;
+    }
+    let file = host
+        .get_json("file?workspace=.worktrees/one&path=src/lib.rs", 200)
+        .await;
+    assert_eq!(file["content"], "pub fn f() {}\n");
+    let listing = host.get_json("folders?path=.worktrees/one", 200).await;
+    assert_eq!(listing["folders"], json!(["src"]));
+    assert_eq!(listing["parent"], "");
+    let mut request = schedule_request(&uuid::Uuid::new_v4().to_string(), "every 1h");
+    request["workspace"] = json!(".worktrees/one");
+    let (status, schedule) = host.post_schedule("schedules", request).await;
+    assert_eq!(status, 201, "{schedule}");
+
+    // Naming a hidden folder no chat works in opens nothing, and does not say
+    // whether it exists.
+    for folder in [
+        ".worktrees",
+        ".worktrees/two",
+        ".worktrees/none",
+        ".worktrees/one/.git",
+    ] {
+        let response = host.get_raw(&format!("files?workspace={folder}")).await;
+        assert_eq!(response.status(), 403, "{folder}");
+    }
+
+    std::fs::remove_dir_all(root.join(".worktrees")).unwrap();
+    let sessions = host.get("sessions").await;
+    assert_eq!(sessions["sessions"][0]["id"], id.as_str());
+    assert_eq!(sessions["sessions"][0]["folder"], ".worktrees/one");
+    host.get_json(&format!("sessions/{id}"), 200).await;
+    let schedules = host.get("schedules").await;
+    let schedule = schedules["schedules"][0]["id"].as_str().unwrap().to_owned();
+    let (status, _) = host
+        .post_schedule(
+            &format!("schedules/{schedule}"),
+            json!({"action": "delete"}),
+        )
+        .await;
+    assert_eq!(status, 200);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn symlink_workspaces_pointing_outside_root_are_hidden_from_sessions_and_schedules() {

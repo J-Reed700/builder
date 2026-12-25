@@ -5,7 +5,7 @@
 //! commands use.
 
 use super::auth::problem;
-use super::catalog::{chat_folder, folder_name};
+use super::catalog::{chat_folder, folder_name, lies_within};
 use super::ceiling::{Mutation, admit, admit_schedule};
 use super::error::ApiError;
 use super::{
@@ -104,18 +104,9 @@ fn schedule_body(
     }))
 }
 
-/// Whether `workspace` resolves inside `folder` once symlinks are followed.
-fn workspace_within(workspace: &std::path::Path, folder: &std::path::Path) -> bool {
-    let Ok(canonical_workspace) = dunce::canonicalize(workspace) else {
-        return false;
-    };
-    let canonical_folder = dunce::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
-    canonical_workspace.starts_with(&canonical_folder)
-}
-
 /// Whether `schedule` is one this host exposes: it works inside the host root.
 fn exposed(options: &RemoteOptions, schedule: &Schedule) -> bool {
-    workspace_within(&schedule.definition.workspace, &options.workspace)
+    lies_within(&schedule.definition.workspace, &options.workspace)
 }
 
 /// Run `work` against the store off the async threads.
@@ -138,13 +129,13 @@ async fn blocking(
 async fn list(State(shared): State<Arc<Shared>>, Query(query): Query<ListQuery>) -> Response {
     blocking(shared, move |store, options| {
         let folder = match &query.workspace {
-            Some(_) => chat_folder(options, query.workspace.as_deref())
+            Some(_) => chat_folder(store, options, query.workspace.as_deref())
                 .map_err(|error| bad(&format!("{error:#}")))?,
             None => options.workspace.clone(),
         };
         let mut schedules = Vec::new();
         for schedule in store.schedules()? {
-            if workspace_within(&schedule.definition.workspace, &folder) {
+            if lies_within(&schedule.definition.workspace, &folder) {
                 schedules.push(schedule_body(store, options, &schedule)?);
             }
         }
@@ -169,7 +160,7 @@ async fn create(State(shared): State<Arc<Shared>>, Json(request): Json<CreateReq
         return bad("Prompt must contain 1–65536 bytes").into_response();
     }
     blocking(shared, move |store, options| {
-        let workspace = chat_folder(options, request.workspace.as_deref())
+        let workspace = chat_folder(store, options, request.workspace.as_deref())
             .map_err(|error| bad(&format!("{error:#}")))?;
         let profile = profile_for(options, &workspace, request.profile.as_deref())?;
         let definition = Definition {

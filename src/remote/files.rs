@@ -2,11 +2,12 @@
 //! the files a run is sent with (`attachments`).
 //!
 //! One policy decides all three. A path is visible when none of its
-//! components is a dotfile or directory (which also hides `.git` and
-//! `.builder`), it is not a sensitive path, it is not ignored by the folder's
-//! `.gitignore`, `.ignore` or the user's global excludes, and, once symlinks
-//! are followed, it still lies inside the chat's folder and passes the same
-//! tests. A file is opened by one helper
+//! components inside the chat's folder is a dotfile or directory (which also
+//! hides `.git` and `.builder`), it is not a sensitive path, it is not ignored
+//! by the `.gitignore`, `.ignore` or `.git/info/exclude` of its repository or
+//! by the user's global excludes, and, once symlinks are followed, it still
+//! lies inside the chat's folder and passes the same tests. A file is opened
+//! by one helper
 //! ([`builder_config::files::regular_file::open`]) that never blocks on a pipe or
 //! follows a link, and the opened handle is checked: it is a regular file
 //! with a single hard link, so a name linked to a file elsewhere cannot lead
@@ -122,10 +123,17 @@ impl From<std::io::Error> for FileError {
 /// The folder the policy guards and the places it must never serve.
 pub(super) struct Policy {
     /// The host's top-level exposed workspace (`options.workspace`).
-    /// Sensitive paths, hidden components, and ancestor ignore rules are always
-    /// evaluated relative to `host_root`, even when `root` is a subfolder.
+    /// Sensitive paths are always evaluated relative to `host_root`, even when
+    /// `root` is a subfolder.
     host_root: PathBuf,
+    /// The chat's folder. It may lie in a hidden folder, which
+    /// [`resolve_chat_folder`] admits only for a saved chat.
     root: PathBuf,
+    /// Where ignore rules start: the repository `root` is in, or `host_root`
+    /// when it is in none below it. As in git, a nested repository or worktree
+    /// is not subject to the rules of the one around it, which usually ignores
+    /// it whole.
+    ignore_root: PathBuf,
     /// Builder's own configuration and data directories, which can sit inside
     /// the folder (the data directory holds the remote token).
     excluded: Vec<PathBuf>,
@@ -156,9 +164,17 @@ impl Policy {
                 "Folder resolves outside the host workspace".into(),
             ));
         }
+        let ignore_root = root
+            .ancestors()
+            .take_while(|folder| folder.starts_with(&host_root))
+            // A worktree's `.git` is a file.
+            .find(|folder| std::fs::symlink_metadata(folder.join(".git")).is_ok())
+            .unwrap_or(&host_root)
+            .to_owned();
         Ok(Self {
             host_root,
             root,
+            ignore_root,
             excluded: [&options.config_home, &options.home]
                 .into_iter()
                 .filter_map(|path| dunce::canonicalize(path).ok())
@@ -203,12 +219,12 @@ impl Policy {
                 shown.display()
             ))
         })?;
-        // Check both relative to the chat folder and relative to the host root
-        // so a subfolder cannot split a sensitive pair (e.g. `.aws` + `credentials`)
-        // or bypass dot-directory hiding and ancestor ignore rules.
+        // Sensitive names are checked relative to the host root as well, so a
+        // subfolder cannot split a pair (e.g. `.aws` + `credentials`), and
+        // ignore rules from the repository's root, so it cannot bypass those.
         refuse_hidden(inside)?;
-        refuse_hidden(from_host)?;
-        self.refuse_ignored(from_host, inside)?;
+        refuse_sensitive(from_host)?;
+        self.refuse_ignored(&resolved, inside)?;
         if self
             .excluded
             .iter()
@@ -222,35 +238,39 @@ impl Policy {
         Ok((resolved, inside))
     }
 
-    /// The ignore rules of the folder `directory` (inside the host root), cached.
+    /// The ignore rules of the folder `directory` (inside `ignore_root`), cached.
     fn rules_of(&self, directory: &Path) -> Arc<Gitignore> {
         let mut cache = locked(&self.rules);
         cache
             .entry(directory.to_owned())
             .or_insert_with(|| {
                 let mut builder = GitignoreBuilder::new(directory);
-                for name in [".gitignore", ".ignore", ".git/info/exclude"] {
+                for file in [
+                    directory.join(".gitignore"),
+                    directory.join(".ignore"),
+                    git_exclude(directory),
+                ] {
                     // A file that cannot be read or parsed hides nothing.
-                    let _ = builder.add(directory.join(name));
+                    let _ = builder.add(file);
                 }
                 Arc::new(builder.build().unwrap_or_else(|_| Gitignore::empty()))
             })
             .clone()
     }
 
-    /// Whether the ignore rules hide `from_host`, or one of the folders on the
-    /// way to it starting at `host_root`. The rules of the deepest folder decide
+    /// Whether the ignore rules hide `relative`, or one of the folders on the
+    /// way to it starting at `ignore_root`. The rules of the deepest folder decide
     /// first, as git does, and the user's global excludes come last.
-    fn ignored(&self, from_host: &Path, is_dir: bool) -> bool {
+    fn ignored(&self, relative: &Path, is_dir: bool) -> bool {
         let mut prefix = PathBuf::new();
-        let parts: Vec<_> = from_host.components().collect();
+        let parts: Vec<_> = relative.components().collect();
         for (index, part) in parts.iter().enumerate() {
             prefix.push(part);
             let last = index + 1 == parts.len();
-            let absolute = self.host_root.join(&prefix);
+            let absolute = self.ignore_root.join(&prefix);
             let directory = !last || is_dir;
-            let mut folders = vec![self.host_root.clone()];
-            let mut walked = self.host_root.clone();
+            let mut folders = vec![self.ignore_root.clone()];
+            let mut walked = self.ignore_root.clone();
             for earlier in &parts[..index] {
                 walked.push(earlier);
                 folders.push(walked.clone());
@@ -271,11 +291,12 @@ impl Policy {
         false
     }
 
-    fn refuse_ignored(&self, from_host: &Path, display: &Path) -> Result<(), FileError> {
-        let is_dir = self.host_root.join(from_host).is_dir();
-        if self.ignored(from_host, is_dir) {
+    /// `resolved` lies inside the folder, so inside `ignore_root`.
+    fn refuse_ignored(&self, resolved: &Path, display: &Path) -> Result<(), FileError> {
+        let relative = resolved.strip_prefix(&self.ignore_root).unwrap_or(resolved);
+        if self.ignored(relative, resolved.is_dir()) {
             let shown = if display.as_os_str().is_empty() {
-                show(from_host)
+                show(relative)
             } else {
                 show(display)
             };
@@ -538,20 +559,50 @@ fn remote_hidden(relative: &Path) -> bool {
     })
 }
 
+/// The `info/exclude` file of the repository at `directory`. The `.git` of a
+/// worktree or submodule is a file that names its git directory, and a
+/// worktree's shares the rules of the repository it belongs to (`commondir`).
+fn git_exclude(directory: &Path) -> PathBuf {
+    let git = directory.join(".git");
+    let named = git
+        .is_file()
+        .then(|| std::fs::read_to_string(&git).ok())
+        .flatten()
+        .and_then(|text| Some(directory.join(text.strip_prefix("gitdir:")?.trim())));
+    let shared = match named {
+        Some(own) => match std::fs::read_to_string(own.join("commondir")) {
+            Ok(common) => own.join(common.trim()),
+            Err(_) => own,
+        },
+        None => git,
+    };
+    shared.join("info/exclude")
+}
+
+fn not_served(relative: &Path) -> FileError {
+    FileError::Forbidden(format!(
+        "'{}' is hidden or sensitive and is not served remotely",
+        show(relative)
+    ))
+}
+
+/// Refuse a path with a sensitive name.
+fn refuse_sensitive(relative: &Path) -> Result<(), FileError> {
+    if is_sensitive_path(relative) || remote_hidden(relative) {
+        return Err(not_served(relative));
+    }
+    Ok(())
+}
+
 /// Refuse a path with a dot component or a sensitive name.
 fn refuse_hidden(relative: &Path) -> Result<(), FileError> {
     if relative
         .components()
         .any(|component| component.as_os_str().to_string_lossy().starts_with('.'))
-        || is_sensitive_path(relative)
-        || remote_hidden(relative)
     {
-        return Err(FileError::Forbidden(format!(
-            "'{}' is hidden or sensitive and is not served remotely",
-            show(relative)
-        )));
+        return Err(not_served(relative));
     }
-    Ok(())
+    refuse_sensitive(relative)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -624,15 +675,15 @@ pub(super) async fn load_attachments(
     );
     let result = tokio::task::spawn_blocking(move || -> Result<Attachments, ApiError> {
         let options = &shared.options;
+        let store = Store::open(&options.home)?;
         let folder = match &session {
-            Some(id) => {
-                let store = Store::open(&options.home)?;
-                scoped_session(&store, options, id)?.workspace
-            }
+            Some(id) => scoped_session(&store, options, id)?.workspace,
             None => {
-                resolve_chat_folder(options, workspace.as_deref()).map_err(|error| match error {
-                    FolderError::Invalid(message) => ApiError::bad_request(message),
-                    FolderError::Forbidden(message) => ApiError::forbidden(message),
+                resolve_chat_folder(&store, options, workspace.as_deref()).map_err(|error| {
+                    match error {
+                        FolderError::Invalid(message) => ApiError::bad_request(message),
+                        FolderError::Forbidden(message) => ApiError::forbidden(message),
+                    }
                 })?
             }
         };
@@ -665,11 +716,14 @@ async fn with_policy<T: Send + 'static>(
 ) -> Result<T, ApiError> {
     tokio::task::spawn_blocking(move || {
         let options = &shared.options;
-        let folder =
-            resolve_chat_folder(options, workspace.as_deref()).map_err(|error| match error {
+        let store = Store::open(&options.home)
+            .map_err(|_| FileError::Io("Could not open Builder's data".into()))?;
+        let folder = resolve_chat_folder(&store, options, workspace.as_deref()).map_err(
+            |error| match error {
                 FolderError::Invalid(message) => FileError::Invalid(message),
                 FolderError::Forbidden(message) => FileError::Forbidden(message),
-            })?;
+            },
+        )?;
         work(&Policy::new(options, &folder)?)
     })
     .await
@@ -746,6 +800,7 @@ mod tests {
         let root = dunce::canonicalize(dir).unwrap();
         Policy {
             host_root: root.clone(),
+            ignore_root: root.clone(),
             root,
             excluded: Vec::new(),
             global: Gitignore::empty(),
@@ -864,5 +919,38 @@ mod tests {
 
         let sub_policy = Policy::new(&options, &ws.join("sub")).unwrap();
         assert_eq!(sub_policy.read("ok.txt", 1024).unwrap().text, "visible\n");
+
+        // A worktree has its own rules and the repository's `info/exclude`;
+        // the `.gitignore` around it, which ignores it whole, does not reach in.
+        let tree = ws.join(".worktrees/one");
+        let git = ws.join(".git/worktrees/one");
+        std::fs::create_dir_all(tree.join("src")).unwrap();
+        std::fs::create_dir_all(&git).unwrap();
+        std::fs::write(git.join("commondir"), "../..\n").unwrap();
+        std::fs::write(ws.join(".gitignore"), ".worktrees/\nignored-by-git.txt\n").unwrap();
+        std::fs::write(tree.join(".git"), format!("gitdir: {}\n", git.display())).unwrap();
+        std::fs::write(tree.join(".gitignore"), "own.txt\n").unwrap();
+        for file in [
+            "src/own.txt",
+            "src/ignored-by-exclude.txt",
+            "src/ok.txt",
+            ".env",
+        ] {
+            std::fs::write(tree.join(file), "visible\n").unwrap();
+        }
+        for folder in ["", "src"] {
+            let policy = Policy::new(&options, &tree.join(folder)).unwrap();
+            let inside = if folder.is_empty() { "src/" } else { "" };
+            let read = |name: &str| policy.read(&format!("{inside}{name}"), 1024);
+            assert_eq!(read("ok.txt").unwrap().text, "visible\n");
+            for hidden in ["own.txt", "ignored-by-exclude.txt"] {
+                assert!(matches!(read(hidden), Err(FileError::Forbidden(_))));
+            }
+        }
+        let policy = Policy::new(&options, &tree).unwrap();
+        assert!(matches!(
+            policy.read(".env", 1024),
+            Err(FileError::Forbidden(_))
+        ));
     }
 }
