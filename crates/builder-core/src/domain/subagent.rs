@@ -74,6 +74,7 @@ impl SubagentMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SubagentIsolation {
+    #[serde(rename = "readonly", alias = "read_only")]
     ReadOnly,
     Worktree,
 }
@@ -240,6 +241,22 @@ mod tests {
         assert_eq!(
             SubagentIsolation::parse("other"),
             SubagentIsolation::ReadOnly
+        );
+        assert_eq!(
+            serde_json::to_string(&SubagentIsolation::ReadOnly).unwrap(),
+            format!("\"{}\"", SubagentIsolation::ReadOnly.as_str())
+        );
+        assert_eq!(
+            serde_json::from_str::<SubagentIsolation>("\"readonly\"").unwrap(),
+            SubagentIsolation::ReadOnly
+        );
+        assert_eq!(
+            serde_json::from_str::<SubagentIsolation>("\"read_only\"").unwrap(),
+            SubagentIsolation::ReadOnly
+        );
+        assert_eq!(
+            serde_json::to_string(&SubagentIsolation::Worktree).unwrap(),
+            "\"worktree\""
         );
     }
 }

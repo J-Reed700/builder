@@ -10,6 +10,9 @@ use builder_config::Profile;
 use serde_json::Value;
 use std::time::Duration;
 
+const MODELS_BODY_LIMIT: usize = 8 * 1024 * 1024;
+const MODELS_TIMEOUT: Duration = Duration::from_secs(15);
+
 impl Endpoint {
     /// The endpoint's model list as the server serves it (`GET /models`);
     /// [`merge_model_catalog`] reads both the OpenAI and the Gemini shape. A
@@ -22,14 +25,14 @@ impl Endpoint {
         let sanitize = |e: reqwest::Error| {
             anyhow::anyhow!(describe_transport_error(e, &base_url, managed_local))
         };
-        self.request(reqwest::Method::GET, self.transport.protocol.models_path())
+        let response = self
+            .request(reqwest::Method::GET, self.transport.protocol.models_path())
+            .timeout(MODELS_TIMEOUT)
             .send()
             .await
             .and_then(reqwest::Response::error_for_status)
-            .map_err(sanitize)?
-            .json()
-            .await
-            .map_err(sanitize)
+            .map_err(sanitize)?;
+        Self::read_bounded_json(response, MODELS_BODY_LIMIT).await
     }
 
     /// Fetches `/v1/models` and optional `/gate/status` concurrently and merges
@@ -159,4 +162,44 @@ pub async fn discover_profile_models(profiles: &[(&str, &Profile)]) -> ProfileCa
         catalog.warnings.extend(warning);
     }
     catalog
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    #[tokio::test]
+    async fn models_rejects_oversized_response_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let total = MODELS_BODY_LIMIT + 1024;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let chunk = vec![b' '; 64 * 1024];
+                let mut remaining = total;
+                while remaining > 0 {
+                    let n = remaining.min(chunk.len());
+                    if stream.write_all(&chunk[..n]).is_err() {
+                        break;
+                    }
+                    remaining -= n;
+                }
+            }
+        });
+        let endpoint = Endpoint::new(Profile {
+            base_url: format!("http://{addr}/v1"),
+            ..Profile::default()
+        })
+        .unwrap();
+        let err = endpoint.models().await.unwrap_err();
+        assert!(err.to_string().contains("size limit"), "{err:#}");
+    }
 }

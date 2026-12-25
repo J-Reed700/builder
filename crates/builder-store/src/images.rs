@@ -143,7 +143,7 @@ impl ImageRepository for Store {
             while steps.next()?.is_some() {}
             drop(steps);
             drop(vacuum);
-            self.scrub_wal()?;
+            let _ = self.scrub_wal()?;
         }
         Ok(gone)
     }

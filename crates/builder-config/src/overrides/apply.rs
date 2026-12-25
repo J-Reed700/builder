@@ -8,7 +8,7 @@ use super::{
         parse_env_var_name,
     },
 };
-use crate::{PipelineSettings, ReasoningEffort, Secret};
+use crate::{Api, PipelineSettings, ReasoningEffort, Secret};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 
@@ -92,6 +92,10 @@ impl ProfileOverrides {
                 ensure!(
                     !trimmed.is_empty(),
                     "{key} value cannot be empty (use unset to remove)"
+                );
+                ensure!(
+                    !Api::is_reserved_body_key_anywhere(sub),
+                    "extra_body cannot override '{sub}': a request sets it itself"
                 );
                 let json_val = serde_json::from_str::<Value>(trimmed)
                     .unwrap_or_else(|_| Value::String(trimmed.to_owned()));
@@ -191,7 +195,6 @@ impl ProfileOverrides {
                 } else if let Some(sub) = canonical.strip_prefix("extra_body.") {
                     self.patch.extra_body.remove(sub).is_some()
                 } else if let Some(sub) = canonical.strip_prefix("pipeline.") {
-                    ensure_known_pipeline_key(sub)?;
                     self.patch.pipeline.remove(sub).is_some()
                 } else {
                     find_spec(&canonical).is_some_and(|spec| (spec.reset)(&mut self.patch))
@@ -209,6 +212,10 @@ impl ProfileOverrides {
             }
             OverrideAction::Set(val) => {
                 if let Some(sub) = canonical.strip_prefix("extra_body.") {
+                    ensure!(
+                        !Api::is_reserved_body_key_anywhere(sub),
+                        "extra_body cannot override '{sub}': a request sets it itself"
+                    );
                     let parsed: Value = serde_json::from_str(&val)
                         .with_context(|| format!("Invalid JSON override for extra_body.{sub}"))?;
                     self.patch
@@ -221,10 +228,4 @@ impl ProfileOverrides {
         }
         Ok(())
     }
-}
-
-fn ensure_known_pipeline_key(sub: &str) -> Result<()> {
-    let value = serde_json::to_value(PipelineSettings::default())?;
-    ensure!(value.get(sub).is_some(), "Unknown pipeline setting '{sub}'");
-    Ok(())
 }

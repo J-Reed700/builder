@@ -345,8 +345,8 @@ impl RequestBudget {
     }
 
     pub fn spend(&mut self, image: &ImageRef) {
-        self.images -= 1;
-        self.bytes -= image.bytes;
+        self.images = self.images.saturating_sub(1);
+        self.bytes = self.bytes.saturating_sub(image.bytes);
     }
 }
 
@@ -773,6 +773,15 @@ pub(crate) mod tests {
         assert!(has_image_extension(Path::new("x/A.JPeG")));
         assert!(!has_image_extension(Path::new("x/a.txt")));
         assert!(read_image("a.png", &[], &b"text"[..]).is_err());
+
+        // `spend` saturates instead of underflowing even if called past the budget.
+        let mut budget = RequestBudget::default();
+        budget.spend(&image(MAX_REQUEST_IMAGE_BYTES + 1024));
+        assert!(!budget.fits(&image(1)));
+        for _ in 0..=MAX_REQUEST_IMAGES {
+            budget.spend(&image(1));
+        }
+        assert!(!budget.fits(&image(0)));
     }
 
     #[test]

@@ -578,12 +578,18 @@ pub(super) const DESCRIPTOR: Descriptor = Descriptor {
         max_output_tokens,
     ) {
         Some(effort::Thinking::Budget(budget)) => Ok(format!("thinkingBudget={budget}")),
+        _ if effort::gemini_budget(model, budget, usize::MAX / 2).is_some() => Err(format!(
+            "maxOutputTokens ({max_output_tokens}) leaves no room for a thinking budget"
+        )),
         _ => Err("this model takes no token budget".into()),
     },
 };
 
 fn describe_effort(model: &str, effort: ReasoningEffort, max_output_tokens: usize) -> String {
     match effort::gemini(model, effort, max_output_tokens) {
+        None if effort::gemini(model, effort, usize::MAX / 2).is_some() => format!(
+            "no room: maxOutputTokens ({max_output_tokens}) leaves too little room for a thinking budget plus a reply"
+        ),
         None => format!("no effect: {model} has no thinking control"),
         Some(effort::Thinking::Budget(0)) => "thinkingBudget=0: thinking off".into(),
         Some(effort::Thinking::Budget(budget)) => format!(

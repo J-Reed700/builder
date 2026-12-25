@@ -209,6 +209,20 @@ impl Secret {
             }
         }
     }
+    /// Environment variable names referenced by this secret, in order.
+    pub(crate) fn env_vars(&self) -> Vec<&str> {
+        match self {
+            Self::Environment { env } => vec![env.as_str()],
+            Self::Literal(value) => spans(value)
+                .into_iter()
+                .flatten()
+                .filter_map(|span| match span {
+                    Span::Var(var) => Some(var),
+                    Span::Text(_) => None,
+                })
+                .collect(),
+        }
+    }
     /// Check a literal's `env:` / `${}` syntax without reading the environment.
     pub fn validate(&self) -> Result<()> {
         match self {
@@ -267,10 +281,7 @@ impl Secret {
                     .and_then(|s| s.strip_prefix("secrets."))
             });
         if let Some(env) = env {
-            ensure!(
-                !env.is_empty() && env.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
-                "Invalid credential environment reference"
-            );
+            check_env_var_name(env).context("Invalid credential environment reference")?;
             return Ok(Self::Environment { env: env.into() });
         }
         ensure!(
@@ -383,6 +394,9 @@ mod tests {
             Secret::imported("{env:KEY}".into()).unwrap(),
             Secret::Environment { .. }
         ));
+        // Invalid POSIX env var names are rejected on import too.
+        assert!(Secret::imported("{env:123BAD}".into()).is_err());
+        assert!(Secret::imported("${{ secrets.123BAD }}".into()).is_err());
     }
 
     /// A pasted key is never rejected for its shape, so no real variable name

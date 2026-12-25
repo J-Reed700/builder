@@ -21,6 +21,22 @@ const INDEX_BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 const INDEX_WAL_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
 const INDEX_DIR: &str = "code-index";
 const LEGACY_SHARED_INDEX: &str = "builder-index.sqlite3";
+const MAX_OPEN_INDEXES: usize = 16;
+const WAL_SCRUB_BUSY_TIMEOUT: Duration = Duration::from_millis(50);
+
+/// Attempt a single `PRAGMA wal_checkpoint(TRUNCATE)` with a short bounded
+/// busy timeout so best-effort WAL scrubbing never stalls callers, then restore
+/// `JOURNAL_BUSY_TIMEOUT`. Returns `Ok(true)` when the WAL was fully truncated
+/// (`busy == 0`) and `Ok(false)` when another reader holds a snapshot.
+pub(super) fn checkpoint_truncate(conn: &Connection) -> Result<bool> {
+    let _ = conn.busy_timeout(WAL_SCRUB_BUSY_TIMEOUT);
+    let result = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+        let busy: i64 = row.get(0)?;
+        Ok(busy == 0)
+    });
+    let _ = conn.busy_timeout(JOURNAL_BUSY_TIMEOUT);
+    Ok(result?)
+}
 
 fn private_database_options() -> std::fs::OpenOptions {
     let mut options = File::options();
@@ -137,11 +153,10 @@ impl Store {
 
     /// Fold the WAL into the database and truncate it, so a literal the journal
     /// just overwrote or deleted is not left in the log, which is otherwise only
-    /// recycled by a later checkpoint and never zeroed.
-    pub(super) fn scrub_wal(&self) -> Result<()> {
-        self.conn
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
-        Ok(())
+    /// recycled by a later checkpoint and never zeroed. Returns `Ok(true)` when
+    /// truncated and `Ok(false)` when another reader currently holds a snapshot.
+    pub(super) fn scrub_wal(&self) -> Result<bool> {
+        checkpoint_truncate(&self.conn)
     }
 
     pub(super) fn index_path(&self, scope: &str, extension: &str) -> Result<PathBuf> {
@@ -160,6 +175,11 @@ impl Store {
             .try_borrow_mut()
             .context("Code index connection is already in use")?;
         if !indexes.contains_key(scope) {
+            if indexes.len() >= MAX_OPEN_INDEXES
+                && let Some(evict) = indexes.keys().next().cloned()
+            {
+                indexes.remove(&evict);
+            }
             let path = self.index_path(scope, "sqlite3")?;
             let connection = open_index(&path).context("Derived code index unavailable")?;
             indexes.insert(scope.to_owned(), connection);
@@ -277,5 +297,45 @@ mod tests {
         for (name, bytes) in journal_bytes(home.path()) {
             assert!(!contains(&bytes, LEGACY), "still in {name}");
         }
+    }
+
+    #[test]
+    fn scrub_wal_surfaces_busy_checkpoint_and_indexes_pool_is_bounded() {
+        let home = tempfile::tempdir().unwrap();
+        let mut store = Store::open(home.path()).unwrap();
+        // Open more scopes than MAX_OPEN_INDEXES and confirm eviction caps FD count.
+        for idx in 0..(MAX_OPEN_INDEXES + 5) {
+            let scope = format!("scope-{idx}");
+            let _conn = store.index(&scope).unwrap();
+        }
+        assert!(
+            store.indexes.borrow().len() <= MAX_OPEN_INDEXES,
+            "index pool grew past {MAX_OPEN_INDEXES}: {}",
+            store.indexes.borrow().len()
+        );
+
+        // Hold an active read transaction on a second connection so TRUNCATE reports busy=1.
+        let id = store.create("wal", "local", home.path(), "system").unwrap();
+        let reader = Connection::open(home.path().join("builder.sqlite3")).unwrap();
+        reader.execute_batch("BEGIN;").unwrap();
+        let _: i64 = reader
+            .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
+            .unwrap();
+        // Write a new WAL frame while the reader holds the older snapshot.
+        let _ = store.create("wal-2", "local", home.path(), &id).unwrap();
+        // Busy checkpoint reports `Ok(false)` quickly without failing committed writes.
+        assert!(!store.scrub_wal().unwrap());
+        let base = Profile::default();
+        store
+            .save_session_profile(
+                &id,
+                "local",
+                &base.endpoint_key(),
+                &builder_config::ProfileOverrides::default(),
+            )
+            .unwrap();
+        reader.execute_batch("COMMIT;").unwrap();
+        // Once the reader finishes, scrub_wal truncates and reports `Ok(true)`.
+        assert!(store.scrub_wal().unwrap());
     }
 }

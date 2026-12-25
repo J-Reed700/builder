@@ -343,7 +343,7 @@ fn v11_upgrade_preserves_journal_and_archives_legacy_index_in_place() {
     assert_eq!(
         main.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
             .unwrap(),
-        25
+        26
     );
     assert_eq!(
         main.query_row("SELECT COUNT(*) FROM code_index_state", [], |row| {
@@ -1175,7 +1175,7 @@ fn v17_upgrade_adds_usage_samples_and_keeps_conversations() {
     let version: u32 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 25);
+    assert_eq!(version, 26);
 }
 
 /// What resuming a session does to its record: read the overrides and, when
@@ -1448,7 +1448,7 @@ fn a_version_19_journal_upgrades_with_turn_context_and_schedule_requests() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
             .unwrap(),
-        25
+        26
     );
     db.query_row("SELECT COUNT(*) FROM schedule_requests", [], |r| {
         r.get::<_, u32>(0)
@@ -1809,14 +1809,8 @@ fn resolve_handles_prefix_edge_cases_and_literal_like_metacharacters() {
         .unwrap();
     };
 
-    // 0 sessions: empty prefix and non-empty prefix both report 0 matches.
-    assert!(
-        store
-            .resolve("")
-            .unwrap_err()
-            .to_string()
-            .contains("matched 0")
-    );
+    // Empty prefix is always rejected before querying the sessions table.
+    assert!(store.resolve("").unwrap_err().to_string().contains("empty"));
     assert!(
         store
             .resolve("missing")
@@ -1825,9 +1819,9 @@ fn resolve_handles_prefix_edge_cases_and_literal_like_metacharacters() {
             .contains("matched 0")
     );
 
-    // 1 session: empty prefix, unique prefix, and exact ID all resolve to it.
+    // 1 session: unique prefix and exact ID resolve; empty prefix still refused.
     seed("aaaa-1111", "first");
-    assert_eq!(store.resolve("").unwrap().id, "aaaa-1111");
+    assert!(store.resolve("").unwrap_err().to_string().contains("empty"));
     assert_eq!(store.resolve("aaaa").unwrap().id, "aaaa-1111");
     assert_eq!(store.resolve("aaaa-1111").unwrap().id, "aaaa-1111");
     // Exact BINARY comparison: case mismatch and SQL LIKE wildcards do not match.
@@ -1867,17 +1861,12 @@ fn resolve_handles_prefix_edge_cases_and_literal_like_metacharacters() {
             .contains("matched 0")
     );
 
-    // 2+ sessions: empty prefix and shared prefix are ambiguous; unique prefix
-    // and exact ID still resolve cleanly.
+    // 2+ sessions: shared prefix is bounded by LIMIT 2 and fails as ambiguous;
+    // unique prefix and exact ID still resolve cleanly.
     seed("aaaa-2222", "second");
-    seed("bbbb-3333", "third");
-    assert!(
-        store
-            .resolve("")
-            .unwrap_err()
-            .to_string()
-            .contains("matched 3")
-    );
+    seed("aaaa-3333", "third");
+    seed("bbbb-3333", "fourth");
+    assert!(store.resolve("").unwrap_err().to_string().contains("empty"));
     assert!(
         store
             .resolve("aaaa-")
@@ -1918,4 +1907,178 @@ fn resolve_handles_prefix_edge_cases_and_literal_like_metacharacters() {
             .to_string()
             .contains("matched 0")
     );
+    assert!(store.resolve("").unwrap_err().to_string().contains("empty"));
+}
+
+#[test]
+fn clear_missing_session_and_rewind_overflow_and_checkpoint_active_seq_invariants() {
+    use builder_core::domain::protocol::{Message, Role};
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+
+    // Clearing a non-existent session must return "Session not found", not a SQLite NULL error.
+    let err = store.clear("does-not-exist").unwrap_err();
+    assert_eq!(err.to_string(), "Session not found");
+
+    let session = store
+        .create("invariants", "local", dir.path(), "system")
+        .unwrap();
+    store
+        .append(&session, &Message::text(Role::User, "turn 1"))
+        .unwrap();
+    store
+        .append(&session, &Message::text(Role::Assistant, "ans 1"))
+        .unwrap();
+    store
+        .append(&session, &Message::text(Role::User, "turn 2"))
+        .unwrap();
+    store
+        .append(&session, &Message::text(Role::Assistant, "ans 2"))
+        .unwrap();
+
+    // `usize::MAX` turns must not wrap to `-1` and bypass LIMIT.
+    let overflow_err = store
+        .rewind_turns(&session, usize::MAX, false, false)
+        .unwrap_err();
+    assert!(
+        overflow_err.to_string().contains("only 2 active turn(s)"),
+        "{overflow_err:#}"
+    );
+
+    // Rewind turn 2 so higher seq rows exist with active=0, then checkpoint active history.
+    store.rewind_turns(&session, 1, false, false).unwrap();
+    let expected = store.messages(&session).unwrap();
+    store
+        .checkpoint(
+            &session,
+            &expected,
+            &[Message::text(Role::System, "summary")],
+        )
+        .unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("builder.sqlite3")).unwrap();
+    let max_active: i64 = db
+        .query_row(
+            "SELECT MAX(seq) FROM messages WHERE session_id=?1 AND active=1",
+            [&session],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let through: i64 = db
+        .query_row(
+            "SELECT through_seq FROM context_checkpoints WHERE session_id=?1 AND active=1",
+            [&session],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(through, max_active);
+
+    // Atomic side-effect-free closure closes once and is idempotent on repeat.
+    assert!(
+        store
+            .claim_side_effect_free_tool(&session, "c_read")
+            .unwrap()
+    );
+    assert!(
+        store
+            .close_interrupted_side_effect_free_tool(&session, "c_read")
+            .unwrap()
+    );
+    assert!(
+        !store
+            .close_interrupted_side_effect_free_tool(&session, "c_read")
+            .unwrap()
+    );
+}
+
+#[test]
+fn research_records_limited_skips_null_and_non_research_rows_before_applying_limit() {
+    use builder_core::domain::protocol::{Function, Message, Role, ToolCall};
+    use builder_core::domain::research::ResearchRepository;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    let session = store
+        .create("research", "local", dir.path(), "system")
+        .unwrap();
+    let workspace = dunce::canonicalize(dir.path())
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    let add_research = |store: &mut Store, call_id: &str, args: &str, result: Option<&str>| {
+        let mut assistant = Message::text(Role::Assistant, "");
+        assistant.tool_calls.push(ToolCall {
+            id: call_id.into(),
+            kind: "function".into(),
+            function: Function {
+                name: "research".into(),
+                arguments: args.into(),
+            },
+        });
+        store.append(&session, &assistant).unwrap();
+        store.claim_tool(&session, call_id).unwrap();
+        if let Some(res) = result {
+            store.complete_tool(&session, call_id, res).unwrap();
+        } else {
+            let db = rusqlite::Connection::open(dir.path().join("builder.sqlite3")).unwrap();
+            db.execute(
+                "UPDATE tool_runs SET state='finished', result=NULL WHERE session_id=?1 AND call_id=?2",
+                rusqlite::params![&session, call_id],
+            )
+            .unwrap();
+            store
+                .append(&session, &Message::tool(call_id, String::new()))
+                .unwrap();
+        }
+    };
+
+    let valid_args = r#"{"request":{"operation":"plan","criteria":["ok"]}}"#;
+    let valid_res = r#"{"builder_research":1,"ok":true}"#;
+    add_research(&mut store, "c_valid_1", valid_args, Some(valid_res));
+    add_research(&mut store, "c_valid_2", valid_args, Some(valid_res));
+    // Newer rows: one NULL result and two non-research error payloads that filter out in Rust.
+    add_research(&mut store, "c_null", valid_args, None);
+    add_research(&mut store, "c_skip_1", valid_args, Some("plain error"));
+    add_research(&mut store, "c_skip_2", valid_args, Some("another error"));
+
+    let records = store.research_records_limited(&workspace, 2).unwrap();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].call_id, "c_valid_2");
+    assert_eq!(records[1].call_id, "c_valid_1");
+}
+
+#[test]
+fn schema_v25_upgrades_to_v26_with_missing_indexes() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(Store::open(dir.path()).unwrap());
+    let db = rusqlite::Connection::open(dir.path().join("builder.sqlite3")).unwrap();
+    db.execute_batch(
+        "DROP INDEX IF EXISTS context_checkpoints_session_id;
+         DROP INDEX IF EXISTS attempts_session_status;
+         DROP INDEX IF EXISTS schedule_runs_status_occurrence;
+         PRAGMA user_version=25;",
+    )
+    .unwrap();
+    drop(db);
+
+    drop(Store::open(dir.path()).unwrap());
+    let db = rusqlite::Connection::open(dir.path().join("builder.sqlite3")).unwrap();
+    let version: u32 = db
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 26);
+    for idx in [
+        "context_checkpoints_session_id",
+        "attempts_session_status",
+        "schedule_runs_status_occurrence",
+    ] {
+        let present: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1)",
+                [idx],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(present, "index {idx} missing after v26 migration");
+    }
 }

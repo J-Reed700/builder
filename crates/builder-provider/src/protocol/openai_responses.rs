@@ -382,11 +382,16 @@ pub(super) fn parse(
         ..Parts::default()
     };
     match value.get("status").and_then(Value::as_str) {
+        Some("completed") => {}
         Some("incomplete") => parts.incomplete = Some(incomplete(value)),
-        Some("failed" | "cancelled") => {
-            return Err(Failure::permanent("The response did not complete"));
+        Some("in_progress" | "queued") | None => {
+            return Err(Failure::transient("The response did not finish"));
         }
-        _ => {}
+        Some(other) => {
+            return Err(Failure::permanent(format!(
+                "The response did not complete (status: {other})"
+            )));
+        }
     }
     for (index, item) in value["output"].as_array().into_iter().flatten().enumerate() {
         let out_idx = index as u64;
@@ -435,8 +440,10 @@ struct StreamState {
     parts: Parts,
     /// Output index of each item id, for events that name only the id.
     index_of: HashMap<String, u64>,
-    /// Items whose text arrived in deltas, so their `.done` repeats nothing.
+    /// Items/parts whose text arrived in deltas, so their `.done` repeats nothing.
     streamed: HashSet<String>,
+    /// Output indices of reasoning items whose readable text was already emitted.
+    streamed_reasoning: HashSet<u64>,
     preparing_tools: bool,
 }
 
@@ -454,7 +461,10 @@ impl StreamState {
     }
 
     fn key(event: &Value) -> String {
-        format!("{}:{}", event["item_id"], event["output_index"])
+        format!(
+            "{}:{}:{}:{}",
+            event["item_id"], event["output_index"], event["content_index"], event["summary_index"]
+        )
     }
 
     fn call(&mut self, index: u64, emit: &mut dyn FnMut(Event)) -> &mut ToolCall {
@@ -539,7 +549,7 @@ impl StreamState {
                     _ => {}
                 }
             }
-            Some("response.output_text.delta") => {
+            Some("response.output_text.delta" | "response.refusal.delta") => {
                 if let Some(delta) = value["delta"].as_str().filter(|d| !d.is_empty()) {
                     self.streamed.insert(Self::key(&value));
                     if let Ok(index) = self.index(&value) {
@@ -554,7 +564,21 @@ impl StreamState {
                 }
             }
             Some("response.output_text.done") => {
-                if let Some(text) = value["text"].as_str()
+                if let Some(text) = value["text"].as_str().filter(|t| !t.is_empty())
+                    && !self.streamed.contains(&Self::key(&value))
+                {
+                    if let Ok(index) = self.index(&value) {
+                        self.parts.messages.entry(index).or_default().push_str(text);
+                    }
+                    self.parts.content.push_str(text);
+                    emit(Event::Delta(text.to_owned()));
+                }
+            }
+            Some("response.refusal.done") => {
+                if let Some(text) = value["refusal"]
+                    .as_str()
+                    .or_else(|| value["text"].as_str())
+                    .filter(|t| !t.is_empty())
                     && !self.streamed.contains(&Self::key(&value))
                 {
                     if let Ok(index) = self.index(&value) {
@@ -567,6 +591,9 @@ impl StreamState {
             Some("response.reasoning_summary_text.delta" | "response.reasoning_text.delta") => {
                 if let Some(delta) = value["delta"].as_str().filter(|d| !d.is_empty()) {
                     self.streamed.insert(Self::key(&value));
+                    if let Ok(index) = self.index(&value) {
+                        self.streamed_reasoning.insert(index);
+                    }
                     self.reasoning(delta, emit);
                 }
             }
@@ -574,6 +601,9 @@ impl StreamState {
                 if let Some(text) = value["text"].as_str().filter(|t| !t.is_empty())
                     && !self.streamed.contains(&Self::key(&value))
                 {
+                    if let Ok(index) = self.index(&value) {
+                        self.streamed_reasoning.insert(index);
+                    }
                     self.reasoning(text, emit);
                 }
             }
@@ -597,6 +627,17 @@ impl StreamState {
                             .max()
                             .map_or(0, |max_idx| max_idx.saturating_add(1));
                         let index = self.index(&value).unwrap_or(fallback);
+                        if !self.streamed_reasoning.contains(&index) {
+                            let text = reasoning_text(item);
+                            if !text.is_empty() {
+                                self.streamed_reasoning.insert(index);
+                                self.reasoning(&text, emit);
+                            }
+                        }
+                        if !self.parts.thinking {
+                            self.parts.thinking = true;
+                            emit(Event::Activity(Activity::Thinking));
+                        }
                         self.parts.items.insert(index, item.clone());
                     }
                     Some("function_call") => {
@@ -1302,5 +1343,88 @@ mod tests {
         assert_eq!(seq2[0]["type"], "reasoning");
         assert_eq!(seq2[1]["type"], "message");
         assert_eq!(seq2[1]["text"], "Unindexed hello.");
+    }
+
+    #[test]
+    fn parse_rejects_missing_in_progress_and_queued_statuses() {
+        for payload in [
+            json!({"output": [{"type": "message", "content": [{"type": "output_text", "text": "partial"}]}]}),
+            json!({"status": "in_progress", "output": []}),
+            json!({"status": "queued", "output": []}),
+        ] {
+            let failure = parse(&payload, &mut |_| {}).unwrap_err();
+            assert!(failure.retry, "expected transient failure for {payload}");
+        }
+    }
+
+    #[test]
+    fn stream_handles_refusals_multi_content_indices_and_done_only_reasoning() {
+        // Refusal deltas and done fallback.
+        let (reply, _) = stream_events(&[
+            json!({"type": "response.refusal.delta", "output_index": 0, "item_id": "m1", "content_index": 0, "delta": "Cannot "}),
+            json!({"type": "response.refusal.delta", "output_index": 0, "item_id": "m1", "content_index": 0, "delta": "comply."}),
+            json!({"type": "response.refusal.done", "output_index": 0, "item_id": "m1", "content_index": 0, "refusal": "Cannot comply."}),
+            json!({"type": "response.completed", "response": {}}),
+        ]);
+        assert_eq!(
+            reply.unwrap().message.content.as_deref(),
+            Some("Cannot comply.")
+        );
+
+        let (done_only_refusal, _) = stream_events(&[
+            json!({"type": "response.refusal.done", "output_index": 0, "item_id": "m2", "content_index": 0, "refusal": "Declined."}),
+            json!({"type": "response.completed", "response": {}}),
+        ]);
+        assert_eq!(
+            done_only_refusal.unwrap().message.content.as_deref(),
+            Some("Declined.")
+        );
+
+        // Two distinct content_index parts on the same item must not collide in dedup.
+        let (multi_part, _) = stream_events(&[
+            json!({"type": "response.output_text.delta", "output_index": 0, "item_id": "m3", "content_index": 0, "delta": "Part1 "}),
+            json!({"type": "response.output_text.done", "output_index": 0, "item_id": "m3", "content_index": 0, "text": "Part1 "}),
+            json!({"type": "response.output_text.done", "output_index": 0, "item_id": "m3", "content_index": 1, "text": "Part2"}),
+            json!({"type": "response.completed", "response": {}}),
+        ]);
+        assert_eq!(
+            multi_part.unwrap().message.content.as_deref(),
+            Some("Part1 Part2")
+        );
+
+        // Done-only reasoning extracts summary text and marks thinking = true.
+        let (done_reasoning, events) = stream_events(&[
+            json!({"type": "response.output_item.done", "output_index": 0, "item": {
+                "type": "reasoning",
+                "id": "rs_done",
+                "encrypted_content": "ENC",
+                "summary": [{"type": "summary_text", "text": "Analyzed carefully."}]
+            }}),
+            json!({"type": "response.output_text.done", "output_index": 1, "item_id": "m4", "content_index": 0, "text": "Answer."}),
+            json!({"type": "response.completed", "response": {}}),
+        ]);
+        let reply = done_reasoning.unwrap();
+        assert_eq!(
+            reply.message.reasoning.as_deref(),
+            Some("Analyzed carefully.")
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::Reasoning(text) if text == "Analyzed carefully."))
+        );
+
+        // Done-only reasoning with no visible answer classifies as reasoning-only (unusable), not empty.
+        let (reasoning_only, _) = stream_events(&[
+            json!({"type": "response.output_item.done", "output_index": 0, "item": {
+                "type": "reasoning",
+                "id": "rs_only",
+                "encrypted_content": "ENC",
+                "summary": [{"type": "summary_text", "text": "Still thinking"}]
+            }}),
+            json!({"type": "response.completed", "response": {}}),
+        ]);
+        let failure = reasoning_only.unwrap_err();
+        assert!(failure.unusable.is_some(), "{failure:?}");
     }
 }

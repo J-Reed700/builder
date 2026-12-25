@@ -333,11 +333,13 @@ fn convert_opencode(mut config: OpenCode) -> Result<Imported> {
             if let Some(retries) = provider.options.max_retries {
                 profile.max_attempts = retries.checked_add(1).context("maxRetries is too large")?;
             }
-            let name = format!("{provider_id}/{model_id}");
+            let sanitize = |raw: &str| raw.replace('/', "-");
+            let name = format!("{}-{}", sanitize(&provider_id), sanitize(&model_id));
             if profiles.insert(name, profile).is_some() {
                 bail!("Duplicate OpenCode model identifier");
             }
         }
     }
-    finish(profiles, config.model, notes)
+    let preferred = config.model.map(|model| model.replace('/', "-"));
+    finish(profiles, preferred, notes)
 }

@@ -355,10 +355,17 @@ impl Stack {
         );
         // The flags describe the endpoint they were typed for: on it they all
         // apply, anywhere else only the portable ones.
-        let (flags, dropped) = typed.applied_on(&stack.endpoint_id(), &self.endpoint_id())?;
+        let (mut flags, dropped) = typed.applied_on(&stack.endpoint_id(), &self.endpoint_id())?;
         let mut session = keep_session.cloned().unwrap_or_default();
-        if let Some(model) = model.filter(|model| *model != stack.base().model) {
-            session.set_model(model)?;
+        if let Some(model) = model {
+            // An explicit model selection supersedes any same-endpoint CLI
+            // `--model` flag as well as any earlier session model override.
+            let _ = flags.reset_key("model");
+            if model == stack.base().model {
+                let _ = session.reset_key("model");
+            } else {
+                session.set_model(model)?;
+            }
         }
         let resolved = stack.resolve(session, &flags)?;
         Ok(Switched {
@@ -436,8 +443,23 @@ impl Stack {
         let derive = || {
             let (name, profile) = target.resolve(&self.name, running, &user.profiles)?;
             if name == self.name {
-                user.check_run(&name, &profile)?;
-                Ok(profile)
+                // Resolve through this stack so `base` -> `models."<model>"` ->
+                // `project` -> `session` -> `cli` preserves layer precedence
+                // without CLI `--model` overriding the utility model, and check
+                // against `self.config` (including project rules).
+                let (mut flags, _) = inputs
+                    .flags
+                    .applied_on(&self.endpoint_id(), &self.endpoint_id())?;
+                let _ = flags.reset_key("model");
+                let mut session = inputs.overrides.clone();
+                if profile.model == self.base.model {
+                    let _ = session.reset_key("model");
+                } else {
+                    session.set_model(&profile.model)?;
+                }
+                let derived = self.resolve(session, &flags)?.profile;
+                self.config.check_run(&name, &derived)?;
+                Ok(derived)
             } else {
                 self.target_profile(user, &name, &profile.model, false, inputs)
             }

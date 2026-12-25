@@ -153,6 +153,24 @@ impl Profile {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.validate_effective()?;
+        for (model, settings) in &self.models {
+            ensure!(
+                !model.trim().is_empty(),
+                "A per-model settings key cannot be empty"
+            );
+            settings.validate(model, self.api)?;
+            self.effective_for_model(model)
+                .validate_budget()
+                .with_context(|| format!("models.\"{model}\""))?;
+        }
+        Ok(())
+    }
+
+    /// Validate this profile's effective runtime settings without re-validating
+    /// unrelated sibling entries in [`Profile::models`]. Stored profiles in
+    /// `config.toml` still go through [`Profile::validate`].
+    pub fn validate_effective(&self) -> Result<()> {
         self.pipeline.validate()?;
         self.routing.validate()?;
         validate_base_url(&self.base_url)?;
@@ -224,16 +242,6 @@ impl Profile {
         }
         for (index, target) in self.fallback.iter().enumerate() {
             target.validate(&format!("fallback[{index}]"))?;
-        }
-        for (model, settings) in &self.models {
-            ensure!(
-                !model.trim().is_empty(),
-                "A per-model settings key cannot be empty"
-            );
-            settings.validate(model, self.api)?;
-            self.effective_for_model(model)
-                .validate_budget()
-                .with_context(|| format!("models.\"{model}\""))?;
         }
         Ok(())
     }

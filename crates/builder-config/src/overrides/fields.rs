@@ -3,7 +3,10 @@
 //! parsers the table uses.
 
 use super::{FieldPatch, OverrideAction, ProfilePatch};
-use crate::{Api, Profile, ReasoningEffort, ReasoningHistory, RoleTarget, validate_header_name};
+use crate::{
+    Api, PipelineSettings, Profile, ReasoningEffort, ReasoningHistory, RoleTarget,
+    validate_header_name,
+};
 use anyhow::{Context, Result, bail, ensure};
 use std::str::FromStr;
 
@@ -317,6 +320,9 @@ pub(super) const FIELD_SPECS: &[FieldSpec] = &[
         group: Group::Routing,
         parse_into: |patch, raw| {
             let val = parse_int::<u8>("routing.max_review_cycles", raw)?;
+            validate_field("routing.max_review_cycles", |p| {
+                p.routing.max_review_cycles = val;
+            })?;
             patch.routing_max_review_cycles = Some(val);
             Ok(OverrideAction::Set(val.to_string()))
         },
@@ -434,19 +440,22 @@ pub(super) fn canonicalize_key(raw: &str) -> Result<String> {
                 !sub.chars().any(char::is_whitespace) && !sub.bytes().any(|b| b < 32 || b == 127),
                 "Invalid extra_body key '{sub}'"
             );
-            ensure!(
-                !Api::is_reserved_body_key_anywhere(sub),
-                "extra_body cannot override '{sub}': a request sets it itself"
-            );
             Ok(format!("extra_body.{sub}"))
         }
         "pipeline" => {
             let sub = sub_raw.trim().to_ascii_lowercase().replace('-', "_");
             ensure!(!sub.is_empty(), "pipeline setting key cannot be empty");
+            ensure_known_pipeline_key(&sub)?;
             Ok(format!("pipeline.{sub}"))
         }
         _ => bail!("Unknown setting key '{trimmed}'"),
     }
+}
+
+fn ensure_known_pipeline_key(sub: &str) -> Result<()> {
+    let value = serde_json::to_value(PipelineSettings::default())?;
+    ensure!(value.get(sub).is_some(), "Unknown pipeline setting '{sub}'");
+    Ok(())
 }
 
 fn validate_field(key: &str, apply: impl FnOnce(&mut Profile)) -> Result<()> {

@@ -897,8 +897,13 @@ pub(crate) fn gemini(model: &str, effort: ReasoningEffort, max_output: usize) ->
             can_disable,
         } => {
             if effort == ReasoningEffort::None {
-                // Off where the model allows it, else as little as it allows.
-                return Some(Thinking::Budget(if can_disable { 0 } else { min }));
+                // Off where the model allows it, else as little as it allows —
+                // unless `max_output` leaves no room for even the minimum budget.
+                if can_disable {
+                    return Some(Thinking::Budget(0));
+                }
+                return (max_output.saturating_sub(OUTPUT_RESERVE) >= min)
+                    .then_some(Thinking::Budget(min));
             }
             let wanted = match effort {
                 ReasoningEffort::None | ReasoningEffort::Minimal => 1024,
@@ -907,11 +912,11 @@ pub(crate) fn gemini(model: &str, effort: ReasoningEffort, max_output: usize) ->
                 ReasoningEffort::High => 24576,
                 ReasoningEffort::Xhigh | ReasoningEffort::Max => 32768,
             };
-            Some(Thinking::Budget(
-                wanted
-                    .min(max_output.saturating_sub(OUTPUT_RESERVE))
-                    .clamp(min, max),
-            ))
+            let available = max_output.saturating_sub(OUTPUT_RESERVE);
+            if available < min {
+                return None;
+            }
+            Some(Thinking::Budget(wanted.min(available).clamp(min, max)))
         }
     }
 }
@@ -920,11 +925,13 @@ pub(crate) fn gemini(model: &str, effort: ReasoningEffort, max_output: usize) ->
 /// the model's valid range and kept `OUTPUT_RESERVE` below `max_output`.
 pub(crate) fn gemini_budget(model: &str, wanted: usize, max_output: usize) -> Option<Thinking> {
     match family(model) {
-        Family::Budget { min, max, .. } => Some(Thinking::Budget(
-            wanted
-                .min(max_output.saturating_sub(OUTPUT_RESERVE))
-                .clamp(min, max),
-        )),
+        Family::Budget { min, max, .. } => {
+            let available = max_output.saturating_sub(OUTPUT_RESERVE);
+            if available < min {
+                return None;
+            }
+            Some(Thinking::Budget(wanted.min(available).clamp(min, max)))
+        }
         Family::None | Family::Level { .. } => None,
     }
 }
@@ -1531,6 +1538,38 @@ mod tests {
             Some(Thinking::Budget(128))
         );
         assert_eq!(gemini_budget("gemini-3-pro-preview", 3072, 16384), None);
+
+        // When max_output - OUTPUT_RESERVE < model minimum, omit thinkingBudget
+        // instead of clamping upward into the output reserve.
+        assert_eq!(gemini("gemini-2.5-pro", High, 1151), None);
+        assert_eq!(
+            gemini("gemini-2.5-pro", High, 1152),
+            Some(Thinking::Budget(128))
+        );
+        assert_eq!(gemini_budget("gemini-2.5-pro", 4096, 1151), None);
+        assert_eq!(
+            gemini_budget("gemini-2.5-pro", 4096, 1152),
+            Some(Thinking::Budget(128))
+        );
+        assert_eq!(gemini("gemini-2.5-flash-lite", High, 1535), None);
+        assert_eq!(
+            gemini("gemini-2.5-flash-lite", High, 1536),
+            Some(Thinking::Budget(512))
+        );
+        assert_eq!(gemini_budget("gemini-2.5-flash-lite", 2048, 1535), None);
+        // `ReasoningEffort::None` on a model that cannot disable thinking (`!can_disable`)
+        // also omits `thinkingBudget` when `max_output` leaves no room for the minimum.
+        assert_eq!(gemini("gemini-2.5-pro", Off, 100), None);
+        assert_eq!(gemini("gemini-2.5-pro", Off, 1151), None);
+        assert_eq!(
+            gemini("gemini-2.5-pro", Off, 1152),
+            Some(Thinking::Budget(128))
+        );
+        // Models that can disable thinking still send 0 even for small `max_output`.
+        assert_eq!(
+            gemini("gemini-2.5-flash", Off, 100),
+            Some(Thinking::Budget(0))
+        );
     }
 
     /// `/effort` and the notes say what the encoders do with a budget.

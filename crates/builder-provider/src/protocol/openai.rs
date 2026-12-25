@@ -86,6 +86,7 @@ pub(super) fn encode(
             .expect("a message serializes as an object");
         object.remove("reasoning");
         object.remove("images");
+        object.remove("provider_state");
         if message.role == Role::User && !message.images.is_empty() {
             // Text, then the pictures as data URLs: the form llama.cpp,
             // Ollama and vLLM accept on their OpenAI-compatible endpoints.
@@ -489,6 +490,9 @@ pub(super) fn parse(
     value: &Value,
     emit: &mut dyn FnMut(Event),
 ) -> std::result::Result<Reply, Failure> {
+    if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
+        return Err(in_stream_error("Endpoint", error));
+    }
     // Reported even when the reply is then rejected: the agent sizes the retry
     // of a response cut off at the output limit from this prompt size.
     let usage = parse_usage_and_timings(value);
@@ -1592,5 +1596,43 @@ mod tests {
             body["messages"][1].get("reasoning_content").is_none(),
             "scheduled prompt starts a new turn and must strip prior reasoning"
         );
+    }
+
+    #[test]
+    fn encode_strips_foreign_provider_state_and_parse_checks_error_bodies() {
+        use builder_core::domain::protocol::ProviderState;
+        let runtime = SessionRuntimeConfig::from(&Profile::default());
+        let mut assistant = Message::text(Role::Assistant, "ok");
+        assistant.provider_state = Some(ProviderState {
+            api: Api::Anthropic,
+            model: Some("claude-sonnet-4-5".into()),
+            endpoint: Some("anthropic https://api.anthropic.com/v1".into()),
+            data: json!({"blocks": [{"type": "thinking", "signature": "sig"}]}),
+        });
+        let body = encode(
+            &runtime,
+            &[Message::text(Role::User, "hi"), assistant],
+            &[],
+            &effort_options(false),
+        )
+        .unwrap()
+        .body;
+        assert!(
+            body["messages"][1].get("provider_state").is_none(),
+            "provider_state must never leak on the OpenAI Chat Completions wire"
+        );
+
+        let transient = parse(
+            &json!({"error": {"code": 503, "message": "upstream overloaded"}}),
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(transient.retry, "{transient:?}");
+        let permanent = parse(
+            &json!({"error": {"type": "invalid_request_error", "message": "bad model"}}),
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(!permanent.retry, "{permanent:?}");
     }
 }

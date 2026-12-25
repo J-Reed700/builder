@@ -552,8 +552,9 @@ pub(crate) fn in_stream_error(source: &str, error: &Value) -> Failure {
     let detail: String = text("message")
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
-        .take(200)
         .collect();
+    let detail = crate::endpoint::failure::scrub_error_secrets(detail.trim());
+    let detail: String = detail.chars().take(200).collect();
     let detail = detail.trim();
     let reason = if detail.is_empty() {
         format!("{source} returned an in-stream {label}")
@@ -925,5 +926,27 @@ mod tests {
         // Non-object JSON and truly broken JSON stay rejected.
         assert!(repair_json_arguments("[1, 2,]").is_none());
         assert!(repair_json_arguments("{\"path\": \"unterminated").is_none());
+    }
+
+    #[test]
+    fn in_stream_error_scrubs_echoed_credentials() {
+        let failure = in_stream_error(
+            "Endpoint",
+            &json!({
+                "type": "invalid_api_key",
+                "message": "Rejected Bearer my-secret-999 and sk-ant-api03-secretvalue123"
+            }),
+        );
+        assert!(
+            !failure.reason.contains("my-secret-999"),
+            "{}",
+            failure.reason
+        );
+        assert!(
+            !failure.reason.contains("secretvalue123"),
+            "{}",
+            failure.reason
+        );
+        assert!(failure.reason.contains("[redacted]"), "{}", failure.reason);
     }
 }

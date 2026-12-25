@@ -100,6 +100,9 @@ pub fn describe_profile_setting(profile: &Profile, key: &str) -> Option<String> 
         });
     }
     if let Some(sub) = canonical.strip_prefix("extra_body.") {
+        if profile.api.check_body_key(sub).is_err() && !profile.extra_body.contains_key(sub) {
+            return None;
+        }
         return Some(match profile.extra_body.get(sub) {
             Some(v) => serde_json::to_string(v).unwrap_or_else(|_| "set".into()),
             None => "unset".into(),

@@ -945,3 +945,88 @@ fn an_invalid_project_file_names_the_file_and_quotes_at_most_the_bad_value() {
     assert!(error.contains("sk-BADVALUE"), "{error}");
     assert!(!error.contains("LINE-TWO-TEXT"), "{error}");
 }
+
+#[test]
+fn switched_to_clears_stale_model_override_and_cli_model_does_not_override_targets() {
+    let mut config = user();
+    config.memory.extraction_profile = Some("local".into());
+    let stack = Stack::open(&config, &[], Some("local")).unwrap();
+
+    // Switching back to base.model with keep_session must clear stale session.patch.model.
+    let mut session = ProfileOverrides::default();
+    session.set_model("other-model").unwrap();
+    let switched = stack
+        .switched_to(
+            &config,
+            "local",
+            Some("local-model"),
+            &TypedFlags::default(),
+            Some(&session),
+        )
+        .unwrap();
+    assert_eq!(switched.resolved.profile.model, "local-model");
+    assert_eq!(switched.resolved.overrides.get("model"), None);
+
+    // Same-endpoint CLI `--model` must not override explicit target_profile or extraction_target.
+    let mut cli = ProfileOverrides::default();
+    cli.set_model("cli-model").unwrap();
+    let inputs = SessionInputs {
+        overrides: session,
+        flags: TypedFlags::for_stack(cli, &stack),
+    };
+    let target = stack
+        .target_profile(&config, "local", "small-model", true, &inputs)
+        .unwrap();
+    assert_eq!(target.model, "small-model");
+
+    let extraction = stack
+        .extraction_target(&config, &inputs)
+        .unwrap()
+        .expect("extraction target");
+    assert_eq!(extraction.model, "local-model");
+}
+
+#[test]
+fn utility_target_on_same_profile_preserves_layer_precedence_and_checks_stack_config() {
+    let mut config = user();
+    config.profiles.get_mut("local").unwrap().models.insert(
+        "tiny".into(),
+        ModelSettings {
+            completion: crate::CompletionOptions {
+                temperature: Some(0.1),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    config.profiles.get_mut("local").unwrap().routing.small = Some(RoleTarget {
+        profile: None,
+        model: Some("tiny".into()),
+    });
+    let stack = Stack::open(
+        &config,
+        &[file(".builder.toml", "[pipeline]\nsubagents = false")],
+        Some("local"),
+    )
+    .unwrap();
+
+    let mut session = ProfileOverrides::default();
+    session.parse_and_apply("temperature=0.8").unwrap();
+    let mut cli = ProfileOverrides::default();
+    cli.set_model("cli-model").unwrap();
+    let inputs = SessionInputs {
+        overrides: session.clone(),
+        flags: TypedFlags::for_stack(cli.clone(), &stack),
+    };
+    let running = stack.resolve(session, &cli).unwrap().profile;
+
+    let small = stack
+        .utility_target(&config, &running, &inputs)
+        .unwrap()
+        .expect("utility target");
+    assert_eq!(small.model, "tiny");
+    // Session override (0.8) must beat the per-model preset (0.1), and project
+    // pipeline settings must still apply.
+    assert_eq!(small.completion.temperature, Some(0.8));
+    assert!(!small.pipeline.subagents);
+}

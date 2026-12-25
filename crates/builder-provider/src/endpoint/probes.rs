@@ -3,17 +3,52 @@
 //! model-keyed cache that keeps transient answers out.
 
 use super::Endpoint;
+use crate::endpoint::failure::retryable_status;
 use crate::endpoint::gate::{
     GateStatus, GateSwitchResult, SwitchTransport, is_model_mismatch, parse_gate_status,
     switch_model,
 };
 use anyhow::Result;
+use futures_util::StreamExt;
 use serde_json::Value;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 pub(super) const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const PROBE_BODY_LIMIT: usize = 1024 * 1024;
+
+/// Public hosted cloud API domains that never expose llama.cpp `/props` or
+/// `llama-gate` `/gate/status` extensions. Skipping automatic capability probes
+/// keeps secret `Authorization` and custom headers strictly on documented API
+/// routes while still allowing localhost, LAN, and custom self-hosted gateways.
+const KNOWN_CLOUD_VENDOR_DOMAINS: &[&str] = &[
+    "openai.com",
+    "anthropic.com",
+    "googleapis.com",
+    "openrouter.ai",
+    "x.ai",
+    "deepseek.com",
+    "groq.com",
+    "mistral.ai",
+    "together.xyz",
+    "fireworks.ai",
+    "perplexity.ai",
+    "cohere.com",
+    "cerebras.ai",
+];
+
+pub(super) fn is_known_cloud_vendor_url(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    KNOWN_CLOUD_VENDOR_DOMAINS.iter().any(|domain| {
+        host == *domain
+            || host
+                .strip_suffix(domain)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    })
+}
 
 /// What one `/props` / `/gate/status` probe learned about a server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +86,7 @@ impl Endpoint {
     /// Drop any cached `/props` + `/gate/status` capability snapshot so the next
     /// probe queries the server fresh.
     pub async fn invalidate_props(&self) {
+        self.probe_generation.fetch_add(1, Ordering::AcqRel);
         *self.props.write().await = None;
     }
 
@@ -70,13 +106,24 @@ impl Endpoint {
                 Err(_) => return HttpProbe::Transient,
             };
             if !response.status().is_success() {
-                return if matches!(response.status().as_u16(), 408 | 429 | 502 | 503 | 504) {
+                return if retryable_status(response.status().as_u16()) {
                     HttpProbe::Transient
                 } else {
                     HttpProbe::Unsupported
                 };
             }
-            match Self::read_bounded_json(response, PROBE_BODY_LIMIT).await {
+            let mut bytes = Vec::new();
+            let mut stream = response.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                let Ok(chunk) = chunk else {
+                    return HttpProbe::Transient;
+                };
+                if bytes.len().saturating_add(chunk.len()) > PROBE_BODY_LIMIT {
+                    return HttpProbe::Unsupported;
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            match serde_json::from_slice(&bytes) {
                 Ok(value) => HttpProbe::Ok(value),
                 Err(_) => HttpProbe::Unsupported,
             }
@@ -95,6 +142,9 @@ impl Endpoint {
         let Ok(root) = self.effective_root_url() else {
             return HttpProbe::Unsupported;
         };
+        if is_known_cloud_vendor_url(&root) {
+            return HttpProbe::Unsupported;
+        }
         let Ok(url) = Self::append_segments(root, &["gate", "status"]) else {
             return HttpProbe::Unsupported;
         };
@@ -129,7 +179,11 @@ impl Endpoint {
         if !self.transport.protocol.has_server_extensions() || self.is_managed_local() {
             return Ok(None);
         }
-        let url = Self::append_segments(self.effective_root_url()?, &["gate", "switch"])?;
+        let root = self.effective_root_url()?;
+        if is_known_cloud_vendor_url(&root) {
+            return Ok(None);
+        }
+        let url = Self::append_segments(root, &["gate", "switch"])?;
         let runtime = self.runtime();
         let headers = self.effective_headers();
         let transport = SwitchTransport {
@@ -155,6 +209,9 @@ impl Endpoint {
         let Ok(root) = self.effective_root_url() else {
             return HttpProbe::Unsupported;
         };
+        if is_known_cloud_vendor_url(&root) {
+            return HttpProbe::Unsupported;
+        }
         let Ok(mut url) = Self::append_segments(root, &["props"]) else {
             return HttpProbe::Unsupported;
         };
@@ -204,7 +261,8 @@ impl Endpoint {
                 }
                 let (props_slots, props_context) = match raw_props {
                     HttpProbe::Ok((slots, context)) => (Some(slots), context),
-                    HttpProbe::Unsupported | HttpProbe::Transient => (None, None),
+                    HttpProbe::Unsupported => (None, None),
+                    HttpProbe::Transient => return ProbeOutcome::Transient,
                 };
                 let context = match (props_context, gate.per_slot_context) {
                     (Some(p), Some(g)) => Some(p.min(g)),
@@ -251,15 +309,19 @@ impl Endpoint {
         if self.ensure_local_ready().await.is_err() {
             return None;
         }
+        let generation = self.probe_generation.load(Ordering::Acquire);
         let outcome = tokio::time::timeout(PROBE_TIMEOUT, self.discover_props(model))
             .await
             .unwrap_or(ProbeOutcome::Transient);
         match outcome {
             ProbeOutcome::Resolved(props) => {
-                *self.props.write().await = Some(CachedProps {
-                    model: model.to_owned(),
-                    props,
-                });
+                let mut guard = self.props.write().await;
+                if self.probe_generation.load(Ordering::Acquire) == generation {
+                    *guard = Some(CachedProps {
+                        model: model.to_owned(),
+                        props,
+                    });
+                }
                 props
             }
             ProbeOutcome::Transient => None,
@@ -269,5 +331,152 @@ impl Endpoint {
     pub(super) async fn props(&self) -> Option<ServerProps> {
         let model = self.runtime().model;
         self.props_for_model(&model).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use builder_config::Profile;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering as AtomicOrdering},
+    };
+
+    #[test]
+    fn cloud_vendor_probe_guard_blocks_public_vendors_and_allows_local_and_custom_hosts() {
+        for blocked in [
+            "https://api.openai.com/v1",
+            "https://api.anthropic.com/v1",
+            "https://generativelanguage.googleapis.com/v1beta",
+            "https://openrouter.ai/api/v1",
+            "https://api.x.ai/v1",
+            "https://api.deepseek.com/v1",
+            "https://api.groq.com/openai/v1",
+            "https://api.mistral.ai/v1",
+        ] {
+            let url = reqwest::Url::parse(blocked).unwrap();
+            assert!(is_known_cloud_vendor_url(&url), "should skip {blocked}");
+        }
+        for allowed in [
+            "http://127.0.0.1:8080/v1",
+            "http://localhost:11434/v1",
+            "https://llama.vaulltt.org/v1",
+            "https://my-openai.internal.example/v1",
+        ] {
+            let url = reqwest::Url::parse(allowed).unwrap();
+            assert!(!is_known_cloud_vendor_url(&url), "should allow {allowed}");
+        }
+    }
+
+    #[tokio::test]
+    async fn transient_props_500_beside_gate_ok_is_not_cached() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let props_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = props_hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(8) {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.split_whitespace().nth(1).unwrap_or("/");
+                let (status, body) = if path.starts_with("/gate/status") {
+                    (
+                        "200 OK",
+                        r#"{"active_model":"m1","total_slots":2,"per_slot_context":32768}"#,
+                    )
+                } else if path.starts_with("/props") {
+                    let hit = hits_clone.fetch_add(1, AtomicOrdering::SeqCst);
+                    if hit == 0 {
+                        ("500 Internal Server Error", r#"{"error":"busy"}"#)
+                    } else {
+                        (
+                            "200 OK",
+                            r#"{"total_slots":2,"default_generation_settings":{"n_ctx":16384}}"#,
+                        )
+                    }
+                } else {
+                    ("404 Not Found", "{}")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let endpoint = Endpoint::new(Profile {
+            base_url: format!("http://{addr}/v1"),
+            model: "m1".into(),
+            ..Profile::default()
+        })
+        .unwrap();
+
+        // First probe sees /props 500 -> transient, must NOT cache partial result.
+        assert_eq!(endpoint.props_for_model("m1").await, None);
+        assert!(endpoint.props.read().await.is_none());
+
+        // Second probe succeeds and merges min(16384, 32768) = 16384.
+        let props = endpoint.props_for_model("m1").await.unwrap();
+        assert_eq!(props.context, Some(16384));
+        assert_eq!(props.slots, Some(2));
+        assert_eq!(props_hits.load(AtomicOrdering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn invalidate_props_generation_prevents_stale_write_after_invalidation() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let started_tx = Arc::new(std::sync::Mutex::new(Some(started_tx)));
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(4) {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.split_whitespace().nth(1).unwrap_or("/");
+                if path.starts_with("/props") {
+                    if let Some(tx) = started_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                        let _ = release_rx.recv();
+                    }
+                    let body = r#"{"total_slots":4,"default_generation_settings":{"n_ctx":8192}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    );
+                }
+            }
+        });
+
+        let endpoint = Arc::new(
+            Endpoint::new(Profile {
+                base_url: format!("http://{addr}/v1"),
+                model: "m1".into(),
+                ..Profile::default()
+            })
+            .unwrap(),
+        );
+        let probe_ep = endpoint.clone();
+        let probe_task = tokio::spawn(async move { probe_ep.props_for_model("m1").await });
+        started_rx.await.unwrap();
+        endpoint.invalidate_props().await;
+        let _ = release_tx.send(());
+        let _ = probe_task.await.unwrap();
+        // Because invalidate_props bumped generation while the probe was in flight,
+        // the stale probe result must NOT be stored in the cache.
+        assert!(endpoint.props.read().await.is_none());
     }
 }

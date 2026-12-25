@@ -5,7 +5,15 @@ use builder_core::domain::{
     memory::{Memory, MemoryKind, MemoryRepository, RevisionConflict, TaskState, validate_vector},
     protocol::{Message, ToolCall},
 };
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
+
+fn event_active_on(conn: &Connection, session: &str, seq: i64) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM messages WHERE session_id=?1 AND seq=?2 AND active=1)",
+        params![session, seq],
+        |r| r.get(0),
+    )?)
+}
 
 pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS memories (
@@ -162,11 +170,7 @@ impl MemoryRepository for Store {
     }
 
     fn memory_event_active(&self, session: &str, seq: i64) -> Result<bool> {
-        Ok(self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM messages WHERE session_id=?1 AND seq=?2 AND active=1)",
-            params![session, seq],
-            |r| r.get(0),
-        )?)
+        event_active_on(&self.conn, session, seq)
     }
 
     fn memory_latest_seq(&self, session: &str) -> Result<i64> {
@@ -197,24 +201,24 @@ impl MemoryRepository for Store {
             "Memory key/text exceeds limits or is empty"
         );
         ensure!(
-            (scope == "@user"
-                && memory.kind == MemoryKind::Preference
-                && memory.origin_session.is_empty())
-                || self.memory_event_active(&memory.origin_session, memory.origin_seq)?,
-            "Memory origin is missing or rewound"
-        );
-        ensure!(
             (scope == "@user") == (memory.kind == MemoryKind::Preference),
             "Preference scope mismatch"
         );
         ensure!(expected < 1000, "Memory revision limit reached");
+        let tx = self.journal_transaction()?;
+        ensure!(
+            (scope == "@user"
+                && memory.kind == MemoryKind::Preference
+                && memory.origin_session.is_empty())
+                || event_active_on(&tx, &memory.origin_session, memory.origin_seq)?,
+            "Memory origin is missing or rewound"
+        );
         for evidence in &memory.evidence {
             ensure!(
-                self.memory_event_active(&evidence.session, evidence.seq)?,
+                event_active_on(&tx, &evidence.session, evidence.seq)?,
                 "Memory evidence is missing or rewound"
             );
         }
-        let tx = self.journal_transaction()?;
         let existing: Option<(i64, bool)> = tx
             .query_row(
                 "SELECT revision,forgotten FROM memories WHERE scope=?1 AND key=?2",
@@ -332,11 +336,16 @@ impl MemoryRepository for Store {
                 && state.questions.iter().all(|q| q.len() <= 400),
             "Task state exceeds bounds"
         );
+        let tx = self.journal_transaction()?;
         ensure!(
-            self.memory_event_active(session, state.source_seq)?,
+            event_active_on(&tx, session, state.source_seq)?,
             "Task origin no longer active"
         );
-        self.conn.execute("INSERT INTO memory_tasks VALUES(?1,?2,?3) ON CONFLICT(session) DO UPDATE SET through_seq=excluded.through_seq,body=excluded.body",params![session,state.source_seq,serde_json::to_string(state)?])?;
+        tx.execute(
+            "INSERT INTO memory_tasks VALUES(?1,?2,?3) ON CONFLICT(session) DO UPDATE SET through_seq=excluded.through_seq,body=excluded.body",
+            params![session, state.source_seq, serde_json::to_string(state)?],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 

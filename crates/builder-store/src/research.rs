@@ -28,52 +28,78 @@ impl ResearchRepository for Store {
     }
 
     fn research_records_limited(&self, workspace: &str, limit: usize) -> Result<Vec<Record>> {
-        let mut stmt = self.conn.prepare("SELECT m.seq,m.session_id,t.call_id,c.value,t.result
+        let target = limit.clamp(1, 256);
+        let batch_size = target.saturating_mul(2).clamp(32, 256);
+        let mut stmt = self.conn.prepare(
+            "SELECT m.seq,m.session_id,t.call_id,c.value,t.result
             FROM messages a JOIN sessions s ON s.id=a.session_id,
             json_each(a.body,'$.tool_calls') c
             JOIN tool_runs t ON t.session_id=a.session_id AND t.call_id=json_extract(c.value,'$.id')
             JOIN messages m ON m.session_id=t.session_id AND json_extract(m.body,'$.tool_call_id')=t.call_id
-            WHERE s.workspace=?1 AND a.active=1 AND m.active=1 AND t.state='finished' AND json_extract(a.body,'$.role')='assistant' AND json_extract(m.body,'$.role')='tool'
-            AND json_extract(c.value,'$.function.name')='research'
-            ORDER BY m.seq DESC LIMIT ?2")?;
-        let rows = stmt.query_map(params![workspace, limit.clamp(1, 256)], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-            ))
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (seq, session, call_id, call, result) = row?;
-            let call: builder_core::domain::protocol::ToolCall = serde_json::from_str(&call)?;
-            let args: serde_json::Value = serde_json::from_str(&call.function.arguments)?;
-            if let Ok(request) = serde_json::from_value::<Request>(args["request"].clone()) {
-                let decoded = serde_json::from_str::<serde_json::Value>(&result).ok();
-                let value = if let Some(value) = decoded.filter(|v| v["builder_research"] == 1) {
-                    Some(value)
-                } else if let Request::Verify {
-                    criterion, command, ..
-                } = &request
-                {
-                    Some(
-                        serde_json::json!({"builder_research":1,"criterion":criterion,"command":command,"passed":false,"error":result.chars().take(2000).collect::<String>()}),
-                    )
-                } else {
-                    None
+            WHERE s.workspace=?1 AND a.active=1 AND m.active=1 AND t.state='finished'
+              AND t.result IS NOT NULL
+              AND json_extract(a.body,'$.role')='assistant' AND json_extract(m.body,'$.role')='tool'
+              AND json_extract(c.value,'$.function.name')='research'
+              AND m.seq<?2
+            ORDER BY m.seq DESC LIMIT ?3",
+        )?;
+        let mut out = Vec::with_capacity(target);
+        let mut before = i64::MAX;
+        while out.len() < target {
+            let rows = stmt
+                .query_map(params![workspace, before, batch_size], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let fetched = rows.len();
+            let Some(last_seq) = rows.last().map(|row| row.0) else {
+                break;
+            };
+            for (seq, session, call_id, call, result) in rows {
+                let Some(result) = result else {
+                    continue;
                 };
-                if let Some(result) = value {
-                    out.push(Record {
-                        seq,
-                        session,
-                        call_id,
-                        request,
-                        result,
-                    });
+                let call: builder_core::domain::protocol::ToolCall = serde_json::from_str(&call)?;
+                let args: serde_json::Value = serde_json::from_str(&call.function.arguments)?;
+                if let Ok(request) = serde_json::from_value::<Request>(args["request"].clone()) {
+                    let decoded = serde_json::from_str::<serde_json::Value>(&result).ok();
+                    let value = if let Some(value) = decoded.filter(|v| v["builder_research"] == 1)
+                    {
+                        Some(value)
+                    } else if let Request::Verify {
+                        criterion, command, ..
+                    } = &request
+                    {
+                        Some(
+                            serde_json::json!({"builder_research":1,"criterion":criterion,"command":command,"passed":false,"error":result.chars().take(2000).collect::<String>()}),
+                        )
+                    } else {
+                        None
+                    };
+                    if let Some(result) = value {
+                        out.push(Record {
+                            seq,
+                            session,
+                            call_id,
+                            request,
+                            result,
+                        });
+                        if out.len() == target {
+                            break;
+                        }
+                    }
                 }
             }
+            if fetched < batch_size || last_seq == i64::MIN {
+                break;
+            }
+            before = last_seq;
         }
         Ok(out)
     }
