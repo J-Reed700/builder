@@ -426,10 +426,29 @@ fn is_api_key_token(token: &str) -> bool {
         .any(|(prefix, min_len)| lower.starts_with(prefix) && token.len() >= *min_len)
 }
 
+/// Whether `word`, found where a credential would be, is an ordinary word or a
+/// `realm="..."` parameter of the scheme.
 fn is_auth_stop_word(word: &str) -> bool {
+    let word = word.split_once('=').map_or(word, |(name, _)| name);
     matches!(
         word.to_ascii_lowercase().as_str(),
         "token"
+            | "tokens"
+            | "realm"
+            | "error"
+            | "scope"
+            | "scopes"
+            | "headers"
+            | "credential"
+            | "not"
+            | "are"
+            | "in"
+            | "or"
+            | "and"
+            | "for"
+            | "with"
+            | "must"
+            | "cannot"
             | "auth"
             | "authentication"
             | "authorization"
@@ -492,7 +511,35 @@ fn scrub_inline_secret(core: &str) -> String {
     core.to_owned()
 }
 
-/// Scrub echoed `Bearer`/`Basic` tokens and API-key-like secrets from provider
+/// `core` split where the value of a header `is_header` names begins, when it
+/// names one with its `:` or `=`: `x-api-key":"abc` is `x-api-key":"` and `abc`,
+/// and the value is empty when it is the next word.
+fn header_value(core: &str, is_header: fn(&str) -> bool) -> Option<(&str, &str)> {
+    let quotes = ['"', '\''];
+    core.match_indices([':', '=']).find_map(|(at, _)| {
+        let name = core[..at]
+            .trim_end_matches(quotes)
+            .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+            .next()?;
+        let value = core[at + 1..].trim_start_matches(quotes);
+        is_header(name).then(|| core.split_at(core.len() - value.len()))
+    })
+}
+
+fn is_auth_header(name: &str) -> bool {
+    ["authorization", "proxy-authorization"]
+        .iter()
+        .any(|header| name.eq_ignore_ascii_case(header))
+}
+
+/// A header whose whole value is a key, with no scheme before it.
+fn is_key_header(name: &str) -> bool {
+    ["x-api-key", "api-key", "x-goog-api-key"]
+        .iter()
+        .any(|header| name.eq_ignore_ascii_case(header))
+}
+
+/// Scrub echoed `Bearer`/`Basic` tokens, key headers and API-key-like secrets from provider
 /// error strings before they reach logs, transcripts, or remote clients.
 pub(crate) fn scrub_error_secrets(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -522,31 +569,41 @@ pub(crate) fn scrub_error_secrets(text: &str) -> String {
             out.push_str(trail);
             continue;
         }
-        if core.eq_ignore_ascii_case("bearer") {
-            out.push_str(word);
-            let next_core = rest
-                .split_whitespace()
-                .next()
-                .map(|w| split_token_punctuation(w).1);
-            redact_next =
-                next_core.is_some_and(|next| !next.is_empty() && !is_auth_stop_word(next));
+        let next_core = rest
+            .split_whitespace()
+            .next()
+            .map_or("", |w| split_token_punctuation(w).1);
+        let next_is_secret = !next_core.is_empty() && !is_auth_stop_word(next_core);
+        if let Some((head, value)) = header_value(core, is_key_header) {
+            out.push_str(lead);
+            out.push_str(head);
+            if value.is_empty() || is_auth_stop_word(value) {
+                out.push_str(value);
+                redact_next = value.is_empty() && next_is_secret;
+            } else {
+                out.push_str("[redacted]");
+            }
+            out.push_str(trail);
             prev_auth_header = false;
             continue;
         }
-        if core.eq_ignore_ascii_case("basic") {
+        // `Authorization:Bearer` and `"authorization":"Bearer` name the header
+        // and the scheme in one word.
+        let (header, scheme) = header_value(core, is_auth_header).unwrap_or(("", core));
+        let after_auth_header = prev_auth_header || !header.is_empty();
+        if scheme.eq_ignore_ascii_case("bearer") {
             out.push_str(word);
-            let next_core = rest
-                .split_whitespace()
-                .next()
-                .map(|w| split_token_punctuation(w).1);
-            redact_next =
-                next_core.is_some_and(|next| looks_like_basic_credential(next, prev_auth_header));
+            redact_next = next_is_secret;
             prev_auth_header = false;
             continue;
         }
-        let core_trimmed = core.trim_end_matches(':');
-        prev_auth_header = core_trimmed.eq_ignore_ascii_case("authorization")
-            || core_trimmed.eq_ignore_ascii_case("proxy-authorization");
+        if scheme.eq_ignore_ascii_case("basic") {
+            out.push_str(word);
+            redact_next = looks_like_basic_credential(next_core, after_auth_header);
+            prev_auth_header = false;
+            continue;
+        }
+        prev_auth_header = is_auth_header(core) || (!header.is_empty() && scheme.is_empty());
         out.push_str(lead);
         out.push_str(&scrub_inline_secret(core));
         out.push_str(trail);
@@ -748,9 +805,29 @@ mod tests {
         assert!(!detail.contains("AIzaSy"), "{detail}");
         assert!(detail.contains("key=[redacted]"), "{detail}");
 
+        // Written without a space, as JSON, or in a header that holds only a key.
+        for echoed in [
+            "Authorization:Bearer hunter2secret",
+            r#"sent {"authorization":"Bearer hunter2secret","accept":"*/*"}"#,
+            r#"sent {"authorization": "Bearer hunter2secret"}"#,
+            "Proxy-Authorization:Basic hunter2secret",
+            "x-api-key: hunter2secret",
+            "x-api-key:hunter2secret==",
+            r#"sent {"X-Api-Key":"hunter2secret"}"#,
+            r#"sent {"api-key": "hunter2secret"}"#,
+        ] {
+            let scrubbed = scrub_error_secrets(echoed);
+            assert!(!scrubbed.contains("hunter2"), "{echoed}: {scrubbed}");
+            assert!(scrubbed.contains("[redacted]"), "{echoed}: {scrubbed}");
+        }
+
         // Benign wording and cloud region names without secrets are preserved.
         for benign in [
             "Missing Bearer token in Authorization header",
+            "Bearer tokens are not accepted here",
+            "Expected a Bearer realm=\"api\" challenge",
+            "x-api-key: header required",
+            "invalid x-api-key",
             "Basic tier limit exceeded",
             "Basic plan does not support tool calls",
             "Capacity exhausted in asia-southeast1-a (asia-northeast1.googleapis.com)",
