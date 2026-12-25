@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 /// Answers `/props` and chat like `llama-server`. It is still loading while a
 /// file `loading` is next to it, and holds its answers while `hold` is.
 const SERVER: &str = r#"#!/usr/bin/env python3
-import http.server, json, os, sys, time
+import http.server, json, os, socket, sys, time
+# Python looks the host's name up before it listens, for half a minute on some Macs.
+socket.getfqdn = lambda host="": host
 here = os.path.dirname(os.path.abspath(sys.argv[0]))
 args = sys.argv[1:]
 value = lambda flag: args[args.index(flag) + 1]

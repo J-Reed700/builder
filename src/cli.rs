@@ -221,7 +221,7 @@ pub struct LocalSetupArgs {
     /// Keep f16 KV cache instead of default q8_0 quantization.
     #[arg(long)]
     pub no_kv_quant: bool,
-    /// Fixed loopback port on 127.0.0.1 (omit for an ephemeral free port).
+    /// Fixed loopback port on 127.0.0.1 (omit it and Builder picks a free one).
     #[arg(long)]
     pub port: Option<u16>,
     /// Set this profile as default_profile in config.toml.

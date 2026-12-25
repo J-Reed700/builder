@@ -126,7 +126,7 @@ pub(crate) fn kill_now(pid: u32) {
 fn ended_within(pid: u32, wait: Duration) -> bool {
     let deadline = Instant::now() + wait;
     loop {
-        if !process_alive(pid) || is_zombie(pid) {
+        if has_ended(pid) {
             return true;
         }
         if Instant::now() >= deadline {
@@ -134,6 +134,11 @@ fn ended_within(pid: u32, wait: Duration) -> bool {
         }
         std::thread::sleep(Duration::from_millis(40));
     }
+}
+
+/// Whether `pid` runs no more, collected or not.
+pub(crate) fn has_ended(pid: u32) -> bool {
+    !process_alive(pid) || is_zombie(pid)
 }
 
 /// Whether `pid` has ended and only waits for the Builder that started it to

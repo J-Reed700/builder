@@ -89,7 +89,7 @@ pub struct LocalServerConfig {
     /// resolves `BUILDER_LLAMA_SERVER`, `PATH`, and standard install locations.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub binary: Option<PathBuf>,
-    /// Fixed loopback port on `127.0.0.1`, or `None` to bind a free ephemeral port.
+    /// Fixed loopback port on `127.0.0.1`, or `None` to let Builder pick a free one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
     /// Context size passed to `--ctx-size`. Falls back to the profile's
@@ -160,7 +160,7 @@ impl LocalServerConfig {
         self.gpu_layers.unwrap_or(DEFAULT_LOCAL_GPU_LAYERS)
     }
 
-    /// Stable endpoint identity across restarts, independent of ephemeral ports.
+    /// Stable endpoint identity across restarts, independent of the port picked.
     #[must_use]
     pub fn endpoint_identity(&self) -> String {
         let model = self.model_path.to_string_lossy();
@@ -183,7 +183,7 @@ impl LocalServerConfig {
         if let Some(port) = self.port {
             ensure!(
                 port > 0,
-                "local_server.port must be between 1 and 65535 (omit it for an ephemeral port)"
+                "local_server.port must be between 1 and 65535 (omit it and Builder picks a free one)"
             );
         }
         if let Some(ctx) = self.ctx_size {

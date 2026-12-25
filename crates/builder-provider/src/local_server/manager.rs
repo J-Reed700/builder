@@ -11,7 +11,7 @@ use super::state::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use builder_config::MAX_STARTUP_TIMEOUT_SECS;
-use rand::RngCore;
+use rand::{Rng, RngCore};
 use serde_json::Value;
 use std::fmt;
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -32,6 +32,10 @@ const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(120);
 const UNANSWERED_GRACE: Duration = Duration::from_secs(8);
 const STOP_GRACE_PERIOD: Duration = Duration::from_secs(5);
 const STARTUP_ERROR_LOG_LINES: usize = 25;
+/// Where Builder picks the server's port when the profile names none: below the
+/// ports a system hands out by itself (from 32768 on Linux, 49152 elsewhere),
+/// so no other program is given it before the server listens.
+const PICKED_PORTS: std::ops::Range<u16> = 20_000..32_768;
 
 static DEFAULT_RUNTIME_DIR: OnceLock<PathBuf> = OnceLock::new();
 
@@ -345,7 +349,7 @@ impl LocalServerManager {
                 ensure_port_free(fixed)?;
                 fixed
             }
-            None => allocate_ephemeral_port()?,
+            None => pick_port()?,
         };
         let api_token = generate_api_token();
         let endpoint = format!("http://127.0.0.1:{port}/v1");
@@ -530,10 +534,7 @@ fn is_running_state(state: &DaemonState) -> bool {
 /// to another program is not, and is never signalled. Where the system cannot
 /// tell, whoever answers on the server's port does.
 fn is_running(pid: u32, port: u16, binary: &Path) -> bool {
-    process_alive(pid)
-        && is_our_server(pid, port, binary).unwrap_or_else(|| {
-            TcpStream::connect_timeout(&loopback(port), Duration::from_millis(500)).is_ok()
-        })
+    process_alive(pid) && is_our_server(pid, port, binary).unwrap_or_else(|| port_answers(port))
 }
 
 async fn stop_server(state: &DaemonState) -> Result<()> {
@@ -558,13 +559,17 @@ fn loopback(port: u16) -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], port))
 }
 
-/// Refuse a configured port that another program has. Binding alone does not
-/// show it everywhere: a program listening on every address leaves the
-/// loopback address free to bind on macOS.
+/// Whether a program answers on `port`. Binding does not show it everywhere: a
+/// program listening on every address leaves the loopback address free to bind
+/// on macOS.
+fn port_answers(port: u16) -> bool {
+    TcpStream::connect_timeout(&loopback(port), Duration::from_millis(500)).is_ok()
+}
+
+/// Refuse a configured port that another program has.
 fn ensure_port_free(port: u16) -> Result<()> {
-    let address = loopback(port);
-    let taken = TcpStream::connect_timeout(&address, Duration::from_millis(500)).is_ok()
-        || TcpListener::bind(address)
+    let taken = port_answers(port)
+        || TcpListener::bind(loopback(port))
             .is_err_and(|error| error.kind() == std::io::ErrorKind::AddrInUse);
     ensure!(
         !taken,
@@ -573,12 +578,19 @@ fn ensure_port_free(port: u16) -> Result<()> {
     Ok(())
 }
 
-fn allocate_ephemeral_port() -> Result<u16> {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .context("Could not bind an ephemeral loopback port on 127.0.0.1")?;
-    let port = listener.local_addr()?.port();
-    drop(listener);
-    Ok(port)
+fn pick_port() -> Result<u16> {
+    let mut rng = rand::rng();
+    (0..100)
+        .map(|_| rng.random_range(PICKED_PORTS))
+        // Some systems keep blocks of ports back, which only binding shows.
+        .find(|&port| TcpListener::bind(loopback(port)).is_ok() && !port_answers(port))
+        .with_context(|| {
+            format!(
+                "Could not find a free port for the local llama-server between {} and {}. Set local_server.port to one that is free",
+                PICKED_PORTS.start,
+                PICKED_PORTS.end - 1
+            )
+        })
 }
 
 fn generate_api_token() -> String {
@@ -678,6 +690,7 @@ async fn probe_props(
 
 #[cfg(all(test, unix))]
 mod tests {
+    use super::super::process::has_ended;
     use super::*;
     use builder_config::{LocalServerConfig, Profile};
     use std::os::unix::fs::PermissionsExt;
@@ -697,7 +710,11 @@ import http.server
 import json
 import os
 import signal
+import socket
 import sys
+
+# Python looks the host's name up before it listens, for half a minute on some Macs.
+socket.getfqdn = lambda host="": host
 
 # Security invariant: API key must arrive via env var, never argv.
 assert "--api-key" not in sys.argv, "api-key leaked in argv"
@@ -826,6 +843,7 @@ server.serve_forever()
         let started = manager.ensure_running(&small).await.unwrap();
         assert!(!started.reused);
         assert!(process_alive(started.pid));
+        assert!(PICKED_PORTS.contains(&started.port));
 
         // Second call reuses the exact same daemon.
         let reused = manager.ensure_running(&small).await.unwrap();
@@ -857,7 +875,7 @@ server.serve_forever()
         assert!(!switched.reused);
         assert_eq!(switched.replaced.as_deref(), Some("qwen3-8b"));
         assert_ne!(switched.pid, first);
-        assert!(!process_alive(first));
+        assert!(has_ended(first));
         assert!(process_alive(switched.pid));
 
         // Explicit stop terminates the daemon, used or not, and clears state.
@@ -868,7 +886,7 @@ server.serve_forever()
                 in_use: true
             }
         );
-        assert!(!process_alive(switched.pid));
+        assert!(has_ended(switched.pid));
         assert_eq!(manager.status().await.unwrap(), DaemonStatus::Stopped);
         assert_eq!(manager.stop().await.unwrap(), StopOutcome::NotRunning);
     }
@@ -946,7 +964,7 @@ server.serve_forever()
             manager.stop().await.unwrap(),
             StopOutcome::Stopped { pid, in_use: false }
         );
-        assert!(!process_alive(pid));
+        assert!(has_ended(pid));
     }
 
     #[tokio::test]
