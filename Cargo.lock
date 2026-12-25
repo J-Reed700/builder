@@ -391,13 +391,19 @@ dependencies = [
  "builder-config",
  "builder-core",
  "chrono",
+ "dunce",
+ "fs2",
  "futures-util",
  "http",
+ "nix",
  "rand 0.9.5",
  "reqwest",
+ "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

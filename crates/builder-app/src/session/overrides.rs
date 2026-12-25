@@ -22,6 +22,8 @@ pub fn effective_profile(
 ) -> Result<Profile> {
     if overrides.get("model").is_none() && routed_model != base.model {
         let mut routed_base = base.clone();
+        // A managed server stays what the profile launches it for.
+        routed_base.local_server = base.launched_local_server();
         routed_base.model = routed_model.to_owned();
         return overrides.apply_to(&routed_base);
     }

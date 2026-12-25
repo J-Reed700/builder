@@ -56,6 +56,7 @@ async fn run() {
 
 async fn app(cli: Cli) -> Result<()> {
     let home = config::home(cli.home.clone())?;
+    builder_provider::local_server::set_default_home(home.clone());
     let config_home = config::location::directory(cli.home.as_deref())?;
     if config::location::migrate_legacy(&home, &config_home)? {
         eprintln!(
@@ -116,6 +117,17 @@ async fn app(cli: Cli) -> Result<()> {
         }
         Some(Command::Daemon { once, service }) => {
             return daemon(&cli, *once, service.as_ref(), &home, &config_home, &config).await;
+        }
+        Some(Command::Local { command }) => {
+            return commands::local::run(
+                command.as_ref(),
+                &cli,
+                &mut config,
+                &mut baseline,
+                &config_home,
+                &home,
+            )
+            .await;
         }
         _ => {}
     }

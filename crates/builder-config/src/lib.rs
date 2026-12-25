@@ -6,6 +6,7 @@ pub mod files;
 pub mod host;
 pub mod import;
 pub mod layers;
+mod local_server;
 pub mod location;
 mod model_settings;
 pub mod overrides;
@@ -25,6 +26,10 @@ pub use completion::{
 pub use layers::{
     Admission, PROJECT_FILES, ProjectConfig, ProjectFile, Provenance, Resolved, SessionInputs,
     Source, Stack, Switched, TypedFlags, dropped_flags_notice, endpoint_id, load_project,
+};
+pub use local_server::{
+    DEFAULT_LOCAL_CTX_SIZE, DEFAULT_LOCAL_GPU_LAYERS, DEFAULT_STARTUP_TIMEOUT_SECS, LocalLaunch,
+    LocalServerConfig, MAX_STARTUP_TIMEOUT_SECS,
 };
 pub use model_settings::ModelSettings;
 pub use overrides::{

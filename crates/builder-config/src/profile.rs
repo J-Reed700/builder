@@ -3,8 +3,9 @@
 //! to a profile and model.
 
 use super::{
-    Api, CompletionOptions, Config, ModelRole, ModelSettings, PipelineSettings, ReasoningEffort,
-    ReasoningHistory, RoleRouting, RoleTarget, Secret, TransportOptions, all_presets, host, secret,
+    Api, CompletionOptions, Config, LocalLaunch, LocalServerConfig, ModelRole, ModelSettings,
+    PipelineSettings, ReasoningEffort, ReasoningHistory, RoleRouting, RoleTarget, Secret,
+    TransportOptions, all_presets, host, secret,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -65,6 +66,10 @@ pub struct Profile {
     /// HTTP proxy and extra CA certificate for this profile's requests.
     #[serde(skip_serializing_if = "TransportOptions::is_empty")]
     pub transport: TransportOptions,
+    /// Optional Builder-managed local `llama-server` daemon backing this
+    /// profile. Configured only in user-global `config.toml`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_server: Option<LocalServerConfig>,
     pub stream: bool,
     /// Ask streamed Chat Completions responses (`api = "openai"`) to include
     /// token usage (`stream_options.include_usage`), which calibrates the
@@ -114,6 +119,7 @@ impl Default for Profile {
             reasoning_effort: None,
             reasoning_budget_tokens: None,
             transport: TransportOptions::default(),
+            local_server: None,
             stream: true,
             stream_usage: true,
             tools: true,
@@ -133,7 +139,7 @@ impl Default for Profile {
 impl Profile {
     /// Whether the endpoint is on this machine or its own network.
     pub fn is_local(&self) -> bool {
-        host::is_local_url(&self.base_url)
+        self.local_server.is_some() || host::is_local_url(&self.base_url)
     }
 
     pub fn supports_chat(&self) -> bool {
@@ -208,6 +214,14 @@ impl Profile {
             self.api.check_body_key(name)?;
         }
         self.transport.validate()?;
+        if let Some(local) = &self.local_server {
+            ensure!(
+                self.api == Api::OpenAi,
+                "local_server requires api = \"openai\" (llama-server speaks OpenAI Chat Completions)"
+            );
+            local.validate()?;
+            self.check_served(&self.model)?;
+        }
         for (index, target) in self.fallback.iter().enumerate() {
             target.validate(&format!("fallback[{index}]"))?;
         }
@@ -233,7 +247,45 @@ impl Profile {
     /// profile has been pointed somewhere else since.
     #[must_use]
     pub fn endpoint_key(&self) -> String {
+        if let Some(local) = &self.local_server {
+            return format!("local-server {}", local.endpoint_identity());
+        }
         format!("{} {}", self.api.as_str(), self.base_url_key())
+    }
+
+    /// The managed server this profile runs on, with what it is launched for
+    /// filled in: the same for the profile in `config.toml` and for a session
+    /// that changed its window. `None` when the profile manages no server.
+    #[must_use]
+    pub fn launched_local_server(&self) -> Option<LocalServerConfig> {
+        let mut local = self.local_server.clone()?;
+        local.launch.get_or_insert_with(|| LocalLaunch {
+            model: self.model.clone(),
+            context_tokens: self
+                .models
+                .get(&self.model)
+                .and_then(|settings| settings.context_tokens)
+                .or(self.context_tokens),
+        });
+        Some(local)
+    }
+
+    /// Refuse `model` when this profile's managed server runs another one. Such
+    /// a server loads one model file and answers for it whatever name a request
+    /// gives, so asking it for another model would silently get this one.
+    ///
+    /// # Errors
+    /// The profile manages a server and `model` is not the one it runs.
+    pub fn check_served(&self, model: &str) -> Result<()> {
+        let Some(launch) = self.launched_local_server().and_then(|local| local.launch) else {
+            return Ok(());
+        };
+        ensure!(
+            launch.model.eq_ignore_ascii_case(model),
+            "This profile runs one local model, '{}', so it cannot run '{model}'. Use a profile that has '{model}', or set one up from its .gguf file with `builder --profile NAME local setup /path/to/model.gguf`",
+            launch.model
+        );
+        Ok(())
     }
 
     fn base_url_key(&self) -> String {
@@ -327,6 +379,7 @@ impl Profile {
     /// sampling for a model is wanted, ask the profile returned here.
     pub fn effective_for_model(&self, model: &str) -> Self {
         let mut effective = self.clone();
+        effective.local_server = self.launched_local_server();
         effective.model = model.to_owned();
         if let Some(settings) = self.models.get(model) {
             settings.apply_to(&mut effective);
@@ -338,6 +391,10 @@ impl Profile {
     /// the configured model, those with a `models` entry, and the model of the
     /// built-in preset for its endpoint.
     pub fn known_models(&self) -> Vec<String> {
+        // A managed server runs its one model and no other.
+        if self.local_server.is_some() {
+            return vec![self.model.clone()];
+        }
         let endpoint = self.base_url.trim_end_matches('/');
         let preset = all_presets().iter().find(|preset| {
             preset.api == self.api && preset.base_url.trim_end_matches('/') == endpoint

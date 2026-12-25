@@ -55,12 +55,13 @@ impl Endpoint {
     }
 
     pub(super) async fn probe_json_status(&self, url: reqwest::Url) -> HttpProbe<Value> {
+        let headers = self.effective_headers();
         let result = tokio::time::timeout(PROBE_TIMEOUT, async {
             let response = match self
                 .transport
                 .client
                 .get(url)
-                .headers(self.transport.headers.clone())
+                .headers(headers)
                 .timeout(PROBE_TIMEOUT)
                 .send()
                 .await
@@ -88,10 +89,10 @@ impl Endpoint {
     }
 
     pub(super) async fn probe_gate_status(&self) -> HttpProbe<GateStatus> {
-        if !self.transport.protocol.has_server_extensions() {
+        if !self.transport.protocol.has_server_extensions() || self.is_managed_local() {
             return HttpProbe::Unsupported;
         }
-        let Ok(root) = self.transport.root_url() else {
+        let Ok(root) = self.effective_root_url() else {
             return HttpProbe::Unsupported;
         };
         let Ok(url) = Self::append_segments(root, &["gate", "status"]) else {
@@ -125,18 +126,19 @@ impl Endpoint {
     /// Returns `Ok(None)` when the endpoint does not expose `/gate/switch` (HTTP 404)
     /// or when the profile uses a protocol without server extensions.
     pub async fn switch_gate_model(&self, model: &str) -> Result<Option<GateSwitchResult>> {
-        if !self.transport.protocol.has_server_extensions() {
+        if !self.transport.protocol.has_server_extensions() || self.is_managed_local() {
             return Ok(None);
         }
-        let url = Self::append_segments(self.transport.root_url()?, &["gate", "switch"])?;
+        let url = Self::append_segments(self.effective_root_url()?, &["gate", "switch"])?;
         let runtime = self.runtime();
+        let headers = self.effective_headers();
         let transport = SwitchTransport {
             client: self
                 .transport
                 .swap_client
                 .as_ref()
                 .unwrap_or(&self.transport.client),
-            headers: &self.transport.headers,
+            headers: &headers,
             max_attempts: runtime.max_attempts,
         };
         let result = switch_model(&transport, url, model).await?;
@@ -150,7 +152,7 @@ impl Endpoint {
         &self,
         model: &str,
     ) -> HttpProbe<(usize, Option<usize>)> {
-        let Ok(root) = self.transport.root_url() else {
+        let Ok(root) = self.effective_root_url() else {
             return HttpProbe::Unsupported;
         };
         let Ok(mut url) = Self::append_segments(root, &["props"]) else {
@@ -245,6 +247,9 @@ impl Endpoint {
             {
                 return cached.props;
             }
+        }
+        if self.ensure_local_ready().await.is_err() {
+            return None;
         }
         let outcome = tokio::time::timeout(PROBE_TIMEOUT, self.discover_props(model))
             .await

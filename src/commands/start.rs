@@ -3,7 +3,7 @@
 //! each function: the session to resume, the profile it starts on, the
 //! session itself, then its agent.
 
-use super::{config, diagnostics, sessions, trust};
+use super::{config, diagnostics, local, sessions, trust};
 use crate::cli::{Cli, Command};
 use crate::interactive;
 use anyhow::{Context, Result, bail, ensure};
@@ -22,12 +22,15 @@ use builder_config::{
 use builder_core::domain::session::{
     Session, SessionLocks, SessionRepository, SessionStateRepository,
 };
-use builder_provider::Endpoint;
+use builder_provider::{
+    Endpoint,
+    local_server::{LaunchSpec, LocalServerManager},
+};
 use builder_store::Store;
 use builder_tools::{Workspace, WorkspacePolicy};
 use console::style;
 use std::io::{self, IsTerminal, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Start the session `cli` asks for, or report on its profile.
 pub(crate) async fn run(
@@ -115,6 +118,8 @@ pub(crate) async fn run(
             "Interactive mode requires a terminal. Use builder run - for piped input."
         );
     }
+    // Once the model is settled, and before the session that needs it.
+    let interrupt = start_local_server(&selection, &provider, &home).await?;
     let workspace = Workspace::open(
         &workspace_dir,
         &gate,
@@ -185,6 +190,8 @@ pub(crate) async fn run(
         plain_requested: cli.plain,
         approval_locked: approval.locked,
     };
+    // From here on the session answers Ctrl+C.
+    drop(interrupt);
     if !interactive {
         let prompt = initial_prompt.context("Missing prompt")?;
         return interactive::run_once(&mut agent, &mut store, &prompt, &initial_images, options)
@@ -202,6 +209,40 @@ pub(crate) async fn run(
         extensions.shutdown().await;
     }
     result
+}
+
+/// Start the managed local server the session runs on, if it has one that is
+/// not already up. The guard handles Ctrl+C from then on.
+async fn start_local_server(
+    selection: &Selection,
+    provider: &Endpoint,
+    home: &Path,
+) -> Result<Option<local::ExitOnInterrupt>> {
+    let profile = selection.profile();
+    if profile.local_server.is_none() {
+        return Ok(None);
+    }
+    let spec = LaunchSpec::from_profile(profile, Some(home))?;
+    let up = LocalServerManager::new(home.to_owned()).attach(&spec).await;
+    if up.is_some() {
+        provider.ensure_local_ready().await?;
+        return Ok(None);
+    }
+    let (started, interrupt) = local::announce_start(
+        selection.name(),
+        &profile.model,
+        provider.ensure_local_ready(),
+    )
+    .await?;
+    if let Some(running) = started {
+        local::report_replaced(&running);
+        eprintln!(
+            "Local llama-server ready (pid {}, {}).",
+            running.pid,
+            ui::safe(&running.endpoint)
+        );
+    }
+    Ok(Some(interrupt))
 }
 
 /// The session `resume` or `run --session` names, `Some(None)` for a new one,
@@ -251,7 +292,7 @@ fn create(
     store: &mut Store,
     selection: &Selection,
     workspace: &Workspace,
-    config_home: &std::path::Path,
+    config_home: &Path,
     prompt: Option<&str>,
 ) -> Result<String> {
     let system = builder_app::bootstrap::startup::system_prompt(
