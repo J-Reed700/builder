@@ -27,7 +27,7 @@ export function controls() {
   $('live').hidden = !s.preview && !s.thinking; $('thinking-live').hidden = !s.thinking; $('thinking').textContent = s.thinking || '';
   $('preview').replaceChildren(...(liveText ? [prose(liveText)] : []));
   todoBoard(s);
-  renderApproval(s.approval);
+  renderApproval(s.approval, s.run_id);
   $('chat-error').hidden = !s.error; $('chat-error').textContent = s.error || '';
   $('archive-option').hidden = !app.selected;
   $('empty').hidden = app.items.length > 0 || busy(); $('chat-tools').hidden = !app.selected;
@@ -70,10 +70,19 @@ export function controls() {
   if (app.inspectorOpen) renderInspector();
 }
 // The card says what each choice grants, in the host's own words, as visible text.
-function renderApproval(approval) {
+function renderApproval(approval, runId) {
   const activeApproval = approval || app.subagentApprovals.find(a => a.session_id === app.selected);
-  $('approval').hidden = !activeApproval;
-  if (!activeApproval) return;
+  const card = $('approval');
+  card.hidden = !activeApproval;
+  if (!activeApproval) {
+    delete card.dataset.approvalId;
+    delete card.dataset.runId;
+    delete card.dataset.isRunApproval;
+    return;
+  }
+  card.dataset.approvalId = activeApproval.id;
+  card.dataset.runId = approval ? (runId || '') : '';
+  card.dataset.isRunApproval = approval ? '1' : '';
   const source = $('approval-source');
   source.hidden = !activeApproval.subagent_description;
   source.textContent = activeApproval.subagent_description ? `Subagent: ${activeApproval.subagent_description}` : '';

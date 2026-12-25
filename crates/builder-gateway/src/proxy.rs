@@ -1,5 +1,5 @@
 //! Bounded request relay. Ambiguous mutations are never replayed.
-use super::security::{identity, peer_ip, problem, require_origin};
+use super::security::{constant_time_equal, identity, peer_ip, problem, require_origin};
 use super::{MAX_PENDING_REQUESTS, PendingRequest, REQUEST_TIMEOUT, Shared};
 use crate::locked;
 use axum::{
@@ -65,8 +65,16 @@ pub(super) async fn proxy(State(shared): State<Arc<Shared>>, request: Request) -
             );
         }
     };
+    let device = locked(&shared.device).clone();
     let connection = locked(&shared.connection).clone();
-    let Some(connection) = connection.filter(|connection| connection.owner == owner) else {
+    let Some(connection) = connection.filter(|connection| {
+        connection.owner == owner
+            && device.as_ref().is_some_and(|device| {
+                device.id == connection.device_id
+                    && device.owner == owner
+                    && constant_time_equal(&device.token_hash, &connection.token_hash)
+            })
+    }) else {
         return problem(StatusCode::SERVICE_UNAVAILABLE, "Builder host is offline");
     };
     let request_id = Uuid::new_v4().to_string();

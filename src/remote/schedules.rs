@@ -104,12 +104,18 @@ fn schedule_body(
     }))
 }
 
+/// Whether `workspace` resolves inside `folder` once symlinks are followed.
+fn workspace_within(workspace: &std::path::Path, folder: &std::path::Path) -> bool {
+    let Ok(canonical_workspace) = dunce::canonicalize(workspace) else {
+        return false;
+    };
+    let canonical_folder = dunce::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+    canonical_workspace.starts_with(&canonical_folder)
+}
+
 /// Whether `schedule` is one this host exposes: it works inside the host root.
 fn exposed(options: &RemoteOptions, schedule: &Schedule) -> bool {
-    schedule
-        .definition
-        .workspace
-        .starts_with(&options.workspace)
+    workspace_within(&schedule.definition.workspace, &options.workspace)
 }
 
 /// Run `work` against the store off the async threads.
@@ -138,7 +144,7 @@ async fn list(State(shared): State<Arc<Shared>>, Query(query): Query<ListQuery>)
         };
         let mut schedules = Vec::new();
         for schedule in store.schedules()? {
-            if schedule.definition.workspace.starts_with(&folder) {
+            if workspace_within(&schedule.definition.workspace, &folder) {
                 schedules.push(schedule_body(store, options, &schedule)?);
             }
         }

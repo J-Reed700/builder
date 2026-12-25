@@ -62,12 +62,13 @@ $('prompt').onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComp
 $('retry').onclick = () => run({ action: 'retry' });
 $('pause').onclick = guard(async () => { await api('pause', { run_id: state().run_id }); await refresh(); });
 async function approve(allow, scope) {
-  const s = state(), subApproval = app.subagentApprovals.find(a => a.session_id === app.selected);
-  const target = s.approval || subApproval;
-  if (!target) return;
+  const card = $('approval'), renderedId = card.dataset.approvalId, isRun = card.dataset.isRunApproval === '1';
+  const s = state(), target = isRun ? s.approval : app.subagentApprovals.find(a => a.session_id === app.selected);
+  const runId = isRun ? (s.run_id || '') : '';
+  if (!renderedId || !target || target.id !== renderedId || (isRun && runId !== card.dataset.runId)) return;
   const buttons = ['allow', 'deny', 'allow-grant'];
   buttons.forEach(id => { $(id).disabled = true; });
-  try { await api('approval', { run_id: s.run_id || '', approval_id: target.id, allow, ...(allow && s.approval ? { scope } : {}) }); await refresh(); }
+  try { await api('approval', { run_id: runId, approval_id: renderedId, allow, ...(allow && isRun ? { scope } : {}) }); await refresh(); }
   catch (e) { error(e.message); }
   finally { buttons.forEach(id => { $(id).disabled = false; }); }
 }

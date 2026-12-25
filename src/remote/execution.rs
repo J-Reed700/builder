@@ -17,7 +17,7 @@ use axum::{
 };
 use builder_app::agent::{
     Agent, AgentEvent, ApprovalMode, AutomatedPlanWorkflow, RunOptions, SubagentActivity,
-    permissions::{ApprovalChoice, ShellGrant},
+    permissions::{ApprovalChoice, PolicyDecision, ShellGrant, shell_grant},
 };
 use builder_config::{Config, ProfileOverrides};
 use builder_core::domain::execution::ExecutionRepository;
@@ -35,11 +35,10 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
-        mpsc,
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use uuid::Uuid;
 
 pub(super) fn router() -> Router<Arc<Shared>> {
@@ -663,7 +662,8 @@ fn spawn_worker(
             let _permit = permit;
             let result =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
-                    let runtime = tokio::runtime::Builder::new_current_thread()
+                    let runtime = tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(2)
                         .enable_all()
                         .build()?;
                     let result =
@@ -761,7 +761,7 @@ async fn drive_run(
     run: Arc<Run>,
     input: RunInput,
     mut cancel: watch::Receiver<bool>,
-    started: tokio::sync::oneshot::Sender<std::result::Result<(), String>>,
+    started: oneshot::Sender<std::result::Result<(), String>>,
 ) -> Result<()> {
     let RunInput {
         mut store,
@@ -779,7 +779,13 @@ async fn drive_run(
     } = input;
     let session = locked(&run.snapshot).session.clone().unwrap();
     if profile.tools && profile.pipeline.todos {
-        locked(&run.snapshot).todos = store.todos(&session)?;
+        match store.todos(&session) {
+            Ok(todos) => locked(&run.snapshot).todos = todos,
+            Err(error) => {
+                let _ = started.send(Err(format!("{error:#}")));
+                return Err(error);
+            }
+        }
     }
     let policy = shared.policy(&session, &config.permissions);
     let opened = Workspace::open(
@@ -793,23 +799,96 @@ async fn drive_run(
             shared, &config, workspace, profile, small, &session, approval,
         )
     });
-    let (mut agent, notices) = opened?;
+    let (mut agent, notices) = match opened {
+        Ok(opened) => opened,
+        Err(error) => {
+            let _ = started.send(Err(format!("{error:#}")));
+            return Err(error);
+        }
+    };
     {
         let mut state = locked(&run.snapshot);
         for notice in notices {
             push_notice(&mut state, notice);
         }
     }
-    let begun = begin(
-        &run,
-        &mut state,
+
+    let outcome = drive_opened(
+        OpenedRun {
+            shared,
+            run: &run,
+            store: &mut store,
+            state: &mut state,
+            policy: &policy,
+            request: &request,
+            attachments: &attachments,
+            extraction: extraction.as_ref(),
+            approval,
+            session: &session,
+        },
         &mut agent,
-        &mut store,
-        &policy,
-        &request,
-        &attachments,
+        &mut cancel,
+        started,
     )
     .await;
+
+    // Always shut down MCP extensions once `open_agent` succeeded, even when
+    // `begin`, `save_state`, or another step returned early with `?`.
+    if let Some(extensions) = &agent.extensions {
+        extensions.shutdown().await;
+    }
+    // Release this run's `Arc` handle to the policy before `settle_grants`
+    // checks `Arc::strong_count == 1`.
+    drop(policy);
+    let ending = outcome?;
+    // A terminal phase tells the browser the chat can be managed or continued,
+    // so release the chat before publishing it: close the journal, drop the
+    // session lock, then mark the run done. Publishing first left a window in
+    // which `manage_chat` and `start` saw a finished phase but still found the
+    // chat running; on Windows, closing the database kept that window open
+    // long enough for both to reject the request.
+    settle_grants(shared, &store, &session);
+    drop(store);
+    drop(guard);
+    run.done.store(true, Ordering::Release);
+    let mut state = locked(&run.snapshot);
+    state.phase = ending.phase;
+    state.error = ending.error;
+    Ok(())
+}
+
+struct OpenedRun<'a> {
+    shared: &'a Shared,
+    run: &'a Arc<Run>,
+    store: &'a mut Store,
+    state: &'a mut builder_app::session::Session,
+    policy: &'a Arc<Mutex<builder_app::agent::permissions::PermissionPolicy>>,
+    request: &'a RunRequest,
+    attachments: &'a super::files::Attachments,
+    extraction: Option<&'a builder_config::Profile>,
+    approval: ApprovalMode,
+    session: &'a str,
+}
+
+async fn drive_opened(
+    ctx: OpenedRun<'_>,
+    agent: &mut Agent<Endpoint>,
+    cancel: &mut watch::Receiver<bool>,
+    started: oneshot::Sender<std::result::Result<(), String>>,
+) -> Result<Ending> {
+    let OpenedRun {
+        shared,
+        run,
+        store,
+        state,
+        policy,
+        request,
+        attachments,
+        extraction,
+        approval,
+        session,
+    } = ctx;
+    let begun = begin(run, state, agent, store, policy, request, attachments).await;
     let waiting = match begun {
         Ok(waiting) => waiting,
         Err(error) => {
@@ -820,37 +899,44 @@ async fn drive_run(
     // The caller receives 202 only after the submitted user message is durable.
     let _ = started.send(Ok(()));
     if let Some(error) = waiting {
-        state.save_state(&mut store, &agent)?;
+        state.save_state(store, agent)?;
         return Err(error);
     }
     let mut emit = |event: AgentEvent| {
-        locked(&policy).end_grants_on(&event);
-        event_update(&run, event)
+        locked(policy).end_grants_on(&event);
+        event_update(run, event)
     };
     let approval_cancel = cancel.clone();
     let switches_before = state.router.profile_switches();
     let mut approve = |asked: &builder_app::agent::Approval<'_>| {
-        let mut policy = locked(&policy);
-        let mut prompt = |action: &Action, grant: Option<&ShellGrant>| {
-            prompt_browser(&run, action, grant, &approval_cancel)
-        };
-        // The agent decided at admission whether a configured ask applies; it
-        // is put to the user whatever the grants say.
-        if asked.ask_reason.is_some() {
-            policy.ask_with(asked.action, &mut prompt)
-        } else {
-            policy.authorize_with(approval, asked.action, &mut prompt)
+        // Never hold `Mutex<PermissionPolicy>` across the browser approval wait:
+        // evaluate briefly, prompt unlocked, then record the answer briefly.
+        if asked.ask_reason.is_none() {
+            match locked(policy).evaluate(approval, asked.action) {
+                PolicyDecision::Allow => return true,
+                PolicyDecision::Deny => return false,
+                PolicyDecision::Prompt => {}
+            }
         }
+        let grant = match asked.action {
+            Action::Shell { command, .. } | Action::ShellBg { command } => shell_grant(command),
+            _ => None,
+        };
+        let choice = prompt_browser(run, asked.action, grant.as_ref(), &approval_cancel);
+        let mut choice = Some(choice);
+        locked(policy).ask_with(asked.action, |_, _| {
+            choice.take().unwrap_or(ApprovalChoice::No)
+        })
     };
     let result = tokio::select! {
         biased;
-        _ = cancelled(&mut cancel) => None,
+        _ = cancelled(cancel) => None,
         result = tokio::time::timeout(Duration::from_secs(3600), async {
-            if matches!(request.operation, RunAction::Compact) { agent.compact(&mut store, &mut emit).await.map(|_| ()) }
+            if matches!(request.operation, RunAction::Compact) { agent.compact(store, &mut emit).await.map(|_| ()) }
             else {
                 agent
                     .run_with_options(
-                        &mut store,
+                        store,
                         &mut emit,
                         &mut approve,
                         RunOptions {
@@ -862,20 +948,18 @@ async fn drive_run(
             }
         }) => Some(result.context("Run exceeded its one-hour deadline; inspect before retrying").and_then(|r| r)),
     };
-    store.interrupt_attempts(&session)?;
+    store.interrupt_attempts(session)?;
     // A run whose routing left the chat's endpoint makes where it ended the
     // chat's profile, as in the terminal; then what changed is saved (a remote
     // run's approval mode is the request's, not the chat's to keep).
-    state
-        .sync_after_run(&mut agent, &mut store, switches_before)
-        .await;
-    tell(&run, &mut state);
-    state.save_state(&mut store, &agent)?;
+    state.sync_after_run(agent, store, switches_before).await;
+    tell(run, state);
+    state.save_state(store, agent)?;
     let assessment =
         if matches!(result, Some(Ok(()))) && !matches!(request.operation, RunAction::Compact) {
             Some(builder_app::agent::completion::assess_in_detail(
-                &store,
-                &session,
+                store,
+                session,
                 &agent.workspace,
                 &agent.profile.pipeline,
             )?)
@@ -884,14 +968,14 @@ async fn drive_run(
         };
     let ending = Ending::of(result, assessment.as_ref());
     let maintenance = ending.phase == Phase::Complete && agent.memory.is_some();
-    ending.show(&run, assessment.as_ref(), maintenance);
+    ending.show(run, assessment.as_ref(), maintenance);
     if maintenance {
         // A completed run stays complete when its upkeep cannot start; the
         // chat says why, as the terminal's status does.
         tokio::select! {
             biased;
-            _ = cancelled(&mut cancel) => {},
-            passed = idle_pass(&agent, extraction.as_ref(), &mut store, &session) => {
+            _ = cancelled(cancel) => {},
+            passed = idle_pass(agent, extraction, store, session) => {
                 if let Err(error) = passed {
                     push_notice(
                         &mut locked(&run.snapshot),
@@ -901,23 +985,7 @@ async fn drive_run(
             },
         }
     }
-    // A terminal phase tells the browser the chat can be managed or continued,
-    // so release the chat before publishing it: close the journal, drop the
-    // session lock, then mark the run done. Publishing first left a window in
-    // which `manage_chat` and `start` saw a finished phase but still found the
-    // chat running; on Windows, closing the database kept that window open
-    // long enough for both to reject the request.
-    if let Some(extensions) = &agent.extensions {
-        extensions.shutdown().await;
-    }
-    settle_grants(shared, &store, &session);
-    drop(store);
-    drop(guard);
-    run.done.store(true, Ordering::Release);
-    let mut state = locked(&run.snapshot);
-    state.phase = ending.phase;
-    state.error = ending.error;
-    Ok(())
+    Ok(ending)
 }
 
 /// The chat's agent on `workspace`, with its memory, utility routing and
@@ -962,6 +1030,18 @@ async fn begin(
     request: &RunRequest,
     attachments: &super::files::Attachments,
 ) -> Result<Option<anyhow::Error>> {
+    // Validate message preconditions before mutating profile, router, or grants
+    // so a rejected submission never leaves side effects behind.
+    let prepared_message = match &request.operation {
+        RunAction::Message { prompt } => {
+            anyhow::ensure!(!prompt.trim().is_empty(), "Prompt is empty");
+            let images = attachments.attach_images()?;
+            builder_core::domain::image::check_total(images.iter().map(|image| image.bytes))
+                .map_err(anyhow::Error::msg)?;
+            Some((prompt.as_str(), images))
+        }
+        RunAction::Retry | RunAction::Compact => None,
+    };
     // The chat's routing as its last run or escalation left it, and the file
     // contents its model has seen; this run's workspace is new.
     state.resume_state(store, agent)?;
@@ -970,6 +1050,7 @@ async fn begin(
     // A run that does not say leaves it as it stands, as do a compaction and
     // a delivery of subagent reports; executing a plan ends it.
     let by_person = request.reports.is_empty() && !matches!(request.operation, RunAction::Compact);
+    let mut clear_grants = false;
     if by_person {
         let carried = if request.auto_execute {
             Some(state.execute_for_run(agent, store).await)
@@ -981,7 +1062,7 @@ async fn begin(
         if let Some(carried) = carried {
             tell(run, state);
             if carried? {
-                locked(policy).clear_session_grants();
+                clear_grants = true;
             }
         }
     }
@@ -999,22 +1080,26 @@ async fn begin(
     }
     // The browser's context meter shows the fitted window through the
     // compaction events, so no separate notice is needed here.
-    let RunAction::Message { prompt } = &request.operation else {
+    let Some((prompt, images)) = prepared_message else {
+        if clear_grants {
+            locked(policy).clear_session_grants();
+        }
         return Ok(None);
     };
-    let submitted = attachments.attach_images().and_then(|images| {
-        agent.submit_with_images_and_context(
-            store,
-            prompt,
-            images,
-            attachments.context().as_deref(),
-        )
-    });
+    let submitted = agent.submit_with_images_and_context(
+        store,
+        prompt,
+        images,
+        attachments.context().as_deref(),
+    );
     // Saved, though the turn waits for an inspection: the message is in the
     // journal, so the caller is told it was accepted, and the run ends with
     // the reason.
     if !builder_app::agent::in_journal(&submitted) {
         return Err(submitted.unwrap_err());
+    }
+    if clear_grants {
+        locked(policy).clear_session_grants();
     }
     // Delivered with the message that carries them, under the chat's lock, so
     // no other delivery or recovery takes them again.
@@ -1351,6 +1436,30 @@ fn settle_grants(shared: &Shared, store: &Store, session: &str) {
     }
 }
 
+const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
+
+async fn wait_for_approval(
+    receive: oneshot::Receiver<ApprovalChoice>,
+    cancel: &mut watch::Receiver<bool>,
+    timeout: Duration,
+) -> ApprovalChoice {
+    if *cancel.borrow() {
+        return ApprovalChoice::No;
+    }
+    tokio::select! {
+        biased;
+        _ = cancelled(cancel) => ApprovalChoice::No,
+        _ = tokio::time::sleep(timeout) => ApprovalChoice::No,
+        answer = receive => {
+            if *cancel.borrow() {
+                ApprovalChoice::No
+            } else {
+                answer.unwrap_or(ApprovalChoice::No)
+            }
+        }
+    }
+}
+
 /// Put `action` to the browser. The card offers a session grant only when the
 /// policy has one for this action, worded as the policy words it: for shell,
 /// the command prefix or exact command `grant` is, and never anything for a
@@ -1381,7 +1490,7 @@ fn prompt_browser(
         ))
     };
     let id = Uuid::new_v4().to_string();
-    let (send, receive) = mpsc::sync_channel(1);
+    let (send, receive) = oneshot::channel();
     {
         let mut state = locked(&run.snapshot);
         state.phase = Phase::AwaitingApproval;
@@ -1396,19 +1505,33 @@ fn prompt_browser(
         state.offered = offer.map(|(_, choice)| choice);
         state.reply = Some(send);
     }
-    let deadline = Instant::now() + Duration::from_secs(120);
-    let choice = loop {
-        if *cancel.borrow() || Instant::now() >= deadline {
-            break ApprovalChoice::No;
+    let choice = match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            let mut cancel = cancel.clone();
+            tokio::task::block_in_place(move || {
+                handle.block_on(wait_for_approval(receive, &mut cancel, APPROVAL_TIMEOUT))
+            })
         }
-        match receive.recv_timeout(Duration::from_millis(100)) {
-            Ok(choice) if *cancel.borrow() => {
-                let _ = choice;
-                break ApprovalChoice::No;
-            }
-            Ok(choice) => break choice,
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break ApprovalChoice::No,
+        _ => {
+            let mut cancel = cancel.clone();
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(move || {
+                        tokio::runtime::Builder::new_current_thread()
+                            .enable_time()
+                            .build()
+                            .map(|rt| {
+                                rt.block_on(wait_for_approval(
+                                    receive,
+                                    &mut cancel,
+                                    APPROVAL_TIMEOUT,
+                                ))
+                            })
+                            .unwrap_or(ApprovalChoice::No)
+                    })
+                    .join()
+                    .unwrap_or(ApprovalChoice::No)
+            })
         }
     };
     let mut state = locked(&run.snapshot);
@@ -1493,7 +1616,7 @@ async fn approval(
     let Some(reply) = state.reply.take() else {
         return problem(StatusCode::CONFLICT, "Approval already answered");
     };
-    match reply.try_send(choice) {
+    match reply.send(choice) {
         Ok(()) => Json(json!({"accepted":true})).into_response(),
         Err(_) => problem(StatusCode::CONFLICT, "Approval expired"),
     }
@@ -1582,7 +1705,7 @@ mod tests {
             done: AtomicBool::new(false),
         });
         let (_cancel, receiver) = watch::channel(false);
-        let (started, _ready) = tokio::sync::oneshot::channel();
+        let (started, ready) = tokio::sync::oneshot::channel();
         // The gate was read for another folder, so the workspace will not open.
         let stack = builder_config::Stack::open(&config, &[], Some("local")).unwrap();
         let state = crate::remote::session::chat_session(
@@ -1615,6 +1738,8 @@ mod tests {
             .await
             .unwrap_err();
         assert!(format!("{error:#}").contains("trust gate"), "{error:#}");
+        let start_error = ready.await.unwrap().unwrap_err();
+        assert!(start_error.contains("trust gate"), "{start_error}");
         assert!(shared.policies.lock().unwrap().is_empty());
     }
 
@@ -1777,5 +1902,150 @@ mod tests {
                 builder_core::domain::session::UnknownApprovalMode("superuser".into())
             ))
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn approval_prompt_does_not_hold_policy_lock_and_wakes_immediately_on_cancel() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let control = crate::remote::RemoteControl::new(RemoteOptions {
+            home: home.path().into(),
+            config_home: home.path().into(),
+            workspace: workspace.path().into(),
+            ..options_with_approval(ApprovalMode::Ask)
+        })
+        .unwrap();
+        let shared = control.shared.clone();
+        let policy = shared.policy("chat-1", &Config::default().permissions);
+        let run = Arc::new(Run {
+            snapshot: Mutex::new(Snapshot {
+                session: Some("chat-1".into()),
+                run_id: Some("run-1".into()),
+                ..Default::default()
+            }),
+            done: AtomicBool::new(false),
+        });
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let run_for_prompt = run.clone();
+        let prompt_task = tokio::spawn(async move {
+            let action = Action::Shell {
+                command: "cargo test".into(),
+                timeout_secs: None,
+            };
+            let grant = shell_grant("cargo test");
+            prompt_browser(&run_for_prompt, &action, grant.as_ref(), &cancel_rx)
+        });
+        // Wait until the approval is published on the snapshot.
+        for _ in 0..50 {
+            if locked(&run.snapshot).approval.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(locked(&run.snapshot).approval.is_some());
+        // The policy mutex is NOT held across the wait, so `try_lock` and `end_grants` never stall.
+        assert!(policy.try_lock().is_ok());
+        shared.end_grants("chat-1");
+
+        let started = std::time::Instant::now();
+        let _ = cancel_tx.send(true);
+        let choice = prompt_task.await.unwrap();
+        assert_eq!(choice, ApprovalChoice::No);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "cancellation should wake approval wait immediately"
+        );
+    }
+
+    #[tokio::test]
+    async fn begin_validates_submission_preconditions_before_mutating_profile_or_grants() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        let mut cloud = config.profiles["local"].clone();
+        cloud.base_url = "https://api.example.com/v1".into();
+        cloud.model = "cloud-planner".into();
+        config.profiles.insert("cloud".into(), cloud);
+        config.profiles.get_mut("local").unwrap().routing.planner =
+            Some(builder_config::RoleTarget {
+                profile: Some("cloud".into()),
+                model: None,
+            });
+        config.save(home.path()).unwrap();
+
+        let control = crate::remote::RemoteControl::new(RemoteOptions {
+            home: home.path().into(),
+            config_home: home.path().into(),
+            workspace: workspace.path().into(),
+            ..options_with_approval(ApprovalMode::Ask)
+        })
+        .unwrap();
+        let shared = control.shared.clone();
+        let mut store = Store::open(home.path()).unwrap();
+        let id = store
+            .create("hi", "local", workspace.path(), "system")
+            .unwrap();
+        let gate =
+            builder_config::Gate::read(workspace.path(), &config.trusted_workspaces).unwrap();
+        let (stack, _) =
+            builder_app::bootstrap::startup::open_stack(&config, &gate, Some("local")).unwrap();
+        let profile = config.profiles["local"].clone();
+        let mut state = crate::remote::session::chat_session(
+            &shared.options,
+            &config,
+            stack,
+            ProfileOverrides::default(),
+            &profile,
+        );
+        let ws = Workspace::open(
+            workspace.path(),
+            &gate,
+            home.path(),
+            builder_tools::WorkspacePolicy::of(&config),
+        )
+        .unwrap();
+        let (mut agent, _) =
+            open_agent(&shared, &config, ws, profile, None, &id, ApprovalMode::Ask).unwrap();
+        let policy = shared.policy(&id, &config.permissions);
+        let action = Action::Shell {
+            command: "cargo test".into(),
+            timeout_secs: None,
+        };
+        assert!(
+            policy
+                .lock()
+                .unwrap()
+                .authorize_with(ApprovalMode::Ask, &action, |_, _| ApprovalChoice::Prefix)
+        );
+        let run = Run {
+            snapshot: Mutex::new(Snapshot {
+                session: Some(id.clone()),
+                ..Default::default()
+            }),
+            done: AtomicBool::new(false),
+        };
+        let bad_request: RunRequest = serde_json::from_value(json!({
+            "request_id": Uuid::new_v4().to_string(),
+            "session": id,
+            "plan_mode": true,
+            "operation": {"action": "message", "prompt": "   "}
+        }))
+        .unwrap();
+        let err = begin(
+            &run,
+            &mut state,
+            &mut agent,
+            &mut store,
+            &policy,
+            &bad_request,
+            &Default::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("empty"), "{err:#}");
+        // Session grants and active profile remain untouched on rejected submission.
+        assert!(policy.lock().unwrap().session_summary().is_some());
+        assert_eq!(agent.profile.model, config.profiles["local"].model);
+        assert!(!state.router.plan_mode());
     }
 }

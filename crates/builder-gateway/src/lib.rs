@@ -28,7 +28,7 @@ use std::{
     time::{Duration, Instant},
 };
 use storage::{DeviceRecord, create_private_directory, load_device};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 
 /// The gateway's shared state, read through a poisoned lock: every critical section inserts,
 /// removes or replaces whole values, so a panic caught elsewhere leaves
@@ -44,6 +44,7 @@ const INVITATION_LIFETIME: Duration = Duration::from_secs(10 * 60);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_INVITATIONS: usize = 32;
 const MAX_PENDING_REQUESTS: usize = 32;
+const MAX_PREAUTH_CONNECTIONS: usize = 32;
 
 pub struct GatewayOptions {
     pub origin: String,
@@ -72,6 +73,11 @@ struct Shared {
     device_path: PathBuf,
     device: Mutex<Option<DeviceRecord>>,
     invitations: Mutex<HashMap<String, Invitation>>,
+    /// Serializes device enrollment so disk persistence runs off-thread without
+    /// holding any `std::sync::Mutex`.
+    enroll_lock: tokio::sync::Mutex<()>,
+    /// Bounds concurrent unauthenticated pre-auth WebSocket connections.
+    preauth: Arc<Semaphore>,
     connection: Mutex<Option<Connection>>,
     pending: Mutex<HashMap<String, PendingRequest>>,
     host_limits: HostLimits,
@@ -93,6 +99,7 @@ struct Connection {
     generation: String,
     device_id: String,
     owner: String,
+    token_hash: String,
     outgoing: mpsc::Sender<GatewayMessage>,
 }
 
@@ -139,6 +146,8 @@ impl Gateway {
                 device_path,
                 device: Mutex::new(device),
                 invitations: Mutex::new(HashMap::new()),
+                enroll_lock: tokio::sync::Mutex::new(()),
+                preauth: Arc::new(Semaphore::new(MAX_PREAUTH_CONNECTIONS)),
                 connection: Mutex::new(None),
                 pending: Mutex::new(HashMap::new()),
                 host_limits: HOST_LIMITS,

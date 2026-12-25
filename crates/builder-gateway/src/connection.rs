@@ -1,5 +1,6 @@
 //! Host WebSocket lifecycle, heartbeats, and connection generation ownership.
 use super::pairing::authenticate_host;
+use super::security::{constant_time_equal, problem};
 use super::{Connection, DeviceResponse, MAX_PENDING_REQUESTS, Shared};
 use crate::locked;
 use anyhow::{Result, ensure};
@@ -8,6 +9,7 @@ use axum::{
         State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
+    http::StatusCode,
     response::Response,
 };
 use builder_remote_protocol::{
@@ -15,7 +17,10 @@ use builder_remote_protocol::{
 };
 use futures_util::SinkExt;
 use std::{sync::Arc, time::Duration};
-use tokio::{sync::mpsc, time::Instant};
+use tokio::{
+    sync::{OwnedSemaphorePermit, mpsc},
+    time::Instant,
+};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy)]
@@ -43,13 +48,23 @@ pub(super) async fn connect_host(
     State(shared): State<Arc<Shared>>,
     upgrade: WebSocketUpgrade,
 ) -> Response {
+    let Ok(permit) = shared.preauth.clone().try_acquire_owned() else {
+        return problem(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many pending host connections",
+        );
+    };
     upgrade
         .max_message_size(MAX_WIRE_MESSAGE)
         .max_frame_size(MAX_WIRE_MESSAGE)
-        .on_upgrade(move |socket| host_socket(shared, socket))
+        .on_upgrade(move |socket| host_socket(shared, socket, permit))
 }
 
-async fn host_socket(shared: Arc<Shared>, mut socket: WebSocket) {
+async fn host_socket(
+    shared: Arc<Shared>,
+    mut socket: WebSocket,
+    preauth_permit: OwnedSemaphorePermit,
+) {
     let first = tokio::time::timeout(Duration::from_secs(10), socket.recv()).await;
     let hello = match first {
         Ok(Some(Ok(Message::Text(text)))) if text.len() <= MAX_WIRE_MESSAGE => {
@@ -75,13 +90,15 @@ async fn host_socket(shared: Arc<Shared>, mut socket: WebSocket) {
         send_error(&mut socket, "Unsupported or invalid Builder host identity").await;
         return;
     }
-    let authenticated = match authenticate_host(&shared, &device_id, &device_name, credential) {
+    let authenticated = match authenticate_host(&shared, &device_id, &device_name, credential).await
+    {
         Ok(authenticated) => authenticated,
         Err(error) => {
             send_error(&mut socket, &format!("{error:#}")).await;
             return;
         }
     };
+    drop(preauth_permit);
     let ready = GatewayMessage::Ready {
         protocol: PROTOCOL_VERSION,
         device_id: device_id.clone(),
@@ -96,16 +113,18 @@ async fn host_socket(shared: Arc<Shared>, mut socket: WebSocket) {
 
     let generation = Uuid::new_v4().to_string();
     let (outgoing, mut requests) = mpsc::channel(MAX_PENDING_REQUESTS);
-    {
-        let mut connection = locked(&shared.connection);
-        *connection = Some(Connection {
+    if !install_connection(
+        &shared,
+        Connection {
             generation: generation.clone(),
             device_id,
             owner: authenticated.owner,
+            token_hash: authenticated.token_hash,
             outgoing,
-        });
+        },
+    ) {
+        return;
     }
-    fail_other_generations(&shared, &generation);
     let limits = shared.host_limits;
     let mut heartbeat = tokio::time::interval(limits.heartbeat);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -153,21 +172,7 @@ async fn host_socket(shared: Arc<Shared>, mut socket: WebSocket) {
             }
         }
     }
-    let removed = {
-        let mut connection = locked(&shared.connection);
-        if connection
-            .as_ref()
-            .is_some_and(|current| current.generation == generation)
-        {
-            connection.take();
-            true
-        } else {
-            false
-        }
-    };
-    if removed {
-        fail_generation(&shared, &generation);
-    }
+    remove_connection(&shared, &generation);
 }
 
 async fn send_error(socket: &mut WebSocket, message: &str) {
@@ -203,10 +208,34 @@ async fn send_message(socket: &mut WebSocket, message: Message, deadline: Durati
     Ok(())
 }
 
-fn fail_generation(shared: &Shared, generation: &str) {
-    locked(&shared.pending).retain(|_, pending| pending.generation != generation);
+/// Replace the active host connection and fail requests belonging to any other
+/// generation atomically under `shared.device -> shared.connection -> shared.pending`,
+/// refusing stale connections whose device or token hash no longer matches the
+/// currently enrolled device.
+pub(super) fn install_connection(shared: &Shared, next: Connection) -> bool {
+    let device = locked(&shared.device);
+    let matches = device.as_ref().is_some_and(|device| {
+        device.id == next.device_id
+            && device.owner == next.owner
+            && constant_time_equal(&device.token_hash, &next.token_hash)
+    });
+    if !matches {
+        return false;
+    }
+    let mut connection = locked(&shared.connection);
+    let active_generation = next.generation.clone();
+    *connection = Some(next);
+    locked(&shared.pending).retain(|_, pending| pending.generation == active_generation);
+    true
 }
 
-fn fail_other_generations(shared: &Shared, generation: &str) {
-    locked(&shared.pending).retain(|_, pending| pending.generation == generation);
+fn remove_connection(shared: &Shared, generation: &str) {
+    let mut connection = locked(&shared.connection);
+    if connection
+        .as_ref()
+        .is_some_and(|current| current.generation == generation)
+    {
+        connection.take();
+        locked(&shared.pending).retain(|_, pending| pending.generation != generation);
+    }
 }

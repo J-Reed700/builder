@@ -1,5 +1,5 @@
 // Live subagent panel below the composer, /tasks modal, transcript viewer, and subagent approvals.
-const { boot, response, entry } = require('./harness.cjs');
+const { boot, response, deferred, chat, entry } = require('./harness.cjs');
 let app;
 afterEach(() => app?.cleanup());
 
@@ -303,5 +303,72 @@ describe('subagent panel, /tasks, transcript viewer, and approvals', () => {
     const turn = app.get('subagent-messages').querySelector('article');
     expect(turn.querySelector('.prose')).toBeNull();
     expect(turn.querySelector('.tool-calls').textContent).toBe('list_files({})');
+  });
+
+  test('stale tasks and transcript responses or errors after refresh, chat switch, or close are ignored', async () => {
+    await ready({ chats: [chat(), chat('two', 'Second chat')] });
+    route('/api/commands', {
+      commands: [{ name: '/tasks', summary: 'List subagents', usage: '/tasks' }],
+    });
+    await app.login();
+    await app.open('one');
+
+    // Stale tasks response from an earlier load is ignored when a newer refresh completes.
+    const slowTasks = deferred();
+    app.override(c => c.path === '/api/sessions/one/subagents', () => slowTasks.promise);
+    await app.click('palette-open');
+    await app.type('palette-input', '/tasks');
+    app.get('palette-list').querySelector('button').click();
+    await app.flush();
+
+    route('/api/sessions/one/subagents', { subagents: [sampleSubagent({ description: 'Fresh task' })] });
+    await app.click('tasks-refresh');
+    slowTasks.resolve(response({ subagents: [sampleSubagent({ description: 'Stale task' })] }));
+    await app.flush();
+    expect(text('tasks-list')).toContain('Fresh task');
+    expect(text('tasks-list')).not.toContain('Stale task');
+
+    // Stale tasks error after closing dialog does not surface an error banner.
+    const errTasks = deferred();
+    app.override(c => c.path === '/api/sessions/one/subagents', () => errTasks.promise);
+    await app.click('tasks-refresh');
+    await app.click('tasks-close');
+    errTasks.resolve(response({ error: 'Late tasks error' }, 500));
+    await app.flush();
+    expect(app.get('error').hidden).toBe(true);
+
+    // Refreshing tasks when no chat is selected is a safe no-op.
+    await app.click('new');
+    await app.click('tasks-refresh');
+    await app.open('one');
+
+    // Stale transcript response and stale transcript error after closing dialog are ignored.
+    route('/api/status', {
+      workspace: '/tmp/ws',
+      approval_mode: 'ask',
+      states: [{ phase: 'idle', session: 'one' }],
+      subagents: [sampleSubagent()],
+      subagent_approvals: [],
+    });
+    const slowTranscript = deferred();
+    app.override(c => c.path === '/api/sessions/child-11111111/messages', () => slowTranscript.promise);
+    await app.poll();
+    [...app.get('subagents-list').querySelectorAll('button')].find(b => b.textContent === 'Inspect').click();
+    await app.flush();
+
+    route('/api/sessions/child-11111111/messages', { entries: [entry(1, 'assistant', 'Fresh transcript')], next_before: null });
+    await app.click('subagent-refresh');
+    slowTranscript.resolve(response({ entries: [entry(1, 'assistant', 'Stale transcript')], next_before: null }));
+    await app.flush();
+    expect(text('subagent-messages')).toContain('Fresh transcript');
+    expect(text('subagent-messages')).not.toContain('Stale transcript');
+
+    const errTranscript = deferred();
+    app.override(c => c.path === '/api/sessions/child-11111111/messages', () => errTranscript.promise);
+    await app.click('subagent-refresh');
+    await app.click('subagent-close');
+    errTranscript.resolve(response({ error: 'Late transcript error' }, 500));
+    await app.flush();
+    expect(app.get('error').hidden).toBe(true);
   });
 });

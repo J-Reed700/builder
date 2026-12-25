@@ -53,13 +53,15 @@ function pollDelay() {
 }
 function schedulePoll() {
   clearTimeout(pollTimer);
+  pollTimer = null;
+  if (!app.token || $('app').hidden) return;
   pollTimer = setTimeout(async () => { await refresh(); schedulePoll(); }, pollDelay());
 }
 // Anything the user does, or a run that is working, returns polling to full speed.
 function wake() { if (idleSteps) { idleSteps = 0; schedulePoll(); } }
 document.addEventListener('pointerdown', wake);
 document.addEventListener('keydown', wake);
-document.addEventListener('visibilitychange', () => { if (!document.hidden) { idleSteps = 0; refresh().finally(schedulePoll); } });
+document.addEventListener('visibilitychange', () => { if (!document.hidden && app.token && !$('app').hidden) { idleSteps = 0; refresh().finally(schedulePoll); } });
 export async function refresh() {
   if (polling || !app.token || $('app').hidden) return;
   polling = true;
@@ -114,6 +116,7 @@ const DIALOGS = ['folder-dialog', 'palette-dialog', 'manage-dialog', 'export-dia
 $('connect').onsubmit = event => { event.preventDefault(); const value = $('token').value.trim(); $('token').value = ''; connect(value, $('remember').checked); };
 $('profile').onchange = () => { app.newModel = ''; syncComposerModels(); };
 $('disconnect').onclick = () => {
+  clearTimeout(pollTimer); pollTimer = null;
   app.token = app.gatewayMode ? 'gateway' : ''; rememberToken(''); app.newFolder = ''; app.newModel = ''; app.planMode = false; app.planFor = ''; app.attachments = []; clearCommands(); renderAttachments(); setDrawer(false); setInspector(false);
   resetFiles(); resetModels(); resetSubagents(); $('model').replaceChildren();
   for (const id of DIALOGS) $(id).close();

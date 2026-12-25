@@ -6,7 +6,7 @@ use super::{
     session::{self, Admitted, ChatProfile, OverrideEdit},
 };
 use crate::remote::locked;
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
@@ -64,8 +64,14 @@ async fn sessions(
             &query.search,
         )?;
         let next = (sessions.len() == 50).then_some(query.offset.saturating_add(50));
+        let host_root =
+            dunce::canonicalize(&options.workspace).unwrap_or_else(|_| options.workspace.clone());
         let sessions: Vec<Value> = sessions
             .iter()
+            .filter(|chat| {
+                dunce::canonicalize(&chat.session.workspace)
+                    .is_ok_and(|canonical| canonical.starts_with(&host_root))
+            })
             .map(|chat| {
                 let mut value = serde_json::to_value(chat).unwrap();
                 value["folder"] = json!(folder_name(options, &chat.session.workspace));
@@ -124,7 +130,11 @@ pub(super) fn scoped_session(
     let session = store.session(id).map_err(|_| missing())?;
     // A chat may live in any folder at or below the host root, so the boundary
     // is a prefix check rather than an exact match (see `chat_sessions_within`).
-    if !session.workspace.starts_with(&options.workspace) {
+    // Canonicalize both paths so a symlink inside the host root cannot escape it.
+    let canonical = dunce::canonicalize(&session.workspace).map_err(|_| missing())?;
+    let host_root =
+        dunce::canonicalize(&options.workspace).unwrap_or_else(|_| options.workspace.clone());
+    if !canonical.starts_with(&host_root) {
         return Err(missing());
     }
     Ok(session)
@@ -146,19 +156,115 @@ pub(super) fn folder_name(options: &RemoteOptions, workspace: &FilePath) -> Stri
         .unwrap_or_default()
 }
 
-/// Resolve a browser-supplied folder to an existing directory inside the root.
-/// Reuses the tool workspace boundary, so `..`, symlink escapes, and `.git`
-/// internals are rejected the same way file tools reject them.
-pub(super) fn chat_folder(options: &RemoteOptions, folder: Option<&str>) -> Result<PathBuf> {
+/// Why a requested chat folder was rejected.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum FolderError {
+    Invalid(String),
+    Forbidden(String),
+}
+
+impl std::fmt::Display for FolderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(message) | Self::Forbidden(message) => f.write_str(message),
+        }
+    }
+}
+
+/// Resolve a browser-supplied folder to an existing, non-hidden directory
+/// inside the host root, distinguishing malformed paths from forbidden targets.
+pub(super) fn resolve_chat_folder(
+    options: &RemoteOptions,
+    folder: Option<&str>,
+) -> std::result::Result<PathBuf, FolderError> {
     let folder = folder.unwrap_or("").trim();
-    ensure!(folder.len() <= 4096, "Folder path is too long");
-    let root = Workspace::read_only(&options.workspace)?;
-    let resolved = root.resolve(folder)?;
-    ensure!(
-        resolved.is_dir(),
-        "Chat folder must be an existing directory inside the workspace"
-    );
-    Ok(resolved)
+    if folder.contains('\0') {
+        return Err(FolderError::Invalid(
+            "Folder path cannot contain a NUL byte".into(),
+        ));
+    }
+    if folder.len() > 4096 {
+        return Err(FolderError::Invalid("Folder path is too long".into()));
+    }
+    let mut clean = PathBuf::new();
+    for component in FilePath::new(folder).components() {
+        match component {
+            std::path::Component::Normal(name) => clean.push(name),
+            std::path::Component::CurDir => {}
+            _ => {
+                return Err(FolderError::Invalid(
+                    "Use a folder path inside the workspace, without `..` or a leading `/`".into(),
+                ));
+            }
+        }
+    }
+    if clean
+        .components()
+        .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
+    {
+        return Err(FolderError::Forbidden(
+            "Hidden folders cannot be selected remotely".into(),
+        ));
+    }
+    let host_root = dunce::canonicalize(&options.workspace)
+        .map_err(|error| FolderError::Invalid(format!("{error}")))?;
+    let joined = host_root.join(&clean);
+    let resolved = dunce::canonicalize(&joined).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            FolderError::Invalid(
+                "Chat folder must be an existing directory inside the workspace".into(),
+            )
+        } else {
+            FolderError::Invalid(format!("{error}"))
+        }
+    })?;
+    let Ok(relative) = resolved.strip_prefix(&host_root) else {
+        return Err(FolderError::Forbidden(
+            "Chat folder resolves outside the workspace".into(),
+        ));
+    };
+    if !resolved.is_dir() {
+        return Err(FolderError::Invalid(
+            "Chat folder must be an existing directory inside the workspace".into(),
+        ));
+    }
+    if relative
+        .components()
+        .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
+        || builder_tools::is_sensitive_path(relative)
+        || builder_config::trust::is_gated_path(relative)
+        || builder_config::trust::is_protected_git_path(relative)
+    {
+        return Err(FolderError::Forbidden(
+            "Hidden or protected folders cannot be selected remotely".into(),
+        ));
+    }
+    for excluded in [&options.config_home, &options.home] {
+        if let Ok(excluded) = dunce::canonicalize(excluded)
+            && excluded != host_root
+            && !host_root.starts_with(&excluded)
+            && resolved.starts_with(&excluded)
+        {
+            return Err(FolderError::Forbidden(
+                "Folders inside Builder's configuration or data directory cannot be selected remotely"
+                    .into(),
+            ));
+        }
+    }
+    // Confirm the tool workspace boundary agrees.
+    let root = Workspace::read_only(&host_root)
+        .map_err(|error| FolderError::Invalid(format!("{error:#}")))?;
+    let checked = root
+        .resolve(&relative.to_string_lossy())
+        .map_err(|error| FolderError::Forbidden(format!("{error:#}")))?;
+    Ok(checked)
+}
+
+/// Resolve a browser-supplied folder to an existing directory inside the root.
+/// Reuses the tool workspace boundary, so `..`, symlink escapes, hidden
+/// directories, config/data directories, and `.git` internals are rejected.
+pub(super) fn chat_folder(options: &RemoteOptions, folder: Option<&str>) -> Result<PathBuf> {
+    resolve_chat_folder(options, folder).map_err(anyhow::Error::msg)
 }
 
 #[derive(Default, Deserialize)]

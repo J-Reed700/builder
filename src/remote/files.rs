@@ -12,7 +12,7 @@
 //! with a single hard link, so a name linked to a file elsewhere cannot lead
 //! outside. This is a blocklist and an ignore list, not a secret scanner.
 
-use super::catalog::{chat_folder, scoped_session};
+use super::catalog::{FolderError, resolve_chat_folder, scoped_session};
 use super::error::ApiError;
 use super::{RemoteOptions, Shared};
 use crate::remote::locked;
@@ -121,6 +121,10 @@ impl From<std::io::Error> for FileError {
 
 /// The folder the policy guards and the places it must never serve.
 pub(super) struct Policy {
+    /// The host's top-level exposed workspace (`options.workspace`).
+    /// Sensitive paths, hidden components, and ancestor ignore rules are always
+    /// evaluated relative to `host_root`, even when `root` is a subfolder.
+    host_root: PathBuf,
     root: PathBuf,
     /// Builder's own configuration and data directories, which can sit inside
     /// the folder (the data directory holds the remote token).
@@ -145,8 +149,16 @@ pub(super) struct Contents {
 
 impl Policy {
     pub(super) fn new(options: &RemoteOptions, folder: &Path) -> Result<Self, FileError> {
+        let host_root = dunce::canonicalize(&options.workspace)?;
+        let root = dunce::canonicalize(folder)?;
+        if !root.starts_with(&host_root) {
+            return Err(FileError::Forbidden(
+                "Folder resolves outside the host workspace".into(),
+            ));
+        }
         Ok(Self {
-            root: dunce::canonicalize(folder)?,
+            host_root,
+            root,
             excluded: [&options.config_home, &options.home]
                 .into_iter()
                 .filter_map(|path| dunce::canonicalize(path).ok())
@@ -185,9 +197,18 @@ impl Policy {
         let inside = resolved.strip_prefix(&self.root).map_err(|_| {
             FileError::Forbidden(format!("'{}' resolves outside the folder", shown.display()))
         })?;
-        // A link inside the folder may point at something the policy hides.
+        let from_host = resolved.strip_prefix(&self.host_root).map_err(|_| {
+            FileError::Forbidden(format!(
+                "'{}' resolves outside the workspace",
+                shown.display()
+            ))
+        })?;
+        // Check both relative to the chat folder and relative to the host root
+        // so a subfolder cannot split a sensitive pair (e.g. `.aws` + `credentials`)
+        // or bypass dot-directory hiding and ancestor ignore rules.
         refuse_hidden(inside)?;
-        self.refuse_ignored(inside)?;
+        refuse_hidden(from_host)?;
+        self.refuse_ignored(from_host, inside)?;
         if self
             .excluded
             .iter()
@@ -201,38 +222,35 @@ impl Policy {
         Ok((resolved, inside))
     }
 
-    /// The ignore rules of the folder `directory` (inside the root), cached.
+    /// The ignore rules of the folder `directory` (inside the host root), cached.
     fn rules_of(&self, directory: &Path) -> Arc<Gitignore> {
         let mut cache = locked(&self.rules);
         cache
             .entry(directory.to_owned())
             .or_insert_with(|| {
                 let mut builder = GitignoreBuilder::new(directory);
-                for name in [".gitignore", ".ignore"] {
+                for name in [".gitignore", ".ignore", ".git/info/exclude"] {
                     // A file that cannot be read or parsed hides nothing.
                     let _ = builder.add(directory.join(name));
-                }
-                if directory == self.root {
-                    let _ = builder.add(directory.join(".git/info/exclude"));
                 }
                 Arc::new(builder.build().unwrap_or_else(|_| Gitignore::empty()))
             })
             .clone()
     }
 
-    /// Whether the ignore rules hide `inside`, or one of the folders on the
-    /// way to it. The rules of the deepest folder decide first, as git does,
-    /// and the user's global excludes come last.
-    fn ignored(&self, inside: &Path, is_dir: bool) -> bool {
+    /// Whether the ignore rules hide `from_host`, or one of the folders on the
+    /// way to it starting at `host_root`. The rules of the deepest folder decide
+    /// first, as git does, and the user's global excludes come last.
+    fn ignored(&self, from_host: &Path, is_dir: bool) -> bool {
         let mut prefix = PathBuf::new();
-        let parts: Vec<_> = inside.components().collect();
+        let parts: Vec<_> = from_host.components().collect();
         for (index, part) in parts.iter().enumerate() {
             prefix.push(part);
             let last = index + 1 == parts.len();
-            let absolute = self.root.join(&prefix);
+            let absolute = self.host_root.join(&prefix);
             let directory = !last || is_dir;
-            let mut folders = vec![self.root.clone()];
-            let mut walked = self.root.clone();
+            let mut folders = vec![self.host_root.clone()];
+            let mut walked = self.host_root.clone();
             for earlier in &parts[..index] {
                 walked.push(earlier);
                 folders.push(walked.clone());
@@ -253,12 +271,16 @@ impl Policy {
         false
     }
 
-    fn refuse_ignored(&self, inside: &Path) -> Result<(), FileError> {
-        let is_dir = self.root.join(inside).is_dir();
-        if self.ignored(inside, is_dir) {
+    fn refuse_ignored(&self, from_host: &Path, display: &Path) -> Result<(), FileError> {
+        let is_dir = self.host_root.join(from_host).is_dir();
+        if self.ignored(from_host, is_dir) {
+            let shown = if display.as_os_str().is_empty() {
+                show(from_host)
+            } else {
+                show(display)
+            };
             return Err(FileError::Forbidden(format!(
-                "'{}' is ignored by the folder's ignore rules and is not served remotely",
-                show(inside)
+                "'{shown}' is ignored by the folder's ignore rules and is not served remotely"
             )));
         }
         Ok(())
@@ -359,7 +381,7 @@ impl Policy {
     /// to compare (not unix), only the path is checked.
     fn verify(&self, opened: &std::fs::Metadata, resolved: &Path) -> Result<(), FileError> {
         let now = dunce::canonicalize(resolved)?;
-        if now != resolved || !now.starts_with(&self.root) {
+        if now != resolved || !now.starts_with(&self.root) || !now.starts_with(&self.host_root) {
             return Err(FileError::Forbidden(
                 "The path changed while it was being opened".into(),
             ));
@@ -607,8 +629,12 @@ pub(super) async fn load_attachments(
                 let store = Store::open(&options.home)?;
                 scoped_session(&store, options, id)?.workspace
             }
-            None => chat_folder(options, workspace.as_deref())
-                .map_err(|error| ApiError::bad_request(format!("{error:#}")))?,
+            None => {
+                resolve_chat_folder(options, workspace.as_deref()).map_err(|error| match error {
+                    FolderError::Invalid(message) => ApiError::bad_request(message),
+                    FolderError::Forbidden(message) => ApiError::forbidden(message),
+                })?
+            }
         };
         Ok(Policy::new(options, &folder)?.attach(&paths)?)
     })
@@ -639,8 +665,11 @@ async fn with_policy<T: Send + 'static>(
 ) -> Result<T, ApiError> {
     tokio::task::spawn_blocking(move || {
         let options = &shared.options;
-        let folder = chat_folder(options, workspace.as_deref())
-            .map_err(|error| FileError::Invalid(format!("{error:#}")))?;
+        let folder =
+            resolve_chat_folder(options, workspace.as_deref()).map_err(|error| match error {
+                FolderError::Invalid(message) => FileError::Invalid(message),
+                FolderError::Forbidden(message) => FileError::Forbidden(message),
+            })?;
         work(&Policy::new(options, &folder)?)
     })
     .await
@@ -714,8 +743,10 @@ mod tests {
     use super::*;
 
     fn policy(dir: &Path) -> Policy {
+        let root = dunce::canonicalize(dir).unwrap();
         Policy {
-            root: dunce::canonicalize(dir).unwrap(),
+            host_root: root.clone(),
+            root,
             excluded: Vec::new(),
             global: Gitignore::empty(),
             rules: Mutex::new(HashMap::new()),
@@ -765,5 +796,73 @@ mod tests {
                 Err(FileError::TooLarge(_))
             ));
         }
+    }
+
+    #[test]
+    fn a_subfolder_cannot_bypass_sensitive_paths_dotdirs_excluded_or_ancestor_ignores() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        let cfg = ws.join("builder-cfg");
+        let data = ws.join("builder-data");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(cfg.join("config.toml"), "secret = 1\n").unwrap();
+        std::fs::write(data.join("remote-token"), "tok\n").unwrap();
+
+        for (sub, file) in [
+            (".aws", "credentials"),
+            (".kube", "config"),
+            (".docker", "config.json"),
+            (".cargo", "credentials.toml"),
+            (".config/gh", "hosts.yml"),
+            ("gh", "hosts.yml"),
+        ] {
+            let folder = ws.join(sub);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join(file), "SECRET\n").unwrap();
+        }
+        std::fs::create_dir_all(ws.join("sub")).unwrap();
+        std::fs::create_dir_all(ws.join(".git/info")).unwrap();
+        std::fs::write(ws.join(".gitignore"), "ignored-by-git.txt\n").unwrap();
+        std::fs::write(ws.join(".ignore"), "ignored-by-dotignore.txt\n").unwrap();
+        std::fs::write(ws.join(".git/info/exclude"), "ignored-by-exclude.txt\n").unwrap();
+        std::fs::write(ws.join("sub/ignored-by-git.txt"), "nope\n").unwrap();
+        std::fs::write(ws.join("sub/ignored-by-dotignore.txt"), "nope\n").unwrap();
+        std::fs::write(ws.join("sub/ignored-by-exclude.txt"), "nope\n").unwrap();
+        std::fs::write(ws.join("sub/ok.txt"), "visible\n").unwrap();
+
+        let options = RemoteOptions {
+            home: data.clone(),
+            config_home: cfg.clone(),
+            workspace: ws.to_path_buf(),
+            profile: None,
+            flags: Default::default(),
+            approval: builder_app::agent::ApprovalMode::Ask,
+            max_rounds: None,
+            origin: "http://127.0.0.1:7432".into(),
+        };
+
+        for (sub, file) in [
+            (".aws", "credentials"),
+            (".kube", "config"),
+            (".docker", "config.json"),
+            (".cargo", "credentials.toml"),
+            (".config/gh", "hosts.yml"),
+            ("gh", "hosts.yml"),
+            ("builder-cfg", "config.toml"),
+            ("builder-data", "remote-token"),
+            ("sub", "ignored-by-git.txt"),
+            ("sub", "ignored-by-dotignore.txt"),
+            ("sub", "ignored-by-exclude.txt"),
+        ] {
+            let policy = Policy::new(&options, &ws.join(sub)).unwrap();
+            assert!(
+                matches!(policy.read(file, 1024), Err(FileError::Forbidden(_))),
+                "expected {sub}/{file} to be forbidden"
+            );
+        }
+
+        let sub_policy = Policy::new(&options, &ws.join("sub")).unwrap();
+        assert_eq!(sub_policy.read("ok.txt", 1024).unwrap().text, "visible\n");
     }
 }

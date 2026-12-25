@@ -211,3 +211,32 @@ test('live output, reasoning, errors and todo progress stay distinct from saved 
   expect(app.get('todos').hidden).toBe(true);
   expect(app.get('live').hidden).toBe(true);
 });
+
+test('approval buttons refuse to post if the rendered approval ID or run ID no longer matches', async () => {
+  await ready(); await app.open();
+  await phase('awaiting_approval', { approval: { id: 'approval-one', description: 'write safe.txt', grant: { label: 'write' } } });
+  expect(app.get('approval').dataset.approvalId).toBe('approval-one');
+  expect(app.get('approval').dataset.runId).toBe('run-one');
+
+  // Simulate TOCTOU clickjacking: card dataset disagrees with the live approval ID.
+  app.get('approval').dataset.approvalId = 'approval-stale';
+  await app.click('allow');
+  await app.click('deny');
+  await app.click('allow-grant');
+  expect(app.posts('/api/approval')).toHaveLength(0);
+
+  // Restore approval ID but mismatch run ID.
+  app.get('approval').dataset.approvalId = 'approval-one';
+  app.get('approval').dataset.runId = 'run-other';
+  await app.click('allow');
+  expect(app.posts('/api/approval')).toHaveLength(0);
+
+  // Matching IDs post cleanly with scope.
+  app.get('approval').dataset.runId = 'run-one';
+  app.override(c => c.path === '/api/approval', () => { app.state.states[0].approval = null; return response({}); });
+  await app.click('allow-grant');
+  expect(app.posts('/api/approval')).toEqual([
+    expect.objectContaining({ body: { run_id: 'run-one', approval_id: 'approval-one', allow: true, scope: 'grant' } }),
+  ]);
+  expect(app.get('approval').dataset.approvalId).toBeUndefined();
+});
