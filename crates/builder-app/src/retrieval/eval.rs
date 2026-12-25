@@ -123,39 +123,6 @@ pub fn score(relevant: &[Region], ranked: &[Region]) -> Result<Metrics> {
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    fn region(path: &str, start: usize, end: usize) -> Region {
-        Region {
-            path: path.into(),
-            lines: [start, end],
-        }
-    }
-    #[test]
-    fn duplicate_chunks_do_not_inflate_metrics() {
-        let metrics = score(
-            &[region("a", 10, 20)],
-            &[
-                region("wrong", 1, 5),
-                region("a", 10, 15),
-                region("a", 12, 18),
-            ],
-        )
-        .unwrap();
-        assert_eq!(metrics.reciprocal_rank, 0.5);
-        assert_eq!(metrics.file_recall, 1.0);
-        assert_eq!(metrics.returned_lines, 14);
-        assert_eq!(metrics.line_recall, 9.0 / 11.0);
-    }
-    #[test]
-    fn misses_and_invalid_labels_are_explicit() {
-        assert_eq!(score(&[region("a", 1, 2)], &[]).unwrap().file_ndcg, 0.0);
-        assert!(score(&[], &[]).is_err());
-        assert!(score(&[region("a", 2, 1)], &[]).is_err());
-    }
-}
-
 /// Per-case quality gates, independent of production retrieval configuration.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -339,4 +306,37 @@ pub fn assess(
     }
     report.passed = report.failures.is_empty();
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn region(path: &str, start: usize, end: usize) -> Region {
+        Region {
+            path: path.into(),
+            lines: [start, end],
+        }
+    }
+    #[test]
+    fn duplicate_chunks_do_not_inflate_metrics() {
+        let metrics = score(
+            &[region("a", 10, 20)],
+            &[
+                region("wrong", 1, 5),
+                region("a", 10, 15),
+                region("a", 12, 18),
+            ],
+        )
+        .unwrap();
+        assert_eq!(metrics.reciprocal_rank, 0.5);
+        assert_eq!(metrics.file_recall, 1.0);
+        assert_eq!(metrics.returned_lines, 14);
+        assert_eq!(metrics.line_recall, 9.0 / 11.0);
+    }
+    #[test]
+    fn misses_and_invalid_labels_are_explicit() {
+        assert_eq!(score(&[region("a", 1, 2)], &[]).unwrap().file_ndcg, 0.0);
+        assert!(score(&[], &[]).is_err());
+        assert!(score(&[region("a", 2, 1)], &[]).is_err());
+    }
 }

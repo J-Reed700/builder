@@ -21,7 +21,7 @@
         },
         {
           "term": "--no-switch",
-          "description": "Select without pre-warming llama-gate"
+          "description": "Select without asking the server to load it first"
         },
         {
           "term": "--lazy",

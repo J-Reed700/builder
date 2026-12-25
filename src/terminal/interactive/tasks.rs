@@ -25,7 +25,7 @@ pub(super) struct InteractivePoll<'a> {
     pub parent_session: String,
     pub main_context_used: usize,
     pub main_context_window: usize,
-    pub compaction: Option<&'a CompactionTask>,
+    pub compaction: Option<&'a mut CompactionTask>,
     pub subagents: Arc<SubagentManager>,
     /// Whether a finished subagent's report may be delivered now: not while
     /// a paused turn waits for the person, nor after a delivery failed.
@@ -33,8 +33,15 @@ pub(super) struct InteractivePoll<'a> {
 }
 
 impl ComposerPoll for InteractivePoll<'_> {
+    fn notices(&mut self) -> Vec<String> {
+        self.compaction
+            .as_deref()
+            .map(CompactionTask::take_notices)
+            .unwrap_or_default()
+    }
+
     fn status_update(&mut self) -> Option<String> {
-        self.compaction.map(CompactionTask::status)
+        self.compaction.as_deref().map(CompactionTask::status)
     }
 
     fn agent_rows(&mut self) -> Option<(u64, Vec<AgentRow>)> {
@@ -76,6 +83,17 @@ impl ComposerPoll for InteractivePoll<'_> {
 
     fn background_foreground(&mut self) -> usize {
         self.subagents.background_all_foreground()
+    }
+
+    fn cancel_background(&mut self) -> bool {
+        let Some(task) = self.compaction.as_deref_mut() else {
+            return false;
+        };
+        if task.finished() {
+            return false;
+        }
+        task.cancel();
+        true
     }
 }
 

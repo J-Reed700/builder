@@ -83,7 +83,7 @@ impl TransitionReason {
             Self::PlanningStarted => "planning phase",
             Self::ImplementationEntered => "a todo list or a change started implementation",
             Self::AutoReviewStarted => "automated review",
-            Self::ReviewReworkRequested => "review rework",
+            Self::ReviewReworkRequested => "the reviewer asked for changes",
             Self::StallEscalation => "repeated stall recovery",
             Self::ManualEscalation => "manual /escalate",
             Self::Failover => "provider kept failing (failover)",
@@ -174,9 +174,6 @@ impl RouteTransition {
 pub struct RoundSignal {
     pub tool_phase: Phase,
     pub has_todo_list: bool,
-    /// The newest model response of this turn changed a file, or asked for a
-    /// change that was handed to the implementer.
-    pub changed_files: bool,
     /// Number of consecutive progress-stall recovery rounds in this run.
     pub stall_recoveries: usize,
     /// Number of consecutive tool-failure recovery rounds in this run.
@@ -188,7 +185,6 @@ impl Default for RoundSignal {
         Self {
             tool_phase: Phase::Locate,
             has_todo_list: false,
-            changed_files: false,
             stall_recoveries: 0,
             failure_recoveries: 0,
         }
@@ -205,8 +201,8 @@ struct Standing {
     escalated: bool,
     /// The user asked for a review with `/escalate`: the session is on the
     /// reviewer to review the work, not because a stall handed a stuck
-    /// implementation over. Ends when the user leaves the phase, or with the
-    /// first file change it asks for, which the implementer makes.
+    /// implementation over. Ends when the user leaves the phase; the reviewer
+    /// makes the changes it finds needed itself.
     reviewing: bool,
     /// The current phase's target has been resolved and applied, or the user
     /// chose one explicitly. Until then the next round resolves it.

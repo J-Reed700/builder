@@ -120,11 +120,17 @@ async function send(page, prompt) {
   await page.getByRole('button', { name: 'Send', exact: true }).click();
 }
 async function finished(page) { await expect(page.locator('#phase')).toHaveText('Answer saved'); }
-// The approval card sits in the transcript, and the pending call renders above
-// it a moment after it shows: a click before then lands where the card was.
+// The approval card is docked outside the scrolling transcript on desktop; on
+// phone layouts the page still scrolls as one column, so wait for the pending
+// call to render before clicking and confirm the host accepted the decision.
 async function decide(page, name) {
   await expect(page.locator('#messages')).toContainText('write_file');
-  await page.getByRole('button', { name, exact: true }).click();
+  await Promise.all([
+    page.waitForResponse(
+      res => res.url().endsWith('/api/approval') && res.request().method() === 'POST' && res.ok(),
+    ),
+    page.getByRole('button', { name, exact: true }).click(),
+  ]);
 }
 async function drawer(page) {
   const menu = page.getByRole('button', { name: '☰ Chats' });
