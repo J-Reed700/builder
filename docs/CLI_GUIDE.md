@@ -469,7 +469,7 @@ Every change is the same override `/set routing.*` makes, so there is one write 
 
 ### Utility calls: `routing.small`
 
-`routing.small` names the profile and model that answer utility calls: compaction (including its user-memory handoff) and background memory extraction. It is not a routing phase: the session never moves to it, and `/cost` lists its tokens under its own model. It is resolved against your profiles like every other target, and a target that does not exist or cannot chat is an error when a session starts, never a silent fall back to the model in use. `memory.extraction_profile`, when set, still decides memory extraction. A `/profile` switch re-reads `routing.small` from the profile it switches to. Session titles are not model-generated, so they do not use it.
+`routing.small` names the profile and model that answer utility calls: compaction (including its user-memory handoff) and background memory extraction. It is not a routing phase: the session never moves to it, and `/cost` lists its tokens under its own model. It is resolved against your profiles like every other target, and a target that does not exist or cannot chat is an error when a session starts, never a silent fall back to the model in use. On the session's own profile it runs with the session's settings (`/set`, flags, the project), except for the window, output budget and reasoning its `models` entry sets: the session's were chosen for another model. `memory.extraction_profile`, when set, still decides memory extraction. A `/profile` switch re-reads `routing.small` from the profile it switches to. Session titles are not model-generated, so they do not use it.
 
 ### Usage per model: `/cost`
 

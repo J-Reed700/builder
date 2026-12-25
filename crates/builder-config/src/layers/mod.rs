@@ -426,8 +426,9 @@ impl Stack {
     /// for a session whose profile is this stack's and runs as `running`: what
     /// `running.routing.small` resolves to, or `None` when it is unset. A
     /// target on the session's own profile is the running profile with
-    /// another model; any other is derived by [`Self::target_profile`], as a
-    /// role switch to it would be.
+    /// another model, which keeps the limits its own `models` entry sets: the
+    /// session's were chosen for the model it runs. Any other target is derived
+    /// by [`Self::target_profile`], as a role switch to it would be.
     ///
     /// # Errors
     /// The target does not resolve, or a session could not start on it.
@@ -456,6 +457,11 @@ impl Stack {
                     let _ = session.reset_key("model");
                 } else {
                     session.set_model(&profile.model)?;
+                }
+                if profile.model != running.model
+                    && let Some(entry) = self.base.models.get(&profile.model)
+                {
+                    flags.set_model_limits(entry);
                 }
                 let derived = self.resolve(session, &flags)?.profile;
                 self.config.check_run(&name, &derived)?;

@@ -8,7 +8,7 @@ use super::{
         parse_env_var_name,
     },
 };
-use crate::{Api, PipelineSettings, ReasoningEffort, Secret};
+use crate::{Api, ModelSettings, PipelineSettings, ReasoningEffort, Secret};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 
@@ -20,6 +20,22 @@ impl ProfileOverrides {
     /// Set the reasoning effort without going through `KEY=VALUE` text.
     pub fn set_reasoning_effort(&mut self, level: ReasoningEffort) {
         self.patch.reasoning_effort = Some(FieldPatch::Set(level));
+    }
+    /// Set the limits a `models` entry puts on its model: the window, output
+    /// budget and reasoning it names.
+    pub(crate) fn set_model_limits(&mut self, entry: &ModelSettings) {
+        if let Some(window) = entry.context_tokens {
+            self.patch.context_tokens = Some(FieldPatch::Set(window));
+        }
+        if let Some(output) = entry.max_output_tokens {
+            self.patch.max_output_tokens = Some(output);
+        }
+        if let Some(level) = entry.reasoning_effort {
+            self.set_reasoning_effort(level);
+        }
+        if let Some(budget) = entry.reasoning_budget_tokens {
+            self.patch.reasoning_budget_tokens = Some(FieldPatch::Set(budget));
+        }
     }
     pub fn set_base_url(&mut self, url: impl Into<String>) -> Result<()> {
         self.parse_and_apply(&format!("base_url={}", url.into()))?;

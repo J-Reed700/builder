@@ -1030,3 +1030,57 @@ fn utility_target_on_same_profile_preserves_layer_precedence_and_checks_stack_co
     assert_eq!(small.completion.temperature, Some(0.8));
     assert!(!small.pipeline.subagents);
 }
+
+/// `/set max_output_tokens` and `/effort` are chosen for the model the session
+/// runs. A small model with limits of its own keeps them, or it could not start.
+#[test]
+fn a_utility_target_keeps_the_limits_of_its_own_entry() {
+    let mut config = user();
+    let local = config.profiles.get_mut("local").unwrap();
+    local.context_tokens = Some(131_072);
+    local.max_output_tokens = 4096;
+    local.routing.small = Some(RoleTarget {
+        profile: None,
+        model: Some("tiny".into()),
+    });
+    let small = |entry: &str| {
+        let mut config = config.clone();
+        let local = config.profiles.get_mut("local").unwrap();
+        local
+            .models
+            .insert("tiny".into(), toml::from_str(entry).unwrap());
+        let stack = Stack::open(&config, &[], Some("local")).unwrap();
+        let mut session = ProfileOverrides::default();
+        for set in ["max_output_tokens=16384", "reasoning_effort=high"] {
+            session.parse_and_apply(set).unwrap();
+        }
+        let cli = ProfileOverrides::default();
+        let inputs = SessionInputs {
+            overrides: session.clone(),
+            flags: TypedFlags::for_stack(cli.clone(), &stack),
+        };
+        let running = stack.resolve(session, &cli).unwrap().profile;
+        assert_eq!(running.max_output_tokens, 16_384);
+        let small = stack
+            .utility_target(&config, &running, &inputs)
+            .unwrap()
+            .expect("utility target");
+        (
+            small.context_tokens,
+            small.max_output_tokens,
+            small.reasoning_effort,
+        )
+    };
+    use crate::ReasoningEffort::{High, None as Off};
+    assert_eq!(
+        small("context_tokens = 8192\nmax_output_tokens = 2048\nreasoning_effort = \"none\""),
+        (Some(8192), 2048, Some(Off))
+    );
+    // What the entry leaves out is the session's.
+    assert_eq!(
+        small("context_tokens = 32768"),
+        (Some(32_768), 16_384, Some(High))
+    );
+    // Without limits of its own it runs with the session's.
+    assert_eq!(small(""), (Some(131_072), 16_384, Some(High)));
+}
