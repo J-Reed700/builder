@@ -881,7 +881,8 @@ impl Thinking {
 /// The thinking `effort` asks of a Gemini model, or `None` when the model has
 /// no thinking control. A budget is kept `OUTPUT_RESERVE` below `max_output`:
 /// thinking tokens count toward `maxOutputTokens`, so a larger one ends the
-/// reply at the limit before any visible text.
+/// reply at the limit before any visible text. See [`fitted_budget`] for a
+/// `max_output` with no room for one.
 pub(crate) fn gemini(model: &str, effort: ReasoningEffort, max_output: usize) -> Option<Thinking> {
     match family(model) {
         Family::None => None,
@@ -897,13 +898,8 @@ pub(crate) fn gemini(model: &str, effort: ReasoningEffort, max_output: usize) ->
             can_disable,
         } => {
             if effort == ReasoningEffort::None {
-                // Off where the model allows it, else as little as it allows —
-                // unless `max_output` leaves no room for even the minimum budget.
-                if can_disable {
-                    return Some(Thinking::Budget(0));
-                }
-                return (max_output.saturating_sub(OUTPUT_RESERVE) >= min)
-                    .then_some(Thinking::Budget(min));
+                // Off where the model allows it, else as little as it allows.
+                return Some(Thinking::Budget(if can_disable { 0 } else { min }));
             }
             let wanted = match effort {
                 ReasoningEffort::None | ReasoningEffort::Minimal => 1024,
@@ -912,11 +908,7 @@ pub(crate) fn gemini(model: &str, effort: ReasoningEffort, max_output: usize) ->
                 ReasoningEffort::High => 24576,
                 ReasoningEffort::Xhigh | ReasoningEffort::Max => 32768,
             };
-            let available = max_output.saturating_sub(OUTPUT_RESERVE);
-            if available < min {
-                return None;
-            }
-            Some(Thinking::Budget(wanted.min(available).clamp(min, max)))
+            Some(fitted_budget(wanted, max_output, min, max, can_disable))
         }
     }
 }
@@ -925,15 +917,32 @@ pub(crate) fn gemini(model: &str, effort: ReasoningEffort, max_output: usize) ->
 /// the model's valid range and kept `OUTPUT_RESERVE` below `max_output`.
 pub(crate) fn gemini_budget(model: &str, wanted: usize, max_output: usize) -> Option<Thinking> {
     match family(model) {
-        Family::Budget { min, max, .. } => {
-            let available = max_output.saturating_sub(OUTPUT_RESERVE);
-            if available < min {
-                return None;
-            }
-            Some(Thinking::Budget(wanted.min(available).clamp(min, max)))
-        }
+        Family::Budget {
+            min,
+            max,
+            can_disable,
+        } => Some(fitted_budget(wanted, max_output, min, max, can_disable)),
         Family::None | Family::Level { .. } => None,
     }
+}
+
+/// `wanted` thinking tokens within `min..=max` and `OUTPUT_RESERVE` below
+/// `max_output`. Where not even `min` fits, thinking is off, or `min` on a model
+/// that cannot turn it off. A budget is always sent: without one the model
+/// picks its own, which can use up all of a small `max_output`.
+fn fitted_budget(
+    wanted: usize,
+    max_output: usize,
+    min: usize,
+    max: usize,
+    can_disable: bool,
+) -> Thinking {
+    let available = max_output.saturating_sub(OUTPUT_RESERVE);
+    Thinking::Budget(if available < min && can_disable {
+        0
+    } else {
+        wanted.min(available).clamp(min, max)
+    })
 }
 
 /// What `effort` does on `api` for `model`, in words, from the same tables
@@ -1539,37 +1548,41 @@ mod tests {
         );
         assert_eq!(gemini_budget("gemini-3-pro-preview", 3072, 16384), None);
 
-        // When max_output - OUTPUT_RESERVE < model minimum, omit thinkingBudget
-        // instead of clamping upward into the output reserve.
-        assert_eq!(gemini("gemini-2.5-pro", High, 1151), None);
-        assert_eq!(
-            gemini("gemini-2.5-pro", High, 1152),
-            Some(Thinking::Budget(128))
-        );
-        assert_eq!(gemini_budget("gemini-2.5-pro", 4096, 1151), None);
-        assert_eq!(
-            gemini_budget("gemini-2.5-pro", 4096, 1152),
-            Some(Thinking::Budget(128))
-        );
-        assert_eq!(gemini("gemini-2.5-flash-lite", High, 1535), None);
-        assert_eq!(
-            gemini("gemini-2.5-flash-lite", High, 1536),
-            Some(Thinking::Budget(512))
-        );
-        assert_eq!(gemini_budget("gemini-2.5-flash-lite", 2048, 1535), None);
-        // `ReasoningEffort::None` on a model that cannot disable thinking (`!can_disable`)
-        // also omits `thinkingBudget` when `max_output` leaves no room for the minimum.
-        assert_eq!(gemini("gemini-2.5-pro", Off, 100), None);
-        assert_eq!(gemini("gemini-2.5-pro", Off, 1151), None);
-        assert_eq!(
-            gemini("gemini-2.5-pro", Off, 1152),
-            Some(Thinking::Budget(128))
-        );
-        // Models that can disable thinking still send 0 even for small `max_output`.
-        assert_eq!(
-            gemini("gemini-2.5-flash", Off, 100),
-            Some(Thinking::Budget(0))
-        );
+        // Without room for the model's least budget, a model that must think
+        // gets that one and any other does not think. Sending none would leave
+        // the budget to the model, which can use up the whole reply.
+        for (model, max_output, sent) in [
+            ("gemini-2.5-pro", 512, 128),
+            ("gemini-2.5-pro", 1151, 128),
+            ("gemini-2.5-pro", 1153, 129),
+            ("gemini-2.5-flash", 512, 0),
+            ("gemini-2.5-flash", 1024, 0),
+            ("gemini-2.5-flash", 1025, 1),
+            ("gemini-2.5-flash-lite", 1535, 0),
+            ("gemini-2.5-flash-lite", 1536, 512),
+        ] {
+            let sent = Some(Thinking::Budget(sent));
+            assert_eq!(
+                gemini(model, High, max_output),
+                sent,
+                "{model} {max_output}"
+            );
+            assert_eq!(
+                gemini_budget(model, 4096, max_output),
+                sent,
+                "{model} {max_output}"
+            );
+        }
+        for max_output in [100, 16384] {
+            assert_eq!(
+                gemini("gemini-2.5-pro", Off, max_output),
+                Some(Thinking::Budget(128))
+            );
+            assert_eq!(
+                gemini("gemini-2.5-flash", Off, max_output),
+                Some(Thinking::Budget(0))
+            );
+        }
     }
 
     /// `/effort` and the notes say what the encoders do with a budget.
