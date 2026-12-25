@@ -62,8 +62,11 @@ pub(crate) async fn announce_start<T>(
         ui::safe(model)
     );
     let started = tokio::select! {
-        started = start => started?,
+        // In this order, so Ctrl+C is listened for before the server exists:
+        // until then it ends Builder at once and would leave the server behind.
+        biased;
         _ = tokio::signal::ctrl_c() => bail!("Cancelled; the local llama-server was not started"),
+        started = start => started?,
     };
     let guard = ExitOnInterrupt(tokio::spawn(async {
         if tokio::signal::ctrl_c().await.is_ok() {
