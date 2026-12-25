@@ -65,10 +65,18 @@ async function loadRouting(keepStatus, expectedVersion) {
   return true;
 }
 // A refusal comes back as an error from the host: show it beside the roles and put the controls back to what is stored.
-async function changeRouting(change, done) {
+// Only the newest of several quick changes reloads the roles, and it waits for the ones before it, so what it shows has them all: also when it is refused, as they may have been stored.
+let routingChange = null;
+function changeRouting(change, done) {
+  const mine = sendRoutingChange(change, done, routingChange).finally(() => { if (routingChange === mine) routingChange = null; });
+  routingChange = mine;
+  return mine;
+}
+async function sendRoutingChange(change, done, earlier) {
   const id = app.selected, version = ++routingVersion, epoch = app.epoch;
   try {
     await api(`sessions/${id}`, { action: 'set_overrides', ...change });
+    await earlier;
     if (version !== routingVersion || epoch !== app.epoch) return;
     await Promise.all([metadata(), sessions()]);
     if (version !== routingVersion || epoch !== app.epoch) return;
@@ -77,6 +85,7 @@ async function changeRouting(change, done) {
   } catch (e) {
     if (version !== routingVersion || epoch !== app.epoch) return;
     routingStatus(e.message, true); renderRouting();
+    if (earlier) { await earlier; await loadRouting(true, version).catch(() => {}); }
   }
 }
 // An unset role is a setting of this chat (`key=unset`, as `/routing <role> unset` writes it), not a return to config.toml, so what the host then shows is what was chosen.

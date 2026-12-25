@@ -1026,6 +1026,28 @@ describe('role routing in the settings dialog', () => {
     expect(app.get('routing-status').getAttribute('data-tone')).toBe('refused');
     expect(app.get('routing-planner').value).toBe('');
   });
+  test.each([['stored', 200], ['refused', 400]])('a change %s before an earlier one arrives shows both', async (_, status) => {
+    await open();
+    const slow = deferred(), routing = fixture('routing');
+    app.override(c => c.path === '/api/sessions/one' && c.method === 'POST', c =>
+      c.body.set[0].startsWith('routing.escalate_on_stall') ? slow.promise : response(status === 200 ? fixture('session') : { error: 'unknown profile' }, status));
+    app.get('routing-stall').checked = !routing.escalate_on_stall; await app.change('routing-stall', 'x');
+    await app.change('routing-planner', 'cloud/qwen3:8b');
+    route('/api/sessions/one/routing', { ...routing, escalate_on_stall: !routing.escalate_on_stall });
+    slow.resolve(response(fixture('session'))); await app.flush();
+    expect(app.get('routing-stall').checked).toBe(!routing.escalate_on_stall);
+    expect(text('routing-status')).toContain(status === 200 ? 'planner now goes to' : 'unknown profile');
+  });
+  test('a refusal stays on screen when the roles cannot be read again after it', async () => {
+    await open();
+    const slow = deferred();
+    app.override(c => c.path === '/api/sessions/one' && c.method === 'POST', c =>
+      c.body.set[0].startsWith('routing.escalate_on_stall') ? slow.promise : response({ error: 'unknown profile' }, 400));
+    await app.change('routing-stall', 'x'); await app.change('routing-planner', 'broken/');
+    route('/api/sessions/one/routing', { error: 'host is restarting' }, 503);
+    slow.resolve(response(fixture('session'))); await app.flush();
+    expect(text('routing-status')).toContain('unknown profile');
+  });
   test('a refusal stays on screen when an unrelated setting changes', async () => {
     await open();
     route('/api/sessions/one', { error: "routing.planner cannot be set: planner routes to unknown profile 'clod'" }, 400, 'POST');
