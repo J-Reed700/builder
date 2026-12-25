@@ -249,7 +249,7 @@ pub const COMMANDS: &[Command] = &[
         "/routing",
         Configuration,
         "Assign models or profiles to roles",
-        "/routing [role <target|unset>|stall on|off|cycles N|reset|save]",
+        "/routing [role <target|unset>|tune [role]|stall on|off|cycles N|reset|save]",
         true,
         &[
             opt(
@@ -267,6 +267,10 @@ pub const COMMANDS: &[Command] = &[
             opt(
                 "small <target|unset>",
                 "Model or profile/model for compaction and memory",
+            ),
+            opt(
+                "tune [role]",
+                "Tune per-model reasoning, budget, and sampling settings",
             ),
             opt("stall on|off", "Escalate to reviewer on repeated stalls"),
             opt(

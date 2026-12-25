@@ -6,6 +6,7 @@ pub mod layout;
 pub mod memory;
 pub mod menu;
 pub mod model;
+pub mod model_settings;
 pub mod pipeline;
 pub mod routing;
 pub mod sessions;

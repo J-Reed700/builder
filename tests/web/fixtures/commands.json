@@ -101,7 +101,7 @@
     {
       "name": "/routing",
       "summary": "Assign models or profiles to roles",
-      "usage": "/routing [role <target|unset>|stall on|off|cycles N|reset|save]",
+      "usage": "/routing [role <target|unset>|tune [role]|stall on|off|cycles N|reset|save]",
       "options": [
         {
           "term": "planner <target|unset>",
@@ -118,6 +118,10 @@
         {
           "term": "small <target|unset>",
           "description": "Model or profile/model for compaction and memory"
+        },
+        {
+          "term": "tune [role]",
+          "description": "Tune per-model reasoning, budget, and sampling settings"
         },
         {
           "term": "stall on|off",
