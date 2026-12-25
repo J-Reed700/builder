@@ -171,7 +171,7 @@ impl LspSession {
             .map_err(|_| anyhow::anyhow!("Invalid workspace URI"))?
             .to_string();
 
-        let (mut command, _sandboxed) =
+        let (mut command, sandboxed) =
             sandbox::wrap_program_command(workspace_root, server, args, sandbox)?;
         command
             .stdin(Stdio::piped())
@@ -192,6 +192,10 @@ impl LspSession {
         let mut stdin = child.stdin.take().context("Missing server stdin")?;
         let mut stdout = child.stdout.take().context("Missing server stdout")?;
 
+        // A server watches this process and exits when it is gone. Inside the
+        // sandbox's own PID namespace it never sees it, so it is not told of
+        // one; `--die-with-parent` ends it there.
+        let watched_process = (!sandboxed).then(std::process::id);
         send(
             &mut stdin,
             json!({
@@ -199,7 +203,7 @@ impl LspSession {
                 "id": 1,
                 "method": "initialize",
                 "params": {
-                    "processId": std::process::id(),
+                    "processId": watched_process,
                     "rootUri": root_uri,
                     "workspaceFolders": [{"uri": root_uri, "name": "workspace"}],
                     "capabilities": {
