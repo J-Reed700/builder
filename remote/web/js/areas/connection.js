@@ -1,22 +1,34 @@
 // Connecting to the host (or its gateway), polling its status, and disconnecting.
 import { api, gatewayStatus, rememberToken, savedToken } from '../core/api.js';
 import { controls, drafts, posting, queued } from '../core/composer.js';
-import { $, el, error } from '../core/dom.js';
+import { $, copyText, el, error } from '../core/dom.js';
 import { renderAttachments, resetFiles } from './files.js';
+import { resetMemories } from './memories.js';
 import { resetModels, syncComposerModels } from './models.js';
 import { metadata, openSession, renderSessions, resetSessions, sessions } from './sessions.js';
 import { setDrawer } from '../core/drawer.js';
 import { setInspector } from '../core/inspector.js';
 import { clearCommands, loadCommands } from './shell.js';
-import { renderSubagents, resetSubagents } from './subagents.js';
+import { isSubagentActive, renderSubagents, resetSubagents } from './subagents.js';
 import { active, app, state } from '../core/state.js';
 import { history } from './transcript.js';
 
-let polling = false, gatewayPoll = false, runsKey = '', afterRefresh;
+let polling = false, gatewayPoll = false, gatewayTimer = null, runsKey = '', afterRefresh;
+function stopGatewayPoll() { clearInterval(gatewayTimer); gatewayTimer = null; }
+function startGatewayPoll() {
+  if (gatewayTimer) return;
+  gatewayTimer = setInterval(async () => {
+    if (gatewayPoll || document.hidden) return;
+    gatewayPoll = true;
+    try { const result = await gatewayStatus(); if (result?.connected) await connect('gateway', false); else if (result) showGatewaySetup(result); } catch (e) { error(e.message); }
+    finally { gatewayPoll = false; }
+  }, 1500);
+}
 function showGatewaySetup(status) {
   app.gatewayMode = true; app.token = 'gateway'; $('login').hidden = true; $('app').hidden = true; $('gateway-setup').hidden = false;
   const name = status?.device?.name;
   $('gateway-state').textContent = status?.paired ? `${name || 'Your computer'} is offline. Start Builder there, or generate a fresh pairing command.` : 'Builder is waiting for a computer.';
+  startGatewayPoll();
 }
 // `afterRefresh` runs when a poll has brought the chat up to date; the entry module passes it, so this module never imports the composer's run.
 export async function initialize(onRefreshed) {
@@ -77,7 +89,7 @@ export async function refresh() {
     $('permission').setAttribute('data-mode', current);
     renderSessions(); renderSubagents();
     const allKey = app.states.map(s => s.run_id + ':' + s.phase).join('|');
-    const activeSubagents = app.subagents.some(sa => sa.status === 'running' || sa.status === 'waiting_approval');
+    const activeSubagents = app.subagents.some(sa => isSubagentActive(sa.status));
     const quiet = allKey === runsKey && !activeSubagents && !app.states.some(s => active(s) || s.phase === 'maintaining');
     idleSteps = quiet ? idleSteps + 1 : 0;
     if (allKey !== runsKey) { runsKey = allKey; await sessions(); }
@@ -102,6 +114,7 @@ async function connect(value, remember) {
     $('profile').replaceChildren(...options()); $('profile').value = profiles.default_profile;
     $('settings-profile').replaceChildren(...options()); $('settings-profile').value = profiles.default_profile;
     const schedulable = options(); schedulable.unshift($('sched-profile').firstElementChild); $('sched-profile').replaceChildren(...schedulable);
+    stopGatewayPoll();
     $('login').hidden = true; $('gateway-setup').hidden = true; $('app').hidden = false; $('error').hidden = true;
     await Promise.all([sessions(), loadCommands()]);
     const latest = app.states.at(-1); if (latest?.session) await openSession(latest.session); else await openSession(null);
@@ -118,7 +131,7 @@ $('profile').onchange = () => { app.newModel = ''; syncComposerModels(); };
 $('disconnect').onclick = () => {
   clearTimeout(pollTimer); pollTimer = null;
   app.token = app.gatewayMode ? 'gateway' : ''; rememberToken(''); app.newFolder = ''; app.newModel = ''; app.planMode = false; app.planFor = ''; app.attachments = []; clearCommands(); renderAttachments(); setDrawer(false); setInspector(false);
-  resetFiles(); resetModels(); resetSubagents(); $('model').replaceChildren();
+  resetFiles(); resetMemories(); resetModels(); resetSubagents(); $('model').replaceChildren();
   for (const id of DIALOGS) $(id).close();
   app.connection++; app.epoch++; resetSessions(); app.selected = null; app.items = []; app.states = []; app.subagents = []; app.subagentApprovals = []; app.info = null; app.sessionItems = []; drafts.clear(); queued.clear(); posting.clear();
   $('app').hidden = true; if (app.gatewayMode) showGatewaySetup(); else $('login').hidden = false;
@@ -133,12 +146,6 @@ $('create-invitation').onclick = async () => {
     $('connect-command').textContent = value.command; $('invitation').hidden = false;
   } catch (e) { error(e.message); } finally { $('create-invitation').disabled = false; }
 };
-$('copy-connect').onclick = async () => { try { await navigator.clipboard.writeText($('connect-command').textContent); $('copy-connect').textContent = 'Copied'; } catch { error('Clipboard unavailable. Select the command and copy it manually.'); } };
-setInterval(async () => {
-  if (!app.gatewayMode || gatewayPoll || document.hidden || !$('app').hidden) return;
-  gatewayPoll = true;
-  try { const result = await gatewayStatus(); if (result?.connected) await connect('gateway', false); else if (result) showGatewaySetup(result); } catch (e) { error(e.message); }
-  finally { gatewayPoll = false; }
-}, 1500);
+$('copy-connect').onclick = () => copyText($('connect-command').textContent, $('copy-connect'), 'Clipboard unavailable. Select the command and copy it manually.');
 
 export function resetIdle() { idleSteps = 0; }

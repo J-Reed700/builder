@@ -34,10 +34,9 @@ function collectActivity() {
   }
   return feed;
 }
+const inspectorCache = new WeakMap();
 export function renderInspector() {
   const feed = collectActivity(), s = state();
-  $('inspector-badge').textContent = String(feed.length); $('inspector-badge').hidden = !feed.length;
-  $('inspector-tools-count').textContent = `${feed.length} calls`;
   const rows = [
     ['Folder', folderLabel(folderOf())], ['Profile', app.info?.profile || $('profile').value || '—'],
     ['Status', phaseLabel(s.phase)], ['Messages', String(app.items.length)],
@@ -51,12 +50,17 @@ export function renderInspector() {
     if (u.prompt_tokens > 0 && u.cached_tokens != null) rows.push(['Cached', `${Math.round((u.cached_tokens / u.prompt_tokens) * 100)}%`]);
     if (u.tok_per_sec > 0) rows.push(['Speed', `${Number(u.tok_per_sec).toFixed(1)} tok/s`]);
   }
+  const list = s.todos || app.info?.todos || [], recent = feed.slice(-40).reverse();
+  const panel = $('inspector'), key = JSON.stringify([feed.length, rows, list, recent]);
+  if (inspectorCache.get(panel) === key) return;
+  inspectorCache.set(panel, key);
+  $('inspector-badge').textContent = String(feed.length); $('inspector-badge').hidden = !feed.length;
+  $('inspector-tools-count').textContent = `${feed.length} calls`;
   $('inspector-meta').replaceChildren(...rows.flatMap(([k, v]) => { const dd = el('dd', '', v); dd.title = v; return [el('dt', '', k), dd]; }));
-  const list = s.todos || app.info?.todos || [];
   $('inspector-steps-card').hidden = !list.length;
   $('inspector-steps-count').textContent = `${list.filter(t => t.status === 'completed').length}/${list.length}`;
   $('inspector-steps').replaceChildren(...list.map(t => el('li', t.status, t.content)));
-  const buttons = feed.slice(-40).reverse().map(item => {
+  const buttons = recent.map(item => {
     const button = el('button', 'activity-item'); button.type = 'button';
     button.append(toolVerb(item), el('span', 'tool-target', item.target || item.name));
     button.onclick = () => $('messages').querySelector(`article[data-seq="${item.seq}"]`)?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });

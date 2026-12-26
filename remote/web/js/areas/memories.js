@@ -36,8 +36,9 @@ export async function openMemory() {
   if (!$('memory-dialog').open) $('memory-dialog').showModal();
   try { await loadMemories(); } catch (e) { error(e.message); }
 }
+export function resetMemories() { clearTimeout(memoryTimer); memoryTimer = null; memoriesVersion++; }
 $('memory-open').onclick = () => openMemory();
-$('memory-close').onclick = () => $('memory-dialog').close();
+$('memory-close').onclick = () => { resetMemories(); $('memory-dialog').close(); };
 // One search a pause in typing, and only the newest answer is shown.
 $('memory-search').oninput = () => { clearTimeout(memoryTimer); memoryTimer = setTimeout(guard(() => loadMemories()), 250); };
 $('memory-consolidate').onclick = guard(async () => {

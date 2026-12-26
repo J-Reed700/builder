@@ -13,6 +13,7 @@ export function saveDraft() {
   if (value) drafts.set(key, value); else drafts.delete(key);
   return true;
 }
+const previewCache = new WeakMap(), todoCache = new WeakMap();
 export function controls() {
   const s = state(), key = draftKey(), pending = posting.has(key), queuedPrompt = queued.get(key), archived = app.info?.archived;
   $('send').disabled = pending || archived || (busy() && !compacting(s));
@@ -25,7 +26,11 @@ export function controls() {
   $('activity').textContent = busy() ? s.notices?.at(-1) || '' : '';
   const liveText = (s.preview || '') + (s.preview_limited ? '\n[Preview limit reached. The complete committed response will appear in history.]' : '');
   $('live').hidden = !s.preview && !s.thinking; $('thinking-live').hidden = !s.thinking; $('thinking').textContent = s.thinking || '';
-  $('preview').replaceChildren(...(liveText ? [prose(liveText)] : []));
+  const previewEl = $('preview');
+  if (previewCache.get(previewEl) !== liveText) {
+    previewCache.set(previewEl, liveText);
+    previewEl.replaceChildren(...(liveText ? [prose(liveText)] : []));
+  }
   todoBoard(s);
   renderApproval(s.approval, s.run_id);
   $('chat-error').hidden = !s.error; $('chat-error').textContent = s.error || '';
@@ -90,13 +95,12 @@ function renderApproval(approval, runId) {
   $('allow-grant').hidden = !activeApproval.grant;
   if (activeApproval.grant) $('allow-grant').textContent = `Allow ${activeApproval.grant.label} for this chat`;
 }
-let todoKey = '';
 function todoBoard(s) {
   const list = s.todos || app.info?.todos || [], done = list.filter(t => t.status === 'completed').length;
   $('todos').hidden = !list.length || (!busy() && done === list.length);
   $('todo-progress').textContent = `${done} of ${list.length} done`;
-  const key = JSON.stringify(list);
-  if (key === todoKey) return;
-  todoKey = key;
-  $('todo-list').replaceChildren(...list.map(t => el('li', t.status, t.content)));
+  const todoEl = $('todo-list'), key = JSON.stringify(list);
+  if (todoCache.get(todoEl) === key) return;
+  todoCache.set(todoEl, key);
+  todoEl.replaceChildren(...list.map(t => el('li', t.status, t.content)));
 }

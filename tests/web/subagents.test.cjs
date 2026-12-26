@@ -371,4 +371,20 @@ describe('subagent panel, /tasks, transcript viewer, and approvals', () => {
     await app.flush();
     expect(app.get('error').hidden).toBe(true);
   });
+
+  test('unchanged status polls keep existing subagent row DOM nodes intact', async () => {
+    await ready();
+    route('/api/status', {
+      workspace: '/tmp/ws',
+      approval_mode: 'ask',
+      states: [{ phase: 'idle', session: 'one' }],
+      subagents: [sampleSubagent()],
+      subagent_approvals: [],
+    });
+    await app.poll();
+    const rowBefore = app.get('subagents-list').querySelector('.subagent-row');
+    expect(rowBefore).not.toBeNull();
+    await app.poll();
+    expect(app.get('subagents-list').querySelector('.subagent-row')).toBe(rowBefore);
+  });
 });

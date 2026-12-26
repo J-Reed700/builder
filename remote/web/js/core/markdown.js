@@ -1,5 +1,5 @@
 // Markdown, built from text nodes only.
-import { el, error } from './dom.js';
+import { copyText, el } from './dom.js';
 
 // A link whose text names one host while pointing at another is the classic
 // disguise. Such a link, one with credentials in it, and one that is not
@@ -44,7 +44,7 @@ function renderCodeBlock(lang, code) {
       pre.append(el('span', kind ? `diff-line ${kind}` : 'diff-line', idx + 1 < all.length ? line + '\n' : line));
     });
   } else pre.textContent = code;
-  copy.onclick = async () => { try { await navigator.clipboard.writeText(code); copy.textContent = 'Copied'; } catch { error('Clipboard unavailable. Select the code and copy it manually.'); } };
+  copy.onclick = () => copyText(code, copy, 'Clipboard unavailable. Select the code and copy it manually.');
   heading.append(el('span', '', lang || 'code'), copy); block.append(heading, pre);
   return block;
 }
