@@ -1,14 +1,17 @@
 //! The declarative table behind runtime overrides: one [`FieldSpec`] per
-//! setting key, the key grammar that maps typed text onto it, and the value
-//! parsers the table uses.
+//! setting key, grouped by section and classified by [`Scope`].
 
-use super::{FieldPatch, OverrideAction, ProfilePatch};
-use crate::{
-    Api, PipelineSettings, Profile, ReasoningEffort, ReasoningHistory, RoleTarget,
-    validate_header_name,
+use super::{
+    FieldPatch, OverrideAction, ProfilePatch,
+    parsers::{
+        format_api, format_reasoning_history, is_clear_sampling_token, is_unset_or_auto,
+        is_unset_or_none, parse_api, parse_bool, parse_env_var_name, parse_finite_f64, parse_int,
+        parse_reasoning_effort, parse_reasoning_history, parse_required_string, parse_role_target,
+        parse_stop_into, validate_field,
+    },
 };
-use anyhow::{Context, Result, bail, ensure};
-use std::str::FromStr;
+use crate::{Profile, ReasoningEffort};
+use anyhow::Result;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Group {
@@ -35,9 +38,9 @@ pub(super) enum Scope {
     /// Where requests go or whose credentials they carry: the endpoint and
     /// wire protocol, the credential variable, custom headers and body
     /// fields, transport and certificate settings, and routing to other
-    /// profiles. Applied to another
-    /// profile it would send that profile's requests to the wrong server with
-    /// the wrong credentials. A remote client never sets these.
+    /// profiles. Applied to another profile it would send that profile's
+    /// requests to the wrong server with the wrong credentials. A remote
+    /// client never sets these.
     Destination,
     /// Tuned for one model: the model, its window and output budget, the
     /// capabilities of its server, sampling and reasoning. Applied to another
@@ -50,7 +53,7 @@ pub(super) enum Scope {
 }
 
 /// The two kinds of custom request header an override sets: a value (a
-/// [`Secret`], possibly an environment reference) or the name of the
+/// [`crate::Secret`], possibly an environment reference) or the name of the
 /// environment variable that holds it. Their keys share one name space, as
 /// the headers of a profile do.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -133,6 +136,46 @@ macro_rules! scalar_spec {
             merge: |dst, src| {
                 if let Some(v) = &src.$f {
                     dst.$f = Some(v.clone());
+                }
+            },
+        }
+    };
+}
+
+macro_rules! nested_scalar_spec {
+    (
+        $key:literal, $scope:ident, $group:ident, $desc:literal, $patch_f:ident,
+        $parse:expr, read: $read:expr, write: $write:expr
+    ) => {
+        FieldSpec {
+            key: $key,
+            alias: None,
+            description: $desc,
+            scope: Scope::$scope,
+            group: Group::$group,
+            parse_into: |patch, raw| {
+                let val = ($parse)($key, raw)?;
+                let write: fn(&mut Profile, _) = $write;
+                validate_field($key, |p| write(p, val))?;
+                patch.$patch_f = Some(val);
+                Ok(OverrideAction::Set(val.to_string()))
+            },
+            unset: None,
+            reset: |patch| patch.$patch_f.take().is_some(),
+            apply: |patch, p| {
+                let write: fn(&mut Profile, _) = $write;
+                if let Some(v) = patch.$patch_f {
+                    write(p, v);
+                }
+            },
+            describe: |p| {
+                let read: fn(&Profile) -> _ = $read;
+                read(p).to_string()
+            },
+            format_patch: |patch| patch.$patch_f.map(|v| OverrideAction::Set(v.to_string())),
+            merge: |dst, src| {
+                if src.$patch_f.is_some() {
+                    dst.$patch_f = src.$patch_f;
                 }
             },
         }
@@ -235,6 +278,16 @@ macro_rules! opt_field_spec {
     };
 }
 
+macro_rules! routing_role_spec {
+    ($key:literal, $desc:literal, $patch_f:ident, $role_f:ident) => {
+        opt_field_spec!(
+            $key, Destination, Routing, $desc, $patch_f,
+            parse: parse_role_target, format: ToString::to_string, clears: is_unset_or_none,
+            read: |p| p.routing.$role_f.clone(), write: |p, v| p.routing.$role_f = v
+        )
+    };
+}
+
 #[rustfmt::skip]
 pub(super) const FIELD_SPECS: &[FieldSpec] = &[
     scalar_spec!("model", Model, "Model ID or alias", model, parse_required_string),
@@ -270,81 +323,14 @@ pub(super) const FIELD_SPECS: &[FieldSpec] = &[
             }
             p.api_key_env = v;
         }),
-    opt_field_spec!("routing.planner", Destination, Routing, "Planner model or profile/model (or unset)", routing_planner,
-        parse: parse_role_target, format: ToString::to_string, clears: is_unset_or_none,
-        read: |p| p.routing.planner.clone(), write: |p, v| p.routing.planner = v),
-    opt_field_spec!("routing.implementer", Destination, Routing, "Implementer model or profile/model (or unset)", routing_implementer,
-        parse: parse_role_target, format: ToString::to_string, clears: is_unset_or_none,
-        read: |p| p.routing.implementer.clone(), write: |p, v| p.routing.implementer = v),
-    opt_field_spec!("routing.reviewer", Destination, Routing, "Reviewer model or profile/model (or unset)", routing_reviewer,
-        parse: parse_role_target, format: ToString::to_string, clears: is_unset_or_none,
-        read: |p| p.routing.reviewer.clone(), write: |p, v| p.routing.reviewer = v),
-    opt_field_spec!("routing.small", Destination, Routing, "Utility model for compaction and memory (or unset)", routing_small,
-        parse: parse_role_target, format: ToString::to_string, clears: is_unset_or_none,
-        read: |p| p.routing.small.clone(), write: |p, v| p.routing.small = v),
-    FieldSpec {
-        key: "routing.escalate_on_stall",
-        alias: None,
-        description: "Escalate to reviewer on repeated stalls (true/false)",
-        scope: Scope::Destination,
-        group: Group::Routing,
-        parse_into: |patch, raw| {
-            let val = parse_bool("routing.escalate_on_stall", raw)?;
-            patch.routing_escalate_on_stall = Some(val);
-            Ok(OverrideAction::Set(val.to_string()))
-        },
-        unset: None,
-        reset: |patch| patch.routing_escalate_on_stall.take().is_some(),
-        apply: |patch, p| {
-            if let Some(v) = patch.routing_escalate_on_stall {
-                p.routing.escalate_on_stall = v;
-            }
-        },
-        describe: |p| p.routing.escalate_on_stall.to_string(),
-        format_patch: |patch| {
-            patch
-                .routing_escalate_on_stall
-                .map(|v| OverrideAction::Set(v.to_string()))
-        },
-        merge: |dst, src| {
-            if src.routing_escalate_on_stall.is_some() {
-                dst.routing_escalate_on_stall = src.routing_escalate_on_stall;
-            }
-        },
-    },
-    FieldSpec {
-        key: "routing.max_review_cycles",
-        alias: None,
-        description: "Max implement/review cycles for /plan execute --auto (1–10)",
-        scope: Scope::Destination,
-        group: Group::Routing,
-        parse_into: |patch, raw| {
-            let val = parse_int::<u8>("routing.max_review_cycles", raw)?;
-            validate_field("routing.max_review_cycles", |p| {
-                p.routing.max_review_cycles = val;
-            })?;
-            patch.routing_max_review_cycles = Some(val);
-            Ok(OverrideAction::Set(val.to_string()))
-        },
-        unset: None,
-        reset: |patch| patch.routing_max_review_cycles.take().is_some(),
-        apply: |patch, p| {
-            if let Some(v) = patch.routing_max_review_cycles {
-                p.routing.max_review_cycles = v;
-            }
-        },
-        describe: |p| p.routing.max_review_cycles.to_string(),
-        format_patch: |patch| {
-            patch
-                .routing_max_review_cycles
-                .map(|v| OverrideAction::Set(v.to_string()))
-        },
-        merge: |dst, src| {
-            if src.routing_max_review_cycles.is_some() {
-                dst.routing_max_review_cycles = src.routing_max_review_cycles;
-            }
-        },
-    },
+    routing_role_spec!("routing.planner", "Planner model or profile/model (or unset)", routing_planner, planner),
+    routing_role_spec!("routing.implementer", "Implementer model or profile/model (or unset)", routing_implementer, implementer),
+    routing_role_spec!("routing.reviewer", "Reviewer model or profile/model (or unset)", routing_reviewer, reviewer),
+    routing_role_spec!("routing.small", "Utility model for compaction and memory (or unset)", routing_small, small),
+    nested_scalar_spec!("routing.escalate_on_stall", Destination, Routing, "Escalate to reviewer on repeated stalls (true/false)", routing_escalate_on_stall,
+        parse_bool, read: |p| p.routing.escalate_on_stall, write: |p, v| p.routing.escalate_on_stall = v),
+    nested_scalar_spec!("routing.max_review_cycles", Destination, Routing, "Max implement/review cycles for /plan execute --auto (1–10)", routing_max_review_cycles,
+        parse_int::<u8>, read: |p| p.routing.max_review_cycles, write: |p, v| p.routing.max_review_cycles = v),
     completion_spec!("completion.temperature", "temperature", Model, "Temperature, 0.0–2.0 (alias: temperature)", temperature, parse_finite_f64),
     completion_spec!("completion.top_p", "top_p", Model, "Top-p, 0.0–1.0 (alias: top_p)", top_p, parse_finite_f64),
     completion_spec!("completion.top_k", "top_k", Model, "Top-k integer (alias: top_k)", top_k, parse_int::<u32>),
@@ -386,214 +372,4 @@ pub(super) const FIELD_SPECS: &[FieldSpec] = &[
 
 pub(super) fn find_spec(canonical_key: &str) -> Option<&'static FieldSpec> {
     FIELD_SPECS.iter().find(|s| s.key == canonical_key)
-}
-
-pub(super) fn canonicalize_key(raw: &str) -> Result<String> {
-    let trimmed = raw.trim();
-    ensure!(!trimmed.is_empty(), "Setting key cannot be empty");
-    let Some((prefix_raw, sub_raw)) = trimmed.split_once('.') else {
-        let norm = trimmed.to_ascii_lowercase().replace('-', "_");
-        return match norm.as_str() {
-            "completion" | "extra_body" | "pipeline" | "headers" | "env_headers" | "routing" => {
-                Ok(norm)
-            }
-            _ => FIELD_SPECS
-                .iter()
-                .find(|s| s.key == norm || s.alias == Some(norm.as_str()))
-                .map(|s| s.key.to_owned())
-                .ok_or_else(|| anyhow::anyhow!("Unknown setting key '{trimmed}'")),
-        };
-    };
-    match prefix_raw
-        .trim()
-        .to_ascii_lowercase()
-        .replace('-', "_")
-        .as_str()
-    {
-        "completion" => {
-            let key = format!(
-                "completion.{}",
-                sub_raw.trim().to_ascii_lowercase().replace('-', "_")
-            );
-            ensure!(
-                find_spec(&key).is_some(),
-                "Unknown completion setting '{key}'"
-            );
-            Ok(key)
-        }
-        "routing" => {
-            let key = format!(
-                "routing.{}",
-                sub_raw.trim().to_ascii_lowercase().replace('-', "_")
-            );
-            ensure!(find_spec(&key).is_some(), "Unknown routing setting '{key}'");
-            Ok(key)
-        }
-        prefix @ ("headers" | "env_headers") => Ok(format!(
-            "{prefix}.{}",
-            validate_header_name(sub_raw.trim())?
-        )),
-        "extra_body" => {
-            let sub = sub_raw.trim();
-            ensure!(!sub.is_empty(), "extra_body key cannot be empty");
-            ensure!(
-                !sub.chars().any(char::is_whitespace) && !sub.bytes().any(|b| b < 32 || b == 127),
-                "Invalid extra_body key '{sub}'"
-            );
-            Ok(format!("extra_body.{sub}"))
-        }
-        "pipeline" => {
-            let sub = sub_raw.trim().to_ascii_lowercase().replace('-', "_");
-            ensure!(!sub.is_empty(), "pipeline setting key cannot be empty");
-            ensure_known_pipeline_key(&sub)?;
-            Ok(format!("pipeline.{sub}"))
-        }
-        _ => bail!("Unknown setting key '{trimmed}'"),
-    }
-}
-
-fn ensure_known_pipeline_key(sub: &str) -> Result<()> {
-    let value = serde_json::to_value(PipelineSettings::default())?;
-    ensure!(value.get(sub).is_some(), "Unknown pipeline setting '{sub}'");
-    Ok(())
-}
-
-fn validate_field(key: &str, apply: impl FnOnce(&mut Profile)) -> Result<()> {
-    let mut scratch = Profile::default();
-    if key == "context_tokens" {
-        scratch.max_output_tokens = 1;
-    } else if key == "max_output_tokens" {
-        scratch.context_tokens = Some(usize::MAX / 2);
-    }
-    apply(&mut scratch);
-    scratch.validate()
-}
-
-pub(super) fn is_clear_sampling_token(s: &str) -> bool {
-    matches!(
-        s.trim().to_ascii_lowercase().as_str(),
-        "unset" | "auto" | "none"
-    )
-}
-
-fn parse_required_string(key: &str, s: &str) -> Result<String> {
-    ensure!(
-        !s.is_empty() && !s.eq_ignore_ascii_case("unset"),
-        "{key} is required and cannot be empty or unset"
-    );
-    Ok(s.to_owned())
-}
-
-/// `none` is a reasoning level, so only these clear it.
-fn is_unset_or_auto(s: &str) -> bool {
-    matches!(s.trim().to_ascii_lowercase().as_str(), "unset" | "auto")
-}
-
-fn parse_reasoning_effort(_: &str, s: &str) -> Result<ReasoningEffort> {
-    s.parse()
-}
-
-fn is_unset_or_none(s: &str) -> bool {
-    matches!(s.trim().to_ascii_lowercase().as_str(), "unset" | "none")
-}
-
-pub(super) fn parse_env_var_name(key: &str, s: &str) -> Result<String> {
-    let name = s.trim();
-    crate::secret::check_env_var_name(name).with_context(|| key.to_owned())?;
-    Ok(name.to_owned())
-}
-
-fn parse_role_target(key: &str, s: &str) -> Result<RoleTarget> {
-    let target = RoleTarget::parse(s).with_context(|| format!("{key} is not a valid target"))?;
-    target.validate(key)?;
-    Ok(target)
-}
-
-fn parse_api(_: &str, s: &str) -> Result<Api> {
-    s.parse()
-}
-
-fn format_api(api: &Api) -> String {
-    api.as_str().into()
-}
-
-fn parse_reasoning_history(_: &str, s: &str) -> Result<ReasoningHistory> {
-    match s.to_ascii_lowercase().as_str() {
-        "send" => Ok(ReasoningHistory::Send),
-        "current_turn" | "current-turn" => Ok(ReasoningHistory::CurrentTurn),
-        "strip" => Ok(ReasoningHistory::Strip),
-        _ => bail!("reasoning_history must be 'current_turn', 'send', or 'strip'"),
-    }
-}
-
-fn format_reasoning_history(h: &ReasoningHistory) -> String {
-    match h {
-        ReasoningHistory::Send => "send",
-        ReasoningHistory::CurrentTurn => "current_turn",
-        ReasoningHistory::Strip => "strip",
-    }
-    .into()
-}
-
-fn parse_bool(key: &str, s: &str) -> Result<bool> {
-    match s.to_ascii_lowercase().as_str() {
-        "true" => Ok(true),
-        "false" => Ok(false),
-        _ => bail!("{key} expects true or false"),
-    }
-}
-
-fn parse_int<T: FromStr>(key: &str, s: &str) -> Result<T>
-where
-    T::Err: std::error::Error + Send + Sync + 'static,
-{
-    s.parse()
-        .with_context(|| format!("{key} expects a nonnegative integer"))
-}
-
-fn parse_finite_f64(key: &str, s: &str) -> Result<f64> {
-    let val: f64 = s
-        .parse()
-        .with_context(|| format!("{key} expects a finite number"))?;
-    ensure!(val.is_finite(), "{key} must be a finite number");
-    Ok(if val == 0.0 { 0.0 } else { val })
-}
-
-fn parse_stop_into(patch: &mut ProfilePatch, trimmed: &str) -> Result<OverrideAction> {
-    if is_clear_sampling_token(trimmed) {
-        patch.stop = Some(FieldPatch::Unset);
-        return Ok(OverrideAction::Unset);
-    }
-    ensure!(
-        !trimmed.is_empty(),
-        "completion.stop cannot be empty (use unset, auto, or none to clear)"
-    );
-    let items: Vec<String> = if trimmed.starts_with('[') {
-        let parsed: Vec<String> = serde_json::from_str(trimmed)
-            .context("completion.stop JSON must be an array of strings")?;
-        if parsed.is_empty() {
-            patch.stop = Some(FieldPatch::Unset);
-            return Ok(OverrideAction::Unset);
-        }
-        ensure!(
-            parsed.iter().all(|s| !s.is_empty()),
-            "completion.stop array cannot contain empty strings"
-        );
-        parsed
-    } else {
-        trimmed
-            .split(',')
-            .map(|part| {
-                let part = part.trim();
-                ensure!(
-                    !part.is_empty(),
-                    "completion.stop CSV cannot contain empty entries"
-                );
-                Ok(part.to_owned())
-            })
-            .collect::<Result<_>>()?
-    };
-    let encoded = serde_json::to_string(&items)?;
-    patch.stop = Some(FieldPatch::Set(items));
-    Ok(OverrideAction::Set(encoded))
 }

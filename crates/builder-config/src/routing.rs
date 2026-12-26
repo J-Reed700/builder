@@ -189,16 +189,22 @@ impl Default for RoleRouting {
 }
 
 impl RoleRouting {
+    fn role_slots(&self) -> [(&'static str, &Option<RoleTarget>); 4] {
+        [
+            ("planner", &self.planner),
+            ("implementer", &self.implementer),
+            ("reviewer", &self.reviewer),
+            ("small", &self.small),
+        ]
+    }
+
     /// The target of the role named in [`ROUTING_ROLES`].
     pub fn target(&self, role: &str) -> Option<&RoleTarget> {
-        match role {
-            "planner" => self.planner.as_ref(),
-            "implementer" => self.implementer.as_ref(),
-            "reviewer" => self.reviewer.as_ref(),
-            "small" => self.small.as_ref(),
-            _ => None,
-        }
+        self.role_slots()
+            .into_iter()
+            .find_map(|(name, target)| (name == role).then_some(target.as_ref()).flatten())
     }
+
     /// Take the setting `key`, one of [`ROUTING_KEYS`], from `other`.
     ///
     /// [`ROUTING_KEYS`]: crate::ROUTING_KEYS
@@ -215,10 +221,7 @@ impl RoleRouting {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.planner.is_none()
-            && self.implementer.is_none()
-            && self.reviewer.is_none()
-            && self.small.is_none()
+        self.role_slots().iter().all(|(_, target)| target.is_none())
             && !self.escalate_on_stall
             && self.max_review_cycles == DEFAULT_MAX_REVIEW_CYCLES
     }
@@ -230,14 +233,9 @@ impl RoleRouting {
 
     /// The configured targets with their role names, in role order.
     pub fn targets(&self) -> impl Iterator<Item = (&'static str, &RoleTarget)> {
-        [
-            ("planner", &self.planner),
-            ("implementer", &self.implementer),
-            ("reviewer", &self.reviewer),
-            ("small", &self.small),
-        ]
-        .into_iter()
-        .filter_map(|(role, target)| target.as_ref().map(|target| (role, target)))
+        self.role_slots()
+            .into_iter()
+            .filter_map(|(role, target)| target.as_ref().map(|target| (role, target)))
     }
 
     pub fn validate(&self) -> Result<()> {

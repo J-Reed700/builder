@@ -4,7 +4,8 @@
 
 use super::{
     OverrideAction,
-    fields::{FIELD_SPECS, Group, Header, canonicalize_key, find_spec},
+    fields::{FIELD_SPECS, Group, Header, find_spec},
+    parsers::canonicalize_key,
 };
 use crate::{Profile, Secret};
 use serde_json::Value;
