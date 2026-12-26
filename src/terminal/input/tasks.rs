@@ -299,7 +299,7 @@ fn build_transcript_lines(messages: &[(String, String)], width: usize) -> Vec<St
                 out.push(String::new());
                 continue;
             }
-            for chunk in wrap_plain(&cleaned, width) {
+            for chunk in super::layout::wrap(&cleaned, width.max(8)) {
                 out.push(format!("  {chunk}"));
             }
         }
@@ -309,26 +309,6 @@ fn build_transcript_lines(messages: &[(String, String)], width: usize) -> Vec<St
         out.push(format!("  {}", theme::muted("(No messages yet)")));
     }
     out
-}
-
-fn wrap_plain(text: &str, width: usize) -> Vec<String> {
-    let limit = width.max(8);
-    let mut lines = Vec::new();
-    let mut current = String::new();
-    let mut current_w = 0;
-    for ch in text.chars() {
-        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-        if current_w + w > limit && !current.is_empty() {
-            lines.push(std::mem::take(&mut current));
-            current_w = 0;
-        }
-        current.push(ch);
-        current_w += w;
-    }
-    if !current.is_empty() {
-        lines.push(current);
-    }
-    lines
 }
 
 fn draw_transcript(

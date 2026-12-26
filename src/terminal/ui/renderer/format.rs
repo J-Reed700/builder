@@ -1,0 +1,108 @@
+//! Pure formatting helpers for counts, durations, and compaction notices.
+use crate::terminal::ui::compact_count;
+use builder_app::agent::{AgentEvent, SummaryStage};
+use builder_provider::Event;
+
+pub(super) fn display_width(text: &str) -> usize {
+    unicode_width::UnicodeWidthStr::width(text)
+}
+
+/// What a summary is doing now, beside its percentage.
+pub fn summary_stage(fragment: usize, stage: SummaryStage) -> String {
+    use crate::terminal::input::buffer::size;
+    let part = if fragment > 1 {
+        format!("part {fragment} · ")
+    } else {
+        String::new()
+    };
+    let detail = match stage {
+        SummaryStage::Waiting => "waiting for the model".to_owned(),
+        SummaryStage::Reading { processed, total } => format!(
+            "reading {} of {} prompt tokens",
+            compact_count(processed),
+            compact_count(total)
+        ),
+        // Reasoning before any handoff text is not yet writing.
+        SummaryStage::Writing {
+            summary_bytes: 0,
+            reasoning_bytes,
+            ..
+        } => format!("thinking · {} reasoning", size(reasoning_bytes)),
+        SummaryStage::Writing {
+            summary_bytes,
+            expected,
+            ..
+        } => format!(
+            "writing the summary · {} of ~{}",
+            size(summary_bytes),
+            size(expected)
+        ),
+    };
+    format!("{part}{detail}")
+}
+
+/// The line an event of a background compaction leaves in the transcript, for
+/// whoever owns the terminal to print; `None` for live progress.
+pub fn compaction_notice(event: &AgentEvent) -> Option<String> {
+    match event {
+        AgentEvent::Compacted { before, after, .. } => Some(compacted_line(*before, *after)),
+        AgentEvent::SummaryRecovery { size, limit } => Some(over_target_line(*size, *limit)),
+        AgentEvent::OutputRecovery { budget } => Some(output_limit_line("Summary", *budget)),
+        AgentEvent::MemoryNotice(note) => Some(note.clone()),
+        AgentEvent::Model(Event::Retry { delay_ms, reason }) => {
+            Some(crate::presentation::retry_line(reason, *delay_ms))
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn compacted_line(before: usize, after: usize) -> String {
+    format!(
+        "Compacted · {} → {}",
+        token_count(before),
+        token_count(after)
+    )
+}
+
+pub(super) fn over_target_line(size: usize, limit: usize) -> String {
+    format!(
+        "Summary over target ({} > {}) · tightening",
+        token_count(size),
+        token_count(limit)
+    )
+}
+
+pub(super) fn output_limit_line(operation: &str, budget: usize) -> String {
+    format!(
+        "{operation} hit output limit · retrying with {}",
+        token_count(budget)
+    )
+}
+
+pub(super) fn token_count(tokens: usize) -> String {
+    format!("{} tokens", compact_count(tokens as u64))
+}
+
+pub(super) fn short_duration(seconds: f64) -> String {
+    if seconds < 10.0 {
+        format!("{seconds:.1}s")
+    } else if seconds < 60.0 {
+        format!("{seconds:.0}s")
+    } else {
+        long_duration(seconds)
+    }
+}
+
+pub(super) fn long_duration(seconds: f64) -> String {
+    if seconds < 1.0 {
+        return "<1s".into();
+    }
+    if seconds < 60.0 {
+        return format!("{seconds:.1}s");
+    }
+    let seconds = seconds.round() as u64;
+    match seconds {
+        0..=3599 => format!("{}m {:02}s", seconds / 60, seconds % 60),
+        _ => format!("{}h {:02}m", seconds / 3600, seconds % 3600 / 60),
+    }
+}

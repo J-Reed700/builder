@@ -9,11 +9,10 @@ pub mod stream;
 pub mod theme;
 pub mod todo;
 
-use builder_tools::Action;
-use console::style;
+use builder_app::agent::ApprovalMode;
+pub use builder_app::short_id;
 pub use help::{HelpRequest, command_detail, find_for_help, help, parse_help_request};
 pub use renderer::{Renderer, compaction_notice, summary_stage};
-use std::io::{self, IsTerminal, Write};
 
 pub fn safe(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -21,10 +20,23 @@ pub fn safe(text: &str) -> String {
     out
 }
 
-/// Return up to the first 8 Unicode scalar values of an identifier without
-/// ever panicking on short strings or multi-byte UTF-8 boundaries.
-pub fn short_id(id: &str) -> &str {
-    id.char_indices().nth(8).map_or(id, |(idx, _)| &id[..idx])
+/// Format a count compactly for live progress and status rows (e.g. `42`, `12.3k`).
+pub fn compact_count(count: u64) -> String {
+    if count < 1000 {
+        count.to_string()
+    } else {
+        format!("{:.1}k", count as f64 / 1000.0)
+    }
+}
+
+/// Human-readable label for a session's approval mode, shared across the
+/// banner, composer status bar, `/status`, and `/approval`.
+pub fn approval_label(mode: ApprovalMode) -> &'static str {
+    match mode {
+        ApprovalMode::Ask => "approve changes",
+        ApprovalMode::ReadOnly => "read only",
+        ApprovalMode::Trust => "auto · all tools approved",
+    }
 }
 
 /// Shorten a path under the user's home so panels and the banner stay narrow.
@@ -48,7 +60,7 @@ pub fn banner(profile: &str, model: &str, workspace: &std::path::Path, session: 
         theme::muted(env!("CARGO_PKG_VERSION"))
     );
     let profile = if profile.is_empty() { model } else { profile };
-    let session: String = session.chars().take(8).collect();
+    let session = short_id(session);
     let workspace = short_path(workspace);
     eprintln!("  {}", theme::title(&fit(&workspace)));
     eprintln!("  {}", theme::muted(&fit(&format!("{profile} · {mode}"))));
@@ -78,20 +90,6 @@ fn print_board(lines: Vec<String>) {
         eprintln!("{line}");
     }
 }
-pub fn approve(action: &Action) -> bool {
-    if !io::stdin().is_terminal() {
-        return false;
-    }
-    eprintln!(
-        "\n  {}\n{}",
-        style("◇ approval required").yellow().bold(),
-        safe(&action.description())
-    );
-    eprint!("  Allow this action? [y/N] ");
-    let _ = io::stderr().flush();
-    let mut answer = String::new();
-    io::stdin().read_line(&mut answer).is_ok() && matches!(answer.trim(), "y" | "Y" | "yes")
-}
 
 #[cfg(test)]
 mod tests {
@@ -106,6 +104,22 @@ mod tests {
         assert_eq!(safe("title\x1b]0;evil\x07 kept"), "title kept");
         assert_eq!(safe("bell\x07 null\0 cr\r end"), "bell null cr end");
         assert_eq!(safe("ünïcödé · ok"), "ünïcödé · ok");
+    }
+
+    #[test]
+    fn compact_count_and_approval_label_cover_standard_values() {
+        assert_eq!(compact_count(42), "42");
+        assert_eq!(compact_count(999), "999");
+        assert_eq!(compact_count(1_000), "1.0k");
+        assert_eq!(compact_count(12_345), "12.3k");
+        assert_eq!(approval_label(ApprovalMode::Ask), "approve changes");
+        assert_eq!(approval_label(ApprovalMode::ReadOnly), "read only");
+        assert_eq!(
+            approval_label(ApprovalMode::Trust),
+            "auto · all tools approved"
+        );
+        assert_eq!(short_id("1234567890"), "12345678");
+        assert_eq!(short_id("ééééééééé"), "éééééééé");
     }
 
     #[test]
@@ -146,21 +160,5 @@ mod tests {
         };
         print_todos(&list);
         print_todos(&builder_core::domain::todo::List::default());
-    }
-
-    #[test]
-    fn approval_is_denied_without_a_terminal() {
-        if !io::stdin().is_terminal() {
-            let action = Action::from_call(&builder_core::domain::protocol::ToolCall {
-                id: "1".into(),
-                kind: "function".into(),
-                function: builder_core::domain::protocol::Function {
-                    name: "shell".into(),
-                    arguments: r#"{"command":"rm -rf build"}"#.into(),
-                },
-            })
-            .unwrap();
-            assert!(!approve(&action));
-        }
     }
 }

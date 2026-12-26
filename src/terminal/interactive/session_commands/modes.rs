@@ -20,12 +20,14 @@ use builder_store::Store;
 use std::{future::Future, pin::Pin};
 
 /// Handle `/approval [ask|read-only|trust]`: show or change how this session
-/// treats actions that need approval. A session started with `--approval
-/// read-only` stays read-only.
+/// treats actions that need approval, persisting any change to the session
+/// store immediately. A session started with `--approval read-only` stays
+/// read-only.
 pub(in crate::interactive) fn handle_approval_command(
     arg_str: &str,
     agent: &mut Agent<Endpoint>,
-    state: &session::Session,
+    store: &mut Store,
+    state: &mut session::Session,
 ) -> Result<()> {
     let modes = ApprovalMode::ALL.map(ApprovalMode::name);
     let usage = format!("Usage: /approval [{}]", modes.join("|"));
@@ -34,7 +36,7 @@ pub(in crate::interactive) fn handle_approval_command(
     let Some(arg) = args.first() else {
         println!(
             "\n  Approval mode: {}{}\n  {usage}\n",
-            crate::interactive::approval_label(agent.approval),
+            ui::approval_label(agent.approval),
             if state.approval_ceiling.is_some() {
                 " (locked: this session started read-only)"
             } else {
@@ -46,14 +48,20 @@ pub(in crate::interactive) fn handle_approval_command(
     let mode: ApprovalMode = arg
         .parse()
         .map_err(|_| anyhow::anyhow!("Unknown approval mode '{arg}'. {usage}"))?;
-    agent.approval = session::admit_approval(mode, state.approval_ceiling).map_err(|_| {
+    let next = session::admit_approval(mode, state.approval_ceiling).map_err(|_| {
         anyhow::anyhow!(
             "Session is locked read-only (--approval read-only). Resume with --approval ask or trust to change it."
         )
     })?;
+    let previous = agent.approval;
+    agent.approval = next;
+    if let Err(error) = state.save_state(store, agent) {
+        agent.approval = previous;
+        return Err(error);
+    }
     println!(
         "\n  Approval mode: {}\n",
-        crate::interactive::approval_label(agent.approval)
+        ui::approval_label(agent.approval)
     );
     Ok(())
 }
