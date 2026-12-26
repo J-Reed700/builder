@@ -2082,3 +2082,220 @@ fn schema_v25_upgrades_to_v26_with_missing_indexes() {
         assert!(present, "index {idx} missing after v26 migration");
     }
 }
+
+#[test]
+fn history_page_batches_image_markers_across_messages_and_shared_hashes() {
+    use builder_core::domain::protocol::{Message, Role};
+
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let id = store
+        .create("batch-img", "local", home.path(), "system")
+        .unwrap();
+
+    let kept_bytes = tiny_png();
+    let mut expired_a_bytes = tiny_png();
+    expired_a_bytes.push(1);
+    let mut expired_b_bytes = tiny_png();
+    expired_b_bytes.push(2);
+
+    let kept = ImageRef::attach("kept.png", &kept_bytes).unwrap();
+    let exp_a1 = ImageRef::attach("exp_a1.png", &expired_a_bytes).unwrap();
+    let exp_a2 = ImageRef::attach("exp_a2.png", &expired_a_bytes).unwrap();
+    let exp_b = ImageRef::attach("exp_b.png", &expired_b_bytes).unwrap();
+
+    store
+        .append(
+            &id,
+            &Message::text(Role::User, "msg1").with_images(vec![kept.clone(), exp_a1.clone()]),
+        )
+        .unwrap();
+    store
+        .append(&id, &Message::text(Role::Assistant, "text only"))
+        .unwrap();
+    store
+        .append(
+            &id,
+            &Message::text(Role::User, "msg2").with_images(vec![exp_a2, kept, exp_b.clone()]),
+        )
+        .unwrap();
+
+    let conn = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
+    for hash in [&exp_a1.hash, &exp_b.hash] {
+        conn.execute("UPDATE image_blobs SET last_used=1 WHERE hash=?1", [hash])
+            .unwrap();
+    }
+    drop(conn);
+    assert_eq!(store.expire_images(30).unwrap(), 2);
+
+    let page = store.history_page(&id, i64::MAX, false).unwrap();
+    assert_eq!(page.entries.len(), 4);
+    assert!(page.entries[0].image_markers.is_empty());
+    assert_eq!(page.entries[1].image_markers.len(), 1);
+    assert_eq!(
+        page.entries[1].image_markers.get(&1).map(String::as_str),
+        Some("[image no longer stored: exp_a1.png]")
+    );
+    assert!(page.entries[2].image_markers.is_empty());
+    assert_eq!(page.entries[3].image_markers.len(), 2);
+    assert_eq!(
+        page.entries[3].image_markers.get(&0).map(String::as_str),
+        Some("[image no longer stored: exp_a2.png]")
+    );
+    assert_eq!(
+        page.entries[3].image_markers.get(&2).map(String::as_str),
+        Some("[image no longer stored: exp_b.png]")
+    );
+}
+
+#[test]
+fn research_workflow_tracks_plan_turn_finish_and_close_across_messages() {
+    use builder_core::domain::protocol::{Function, Message, Role, ToolCall};
+    use builder_core::domain::research::ResearchRepository;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    let session = store
+        .create("workflow", "local", dir.path(), "system")
+        .unwrap();
+    let workspace = dunce::canonicalize(dir.path())
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    assert!(store.research_workflow(&session).unwrap().is_none());
+    assert!(store.research_records(&workspace).unwrap().is_empty());
+
+    store
+        .append(&session, &Message::text(Role::User, "investigate bug"))
+        .unwrap();
+    let user_turn_seq = store.latest_user_seq(&session).unwrap();
+
+    // Add noise tool messages to exercise non-research filtering.
+    for i in 0..10 {
+        let call_id = format!("noise_{i}");
+        let mut assistant = Message::text(Role::Assistant, "");
+        assistant.tool_calls.push(ToolCall {
+            id: call_id.clone(),
+            kind: "function".into(),
+            function: Function {
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            },
+        });
+        store.append(&session, &assistant).unwrap();
+        store.claim_tool(&session, &call_id).unwrap();
+        store.complete_tool(&session, &call_id, "ok").unwrap();
+    }
+
+    let add_research = |store: &mut Store, call_id: &str, args: &str, result: &str| {
+        let mut assistant = Message::text(Role::Assistant, "");
+        assistant.tool_calls.push(ToolCall {
+            id: call_id.into(),
+            kind: "function".into(),
+            function: Function {
+                name: "research".into(),
+                arguments: args.into(),
+            },
+        });
+        store.append(&session, &assistant).unwrap();
+        store.claim_tool(&session, call_id).unwrap();
+        store.complete_tool(&session, call_id, result).unwrap();
+    };
+
+    let plan_args = r#"{"request":{"operation":"plan","criteria":["all tests pass"]}}"#;
+    let ok_res = r#"{"builder_research":1,"ok":true}"#;
+    add_research(&mut store, "plan_1", plan_args, ok_res);
+
+    let wf = store.research_workflow(&session).unwrap().unwrap();
+    assert_eq!(wf.plan.call_id, "plan_1");
+    assert_eq!(wf.turn, user_turn_seq);
+
+    // Verify failure fallback produces a synthetic builder_research record.
+    let verify_args = r#"{"request":{"operation":"verify","criterion":"all tests pass","command":"cargo test","dependencies":[]}}"#;
+    add_research(&mut store, "verify_1", verify_args, "exit status 1");
+    let records = store.research_records(&workspace).unwrap();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].call_id, "verify_1");
+    assert_eq!(records[0].result["passed"], false);
+    assert_eq!(records[1].call_id, "plan_1");
+
+    // Finishing without a subsequent user message keeps the workflow open.
+    let finish_args =
+        r#"{"request":{"operation":"finish","outcome":"verified","explanation":"done"}}"#;
+    add_research(&mut store, "finish_1", finish_args, ok_res);
+    assert_eq!(
+        store
+            .research_workflow(&session)
+            .unwrap()
+            .unwrap()
+            .plan
+            .call_id,
+        "plan_1"
+    );
+
+    // Once the user speaks after finish, the workflow closes.
+    store
+        .append(&session, &Message::text(Role::User, "next task"))
+        .unwrap();
+    assert!(store.research_workflow(&session).unwrap().is_none());
+
+    // Starting a second plan opens a fresh workflow on the new user turn.
+    let second_turn_seq = store.latest_user_seq(&session).unwrap();
+    add_research(&mut store, "plan_2", plan_args, ok_res);
+    let wf2 = store.research_workflow(&session).unwrap().unwrap();
+    assert_eq!(wf2.plan.call_id, "plan_2");
+    assert_eq!(wf2.turn, second_turn_seq);
+}
+
+#[test]
+fn rewind_closes_mixed_pending_tool_runs_and_records_notice() {
+    use builder_core::domain::protocol::{Function, Message, Role, ToolCall};
+    use builder_store::ToolOutcome;
+
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let id = store
+        .create("rewind-tools", "local", home.path(), "system")
+        .unwrap();
+
+    store
+        .append(&id, &Message::text(Role::User, "run batch"))
+        .unwrap();
+    let mut assistant = Message::text(Role::Assistant, "");
+    for name in ["started_mut", "started_free", "queued_only"] {
+        assistant.tool_calls.push(ToolCall {
+            id: name.into(),
+            kind: "function".into(),
+            function: Function {
+                name: "shell".into(),
+                arguments: "{}".into(),
+            },
+        });
+    }
+    store.append(&id, &assistant).unwrap();
+    assert!(store.claim_tool(&id, "started_mut").unwrap());
+    assert!(
+        store
+            .claim_side_effect_free_tool(&id, "started_free")
+            .unwrap()
+    );
+
+    let outcome = store.rewind_turns(&id, 1, true, false).unwrap();
+    assert_eq!(outcome.prompt, "run batch");
+    assert_eq!(outcome.uncertain, 1);
+    let outcomes = store.tool_outcomes(&id).unwrap();
+    assert_eq!(outcomes["started_mut"], ToolOutcome::Uncertain);
+    assert_eq!(outcomes["started_free"], ToolOutcome::Failed);
+    assert!(!outcomes.contains_key("queued_only"));
+    let messages = store.messages(&id).unwrap();
+    assert!(
+        messages
+            .last()
+            .unwrap()
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("restored tracked workspace files")
+    );
+}

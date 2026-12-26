@@ -86,6 +86,23 @@ impl Store {
     }
 }
 
+/// Chunk size for batched SQL `IN (?1, ?2, ...)` clauses, safely below
+/// SQLite's parameter-count ceiling.
+const SQLITE_IN_BATCH_SIZE: usize = 500;
+
+/// Build positional SQL placeholders `"?start,?start+1,..."` for `IN (...)`.
+fn sql_placeholders(start: usize, count: usize) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(count * 4);
+    for offset in 0..count {
+        if offset > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "?{}", start + offset);
+    }
+    out
+}
+
 fn now() -> String {
     chrono::Utc::now().to_rfc3339()
 }

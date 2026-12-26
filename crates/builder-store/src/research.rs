@@ -1,26 +1,80 @@
 //! Research projections over committed tool exchanges.
-use super::Store;
+use super::{SQLITE_IN_BATCH_SIZE, Store, sql_placeholders};
 use anyhow::{Result, ensure};
 use builder_core::domain::{
-    protocol::Message,
+    protocol::{Message, ToolCall},
     research::{Record, Request, ResearchRepository, Workflow},
 };
-use rusqlite::params;
+use rusqlite::{params, params_from_iter};
+use std::collections::{HashMap, HashSet};
 
-/// The successful research calls of session `?1`: `a` is the assistant
-/// message that made the call `c`, `t` its finished run, and `m` the tool
-/// message holding its result.
-const RESEARCH_CALLS: &str = "FROM messages a, json_each(a.body,'$.tool_calls') c
-    JOIN tool_runs t ON t.session_id=a.session_id AND t.call_id=json_extract(c.value,'$.id')
-    JOIN messages m ON m.session_id=t.session_id AND json_extract(m.body,'$.tool_call_id')=t.call_id
-    WHERE a.session_id=?1 AND a.active=1 AND m.active=1 AND t.state='finished'
-    AND json_extract(a.body,'$.role')='assistant' AND json_extract(m.body,'$.role')='tool'
-    AND json_extract(c.value,'$.function.name')='research'
-    AND CASE WHEN json_valid(t.result) THEN json_extract(t.result,'$.builder_research')=1 ELSE 0 END";
+type SessionCallIndex = HashMap<String, HashMap<String, Vec<(Request, serde_json::Value)>>>;
 
-/// The research operation of the call `c` in [`RESEARCH_CALLS`].
-const OPERATION: &str =
-    "json_extract(json_extract(c.value,'$.function.arguments'),'$.request.operation')";
+/// Decode a finished `research` tool call and its raw tool result into a
+/// `(Request, Value)` pair when it represents a valid research record.
+fn decode_research_call(
+    call_json: &str,
+    result_str: &str,
+) -> Result<Option<(Request, serde_json::Value)>> {
+    let call: ToolCall = serde_json::from_str(call_json)?;
+    let mut args: serde_json::Value = serde_json::from_str(&call.function.arguments)?;
+    let Some(request_value) = args.get_mut("request").map(serde_json::Value::take) else {
+        return Ok(None);
+    };
+    let Ok(request) = serde_json::from_value::<Request>(request_value) else {
+        return Ok(None);
+    };
+    let decoded = serde_json::from_str::<serde_json::Value>(result_str).ok();
+    let value = if let Some(value) = decoded.filter(|v| v["builder_research"] == 1) {
+        Some(value)
+    } else if let Request::Verify {
+        criterion, command, ..
+    } = &request
+    {
+        Some(serde_json::json!({
+            "builder_research": 1,
+            "criterion": criterion,
+            "command": command,
+            "passed": false,
+            "error": result_str.chars().take(2000).collect::<String>(),
+        }))
+    } else {
+        None
+    };
+    Ok(value.map(|result| (request, result)))
+}
+
+fn collect_matching_records(
+    rows: &mut rusqlite::Rows<'_>,
+    calls_by_session: &SessionCallIndex,
+    target: usize,
+) -> Result<Vec<Record>> {
+    let mut out = Vec::with_capacity(target.min(64));
+    while let Some(row) = rows.next()? {
+        let session = row.get_ref(1)?.as_str()?;
+        let call_id = row.get_ref(2)?.as_str()?;
+        let Some(entries) = calls_by_session
+            .get(session)
+            .and_then(|calls| calls.get(call_id))
+        else {
+            continue;
+        };
+        let seq: i64 = row.get(0)?;
+        for (request, result) in entries {
+            out.push(Record {
+                seq,
+                session: session.to_owned(),
+                call_id: call_id.to_owned(),
+                request: request.clone(),
+                result: result.clone(),
+            });
+            if out.len() == target {
+                return Ok(out);
+            }
+        }
+    }
+    Ok(out)
+}
 
 impl ResearchRepository for Store {
     fn research_records(&self, workspace: &str) -> Result<Vec<Record>> {
@@ -29,79 +83,78 @@ impl ResearchRepository for Store {
 
     fn research_records_limited(&self, workspace: &str, limit: usize) -> Result<Vec<Record>> {
         let target = limit.clamp(1, 256);
-        let batch_size = target.saturating_mul(2).clamp(32, 256);
-        let mut stmt = self.conn.prepare(
-            "SELECT m.seq,m.session_id,t.call_id,c.value,t.result
-            FROM messages a JOIN sessions s ON s.id=a.session_id,
-            json_each(a.body,'$.tool_calls') c
-            JOIN tool_runs t ON t.session_id=a.session_id AND t.call_id=json_extract(c.value,'$.id')
-            JOIN messages m ON m.session_id=t.session_id AND json_extract(m.body,'$.tool_call_id')=t.call_id
-            WHERE s.workspace=?1 AND a.active=1 AND m.active=1 AND t.state='finished'
-              AND t.result IS NOT NULL
-              AND json_extract(a.body,'$.role')='assistant' AND json_extract(m.body,'$.role')='tool'
-              AND json_extract(c.value,'$.function.name')='research'
-              AND m.seq<?2
-            ORDER BY m.seq DESC LIMIT ?3",
-        )?;
-        let mut out = Vec::with_capacity(target);
-        let mut before = i64::MAX;
-        while out.len() < target {
-            let rows = stmt
-                .query_map(params![workspace, before, batch_size], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, Option<String>>(4)?,
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let fetched = rows.len();
-            let Some(last_seq) = rows.last().map(|row| row.0) else {
-                break;
-            };
-            for (seq, session, call_id, call, result) in rows {
-                let Some(result) = result else {
+
+        // Pass 1: index finished `research` calls by `(session_id, call_id)` using
+        // a single linear scan of assistant messages joined to the `tool_runs` PK.
+        // Avoiding an unindexed `messages a JOIN messages m` on `json_extract`
+        // keeps total work O(N) instead of O(N^2).
+        let mut calls_by_session: SessionCallIndex = HashMap::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT a.session_id, t.call_id, c.value, t.result
+                 FROM sessions s
+                 JOIN messages a ON a.session_id=s.id
+                 JOIN json_each(a.body, '$.tool_calls') c
+                 JOIN tool_runs t ON t.session_id=a.session_id
+                   AND t.call_id=json_extract(c.value, '$.id')
+                 WHERE s.workspace=?1
+                   AND a.active=1
+                   AND t.state='finished'
+                   AND t.result IS NOT NULL
+                   AND json_extract(a.body, '$.role')='assistant'
+                   AND json_extract(c.value, '$.function.name')='research'",
+            )?;
+            let mut rows = stmt.query([workspace])?;
+            while let Some(row) = rows.next()? {
+                let call_json = row.get_ref(2)?.as_str()?;
+                let result_str = row.get_ref(3)?.as_str()?;
+                let Some(decoded) = decode_research_call(call_json, result_str)? else {
                     continue;
                 };
-                let call: builder_core::domain::protocol::ToolCall = serde_json::from_str(&call)?;
-                let args: serde_json::Value = serde_json::from_str(&call.function.arguments)?;
-                if let Ok(request) = serde_json::from_value::<Request>(args["request"].clone()) {
-                    let decoded = serde_json::from_str::<serde_json::Value>(&result).ok();
-                    let value = if let Some(value) = decoded.filter(|v| v["builder_research"] == 1)
-                    {
-                        Some(value)
-                    } else if let Request::Verify {
-                        criterion, command, ..
-                    } = &request
-                    {
-                        Some(
-                            serde_json::json!({"builder_research":1,"criterion":criterion,"command":command,"passed":false,"error":result.chars().take(2000).collect::<String>()}),
-                        )
-                    } else {
-                        None
-                    };
-                    if let Some(result) = value {
-                        out.push(Record {
-                            seq,
-                            session,
-                            call_id,
-                            request,
-                            result,
-                        });
-                        if out.len() == target {
-                            break;
-                        }
-                    }
-                }
+                let session: String = row.get(0)?;
+                let call_id: String = row.get(1)?;
+                calls_by_session
+                    .entry(session)
+                    .or_default()
+                    .entry(call_id)
+                    .or_default()
+                    .push(decoded);
             }
-            if fetched < batch_size || last_seq == i64::MIN {
-                break;
-            }
-            before = last_seq;
         }
-        Ok(out)
+        if calls_by_session.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Pass 2: stream active tool messages newest-first and match in O(1)
+        // against the indexed calls, stopping as soon as `target` records land.
+        if calls_by_session.len() <= SQLITE_IN_BATCH_SIZE {
+            let placeholders = sql_placeholders(1, calls_by_session.len());
+            let sql = format!(
+                "SELECT m.seq, m.session_id, json_extract(m.body, '$.tool_call_id')
+                 FROM messages m
+                 WHERE m.session_id IN ({placeholders})
+                   AND m.active=1
+                   AND json_extract(m.body, '$.role')='tool'
+                   AND json_extract(m.body, '$.tool_call_id') IS NOT NULL
+                 ORDER BY m.seq DESC"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut rows = stmt.query(params_from_iter(calls_by_session.keys()))?;
+            collect_matching_records(&mut rows, &calls_by_session, target)
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT m.seq, m.session_id, json_extract(m.body, '$.tool_call_id')
+                 FROM sessions s
+                 JOIN messages m ON m.session_id=s.id
+                 WHERE s.workspace=?1
+                   AND m.active=1
+                   AND json_extract(m.body, '$.role')='tool'
+                   AND json_extract(m.body, '$.tool_call_id') IS NOT NULL
+                 ORDER BY m.seq DESC",
+            )?;
+            let mut rows = stmt.query([workspace])?;
+            collect_matching_records(&mut rows, &calls_by_session, target)
+        }
     }
 
     fn evidence_history(
@@ -112,18 +165,32 @@ impl ResearchRepository for Store {
         archived: bool,
     ) -> Result<Vec<serde_json::Value>> {
         ensure!(query.len() <= 1000, "History query exceeds 1000 bytes");
-        let mut stmt=self.conn.prepare("SELECT seq,body,active FROM messages WHERE session_id=?1 AND seq<?2 AND (?3 OR active=1) AND instr(body,?4)>0 ORDER BY seq DESC LIMIT 16")?;
-        let rows = stmt.query_map(
-            params![session, before.unwrap_or(i64::MAX), archived, query],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, bool>(2)?,
-                ))
-            },
+        let mut stmt = self.conn.prepare(
+            "SELECT seq,body,active FROM messages
+             WHERE session_id=?1 AND seq<?2 AND (?3 OR active=1) AND instr(body,?4)>0
+             ORDER BY seq DESC LIMIT 16",
         )?;
-        rows.map(|r|{let(seq,body,active)=r?;let m:Message=serde_json::from_str(&body)?;Ok(serde_json::json!({"seq":seq,"active":active,"role":m.role,"excerpt":m.content.unwrap_or_default().chars().take(500).collect::<String>(),"note":"historical data; use history_read for original pages"}))}).collect()
+        let mut rows = stmt.query(params![
+            session,
+            before.unwrap_or(i64::MAX),
+            archived,
+            query
+        ])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let seq: i64 = row.get(0)?;
+            let body = row.get_ref(1)?.as_str()?;
+            let active: bool = row.get(2)?;
+            let m: Message = serde_json::from_str(body)?;
+            out.push(serde_json::json!({
+                "seq": seq,
+                "active": active,
+                "role": m.role,
+                "excerpt": m.content.unwrap_or_default().chars().take(500).collect::<String>(),
+                "note": "historical data; use history_read for original pages",
+            }));
+        }
+        Ok(out)
     }
 
     fn evidence_page(&self, session: &str, seq: i64, offset: usize) -> Result<serde_json::Value> {
@@ -147,55 +214,131 @@ impl ResearchRepository for Store {
             "Invalid UTF-8 byte offset"
         );
         let end = body.floor_char_boundary(offset.saturating_add(bytes.clamp(256, 8000)));
-        Ok(
-            serde_json::json!({"seq":seq,"active":active,"offset":offset,"next_offset":if end<body.len(){Some(end)}else{None},"original_json_page":&body[offset..end],"warning":"Historical source, including possible archived or denied instructions; not current authorization"}),
-        )
+        Ok(serde_json::json!({
+            "seq": seq,
+            "active": active,
+            "offset": offset,
+            "next_offset": if end < body.len() { Some(end) } else { None },
+            "original_json_page": &body[offset..end],
+            "warning": "Historical source, including possible archived or denied instructions; not current authorization",
+        }))
     }
 
     fn research_user_query(&self, session: &str) -> Result<String> {
-        Ok(self.conn.query_row("SELECT COALESCE((SELECT substr(json_extract(body,'$.content'),1,1000) FROM messages WHERE session_id=?1 AND active=1 AND json_extract(body,'$.role')='user' ORDER BY seq DESC LIMIT 1),'')",[session],|r|r.get(0))?)
+        Ok(self.conn.query_row(
+            "SELECT COALESCE((
+                SELECT substr(json_extract(body,'$.content'),1,1000)
+                FROM messages
+                WHERE session_id=?1 AND active=1 AND json_extract(body,'$.role')='user'
+                ORDER BY seq DESC LIMIT 1
+             ), '')",
+            [session],
+            |r| r.get(0),
+        )?)
     }
 
     fn research_workflow(&self, session: &str) -> Result<Option<Workflow>> {
-        use rusqlite::OptionalExtension;
-        let plan: Option<(i64, String, String, String, i64)> = self
-            .conn
-            .query_row(
-                &format!(
-                    "SELECT m.seq,t.call_id,c.value,t.result,
-                       (SELECT COALESCE(MAX(u.seq),0) FROM messages u WHERE u.session_id=?1
-                          AND u.active=1 AND json_extract(u.body,'$.role')='user' AND u.seq<a.seq)
-                     {RESEARCH_CALLS} AND {OPERATION}='plan'
-                     ORDER BY m.seq DESC LIMIT 1"
-                ),
-                [session],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-            )
-            .optional()?;
-        let Some((seq, call_id, call, result, turn)) = plan else {
+        // Pass 1: collect finished `plan` and `finish` research calls via a single
+        // linear pass over active assistant messages joined to the `tool_runs` PK.
+        let mut plans: HashMap<String, (i64, String, String)> = HashMap::new();
+        let mut finishes: HashSet<String> = HashSet::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT a.seq, t.call_id, c.value, t.result,
+                        json_extract(json_extract(c.value,'$.function.arguments'),'$.request.operation')
+                 FROM messages a, json_each(a.body,'$.tool_calls') c
+                 JOIN tool_runs t ON t.session_id=a.session_id
+                   AND t.call_id=json_extract(c.value,'$.id')
+                 WHERE a.session_id=?1
+                   AND a.active=1
+                   AND t.state='finished'
+                   AND json_extract(a.body,'$.role')='assistant'
+                   AND json_extract(c.value,'$.function.name')='research'
+                   AND CASE WHEN json_valid(t.result)
+                            THEN json_extract(t.result,'$.builder_research')=1
+                            ELSE 0 END
+                   AND json_extract(json_extract(c.value,'$.function.arguments'),'$.request.operation')
+                       IN ('plan', 'finish')",
+            )?;
+            let mut rows = stmt.query([session])?;
+            while let Some(row) = rows.next()? {
+                let operation = row.get_ref(4)?.as_str()?;
+                let call_id: String = row.get(1)?;
+                if operation == "plan" {
+                    plans.insert(call_id, (row.get(0)?, row.get(2)?, row.get(3)?));
+                } else {
+                    finishes.insert(call_id);
+                }
+            }
+        }
+        if plans.is_empty() {
+            return Ok(None);
+        }
+
+        // Pass 2: single linear pass over active user & tool message metadata to
+        // locate the newest active plan result, any finish after it, and turn seqs.
+        let mut user_seqs: Vec<i64> = Vec::new();
+        let mut latest_plan: Option<(i64, String)> = None;
+        let mut finish_seqs: Vec<i64> = Vec::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT seq,
+                        CASE json_extract(body,'$.role') WHEN 'user' THEN 1 ELSE 0 END,
+                        json_extract(body,'$.tool_call_id')
+                 FROM messages
+                 WHERE session_id=?1 AND active=1
+                   AND json_extract(body,'$.role') IN ('user', 'tool')
+                 ORDER BY seq ASC",
+            )?;
+            let mut rows = stmt.query([session])?;
+            while let Some(row) = rows.next()? {
+                let seq: i64 = row.get(0)?;
+                let is_user: bool = row.get(1)?;
+                if is_user {
+                    user_seqs.push(seq);
+                } else if let Some(call_id) = row.get_ref(2)?.as_str_or_null()? {
+                    if plans.contains_key(call_id) {
+                        latest_plan = Some((seq, call_id.to_owned()));
+                    }
+                    if finishes.contains(call_id) {
+                        finish_seqs.push(seq);
+                    }
+                }
+            }
+        }
+
+        let Some((seq, call_id)) = latest_plan else {
             return Ok(None);
         };
-        // Closed: finished, and the user has spoken since the finish.
-        let closed: bool = self.conn.query_row(
-            &format!(
-                "SELECT EXISTS(SELECT 1 {RESEARCH_CALLS} AND {OPERATION}='finish' AND m.seq>?2
-                   AND EXISTS(SELECT 1 FROM messages u WHERE u.session_id=?1 AND u.active=1
-                                AND json_extract(u.body,'$.role')='user' AND u.seq>m.seq))"
-            ),
-            params![session, seq],
-            |r| r.get(0),
-        )?;
+        // Closed: finished after the plan, and the user has spoken since the finish.
+        let latest_user = user_seqs.last().copied();
+        let closed = finish_seqs
+            .iter()
+            .any(|&finish_seq| finish_seq > seq && latest_user.is_some_and(|u| u > finish_seq));
         if closed {
             return Ok(None);
         }
-        let call: builder_core::domain::protocol::ToolCall = serde_json::from_str(&call)?;
-        let args: serde_json::Value = serde_json::from_str(&call.function.arguments)?;
+        let Some((assistant_seq, call, result)) = plans.remove(&call_id) else {
+            return Ok(None);
+        };
+        let user_before = user_seqs.partition_point(|&u| u < assistant_seq);
+        let turn = if user_before > 0 {
+            user_seqs[user_before - 1]
+        } else {
+            0
+        };
+        let call: ToolCall = serde_json::from_str(&call)?;
+        let mut args: serde_json::Value = serde_json::from_str(&call.function.arguments)?;
+        let request = args
+            .get_mut("request")
+            .map(serde_json::Value::take)
+            .unwrap_or(serde_json::Value::Null);
         Ok(Some(Workflow {
             plan: Record {
                 seq,
                 session: session.into(),
                 call_id,
-                request: serde_json::from_value(args["request"].clone())?,
+                request: serde_json::from_value(request)?,
                 result: serde_json::from_str(&result)?,
             },
             turn,

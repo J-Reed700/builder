@@ -1,5 +1,5 @@
 //! Atomic generations, vectors, graph lookups, and retrieval telemetry.
-use super::{CodeIndexGuard, Store, lock_contended, private_lock_options};
+use super::{CodeIndexGuard, Store, lock_contended, now, private_lock_options, sql_placeholders};
 use anyhow::{Context, Result, ensure};
 use builder_core::domain::{
     code_index::{
@@ -9,7 +9,8 @@ use builder_core::domain::{
     memory::validate_vector,
 };
 use fs2::FileExt;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, ToSql, params, params_from_iter};
+use std::collections::{HashMap, HashSet};
 
 pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS code_index_state (
@@ -64,6 +65,22 @@ CREATE INDEX IF NOT EXISTS code_index_symbols_path
  ON code_index_symbols(scope,path);
 UPDATE code_index_state SET status='stale';";
 
+fn join_into(values: &[String], out: &mut String) {
+    out.clear();
+    for (idx, value) in values.iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        out.push_str(value);
+    }
+}
+
+fn to_ascii_lowercase_into(value: &str, out: &mut String) {
+    out.clear();
+    out.push_str(value);
+    out.make_ascii_lowercase();
+}
+
 impl CodeIndexRepository for Store {
     type Writer = CodeIndexGuard;
 
@@ -84,16 +101,26 @@ impl CodeIndexRepository for Store {
     }
 
     fn code_index_status(&self, scope: &str) -> Result<Option<CodeIndexStatus>> {
-        Ok(self.index(scope)?.query_row(
-            "SELECT generation,snapshot_hash,status,completed_at,files,chunks,source_bytes,skipped
-             FROM code_index_state WHERE scope=?1",
-            [scope],
-            |row| Ok(CodeIndexStatus {
-                generation: row.get(0)?, snapshot_hash: row.get(1)?, status: row.get(2)?,
-                completed_at: row.get(3)?, files: row.get(4)?, chunks: row.get(5)?,
-                source_bytes: row.get(6)?, skipped: row.get(7)?,
-            }),
-        ).optional()?)
+        Ok(self
+            .index(scope)?
+            .query_row(
+                "SELECT generation,snapshot_hash,status,completed_at,files,chunks,source_bytes,skipped
+                 FROM code_index_state WHERE scope=?1",
+                [scope],
+                |row| {
+                    Ok(CodeIndexStatus {
+                        generation: row.get(0)?,
+                        snapshot_hash: row.get(1)?,
+                        status: row.get(2)?,
+                        completed_at: row.get(3)?,
+                        files: row.get(4)?,
+                        chunks: row.get(5)?,
+                        source_bytes: row.get(6)?,
+                        skipped: row.get(7)?,
+                    })
+                },
+            )
+            .optional()?)
     }
 
     fn code_index_replace(
@@ -123,7 +150,7 @@ impl CodeIndexRepository for Store {
             .files
             .iter()
             .map(|file| file.path.as_str())
-            .collect::<std::collections::HashSet<_>>();
+            .collect::<HashSet<_>>();
         for chunk in &snapshot.chunks {
             ensure!(
                 file_paths.contains(chunk.path.as_str()),
@@ -178,21 +205,30 @@ impl CodeIndexRepository for Store {
                 "INSERT OR IGNORE INTO code_index_symbols(scope,normalized,symbol,chunk_id,path,role)
                  VALUES(?1,?2,?3,?4,?5,?6)",
             )?;
+            let mut json_buf = Vec::new();
+            let mut symbols_buf = String::new();
+            let mut refs_buf = String::new();
+            let mut lower_buf = String::new();
             for chunk in &snapshot.chunks {
+                json_buf.clear();
+                serde_json::to_writer(&mut json_buf, chunk)?;
+                let body = std::str::from_utf8(&json_buf)?;
                 insert_chunk.execute(params![
                     scope,
                     chunk.id,
                     chunk.path,
                     generation,
                     chunk.content_hash,
-                    serde_json::to_string(chunk)?
+                    body
                 ])?;
+                join_into(&chunk.symbols, &mut symbols_buf);
+                join_into(&chunk.references, &mut refs_buf);
                 insert_fts.execute(params![
                     scope,
                     chunk.id,
                     chunk.path,
-                    chunk.symbols.join(" "),
-                    chunk.references.join(" "),
+                    symbols_buf.as_str(),
+                    refs_buf.as_str(),
                     chunk.content
                 ])?;
                 for (role, values) in [
@@ -200,9 +236,10 @@ impl CodeIndexRepository for Store {
                     ("reference", &chunk.references),
                 ] {
                     for symbol in values {
+                        to_ascii_lowercase_into(symbol, &mut lower_buf);
                         insert_symbol.execute(params![
                             scope,
-                            symbol.to_ascii_lowercase(),
+                            lower_buf.as_str(),
                             symbol,
                             chunk.id,
                             chunk.path,
@@ -218,11 +255,23 @@ impl CodeIndexRepository for Store {
              ON CONFLICT(scope) DO UPDATE SET generation=excluded.generation,snapshot_hash=excluded.snapshot_hash,
              status=excluded.status,completed_at=excluded.completed_at,files=excluded.files,chunks=excluded.chunks,
              source_bytes=excluded.source_bytes,skipped=excluded.skipped",
-            params![scope,generation,snapshot.snapshot_hash,chrono::Utc::now().to_rfc3339(),snapshot.files.len(),snapshot.chunks.len(),snapshot.source_bytes,snapshot.skipped],
+            params![
+                scope,
+                generation,
+                snapshot.snapshot_hash,
+                now(),
+                snapshot.files.len(),
+                snapshot.chunks.len(),
+                snapshot.source_bytes,
+                snapshot.skipped
+            ],
         )?;
         // Content-addressed vectors can survive generations, but not forever.
-        tx.execute("DELETE FROM code_index_vectors WHERE NOT EXISTS (
-            SELECT 1 FROM code_index_chunks c WHERE c.content_hash=code_index_vectors.content_hash)", [])?;
+        tx.execute(
+            "DELETE FROM code_index_vectors WHERE NOT EXISTS (
+                SELECT 1 FROM code_index_chunks c WHERE c.content_hash=code_index_vectors.content_hash)",
+            [],
+        )?;
         tx.commit()?;
         Ok(true)
     }
@@ -244,14 +293,14 @@ impl CodeIndexRepository for Store {
              WHERE code_index_fts.scope=?1 AND code_index_fts MATCH ?2
              ORDER BY bm25(code_index_fts,0,0,0.1,1,0.1,1),c.path,c.id LIMIT ?3",
         )?;
-        let rows = stmt.query_map(params![scope, expression, limit.min(500)], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
-        })?;
-        rows.map(|row| {
-            let (body, score) = row?;
-            Ok((serde_json::from_str(&body)?, score))
-        })
-        .collect()
+        let mut rows = stmt.query(params![scope, expression, limit.min(500)])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let body = row.get_ref(0)?.as_str()?;
+            let score: f64 = row.get(1)?;
+            out.push((serde_json::from_str(body)?, score));
+        }
+        Ok(out)
     }
 
     fn code_index_pending_vectors(
@@ -267,10 +316,13 @@ impl CodeIndexRepository for Store {
              WHERE c.scope=?1 AND v.content_hash IS NULL GROUP BY c.content_hash
              ORDER BY c.content_hash LIMIT ?3",
         )?;
-        let rows = stmt.query_map(params![scope, fingerprint, limit.min(128)], |row| {
-            row.get::<_, String>(0)
-        })?;
-        rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+        let mut rows = stmt.query(params![scope, fingerprint, limit.min(128)])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let body = row.get_ref(0)?.as_str()?;
+            out.push(serde_json::from_str(body)?);
+        }
+        Ok(out)
     }
 
     fn code_index_set_vectors(
@@ -284,23 +336,39 @@ impl CodeIndexRepository for Store {
             "Invalid code vector batch"
         );
         let scope = writer.scope();
-        for (_, vector) in vectors {
+        let mut unique_hashes = Vec::with_capacity(vectors.len());
+        let mut seen = HashSet::with_capacity(vectors.len());
+        for (content_hash, vector) in vectors {
             validate_vector(vector)?;
+            if seen.insert(content_hash.as_str()) {
+                unique_hashes.push(content_hash.as_str());
+            }
         }
         let mut index = self.index(scope)?;
         let tx = index.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         {
-            let mut exists_stmt =
-                tx.prepare("SELECT EXISTS(SELECT 1 FROM code_index_chunks WHERE content_hash=?1)")?;
+            // Verify all target content hashes still exist in one batched query
+            // instead of issuing one `SELECT EXISTS(...)` per vector.
+            let placeholders = sql_placeholders(1, unique_hashes.len());
+            let sql = format!(
+                "SELECT COUNT(DISTINCT content_hash)
+                 FROM code_index_chunks
+                 WHERE content_hash IN ({placeholders})"
+            );
+            let present: usize = tx.query_row(
+                &sql,
+                params_from_iter(unique_hashes.iter().copied()),
+                |row| row.get(0),
+            )?;
+            ensure!(
+                present == unique_hashes.len(),
+                "Code generation changed before its embedding batch completed"
+            );
             let mut insert_stmt = tx.prepare(
                 "INSERT OR REPLACE INTO code_index_vectors(content_hash,fingerprint,vector) VALUES(?1,?2,?3)",
             )?;
             let mut bytes = Vec::new();
             for (content_hash, vector) in vectors {
-                ensure!(
-                    exists_stmt.query_row([content_hash], |row| row.get::<_, bool>(0))?,
-                    "Code generation changed before its embedding batch completed"
-                );
                 super::encode_vector_into(vector, &mut bytes);
                 insert_stmt.execute(params![content_hash, fingerprint, &bytes])?;
             }
@@ -321,15 +389,15 @@ impl CodeIndexRepository for Store {
              ON v.content_hash=c.content_hash WHERE c.scope=?1 AND v.fingerprint=?2
              ORDER BY c.path,c.id LIMIT ?3",
         )?;
-        let rows = stmt.query_map(params![scope, fingerprint, limit.min(100_000)], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
-        })?;
-        rows.map(|row| {
-            let (body, bytes) = row?;
-            let vector = super::decode_vector(&bytes, "Invalid stored code vector")?;
-            Ok((serde_json::from_str(&body)?, vector))
-        })
-        .collect()
+        let mut rows = stmt.query(params![scope, fingerprint, limit.min(100_000)])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let body = row.get_ref(0)?.as_str()?;
+            let bytes = row.get_ref(1)?.as_blob()?;
+            let vector = super::decode_vector(bytes, "Invalid stored code vector")?;
+            out.push((serde_json::from_str(body)?, vector));
+        }
+        Ok(out)
     }
 
     fn code_index_vector_coverage(&self, scope: &str, fingerprint: &str) -> Result<(usize, usize)> {
@@ -353,7 +421,7 @@ impl CodeIndexRepository for Store {
         )?;
         tx.execute(
             "DELETE FROM code_index_fts WHERE scope=?1 AND id IN (
-            SELECT id FROM code_index_chunks WHERE scope=?1 AND path=?2)",
+             SELECT id FROM code_index_chunks WHERE scope=?1 AND path=?2)",
             params![scope, path],
         )?;
         tx.execute(
@@ -381,7 +449,7 @@ impl CodeIndexRepository for Store {
             "INSERT INTO code_index_state(scope,generation,snapshot_hash,status,completed_at,files,chunks,source_bytes,skipped)
              VALUES(?1,0,'',?2,?3,0,0,0,0)
              ON CONFLICT(scope) DO UPDATE SET status=excluded.status,completed_at=excluded.completed_at",
-            params![scope,status,chrono::Utc::now().to_rfc3339()],
+            params![scope, status, now()],
         )?;
         Ok(())
     }
@@ -415,7 +483,7 @@ impl CodeIndexRepository for Store {
                 telemetry.session,
                 telemetry.source.as_str(),
                 telemetry.query,
-                chrono::Utc::now().to_rfc3339(),
+                now(),
                 telemetry.elapsed_ms,
                 telemetry.candidates,
                 telemetry.returned,
@@ -440,8 +508,8 @@ impl CodeIndexRepository for Store {
         self.index(scope)?
             .query_row(
                 "SELECT COUNT(*),COALESCE(SUM(returned=0),0),COALESCE(SUM(stale_suppressed),0),
-             CAST(COALESCE(ROUND(AVG(elapsed_ms)),0) AS INTEGER),MAX(created_at)
-             FROM code_index_queries WHERE scope=?1",
+                 CAST(COALESCE(ROUND(AVG(elapsed_ms)),0) AS INTEGER),MAX(created_at)
+                 FROM code_index_queries WHERE scope=?1",
                 [scope],
                 |row| {
                     Ok(CodeQuerySummary {
@@ -506,17 +574,19 @@ impl CodeIndexRepository for Store {
             let mut insert_fts = tx.prepare(
                 "INSERT INTO code_history_fts(scope,revision,subject,paths) VALUES(?1,?2,?3,?4)",
             )?;
+            let mut json_buf = Vec::new();
+            let mut paths_buf = String::new();
             for entry in &snapshot.entries {
-                insert_entry.execute(params![
-                    scope,
-                    entry.revision,
-                    serde_json::to_string(entry)?
-                ])?;
+                json_buf.clear();
+                serde_json::to_writer(&mut json_buf, entry)?;
+                let body = std::str::from_utf8(&json_buf)?;
+                insert_entry.execute(params![scope, entry.revision, body])?;
+                join_into(&entry.paths, &mut paths_buf);
                 insert_fts.execute(params![
                     scope,
                     entry.revision,
                     entry.subject,
-                    entry.paths.join(" ")
+                    paths_buf.as_str()
                 ])?;
             }
         }
@@ -529,7 +599,7 @@ impl CodeIndexRepository for Store {
                 scope,
                 snapshot.head,
                 snapshot.snapshot_hash,
-                chrono::Utc::now().to_rfc3339(),
+                now(),
                 snapshot.entries.len()
             ],
         )?;
@@ -561,14 +631,14 @@ impl CodeIndexRepository for Store {
              WHERE code_history_fts.scope=?1 AND code_history_fts MATCH ?2
              ORDER BY bm25(code_history_fts),e.revision LIMIT ?3",
         )?;
-        let rows = statement.query_map(params![scope, expression, limit.min(100)], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
-        })?;
-        rows.map(|row| {
-            let (body, score) = row?;
-            Ok((serde_json::from_str(&body)?, score))
-        })
-        .collect()
+        let mut rows = statement.query(params![scope, expression, limit.min(100)])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let body = row.get_ref(0)?.as_str()?;
+            let score: f64 = row.get(1)?;
+            out.push((serde_json::from_str(body)?, score));
+        }
+        Ok(out)
     }
 
     fn code_index_chunks_for_paths(
@@ -578,19 +648,61 @@ impl CodeIndexRepository for Store {
         chunks_per_path: usize,
     ) -> Result<Vec<CodeChunk>> {
         ensure!(paths.len() <= 100, "Too many code history paths");
-        let index = self.index(scope)?;
-        let mut statement = index.prepare(
-            "SELECT body FROM code_index_chunks WHERE scope=?1 AND path=?2
-             ORDER BY CAST(json_extract(body,'$.start_line') AS INTEGER) LIMIT ?3",
-        )?;
-        let mut chunks = Vec::new();
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut unique_paths = Vec::with_capacity(paths.len());
+        let mut seen = HashSet::with_capacity(paths.len());
         for path in paths {
-            let rows = statement
-                .query_map(params![scope, path, chunks_per_path.clamp(1, 4)], |row| {
-                    row.get::<_, String>(0)
-                })?;
-            for row in rows {
-                chunks.push(serde_json::from_str(&row?)?);
+            if seen.insert(path.as_str()) {
+                unique_paths.push(path.as_str());
+            }
+        }
+        let per_path = chunks_per_path.clamp(1, 4);
+        let placeholders = sql_placeholders(3, unique_paths.len());
+        let sql = format!(
+            "SELECT path, body FROM (
+                SELECT path, body,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY path
+                           ORDER BY CAST(json_extract(body,'$.start_line') AS INTEGER)
+                       ) AS rn
+                FROM code_index_chunks
+                WHERE scope=?1 AND path IN ({placeholders})
+             ) WHERE rn<=?2
+             ORDER BY path, rn"
+        );
+        let index = self.index(scope)?;
+        let mut statement = index.prepare(&sql)?;
+        let mut bind: Vec<&dyn ToSql> = Vec::with_capacity(unique_paths.len() + 2);
+        bind.push(&scope);
+        bind.push(&per_path);
+        for path in &unique_paths {
+            bind.push(path);
+        }
+        let mut by_path: HashMap<String, Vec<CodeChunk>> =
+            HashMap::with_capacity(unique_paths.len());
+        let mut rows = statement.query(bind.as_slice())?;
+        while let Some(row) = rows.next()? {
+            let path: String = row.get(0)?;
+            let body = row.get_ref(1)?.as_str()?;
+            by_path
+                .entry(path)
+                .or_default()
+                .push(serde_json::from_str(body)?);
+        }
+        let mut chunks = Vec::with_capacity(paths.len() * per_path);
+        if unique_paths.len() == paths.len() {
+            for path in paths {
+                if let Some(path_chunks) = by_path.remove(path) {
+                    chunks.extend(path_chunks);
+                }
+            }
+        } else {
+            for path in paths {
+                if let Some(path_chunks) = by_path.get(path) {
+                    chunks.extend(path_chunks.iter().cloned());
+                }
             }
         }
         Ok(chunks)
@@ -603,33 +715,39 @@ impl CodeIndexRepository for Store {
         limit: usize,
     ) -> Result<Vec<(CodeChunk, String, String)>> {
         ensure!(symbols.len() <= 32, "Too many exact code symbols");
+        if symbols.is_empty() {
+            return Ok(Vec::new());
+        }
         let limit = limit.clamp(1, 500);
         let index = self.index(scope)?;
         let mut statement = index.prepare(
-            "SELECT c.body,s.symbol,s.role FROM code_index_symbols s
+            "SELECT c.id,c.body,s.symbol,s.role FROM code_index_symbols s
              JOIN code_index_chunks c ON c.scope=s.scope AND c.id=s.chunk_id
              WHERE s.scope=?1 AND s.normalized=?2
              ORDER BY s.role='declaration' DESC,s.path,c.id,s.role LIMIT ?3",
         )?;
-        let mut seen = std::collections::HashSet::new();
-        let mut chunks = Vec::new();
+        let mut seen_symbols = HashSet::with_capacity(symbols.len());
+        let mut seen_hits = HashSet::new();
+        let mut chunks = Vec::with_capacity(limit.min(32));
+        let mut normalized = String::new();
         for symbol in symbols {
-            let rows =
-                statement.query_map(params![scope, symbol.to_ascii_lowercase(), limit], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                })?;
-            for row in rows {
-                let (body, symbol, role) = row?;
-                let chunk: CodeChunk = serde_json::from_str(&body)?;
-                if seen.insert((chunk.id.clone(), role.clone())) {
-                    chunks.push((chunk, symbol, role));
-                    if chunks.len() == limit {
-                        return Ok(chunks);
-                    }
+            to_ascii_lowercase_into(symbol, &mut normalized);
+            if !seen_symbols.insert(normalized.clone()) {
+                continue;
+            }
+            let mut rows = statement.query(params![scope, normalized.as_str(), limit])?;
+            while let Some(row) = rows.next()? {
+                let id: String = row.get(0)?;
+                let role: String = row.get(3)?;
+                if !seen_hits.insert((id, role.clone())) {
+                    continue;
+                }
+                let body = row.get_ref(1)?.as_str()?;
+                let symbol_name: String = row.get(2)?;
+                let chunk: CodeChunk = serde_json::from_str(body)?;
+                chunks.push((chunk, symbol_name, role));
+                if chunks.len() == limit {
+                    return Ok(chunks);
                 }
             }
         }
