@@ -4,7 +4,7 @@ import { $, button, card, el, empty, error, fmtTokens, notice, tag } from '../co
 import { prose } from '../core/markdown.js';
 import { app } from '../core/state.js';
 
-let currentChild = null;
+let currentChild = null, tasksVersion = 0, transcriptVersion = 0;
 
 export function formatContext(used, windowSize) {
   if (windowSize > 0) return `${fmtTokens(used)}/${fmtTokens(windowSize)}`;
@@ -68,20 +68,27 @@ export async function openTasks() {
 }
 
 async function loadTasks() {
+  const chatId = app.selected;
+  if (!chatId) return;
+  const version = ++tasksVersion, epoch = app.epoch;
   const list = $('tasks-list');
   list.replaceChildren(empty('Loading subagent tasks…'));
   try {
-    const { subagents } = await api(`sessions/${encodeURIComponent(app.selected)}/subagents`);
+    const { subagents } = await api(`sessions/${encodeURIComponent(chatId)}/subagents`);
+    if (version !== tasksVersion || epoch !== app.epoch || !$('tasks-dialog').open) return;
     if (!subagents.length) { list.replaceChildren(empty('No subagent tasks in this chat yet.')); return; }
     list.replaceChildren(...subagents.map(item => {
       const tags = [tag(item.status.replace('_', ' ')), ...(item.model ? [tag(item.model)] : []), tag(rowMeta(item))];
       const actions = [button('Transcript', () => { $('tasks-dialog').close(); openSubagentTranscript(item.session_id, item); }, 'quiet')];
       if (isActive(item.status)) {
-        actions.push(button('Stop', async () => { await stopSubagent(app.selected, item.call_id); await loadTasks(); }, 'quiet danger'));
+        actions.push(button('Stop', async () => { await stopSubagent(chatId, item.call_id); await loadTasks(); }, 'quiet danger'));
       }
       return card(item.description, tags, actions, item.error || item.summary || '');
     }));
-  } catch (e) { error(e.message); list.replaceChildren(empty('Could not load tasks.')); }
+  } catch (e) {
+    if (version !== tasksVersion || epoch !== app.epoch) return;
+    error(e.message); list.replaceChildren(empty('Could not load tasks.'));
+  }
 }
 
 export async function openSubagentTranscript(sessionId, meta) {
@@ -94,11 +101,14 @@ export async function openSubagentTranscript(sessionId, meta) {
 }
 
 async function loadTranscript() {
-  if (!currentChild) return;
+  const child = currentChild;
+  if (!child) return;
+  const version = ++transcriptVersion, epoch = app.epoch;
   const body = $('subagent-messages');
   body.replaceChildren(empty('Loading transcript…'));
   try {
-    const page = await api(`sessions/${encodeURIComponent(currentChild.sessionId)}/messages`);
+    const page = await api(`sessions/${encodeURIComponent(child.sessionId)}/messages`);
+    if (version !== transcriptVersion || epoch !== app.epoch || currentChild?.sessionId !== child.sessionId) return;
     const items = page.entries.filter(e => e.message.role !== 'system');
     if (!items.length) { body.replaceChildren(empty('No messages recorded yet.')); return; }
     body.replaceChildren(...items.map(entry => {
@@ -111,18 +121,23 @@ async function loadTranscript() {
       }
       return block;
     }));
-  } catch (e) { error(e.message); body.replaceChildren(empty('Could not load transcript.')); }
+  } catch (e) {
+    if (version !== transcriptVersion || epoch !== app.epoch) return;
+    error(e.message); body.replaceChildren(empty('Could not load transcript.'));
+  }
 }
 
 export function resetSubagents() {
+  tasksVersion++;
+  transcriptVersion++;
   currentChild = null;
   $('subagents-panel').hidden = true;
   $('subagents-list').replaceChildren();
 }
 
-$('tasks-close').onclick = () => $('tasks-dialog').close();
+$('tasks-close').onclick = () => { tasksVersion++; $('tasks-dialog').close(); };
 $('tasks-refresh').onclick = () => loadTasks();
-$('subagent-close').onclick = () => { currentChild = null; $('subagent-dialog').close(); };
+$('subagent-close').onclick = () => { transcriptVersion++; currentChild = null; $('subagent-dialog').close(); };
 $('subagent-refresh').onclick = () => loadTranscript();
 $('subagent-stop').onclick = async () => {
   if (!currentChild || !app.selected) return;

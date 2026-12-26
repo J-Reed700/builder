@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 use axum::{
     Json,
     extract::{ConnectInfo, Request},
-    http::{Extensions, HeaderMap, HeaderValue, StatusCode},
+    http::{Extensions, HeaderMap, HeaderName, HeaderValue, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -203,6 +203,26 @@ pub(super) fn problem(status: StatusCode, message: impl Into<String>) -> Respons
     (status, Json(json!({"error": message.into()}))).into_response()
 }
 
+enum SingleHeader<'a> {
+    Missing,
+    Value(&'a str),
+    DuplicateOrInvalid,
+}
+
+fn single_header<'a>(headers: &'a HeaderMap, name: &HeaderName) -> SingleHeader<'a> {
+    let mut values = headers.get_all(name).iter();
+    let Some(first) = values.next() else {
+        return SingleHeader::Missing;
+    };
+    if values.next().is_some() {
+        return SingleHeader::DuplicateOrInvalid;
+    }
+    match first.to_str() {
+        Ok(value) => SingleHeader::Value(value),
+        Err(_) => SingleHeader::DuplicateOrInvalid,
+    }
+}
+
 pub(super) fn identity(
     headers: &HeaderMap,
     peer: Option<IpAddr>,
@@ -219,10 +239,15 @@ pub(super) fn identity(
         }
     }
     if let Some(expected_secret) = &shared.proxy_secret {
-        let supplied = headers
-            .get(&shared.proxy_secret_header)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or("");
+        let supplied = match single_header(headers, &shared.proxy_secret_header) {
+            SingleHeader::Value(value) => value,
+            SingleHeader::Missing | SingleHeader::DuplicateOrInvalid => {
+                return Err(Box::new(problem(
+                    StatusCode::FORBIDDEN,
+                    "Missing or invalid reverse-proxy secret",
+                )));
+            }
+        };
         if !constant_time_equal(supplied, expected_secret) {
             return Err(Box::new(problem(
                 StatusCode::FORBIDDEN,
@@ -233,10 +258,21 @@ pub(super) fn identity(
     let Some(header) = &shared.identity_header else {
         return Ok("local".into());
     };
-    let value = headers
-        .get(header)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("");
+    let value = match single_header(headers, header) {
+        SingleHeader::Value(value) => value,
+        SingleHeader::Missing => {
+            return Err(Box::new(problem(
+                StatusCode::UNAUTHORIZED,
+                "Sign in through the configured gateway before using Builder",
+            )));
+        }
+        SingleHeader::DuplicateOrInvalid => {
+            return Err(Box::new(problem(
+                StatusCode::BAD_REQUEST,
+                "Duplicate or invalid gateway identity header",
+            )));
+        }
+    };
     if value.is_empty() || value.len() > 256 {
         return Err(Box::new(problem(
             StatusCode::UNAUTHORIZED,
@@ -247,7 +283,12 @@ pub(super) fn identity(
 }
 
 pub(super) fn require_origin(headers: &HeaderMap, shared: &Shared) -> Result<(), Box<Response>> {
-    if headers.get("origin").and_then(|value| value.to_str().ok()) != Some(shared.origin.as_str()) {
+    let origin_header = HeaderName::from_static("origin");
+    let matched = matches!(
+        single_header(headers, &origin_header),
+        SingleHeader::Value(value) if value == shared.origin
+    );
+    if !matched {
         return Err(Box::new(problem(
             StatusCode::FORBIDDEN,
             "Browser origin does not match the gateway",

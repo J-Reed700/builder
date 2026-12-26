@@ -9,9 +9,13 @@ import { app } from '../core/state.js';
 let routing = null, routingVersion = 0;
 const useModel = id => setOverrides({ model: id }, `This chat now uses ${id}.`);
 export async function setOverrides(change, done) {
-  await api(`sessions/${app.selected}`, { action: 'set_overrides', ...change });
-  await Promise.all([metadata(), sessions()]); renderSettings(); status('settings-status', done);
-  if ($('settings-dialog').open && app.selected) await loadRouting(true).catch(e => routingStatus(e.message, true));
+  const id = app.selected, epoch = app.epoch;
+  await api(`sessions/${id}`, { action: 'set_overrides', ...change });
+  if (epoch !== app.epoch) return;
+  await Promise.all([metadata(), sessions()]);
+  if (epoch !== app.epoch) return;
+  renderSettings(); status('settings-status', done);
+  if ($('settings-dialog').open && app.selected === id) await loadRouting(true).catch(e => routingStatus(e.message, true));
 }
 function renderSettings() {
   $('session-settings').hidden = !app.selected;
@@ -52,51 +56,92 @@ function renderRouting() {
   $('routing-stall').checked = routing.escalate_on_stall;
   $('routing-cycles').value = String(routing.max_review_cycles ?? 3);
 }
-async function loadRouting(keepStatus) {
-  const version = ++routingVersion;
+async function loadRouting(keepStatus, expectedVersion) {
+  const id = app.selected, version = expectedVersion ?? ++routingVersion, epoch = app.epoch;
   if (!keepStatus) routingStatus('');
-  const data = await api(`sessions/${app.selected}/routing`);
-  if (version !== routingVersion) return;
+  const data = await api(`sessions/${id}/routing`);
+  if (version !== routingVersion || epoch !== app.epoch) return false;
   routing = data; renderRouting();
+  return true;
 }
 // A refusal comes back as an error from the host: show it beside the roles and put the controls back to what is stored.
-async function changeRouting(change, done) {
+// Only the newest of several quick changes reloads the roles, and it waits for the ones before it, so what it shows has them all: also when it is refused, as they may have been stored.
+let routingChange = null;
+function changeRouting(change, done) {
+  const mine = sendRoutingChange(change, done, routingChange).finally(() => { if (routingChange === mine) routingChange = null; });
+  routingChange = mine;
+  return mine;
+}
+async function sendRoutingChange(change, done, earlier) {
+  const id = app.selected, version = ++routingVersion, epoch = app.epoch;
   try {
-    await api(`sessions/${app.selected}`, { action: 'set_overrides', ...change });
-    await Promise.all([metadata(), sessions()]); renderSettings(); await loadRouting(); routingStatus(done, false);
-  } catch (e) { routingStatus(e.message, true); renderRouting(); }
+    await api(`sessions/${id}`, { action: 'set_overrides', ...change });
+    await earlier;
+    if (version !== routingVersion || epoch !== app.epoch) return;
+    await Promise.all([metadata(), sessions()]);
+    if (version !== routingVersion || epoch !== app.epoch) return;
+    renderSettings();
+    if (await loadRouting(false, version)) routingStatus(done, false);
+  } catch (e) {
+    if (version !== routingVersion || epoch !== app.epoch) return;
+    routingStatus(e.message, true); renderRouting();
+    if (earlier) { await earlier; await loadRouting(true, version).catch(() => {}); }
+  }
 }
 // An unset role is a setting of this chat (`key=unset`, as `/routing <role> unset` writes it), not a return to config.toml, so what the host then shows is what was chosen.
 const setRole = (role, value) => changeRouting({ set: [`${role.key}=${value || 'unset'}`] }, value ? `${role.role} now goes to ${value}.` : `${role.role} is unset for this chat.`);
 $('routing-stall').onchange = () => changeRouting({ set: [`routing.escalate_on_stall=${$('routing-stall').checked}`] }, `Stall escalation is ${$('routing-stall').checked ? 'on' : 'off'}.`);
 $('routing-cycles').onchange = () => {
-  const n = Number($('routing-cycles').value);
+  const raw = $('routing-cycles').value.trim();
+  const n = raw ? Number(raw) : NaN;
+  if (!Number.isInteger(n) || n < 1) {
+    routingStatus('Automated review cycles must be a whole number of at least 1.', true);
+    renderRouting();
+    return;
+  }
   changeRouting({ set: [`routing.max_review_cycles=${n}`] }, `Automated review cycles set to ${n}.`);
 };
 export async function openSettings() {
   // The roles on screen belong to the chat that was open before: take them away at once, and make a load still on its way for that chat unwelcome, so nothing of it can be clicked while the models load.
+  const id = app.selected, epoch = app.epoch;
   setDrawer(false); $('settings-status').hidden = true; renderSettings();
-  routingVersion++; routing = null; renderRouting(); $('routing-section').hidden = !app.selected;
+  routingVersion++; routing = null; renderRouting(); $('routing-section').hidden = !id;
   if (!$('settings-dialog').open) $('settings-dialog').showModal();
   try { await loadModels(useModel); } catch (e) { error(e.message); }
-  if (app.selected) try { await loadRouting(); } catch (e) { routingStatus(e.message, true); }
+  if (id && epoch === app.epoch && $('settings-dialog').open) try { await loadRouting(); } catch (e) { routingStatus(e.message, true); }
 }
 export async function escalate() {
-  if (!app.selected) { notice('Open a chat to escalate it.'); return; }
+  const id = app.selected, epoch = app.epoch;
+  if (!id) { notice('Open a chat to escalate it.'); return; }
   try {
-    const result = await api(`sessions/${app.selected}`, { action: 'escalate' });
-    await Promise.all([metadata(), sessions()]);
-    syncComposerModels();
+    const result = await api(`sessions/${id}`, { action: 'escalate' });
     notice(`Escalated to ${result.profile} (${result.model})${result.overrides_cleared ? '; this chat\'s overrides were cleared.' : '.'}`);
-    if ($('settings-dialog').open) { renderSettings(); await loadModels(useModel); await loadRouting(); }
-  } catch (e) { error(e.message); }
+    if (epoch !== app.epoch) return;
+    await Promise.all([metadata(), sessions()]);
+    if (epoch !== app.epoch) return;
+    syncComposerModels();
+    if ($('settings-dialog').open) {
+      renderSettings(); await loadModels(useModel);
+      if (epoch === app.epoch && $('settings-dialog').open) await loadRouting();
+    }
+  } catch (e) {
+    if (epoch !== app.epoch) return;
+    error(e.message);
+  }
 }
 $('settings-open').onclick = () => openSettings();
 $('settings-close').onclick = () => $('settings-dialog').close();
 $('switch-profile').onclick = guard(async () => {
-  const result = await api(`sessions/${app.selected}`, { action: 'switch_profile', profile: $('settings-profile').value });
-  app.info = result; await Promise.all([metadata(), sessions()]); syncComposerModels(); renderSettings(); await loadModels(useModel); await loadRouting();
-  status('settings-status', `Switched to ${$('settings-profile').value}. Overrides and approval grants were cleared.`);
+  const id = app.selected, profile = $('settings-profile').value, epoch = app.epoch;
+  const result = await api(`sessions/${id}`, { action: 'switch_profile', profile });
+  if (epoch !== app.epoch) return;
+  app.info = result; await Promise.all([metadata(), sessions()]);
+  if (epoch !== app.epoch) return;
+  syncComposerModels(); renderSettings(); await loadModels(useModel);
+  if (epoch !== app.epoch) return;
+  if ($('settings-dialog').open) await loadRouting();
+  if (epoch !== app.epoch) return;
+  status('settings-status', `Switched to ${profile}. Overrides and approval grants were cleared.`);
 });
 $('escalate-btn').onclick = () => escalate();
 // The text stays in the field when the host refuses it, so it can be corrected.

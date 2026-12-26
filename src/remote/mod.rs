@@ -30,7 +30,6 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
-        mpsc,
     },
     time::Duration,
 };
@@ -44,7 +43,7 @@ pub(crate) fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{Semaphore, oneshot, watch};
 
 pub struct RemoteOptions {
     pub home: PathBuf,
@@ -198,13 +197,15 @@ struct Snapshot {
     #[serde(skip)]
     offered: Option<ApprovalChoice>,
     #[serde(skip)]
-    reply: Option<mpsc::SyncSender<ApprovalChoice>>,
+    reply: Option<oneshot::Sender<ApprovalChoice>>,
     #[serde(skip)]
     cancel: Option<watch::Sender<bool>>,
 }
 
 const MAX_RUNS: u32 = 4;
 const MAX_RETAINED_CHATS: usize = 64;
+/// Most per-chat permission policies retained in memory at once.
+const MAX_POLICIES: usize = 128;
 /// Accepted request IDs remembered so that a resent request is not run twice.
 /// A client resends within seconds, so the oldest are forgotten first.
 const REMEMBERED_REQUESTS: usize = 4096;
@@ -242,15 +243,75 @@ impl Registry {
     }
 }
 
+#[derive(Default)]
+struct PolicyStore {
+    entries: HashMap<String, Arc<Mutex<PermissionPolicy>>>,
+    /// Least recently used session IDs at the front, most recently used at the back.
+    order: VecDeque<String>,
+}
+
+impl PolicyStore {
+    fn touch(&mut self, session: &str) {
+        self.order.retain(|id| id != session);
+        self.order.push_back(session.to_owned());
+    }
+
+    fn remove(&mut self, session: &str) {
+        self.entries.remove(session);
+        self.order.retain(|id| id != session);
+    }
+
+    fn evict_if_full(&mut self) {
+        if self.entries.len() < MAX_POLICIES {
+            return;
+        }
+        // Prefer evicting the oldest inactive policy that carries no grants.
+        let mut victim = self.order.iter().find(|id| {
+            self.entries.get(id.as_str()).is_some_and(|policy| {
+                Arc::strong_count(policy) == 1
+                    && policy
+                        .try_lock()
+                        .is_ok_and(|guard| guard.session_summary().is_none())
+            })
+        });
+        // Otherwise evict the oldest inactive policy so memory stays bounded.
+        if victim.is_none() {
+            victim = self.order.iter().find(|id| {
+                self.entries
+                    .get(id.as_str())
+                    .is_some_and(|policy| Arc::strong_count(policy) == 1)
+            });
+        }
+        if let Some(id) = victim.cloned() {
+            self.remove(&id);
+        }
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn keys(&self) -> impl Iterator<Item = &String> {
+        self.entries.keys()
+    }
+}
+
 struct Shared {
     options: RemoteOptions,
     /// The host's own paths, to keep out of what a browser is shown.
     paths: error::HostPaths,
     token: String,
     registry: Mutex<Registry>,
-    /// Session approvals, one policy per chat. They are kept in memory only: a
-    /// host restart forgets them. See [`Shared::policy`].
-    policies: Mutex<HashMap<String, Arc<Mutex<PermissionPolicy>>>>,
+    /// Session approvals, one policy per chat, bounded to [`MAX_POLICIES`].
+    /// Kept in memory only: a host restart forgets them. See [`Shared::policy`].
+    policies: Mutex<PolicyStore>,
     starts: Arc<Semaphore>,
     closing: AtomicBool,
     worker: Arc<Semaphore>,
@@ -275,30 +336,42 @@ impl Shared {
         session: &str,
         permissions: &PermissionsConfig,
     ) -> Arc<Mutex<PermissionPolicy>> {
-        let policy = locked(&self.policies)
-            .entry(session.to_owned())
-            .or_default()
-            .clone();
+        let policy = {
+            let mut store = locked(&self.policies);
+            if let Some(existing) = store.entries.get(session).cloned() {
+                store.touch(session);
+                existing
+            } else {
+                store.evict_if_full();
+                let created = Arc::new(Mutex::new(PermissionPolicy::from_config(permissions)));
+                store.entries.insert(session.to_owned(), created.clone());
+                store.order.push_back(session.to_owned());
+                return created;
+            }
+        };
         locked(&policy).reload_config(permissions);
         policy
     }
     /// End every grant of `session`: they were given for the profile it was
     /// on.
     fn end_grants(&self, session: &str) {
-        if let Some(policy) = locked(&self.policies).get(session) {
-            locked(policy).clear_session_grants();
+        let policy = locked(&self.policies).entries.get(session).cloned();
+        if let Some(policy) = policy {
+            locked(&policy).clear_session_grants();
         }
     }
-    /// Drop `session`'s policy when it holds no grant, so a chat that never
-    /// asked for one leaves nothing in the map.
+    /// Drop `session`'s policy when it holds no grant and no active run holds a
+    /// handle to it, so a chat that never asked for a grant leaves nothing in
+    /// the map while a concurrently started run on the same chat is never
+    /// orphaned.
     fn forget_ungranted(&self, session: &str) {
         // Poisoned locks are read through: this runs while a panic unwinds.
-        let mut policies = locked(&self.policies);
-        let ungranted = policies
-            .get(session)
-            .is_some_and(|policy| locked(policy).session_summary().is_none());
+        let mut store = locked(&self.policies);
+        let ungranted = store.entries.get(session).is_some_and(|policy| {
+            Arc::strong_count(policy) == 1 && locked(policy).session_summary().is_none()
+        });
         if ungranted {
-            policies.remove(session);
+            store.remove(session);
         }
     }
     /// Drop `session`'s policy, with its grants, when the chat is archived or
@@ -339,8 +412,11 @@ impl RemoteControl {
             options.profile.as_deref(),
         )?;
         // Pinned here: a later change of `default_profile` in config.toml must
-        // not move the command-line overrides to another profile.
-        options.flags.on = stack.endpoint_id();
+        // not move the command-line overrides to another profile. Preserve an
+        // explicit endpoint pinned by `TypedFlags::for_stack`.
+        if options.flags.on.is_empty() {
+            options.flags.on = stack.endpoint_id();
+        }
         let resolved = stack.resolve(
             ProfileOverrides::default(),
             &options.flags_for(&config, stack.name())?,
@@ -353,7 +429,7 @@ impl RemoteControl {
                 options,
                 token,
                 registry: Mutex::new(Registry::default()),
-                policies: Mutex::new(HashMap::new()),
+                policies: Mutex::new(PolicyStore::default()),
                 starts: Arc::new(Semaphore::new(1)),
                 closing: AtomicBool::new(false),
                 worker: Arc::new(Semaphore::new(MAX_RUNS as usize)),
@@ -663,5 +739,93 @@ mod tests {
         // The default profile is not the one the host was started on.
         let local = effective(&host, &config, "local");
         assert_eq!(local.model, config.profiles["local"].model);
+    }
+
+    #[test]
+    fn policy_store_bounds_growth_preferring_ungranted_and_preserving_active() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let control = RemoteControl::new(RemoteOptions {
+            home: home.path().into(),
+            config_home: home.path().into(),
+            workspace: workspace.path().into(),
+            profile: None,
+            flags: Default::default(),
+            approval: ApprovalMode::Ask,
+            max_rounds: None,
+            origin: "http://127.0.0.1:1".into(),
+        })
+        .unwrap();
+        let shared = control.shared.clone();
+        let permissions = PermissionsConfig::default();
+
+        // Hold an active reference to `active-chat` (simulating an in-flight run).
+        let active = shared.policy("active-chat", &permissions);
+        // Grant a tool on `granted-chat` so ungranted entries are evicted before it.
+        {
+            let granted = shared.policy("granted-chat", &permissions);
+            let action = builder_tools::Action::Shell {
+                command: "cargo test".into(),
+                timeout_secs: None,
+            };
+            assert!(
+                granted
+                    .lock()
+                    .unwrap()
+                    .authorize_with(ApprovalMode::Ask, &action, |_, _| ApprovalChoice::Prefix)
+            );
+        }
+        // Create more ungranted inactive policies than `MAX_POLICIES`.
+        for i in 0..(MAX_POLICIES + 20) {
+            let _ = shared.policy(&format!("chat-{i}"), &permissions);
+        }
+        let store = shared.policies.lock().unwrap();
+        assert_eq!(store.len(), MAX_POLICIES);
+        assert!(
+            store.entries.contains_key("active-chat"),
+            "active policy must not be evicted"
+        );
+        assert!(
+            store.entries.contains_key("granted-chat"),
+            "granted policy should survive while ungranted inactive policies exist"
+        );
+        drop(active);
+    }
+
+    #[test]
+    fn forget_ungranted_preserves_policy_while_another_run_holds_a_handle() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let control = RemoteControl::new(RemoteOptions {
+            home: home.path().into(),
+            config_home: home.path().into(),
+            workspace: workspace.path().into(),
+            profile: None,
+            flags: Default::default(),
+            approval: ApprovalMode::Ask,
+            max_rounds: None,
+            origin: "http://127.0.0.1:1".into(),
+        })
+        .unwrap();
+        let shared = control.shared.clone();
+        let permissions = PermissionsConfig::default();
+
+        // While a second run holds an `Arc` handle to the chat's policy,
+        // `forget_ungranted` from a finishing run must not remove it.
+        let active_handle = shared.policy("shared-chat", &permissions);
+        shared.forget_ungranted("shared-chat");
+        assert!(
+            shared
+                .policies
+                .lock()
+                .unwrap()
+                .entries
+                .contains_key("shared-chat")
+        );
+
+        // Once no run holds a handle, `forget_ungranted` removes the ungranted entry.
+        drop(active_handle);
+        shared.forget_ungranted("shared-chat");
+        assert!(shared.policies.lock().unwrap().is_empty());
     }
 }

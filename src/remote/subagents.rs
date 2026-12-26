@@ -1,7 +1,14 @@
 //! Remote host API for background subagents: listing running and finished
 //! tasks (`/tasks`), stopping a running subagent, sending follow-up messages
 //! to a child session, and bridging subagent approvals & completion turns.
-use super::{RemoteOptions, Shared, auth::problem, catalog, error::Transient, execution};
+use super::{
+    RemoteOptions, Shared,
+    auth::problem,
+    catalog,
+    error::{ApiError, Transient},
+    execution,
+    session::Admitted,
+};
 use crate::remote::locked;
 use axum::{
     Json, Router,
@@ -214,8 +221,8 @@ fn session_ids(items: &[builder_app::agent::SubagentCompletion]) -> Vec<String> 
 
 async fn with_store<T: Send + 'static>(
     shared: &Arc<Shared>,
-    f: impl FnOnce(&Store, &RemoteOptions) -> anyhow::Result<T> + Send + 'static,
-) -> Result<T, Box<Response>> {
+    f: impl FnOnce(&Store, &RemoteOptions) -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
     let shared = Arc::clone(shared);
     match tokio::task::spawn_blocking(move || {
         let store = Store::open(&shared.options.home)?;
@@ -223,12 +230,8 @@ async fn with_store<T: Send + 'static>(
     })
     .await
     {
-        Ok(Ok(val)) => Ok(val),
-        Ok(Err(err)) => Err(Box::new(problem(StatusCode::NOT_FOUND, &err.to_string()))),
-        Err(_) => Err(Box::new(problem(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Storage worker failed",
-        ))),
+        Ok(result) => result,
+        Err(_) => Err(ApiError::internal("Storage worker failed")),
     }
 }
 
@@ -256,14 +259,13 @@ async fn list_subagents(State(shared): State<Arc<Shared>>, Path(id): Path<String
         .collect();
 
     let records = match with_store(&shared, move |store, options| {
-        let _ = catalog::scoped_session(store, options, &id)
-            .map_err(|_| anyhow::anyhow!("No such chat"))?;
-        store.list_subagents(&id)
+        catalog::scoped_session(store, options, &id)?;
+        Ok(store.list_subagents(&id)?)
     })
     .await
     {
         Ok(records) => records,
-        Err(response) => return *response,
+        Err(error) => return error.into_response(),
     };
 
     let mut out = Vec::with_capacity(records.len().max(by_session.len()));
@@ -305,14 +307,13 @@ async fn stop_subagent(
     Path((id, subagent_id)): Path<(String, String)>,
 ) -> Response {
     let parent_id = id.clone();
-    if let Err(response) = with_store(&shared, move |store, options| {
-        let _ = catalog::scoped_session(store, options, &parent_id)
-            .map_err(|_| anyhow::anyhow!("No such chat"))?;
+    if let Err(error) = with_store(&shared, move |store, options| {
+        catalog::scoped_session(store, options, &parent_id)?;
         Ok(())
     })
     .await
     {
-        return *response;
+        return error.into_response();
     }
     let stopped = shared.subagents.stop(&id, &subagent_id);
     if stopped {
@@ -332,26 +333,44 @@ async fn message_subagent(
     Path((id, subagent_id)): Path<(String, String)>,
     Json(body): Json<MessageSubagentRequest>,
 ) -> Response {
+    if shared.closing.load(std::sync::atomic::Ordering::Acquire) {
+        return problem(StatusCode::SERVICE_UNAVAILABLE, "Host is stopping");
+    }
     let message = body.message.trim().to_owned();
-    if message.is_empty() {
-        return problem(StatusCode::BAD_REQUEST, "Message is empty");
+    if message.is_empty() || message.len() > execution::MAX_PROMPT_BYTES {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "Message must contain 1–65536 bytes",
+        );
     }
     let shared_for_task = Arc::clone(&shared);
     let parent_id = id.clone();
     let child_id = subagent_id.clone();
     let result = with_store(&shared, move |store, options| {
-        let parent = catalog::scoped_session(store, options, &parent_id)
-            .map_err(|_| anyhow::anyhow!("No such chat"))?;
+        let parent = catalog::scoped_session(store, options, &parent_id)?;
+        if store.chat_archived(&parent.id)? {
+            return Err(ApiError::conflict(
+                "Restore this archived chat before continuing",
+            ));
+        }
         let child = store
             .subagent(&child_id)?
-            .ok_or_else(|| anyhow::anyhow!("Subagent session not found"))?;
-        anyhow::ensure!(
-            child.parent_id == parent.id,
-            "Subagent does not belong to this session"
-        );
-        let config = builder_config::Config::load(&options.home)?;
-        let profile_name = options.chat_profile(&parent).to_owned();
-        let (_, base_profile) = config.profile(Some(&profile_name))?;
+            .ok_or_else(|| ApiError::not_found("Subagent session not found"))?;
+        if child.parent_id != parent.id {
+            return Err(ApiError::not_found("Subagent session not found"));
+        }
+        let admitted = Admitted::open(
+            options,
+            Some((store, &parent.id)),
+            &parent.workspace,
+            |_| Some(options.chat_profile(&parent).to_owned()),
+        )?;
+        admitted.check_run()?;
+        if !admitted.chat.effective.supports_chat() {
+            return Err(ApiError::conflict("Select a chat profile"));
+        }
+        let profile_name = admitted.chat.name().to_owned();
+        let base_profile = admitted.chat.effective;
         let endpoint_key = base_profile.endpoint_key();
         let gate_active = shared_for_task
             .subagents
@@ -363,15 +382,26 @@ async fn message_subagent(
             None,
         );
         let profile = if resolved.model != base_profile.model {
-            base_profile.effective_for_model(&resolved.model)
+            let effective = base_profile.effective_for_model(&resolved.model);
+            admitted
+                .chat
+                .stack
+                .config()
+                .check_run(&profile_name, &effective)?;
+            effective
         } else {
             base_profile
         };
+        let workspace = builder_tools::Workspace::open(
+            &parent.workspace,
+            &admitted.gate,
+            &options.config_home,
+            builder_tools::WorkspacePolicy::of(admitted.chat.stack.config()),
+        )?;
         let endpoint = Endpoint::new(profile.clone())?;
         let provider = endpoint
             .background_provider(&profile)?
-            .ok_or_else(|| anyhow::anyhow!("Provider unavailable"))?;
-        let workspace = builder_tools::Workspace::read_only(&parent.workspace)?;
+            .ok_or_else(|| ApiError::conflict("Provider unavailable"))?;
         let child_store = store.reopen()?;
         shared_for_task.subagents.send_followup_message(
             child_store,
@@ -392,7 +422,7 @@ async fn message_subagent(
     .await;
     match result {
         Ok(()) => Json(json!({ "accepted": true })).into_response(),
-        Err(response) => *response,
+        Err(error) => error.into_response(),
     }
 }
 
@@ -428,5 +458,163 @@ mod tests {
         }));
         assert!(panicked.is_err());
         assert!(locked(&shared.delivering).insert("chat".into()));
+    }
+
+    #[tokio::test]
+    async fn message_subagent_loads_config_home_and_enforces_admission_and_status_codes() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use builder_core::domain::subagent::{
+            SubagentFinishMeta, SubagentIsolation, SubagentMode, SubagentStartMeta, SubagentStatus,
+        };
+        use tower::ServiceExt;
+
+        let data_home = tempfile::tempdir().unwrap();
+        let config_home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+
+        // Write config ONLY to `config_home` (distinct from `data_home`) with a
+        // custom chat profile and an unrunnable embedding-only profile.
+        let mut config = builder_config::Config::default();
+        let mut custom = config.profiles["local"].clone();
+        custom.model = "custom-config-model".into();
+        config.profiles.insert("custom".into(), custom);
+        let mut embed = config.profiles["local"].clone();
+        embed.roles = vec![builder_config::ModelRole::Embed];
+        config.profiles.insert("embed".into(), embed);
+        config.save(config_home.path()).unwrap();
+
+        let control = RemoteControl::new(RemoteOptions {
+            home: data_home.path().into(),
+            config_home: config_home.path().into(),
+            workspace: workspace.path().into(),
+            profile: None,
+            flags: Default::default(),
+            approval: ApprovalMode::Ask,
+            max_rounds: None,
+            origin: "http://127.0.0.1:7432".into(),
+        })
+        .unwrap();
+        let token = control.token().to_owned();
+        let app = control.router();
+
+        let mut store = Store::open(data_home.path()).unwrap();
+        let parent_ok = store
+            .create("hi", "custom", workspace.path(), "system")
+            .unwrap();
+        let parent_archived = store
+            .create("archived", "custom", workspace.path(), "system")
+            .unwrap();
+        store.archive_chat(&parent_archived, true).unwrap();
+        let parent_embed = store
+            .create("embed", "embed", workspace.path(), "system")
+            .unwrap();
+
+        let register_child = |store: &mut Store, parent_id: &str, call_id: &str| -> String {
+            let child_id = store
+                .create_subagent(parent_id, call_id, "helper", "system")
+                .unwrap();
+            store
+                .record_subagent_start(
+                    &child_id,
+                    &SubagentStartMeta {
+                        description: "helper",
+                        model: "custom-config-model",
+                        isolation: SubagentIsolation::ReadOnly,
+                        mode: SubagentMode::Background,
+                        context_window: None,
+                    },
+                )
+                .unwrap();
+            store
+                .finish_subagent(
+                    &child_id,
+                    &SubagentFinishMeta {
+                        status: SubagentStatus::Completed,
+                        actions: 1,
+                        context_used: 0,
+                        context_window: None,
+                        total_tokens: 0,
+                        elapsed_ms: 10,
+                        summary: Some("done"),
+                        error: None,
+                        report: None,
+                    },
+                )
+                .unwrap();
+            child_id
+        };
+        let child_ok = register_child(&mut store, &parent_ok, "call-ok");
+        let child_archived = register_child(&mut store, &parent_archived, "call-arch");
+        let child_embed = register_child(&mut store, &parent_embed, "call-embed");
+
+        let send = |parent: &str, child: &str, message: String| {
+            let app = app.clone();
+            let token = token.clone();
+            let uri = format!("/api/sessions/{parent}/subagents/{child}/message");
+            async move {
+                let req = Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("x-builder-token", token)
+                    .header("origin", "http://127.0.0.1:7432")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"message": message}).to_string()))
+                    .unwrap();
+                app.oneshot(req).await.unwrap().status()
+            }
+        };
+
+        // Empty and oversized messages are 400 Bad Request.
+        assert_eq!(
+            send(&parent_ok, &child_ok, "   ".into()).await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            send(
+                &parent_ok,
+                &child_ok,
+                "a".repeat(execution::MAX_PROMPT_BYTES + 1)
+            )
+            .await,
+            StatusCode::BAD_REQUEST
+        );
+        // Unknown parent, unknown child, and cross-session child are 404 Not Found.
+        assert_eq!(
+            send("missing", &child_ok, "hi".into()).await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            send(&parent_ok, "missing", "hi".into()).await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            send(&parent_ok, &child_archived, "hi".into()).await,
+            StatusCode::NOT_FOUND
+        );
+        // Archived parent and unrunnable profile return 409 Conflict (never coerced to 404).
+        assert_eq!(
+            send(&parent_archived, &child_archived, "hi".into()).await,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            send(&parent_embed, &child_embed, "hi".into()).await,
+            StatusCode::CONFLICT
+        );
+        // Valid parent with config ONLY in `config_home` succeeds with 200 OK.
+        assert_eq!(
+            send(&parent_ok, &child_ok, "follow up".into()).await,
+            StatusCode::OK
+        );
+        // Once the host is shutting down, follow-ups return 503 Service Unavailable.
+        control
+            .shared
+            .closing
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(
+            send(&parent_ok, &child_ok, "during shutdown".into()).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        control.shutdown().await;
     }
 }

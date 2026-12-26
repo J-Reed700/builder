@@ -4846,3 +4846,185 @@ async fn a_remote_chat_routes_roles_to_configured_profiles_and_admission_still_a
     assert!(routing["roles"][2]["target"].is_null());
     server.abort();
 }
+
+#[tokio::test]
+async fn workspace_parameter_cannot_bypass_sensitive_paths_dotdirs_or_ancestor_ignores() {
+    let host = Host::new(vec![], ApprovalMode::Ask).await;
+    let root = host.workspace.path();
+    for (dir, file) in [
+        (".aws", "credentials"),
+        (".kube", "config"),
+        (".docker", "config.json"),
+        (".cargo", "credentials.toml"),
+        (".config/gh", "hosts.yml"),
+        ("gh", "hosts.yml"),
+    ] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+        std::fs::write(root.join(dir).join(file), "SECRET_VALUE\n").unwrap();
+    }
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    std::fs::create_dir_all(root.join(".git/info")).unwrap();
+    std::fs::write(root.join(".gitignore"), "secret.txt\n").unwrap();
+    std::fs::write(root.join(".ignore"), "dotignored.txt\n").unwrap();
+    std::fs::write(root.join(".git/info/exclude"), "excluded.txt\n").unwrap();
+    std::fs::write(root.join("sub/secret.txt"), "top secret\n").unwrap();
+    std::fs::write(root.join("sub/dotignored.txt"), "top secret\n").unwrap();
+    std::fs::write(root.join("sub/excluded.txt"), "top secret\n").unwrap();
+    std::fs::write(root.join("sub/public.txt"), "ok\n").unwrap();
+
+    for (workspace, path) in [
+        (".aws", "credentials"),
+        (".kube", "config"),
+        (".docker", "config.json"),
+        (".cargo", "credentials.toml"),
+        (".config/gh", "hosts.yml"),
+        ("gh", "hosts.yml"),
+        ("sub", "secret.txt"),
+        ("sub", "dotignored.txt"),
+        ("sub", "excluded.txt"),
+    ] {
+        let response = host
+            .get_raw(&format!("file?workspace={workspace}&path={path}"))
+            .await;
+        assert_eq!(
+            response.status(),
+            403,
+            "workspace={workspace}&path={path} must be forbidden"
+        );
+    }
+    assert_eq!(host.get_raw("files?workspace=.aws").await.status(), 403);
+    let ok = host
+        .get_json("file?workspace=sub&path=public.txt", 200)
+        .await;
+    assert_eq!(ok["content"], "ok\n");
+}
+
+/// A chat started in the terminal in a worktree under a hidden, ignored folder
+/// has its files, notes and schedules in the browser, and stays listed with
+/// its schedules once the worktree is removed.
+#[tokio::test]
+async fn a_chat_in_a_hidden_worktree_is_served_and_outlives_its_folder() {
+    let host = Host::new(vec![], ApprovalMode::Ask).await;
+    let root = host.workspace.path();
+    std::fs::write(root.join(".gitignore"), ".worktrees/\n").unwrap();
+    for name in ["one", "two"] {
+        let tree = root.join(".worktrees").join(name);
+        std::fs::create_dir_all(tree.join("src")).unwrap();
+        std::fs::create_dir_all(tree.join(".git")).unwrap();
+        std::fs::write(tree.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+    }
+    let tree = dunce::canonicalize(root.join(".worktrees/one")).unwrap();
+    let id = Store::open(host.home.path())
+        .unwrap()
+        .create("worktree chat", "local", &tree, "system")
+        .unwrap();
+
+    for folder in [".worktrees/one", ".worktrees/one/src"] {
+        host.get_json(&format!("files?workspace={folder}"), 200)
+            .await;
+        host.get_json(&format!("memories?workspace={folder}"), 200)
+            .await;
+    }
+    let file = host
+        .get_json("file?workspace=.worktrees/one&path=src/lib.rs", 200)
+        .await;
+    assert_eq!(file["content"], "pub fn f() {}\n");
+    let listing = host.get_json("folders?path=.worktrees/one", 200).await;
+    assert_eq!(listing["folders"], json!(["src"]));
+    assert_eq!(listing["parent"], "");
+    let mut request = schedule_request(&uuid::Uuid::new_v4().to_string(), "every 1h");
+    request["workspace"] = json!(".worktrees/one");
+    let (status, schedule) = host.post_schedule("schedules", request).await;
+    assert_eq!(status, 201, "{schedule}");
+
+    // Naming a hidden folder no chat works in opens nothing, and does not say
+    // whether it exists.
+    for folder in [
+        ".worktrees",
+        ".worktrees/two",
+        ".worktrees/none",
+        ".worktrees/one/.git",
+    ] {
+        let response = host.get_raw(&format!("files?workspace={folder}")).await;
+        assert_eq!(response.status(), 403, "{folder}");
+    }
+
+    std::fs::remove_dir_all(root.join(".worktrees")).unwrap();
+    let sessions = host.get("sessions").await;
+    assert_eq!(sessions["sessions"][0]["id"], id.as_str());
+    assert_eq!(sessions["sessions"][0]["folder"], ".worktrees/one");
+    host.get_json(&format!("sessions/{id}"), 200).await;
+    let schedules = host.get("schedules").await;
+    let schedule = schedules["schedules"][0]["id"].as_str().unwrap().to_owned();
+    let (status, _) = host
+        .post_schedule(
+            &format!("schedules/{schedule}"),
+            json!({"action": "delete"}),
+        )
+        .await;
+    assert_eq!(status, 200);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlink_workspaces_pointing_outside_root_are_hidden_from_sessions_and_schedules() {
+    use builder_core::domain::schedule::{Access, Cadence, Definition, ScheduleRepository};
+
+    let host = Host::new(vec![], ApprovalMode::Ask).await;
+    let outside = tempfile::tempdir().unwrap();
+    let escape_link = host.workspace.path().join("escape-ws");
+    std::os::unix::fs::symlink(outside.path(), &escape_link).unwrap();
+
+    // Insert a session and a schedule whose stored workspace path begins with
+    // `options.workspace` textually but resolves outside via symlink.
+    let mut store = Store::open(host.home.path()).unwrap();
+    let escaped_session = store
+        .create("escaped", "local", &escape_link, "system")
+        .unwrap();
+    let escaped_schedule = store
+        .schedule_create(
+            &Definition {
+                name: "escaped".into(),
+                prompt: "check".into(),
+                workspace: escape_link.clone(),
+                profile: "local".into(),
+                cadence: Cadence::Every { seconds: 3600 },
+                access: Access::ReadOnly,
+                timeout_seconds: 60,
+            },
+            builder_app::scheduling::now(),
+        )
+        .unwrap();
+
+    // Session routes and session listing must hide the symlink-escaped chat.
+    assert_eq!(
+        host.get_raw(&format!("sessions/{escaped_session}"))
+            .await
+            .status(),
+        404
+    );
+    let listed_sessions = host.get("sessions").await;
+    assert!(
+        listed_sessions["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["id"] != escaped_session)
+    );
+    // Schedule listing omits it, and managing it returns 404.
+    let listed = host.get("schedules").await;
+    assert!(
+        listed["schedules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["id"] != escaped_schedule.id)
+    );
+    let (status, _) = host
+        .post_schedule(
+            &format!("schedules/{}", escaped_schedule.id),
+            json!({"action": "pause"}),
+        )
+        .await;
+    assert_eq!(status, 404);
+}

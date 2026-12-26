@@ -1,6 +1,7 @@
 //! Host WebSocket lifecycle, heartbeats, and connection generation ownership.
 use super::pairing::authenticate_host;
-use super::{Connection, DeviceResponse, MAX_PENDING_REQUESTS, Shared};
+use super::security::constant_time_equal;
+use super::{Connection, DeviceResponse, MAX_PENDING_REQUESTS, MAX_PREAUTH_CONNECTIONS, Shared};
 use crate::locked;
 use anyhow::{Result, ensure};
 use axum::{
@@ -14,8 +15,11 @@ use builder_remote_protocol::{
     GatewayMessage, HostMessage, MAX_RESPONSE_BODY, MAX_WIRE_MESSAGE, PROTOCOL_VERSION,
 };
 use futures_util::SinkExt;
-use std::{sync::Arc, time::Duration};
-use tokio::{sync::mpsc, time::Instant};
+use std::{collections::VecDeque, sync::Arc, time::Duration};
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::Instant,
+};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy)]
@@ -39,18 +43,77 @@ pub(super) const HOST_LIMITS: HostLimits = HostLimits {
     write: Duration::from_secs(15),
 };
 
+/// How long a new connection may take to say who it is.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The connections that have not authenticated yet, oldest first, at most
+/// [`MAX_PREAUTH_CONNECTIONS`]. Anyone who can reach the gateway can open one, so
+/// a full list drops its oldest rather than refuse the newest: a host says hello
+/// at once, and connections held open in silence cannot keep it out.
+#[derive(Default)]
+pub(super) struct Preauth {
+    opened: u64,
+    waiting: VecDeque<(u64, oneshot::Sender<()>)>,
+}
+
+/// A connection's place in [`Preauth`], given up when it is dropped.
+struct PreauthSlot {
+    shared: Arc<Shared>,
+    id: u64,
+    /// Resolves when a newer connection took the place.
+    displaced: oneshot::Receiver<()>,
+}
+
+impl PreauthSlot {
+    fn take(shared: &Arc<Shared>) -> Self {
+        let (place, displaced) = oneshot::channel();
+        let mut preauth = locked(&shared.preauth);
+        if preauth.waiting.len() >= MAX_PREAUTH_CONNECTIONS {
+            preauth.waiting.pop_front();
+        }
+        let id = preauth.opened;
+        preauth.opened += 1;
+        preauth.waiting.push_back((id, place));
+        Self {
+            shared: shared.clone(),
+            id,
+            displaced,
+        }
+    }
+
+    /// Tell a connection that cannot authenticate why, while it has its place.
+    async fn refuse(mut self, mut socket: WebSocket, message: &str) {
+        tokio::select! {
+            () = send_error(&mut socket, message) => {}
+            _ = &mut self.displaced => {}
+        }
+    }
+}
+
+impl Drop for PreauthSlot {
+    fn drop(&mut self) {
+        locked(&self.shared.preauth)
+            .waiting
+            .retain(|(id, _)| *id != self.id);
+    }
+}
+
 pub(super) async fn connect_host(
     State(shared): State<Arc<Shared>>,
     upgrade: WebSocketUpgrade,
 ) -> Response {
+    let slot = PreauthSlot::take(&shared);
     upgrade
         .max_message_size(MAX_WIRE_MESSAGE)
         .max_frame_size(MAX_WIRE_MESSAGE)
-        .on_upgrade(move |socket| host_socket(shared, socket))
+        .on_upgrade(move |socket| host_socket(shared, socket, slot))
 }
 
-async fn host_socket(shared: Arc<Shared>, mut socket: WebSocket) {
-    let first = tokio::time::timeout(Duration::from_secs(10), socket.recv()).await;
+async fn host_socket(shared: Arc<Shared>, mut socket: WebSocket, mut slot: PreauthSlot) {
+    let first = tokio::select! {
+        first = tokio::time::timeout(HELLO_TIMEOUT, socket.recv()) => first,
+        _ = &mut slot.displaced => return,
+    };
     let hello = match first {
         Ok(Some(Ok(Message::Text(text)))) if text.len() <= MAX_WIRE_MESSAGE => {
             serde_json::from_str::<HostMessage>(&text).ok()
@@ -64,24 +127,27 @@ async fn host_socket(shared: Arc<Shared>, mut socket: WebSocket) {
         credential,
     }) = hello
     else {
-        send_error(&mut socket, "Expected a Builder host hello message").await;
-        return;
+        return slot
+            .refuse(socket, "Expected a Builder host hello message")
+            .await;
     };
     if protocol != PROTOCOL_VERSION
         || Uuid::parse_str(&device_id).is_err()
         || device_name.is_empty()
         || device_name.len() > 128
     {
-        send_error(&mut socket, "Unsupported or invalid Builder host identity").await;
-        return;
+        return slot
+            .refuse(socket, "Unsupported or invalid Builder host identity")
+            .await;
     }
-    let authenticated = match authenticate_host(&shared, &device_id, &device_name, credential) {
+    let authenticated = match authenticate_host(&shared, &device_id, &device_name, credential).await
+    {
         Ok(authenticated) => authenticated,
         Err(error) => {
-            send_error(&mut socket, &format!("{error:#}")).await;
-            return;
+            return slot.refuse(socket, &format!("{error:#}")).await;
         }
     };
+    drop(slot);
     let ready = GatewayMessage::Ready {
         protocol: PROTOCOL_VERSION,
         device_id: device_id.clone(),
@@ -96,16 +162,18 @@ async fn host_socket(shared: Arc<Shared>, mut socket: WebSocket) {
 
     let generation = Uuid::new_v4().to_string();
     let (outgoing, mut requests) = mpsc::channel(MAX_PENDING_REQUESTS);
-    {
-        let mut connection = locked(&shared.connection);
-        *connection = Some(Connection {
+    if !install_connection(
+        &shared,
+        Connection {
             generation: generation.clone(),
             device_id,
             owner: authenticated.owner,
+            token_hash: authenticated.token_hash,
             outgoing,
-        });
+        },
+    ) {
+        return;
     }
-    fail_other_generations(&shared, &generation);
     let limits = shared.host_limits;
     let mut heartbeat = tokio::time::interval(limits.heartbeat);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -153,21 +221,7 @@ async fn host_socket(shared: Arc<Shared>, mut socket: WebSocket) {
             }
         }
     }
-    let removed = {
-        let mut connection = locked(&shared.connection);
-        if connection
-            .as_ref()
-            .is_some_and(|current| current.generation == generation)
-        {
-            connection.take();
-            true
-        } else {
-            false
-        }
-    };
-    if removed {
-        fail_generation(&shared, &generation);
-    }
+    remove_connection(&shared, &generation);
 }
 
 async fn send_error(socket: &mut WebSocket, message: &str) {
@@ -203,10 +257,34 @@ async fn send_message(socket: &mut WebSocket, message: Message, deadline: Durati
     Ok(())
 }
 
-fn fail_generation(shared: &Shared, generation: &str) {
-    locked(&shared.pending).retain(|_, pending| pending.generation != generation);
+/// Replace the active host connection and fail requests belonging to any other
+/// generation atomically under `shared.device -> shared.connection -> shared.pending`,
+/// refusing stale connections whose device or token hash no longer matches the
+/// currently enrolled device.
+pub(super) fn install_connection(shared: &Shared, next: Connection) -> bool {
+    let device = locked(&shared.device);
+    let matches = device.as_ref().is_some_and(|device| {
+        device.id == next.device_id
+            && device.owner == next.owner
+            && constant_time_equal(&device.token_hash, &next.token_hash)
+    });
+    if !matches {
+        return false;
+    }
+    let mut connection = locked(&shared.connection);
+    let active_generation = next.generation.clone();
+    *connection = Some(next);
+    locked(&shared.pending).retain(|_, pending| pending.generation == active_generation);
+    true
 }
 
-fn fail_other_generations(shared: &Shared, generation: &str) {
-    locked(&shared.pending).retain(|_, pending| pending.generation == generation);
+fn remove_connection(shared: &Shared, generation: &str) {
+    let mut connection = locked(&shared.connection);
+    if connection
+        .as_ref()
+        .is_some_and(|current| current.generation == generation)
+    {
+        connection.take();
+        locked(&shared.pending).retain(|_, pending| pending.generation != generation);
+    }
 }

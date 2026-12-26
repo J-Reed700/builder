@@ -1026,6 +1026,28 @@ describe('role routing in the settings dialog', () => {
     expect(app.get('routing-status').getAttribute('data-tone')).toBe('refused');
     expect(app.get('routing-planner').value).toBe('');
   });
+  test.each([['stored', 200], ['refused', 400]])('a change %s before an earlier one arrives shows both', async (_, status) => {
+    await open();
+    const slow = deferred(), routing = fixture('routing');
+    app.override(c => c.path === '/api/sessions/one' && c.method === 'POST', c =>
+      c.body.set[0].startsWith('routing.escalate_on_stall') ? slow.promise : response(status === 200 ? fixture('session') : { error: 'unknown profile' }, status));
+    app.get('routing-stall').checked = !routing.escalate_on_stall; await app.change('routing-stall', 'x');
+    await app.change('routing-planner', 'cloud/qwen3:8b');
+    route('/api/sessions/one/routing', { ...routing, escalate_on_stall: !routing.escalate_on_stall });
+    slow.resolve(response(fixture('session'))); await app.flush();
+    expect(app.get('routing-stall').checked).toBe(!routing.escalate_on_stall);
+    expect(text('routing-status')).toContain(status === 200 ? 'planner now goes to' : 'unknown profile');
+  });
+  test('a refusal stays on screen when the roles cannot be read again after it', async () => {
+    await open();
+    const slow = deferred();
+    app.override(c => c.path === '/api/sessions/one' && c.method === 'POST', c =>
+      c.body.set[0].startsWith('routing.escalate_on_stall') ? slow.promise : response({ error: 'unknown profile' }, 400));
+    await app.change('routing-stall', 'x'); await app.change('routing-planner', 'broken/');
+    route('/api/sessions/one/routing', { error: 'host is restarting' }, 503);
+    slow.resolve(response(fixture('session'))); await app.flush();
+    expect(text('routing-status')).toContain('unknown profile');
+  });
   test('a refusal stays on screen when an unrelated setting changes', async () => {
     await open();
     route('/api/sessions/one', { error: "routing.planner cannot be set: planner routes to unknown profile 'clod'" }, 400, 'POST');
@@ -1074,6 +1096,125 @@ describe('role routing in the settings dialog', () => {
     await app.click('settings-open');
     late.resolve(response({ ...fixture('routing'), roles: [] })); await app.flush();
     expect(app.get('routing-roles').querySelectorAll('select')).toHaveLength(4);
+  });
+  test('empty, non-numeric, or zero routing cycles are rejected locally without posting NaN', async () => {
+    await open();
+    for (const bad of ['', '   ', 'abc', '0', '-2', '1.5']) {
+      await app.change('routing-cycles', bad);
+      expect(text('routing-status')).toContain('whole number of at least 1');
+      expect(app.get('routing-status').getAttribute('data-tone')).toBe('refused');
+      expect(app.get('routing-cycles').value).toBe(String(fixture('routing').max_review_cycles));
+    }
+    expect(app.posts('/api/sessions/one')).toHaveLength(0);
+  });
+  test('stale override, routing, escalate, and switch-profile completions after switching chats are ignored', async () => {
+    app = await boot({ chats: [chat(), chat('two', 'Second chat')] });
+    await app.login(); await app.open('one');
+    await app.click('settings-open');
+
+    // Stale setOverrides completion after switching to chat two.
+    const slowOverride = deferred();
+    app.override(c => c.path === '/api/sessions/one' && c.method === 'POST', () => slowOverride.promise);
+    await app.click('overrides-clear');
+    await app.open('two');
+    slowOverride.resolve(response(fixture('session'))); await app.flush();
+    expect(text('title')).toBe('Second chat');
+
+    // Stale changeRouting success and error after switching chats.
+    await app.open('one');
+    await app.click('settings-open');
+    const slowRoute = deferred();
+    app.override(c => c.path === '/api/sessions/one' && c.method === 'POST', () => slowRoute.promise);
+    await app.change('routing-cycles', '4');
+    await app.open('two');
+    slowRoute.resolve(response(fixture('session'))); await app.flush();
+    expect(text('routing-status')).not.toContain('set to 4');
+
+    await app.open('one');
+    await app.click('settings-open');
+    const errRoute = deferred();
+    app.override(c => c.path === '/api/sessions/one' && c.method === 'POST', () => errRoute.promise);
+    await app.change('routing-cycles', '4');
+    await app.open('two');
+    errRoute.resolve(response({ error: 'Late routing refusal' }, 400)); await app.flush();
+    expect(text('routing-status')).not.toContain('Late routing refusal');
+
+    // Stale escalate error after switching chats does not show error on the new chat.
+    await app.open('one');
+    const errEscalate = deferred();
+    app.override(c => c.path === '/api/sessions/one' && c.method === 'POST', () => errEscalate.promise);
+    await app.click('escalate-btn');
+    await app.open('two');
+    errEscalate.resolve(response({ error: 'Late escalate failure' }, 409)); await app.flush();
+    expect(app.get('error').hidden).toBe(true);
+
+    // Stale switch-profile completion after switching chats does not overwrite chat two's info.
+    await app.open('one');
+    await app.click('settings-open');
+    const slowSwitch = deferred();
+    app.override(c => c.path === '/api/sessions/one' && c.method === 'POST', () => slowSwitch.promise);
+    await app.change('settings-profile', 'other');
+    await app.click('switch-profile');
+    await app.open('two');
+    slowSwitch.resolve(response({ ...fixture('session'), id: 'one', profile: 'other' })); await app.flush();
+    expect(text('title')).toBe('Second chat');
+    expect(text('settings-status')).not.toContain('Switched to other');
+  });
+  test('changeRouting surfaces loadRouting errors and drops stale status when superseded during reload', async () => {
+    await open();
+    route('/api/sessions/one', {}, 200, 'POST');
+    route('/api/sessions/one/routing', { error: 'routing reload down' }, 503);
+    await app.change('routing-cycles', '4');
+    expect(text('routing-status')).toContain('routing reload down');
+    expect(app.get('routing-status').getAttribute('data-tone')).toBe('refused');
+
+    // Superseding changeRouting while its loadRouting is in flight prevents stale status write.
+    const slowReload = deferred();
+    app.override(c => c.path === '/api/sessions/one/routing', () => slowReload.promise);
+    await app.change('routing-cycles', '4');
+    route('/api/sessions/one/routing', { ...fixture('routing'), max_review_cycles: 6 });
+    await app.change('routing-cycles', '6');
+    slowReload.resolve(response({ ...fixture('routing'), max_review_cycles: 4 }));
+    await app.flush();
+    expect(text('routing-status')).toBe('Automated review cycles set to 6.');
+  });
+  test('closing the settings dialog while models load skips loadRouting in openSettings, escalate, and switch-profile', async () => {
+    await ready();
+    const pendingModels = deferred();
+    app.override(c => c.path === '/api/models', () => pendingModels.promise);
+    const routingCalls = () => app.calls.filter(c => c.path === '/api/sessions/one/routing').length;
+
+    // openSettings closed while loadModels is pending.
+    await app.click('settings-open');
+    await app.click('settings-close');
+    const beforeOpen = routingCalls();
+    pendingModels.resolve(response(models())); await app.flush();
+    expect(routingCalls()).toBe(beforeOpen);
+
+    // escalate with dialog closed while loadModels is pending.
+    route('/api/models', models());
+    await app.click('settings-open');
+    const escModels = deferred();
+    app.override(c => c.path === '/api/models', () => escModels.promise);
+    route('/api/sessions/one', fixture('escalate'), 200, 'POST');
+    const beforeEsc = routingCalls();
+    await app.click('escalate-btn');
+    await app.click('settings-close');
+    escModels.resolve(response(models())); await app.flush();
+    expect(routingCalls()).toBe(beforeEsc);
+
+    // switch-profile with dialog closed while loadModels is pending.
+    route('/api/models', models());
+    await app.click('settings-open');
+    const swModels = deferred();
+    app.override(c => c.path === '/api/models', () => swModels.promise);
+    route('/api/sessions/one', { ...fixture('session'), profile: 'other' }, 200, 'POST');
+    const beforeSw = routingCalls();
+    await app.change('settings-profile', 'other');
+    await app.click('switch-profile');
+    await app.click('settings-close');
+    swModels.resolve(response(models())); await app.flush();
+    expect(routingCalls()).toBe(beforeSw);
   });
 });
 

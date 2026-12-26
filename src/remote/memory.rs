@@ -73,8 +73,12 @@ fn status(error: &MemoryError) -> StatusCode {
 }
 
 /// A folder the client named, resolved inside the host root.
-fn folder(options: &RemoteOptions, workspace: Option<&str>) -> Result<Workspace, Box<Response>> {
-    chat_folder(options, workspace)
+fn folder(
+    store: &Store,
+    options: &RemoteOptions,
+    workspace: Option<&str>,
+) -> Result<Workspace, Box<Response>> {
+    chat_folder(store, options, workspace)
         .and_then(|path| Workspace::read_only(&path))
         .map_err(|error| Box::new(problem(StatusCode::BAD_REQUEST, &format!("{error:#}"))))
 }
@@ -88,10 +92,10 @@ async fn with_notes<T: Send + 'static>(
     + Send
     + 'static,
 ) -> Result<T, Box<Response>> {
-    let workspace = folder(&shared.options, workspace.as_deref())?;
     let worked = tokio::task::spawn_blocking(move || -> Result<T, Box<Response>> {
         let mut store = Store::open(&shared.options.home)
             .map_err(|error| Box::new(problem(StatusCode::CONFLICT, &format!("{error:#}"))))?;
+        let workspace = folder(&store, &shared.options, workspace.as_deref())?;
         work(
             StoreMemories::new(&mut store, &workspace),
             &workspace,
@@ -259,7 +263,8 @@ mod tests {
             max_rounds: None,
             origin: "http://127.0.0.1:1".into(),
         };
-        let workspace = folder(&options, None).ok().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let workspace = folder(&store, &options, None).ok().unwrap();
         let refused = workspace
             .execute(&Action::WriteFile {
                 path: "note.txt".into(),

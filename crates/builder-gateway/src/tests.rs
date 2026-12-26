@@ -25,10 +25,19 @@ async fn cancelled_proxy_releases_capacity_without_replaying_the_request() {
     .unwrap();
     let shared = gateway.shared;
     let (outgoing, mut host) = mpsc::channel(MAX_PENDING_REQUESTS);
+    let token_hash = security::hash(&security::secret());
+    *shared.device.lock().unwrap() = Some(storage::DeviceRecord {
+        version: 1,
+        id: "device".into(),
+        name: "test computer".into(),
+        owner: "user".into(),
+        token_hash: token_hash.clone(),
+    });
     *shared.connection.lock().unwrap() = Some(Connection {
         generation: "connection".into(),
         device_id: "device".into(),
         owner: "user".into(),
+        token_hash,
         outgoing,
     });
 
@@ -655,4 +664,521 @@ async fn trusted_proxy_allowlist_enforces_peer_ip_and_fails_closed_without_conne
         .unwrap();
     let response = proxy::proxy(State(gateway.shared), request).await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn repairing_revokes_prior_device_code_replay_and_mismatched_connection() {
+    let (_data, origin, server) = start().await;
+    let client = Client::new();
+    let socket_url = origin.replace("http://", "ws://") + "/api/gateway/connect";
+
+    // Pair Device A with Code 1.
+    let code_a = invitation(&client, &origin).await;
+    let device_a = Uuid::new_v4().to_string();
+    let (mut host_a, _) = connect_async(&socket_url).await.unwrap();
+    host_a
+        .send(ClientMessage::Text(
+            serde_json::to_string(&HostMessage::Hello {
+                protocol: PROTOCOL_VERSION,
+                device_id: device_a.clone(),
+                device_name: "device A".into(),
+                credential: Credential::Enroll {
+                    code: code_a.clone(),
+                },
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let ready_a: GatewayMessage = serde_json::from_str(
+        host_a
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap()
+            .as_str(),
+    )
+    .unwrap();
+    let GatewayMessage::Ready {
+        device_token: Some(token_a),
+        ..
+    } = ready_a
+    else {
+        panic!("expected enrollment for device A")
+    };
+    assert!(connected(&client, &origin).await);
+
+    // Pair Device B with Code 2.
+    let code_b = invitation(&client, &origin).await;
+    let device_b = Uuid::new_v4().to_string();
+    let (mut host_b, _) = connect_async(&socket_url).await.unwrap();
+    host_b
+        .send(ClientMessage::Text(
+            serde_json::to_string(&HostMessage::Hello {
+                protocol: PROTOCOL_VERSION,
+                device_id: device_b.clone(),
+                device_name: "device B".into(),
+                credential: Credential::Enroll { code: code_b },
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let ready_b: GatewayMessage = serde_json::from_str(
+        host_b
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap()
+            .as_str(),
+    )
+    .unwrap();
+    assert!(matches!(
+        ready_b,
+        GatewayMessage::Ready {
+            device_token: Some(_),
+            ..
+        }
+    ));
+
+    // Device A cannot replay its original pairing code OR its revoked token.
+    for credential in [
+        Credential::Enroll { code: code_a },
+        Credential::Device { token: token_a },
+    ] {
+        let (mut replay, _) = connect_async(&socket_url).await.unwrap();
+        replay
+            .send(ClientMessage::Text(
+                serde_json::to_string(&HostMessage::Hello {
+                    protocol: PROTOCOL_VERSION,
+                    device_id: device_a.clone(),
+                    device_name: "device A".into(),
+                    credential,
+                })
+                .unwrap()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let reply: GatewayMessage = serde_json::from_str(
+            replay
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .into_text()
+                .unwrap()
+                .as_str(),
+        )
+        .unwrap();
+        assert!(
+            matches!(reply, GatewayMessage::Error { .. }),
+            "revoked device must be rejected, got {reply:?}"
+        );
+    }
+
+    drop(host_a);
+    drop(host_b);
+    server.abort();
+}
+
+#[tokio::test]
+async fn proxy_rejects_connection_whose_device_id_does_not_match_enrolled_device() {
+    let data = tempfile::tempdir().unwrap();
+    let gateway = Gateway::new(GatewayOptions {
+        origin: "https://builder.example.com".into(),
+        identity_header: Some("Remote-User".into()),
+        proxy_secret: None,
+        proxy_secret_header: None,
+        trusted_proxies: Vec::new(),
+        data: data.path().into(),
+    })
+    .unwrap();
+    let shared = gateway.shared;
+    let (outgoing, _host) = mpsc::channel(MAX_PENDING_REQUESTS);
+    let token_hash = security::hash(&security::secret());
+    *shared.device.lock().unwrap() = Some(storage::DeviceRecord {
+        version: 1,
+        id: "device-b".into(),
+        name: "current".into(),
+        owner: "user".into(),
+        token_hash: token_hash.clone(),
+    });
+    *shared.connection.lock().unwrap() = Some(Connection {
+        generation: "stale-gen".into(),
+        device_id: "device-a".into(),
+        owner: "user".into(),
+        token_hash: token_hash.clone(),
+        outgoing,
+    });
+    let request = Request::builder()
+        .method("GET")
+        .uri("/api/status")
+        .header("Remote-User", "user")
+        .body(Body::empty())
+        .unwrap();
+    let response = proxy::proxy(State(shared.clone()), request).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // Same `device_id` with a rotated/stale `token_hash` is also rejected by both
+    // `proxy` and `gateway_status`.
+    let (outgoing_rotated, _host_rotated) = mpsc::channel(MAX_PENDING_REQUESTS);
+    *shared.connection.lock().unwrap() = Some(Connection {
+        generation: "rotated-gen".into(),
+        device_id: "device-b".into(),
+        owner: "user".into(),
+        token_hash: security::hash(&security::secret()),
+        outgoing: outgoing_rotated,
+    });
+    let request = Request::builder()
+        .method("GET")
+        .uri("/api/status")
+        .header("Remote-User", "user")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        proxy::proxy(State(shared.clone()), request).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("Remote-User", "user".parse().unwrap());
+    let status_resp =
+        pairing::gateway_status(State(shared), headers, axum::http::Extensions::new()).await;
+    let body = axum::body::to_bytes(status_resp.into_body(), 16 * 1024)
+        .await
+        .unwrap();
+    let status_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(status_json["connected"], false);
+}
+
+#[tokio::test]
+async fn install_connection_fails_only_older_generations_and_keeps_active_generation() {
+    let data = tempfile::tempdir().unwrap();
+    let gateway = Gateway::new(GatewayOptions {
+        origin: "https://builder.example.com".into(),
+        identity_header: Some("Remote-User".into()),
+        proxy_secret: None,
+        proxy_secret_header: None,
+        trusted_proxies: Vec::new(),
+        data: data.path().into(),
+    })
+    .unwrap();
+    let shared = gateway.shared;
+    let token_hash = security::hash(&security::secret());
+    *shared.device.lock().unwrap() = Some(storage::DeviceRecord {
+        version: 1,
+        id: "dev".into(),
+        name: "current".into(),
+        owner: "owner".into(),
+        token_hash: token_hash.clone(),
+    });
+    let (tx1, _rx1) = mpsc::channel(1);
+    let (tx2, _rx2) = mpsc::channel(1);
+    let (tx_stale, _rx_stale) = mpsc::channel(1);
+    let (reply_old, mut rx_old) = oneshot::channel();
+    let (reply_new, mut rx_new) = oneshot::channel();
+    assert!(connection::install_connection(
+        &shared,
+        Connection {
+            generation: "gen-1".into(),
+            device_id: "dev".into(),
+            owner: "owner".into(),
+            token_hash: token_hash.clone(),
+            outgoing: tx1,
+        },
+    ));
+    shared.pending.lock().unwrap().insert(
+        "req-old".into(),
+        PendingRequest {
+            generation: "gen-1".into(),
+            reply: reply_old,
+        },
+    );
+    shared.pending.lock().unwrap().insert(
+        "req-new".into(),
+        PendingRequest {
+            generation: "gen-2".into(),
+            reply: reply_new,
+        },
+    );
+    assert!(connection::install_connection(
+        &shared,
+        Connection {
+            generation: "gen-2".into(),
+            device_id: "dev".into(),
+            owner: "owner".into(),
+            token_hash: token_hash.clone(),
+            outgoing: tx2,
+        },
+    ));
+    // A stale host with a rotated token hash or different device_id is refused
+    // and cannot displace gen-2 or fail its pending requests.
+    assert!(!connection::install_connection(
+        &shared,
+        Connection {
+            generation: "gen-stale".into(),
+            device_id: "dev".into(),
+            owner: "owner".into(),
+            token_hash: security::hash(&security::secret()),
+            outgoing: tx_stale,
+        },
+    ));
+    assert!(rx_old.try_recv().is_err());
+    assert!(shared.pending.lock().unwrap().contains_key("req-new"));
+    assert!(!shared.pending.lock().unwrap().contains_key("req-old"));
+    assert_eq!(
+        shared
+            .connection
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .generation,
+        "gen-2"
+    );
+    // Receiver for req-new is still open (its sender was retained).
+    assert!(matches!(
+        rx_new.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+}
+
+#[tokio::test]
+async fn pre_pairing_invitation_from_another_owner_cannot_hijack_gateway_after_enrollment() {
+    let (_data, origin, server) = start().await;
+    let client = Client::new();
+    let socket_url = origin.replace("http://", "ws://") + "/api/gateway/connect";
+
+    let mint = |user: &str| {
+        let client = client.clone();
+        let origin = origin.clone();
+        let user = user.to_owned();
+        async move {
+            let value: serde_json::Value = client
+                .post(format!("{origin}/api/gateway/invitations"))
+                .header("Remote-User", user)
+                .header("Origin", &origin)
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            value["command"]
+                .as_str()
+                .unwrap()
+                .split_whitespace()
+                .last()
+                .unwrap()
+                .to_owned()
+        }
+    };
+
+    // Before pairing, both Alice and Bob mint invitations.
+    let code_alice = mint("alice").await;
+    let code_bob = mint("bob").await;
+
+    // Alice enrolls first and claims the gateway.
+    let device_alice = Uuid::new_v4().to_string();
+    let (mut host_alice, _) = connect_async(&socket_url).await.unwrap();
+    host_alice
+        .send(ClientMessage::Text(
+            serde_json::to_string(&HostMessage::Hello {
+                protocol: PROTOCOL_VERSION,
+                device_id: device_alice.clone(),
+                device_name: "alice host".into(),
+                credential: Credential::Enroll { code: code_alice },
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let ready: GatewayMessage = serde_json::from_str(
+        host_alice
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap()
+            .as_str(),
+    )
+    .unwrap();
+    assert!(matches!(
+        ready,
+        GatewayMessage::Ready {
+            device_token: Some(_),
+            ..
+        }
+    ));
+
+    // Bob's pre-pairing invitation can no longer enroll or hijack the gateway.
+    let (mut host_bob, _) = connect_async(&socket_url).await.unwrap();
+    host_bob
+        .send(ClientMessage::Text(
+            serde_json::to_string(&HostMessage::Hello {
+                protocol: PROTOCOL_VERSION,
+                device_id: Uuid::new_v4().to_string(),
+                device_name: "bob host".into(),
+                credential: Credential::Enroll { code: code_bob },
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let reply: GatewayMessage = serde_json::from_str(
+        host_bob
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap()
+            .as_str(),
+    )
+    .unwrap();
+    assert!(
+        matches!(reply, GatewayMessage::Error { .. }),
+        "cross-owner pre-pairing code must be rejected, got {reply:?}"
+    );
+
+    // Same-device token rotation: Alice mints a new code and re-enrolls the
+    // same `device_id`; her old token is immediately rejected and her old
+    // connection is evicted.
+    let code_rotate = mint("alice").await;
+    let (mut host_rotated, _) = connect_async(&socket_url).await.unwrap();
+    host_rotated
+        .send(ClientMessage::Text(
+            serde_json::to_string(&HostMessage::Hello {
+                protocol: PROTOCOL_VERSION,
+                device_id: device_alice,
+                device_name: "alice host".into(),
+                credential: Credential::Enroll { code: code_rotate },
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let rotated_ready: GatewayMessage = serde_json::from_str(
+        host_rotated
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap()
+            .as_str(),
+    )
+    .unwrap();
+    assert!(matches!(
+        rotated_ready,
+        GatewayMessage::Ready {
+            device_token: Some(_),
+            ..
+        }
+    ));
+
+    drop(host_alice);
+    drop(host_bob);
+    drop(host_rotated);
+    server.abort();
+}
+
+#[tokio::test]
+async fn silent_connections_give_way_to_newer_ones_and_are_bounded() {
+    let (_data, origin, server) = start().await;
+    let socket_url = origin.replace("http://", "ws://") + "/api/gateway/connect";
+    let mut held = Vec::new();
+    for _ in 0..MAX_PREAUTH_CONNECTIONS {
+        let (ws, _) = connect_async(&socket_url).await.unwrap();
+        held.push(ws);
+    }
+    // One more is heard: it gets an answer to what it says, and the oldest of
+    // the silent ones is closed for it.
+    let (mut newest, _) = connect_async(&socket_url).await.unwrap();
+    newest
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            "not a hello".into(),
+        ))
+        .await
+        .unwrap();
+    let answer = newest.next().await.unwrap().unwrap().into_text().unwrap();
+    assert!(answer.contains("Expected a Builder host hello"), "{answer}");
+    let closed = tokio::time::timeout(Duration::from_secs(5), held[0].next())
+        .await
+        .expect("the oldest silent connection was kept");
+    assert!(!matches!(closed, Some(Ok(_))), "{closed:?}");
+    // The others still wait.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), held[1].next())
+            .await
+            .is_err()
+    );
+    drop(held);
+    server.abort();
+}
+
+#[tokio::test]
+async fn duplicate_auth_secret_or_origin_headers_are_rejected() {
+    let (_data, origin, server) = start_custom(
+        connection::HOST_LIMITS,
+        Some("shared-proxy-secret-value".into()),
+        None,
+        Vec::new(),
+    )
+    .await;
+    let client = Client::new();
+
+    // Duplicate proxy secret header is rejected with 403.
+    assert_eq!(
+        client
+            .get(format!("{origin}/api/gateway/status"))
+            .header("Remote-User", "owner")
+            .header("X-Builder-Proxy-Secret", "shared-proxy-secret-value")
+            .header("X-Builder-Proxy-Secret", "shared-proxy-secret-value")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    // Duplicate identity header is rejected with 400.
+    assert_eq!(
+        client
+            .get(format!("{origin}/api/gateway/status"))
+            .header("Remote-User", "owner")
+            .header("Remote-User", "attacker")
+            .header("X-Builder-Proxy-Secret", "shared-proxy-secret-value")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    // Duplicate Origin header is rejected with 403.
+    assert_eq!(
+        client
+            .post(format!("{origin}/api/gateway/invitations"))
+            .header("Remote-User", "owner")
+            .header("X-Builder-Proxy-Secret", "shared-proxy-secret-value")
+            .header("Origin", &origin)
+            .header("Origin", "https://attacker.example")
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    server.abort();
 }

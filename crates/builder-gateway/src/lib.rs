@@ -44,6 +44,7 @@ const INVITATION_LIFETIME: Duration = Duration::from_secs(10 * 60);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_INVITATIONS: usize = 32;
 const MAX_PENDING_REQUESTS: usize = 32;
+const MAX_PREAUTH_CONNECTIONS: usize = 32;
 
 pub struct GatewayOptions {
     pub origin: String,
@@ -72,6 +73,11 @@ struct Shared {
     device_path: PathBuf,
     device: Mutex<Option<DeviceRecord>>,
     invitations: Mutex<HashMap<String, Invitation>>,
+    /// Serializes device enrollment so disk persistence runs off-thread without
+    /// holding any `std::sync::Mutex`.
+    enroll_lock: tokio::sync::Mutex<()>,
+    /// The host connections that have not authenticated yet.
+    preauth: Mutex<connection::Preauth>,
     connection: Mutex<Option<Connection>>,
     pending: Mutex<HashMap<String, PendingRequest>>,
     host_limits: HostLimits,
@@ -93,6 +99,7 @@ struct Connection {
     generation: String,
     device_id: String,
     owner: String,
+    token_hash: String,
     outgoing: mpsc::Sender<GatewayMessage>,
 }
 
@@ -139,6 +146,8 @@ impl Gateway {
                 device_path,
                 device: Mutex::new(device),
                 invitations: Mutex::new(HashMap::new()),
+                enroll_lock: tokio::sync::Mutex::new(()),
+                preauth: Mutex::default(),
                 connection: Mutex::new(None),
                 pending: Mutex::new(HashMap::new()),
                 host_limits: HOST_LIMITS,

@@ -217,3 +217,21 @@ test('a gateway that stops answering as a gateway leaves the setup screen as it 
   expect(app.get('gateway-state').textContent).toContain('Workstation is offline');
   expect(app.get('error').hidden).toBe(true);
 });
+
+test('disconnect clears the poll timer and logged-out visibility changes do not schedule polling', async () => {
+  app = await boot();
+  await app.login();
+  await app.click('disconnect');
+  const before = app.calls.filter(c => c.path === '/api/status').length;
+
+  // Advancing timers after disconnect must not fire any /api/status polls.
+  await jest.advanceTimersByTimeAsync(15000);
+  expect(app.calls.filter(c => c.path === '/api/status')).toHaveLength(before);
+
+  // Triggering visibilitychange and wake events while logged out must not schedule polling.
+  Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+  document.dispatchEvent(new Event('visibilitychange'));
+  document.dispatchEvent(new Event('pointerdown'));
+  await jest.advanceTimersByTimeAsync(15000);
+  expect(app.calls.filter(c => c.path === '/api/status')).toHaveLength(before);
+});

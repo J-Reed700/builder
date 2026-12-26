@@ -9,7 +9,7 @@ const { join } = require('node:path');
 const web = name => import(pathToFileURL(join(__dirname, '../../remote/web', name)).href);
 const realTimeout = setTimeout;
 const element = () => ({
-  value: '', textContent: '', hidden: false, disabled: false, checked: false, append() {}, replaceChildren() {},
+  value: '', textContent: '', hidden: false, disabled: false, checked: false, dataset: {}, append() {}, replaceChildren() {},
   setAttribute() {}, addEventListener() {}, querySelectorAll: () => [], querySelector: () => null, contains: () => false, focus() {}, select() {},
 });
 async function load() {
