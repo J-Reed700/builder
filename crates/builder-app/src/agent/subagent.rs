@@ -2203,6 +2203,8 @@ mod child_model_tests {
     #[derive(Default)]
     struct Host {
         asked: Mutex<Vec<(String, usize)>>,
+        /// Whether each request offered tools; the report request does not.
+        offered_tools: Mutex<Vec<bool>>,
     }
 
     impl Provider for Host {
@@ -2222,10 +2224,11 @@ mod child_model_tests {
             &self,
             runtime: &SessionRuntimeConfig,
             _: &[Message],
-            _: &[Value],
+            tools: &[Value],
             max_output_tokens: usize,
             _: &mut dyn FnMut(Event),
         ) -> Result<Message> {
+            self.offered_tools.lock().unwrap().push(!tools.is_empty());
             self.asked
                 .lock()
                 .unwrap()
@@ -2288,6 +2291,39 @@ mod child_model_tests {
             agent.provider.asked.lock().unwrap().as_slice(),
             [("big".to_owned(), 5_000)]
         );
+    }
+
+    #[tokio::test]
+    async fn a_subagent_in_a_small_window_works_before_it_reports() {
+        // The default output budget and its larger retry fill most of the
+        // 40,000 tokens "big" has. Setting all of that aside ended the run
+        // before its first request, and the report was written from nothing.
+        let home = tempfile::tempdir().unwrap();
+        let mut store = Store::open(home.path()).unwrap();
+        let session = store.create("s", "local", home.path(), "system").unwrap();
+        let agent = Agent::new(
+            Host::default(),
+            Profile {
+                model: "small".into(),
+                ..Profile::default()
+            },
+            builder_tools::Workspace::unenforced(home.path()).unwrap(),
+            session,
+            ApprovalMode::Ask,
+            None,
+        );
+        let call = ToolCall {
+            id: "call-1".into(),
+            kind: "function".into(),
+            function: Function::default(),
+        };
+        let mut emit = |_: AgentEvent| {};
+        let emit = RefCell::new(&mut emit as &mut dyn FnMut(AgentEvent));
+        agent
+            .delegate(&store, &call, "look", "find it", Some("big"), &emit)
+            .await
+            .unwrap();
+        assert_eq!(*agent.provider.offered_tools.lock().unwrap(), [true]);
     }
 
     #[test]

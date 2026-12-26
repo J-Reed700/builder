@@ -1,6 +1,6 @@
 //! The profile's context window is a ceiling: a server that reports a
 //! smaller per-request window lowers it for the session, nothing raises it.
-use builder_app::agent::{Agent, ApprovalMode, ContextFit};
+use builder_app::agent::{Agent, AgentEvent, ApprovalMode, ContextFit};
 use builder_config::Profile;
 use builder_core::domain::protocol::Message;
 use builder_core::domain::session::{JournalRepository, SessionRepository};
@@ -468,6 +468,40 @@ async fn a_run_lowers_its_output_allowance_to_a_window_the_server_shrank_to() {
     let requests = agent.provider.requests.lock().unwrap();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].1, 2048, "a quarter of the server's window");
+}
+
+#[tokio::test]
+async fn the_default_profile_reads_a_file_in_a_32k_window_without_compacting() {
+    // What `builder local setup` writes. The default output budget is half of
+    // this window; with all of it set aside on every request, a session was
+    // summarized again for each file it read.
+    use builder_core::domain::protocol::Role;
+    const SERVER: usize = 32_768;
+    let home = tempfile::tempdir().unwrap();
+    let (agent, mut store) = windowed(SERVER, Profile::default(), home.path());
+    for (role, text) in [
+        (Role::User, "fn main() {}\n".repeat(500)),
+        (Role::Assistant, "Read.".to_owned()),
+    ] {
+        store
+            .append(&agent.session, &Message::text(role, text))
+            .unwrap();
+    }
+    agent.submit(&mut store, "And now?").unwrap();
+    let mut compacted = false;
+    agent
+        .run(
+            &mut store,
+            &mut |event| compacted |= matches!(event, AgentEvent::AutoCompact { .. }),
+            &mut |_| false,
+        )
+        .await
+        .unwrap();
+    assert!(!compacted);
+    let requests = agent.provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    // The reply may still use more than the 8,192 tokens set aside for it.
+    assert!(requests[0].1 > 8192, "{}", requests[0].1);
 }
 
 #[tokio::test]

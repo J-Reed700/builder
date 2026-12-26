@@ -28,7 +28,7 @@ pub mod undo;
 pub mod workflow;
 pub mod worktree;
 
-use allowance::fit_output;
+use allowance::{fit_output, reserve_output};
 use anyhow::{Result, ensure};
 use builder_config::{Profile, SessionRuntimeConfig};
 use builder_core::domain::{
@@ -368,12 +368,19 @@ impl<P: Provider> Agent<P> {
             .context_window(self.provider.context_capacity().await)
     }
 
-    /// The output budget a request of this profile may reserve in a window of
+    /// The most output a request of this profile may ask for in a window of
     /// `context` tokens: the configured `max_output_tokens`, or a quarter of
     /// the window when it would leave the prompt no room. Pair it with
     /// [`Self::effective_context`].
     pub fn fitted_output(&self, context: usize) -> usize {
         fit_output(context, self.profile.max_output_tokens)
+    }
+
+    /// The part of [`Self::fitted_output`] every request keeps free, which is
+    /// what decides when the conversation is compacted: at most a quarter of
+    /// the window.
+    pub fn reserved_output(&self, context: usize) -> usize {
+        reserve_output(context, self.profile.max_output_tokens)
     }
 
     /// How the window departs from the profile's settings, if it does, for

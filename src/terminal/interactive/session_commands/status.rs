@@ -59,7 +59,7 @@ pub(in crate::interactive) async fn print_status_panel(
             "Reserved",
             format!(
                 "{} output tokens",
-                ui::panel::count(agent.fitted_output(limit))
+                ui::panel::count(agent.reserved_output(limit))
             ),
         ),
         ui::panel::field(
