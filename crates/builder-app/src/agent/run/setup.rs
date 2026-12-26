@@ -1,0 +1,118 @@
+//! Per-profile static run setup: runtime config, KV-cache-stable tool schemas,
+//! and parallel batch/subagent notices.
+
+use crate::agent::{Agent, ApprovalMode, subagent_slots};
+use builder_config::{Profile, SessionRuntimeConfig};
+use builder_core::domain::protocol::{Message, Role};
+use builder_provider::Provider;
+use serde_json::Value;
+
+/// Stable provider prompt-cache key derived from the durable session ID
+/// (capped at 64 ASCII characters for OpenAI Responses API compatibility).
+pub(super) fn prompt_cache_key_for_session(session: &str) -> String {
+    let prefix = "builder-";
+    let max_suffix = 64 - prefix.len();
+    let suffix: String = session
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .take(max_suffix)
+        .collect();
+    format!("{prefix}{suffix}")
+}
+
+/// What a run derives from the agent's profile and keeps for its rounds.
+/// Rebuilt when a route transition changes the profile.
+pub(super) struct RunSetup {
+    pub(super) runtime: SessionRuntimeConfig,
+    /// Tool JSON schemas, built once per setup and never filtered or mutated
+    /// within it. Filtering them on phase_routing or plan_mode would
+    /// invalidate Strata/llama.cpp and Anthropic KV prefix caches; all
+    /// constraints are enforced via trailing runtime context and runtime call
+    /// guards. Only a change of profile, which changes the model and so the
+    /// cache, rebuilds them. A read-only run starts without the tools that
+    /// write memory, and stays read-only to its end.
+    pub(super) definitions: Vec<Value>,
+    pub(super) parallel_notice: Option<Message>,
+}
+
+impl RunSetup {
+    pub(super) async fn build<P: Provider>(agent: &Agent<P>, include_phase_handoff: bool) -> Self {
+        let capacity = if agent.profile.tools && agent.profile.pipeline.subagents {
+            agent.provider.parallel_capacity().await
+        } else {
+            None
+        };
+        let mut definitions = build_static_tool_definitions(
+            &agent.profile,
+            agent.memory.is_some(),
+            agent.approval == ApprovalMode::ReadOnly,
+        );
+        if agent.profile.tools && agent.review.is_some() {
+            definitions.push(builder_tools::review_definition());
+        }
+        if agent.profile.tools && include_phase_handoff {
+            definitions.push(builder_tools::phase_handoff_definition());
+        }
+        if agent.profile.tools
+            && let Some(extensions) = &agent.extensions
+        {
+            definitions.extend(extensions.all_extension_tool_definitions().await);
+        }
+        let mut runtime = SessionRuntimeConfig::from_profile(&agent.profile);
+        if !agent.session.is_empty() {
+            runtime.prompt_cache_key = Some(prompt_cache_key_for_session(&agent.session));
+        }
+        Self {
+            runtime,
+            definitions,
+            parallel_notice: build_parallel_notice(&agent.profile, capacity),
+        }
+    }
+}
+
+/// The limits a tool batch runs under, from the profile as it stands: the
+/// largest batch one response may request (a larger one is rejected whole,
+/// so the model must know the number) and, with subagents, how many run at
+/// once.
+fn build_parallel_notice(profile: &Profile, capacity: Option<usize>) -> Option<Message> {
+    profile.tools.then(|| {
+        let limit = profile.pipeline.tool_calls_per_response;
+        let mut text = format!(
+            "Tool batches: one response may request at most {limit} tool calls; a larger batch is rejected before any of it runs."
+        );
+        if profile.pipeline.subagents {
+            let slots = subagent_slots(profile, capacity);
+            let source = capacity.map_or_else(
+                || "The server does not report its parallel capacity".to_owned(),
+                |n| format!("The current model server reports {n} parallel inference slots"),
+            );
+            text.push_str(&format!(
+                "\n\nSubagent capacity: {source}. Builder can run up to {slots} research subagents concurrently with the current settings. The main agent waits while they run, so it does not consume an additional inference slot. Delegate independent, substantial investigations together in one tool response to gather information faster and preserve your context; only their reports return. Give each a bounded question and required evidence, then use the reports to continue the task. Avoid delegation for trivial reads or dependent work. Slots are shared with other server clients and are not guaranteed to be idle."
+            ));
+        }
+        Message::text(Role::System, text)
+    })
+}
+
+pub(super) fn build_static_tool_definitions(
+    profile: &Profile,
+    has_memory: bool,
+    read_only: bool,
+) -> Vec<Value> {
+    if !profile.tools {
+        return vec![];
+    }
+    let mut tool_pipeline = profile.pipeline.clone();
+    if !has_memory {
+        tool_pipeline.procedures = false;
+    }
+    let mut tools = builder_tools::definitions_with_pipeline_and_phase(&tool_pipeline, None);
+    if has_memory {
+        tools.extend(if read_only {
+            builder_tools::memory_read_definitions()
+        } else {
+            crate::memory::definitions()
+        });
+    }
+    tools
+}
