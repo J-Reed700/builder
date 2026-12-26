@@ -1,6 +1,6 @@
 //! What an endpoint learns by asking its server: the llama.cpp `/props` slot
 //! and context probe, the `llama-gate` status and model switch, and the
-//! model-keyed cache that keeps transient answers out.
+//! bounded endpoint+model cache that keeps transient answers out.
 
 use super::Endpoint;
 use crate::endpoint::failure::retryable_status;
@@ -11,11 +11,12 @@ use crate::endpoint::gate::{
 use anyhow::Result;
 use futures_util::StreamExt;
 use serde_json::Value;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 pub(super) const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const PROBE_BODY_LIMIT: usize = 1024 * 1024;
+const PROPS_CACHE_CAPACITY: usize = 16;
 
 /// Public hosted cloud API domains that never expose llama.cpp `/props` or
 /// `llama-gate` `/gate/status` extensions. Skipping automatic capability probes
@@ -57,11 +58,101 @@ pub(super) struct ServerProps {
     pub(super) context: Option<usize>,
 }
 
-/// Model-keyed cached probe result.
-#[derive(Clone, Debug)]
-pub(super) struct CachedProps {
-    pub(super) model: String,
-    pub(super) props: Option<ServerProps>,
+/// Normalized `(endpoint, model)` key for cached server capability probes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PropsCacheKey {
+    endpoint: String,
+    model: String,
+}
+
+impl PropsCacheKey {
+    fn new(endpoint: &str, model: &str) -> Self {
+        Self {
+            endpoint: endpoint.trim_end_matches('/').to_ascii_lowercase(),
+            model: model.to_ascii_lowercase(),
+        }
+    }
+
+    fn matches(&self, endpoint: &str, model: &str) -> bool {
+        self.endpoint
+            .eq_ignore_ascii_case(endpoint.trim_end_matches('/'))
+            && self.model.eq_ignore_ascii_case(model)
+    }
+}
+
+struct CachedPropsEntry {
+    key: PropsCacheKey,
+    props: Option<ServerProps>,
+    last_used: AtomicU64,
+}
+
+/// Bounded LRU cache of `/props` + `/gate/status` capability probes keyed by
+/// normalized `(endpoint, model)`. Multiple models served by one endpoint
+/// (e.g. a main session and concurrent subagents) stay cached without evicting
+/// each other.
+#[derive(Default)]
+pub(super) struct PropsCache {
+    entries: Vec<CachedPropsEntry>,
+    clock: AtomicU64,
+}
+
+impl PropsCache {
+    fn tick(&self) -> u64 {
+        self.clock.fetch_add(1, Ordering::Relaxed).saturating_add(1)
+    }
+
+    pub(super) fn get(&self, endpoint: &str, model: &str) -> Option<Option<ServerProps>> {
+        let entry = self
+            .entries
+            .iter()
+            .find(|entry| entry.key.matches(endpoint, model))?;
+        entry.last_used.store(self.tick(), Ordering::Relaxed);
+        Some(entry.props)
+    }
+
+    pub(super) fn insert(&mut self, endpoint: &str, model: &str, props: Option<ServerProps>) {
+        let tick = self.tick();
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.key.matches(endpoint, model))
+        {
+            entry.props = props;
+            entry.last_used.store(tick, Ordering::Relaxed);
+            return;
+        }
+        let fresh = CachedPropsEntry {
+            key: PropsCacheKey::new(endpoint, model),
+            props,
+            last_used: AtomicU64::new(tick),
+        };
+        if self.entries.len() < PROPS_CACHE_CAPACITY {
+            self.entries.push(fresh);
+            return;
+        }
+        if let Some((evict_idx, _)) = self
+            .entries
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, entry)| entry.last_used.load(Ordering::Relaxed))
+        {
+            self.entries[evict_idx] = fresh;
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
 }
 
 /// Outcome of a single HTTP capability probe.
@@ -88,7 +179,7 @@ impl Endpoint {
     /// probe queries the server fresh.
     pub async fn invalidate_props(&self) {
         self.probe_generation.fetch_add(1, Ordering::AcqRel);
-        *self.props.write().await = None;
+        self.props.write().await.clear();
     }
 
     pub(super) async fn probe_json_status(&self, url: reqwest::Url) -> HttpProbe<Value> {
@@ -293,26 +384,19 @@ impl Endpoint {
     }
 
     pub(super) async fn props_for_model(&self, model: &str) -> Option<ServerProps> {
-        {
-            let guard = self.props.read().await;
-            if let Some(cached) = guard.as_ref()
-                && cached.model.eq_ignore_ascii_case(model)
-            {
-                return cached.props;
-            }
+        let endpoint_key = self.effective_base_url_str();
+        if let Some(cached) = self.props.read().await.get(&endpoint_key, model) {
+            return cached;
         }
         let _probe_guard = self.probe_lock.lock().await;
-        {
-            let guard = self.props.read().await;
-            if let Some(cached) = guard.as_ref()
-                && cached.model.eq_ignore_ascii_case(model)
-            {
-                return cached.props;
-            }
+        let endpoint_key = self.effective_base_url_str();
+        if let Some(cached) = self.props.read().await.get(&endpoint_key, model) {
+            return cached;
         }
         if self.ensure_local_ready().await.is_err() {
             return None;
         }
+        let endpoint_key = self.effective_base_url_str();
         let generation = self.probe_generation.load(Ordering::Acquire);
         let outcome = tokio::time::timeout(PROBE_TIMEOUT, self.discover_props(model))
             .await
@@ -321,10 +405,7 @@ impl Endpoint {
             ProbeOutcome::Resolved(props) => {
                 let mut guard = self.props.write().await;
                 if self.probe_generation.load(Ordering::Acquire) == generation {
-                    *guard = Some(CachedProps {
-                        model: model.to_owned(),
-                        props,
-                    });
+                    guard.insert(&endpoint_key, model, props);
                 }
                 props
             }
@@ -373,6 +454,142 @@ mod tests {
             let url = reqwest::Url::parse(allowed).unwrap();
             assert!(!is_known_cloud_vendor_url(&url), "should allow {allowed}");
         }
+    }
+
+    #[test]
+    fn props_cache_keys_by_endpoint_and_model_and_evicts_lru_past_capacity() {
+        let mut cache = PropsCache::default();
+        let props = |ctx| {
+            Some(ServerProps {
+                slots: Some(2),
+                context: Some(ctx),
+            })
+        };
+
+        // Same model on two different endpoints do not collide.
+        cache.insert("http://host-a:8080/v1/", "qwen3", props(8192));
+        cache.insert("http://host-b:8080/v1", "qwen3", props(32768));
+        assert_eq!(
+            cache.get("http://host-a:8080/v1", "QWEN3"),
+            Some(props(8192))
+        );
+        assert_eq!(
+            cache.get("http://host-b:8080/v1/", "qwen3"),
+            Some(props(32768))
+        );
+
+        // Fill up to capacity, touch the earliest entry so it stays hot, then
+        // insert one more to confirm the true LRU entry is evicted.
+        cache.clear();
+        for idx in 0..PROPS_CACHE_CAPACITY {
+            cache.insert(
+                "http://127.0.0.1:8080/v1",
+                &format!("m{idx}"),
+                props(1000 + idx),
+            );
+        }
+        assert_eq!(cache.len(), PROPS_CACHE_CAPACITY);
+        assert_eq!(
+            cache.get("http://127.0.0.1:8080/v1", "m0"),
+            Some(props(1000))
+        );
+        cache.insert("http://127.0.0.1:8080/v1", "m_new", props(9999));
+        assert_eq!(cache.len(), PROPS_CACHE_CAPACITY);
+        assert_eq!(
+            cache.get("http://127.0.0.1:8080/v1", "m0"),
+            Some(props(1000)),
+            "recently read entry must stay cached"
+        );
+        assert_eq!(
+            cache.get("http://127.0.0.1:8080/v1", "m1"),
+            None,
+            "least recently used entry must be evicted"
+        );
+        assert_eq!(
+            cache.get("http://127.0.0.1:8080/v1", "m_new"),
+            Some(props(9999))
+        );
+    }
+
+    #[tokio::test]
+    async fn two_models_on_same_endpoint_coexist_in_props_cache_without_thrashing() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let props_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = props_hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(12) {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.split_whitespace().nth(1).unwrap_or("/");
+                let (status, body) = if path.starts_with("/props") {
+                    hits_clone.fetch_add(1, AtomicOrdering::SeqCst);
+                    if path.contains("model=subagent-model") {
+                        (
+                            "200 OK",
+                            r#"{"total_slots":4,"default_generation_settings":{"n_ctx":16384}}"#,
+                        )
+                    } else {
+                        (
+                            "200 OK",
+                            r#"{"total_slots":2,"default_generation_settings":{"n_ctx":65536}}"#,
+                        )
+                    }
+                } else {
+                    ("404 Not Found", "{}")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let mut endpoint = Endpoint::new(Profile {
+            base_url: format!("http://{addr}/v1"),
+            model: "main-model".into(),
+            ..Profile::default()
+        })
+        .unwrap();
+
+        let main_props = endpoint.props_for_model("main-model").await;
+        let sub_props = endpoint.props_for_model("subagent-model").await;
+        assert_eq!(
+            main_props,
+            Some(ServerProps {
+                slots: Some(2),
+                context: Some(65536),
+            })
+        );
+        assert_eq!(
+            sub_props,
+            Some(ServerProps {
+                slots: Some(4),
+                context: Some(16384),
+            })
+        );
+        assert_eq!(props_hits.load(AtomicOrdering::SeqCst), 2);
+
+        // Alternating queries between both models hit the cache with zero extra HTTP probes.
+        assert_eq!(endpoint.props_for_model("MAIN-MODEL").await, main_props);
+        assert_eq!(endpoint.props_for_model("subagent-model").await, sub_props);
+        assert_eq!(endpoint.props_for_model("main-model").await, main_props);
+        assert_eq!(props_hits.load(AtomicOrdering::SeqCst), 2);
+        assert_eq!(endpoint.props.read().await.len(), 2);
+
+        // Reconfiguring to another model cleanly invalidates cached props.
+        endpoint
+            .reconfigure_in_place(&Profile {
+                base_url: format!("http://{addr}/v1"),
+                model: "subagent-model".into(),
+                ..Profile::default()
+            })
+            .await
+            .unwrap();
+        assert!(endpoint.props.read().await.is_empty());
     }
 
     #[tokio::test]
@@ -430,7 +647,7 @@ mod tests {
                 context: Some(32768)
             })
         );
-        assert!(endpoint.props.read().await.is_none());
+        assert!(endpoint.props.read().await.is_empty());
 
         // Second probe succeeds and merges min(16384, 32768) = 16384.
         let props = endpoint.props_for_model("m1").await.unwrap();
@@ -488,6 +705,6 @@ mod tests {
         let _ = probe_task.await.unwrap();
         // Because invalidate_props bumped generation while the probe was in flight,
         // the stale probe result must NOT be stored in the cache.
-        assert!(endpoint.props.read().await.is_none());
+        assert!(endpoint.props.read().await.is_empty());
     }
 }

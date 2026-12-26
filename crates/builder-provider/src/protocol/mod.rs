@@ -23,7 +23,7 @@ use builder_config::{
 };
 use builder_core::domain::protocol::{Message, Role, ToolCall};
 use futures_util::StreamExt;
-use reqwest::header::HeaderMap;
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -269,6 +269,64 @@ pub(super) fn resolve_credential(profile: &Profile) -> Result<Option<String>> {
     resolve_credential_in(profile, |var| std::env::var(var).ok())
 }
 
+/// Whether explicit authentication headers are already present on `headers`
+/// (`Authorization` or a protocol-specific API-key header), in which case
+/// configured `api_key` / ambient credentials are skipped.
+pub(super) fn has_explicit_auth(headers: &HeaderMap, key_header: Option<&HeaderName>) -> bool {
+    headers.contains_key(AUTHORIZATION)
+        || key_header.is_some_and(|header| headers.contains_key(header))
+}
+
+/// Insert a sensitive credential header value so it never appears in debug output.
+pub(super) fn insert_sensitive_header(
+    headers: &mut HeaderMap,
+    name: HeaderName,
+    value: &str,
+    what: &str,
+) -> Result<()> {
+    headers.insert(name, sensitive(value, what)?);
+    Ok(())
+}
+
+/// Overlay user-configured `extra_body` entries onto an encoded request body.
+pub(super) fn merge_extra_body(body: &mut Value, extra_body: &BTreeMap<String, Value>) {
+    if let Some(object) = body.as_object_mut() {
+        for (key, value) in extra_body {
+            object.insert(key.clone(), value.clone());
+        }
+    }
+}
+
+/// Fallback text for a tool result whose originating assistant call is no
+/// longer in the conversation (for example after rewind or compaction).
+pub(super) fn orphan_tool_result_text(output: &str) -> String {
+    format!(
+        "<tool-result note=\"its call is no longer in the conversation\">\n{output}\n</tool-result>"
+    )
+}
+
+/// Return an error when `value` carries a non-null top-level `"error"` field.
+pub(super) fn check_error_field(source: &str, value: &Value) -> std::result::Result<(), Failure> {
+    if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
+        return Err(in_stream_error(source, error));
+    }
+    Ok(())
+}
+
+/// Emit a live [`Event::ToolProgress`] snapshot for indexed streaming tool calls.
+pub(super) fn emit_tool_progress(calls: &BTreeMap<u64, ToolCall>, emit: &mut dyn FnMut(Event)) {
+    if let Some(latest) = calls.values().next_back() {
+        emit(Event::ToolProgress {
+            name: latest.function.name.clone(),
+            calls: calls.len(),
+            bytes: calls
+                .values()
+                .map(|call| call.function.arguments.len())
+                .sum(),
+        });
+    }
+}
+
 /// [`resolve_credential`] over any source of variables.
 fn resolve_credential_in(
     profile: &Profile,
@@ -449,6 +507,7 @@ async fn read_events(
 ) -> std::result::Result<Progress, Failure> {
     let mut stream = response.bytes_stream();
     let mut decoder = SseDecoder::default();
+    let mut events = Vec::new();
     let mut received = 0usize;
     let mut progress = Progress::Streaming;
     while let Some(chunk) = stream.next().await {
@@ -457,11 +516,12 @@ async fn read_events(
         if received > RESPONSE_LIMIT {
             return Err(Failure::permanent("Response exceeds 16 MiB"));
         }
-        for event in decoder
-            .push(&bytes)
-            .map_err(|e| Failure::permanent(e.to_string()))?
-        {
-            progress = on_event(&event)?;
+        events.clear();
+        decoder
+            .push_into(&bytes, &mut events)
+            .map_err(|e| Failure::permanent(e.to_string()))?;
+        for event in &events {
+            progress = on_event(event)?;
             if progress == Progress::Terminal {
                 return Ok(progress);
             }
@@ -475,16 +535,17 @@ async fn read_events(
             Err(Failure::transient("Connection ended mid-event"))
         }
     };
-    let trailing = match decoder.finish() {
-        Ok(trailing) => trailing,
+    events.clear();
+    match decoder.finish_into(&mut events) {
+        Ok(()) => {}
         Err(error) if error.is::<TruncatedUtf8>() => return cut(progress),
         Err(error) => return Err(Failure::permanent(error.to_string())),
-    };
-    for event in trailing {
-        if event != "[DONE]" && serde_json::from_str::<Value>(&event).is_err() {
+    }
+    for event in &events {
+        if event != "[DONE]" && serde_json::from_str::<Value>(event).is_err() {
             return cut(progress);
         }
-        progress = on_event(&event)?;
+        progress = on_event(event)?;
         if progress == Progress::Terminal {
             break;
         }
