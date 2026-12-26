@@ -1,5 +1,5 @@
 //! Stored provider conformance reports.
-use super::Store;
+use super::{Store, now};
 use anyhow::{Result, ensure};
 use rusqlite::params;
 
@@ -32,14 +32,7 @@ impl Store {
              VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(fingerprint) DO UPDATE SET
              profile=excluded.profile,endpoint=excluded.endpoint,model=excluded.model,
              checked_at=excluded.checked_at,report=excluded.report",
-            params![
-                fingerprint,
-                profile,
-                endpoint,
-                model,
-                chrono::Utc::now().to_rfc3339(),
-                report
-            ],
+            params![fingerprint, profile, endpoint, model, now(), report],
         )?;
         Ok(())
     }
