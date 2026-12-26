@@ -1,7 +1,8 @@
+#[cfg(unix)]
+use super::reader::MAX_GATED_BYTES;
 use super::{
     Gate, Gated, HOOKS_FILE, MCP_FILE, Refusal, TrustChange, TrustState, TrustedWorkspace,
     escape_untrusted, gated_files, is_gated_path, is_protected_git_path, policy::fingerprint_of,
-    reader::MAX_GATED_BYTES,
 };
 use crate::{Config, PROJECT_FILES};
 use std::collections::BTreeMap;
