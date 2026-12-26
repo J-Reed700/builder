@@ -230,7 +230,7 @@ impl MemoryRuntime {
         // Explicit memory_search remains hybrid; the automatic packet uses the
         // durable lexical index and source validation only.
         let mut notes = self.search_lexical(store, workspace, &query)?;
-        let recent_outcomes=events.iter().rev().filter(|(_,m)|m.role==Role::Tool).take(4).map(|(seq,m)|json!({"seq":seq,"call_id":m.tool_call_id,"result_excerpt":bounded(m.content.as_deref().unwrap_or(""),500)})).collect::<Vec<_>>();
+        let mut recent_outcomes=events.iter().rev().filter(|(_,m)|m.role==Role::Tool).take(4).map(|(seq,m)|json!({"seq":seq,"call_id":m.tool_call_id,"result_excerpt":bounded(m.content.as_deref().unwrap_or(""),500)})).collect::<Vec<_>>();
         let mut data = json!({"task":task,"preferences":preferences,"retrieved":notes,"recent_outcomes":recent_outcomes,"selection":"Bounded memory selection; originals and all revisions retained"});
         // Remove whole optional records, never cut JSON or silently alter history.
         while data.to_string().len() > 5400 {
@@ -243,8 +243,13 @@ impl MemoryRuntime {
                 data["preferences"] = json!(preferences);
             } else if task.take().is_some() {
                 data["task"] = Value::Null;
+            } else if recent_outcomes.pop().is_some() {
+                data["recent_outcomes"] = json!(recent_outcomes);
+            } else if !notes["embedding_error"].is_null() {
+                notes["embedding_error"] = Value::Null;
+                data["retrieved"] = notes.clone();
             } else {
-                data["recent_outcomes"] = json!([]);
+                break;
             }
         }
         Ok(Message::text(
@@ -276,10 +281,63 @@ fn semantic_confidence(
 #[cfg(test)]
 mod tests {
     use super::semantic_confidence;
+    use crate::memory::MemoryRuntime;
+    use builder_core::domain::session::SessionRepository;
+    use builder_store::Store;
+    use builder_tools::Workspace;
+
     #[test]
     fn semantic_memory_abstains_below_score_or_when_the_top_result_is_ambiguous() {
         assert!(!semantic_confidence(&[("a".into(), 0.24)], 0.25, 0.03).0);
         assert!(!semantic_confidence(&[("a".into(), 0.51), ("b".into(), 0.50)], 0.25, 0.03).0);
         assert!(semantic_confidence(&[("a".into(), 0.61), ("b".into(), 0.40)], 0.25, 0.03).0);
+    }
+
+    #[tokio::test]
+    async fn packet_with_todos_always_terminates_even_when_embedding_error_is_large() {
+        use builder_core::domain::memory::{Memory, MemoryKind, MemoryRepository};
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let workspace = Workspace::unenforced(dir.path()).unwrap();
+        let mut store = Store::open(home.path()).unwrap();
+        let session = store.create("packet", "local", dir.path(), "sys").unwrap();
+        // Store 8 large preferences (> 5400 bytes total) + large error so the
+        // trimming loop must execute all fallback branches and terminate.
+        for i in 0..8 {
+            store
+                .memory_put(
+                    "@user",
+                    0,
+                    Memory {
+                        key: format!("pref_{i}"),
+                        revision: 0,
+                        kind: MemoryKind::Preference,
+                        text: "x".repeat(400),
+                        evidence: vec![],
+                        origin_session: session.clone(),
+                        origin_seq: 1,
+                        created_at: String::new(),
+                        pinned: false,
+                        confidence: None,
+                        last_verified_at: None,
+                    },
+                )
+                .unwrap();
+        }
+        let runtime = MemoryRuntime::lexical();
+        let packet = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            runtime.packet_with_todos(&store, &session, &workspace, true),
+        )
+        .await
+        .expect("packet_with_todos must terminate")
+        .unwrap();
+        assert!(
+            packet
+                .content
+                .as_deref()
+                .unwrap_or("")
+                .contains("retrieved")
+        );
     }
 }

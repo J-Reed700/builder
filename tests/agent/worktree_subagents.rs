@@ -1529,3 +1529,112 @@ async fn an_unrecordable_checkpoint_is_reported_instead_of_swallowed() {
         "{result}"
     );
 }
+
+#[tokio::test]
+async fn cancelled_worktree_subagent_never_applies_edits_during_report_phase() {
+    use builder_app::agent::subagent_manager::{SpawnSubagentRequest, SubagentManager};
+    use builder_core::domain::subagent::{SubagentIsolation, SubagentMode, SubagentStatus};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::Duration;
+
+    /// Writes a file in the worktree, then blocks during the report call until
+    /// cancelled so we can prove cancellation during `conclude_child_run` never
+    /// applies the worktree edit to the parent workspace.
+    struct SlowReportProvider {
+        in_report: Arc<AtomicBool>,
+        step: Mutex<usize>,
+    }
+
+    impl Provider for SlowReportProvider {
+        async fn complete(
+            &self,
+            _messages: &[Message],
+            tools: &[Value],
+            _emit: &mut dyn FnMut(Event),
+        ) -> anyhow::Result<Message> {
+            let n = {
+                let mut s = self.step.lock().unwrap();
+                let cur = *s;
+                *s += 1;
+                cur
+            };
+            if n == 0 && !tools.is_empty() {
+                return Ok(calls(&[(
+                    "w1",
+                    "write_file",
+                    json!({"path": "should_not_land.txt", "content": "leaked\n"}),
+                )]));
+            }
+            if n == 1 && !tools.is_empty() {
+                // Return empty assistant reply so the worker enters
+                // `conclude_child_run` -> `child.report` (which has no tools).
+                return Ok(Message::text(Role::Assistant, ""));
+            }
+            self.in_report.store(true, Ordering::SeqCst);
+            std::future::pending::<anyhow::Result<Message>>().await
+        }
+    }
+
+    let f = Fixture::new_git();
+    let in_report = Arc::new(AtomicBool::new(false));
+    let manager = SubagentManager::new(false);
+    let child_store = builder_store::Store::open(f._home.path()).unwrap();
+    let workspace = Workspace::unenforced(f.root.path()).unwrap();
+
+    let (child_id, _fg_rx, _detach_rx) = manager
+        .spawn_subagent(
+            child_store,
+            SpawnSubagentRequest {
+                parent_session: f.session.clone(),
+                call_id: "wt-cancel".into(),
+                description: "worktree cancel test".into(),
+                prompt: "Write a file in the worktree.".into(),
+                isolation: SubagentIsolation::Worktree,
+                apply_patch: true,
+                mode: SubagentMode::Background,
+                profile: Profile::default(),
+                requested_model: None,
+                workspace,
+                provider: Box::new(SlowReportProvider {
+                    in_report: Arc::clone(&in_report),
+                    step: Mutex::new(0),
+                }),
+                parallel_capacity: None,
+                gate_active: false,
+            },
+        )
+        .unwrap();
+
+    // Wait until the child has written the file in its isolated worktree and
+    // entered the reporting phase (`conclude_child_run`).
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !in_report.load(Ordering::SeqCst) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "worker never reached report phase"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    assert!(manager.stop(&f.session, "wt-cancel"));
+    manager.wait_until_idle(Duration::from_secs(5)).await;
+    assert_eq!(
+        manager.active_count(Some(&f.session)),
+        0,
+        "cancelled worktree worker must stop promptly during report phase"
+    );
+
+    assert!(
+        !f.root.path().join("should_not_land.txt").exists(),
+        "cancelled worktree subagent must NEVER apply edits to parent workspace"
+    );
+    let snap = manager
+        .snapshots_for_parent(&f.session)
+        .into_iter()
+        .find(|s| s.session_id == child_id)
+        .expect("snapshot recorded");
+    assert_eq!(snap.status, SubagentStatus::Stopped);
+}

@@ -272,3 +272,91 @@ async fn interrupted_inspections_close_as_retryable_not_uncertain() {
     store.claim_tool(&session, "effect2").unwrap();
     assert_eq!(store.interrupt_turn(&session, Some("again")).unwrap(), 1);
 }
+
+#[tokio::test]
+async fn tool_guard_violation_is_enforced_on_non_first_call_in_parallel_batch() {
+    let (_home, root, mut store, session) = setup();
+    let mut profile = Profile::default();
+    profile.pipeline.identical_shell_calls = 1;
+    // First round fails `read_file("missing.txt")` once, reaching the limit of 1.
+    // Second round puts an OK read FIRST and the repeated failing read SECOND
+    // in a single parallel batch; the second call must still be refused by the
+    // guard instead of bypassing it.
+    let agent = agent(
+        root.path(),
+        &session,
+        profile,
+        vec![
+            batch(&[("f1", "read_file", json!({"path": "missing.txt"}))]),
+            batch(&[
+                ("ok1", "read_file", json!({"path": "a.txt"})),
+                ("f2", "read_file", json!({"path": "missing.txt"})),
+            ]),
+            Message::text(Role::Assistant, "done"),
+        ],
+    );
+    run(&agent, &mut store).await;
+
+    assert_eq!(
+        store.tool_outcomes(&session).unwrap()["ok1"],
+        ToolOutcome::Succeeded
+    );
+    let f2 = store.tool_result(&session, "f2").unwrap().unwrap();
+    assert!(
+        f2.starts_with("NOT RUN:"),
+        "second call in parallel batch must be refused by tool_guard_violation, got: {f2}"
+    );
+}
+
+#[tokio::test]
+async fn permission_deny_commits_denied_outcome_and_blocks_retries() {
+    let (_home, root, mut store, session) = setup();
+    let permissions = builder_config::PermissionsConfig {
+        deny_tools: vec!["read_file".into(), "write_file".into()],
+        ..Default::default()
+    };
+    let workspace = Workspace::open(
+        root.path(),
+        &builder_config::Gate::unread(root.path()).unwrap(),
+        root.path(),
+        builder_tools::WorkspacePolicy {
+            permissions,
+            sandbox: Default::default(),
+        },
+    )
+    .unwrap();
+    let agent = Agent::new(
+        Replies(Mutex::new(vec![
+            batch(&[
+                ("deny-read", "read_file", json!({"path": "a.txt"})),
+                (
+                    "deny-write",
+                    "write_file",
+                    json!({"path": "blocked.txt", "content": "nope"}),
+                ),
+            ]),
+            batch(&[(
+                "retry-write",
+                "write_file",
+                json!({"path": "blocked.txt", "content": "nope"}),
+            )]),
+            Message::text(Role::Assistant, "understood"),
+        ])),
+        Profile::default(),
+        workspace,
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(6),
+    );
+    run(&agent, &mut store).await;
+
+    let outcomes = store.tool_outcomes(&session).unwrap();
+    assert_eq!(outcomes["deny-read"], ToolOutcome::Denied);
+    assert_eq!(outcomes["deny-write"], ToolOutcome::Denied);
+    let retry = store.tool_result(&session, "retry-write").unwrap().unwrap();
+    assert!(
+        retry.starts_with("NOT RUN:") && retry.contains("denied"),
+        "retrying a permission-denied mutating call must be blocked by guard, got: {retry}"
+    );
+    assert!(!root.path().join("blocked.txt").exists());
+}

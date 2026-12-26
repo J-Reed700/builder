@@ -11,6 +11,7 @@ use builder_provider::DynProvider;
 use builder_tools::Workspace;
 use serde::{Deserialize, Serialize};
 use std::{
+    any::Any,
     collections::{HashMap, VecDeque},
     sync::Arc,
     time::{Duration, Instant},
@@ -160,11 +161,17 @@ pub(super) struct WorkerMetrics {
     pub total_tokens: u64,
 }
 
+pub(super) struct FinalizeResources {
+    pub fg_tx: Option<oneshot::Sender<ForegroundWaitOutcome>>,
+    pub session_lock: Option<Box<dyn Any + Send>>,
+    pub endpoint_run: Option<EndpointRunGuard>,
+}
+
 /// RAII guard installed on every subagent worker thread. Guarantees that even
 /// on an unexpected panic or early return, the live entry transitions to
 /// `SubagentStatus::Failed`, pending approvals are purged, endpoint run
-/// tracking is released, and either the foreground caller or the background
-/// completion queue receives an explicit failure report.
+/// tracking and session lock are released, and either the foreground caller or
+/// the background completion queue receives an explicit failure report.
 pub(super) struct ActiveWorkerGuard {
     pub manager: Arc<SubagentManager>,
     pub session_id: String,
@@ -177,7 +184,8 @@ pub(super) struct ActiveWorkerGuard {
     pub started_at: Instant,
     pub fg_tx: Option<oneshot::Sender<ForegroundWaitOutcome>>,
     pub detach_rx: watch::Receiver<bool>,
-    pub _endpoint_run: EndpointRunGuard,
+    pub session_lock: Option<Box<dyn Any + Send>>,
+    pub endpoint_run: Option<EndpointRunGuard>,
     pub disarmed: bool,
 }
 
@@ -197,10 +205,14 @@ impl ActiveWorkerGuard {
     /// Record how the worker ended and hand its report to whoever waits for
     /// it; the guard has nothing left to do when it drops.
     pub(super) fn finish<S: Repositories>(&mut self, store: &mut S, end: WorkerEnd<'_>) {
-        let fg_tx = self.fg_tx.take();
+        let resources = FinalizeResources {
+            fg_tx: self.fg_tx.take(),
+            session_lock: self.session_lock.take(),
+            endpoint_run: self.endpoint_run.take(),
+        };
         self.disarmed = true;
         self.manager
-            .finalize_entry(store, self.payload(end), fg_tx, &self.detach_rx);
+            .finalize_entry(store, self.payload(end), resources, &self.detach_rx);
     }
 
     /// The worker failed before it did any work.
@@ -270,6 +282,8 @@ impl Drop for ActiveWorkerGuard {
         if self.disarmed {
             return;
         }
+        drop(self.session_lock.take());
+        drop(self.endpoint_run.take());
         let msg = "Subagent worker crashed unexpectedly";
         let report = format!("ERROR: {msg} · {}", self.description);
         let fg_tx = self.fg_tx.take();

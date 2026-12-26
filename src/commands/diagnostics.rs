@@ -123,9 +123,12 @@ fn terminal_line(
     Some(match (check.name.as_str(), check.status) {
         ("configuration", CheckStatus::Ok) => format!("✓ configuration {detail}"),
         ("configuration", _) => format!("✗ configuration {detail}"),
-        ("durable storage", _) => format!("✓ durable storage: {}", home.display()),
+        ("durable storage", _) => format!(
+            "✓ durable storage: {}",
+            ui::safe(&home.display().to_string())
+        ),
         ("profile", _) => format!("✓ profile: {detail}"),
-        ("endpoint", _) => format!("  endpoint: {endpoint}"),
+        ("endpoint", _) => format!("  endpoint: {}", ui::safe(endpoint)),
         ("workspace notice", _) => format!("! {detail}"),
         ("extensions", CheckStatus::Fail) => format!("! extensions {detail}"),
         ("extensions", _) => format!(
@@ -480,5 +483,26 @@ mod tests {
         };
         let shown = credential_source(&named);
         assert!(!shown.contains("SECRET"), "{shown}");
+    }
+
+    #[test]
+    fn doctor_sanitizes_home_and_endpoint_escape_sequences() {
+        let dirty_home = Path::new("/tmp/builder-\u{1b}[31mred\u{1b}[0m");
+        let dirty_endpoint = "https://host.example/v1\u{1b}]0;pwned\u{7}";
+        let storage_check = Check {
+            name: "durable storage".into(),
+            status: CheckStatus::Ok,
+            detail: "available".into(),
+        };
+        let endpoint_check = Check {
+            name: "endpoint".into(),
+            status: CheckStatus::Ok,
+            detail: "configured".into(),
+        };
+        let storage_line = terminal_line(&storage_check, dirty_home, dirty_endpoint, None).unwrap();
+        let endpoint_line =
+            terminal_line(&endpoint_check, dirty_home, dirty_endpoint, None).unwrap();
+        assert!(!storage_line.contains('\u{1b}'), "{storage_line:?}");
+        assert!(!endpoint_line.contains('\u{1b}'), "{endpoint_line:?}");
     }
 }

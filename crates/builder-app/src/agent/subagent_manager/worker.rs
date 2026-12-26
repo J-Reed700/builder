@@ -89,7 +89,17 @@ pub(super) fn run_spawned_worker<S: Repositories>(
             None,
         );
 
-        let context_window = child.effective_context().await;
+        let context_window = tokio::select! {
+            window = child.effective_context() => (!*ctx.cancel_rx.borrow()).then_some(window),
+            () = wait_cancelled(&mut ctx.cancel_rx) => None,
+        };
+        let Some(context_window) = context_window else {
+            if let Some(wt) = worktree.as_mut() {
+                let _ = wt.cleanup();
+            }
+            guard.stop(child_store, None);
+            return;
+        };
         manager.update_entry(ctx.session_id, |entry| {
             entry.snapshot.context_window = Some(context_window);
         });
@@ -148,11 +158,23 @@ pub(super) fn run_spawned_worker<S: Repositories>(
         // asked for its report instead.
         let ended = outcome
             .map(|()| final_answer(&child_store.messages(ctx.session_id).unwrap_or_default()));
-        let written =
-            conclude_child_run(&child, child_store, ended, &mut forward, &mut allowance).await;
+        let written = {
+            let mut cancel_watch = ctx.cancel_rx.clone();
+            tokio::select! {
+                res = conclude_child_run(&child, child_store, ended, &mut forward, &mut allowance) => Some(res),
+                () = wait_cancelled(&mut cancel_watch) => None,
+            }
+        };
         drop(forward);
 
         let metrics = metrics_of(&progress, context_window);
+        let Some(written) = written.filter(|_| !*ctx.cancel_rx.borrow()) else {
+            if let Some(wt) = worktree.as_mut() {
+                let _ = wt.cleanup();
+            }
+            guard.stop(child_store, Some(metrics));
+            return;
+        };
         finish_spawned_run(
             child_store,
             guard,
@@ -205,6 +227,13 @@ async fn finish_spawned_run<S: Repositories>(
     written: Result<String>,
     metrics: WorkerMetrics,
 ) {
+    if *ctx.cancel_rx.borrow() {
+        if let Some(wt) = worktree {
+            let _ = wt.cleanup();
+        }
+        guard.stop(child_store, Some(metrics));
+        return;
+    }
     let calls = metrics.actions;
     let finalized = match worktree {
         None => finalize_readonly_outcome(
@@ -323,7 +352,14 @@ pub(super) fn run_followup_worker<S: Repositories>(
             ApprovalMode::ReadOnly,
             None,
         );
-        let context_window = child.effective_context().await;
+        let context_window = tokio::select! {
+            window = child.effective_context() => (!*ctx.cancel_rx.borrow()).then_some(window),
+            () = wait_cancelled(&mut ctx.cancel_rx) => None,
+        };
+        let Some(context_window) = context_window else {
+            guard.stop(child_store, None);
+            return;
+        };
         let mut allowance = OutputAllowance::new(child.profile.max_output_tokens);
         let mut progress = Progress::new();
         let mut forward = make_progress_forwarder(manager, ctx.child_session, &mut progress);
@@ -346,30 +382,46 @@ pub(super) fn run_followup_worker<S: Repositories>(
                 Some("Stopped by user".to_owned()),
                 format!("Subagent stopped by user · {}", ctx.description),
             ),
+            Some(_) if *ctx.cancel_rx.borrow() => (
+                SubagentStatus::Stopped,
+                None,
+                Some("Stopped by user".to_owned()),
+                format!("Subagent stopped by user · {}", ctx.description),
+            ),
             Some(Ok(())) => {
                 let answer = match final_answer(
                     &child_store.messages(ctx.child_session).unwrap_or_default(),
                 ) {
-                    Some(text) => Ok(text),
+                    Some(text) => (!*ctx.cancel_rx.borrow()).then_some(Ok(text)),
                     None => {
-                        child
-                            .report(child_store, &mut forward, &mut allowance)
-                            .await
+                        let mut cancel_watch = ctx.cancel_rx.clone();
+                        tokio::select! {
+                            res = child.report(child_store, &mut forward, &mut allowance) => {
+                                (!*ctx.cancel_rx.borrow()).then_some(res)
+                            }
+                            () = wait_cancelled(&mut cancel_watch) => None,
+                        }
                     }
                 };
                 match answer {
-                    Ok(answer) => (
+                    None => (
+                        SubagentStatus::Stopped,
+                        None,
+                        Some("Stopped by user".to_owned()),
+                        format!("Subagent stopped by user · {}", ctx.description),
+                    ),
+                    Some(Ok(answer)) => (
                         SubagentStatus::Completed,
                         Some(excerpt(&answer)),
                         None,
                         format!(
                             "Subagent follow-up · {} · session {}\n\n{}",
                             ctx.description,
-                            &ctx.child_session[..8.min(ctx.child_session.len())],
+                            crate::short_id(ctx.child_session),
                             clip(answer.trim(), MAX_REPORT_BYTES)
                         ),
                     ),
-                    Err(err) => followup_failure(err),
+                    Some(Err(err)) => followup_failure(err),
                 }
             }
             Some(Err(err)) => followup_failure(err),

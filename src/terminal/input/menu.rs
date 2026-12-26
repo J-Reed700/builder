@@ -44,7 +44,12 @@ impl Drop for Screen {
         if DEPTH.fetch_sub(1, Ordering::SeqCst) != 1 {
             return;
         }
-        let _ = execute!(io::stdout(), cursor::Show, LeaveAlternateScreen);
+        let _ = execute!(
+            io::stdout(),
+            terminal::EndSynchronizedUpdate,
+            cursor::Show,
+            LeaveAlternateScreen
+        );
         let _ = terminal::disable_raw_mode();
     }
 }

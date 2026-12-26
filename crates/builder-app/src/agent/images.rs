@@ -34,7 +34,7 @@ impl<P> Agent<P> {
         self.image_refusals
             .refused
             .lock()
-            .expect("image refusal set poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .contains(&self.image_key())
     }
 
@@ -43,7 +43,7 @@ impl<P> Agent<P> {
         self.image_refusals
             .refused
             .lock()
-            .expect("image refusal set poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .insert(self.image_key())
     }
 

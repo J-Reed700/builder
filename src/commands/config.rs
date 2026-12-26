@@ -299,7 +299,7 @@ pub(crate) fn run(
                 println!(
                     "Profile: {}\n{}",
                     ui::safe(&name),
-                    toml::to_string_pretty(&effective)?
+                    ui::safe(&toml::to_string_pretty(&effective)?)
                 );
                 let mut available = effective.clone();
                 available.enabled &= profile.tools;
@@ -356,7 +356,7 @@ pub(crate) fn run(
             println!("{}", config_home.join("config.toml").display());
         }
         ConfigCommand::Show { effective: false } => {
-            println!("{}", toml::to_string_pretty(&config.redacted())?)
+            println!("{}", ui::safe(&toml::to_string_pretty(&config.redacted())?))
         }
         ConfigCommand::Show { effective: true } => {
             let gate = Gate::read(&cli.workspace, &config.trusted_workspaces)?;
@@ -646,7 +646,59 @@ pub(crate) fn connect_report(preset: &config::ProviderPreset, name: &str) -> Str
     report
 }
 
-/// Reads one line from stdin without echo when it is a terminal; piped input
+/// RAII guard that restores terminal raw mode on every exit path, including
+/// `Ctrl+C`, I/O errors, or panics, so local echo is never leaked off.
+struct RawModeGuard;
+
+impl RawModeGuard {
+    fn enter() -> Result<Self> {
+        crossterm::terminal::enable_raw_mode()?;
+        Ok(Self)
+    }
+}
+
+impl Drop for RawModeGuard {
+    fn drop(&mut self) {
+        let _ = crossterm::terminal::disable_raw_mode();
+    }
+}
+
+/// Apply one terminal event while reading a hidden secret line.
+fn apply_secret_event(
+    line: &mut String,
+    event: crossterm::event::Event,
+) -> Result<std::ops::ControlFlow<()>> {
+    use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+    use std::ops::ControlFlow;
+
+    match event {
+        Event::Key(key) if key.kind != KeyEventKind::Release => {
+            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+            let alt = key.modifiers.contains(KeyModifiers::ALT);
+            match key.code {
+                KeyCode::Enter => return Ok(ControlFlow::Break(())),
+                KeyCode::Char('c' | 'C') if ctrl && !alt => anyhow::bail!("Cancelled"),
+                KeyCode::Char('d' | 'D') if ctrl && !alt => return Ok(ControlFlow::Break(())),
+                KeyCode::Char('u' | 'U') if ctrl && !alt => line.clear(),
+                KeyCode::Backspace => {
+                    line.pop();
+                }
+                KeyCode::Char(c) if !ctrl || alt => {
+                    line.push(c);
+                }
+                _ => {}
+            }
+        }
+        Event::Paste(text) => {
+            line.push_str(text.trim_end_matches(['\r', '\n']));
+        }
+        _ => {}
+    }
+    Ok(ControlFlow::Continue(()))
+}
+
+/// Reads one line from stdin without echo when it is a terminal (on all
+/// platforms, using raw key reading with an RAII restore guard); piped input
 /// (`pbpaste | builder config token`) is read as-is.
 fn read_secret(prompt: &str) -> Result<String> {
     use std::io::{BufRead, IsTerminal, Write};
@@ -655,11 +707,15 @@ fn read_secret(prompt: &str) -> Result<String> {
     if stdin.is_terminal() {
         eprint!("{prompt}");
         std::io::stderr().flush()?;
-        let restore = disable_echo();
-        let result = stdin.lock().read_line(&mut line);
-        if restore {
-            enable_echo();
-        }
+        let result = (|| -> Result<()> {
+            let _guard = RawModeGuard::enter()?;
+            loop {
+                let event = crossterm::event::read()?;
+                if apply_secret_event(&mut line, event)?.is_break() {
+                    return Ok(());
+                }
+            }
+        })();
         eprintln!();
         result?;
     } else {
@@ -667,27 +723,6 @@ fn read_secret(prompt: &str) -> Result<String> {
     }
     Ok(line.trim().to_owned())
 }
-#[cfg(unix)]
-fn disable_echo() -> bool {
-    std::process::Command::new("stty")
-        .arg("-echo")
-        .stdin(std::process::Stdio::inherit())
-        .status()
-        .is_ok_and(|s| s.success())
-}
-#[cfg(unix)]
-fn enable_echo() {
-    let _ = std::process::Command::new("stty")
-        .arg("echo")
-        .stdin(std::process::Stdio::inherit())
-        .status();
-}
-#[cfg(not(unix))]
-fn disable_echo() -> bool {
-    false
-}
-#[cfg(not(unix))]
-fn enable_echo() {}
 
 #[cfg(test)]
 mod tests {
@@ -798,6 +833,83 @@ mod tests {
         assert_eq!(
             Config::load(home.path()).unwrap().profiles["local"].model,
             "qwen4-35b"
+        );
+    }
+
+    #[test]
+    fn hidden_secret_input_handles_typing_backspace_release_and_ctrl_c() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+        let mut buf = String::new();
+        let press = |code, modifiers| Event::Key(KeyEvent::new(code, modifiers));
+
+        assert!(
+            apply_secret_event(&mut buf, press(KeyCode::Char('s'), KeyModifiers::NONE))
+                .unwrap()
+                .is_continue()
+        );
+        // Release events (emitted on Windows) must be ignored.
+        let mut release = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE);
+        release.kind = KeyEventKind::Release;
+        assert!(
+            apply_secret_event(&mut buf, Event::Key(release))
+                .unwrap()
+                .is_continue()
+        );
+        assert!(
+            apply_secret_event(&mut buf, press(KeyCode::Char('x'), KeyModifiers::NONE))
+                .unwrap()
+                .is_continue()
+        );
+        assert!(
+            apply_secret_event(&mut buf, press(KeyCode::Backspace, KeyModifiers::NONE))
+                .unwrap()
+                .is_continue()
+        );
+        assert!(
+            apply_secret_event(&mut buf, Event::Paste("k-123\n".into()))
+                .unwrap()
+                .is_continue()
+        );
+        assert!(
+            apply_secret_event(&mut buf, press(KeyCode::Enter, KeyModifiers::NONE))
+                .unwrap()
+                .is_break()
+        );
+        assert_eq!(buf, "sk-123");
+
+        // Windows AltGr (CONTROL | ALT) characters like '@' and '\\' must be kept.
+        let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        assert!(
+            apply_secret_event(&mut buf, press(KeyCode::Char('@'), altgr))
+                .unwrap()
+                .is_continue()
+        );
+        assert!(
+            apply_secret_event(&mut buf, press(KeyCode::Char('\\'), altgr))
+                .unwrap()
+                .is_continue()
+        );
+        assert_eq!(buf, "sk-123@\\");
+
+        // Caps Lock Ctrl+U clears the buffer; Caps Lock Ctrl+D ends input.
+        assert!(
+            apply_secret_event(&mut buf, press(KeyCode::Char('U'), KeyModifiers::CONTROL))
+                .unwrap()
+                .is_continue()
+        );
+        assert!(buf.is_empty());
+        assert!(
+            apply_secret_event(&mut buf, press(KeyCode::Char('D'), KeyModifiers::CONTROL))
+                .unwrap()
+                .is_break()
+        );
+
+        // Ctrl+C (with or without Caps Lock) cancels with an error.
+        assert!(
+            apply_secret_event(&mut buf, press(KeyCode::Char('c'), KeyModifiers::CONTROL)).is_err()
+        );
+        assert!(
+            apply_secret_event(&mut buf, press(KeyCode::Char('C'), KeyModifiers::CONTROL)).is_err()
         );
     }
 }

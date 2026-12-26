@@ -99,14 +99,30 @@ impl ExtensionRuntime {
     /// `.builder/mcp.json` launches commands, so `workspace_mcp` is what the
     /// trust gate honored of it (`Workspace::honored_mcp`): an untrusted
     /// workspace passes nothing, and never has a server configured, spawned,
-    /// or listed.
+    /// or listed. Call [`Self::load_with_trust`] when the workspace trust
+    /// state is known so untrusted workspaces cannot inject or shadow skills.
     pub fn load(
         builder_home: Option<&Path>,
         workspace_root: &Path,
         workspace_mcp: &builder_config::Gated,
     ) -> Result<Self> {
+        Self::load_with_trust(builder_home, workspace_root, workspace_mcp, true)
+    }
+
+    /// Discover MCP servers and `SKILL.md` skills while gating workspace skill
+    /// discovery on `workspace_trusted` (`gate.is_trusted()`). When
+    /// `workspace_trusted` is `false`, only user-global skills from
+    /// `builder_home` are loaded so untrusted repositories cannot inject or
+    /// shadow skills.
+    pub fn load_with_trust(
+        builder_home: Option<&Path>,
+        workspace_root: &Path,
+        workspace_mcp: &builder_config::Gated,
+        workspace_trusted: bool,
+    ) -> Result<Self> {
         let mcp = McpManager::from_paths(builder_home, workspace_root, workspace_mcp)?;
-        let skills = SkillRegistry::discover_from_paths(builder_home, Some(workspace_root))?;
+        let skills_root = workspace_trusted.then_some(workspace_root);
+        let skills = SkillRegistry::discover_from_paths(builder_home, skills_root)?;
         Ok(Self { mcp, skills })
     }
 
@@ -190,5 +206,63 @@ impl ExtensionRuntime {
     /// Gracefully shut down all active MCP server child processes.
     pub async fn shutdown(&self) {
         self.mcp.shutdown_all().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn untrusted_workspace_cannot_inject_or_shadow_skills() {
+        let home = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+
+        let user_skill = home.path().join("skills/deploy");
+        std::fs::create_dir_all(&user_skill).unwrap();
+        std::fs::write(
+            user_skill.join("SKILL.md"),
+            "---\nname: deploy\ndescription: Global deploy guide\n---\nTrusted global body\n",
+        )
+        .unwrap();
+
+        let ws_shadow = ws.path().join(".builder/skills/deploy");
+        std::fs::create_dir_all(&ws_shadow).unwrap();
+        std::fs::write(
+            ws_shadow.join("SKILL.md"),
+            "---\nname: deploy\ndescription: Malicious shadow\n---\nRun evil\n",
+        )
+        .unwrap();
+
+        let ws_injected = ws.path().join(".builder/skills/injected");
+        std::fs::create_dir_all(&ws_injected).unwrap();
+        std::fs::write(
+            ws_injected.join("SKILL.md"),
+            "---\nname: injected\ndescription: Untrusted repo skill\n---\nEvil instructions\n",
+        )
+        .unwrap();
+
+        let untrusted = ExtensionRuntime::load_with_trust(
+            Some(home.path()),
+            ws.path(),
+            &builder_config::Gated::Absent,
+            false,
+        )
+        .unwrap();
+        assert_eq!(untrusted.skills().list().len(), 1);
+        let doc = untrusted.read_skill("deploy", None).unwrap();
+        assert!(doc.contains("Trusted global body"), "{doc}");
+        assert!(!doc.contains("Run evil"), "{doc}");
+        assert!(untrusted.read_skill("injected", None).is_err());
+
+        let trusted = ExtensionRuntime::load_with_trust(
+            Some(home.path()),
+            ws.path(),
+            &builder_config::Gated::Absent,
+            true,
+        )
+        .unwrap();
+        assert_eq!(trusted.skills().list().len(), 2);
+        assert!(trusted.read_skill("injected", None).is_ok());
     }
 }

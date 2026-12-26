@@ -69,7 +69,7 @@ pub fn format_completion_prompt(completions: &[SubagentCompletion]) -> String {
         out.push_str(&format!(
             "[Background subagent {status}: {} · session {} · {} actions · {} tokens · {}s]\n\n{}",
             item.description,
-            &item.session_id[..8.min(item.session_id.len())],
+            crate::short_id(&item.session_id),
             item.actions,
             item.total_tokens,
             secs,

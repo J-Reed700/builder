@@ -441,6 +441,20 @@ fn assert_gated(relative: &str) {
     );
 }
 
+/// Where a workspace keeps skills. A skill is instructions for the model, not
+/// something Builder runs, so it is no gated file and a pin does not cover its
+/// text; but the model follows it, so only a trusted workspace's skills load.
+pub const SKILL_DIRS: [&str; 2] = [".agents/skills", ".builder/skills"];
+
+/// Whether `dir` has a directory with a `SKILL.md` in it.
+fn holds_a_skill(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|entry| entry.path().join("SKILL.md").is_file())
+    })
+}
+
 /// The gated files of one workspace, read once, and what the user's config
 /// says about them. See the module doc.
 #[derive(Debug, Clone)]
@@ -448,6 +462,8 @@ pub struct Gate {
     root: PathBuf,
     /// In [`gated_files`] order; empty for [`Self::unread`].
     files: Vec<(&'static str, Gated)>,
+    /// The [`SKILL_DIRS`] that hold a skill.
+    skill_dirs: Vec<&'static str>,
     fingerprint: String,
     /// A digest per gated file that is there, as a pin records them.
     digests: BTreeMap<String, String>,
@@ -470,9 +486,14 @@ impl Gate {
             .collect();
         let fingerprint = fingerprint_of(&files);
         let digests = digests_of(&files);
+        let skill_dirs = SKILL_DIRS
+            .into_iter()
+            .filter(|dir| holds_a_skill(&root.join(dir)))
+            .collect();
         let mut gate = Self {
             root,
             files,
+            skill_dirs,
             fingerprint,
             digests,
             state: TrustState::Untrusted,
@@ -492,6 +513,7 @@ impl Gate {
         Ok(Self {
             root,
             files: Vec::new(),
+            skill_dirs: Vec::new(),
             fingerprint: String::new(),
             digests: BTreeMap::new(),
             state: TrustState::Untrusted,
@@ -616,12 +638,18 @@ impl Gate {
             .collect()
     }
 
-    /// One-line notice naming the gated files of a workspace that is not
-    /// trusted that are being ignored, and how to trust it; `None` when there
-    /// are none.
+    /// The [`SKILL_DIRS`] that hold a skill, whether or not they are trusted.
+    pub fn skill_dirs(&self) -> &[&'static str] {
+        &self.skill_dirs
+    }
+
+    /// One-line notice naming what is being ignored in a workspace that is not
+    /// trusted, its gated files and its skills, and how to trust it; `None`
+    /// when it has neither.
     pub fn notice(&self) -> Option<String> {
-        let present = self.present();
-        (!present.is_empty() && !self.is_trusted()).then(|| {
+        let mut ignored = self.present();
+        ignored.extend(&self.skill_dirs);
+        (!ignored.is_empty() && !self.is_trusted()).then(|| {
             let why = if self.state == TrustState::Changed {
                 "changed since you trusted it"
             } else {
@@ -634,7 +662,7 @@ impl Gate {
             };
             format!(
                 "Ignoring {} in this {why} workspace; {command} to honor it.",
-                present.join(" and "),
+                ignored.join(" and "),
             )
         })
     }
@@ -1427,6 +1455,30 @@ mod tests {
         );
         let by_path = [TrustedWorkspace::Path(root.clone())];
         assert_eq!(gate(&root, &by_path).notice(), None);
+    }
+
+    #[test]
+    fn the_notice_names_ignored_skills_even_without_a_gated_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        // A skills directory with nothing to load is not worth a notice.
+        std::fs::create_dir_all(root.join(".agents/skills/empty")).unwrap();
+        assert_eq!(gate(&root, &[]).notice(), None);
+
+        let skill = root.join(".builder/skills/deploy");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "---\nname: deploy\n---\n").unwrap();
+        let untrusted = gate(&root, &[]);
+        assert_eq!(untrusted.skill_dirs(), [".builder/skills"]);
+        let notice = untrusted.notice().unwrap();
+        assert!(
+            notice.contains("Ignoring .builder/skills in this untrusted workspace")
+                && notice.contains("builder trust")
+                && !notice.contains(".agents"),
+            "{notice}"
+        );
+        // The pin covers the gated files only, so it holds with a skill there.
+        assert_eq!(gate(&root, &[untrusted.pin()]).notice(), None);
     }
 
     #[test]

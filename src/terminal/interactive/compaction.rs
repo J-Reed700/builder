@@ -102,6 +102,17 @@ impl CompactionTask {
     }
 }
 
+impl Drop for CompactionTask {
+    fn drop(&mut self) {
+        self.cancel();
+        if self.finished()
+            && let Some(worker) = self.worker.take()
+        {
+            let _ = worker.join();
+        }
+    }
+}
+
 /// Compact `agent`'s session on a worker thread. A `plain` prompt cannot be
 /// redrawn, so there the worker prints its finished lines itself.
 pub(super) fn start_compaction(
@@ -181,6 +192,7 @@ pub(super) fn start_compaction(
                         )),
                     }
                 });
+                runtime.shutdown_background();
                 if result.is_err() {
                     let _ = store.interrupt_attempts(&session_for_interrupt);
                 }
@@ -416,6 +428,31 @@ mod tests {
         );
         let mut empty = None;
         assert!(wait_for_compaction(&mut empty, false).await.is_err());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn dropping_an_active_compaction_task_cancels_promptly_and_worker_exits() {
+        let (url, server) = summary_server(Duration::from_secs(30)).await;
+        let home = tempfile::tempdir().unwrap();
+        let agent = agent(home.path(), &url, 6);
+        let task = start_compaction(&agent, home.path(), &Config::default(), false).unwrap();
+        let state = std::sync::Arc::clone(&task.state);
+        assert!(!task.finished());
+        let drop_start = std::time::Instant::now();
+        drop(task);
+        assert!(
+            drop_start.elapsed() < Duration::from_secs(1),
+            "Drop must signal cancellation without blocking synchronously"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while state.result.lock().unwrap().is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "cancelled compaction worker must exit promptly instead of waiting 30s"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         server.abort();
     }
 

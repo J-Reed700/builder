@@ -56,6 +56,6 @@ pub(crate) async fn run_once(
     if let Some(message) = store.messages(&agent.session)?.last() {
         println!("{}", ui::safe(message.content.as_deref().unwrap_or("")));
     }
-    eprintln!("Session saved: {}", &agent.session[..8]);
+    eprintln!("Session saved: {}", ui::short_id(&agent.session));
     Ok(())
 }

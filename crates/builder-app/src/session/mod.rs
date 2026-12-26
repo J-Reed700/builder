@@ -524,4 +524,113 @@ mod tests {
         assert!(saved.plan_mode, "/plan outlives the conversation");
         assert!(saved.workflow.is_none());
     }
+
+    #[tokio::test]
+    async fn apply_pipeline_while_agent_is_elsewhere_updates_home_without_splicing_foreign_model() {
+        use builder_core::domain::session::SessionRepository;
+        let home = tempfile::tempdir().unwrap();
+        let ws_dir = tempfile::tempdir().unwrap();
+        let mut store = builder_store::Store::open(home.path()).unwrap();
+        let id = store
+            .create("pipe", "local", ws_dir.path(), "system")
+            .unwrap();
+
+        let local = Profile {
+            base_url: "http://127.0.0.1:8080/v1".into(),
+            model: "local-model".into(),
+            routing: builder_config::RoleRouting {
+                reviewer: Some(builder_config::RoleTarget::parse("cloud/cloud-reviewer").unwrap()),
+                ..Default::default()
+            },
+            ..Profile::default()
+        };
+        let cloud = Profile {
+            base_url: "https://cloud.example/v1".into(),
+            model: "cloud-reviewer".into(),
+            ..Profile::default()
+        };
+        let mut config = Config::default();
+        config.profiles.insert("local".into(), local.clone());
+        config.profiles.insert("cloud".into(), cloud.clone());
+
+        let mut session = session_on(config, ProfileOverrides::default());
+        // Simulate routing moving the agent onto the foreign `cloud` profile.
+        let proposal = session.router.propose_escalation(None).unwrap();
+        session.router.commit(proposal).unwrap();
+        assert_eq!(session.router.active_profile_name(), "cloud");
+        assert_eq!(session.router.active_model(), "cloud-reviewer");
+
+        let mut agent = Agent::new(
+            builder_provider::Endpoint::new(cloud.clone()).unwrap(),
+            cloud.clone(),
+            builder_tools::Workspace::unenforced(ws_dir.path()).unwrap(),
+            id,
+            ApprovalMode::ReadOnly,
+            None,
+        );
+
+        let mut updated = local.pipeline.clone();
+        updated.planning = false;
+        session
+            .apply_pipeline(updated, &mut agent, &mut store)
+            .await
+            .unwrap();
+
+        // The foreign agent stays untouched on `cloud/cloud-reviewer`, and the
+        // session's home profile keeps `local-model` (never spliced with
+        // `cloud-reviewer`).
+        assert_eq!(agent.profile.base_url, cloud.base_url);
+        assert_eq!(agent.profile.model, "cloud-reviewer");
+        assert_eq!(session.session_model(), "local-model");
+        assert!(!session.home_profile().unwrap().pipeline.planning);
+    }
+
+    #[tokio::test]
+    async fn return_agent_does_not_reapply_cli_flags_over_session_overrides() {
+        let ws_dir = tempfile::tempdir().unwrap();
+        let local = Profile {
+            base_url: "http://127.0.0.1:8080/v1".into(),
+            model: "base-model".into(),
+            stream: true,
+            ..Profile::default()
+        };
+        let mut config = Config::default();
+        config.profiles.insert("local".into(), local.clone());
+        let stack = Stack::open(&config, &[], Some("local")).unwrap();
+
+        // Start with CLI flag `--set stream=false`, then user overrides it back
+        // with `/set stream=true` so `overrides` reflects the user's latest edit.
+        let mut cli_flags = ProfileOverrides::default();
+        cli_flags.parse_and_apply("stream=false").unwrap();
+        let typed = TypedFlags::for_stack(cli_flags, &stack);
+
+        let mut overrides = ProfileOverrides::default();
+        overrides.parse_and_apply("stream=true").unwrap();
+        let running = overrides.apply_to(stack.base()).unwrap();
+        assert!(running.stream);
+
+        let mut session = Session::new(
+            PathBuf::new(),
+            PathBuf::new(),
+            config,
+            stack,
+            typed,
+            overrides,
+            &running,
+        );
+        let mut agent = Agent::new(
+            builder_provider::Endpoint::new(local.clone()).unwrap(),
+            local,
+            builder_tools::Workspace::unenforced(ws_dir.path()).unwrap(),
+            "s1".into(),
+            ApprovalMode::ReadOnly,
+            None,
+        );
+
+        session.return_agent(&mut agent).await;
+        assert!(
+            agent.profile.stream,
+            "return_agent must preserve /set overrides instead of re-applying CLI flags"
+        );
+    }
 }

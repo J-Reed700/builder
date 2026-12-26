@@ -127,7 +127,11 @@ async fn run_single_review(
     maintenance::stop(idle_work).await;
     eprintln!(
         "{}",
-        style(format!("Preparing a review of {target}…")).dim()
+        style(format!(
+            "Preparing a review of {}…",
+            ui::safe(&target.to_string())
+        ))
+        .dim()
     );
     let root = agent.workspace.root().to_path_buf();
     let gathered = tokio::task::spawn_blocking(move || intake::prepare(&root, &target)).await??;
@@ -462,14 +466,15 @@ fn prepare_brief(gathered: &intake::Intake, workspace_root: &Path) -> Result<(Br
         "{}",
         style(format!(
             "Reviewing {} with {} checklist items ({} built in, {} from {}, {} from the diff){}.",
-            gathered.label,
+            ui::safe(&gathered.label),
             items.len(),
             counts(review::Source::Builtin),
             counts(review::Source::Project),
             checklist::PROJECT_FILE,
             counts(review::Source::Diff),
             match &gathered.worktree {
-                Some(worktree) => format!(" in {}", worktree.path().display()),
+                Some(worktree) =>
+                    format!(" in {}", ui::safe(&worktree.path().display().to_string())),
                 None => String::new(),
             }
         ))

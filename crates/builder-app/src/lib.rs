@@ -15,3 +15,9 @@ pub mod review;
 pub mod scheduling;
 pub mod session;
 pub mod structured;
+
+/// Return up to the first 8 Unicode scalar values of an identifier without
+/// ever panicking on short strings or multi-byte UTF-8 boundaries.
+pub fn short_id(id: &str) -> &str {
+    id.char_indices().nth(8).map_or(id, |(idx, _)| &id[..idx])
+}

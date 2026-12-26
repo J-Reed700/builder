@@ -380,6 +380,36 @@ fn denied_execution_guard_survives_unrelated_change_until_new_instruction() {
 }
 
 #[test]
+fn a_denied_read_is_refused_once_it_repeats() {
+    let read = |id: &str, path: &str| ToolCall {
+        id: id.into(),
+        kind: "function".into(),
+        function: Function {
+            name: "read_file".into(),
+            arguments: serde_json::json!({ "path": path }).to_string(),
+        },
+    };
+    let mut history = vec![Message::text(Role::User, "work")];
+    let mut outcomes = std::collections::HashMap::new();
+    for id in ["first", "second", "third"] {
+        let state = tool_guard_state(&history, &outcomes);
+        assert!(tool_guard_violation([&read(id, "notes.md")], &state, 3).is_none());
+        let mut assistant = Message::text(Role::Assistant, "");
+        assistant.tool_calls.push(read(id, "notes.md"));
+        history.push(assistant);
+        history.push(Message::tool(id, "DENIED: refused by the config".into()));
+        outcomes.insert(id.into(), ToolOutcome::Denied);
+    }
+    let state = tool_guard_state(&history, &outcomes);
+    assert!(matches!(
+        tool_guard_violation([&read("fourth", "notes.md")], &state, 3),
+        Some(ToolGuardViolation::Repeated { prior_count: 3, .. })
+    ));
+    // Only that request repeats: another path is the model trying something else.
+    assert!(tool_guard_violation([&read("other", "README.md")], &state, 3).is_none());
+}
+
+#[test]
 fn uncertain_internal_memory_mutations_cannot_replay_under_new_ids() {
     let call = |id: &str| ToolCall {
         id: id.into(),

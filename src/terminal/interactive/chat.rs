@@ -165,6 +165,7 @@ impl<'a> Chat<'a> {
 
     /// Stop what runs in the background, and save where the session stands.
     pub(super) async fn close(mut self) {
+        self.cancel_compaction().await;
         self.subagents.stop_all();
         self.subagents
             .wait_until_idle(std::time::Duration::from_secs(5))
@@ -176,7 +177,7 @@ impl<'a> Chat<'a> {
         eprintln!(
             "\n  {} builder resume {}\n",
             style("Saved. Continue with").dim(),
-            &self.agent.session[..8]
+            ui::short_id(&self.agent.session)
         );
     }
 
@@ -330,12 +331,16 @@ impl<'a> Chat<'a> {
                     .await,
             ),
             "/cost" => reported(cost::print_cost_panel(self.agent, self.store)),
-            "/history" => self.history(false)?,
-            "/history archived" => self.history(true)?,
-            "/todo" => match self.store.todos(&self.agent.session)? {
-                Some(list) => ui::print_todos(&list),
-                None => println!("No todo list yet."),
-            },
+            "/history" => reported(self.history(false)),
+            "/history archived" => reported(self.history(true)),
+            "/todo" => reported(
+                self.store
+                    .todos(&self.agent.session)
+                    .map(|todos| match todos {
+                        Some(list) => ui::print_todos(&list),
+                        None => println!("No todo list yet."),
+                    }),
+            ),
             "/cancel" => self.cancel().await,
             "/compact" => self.compact().await,
             "/clear" => self.clear().await,
@@ -711,6 +716,7 @@ impl<'a> Chat<'a> {
         };
         // The new conversation's model has seen no file.
         self.agent.workspace.restore_observed(Default::default());
+        self.agent.clear_mask_watermark();
         if !self.plain {
             use crossterm::{
                 cursor, execute,

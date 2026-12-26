@@ -361,7 +361,9 @@ impl Renderer {
                 eprintln!(
                     "\n  {}",
                     theme::accent(&format!(
-                        "⇄ routing [{phase}] → {profile} · {model} ({swap_note}; {reason})"
+                        "⇄ routing [{phase}] → {} · {} ({swap_note}; {reason})",
+                        safe(&profile),
+                        safe(&model)
                     ))
                 );
             }

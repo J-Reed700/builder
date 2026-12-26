@@ -93,17 +93,17 @@ impl Screen {
             let mut lines = vec![format!(
                 "{} {}",
                 theme::accent("›"),
-                clip(text, content_width)
+                clip(&safe(text), content_width)
             )];
             if height >= 3 {
                 lines.push(theme::muted(&clip(
-                    hint,
+                    &safe(hint),
                     self.width.saturating_sub(1) as usize,
                 )));
             }
             if height >= 4 {
                 lines.push(theme::muted(&clip(
-                    status,
+                    &safe(status),
                     self.width.saturating_sub(1) as usize,
                 )));
             }

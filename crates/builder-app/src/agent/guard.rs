@@ -380,9 +380,13 @@ pub(super) fn tool_guard_state(
                 .content
                 .as_deref()
                 .is_some_and(|text| text.starts_with(super::REFUSAL_PREFIX));
+        // A denied call that changes nothing is not blocked outright, since the
+        // rule may allow it with other arguments, but the same request again is
+        // a repeat like any other.
+        let denied_read = !call.blockable && outcome == ToolOutcome::Denied;
         if outcome == ToolOutcome::Changed {
             state.repetitions.clear();
-        } else if !refused && (call.shell || outcome == ToolOutcome::Failed) {
+        } else if !refused && (call.shell || denied_read || outcome == ToolOutcome::Failed) {
             let repetition =
                 state
                     .repetitions

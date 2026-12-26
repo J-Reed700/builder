@@ -260,9 +260,7 @@ impl<P: Provider> Agent<P> {
             "Compaction would change turn state; history is intact"
         );
         store.checkpoint(&self.session, &original, &context)?;
-        if let Ok(mut watermark) = self.mask_watermark.lock() {
-            watermark.clear();
-        }
+        self.clear_mask_watermark();
         emit(AgentEvent::Compacted {
             before: calibration.conversation(before),
             after: calibration.conversation(after),

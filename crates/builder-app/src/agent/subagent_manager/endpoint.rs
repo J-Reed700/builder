@@ -108,7 +108,7 @@ impl EndpointCoordinator {
             if *cancel_rx.borrow() {
                 return None;
             }
-            let notify = {
+            let notified = {
                 let mut pools = self.slots.lock().unwrap_or_else(|e| e.into_inner());
                 let pool = pools
                     .entry(endpoint_key.to_owned())
@@ -129,12 +129,15 @@ impl EndpointCoordinator {
                         endpoint_key: endpoint_key.to_owned(),
                     });
                 }
-                Arc::clone(&pool.notify)
+                // Register the waiter BEFORE dropping the mutex so a concurrent
+                // `notify_waiters()` cannot be lost between unlock and poll.
+                let mut notified = Box::pin(Arc::clone(&pool.notify).notified_owned());
+                notified.as_mut().enable();
+                notified
             };
-            let notified = notify.notified();
             tokio::select! {
-                _ = notified => {}
-                _ = wait_cancelled(cancel_rx) => return None,
+                () = notified => {}
+                () = wait_cancelled(cancel_rx) => return None,
             }
         }
     }
@@ -150,17 +153,23 @@ impl EndpointCoordinator {
             if *cancel_rx.borrow() {
                 return false;
             }
-            let notify = {
+            let notified = {
                 let models = self.models.lock().unwrap_or_else(|e| e.into_inner());
                 match models.get(endpoint_key) {
-                    Some(state) if state.switching_to.is_some() => Arc::clone(&state.switch_done),
+                    Some(state) if state.switching_to.is_some() => {
+                        // Register the waiter BEFORE dropping the mutex so a
+                        // concurrent `switch_done.notify_waiters()` is never lost.
+                        let mut notified =
+                            Box::pin(Arc::clone(&state.switch_done).notified_owned());
+                        notified.as_mut().enable();
+                        notified
+                    }
                     _ => return true,
                 }
             };
-            let notified = notify.notified();
             tokio::select! {
-                _ = notified => {}
-                _ = wait_cancelled(cancel_rx) => return false,
+                () = notified => {}
+                () = wait_cancelled(cancel_rx) => return false,
             }
         }
     }
@@ -406,6 +415,64 @@ async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
     while rx.changed().await.is_ok() {
         if *rx.borrow() {
             return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn acquire_slot_and_wait_for_switch_never_lose_wakeups() {
+        let coord = Arc::new(EndpointCoordinator::new());
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+        // Hammer acquire_slot across many contending tasks with budget=1.
+        let mut handles = Vec::new();
+        for _ in 0..32 {
+            let c = Arc::clone(&coord);
+            let mut rx = cancel_rx.clone();
+            handles.push(tokio::spawn(async move {
+                for _ in 0..10 {
+                    let permit = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        c.acquire_slot("ep://slot-test", 1, &mut rx),
+                    )
+                    .await
+                    .expect("acquire_slot must not deadlock on lost wakeup")
+                    .expect("not cancelled");
+                    tokio::task::yield_now().await;
+                    drop(permit);
+                }
+            }));
+        }
+        for handle in handles {
+            handle.await.unwrap();
+        }
+
+        // Hammer wait_for_inflight_switch against rapid try_begin_switch + commit.
+        for i in 0..40 {
+            let model = format!("m{i}");
+            let EndpointSwitchDecision::Proceed(permit) =
+                coord.try_begin_switch("ep://switch-test", &model, true, None)
+            else {
+                panic!("expected proceed");
+            };
+            let c = Arc::clone(&coord);
+            let mut rx = cancel_rx.clone();
+            let waiter = tokio::spawn(async move {
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    c.wait_for_inflight_switch("ep://switch-test", &mut rx),
+                )
+                .await
+                .expect("wait_for_inflight_switch must not deadlock on lost wakeup")
+            });
+            tokio::task::yield_now().await;
+            permit.commit(&model, true);
+            assert!(waiter.await.unwrap());
         }
     }
 }

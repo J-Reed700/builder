@@ -26,16 +26,26 @@ pub use guard::{
 pub use idle::{IdleExtraction, IdlePass};
 pub use tools::{definitions, is_memory};
 
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct ExtractionBackoff {
+    /// Highest session sequence number attempted in this runtime.
+    pub(super) attempted_through: i64,
+    /// Consecutive failed extraction attempts without a success.
+    pub(super) failures: u32,
+    /// Earliest instant the same sequence number may be retried after failure.
+    pub(super) next_retry: Option<std::time::Instant>,
+}
+
 pub struct MemoryRuntime {
     embeddings: EmbeddingRuntime,
-    extraction_attempt: Cell<i64>,
+    extraction_backoff: Cell<ExtractionBackoff>,
 }
 
 impl MemoryRuntime {
     pub fn lexical() -> Self {
         Self {
             embeddings: EmbeddingRuntime::lexical(),
-            extraction_attempt: Cell::new(0),
+            extraction_backoff: Cell::new(ExtractionBackoff::default()),
         }
     }
 
@@ -45,7 +55,7 @@ impl MemoryRuntime {
         }
         Ok(Some(Self {
             embeddings: EmbeddingRuntime::from_config(config)?,
-            extraction_attempt: Cell::new(0),
+            extraction_backoff: Cell::new(ExtractionBackoff::default()),
         }))
     }
 
@@ -59,7 +69,7 @@ impl MemoryRuntime {
     }
 
     pub fn reset_network(&self) {
-        self.extraction_attempt.set(0);
+        self.extraction_backoff.set(ExtractionBackoff::default());
         self.embeddings.reset();
     }
 }
