@@ -156,7 +156,25 @@ max_output_tokens = 1024
             terminal.expect("Ask Builder", after)
             terminal.send("/exit\r")
             terminal.expect("Saved. Continue with", mark)
-            print("PASS: Ctrl+C steering, completed tool context, discarded partial output, editable rewind, archived history, cancellation, paused resume, durable rewind draft")
+            terminal.close()
+            terminal = None
+
+            # One press is enough whenever it comes. The screen is redrawn
+            # every 16 ms, and a press that met a redraw used to be lost.
+            terminal = Terminal(binary, home, root)
+            terminal.expect("Ask Builder")
+            for press in range(40):
+                mark = len(terminal.output)
+                terminal.send("cancel this\r")
+                terminal.expect("unfinished visible only", mark)
+                time.sleep(press % 20 / 1000)
+                terminal.send(b"\x03")
+                after = terminal.expect("Paused. Send a follow-up", mark)
+                terminal.expect("Ask Builder", after)
+            mark = len(terminal.output)
+            terminal.send("/exit\r")
+            terminal.expect("Saved. Continue with", mark)
+            print("PASS: Ctrl+C steering, completed tool context, discarded partial output, editable rewind, archived history, cancellation, paused resume, durable rewind draft, every Ctrl+C counts")
         finally:
             if terminal is not None:
                 terminal.close()
