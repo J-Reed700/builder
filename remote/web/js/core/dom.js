@@ -37,3 +37,7 @@ export function card(title, tags, actions, text) {
   return node;
 }
 export function button(label, onclick, extra = '') { const b = el('button', extra, label); b.type = 'button'; b.onclick = onclick; return b; }
+export async function copyText(text, trigger, fallback, onFailure) {
+  try { await navigator.clipboard.writeText(text); trigger.textContent = 'Copied'; }
+  catch { onFailure?.(); error(fallback); }
+}

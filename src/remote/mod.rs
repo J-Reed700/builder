@@ -43,7 +43,7 @@ pub(crate) fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
-use tokio::sync::{Semaphore, oneshot, watch};
+use tokio::sync::{Notify, Semaphore, oneshot, watch};
 
 pub struct RemoteOptions {
     pub home: PathBuf,
@@ -324,6 +324,12 @@ struct Shared {
     subagent_approvals: Mutex<HashMap<String, subagents::SubagentApprovalPending>>,
     /// Chats a delivery of subagent reports is under way for.
     delivering: Mutex<std::collections::HashSet<String>>,
+    /// Whether the background subagent coordinator pump has been spawned.
+    subagent_pump_started: AtomicBool,
+    /// Broadcast signal telling background host tasks to stop on shutdown/drop.
+    shutdown_tx: watch::Sender<bool>,
+    /// Wakes the background subagent pump immediately after run/subagent changes.
+    subagent_wake: Arc<Notify>,
 }
 
 impl Shared {
@@ -423,23 +429,27 @@ impl RemoteControl {
         )?;
         stack.config().check_run(stack.name(), &resolved.profile)?;
         let token = load_token(&options.home)?;
-        Ok(Self {
-            shared: Arc::new(Shared {
-                paths: error::HostPaths::of(&options),
-                options,
-                token,
-                registry: Mutex::new(Registry::default()),
-                policies: Mutex::new(PolicyStore::default()),
-                starts: Arc::new(Semaphore::new(1)),
-                closing: AtomicBool::new(false),
-                worker: Arc::new(Semaphore::new(MAX_RUNS as usize)),
-                readers: Arc::new(Semaphore::new(16)),
-                searches: Arc::new(Semaphore::new(memory::MAX_SEARCHES)),
-                subagents: SubagentManager::new(true),
-                subagent_approvals: Mutex::new(HashMap::new()),
-                delivering: Mutex::new(std::collections::HashSet::new()),
-            }),
-        })
+        let (shutdown_tx, _) = watch::channel(false);
+        let shared = Arc::new(Shared {
+            paths: error::HostPaths::of(&options),
+            options,
+            token,
+            registry: Mutex::new(Registry::default()),
+            policies: Mutex::new(PolicyStore::default()),
+            starts: Arc::new(Semaphore::new(1)),
+            closing: AtomicBool::new(false),
+            worker: Arc::new(Semaphore::new(MAX_RUNS as usize)),
+            readers: Arc::new(Semaphore::new(16)),
+            searches: Arc::new(Semaphore::new(memory::MAX_SEARCHES)),
+            subagents: SubagentManager::new(true),
+            subagent_approvals: Mutex::new(HashMap::new()),
+            delivering: Mutex::new(std::collections::HashSet::new()),
+            subagent_pump_started: AtomicBool::new(false),
+            shutdown_tx,
+            subagent_wake: Arc::new(Notify::new()),
+        });
+        subagents::ensure_background_pump(&shared);
+        Ok(Self { shared })
     }
     pub fn workspace(&self) -> &FilePath {
         &self.shared.options.workspace
@@ -451,6 +461,7 @@ impl RemoteControl {
         &self.shared.token
     }
     pub fn router(&self) -> Router {
+        subagents::ensure_background_pump(&self.shared);
         let api = Router::new()
             .merge(catalog::router())
             .merge(commands::router())
@@ -499,6 +510,7 @@ impl RemoteControl {
     }
     fn cancel(&self) {
         self.shared.closing.store(true, Ordering::Release);
+        let _ = self.shared.shutdown_tx.send(true);
         self.shared.subagents.stop_all();
         for run in locked(&self.shared.registry).runs.values() {
             if let Some(cancel) = &locked(&run.snapshot).cancel {

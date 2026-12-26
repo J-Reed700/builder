@@ -1,0 +1,439 @@
+use super::{
+    approvals::prompt_browser,
+    events::event_update,
+    http::{RunRequest, trigger_background_followup},
+    policy::{ApprovalError, ForgetUngranted, run_approval},
+    prepare::{RunInput, open_agent},
+    worker::{begin, drive},
+};
+use crate::remote::{RemoteOptions, Run, Snapshot, locked};
+use axum::{http::StatusCode, response::Response};
+use builder_app::agent::{
+    AgentEvent, ApprovalMode,
+    permissions::{ApprovalChoice, shell_grant},
+};
+use builder_config::{Config, ProfileOverrides};
+use builder_core::domain::session::{ChatListRepository, SessionLocks, SessionRepository};
+use builder_provider::Event;
+use builder_store::Store;
+use builder_tools::{Action, Workspace};
+use serde_json::json;
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex, atomic::AtomicBool},
+    time::Duration,
+};
+use tokio::sync::watch;
+use uuid::Uuid;
+
+fn options_with_approval(approval: ApprovalMode) -> RemoteOptions {
+    RemoteOptions {
+        home: PathBuf::from("/tmp"),
+        config_home: PathBuf::from("/tmp"),
+        workspace: PathBuf::from("/tmp"),
+        profile: None,
+        flags: Default::default(),
+        approval,
+        max_rounds: None,
+        origin: "http://127.0.0.1:7432".into(),
+    }
+}
+
+#[test]
+fn a_usage_report_reaches_the_snapshot_without_moving_the_transcript() {
+    use builder_core::domain::protocol::{Timings, Usage};
+    let run = Run {
+        snapshot: Mutex::new(Snapshot::default()),
+        done: AtomicBool::new(false),
+    };
+    event_update(
+        &run,
+        AgentEvent::Model(Event::Usage(Usage {
+            prompt_tokens: Some(120),
+            completion_tokens: Some(30),
+            cached_tokens: Some(100),
+            timings: Some(Timings {
+                predicted_per_second: Some(42.5),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+    );
+    let state = run.snapshot.lock().unwrap();
+    let usage = serde_json::to_value(&state.usage).unwrap();
+    assert_eq!(
+        usage,
+        json!({"prompt_tokens":120,"completion_tokens":30,"cached_tokens":100,"tok_per_sec":42.5})
+    );
+    assert_eq!(state.transcript_version, 0);
+}
+
+#[tokio::test]
+async fn a_run_that_fails_to_start_leaves_no_policy_behind() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    Config::default().save(home.path()).unwrap();
+    let control = crate::remote::RemoteControl::new(RemoteOptions {
+        home: home.path().into(),
+        config_home: home.path().into(),
+        workspace: workspace.path().into(),
+        ..options_with_approval(ApprovalMode::Ask)
+    })
+    .unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let id = store
+        .create("hi", "local", workspace.path(), "system")
+        .unwrap();
+    let guard = store.lock(&id).unwrap();
+    let config = Config::load(home.path()).unwrap();
+    let profile = config.profiles["local"].clone();
+    let run = Arc::new(Run {
+        snapshot: Mutex::new(Snapshot {
+            session: Some(id.clone()),
+            ..Default::default()
+        }),
+        done: AtomicBool::new(false),
+    });
+    let (_cancel, receiver) = watch::channel(false);
+    let (started, ready) = tokio::sync::oneshot::channel();
+    // The gate was read for another folder, so the workspace will not open.
+    let stack = builder_config::Stack::open(&config, &[], Some("local")).unwrap();
+    let state = crate::remote::session::chat_session(
+        &control.shared.options,
+        &config,
+        stack,
+        ProfileOverrides::default(),
+        &profile,
+    );
+    let input = RunInput {
+        store,
+        guard,
+        config,
+        state,
+        profile,
+        small: None,
+        extraction: None,
+        request: serde_json::from_value(json!({
+            "request_id": Uuid::new_v4().to_string(),
+            "operation": {"action": "message", "prompt": "hi"}
+        }))
+        .unwrap(),
+        workspace: workspace.path().into(),
+        trust_gate: builder_config::Gate::read(elsewhere.path(), &[]).unwrap(),
+        approval: ApprovalMode::Ask,
+        attachments: Default::default(),
+    };
+    let shared = control.shared.clone();
+    let error = drive(shared.clone(), run, input, receiver, started)
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("trust gate"), "{error:#}");
+    let start_error = ready.await.unwrap().unwrap_err();
+    assert!(start_error.contains("trust gate"), "{start_error}");
+    assert!(shared.policies.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_report_delivery_is_told_which_refusals_may_clear_up() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    let mut embedding = config.profiles["local"].clone();
+    embedding.roles = vec![builder_config::ModelRole::Embed];
+    config.profiles.insert("embedding".into(), embedding);
+    config.save(home.path()).unwrap();
+    let control = crate::remote::RemoteControl::new(RemoteOptions {
+        home: home.path().into(),
+        config_home: home.path().into(),
+        workspace: workspace.path().into(),
+        ..options_with_approval(ApprovalMode::Ask)
+    })
+    .unwrap();
+    let shared = control.shared.clone();
+    let mut store = Store::open(home.path()).unwrap();
+    let chat = store
+        .create("hi", "local", workspace.path(), "system")
+        .unwrap();
+    let deliver = |id: &str| {
+        trigger_background_followup(shared.clone(), id.to_owned(), "Reports".into(), Vec::new())
+    };
+    let refusal = |response: Response| {
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        response
+            .extensions()
+            .get::<crate::remote::error::Transient>()
+            .is_some()
+    };
+
+    // Another process holds the chat, or it is archived: for now.
+    let held = store.lock(&chat).unwrap();
+    assert!(refusal(deliver(&chat).await), "a held chat");
+    drop(held);
+    store.archive_chat(&chat, true).unwrap();
+    assert!(refusal(deliver(&chat).await), "an archived chat");
+
+    // A chat whose profile cannot chat is refused for good.
+    let unrunnable = store
+        .create("hi", "embedding", workspace.path(), "system")
+        .unwrap();
+    assert!(!refusal(deliver(&unrunnable).await), "an unrunnable chat");
+}
+
+#[tokio::test]
+async fn a_panicking_run_leaves_no_policy_behind_unless_it_holds_a_grant() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let control = crate::remote::RemoteControl::new(RemoteOptions {
+        home: home.path().into(),
+        config_home: home.path().into(),
+        workspace: workspace.path().into(),
+        ..options_with_approval(ApprovalMode::Ask)
+    })
+    .unwrap();
+    let shared = control.shared.clone();
+    let permissions = Config::default().permissions;
+    let panicking_run = |session: &str| {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _forget = ForgetUngranted {
+                shared: &shared,
+                session,
+            };
+            panic!("the run panicked");
+        }));
+    };
+    shared.policy("bare", &permissions);
+    panicking_run("bare");
+    assert!(shared.policies.lock().unwrap().is_empty());
+    // A chat that holds a grant keeps its policy, and another chat's
+    // entry is left alone.
+    let granted = shared.policy("granted", &permissions);
+    shared.policy("other", &permissions);
+    let action = Action::Shell {
+        command: "cargo test".into(),
+        timeout_secs: None,
+    };
+    assert!(
+        granted
+            .lock()
+            .unwrap()
+            .authorize_with(ApprovalMode::Ask, &action, |_, _| ApprovalChoice::Prefix)
+    );
+    panicking_run("granted");
+    let mut kept: Vec<_> = shared.policies.lock().unwrap().keys().cloned().collect();
+    kept.sort();
+    assert_eq!(kept, ["granted", "other"]);
+}
+
+#[test]
+fn approval_ceiling_allows_same_or_stricter_and_rejects_escalation() {
+    let read_only = options_with_approval(ApprovalMode::ReadOnly);
+    assert_eq!(run_approval(&read_only, None), Ok(ApprovalMode::ReadOnly));
+    assert_eq!(
+        run_approval(&read_only, Some("read-only")),
+        Ok(ApprovalMode::ReadOnly)
+    );
+    assert_eq!(
+        run_approval(&read_only, Some("ask")),
+        Err(ApprovalError::Escalation {
+            requested: ApprovalMode::Ask,
+            ceiling: ApprovalMode::ReadOnly,
+        })
+    );
+    assert_eq!(
+        run_approval(&read_only, Some("trust")),
+        Err(ApprovalError::Escalation {
+            requested: ApprovalMode::Trust,
+            ceiling: ApprovalMode::ReadOnly,
+        })
+    );
+    assert_eq!(
+        run_approval(&read_only, Some("auto")),
+        Err(ApprovalError::Escalation {
+            requested: ApprovalMode::Trust,
+            ceiling: ApprovalMode::ReadOnly,
+        })
+    );
+
+    let ask = options_with_approval(ApprovalMode::Ask);
+    assert_eq!(run_approval(&ask, None), Ok(ApprovalMode::Ask));
+    assert_eq!(run_approval(&ask, Some("ask")), Ok(ApprovalMode::Ask));
+    assert_eq!(
+        run_approval(&ask, Some("read-only")),
+        Ok(ApprovalMode::ReadOnly)
+    );
+    assert_eq!(
+        run_approval(&ask, Some("trust")),
+        Err(ApprovalError::Escalation {
+            requested: ApprovalMode::Trust,
+            ceiling: ApprovalMode::Ask,
+        })
+    );
+    assert_eq!(
+        run_approval(&ask, Some("auto")),
+        Err(ApprovalError::Escalation {
+            requested: ApprovalMode::Trust,
+            ceiling: ApprovalMode::Ask,
+        })
+    );
+
+    let trust = options_with_approval(ApprovalMode::Trust);
+    assert_eq!(run_approval(&trust, None), Ok(ApprovalMode::Trust));
+    assert_eq!(run_approval(&trust, Some("trust")), Ok(ApprovalMode::Trust));
+    assert_eq!(run_approval(&trust, Some("auto")), Ok(ApprovalMode::Trust));
+    assert_eq!(run_approval(&trust, Some("ask")), Ok(ApprovalMode::Ask));
+    assert_eq!(
+        run_approval(&trust, Some("read-only")),
+        Ok(ApprovalMode::ReadOnly)
+    );
+
+    assert_eq!(
+        run_approval(&ask, Some("superuser")),
+        Err(ApprovalError::Unknown(
+            builder_core::domain::session::UnknownApprovalMode("superuser".into())
+        ))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn approval_prompt_does_not_hold_policy_lock_and_wakes_immediately_on_cancel() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let control = crate::remote::RemoteControl::new(RemoteOptions {
+        home: home.path().into(),
+        config_home: home.path().into(),
+        workspace: workspace.path().into(),
+        ..options_with_approval(ApprovalMode::Ask)
+    })
+    .unwrap();
+    let shared = control.shared.clone();
+    let policy = shared.policy("chat-1", &Config::default().permissions);
+    let run = Arc::new(Run {
+        snapshot: Mutex::new(Snapshot {
+            session: Some("chat-1".into()),
+            run_id: Some("run-1".into()),
+            ..Default::default()
+        }),
+        done: AtomicBool::new(false),
+    });
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let run_for_prompt = run.clone();
+    let prompt_task = tokio::spawn(async move {
+        let action = Action::Shell {
+            command: "cargo test".into(),
+            timeout_secs: None,
+        };
+        let grant = shell_grant("cargo test");
+        prompt_browser(&run_for_prompt, &action, grant.as_ref(), &cancel_rx)
+    });
+    // Wait until the approval is published on the snapshot.
+    for _ in 0..50 {
+        if locked(&run.snapshot).approval.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(locked(&run.snapshot).approval.is_some());
+    // The policy mutex is NOT held across the wait, so `try_lock` and `end_grants` never stall.
+    assert!(policy.try_lock().is_ok());
+    shared.end_grants("chat-1");
+
+    let started = std::time::Instant::now();
+    let _ = cancel_tx.send(true);
+    let choice = prompt_task.await.unwrap();
+    assert_eq!(choice, ApprovalChoice::No);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "cancellation should wake approval wait immediately"
+    );
+}
+
+#[tokio::test]
+async fn begin_validates_submission_preconditions_before_mutating_profile_or_grants() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    let mut cloud = config.profiles["local"].clone();
+    cloud.base_url = "https://api.example.com/v1".into();
+    cloud.model = "cloud-planner".into();
+    config.profiles.insert("cloud".into(), cloud);
+    config.profiles.get_mut("local").unwrap().routing.planner = Some(builder_config::RoleTarget {
+        profile: Some("cloud".into()),
+        model: None,
+    });
+    config.save(home.path()).unwrap();
+
+    let control = crate::remote::RemoteControl::new(RemoteOptions {
+        home: home.path().into(),
+        config_home: home.path().into(),
+        workspace: workspace.path().into(),
+        ..options_with_approval(ApprovalMode::Ask)
+    })
+    .unwrap();
+    let shared = control.shared.clone();
+    let mut store = Store::open(home.path()).unwrap();
+    let id = store
+        .create("hi", "local", workspace.path(), "system")
+        .unwrap();
+    let gate = builder_config::Gate::read(workspace.path(), &config.trusted_workspaces).unwrap();
+    let (stack, _) =
+        builder_app::bootstrap::startup::open_stack(&config, &gate, Some("local")).unwrap();
+    let profile = config.profiles["local"].clone();
+    let mut state = crate::remote::session::chat_session(
+        &shared.options,
+        &config,
+        stack,
+        ProfileOverrides::default(),
+        &profile,
+    );
+    let ws = Workspace::open(
+        workspace.path(),
+        &gate,
+        home.path(),
+        builder_tools::WorkspacePolicy::of(&config),
+    )
+    .unwrap();
+    let (mut agent, _) =
+        open_agent(&shared, &config, ws, profile, None, &id, ApprovalMode::Ask).unwrap();
+    let policy = shared.policy(&id, &config.permissions);
+    let action = Action::Shell {
+        command: "cargo test".into(),
+        timeout_secs: None,
+    };
+    assert!(
+        policy
+            .lock()
+            .unwrap()
+            .authorize_with(ApprovalMode::Ask, &action, |_, _| ApprovalChoice::Prefix)
+    );
+    let run = Run {
+        snapshot: Mutex::new(Snapshot {
+            session: Some(id.clone()),
+            ..Default::default()
+        }),
+        done: AtomicBool::new(false),
+    };
+    let bad_request: RunRequest = serde_json::from_value(json!({
+        "request_id": Uuid::new_v4().to_string(),
+        "session": id,
+        "plan_mode": true,
+        "operation": {"action": "message", "prompt": "   "}
+    }))
+    .unwrap();
+    let err = begin(
+        &run,
+        &mut state,
+        &mut agent,
+        &mut store,
+        &policy,
+        &bad_request,
+        &Default::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("empty"), "{err:#}");
+    // Session grants and active profile remain untouched on rejected submission.
+    assert!(policy.lock().unwrap().session_summary().is_some());
+    assert_eq!(agent.profile.model, config.profiles["local"].model);
+    assert!(!state.router.plan_mode());
+}

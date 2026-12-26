@@ -9,18 +9,24 @@ import { active, app, draftKey, phaseLabel } from '../core/state.js';
 import { history, renderMessages, scrollToEnd } from './transcript.js';
 
 let listVersion = 0, nextSessions = null, searchTimer;
+const sessionsCache = new WeakMap();
 export function renderSessions() {
+  const container = $('sessions');
+  const rows = app.sessionItems.map(s => ({ s, run: app.states.find(r => r.session === s.id), hasDraft: drafts.has(s.id) }));
+  const key = JSON.stringify([app.selected, nextSessions, rows.map(({ s, run, hasDraft }) => [s.id, s.title, s.folder, s.profile, hasDraft, run?.phase, Boolean(run?.approval)])]);
+  if (sessionsCache.get(container) === key) return;
+  sessionsCache.set(container, key);
   const fragment = document.createDocumentFragment();
-  for (const s of app.sessionItems) {
-    const button = el('button'), run = app.states.find(r => r.session === s.id), detail = el('small', '', run ? phaseLabel(run.phase) : (s.folder ? s.folder + ' · ' : '') + s.profile);
-    if (drafts.has(s.id)) detail.textContent += ' · Draft';
+  for (const { s, run, hasDraft } of rows) {
+    const button = el('button'), detail = el('small', '', run ? phaseLabel(run.phase) : (s.folder ? s.folder + ' · ' : '') + s.profile);
+    if (hasDraft) detail.textContent += ' · Draft';
     button.title = s.title;
     button.className = [s.id === app.selected ? 'selected' : '', run && active(run) ? 'running' : '', run?.approval ? 'attention' : ''].filter(Boolean).join(' ');
     button.setAttribute('aria-current', s.id === app.selected ? 'page' : 'false');
     button.append(el('span', 'chat-name', s.title), detail); button.onclick = () => openSession(s.id, s.title); fragment.append(button);
   }
-  if (!app.sessionItems.length) fragment.append(el('p', '', 'No matching chats.'));
-  $('sessions').replaceChildren(fragment); $('more-sessions').hidden = nextSessions === null;
+  if (!rows.length) fragment.append(el('p', '', 'No matching chats.'));
+  container.replaceChildren(fragment); $('more-sessions').hidden = nextSessions === null;
 }
 export async function sessions(more = false) {
   const version = ++listVersion, search = $('search').value, archive = $('chat-filter').value;
@@ -69,4 +75,4 @@ $('more-sessions').onclick = guard(() => sessions(true));
 $('search').oninput = () => { clearTimeout(searchTimer); searchTimer = setTimeout(guard(() => sessions()), 250); };
 $('chat-filter').onchange = guard(() => sessions());
 
-export function resetSessions() { listVersion++; }
+export function resetSessions() { clearTimeout(searchTimer); searchTimer = null; listVersion++; sessionsCache.delete($('sessions')); }

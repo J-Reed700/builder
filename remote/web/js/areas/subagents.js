@@ -5,6 +5,7 @@ import { prose } from '../core/markdown.js';
 import { app } from '../core/state.js';
 
 let currentChild = null, tasksVersion = 0, transcriptVersion = 0;
+const subagentsCache = new WeakMap();
 
 export function formatContext(used, windowSize) {
   if (windowSize > 0) return `${fmtTokens(used)}/${fmtTokens(windowSize)}`;
@@ -16,7 +17,7 @@ export function formatElapsed(ms) {
   return secs < 60 ? `${secs}s` : `${Math.floor(secs / 60)}m ${String(secs % 60).padStart(2, '0')}s`;
 }
 
-function isActive(status) {
+export function isSubagentActive(status) {
   return status === 'running' || status === 'waiting_approval';
 }
 
@@ -34,6 +35,12 @@ export function renderSubagents() {
   const panel = $('subagents-panel'), list = $('subagents-list');
   const rows = app.subagents.filter(s => !app.selected || s.parent_id === app.selected);
   panel.hidden = !rows.length;
+  const key = JSON.stringify(rows.map(item => [
+    item.session_id, item.parent_id, item.call_id, item.description,
+    item.status, item.activity, item.actions, item.context_used, item.context_window, item.elapsed_ms,
+  ]));
+  if (subagentsCache.get(list) === key) return;
+  subagentsCache.set(list, key);
   if (!rows.length) { list.replaceChildren(); return; }
   list.replaceChildren(...rows.map(item => {
     const row = el('div', `subagent-row status-${item.status}`);
@@ -44,7 +51,7 @@ export function renderSubagents() {
     );
     const actions = el('div', 'subagent-actions');
     actions.append(button('Inspect', () => openSubagentTranscript(item.session_id, item), 'quiet'));
-    if (isActive(item.status)) {
+    if (isSubagentActive(item.status)) {
       actions.append(button('Stop', () => stopSubagent(item.parent_id, item.call_id), 'quiet danger'));
     }
     row.append(info, actions);
@@ -80,7 +87,7 @@ async function loadTasks() {
     list.replaceChildren(...subagents.map(item => {
       const tags = [tag(item.status.replace('_', ' ')), ...(item.model ? [tag(item.model)] : []), tag(rowMeta(item))];
       const actions = [button('Transcript', () => { $('tasks-dialog').close(); openSubagentTranscript(item.session_id, item); }, 'quiet')];
-      if (isActive(item.status)) {
+      if (isSubagentActive(item.status)) {
         actions.push(button('Stop', async () => { await stopSubagent(chatId, item.call_id); await loadTasks(); }, 'quiet danger'));
       }
       return card(item.description, tags, actions, item.error || item.summary || '');
@@ -95,7 +102,7 @@ export async function openSubagentTranscript(sessionId, meta) {
   currentChild = { sessionId, meta };
   $('subagent-title').textContent = meta.description;
   $('subagent-meta').textContent = [meta.status.replace('_', ' '), meta.model, rowMeta(meta)].filter(Boolean).join(' · ');
-  $('subagent-stop').hidden = !isActive(meta.status);
+  $('subagent-stop').hidden = !isSubagentActive(meta.status);
   $('subagent-dialog').showModal();
   await loadTranscript();
 }
@@ -131,6 +138,7 @@ export function resetSubagents() {
   tasksVersion++;
   transcriptVersion++;
   currentChild = null;
+  subagentsCache.delete($('subagents-list'));
   $('subagents-panel').hidden = true;
   $('subagents-list').replaceChildren();
 }

@@ -235,3 +235,19 @@ test('disconnect clears the poll timer and logged-out visibility changes do not 
   await jest.advanceTimersByTimeAsync(15000);
   expect(app.calls.filter(c => c.path === '/api/status')).toHaveLength(before);
 });
+
+test('unchanged polls preserve session button nodes and disconnect clears pending search timers', async () => {
+  app = await boot();
+  await app.login();
+  const buttonBefore = app.get('sessions').querySelector('button');
+  expect(buttonBefore).not.toBeNull();
+  await app.poll();
+  expect(app.get('sessions').querySelector('button')).toBe(buttonBefore);
+
+  // Typing in sidebar search then disconnecting cancels the debounced /api/sessions fetch.
+  const callsBefore = app.calls.filter(c => c.path === '/api/sessions').length;
+  await app.type('search', 'abc');
+  await app.click('disconnect');
+  await jest.advanceTimersByTimeAsync(500);
+  expect(app.calls.filter(c => c.path === '/api/sessions')).toHaveLength(callsBefore);
+});
