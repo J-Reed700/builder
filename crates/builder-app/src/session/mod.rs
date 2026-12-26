@@ -633,4 +633,111 @@ mod tests {
             "return_agent must preserve /set overrides instead of re-applying CLI flags"
         );
     }
+
+    fn with_large_output_sibling(mut profile: Profile) -> Profile {
+        profile.context_tokens = Some(32_768);
+        profile.max_output_tokens = 4_096;
+        profile.models.insert(
+            "unused-large-sibling".into(),
+            builder_config::ModelSettings {
+                max_output_tokens: Some(16_384),
+                ..Default::default()
+            },
+        );
+        // Valid as stored in config.toml so Stack::open accepts it, but lowering
+        // context_tokens via runtime override makes the unused sibling fail
+        // whole-profile validate() while the active model stays valid.
+        profile.validate().unwrap();
+        profile
+    }
+
+    #[tokio::test]
+    async fn session_overrides_and_routing_ignore_invalid_unused_sibling_models() {
+        use builder_core::domain::session::SessionRepository;
+        let home = tempfile::tempdir().unwrap();
+        let ws_dir = tempfile::tempdir().unwrap();
+        let mut store = builder_store::Store::open(home.path()).unwrap();
+        let id = store
+            .create("sibling", "local", ws_dir.path(), "system")
+            .unwrap();
+
+        let local = with_large_output_sibling(Profile {
+            base_url: "http://127.0.0.1:8080/v1".into(),
+            model: "local-active".into(),
+            routing: builder_config::RoleRouting {
+                reviewer: Some(builder_config::RoleTarget::parse("local-reviewer").unwrap()),
+                ..Default::default()
+            },
+            ..Profile::default()
+        });
+        let cloud = with_large_output_sibling(Profile {
+            base_url: "https://cloud.example/v1".into(),
+            model: "cloud-active".into(),
+            ..Profile::default()
+        });
+        let mut config = Config::default();
+        config.profiles.insert("local".into(), local.clone());
+        config.profiles.insert("cloud".into(), cloud.clone());
+
+        // 1. Applying a runtime override (`context_tokens=16384`) leaves the
+        //    active model valid while the unused sibling fails whole-profile
+        //    `validate()`. `apply_override_candidate` must succeed.
+        let mut session = session_on(config.clone(), ProfileOverrides::default());
+        let mut agent = Agent::new(
+            builder_provider::Endpoint::new(local.clone()).unwrap(),
+            local.clone(),
+            builder_tools::Workspace::unenforced(ws_dir.path()).unwrap(),
+            id.clone(),
+            ApprovalMode::ReadOnly,
+            None,
+        );
+        let mut candidate = ProfileOverrides::default();
+        candidate.parse_and_apply("context_tokens=16384").unwrap();
+        let effective = candidate.apply_to(&local).unwrap();
+        assert!(
+            effective.validate().is_err(),
+            "sanity check: full validate() must reject the unused sibling at context_tokens=16384"
+        );
+        session
+            .apply_override_candidate(candidate.clone(), &mut agent, &mut store)
+            .await
+            .expect("apply_override_candidate must use validate_effective()");
+        assert_eq!(agent.profile.context_tokens, Some(16_384));
+
+        // 2. Refreshing home profile while agent is routed elsewhere also
+        //    succeeds when the effective profile has an invalid unused sibling.
+        let mut config_elsewhere = config.clone();
+        config_elsewhere
+            .profiles
+            .get_mut("local")
+            .unwrap()
+            .routing
+            .reviewer = Some(builder_config::RoleTarget::parse("cloud/cloud-active").unwrap());
+        let mut elsewhere = session_on(config_elsewhere, ProfileOverrides::default());
+        let proposal = elsewhere.router.propose_escalation(None).unwrap();
+        elsewhere.router.commit(proposal).unwrap();
+        let mut foreign_agent = Agent::new(
+            builder_provider::Endpoint::new(cloud.clone()).unwrap(),
+            cloud,
+            builder_tools::Workspace::unenforced(ws_dir.path()).unwrap(),
+            id.clone(),
+            ApprovalMode::ReadOnly,
+            None,
+        );
+        elsewhere
+            .refresh_agent(&mut foreign_agent, effective)
+            .await
+            .expect("refresh_agent while elsewhere must use validate_effective()");
+
+        // 3. Stored escalation on same endpoint succeeds when runtime overrides
+        //    make an unused sibling invalid under whole-profile `validate()`.
+        let mut stored_session = session_on(config, candidate);
+        let escalated = stored_session
+            .escalate_stored(&mut store, &id)
+            .ok()
+            .expect("escalate_stored must use validate_effective()");
+        assert_eq!(escalated.profile, "local");
+        assert_eq!(escalated.model, "local-reviewer");
+        assert!(!escalated.crossed);
+    }
 }
