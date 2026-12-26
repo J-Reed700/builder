@@ -3,123 +3,211 @@
 //! `edit_file` and `multi_edit`.
 
 use super::{
-    FileMutationRecord, MAX_FILE, Workspace, backups, patch, paths::verify_no_symlink_ancestors,
+    FileMutationRecord, MAX_FILE, Workspace, backups,
+    lines::{BorrowedLine, dominant_eol, split_borrowed},
+    managed_dir,
+    paths::verify_no_symlink_ancestors,
     truncate,
 };
 use anyhow::{Result, ensure};
 use fs2::FileExt;
 use std::{
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
 
+/// Inspect `path` without following symlinks and, if it exists, verify it is a
+/// regular file within `max_bytes` and read at most `max_bytes + 1` bytes so a
+/// concurrent writer cannot trigger an unbounded allocation.
+pub(super) fn read_regular_file_bounded(
+    path: &Path,
+    max_bytes: u64,
+    symlink_err: &str,
+    size_err: &str,
+) -> Result<Option<Vec<u8>>> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(!meta.file_type().is_symlink(), "{symlink_err}");
+    ensure!(meta.is_file(), "Not a regular file");
+    ensure!(meta.len() <= max_bytes, "{size_err}");
+
+    let file = std::fs::File::open(path)?;
+    let opened_meta = file.metadata()?;
+    ensure!(opened_meta.is_file(), "Not a regular file");
+    ensure!(opened_meta.len() <= max_bytes, "{size_err}");
+
+    let cap = usize::try_from(opened_meta.len()).unwrap_or(0);
+    let mut buf = Vec::with_capacity(cap);
+    file.take(max_bytes + 1).read_to_end(&mut buf)?;
+    ensure!(buf.len() as u64 <= max_bytes, "{size_err}");
+    Ok(Some(buf))
+}
+
 impl Workspace {
+    /// Auto-create missing parent directories strictly inside `self.root`
+    /// without following symlink ancestors.
+    fn ensure_parent_dir(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent()
+            && !parent.exists()
+        {
+            ensure!(
+                parent.starts_with(&self.root),
+                "Parent directory escapes the workspace"
+            );
+            verify_no_symlink_ancestors(&self.root, parent)?;
+            std::fs::create_dir_all(parent)?;
+            let canonical_parent = dunce::canonicalize(parent)?;
+            ensure!(
+                canonical_parent.starts_with(&self.root),
+                "Created parent directory escapes the workspace"
+            );
+        }
+        Ok(())
+    }
+
+    /// Atomically replace `target` with `bytes`: ensures parent directories
+    /// exist inside `self.root`, writes and syncs a unique temporary file beside
+    /// `target` preserving existing regular-file permissions, runs
+    /// `before_replace`, renames into place, and cleans up the temp file on any
+    /// failure.
+    pub(super) fn atomic_write_file(
+        &self,
+        target: &Path,
+        bytes: &[u8],
+        tmp_prefix: &str,
+        symlink_err: &str,
+        before_replace: impl FnOnce() -> Result<()>,
+    ) -> Result<Option<std::io::Error>> {
+        self.ensure_parent_dir(target)?;
+        let tmp = target.with_file_name(format!("{tmp_prefix}-{}.tmp", uuid::Uuid::new_v4()));
+        let result = (|| -> Result<Option<std::io::Error>> {
+            let mut file = std::fs::File::options()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            match std::fs::symlink_metadata(target) {
+                Ok(meta) => {
+                    ensure!(!meta.file_type().is_symlink(), "{symlink_err}");
+                    ensure!(meta.is_file(), "Not a regular file");
+                    file.set_permissions(meta.permissions())?;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            drop(file);
+            before_replace()?;
+            Ok(builder_config::files::atomic_file::replace_file(
+                &tmp, target,
+            )?)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result
+    }
+
     pub(crate) fn write(
         &self,
         path: &Path,
         content: &str,
         expected: Option<&str>,
     ) -> Result<(String, Option<FileMutationRecord>)> {
+        const SYMLINK_ERR: &str = "Refusing to write over a symlink";
+        const SIZE_ERR: &str = "Existing file exceeds 2 MiB; refusing an unbounded read or backup";
         ensure!(content.len() as u64 <= MAX_FILE, "Write exceeds 2 MiB");
-        if path.exists() {
-            ensure!(path.is_file(), "Not a regular file");
-            ensure!(
-                std::fs::metadata(path)?.len() <= MAX_FILE,
-                "Existing file exceeds 2 MiB; refusing an unbounded read or backup"
-            );
-        }
+
         // Lock-free fast path: identical content needs neither the write lock
-        // (which creates `.builder/`) nor a prior read of the file.
-        if path.exists() && std::fs::read(path)? == content.as_bytes() {
-            self.remember(
-                path,
-                builder_core::domain::memory::digest(content.as_bytes()),
-            );
-            return Ok((
-                format!(
-                    "UNCHANGED: {} already has the requested contents; no file was written",
-                    path.display()
-                ),
-                None,
-            ));
+        // (which creates `.builder/`) nor a prior read of the file. Skip reading
+        // bytes unless the file size matches `content.len()`.
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                ensure!(!meta.file_type().is_symlink(), "{SYMLINK_ERR}");
+                ensure!(meta.is_file(), "Not a regular file");
+                ensure!(meta.len() <= MAX_FILE, "{SIZE_ERR}");
+                if meta.len() == content.len() as u64
+                    && let Some(existing) =
+                        read_regular_file_bounded(path, MAX_FILE, SYMLINK_ERR, SIZE_ERR)?
+                    && existing == content.as_bytes()
+                {
+                    self.remember(
+                        path,
+                        builder_core::domain::memory::digest(content.as_bytes()),
+                    );
+                    return Ok((
+                        format!(
+                            "UNCHANGED: {} already has the requested contents; no file was written",
+                            path.display()
+                        ),
+                        None,
+                    ));
+                }
+                ensure!(
+                    expected.is_some(),
+                    "Existing file has not been read in this workspace; refusing to overwrite it. Read the current file and retry."
+                );
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
-        ensure!(
-            !path.exists() || expected.is_some(),
-            "Existing file has not been read in this workspace; refusing to overwrite it. Read the current file and retry."
-        );
+
         let _lock = self.write_lock()?;
         let mut backup: Option<(PathBuf, String)> = None;
         let mut before_sha256: Option<String> = None;
-        let existed = path.exists();
-        if existed {
-            ensure!(path.is_file(), "Not a regular file");
-            ensure!(
-                std::fs::metadata(path)?.len() <= MAX_FILE,
-                "Existing file exceeds 2 MiB; refusing an unbounded backup"
-            );
-            let current = std::fs::read(path)?;
-            let current_hash = builder_core::domain::memory::digest(&current);
-            ensure!(
-                expected.is_some_and(|hash| hash == current_hash),
-                "File changed since it was read (or has not been read in this workspace); refusing to overwrite newer contents. Read the current file and retry."
-            );
-            before_sha256 = Some(current_hash);
-            backup = Some(backups::create_backup(&self.root, path)?);
-        }
-        if !existed {
-            ensure!(
-                expected.is_none(),
-                "File was removed since it was read; refusing to recreate it"
-            );
-            // Auto-create missing parent directories strictly inside workspace root.
-            if let Some(parent) = path.parent()
-                && !parent.exists()
-            {
+        let existed = match read_regular_file_bounded(
+            path,
+            MAX_FILE,
+            SYMLINK_ERR,
+            "Existing file exceeds 2 MiB; refusing an unbounded backup",
+        )? {
+            Some(current) => {
+                let current_hash = builder_core::domain::memory::digest(&current);
                 ensure!(
-                    parent.starts_with(&self.root),
-                    "Parent directory escapes the workspace"
+                    expected.is_some_and(|hash| hash == current_hash),
+                    "File changed since it was read (or has not been read in this workspace); refusing to overwrite newer contents. Read the current file and retry."
                 );
-                verify_no_symlink_ancestors(&self.root, parent)?;
-                std::fs::create_dir_all(parent)?;
-                let canonical_parent = dunce::canonicalize(parent)?;
-                ensure!(
-                    canonical_parent.starts_with(&self.root),
-                    "Created parent directory escapes the workspace"
-                );
+                before_sha256 = Some(current_hash);
+                backup = Some(backups::create_backup(&self.root, &current)?);
+                true
             }
-        }
-        let tmp = path.with_file_name(format!(".builder-{}.tmp", uuid::Uuid::new_v4()));
-        let result = (|| -> Result<Option<std::io::Error>> {
-            let mut file = std::fs::File::options()
-                .write(true)
-                .create_new(true)
-                .open(&tmp)?;
-            if path.exists() {
-                file.set_permissions(std::fs::metadata(path)?.permissions())?;
-            }
-            file.write_all(content.as_bytes())?;
-            file.sync_all()?;
-            if path.exists() {
-                let now = std::fs::read(path)?;
-                ensure!(
-                    expected.is_some_and(|hash| hash == builder_core::domain::memory::digest(&now)),
-                    "File changed during write; refusing to overwrite newer contents"
-                );
-            } else {
+            None => {
                 ensure!(
                     expected.is_none(),
-                    "File was removed during write; refusing to recreate it"
+                    "File was removed since it was read; refusing to recreate it"
                 );
+                false
             }
-            Ok(builder_config::files::atomic_file::replace_file(
-                &tmp, path,
-            )?)
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-            if let Some((backup_abs, _)) = &backup {
-                let _ = std::fs::remove_file(backup_abs);
-            }
+        };
+
+        let result =
+            self.atomic_write_file(path, content.as_bytes(), ".builder", SYMLINK_ERR, || {
+                match read_regular_file_bounded(path, MAX_FILE, SYMLINK_ERR, SIZE_ERR)? {
+                    Some(now) => {
+                        ensure!(
+                            expected.is_some_and(
+                                |hash| hash == builder_core::domain::memory::digest(&now)
+                            ),
+                            "File changed during write; refusing to overwrite newer contents"
+                        );
+                        Ok(())
+                    }
+                    None => {
+                        ensure!(
+                            expected.is_none(),
+                            "File was removed during write; refusing to recreate it"
+                        );
+                        Ok(())
+                    }
+                }
+            });
+        if result.is_err()
+            && let Some((backup_abs, _)) = &backup
+        {
+            let _ = std::fs::remove_file(backup_abs);
         }
         let flush_warning = result?;
         let after_sha256 = builder_core::domain::memory::digest(content.as_bytes());
@@ -193,20 +281,10 @@ impl Workspace {
 
     pub(super) fn write_lock(&self) -> Result<std::fs::File> {
         let metadata = self.root.join(".builder");
-        if let Ok(meta) = std::fs::symlink_metadata(&metadata) {
-            ensure!(
-                !meta.file_type().is_symlink(),
-                "Builder metadata cannot be a symlink"
-            );
-        }
+        managed_dir::ensure_not_symlink(&metadata, "Builder metadata cannot be a symlink")?;
         std::fs::create_dir_all(&metadata)?;
         let lock_path = metadata.join("write.lock");
-        if let Ok(meta) = std::fs::symlink_metadata(&lock_path) {
-            ensure!(
-                !meta.file_type().is_symlink(),
-                "Write lock cannot be a symlink"
-            );
-        }
+        managed_dir::ensure_not_symlink(&lock_path, "Write lock cannot be a symlink")?;
         // Advisory lock shared by Builder processes; unrelated editors do not
         // participate, so the destination is also rechecked before rename.
         let file = std::fs::OpenOptions::new()
@@ -367,8 +445,7 @@ fn replace_preserving_mixed_eol(
         return LineWindowOutcome::Ambiguous(hits.len());
     }
 
-    let dominant_crlf = content.matches("\r\n").count() * 2 > content.matches('\n').count();
-    let fallback_eol = if dominant_crlf { "\r\n" } else { "\n" };
+    let fallback_eol = dominant_eol(content);
     let mut out = String::with_capacity(content.len() + new.len());
     let mut orig_cursor = 0usize;
     for (start_lf, end_lf) in hits {
@@ -406,26 +483,6 @@ enum LineWindowOutcome {
     NoMatch,
 }
 
-fn split_preserving_eol(text: &str) -> (Vec<(&str, &str)>, &'static str) {
-    let mut lines = Vec::new();
-    let mut crlf = 0usize;
-    let mut terminated = 0usize;
-    for seg in text.split_inclusive('\n') {
-        if let Some(body) = seg.strip_suffix("\r\n") {
-            lines.push((body, "\r\n"));
-            crlf += 1;
-            terminated += 1;
-        } else if let Some(body) = seg.strip_suffix('\n') {
-            lines.push((body, "\n"));
-            terminated += 1;
-        } else {
-            lines.push((seg, ""));
-        }
-    }
-    let dominant = if crlf * 2 > terminated { "\r\n" } else { "\n" };
-    (lines, dominant)
-}
-
 fn split_logical_lines(text: &str) -> (Vec<String>, bool) {
     let normalized = text.replace("\r\n", "\n");
     let had_trailing_nl = normalized.ends_with('\n');
@@ -458,9 +515,10 @@ fn line_indent_shift<'a>(actual: &'a str, expected: &'a str) -> Option<IndentShi
     }
 }
 
-fn matches_uniform_reindent(actual_window: &[(&str, &str)], old_lines: &[String]) -> bool {
+fn matches_uniform_reindent(actual_window: &[BorrowedLine<'_>], old_lines: &[String]) -> bool {
     let mut uniform: Option<IndentShift<'_>> = None;
-    for ((actual, _), expected) in actual_window.iter().zip(old_lines.iter()) {
+    for (line, expected) in actual_window.iter().zip(old_lines.iter()) {
+        let actual = line.text;
         if actual.trim() != expected.trim() {
             return false;
         }
@@ -480,15 +538,15 @@ fn matches_uniform_reindent(actual_window: &[(&str, &str)], old_lines: &[String]
 }
 
 fn reindent_replacement(
-    actual_window: &[(&str, &str)],
+    actual_window: &[BorrowedLine<'_>],
     old_lines: &[String],
     new_lines: &[String],
 ) -> Option<Vec<String>> {
     let Some(shift) = actual_window
         .iter()
         .zip(old_lines.iter())
-        .find(|((a, _), _)| !a.trim().is_empty())
-        .and_then(|((a, _), e)| line_indent_shift(a, e))
+        .find(|(a, _)| !a.text.trim().is_empty())
+        .and_then(|(a, e)| line_indent_shift(a.text, e))
     else {
         return Some(new_lines.to_vec());
     };
@@ -519,7 +577,8 @@ fn replace_by_line_window(
     all: bool,
     mode: LineMatchMode,
 ) -> Result<LineWindowOutcome> {
-    let (file_lines, dominant_eol) = split_preserving_eol(content);
+    let (file_lines, layout) = split_borrowed(content);
+    let dominant_eol = layout.eol;
     let (old_lines, old_trailing_nl) = split_logical_lines(old);
     if old_lines.is_empty() || old_lines.len() > file_lines.len() {
         return Ok(LineWindowOutcome::NoMatch);
@@ -536,7 +595,7 @@ fn replace_by_line_window(
             LineMatchMode::TrimEnd => slice
                 .iter()
                 .zip(old_lines.iter())
-                .all(|((actual, _), expected)| actual.trim_end() == expected.trim_end()),
+                .all(|(actual, expected)| actual.text.trim_end() == expected.trim_end()),
             LineMatchMode::TrimmedReindent => matches_uniform_reindent(slice, &old_lines),
         };
         if matched {
@@ -557,12 +616,12 @@ fn replace_by_line_window(
     let mut out = String::with_capacity(content.len() + new.len());
     let mut cursor = 0usize;
     for hit in hits {
-        for &(body, eol) in &file_lines[cursor..hit] {
-            out.push_str(body);
-            out.push_str(eol);
+        for line in &file_lines[cursor..hit] {
+            out.push_str(line.text);
+            out.push_str(line.eol_str());
         }
         let span = &file_lines[hit..hit + window];
-        let trailing_eol = span.last().map_or("", |(_, eol)| *eol);
+        let trailing_eol = span.last().map_or("", |line| line.eol_str());
         let replacement_lines = match mode {
             LineMatchMode::TrimEnd => raw_new_lines.clone(),
             LineMatchMode::TrimmedReindent => {
@@ -589,9 +648,9 @@ fn replace_by_line_window(
         }
         cursor = hit + window;
     }
-    for &(body, eol) in &file_lines[cursor..] {
-        out.push_str(body);
-        out.push_str(eol);
+    for line in &file_lines[cursor..] {
+        out.push_str(line.text);
+        out.push_str(line.eol_str());
     }
     Ok(LineWindowOutcome::Applied(out))
 }
@@ -635,17 +694,6 @@ fn mismatch_error(content: &str, old: &str, matches: usize, all: bool) -> anyhow
     anyhow::anyhow!(
         "{expectation}; found {matches} matches. File unchanged. Preserve source indentation and actual newlines in old/new; do not copy line-number prefixes. Use a unique exact block.{uniqueness}{hint}"
     )
-}
-
-pub(super) fn format_patch_receipt(receipt: String, outcome: &patch::PatchOutcome) -> String {
-    if outcome.fuzzy_hunks > 0 {
-        format!(
-            "{receipt} (applied {} hunk(s), {} with fuzzy offset)",
-            outcome.hunks_applied, outcome.fuzzy_hunks
-        )
-    } else {
-        format!("{receipt} (applied {} hunk(s))", outcome.hunks_applied)
-    }
 }
 
 #[cfg(test)]
@@ -735,5 +783,49 @@ mod tests {
             replace(content, "foo", "qux", true).unwrap(),
             "qux bar qux baz qux\n"
         );
+    }
+
+    #[test]
+    fn read_regular_file_bounded_enforces_size_regular_file_and_symlink_safety() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            read_regular_file_bounded(&dir.path().join("missing.txt"), 16, "symlink", "too big")
+                .unwrap()
+                .is_none()
+        );
+
+        let small = dir.path().join("small.txt");
+        std::fs::write(&small, b"hello").unwrap();
+        assert_eq!(
+            read_regular_file_bounded(&small, 5, "symlink", "too big")
+                .unwrap()
+                .as_deref(),
+            Some(b"hello".as_slice())
+        );
+        let too_big = read_regular_file_bounded(&small, 4, "symlink", "too big")
+            .unwrap_err()
+            .to_string();
+        assert!(too_big.contains("too big"), "{too_big}");
+
+        let sub = dir.path().join("subdir");
+        std::fs::create_dir(&sub).unwrap();
+        assert!(
+            read_regular_file_bounded(&sub, 16, "symlink", "too big")
+                .unwrap_err()
+                .to_string()
+                .contains("Not a regular file")
+        );
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.txt");
+            std::os::unix::fs::symlink(&small, &link).unwrap();
+            assert!(
+                read_regular_file_bounded(&link, 16, "symlink rejected", "too big")
+                    .unwrap_err()
+                    .to_string()
+                    .contains("symlink rejected")
+            );
+        }
     }
 }

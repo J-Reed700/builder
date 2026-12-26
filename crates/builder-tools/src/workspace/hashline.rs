@@ -138,48 +138,75 @@ pub fn parse_anchor(raw: &str) -> Result<LineAnchor> {
     })
 }
 
+/// Stateful verifier for checking a batch of [`LineAnchor`]s against one file
+/// in a single pass through [`LineRedactor`].
+///
+/// Redaction state advances monotonically up to the highest verified line so
+/// verifying `M` anchors across an `N`-line file performs O(N) total redaction
+/// work instead of O(M * N), while preserving exact multi-line secret tracking
+/// (such as PEM blocks).
+pub struct AnchorVerifier<'a> {
+    lines: &'a [&'a str],
+    redactor: LineRedactor,
+    redacted: Vec<bool>,
+}
+
+impl<'a> AnchorVerifier<'a> {
+    pub fn new(lines: &'a [&'a str]) -> Self {
+        Self {
+            lines,
+            redactor: LineRedactor::default(),
+            redacted: Vec::new(),
+        }
+    }
+
+    /// Verify that `anchor` points to an existing, non-redacted line in
+    /// `self.lines` whose current 16-bit line-indexed content hash matches
+    /// `anchor.hash`.
+    pub fn verify(&mut self, anchor: &LineAnchor) -> Result<()> {
+        ensure!(
+            anchor.line >= 1 && anchor.line <= self.lines.len(),
+            "Anchor {} targets line {}, but file only has {} lines",
+            anchor.display(),
+            anchor.line,
+            self.lines.len()
+        );
+        if self.redacted.len() < anchor.line {
+            let start = self.redacted.len();
+            self.redacted.reserve(anchor.line - start);
+            for line in &self.lines[start..anchor.line] {
+                let redacted = self.redactor.redact_line(line);
+                self.redacted.push(redacted != *line);
+            }
+        }
+        if self.redacted[anchor.line - 1] {
+            bail!(
+                "Line {} contains a redacted secret and cannot be edited via hashline anchors.",
+                anchor.line
+            );
+        }
+        let actual_line = self.lines[anchor.line - 1];
+        let actual_hash = line_hash(anchor.line, actual_line);
+        if actual_hash != anchor.hash {
+            bail!(
+                "Stale line anchor {}: line {} currently has hash `{}{}{}{}` (content: {:?}). Re-read the file with hashline=true and retry.",
+                anchor.display(),
+                anchor.line,
+                actual_hash[0] as char,
+                actual_hash[1] as char,
+                actual_hash[2] as char,
+                actual_hash[3] as char,
+                actual_line
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Verify that `anchor` points to an existing, non-redacted line in `lines`
 /// whose current 16-bit line-indexed content hash matches `anchor.hash`.
 pub fn verify_anchor(lines: &[&str], anchor: &LineAnchor) -> Result<()> {
-    ensure!(
-        anchor.line >= 1 && anchor.line <= lines.len(),
-        "Anchor {} targets line {}, but file only has {} lines",
-        anchor.display(),
-        anchor.line,
-        lines.len()
-    );
-    // Run the multi-line redactor up through the target line so PEM blocks and
-    // inline secrets alike are recognized and never trigger an infinite stale-
-    // hash loop.
-    let mut redactor = LineRedactor::default();
-    let mut target_redacted = false;
-    for (idx, line) in lines[..anchor.line].iter().enumerate() {
-        let redacted = redactor.redact_line(line);
-        if idx + 1 == anchor.line && redacted != *line {
-            target_redacted = true;
-        }
-    }
-    if target_redacted {
-        bail!(
-            "Line {} contains a redacted secret and cannot be edited via hashline anchors.",
-            anchor.line
-        );
-    }
-    let actual_line = lines[anchor.line - 1];
-    let actual_hash = line_hash(anchor.line, actual_line);
-    if actual_hash != anchor.hash {
-        bail!(
-            "Stale line anchor {}: line {} currently has hash `{}{}{}{}` (content: {:?}). Re-read the file with hashline=true and retry.",
-            anchor.display(),
-            anchor.line,
-            actual_hash[0] as char,
-            actual_hash[1] as char,
-            actual_hash[2] as char,
-            actual_hash[3] as char,
-            actual_line
-        );
-    }
-    Ok(())
+    AnchorVerifier::new(lines).verify(anchor)
 }
 
 #[cfg(test)]
@@ -255,6 +282,112 @@ mod tests {
         assert_eq!(
             format_redacted_hashline(42, "KEY=[REDACTED]"),
             "   42:----|KEY=[REDACTED]"
+        );
+    }
+
+    #[test]
+    fn anchor_verifier_matches_verify_anchor_across_batches_pem_blocks_and_mismatches() {
+        let lines = [
+            "fn header() {}",
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "MIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7Mhg0abcdef123456",
+            "-----END RSA PRIVATE KEY-----",
+            "let safe_middle = 42;",
+            "const KEY: &str = \"sk-ant-api03-1234567890abcdef1234567890abcdef\";",
+            "fn footer() {",
+            "    safe_middle + 1",
+            "}",
+        ];
+
+        let mut verifier = AnchorVerifier::new(&lines);
+        // Verify in descending, ascending, and interleaved order so monotonic
+        // scanning is exercised both forwards and via cached lookups.
+        let cases = [
+            LineAnchor {
+                line: 9,
+                hash: line_hash(9, lines[8]),
+            },
+            LineAnchor {
+                line: 5,
+                hash: line_hash(5, lines[4]),
+            },
+            // Inside multi-line PEM block (must be rejected as redacted).
+            LineAnchor {
+                line: 3,
+                hash: line_hash(3, lines[2]),
+            },
+            // Inline secret (must be rejected as redacted).
+            LineAnchor {
+                line: 6,
+                hash: line_hash(6, lines[5]),
+            },
+            // Stale hash on safe line (must emit identical mismatch error).
+            LineAnchor {
+                line: 8,
+                hash: {
+                    let h = line_hash(8, lines[7]);
+                    let flipped = if h[0] == b'0' { b'1' } else { b'0' };
+                    [flipped, h[1], h[2], h[3]]
+                },
+            },
+            // Out of bounds.
+            LineAnchor {
+                line: 99,
+                hash: *b"0000",
+            },
+            // Safe line before PEM block.
+            LineAnchor {
+                line: 1,
+                hash: line_hash(1, lines[0]),
+            },
+        ];
+
+        for anchor in &cases {
+            let batch_res = verifier.verify(anchor);
+            let single_res = verify_anchor(&lines, anchor);
+            match (batch_res, single_res) {
+                (Ok(()), Ok(())) => {}
+                (Err(batch_err), Err(single_err)) => {
+                    assert_eq!(batch_err.to_string(), single_err.to_string());
+                }
+                (batch, single) => {
+                    panic!(
+                        "mismatch for {}: batch={batch:?}, single={single:?}",
+                        anchor.display()
+                    );
+                }
+            }
+        }
+        // Confirm specific expected outcomes so neither path silently regresses.
+        assert!(verifier.verify(&cases[0]).is_ok());
+        assert!(verifier.verify(&cases[1]).is_ok());
+        assert!(
+            verifier
+                .verify(&cases[2])
+                .unwrap_err()
+                .to_string()
+                .contains("redacted secret")
+        );
+        assert!(
+            verifier
+                .verify(&cases[3])
+                .unwrap_err()
+                .to_string()
+                .contains("redacted secret")
+        );
+        assert!(
+            verifier
+                .verify(&cases[4])
+                .unwrap_err()
+                .to_string()
+                .contains("Stale line anchor")
+        );
+        assert!(
+            verifier
+                .verify(&cases[5])
+                .unwrap_err()
+                .to_string()
+                .contains("only has 9 lines")
         );
     }
 }
