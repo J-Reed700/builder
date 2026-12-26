@@ -23,6 +23,12 @@ use std::{
 };
 use tokio::sync::{oneshot, watch};
 
+/// Stack size for the remote execution worker thread and its Tokio worker
+/// threads (8 MiB, matching the standard Linux/macOS main-thread stack).
+/// Windows defaults to a smaller stack that deep debug agent futures overflow
+/// with `STATUS_STACK_OVERFLOW`.
+const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
+
 /// Drive `input` on a thread and runtime of its own, holding the host's
 /// `permit` until it ends; `started` says whether the message was accepted.
 pub(super) fn spawn_worker(
@@ -35,6 +41,7 @@ pub(super) fn spawn_worker(
 ) -> std::io::Result<()> {
     std::thread::Builder::new()
         .name("builder-remote".into())
+        .stack_size(WORKER_STACK_BYTES)
         .spawn(move || {
             let finish = FinishRun(run.clone());
             let _permit = permit;
@@ -43,6 +50,7 @@ pub(super) fn spawn_worker(
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
                     let runtime = tokio::runtime::Builder::new_multi_thread()
                         .worker_threads(2)
+                        .thread_stack_size(WORKER_STACK_BYTES)
                         .enable_all()
                         .build()?;
                     let result =
