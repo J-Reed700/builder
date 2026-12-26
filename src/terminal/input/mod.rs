@@ -10,12 +10,43 @@ pub mod model_settings;
 pub mod pipeline;
 pub mod review_panel;
 pub mod routing;
+mod screen;
 pub mod sessions;
 pub mod subagents;
 pub mod tasks;
 
 use crate::terminal::ui::{safe, theme};
+use buffer::{Buffer, Draft};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use layout::Layout;
+use screen::Screen;
+use std::{
+    collections::VecDeque,
+    io::{self, IsTerminal, Write},
+    time::{Duration, Instant},
+};
 use subagents::{AgentPanel, AgentRow, PanelAction};
+
+/// Whether interactive terminal widgets should fall back to plain line I/O:
+/// explicitly requested via `--plain`, running under `TERM=dumb`, or when
+/// stdin or stdout is not attached to a terminal.
+pub fn is_plain_terminal(plain_requested: bool) -> bool {
+    is_plain_terminal_with(
+        plain_requested,
+        std::env::var("TERM").ok().as_deref(),
+        io::stdin().is_terminal(),
+        io::stdout().is_terminal(),
+    )
+}
+
+fn is_plain_terminal_with(
+    plain_requested: bool,
+    term: Option<&str>,
+    stdin_tty: bool,
+    stdout_tty: bool,
+) -> bool {
+    plain_requested || term == Some("dumb") || !stdin_tty || !stdout_tty
+}
 
 /// What to tell the user about `text`, a line no command matched, when it was
 /// meant as a command; `None` when it is a prompt. Its first word, a `/` and
@@ -59,16 +90,6 @@ pub fn unknown_command(text: &str) -> Option<String> {
         None => None,
     }
 }
-use buffer::{Buffer, Draft};
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-mod screen;
-use layout::Layout;
-use screen::Screen;
-use std::{
-    collections::VecDeque,
-    io::{self, Write},
-    time::{Duration, Instant},
-};
 
 pub enum Input {
     Submit(String),
@@ -207,11 +228,7 @@ impl Composer {
         poll: &mut dyn ComposerPoll,
     ) -> io::Result<Input> {
         let mut screen = Screen::enter()?;
-        self.note.clear();
-        self.history_index = None;
-        self.menu_dismissed = false;
-        self.completion = 0;
-        self.panel.focused = false;
+        self.reset_interactive_state();
         let mut current_status = status.to_owned();
         let mut last_agent_version: Option<u64> = None;
         let mut last_tick = Instant::now();
@@ -219,132 +236,37 @@ impl Composer {
             last_agent_version = Some(ver);
             self.panel.update(rows);
         }
-        let draw_frame = |screen: &mut Screen,
-                          composer: &Composer,
-                          status: &str,
-                          pending_reports: bool|
-         -> io::Result<()> {
-            let panel_width = screen.width.saturating_sub(4) as usize;
-            let panel_lines = composer.panel.render_lines(panel_width, 6);
-            let hint = if composer.panel.focused {
-                "↑/↓ select agent · enter open transcript · x stop · esc back to prompt".to_owned()
-            } else if pending_reports && !composer.buffer.is_empty() {
-                format!("{} · subagent report ready", composer.hint())
-            } else if composer.panel.is_visible() {
-                format!("{} · ↓ agents · /tasks", composer.hint())
-            } else {
-                composer.hint()
-            };
-            screen.draw(
-                &composer.buffer,
-                status,
-                &hint,
-                &composer.menu(),
-                &panel_lines,
-                composer.panel.focused,
-            )
-        };
-        draw_frame(
-            &mut screen,
-            self,
-            &current_status,
-            poll.has_pending_completion(),
-        )?;
+        self.draw_frame(&mut screen, &current_status, poll.has_pending_completion())?;
         loop {
-            if poll.has_pending_approval() {
+            if let Some(wake) = self.pending_background_input(poll) {
                 screen.clear()?;
-                return Ok(Input::SubagentApproval);
+                return Ok(wake);
             }
-            if poll.has_pending_completion() && self.buffer.is_empty() && !self.panel.focused {
-                screen.clear()?;
-                return Ok(Input::SubagentCompleted);
-            }
-            let notices = poll.notices();
-            let mut dirty = !notices.is_empty();
-            if dirty {
-                screen.print_above(&notices)?;
-            }
-            if let Some(updated) = poll.status_update()
-                && updated != current_status
-            {
-                current_status = updated;
-                dirty = true;
-            }
-            if let Some((ver, rows)) = poll.agent_rows() {
-                let active_tick = rows.iter().any(|r| {
-                    matches!(
-                        r.status,
-                        subagents::AgentRowStatus::Running
-                            | subagents::AgentRowStatus::WaitingApproval
-                    )
-                }) && last_tick.elapsed() >= Duration::from_secs(1);
-                if last_agent_version != Some(ver) || active_tick {
-                    last_agent_version = Some(ver);
-                    last_tick = Instant::now();
-                    self.panel.update(rows);
-                    dirty = true;
-                }
-            }
-            if dirty {
-                draw_frame(
-                    &mut screen,
-                    self,
-                    &current_status,
-                    poll.has_pending_completion(),
-                )?;
+            if self.sync_background_state(
+                &mut screen,
+                poll,
+                &mut current_status,
+                &mut last_agent_version,
+                &mut last_tick,
+            )? {
+                self.draw_frame(&mut screen, &current_status, poll.has_pending_completion())?;
             }
             // Poll briefly so a background operation can refresh the status
             // line or subagent panel even when the user has not pressed a key.
             if !event::poll(Duration::from_millis(80))? {
                 continue;
             }
-            let event = event::read()?;
-            let start = Instant::now();
-            let mut outcome = self.handle_with(event, screen.content_width, poll);
-            // Drain an input burst within one frame, avoiding a full repaint per
-            // keystroke. A bracketed paste is one insertion and one repaint.
-            while matches!(outcome, Outcome::Continue)
-                && start.elapsed() < Duration::from_millis(8)
-                && event::poll(Duration::ZERO)?
-            {
-                outcome = self.handle_with(event::read()?, screen.content_width, poll);
-            }
+            let outcome = self.drain_input_burst(event::read()?, screen.content_width, poll)?;
             match outcome {
                 Outcome::Clipboard => {
-                    self.note = "Reading clipboard directly…".into();
-                    draw_frame(
-                        &mut screen,
-                        self,
-                        &current_status,
-                        poll.has_pending_completion(),
-                    )?;
-                    match clipboard::read(buffer::MAX_INPUT_BYTES - self.buffer.draft.bytes) {
-                        Ok(text) if text.is_empty() => {
-                            self.note = "Clipboard is empty or contains no text".into();
-                        }
-                        Ok(text) => {
-                            self.handle_with(Event::Paste(text), screen.content_width, poll);
-                        }
-                        Err(error) => self.note = error.to_string(),
-                    }
-                    draw_frame(
-                        &mut screen,
-                        self,
-                        &current_status,
-                        poll.has_pending_completion(),
-                    )?;
+                    self.read_clipboard_into_draft(&mut screen, &current_status, poll)?;
                 }
                 Outcome::BackgroundForeground => {
                     let moved = poll.background_foreground();
                     if moved > 0 {
                         self.note = format!("Moved {moved} subagent(s) to background");
                     }
-                    draw_frame(
-                        &mut screen,
-                        self,
-                        &current_status,
-                        poll.has_pending_completion(),
-                    )?;
+                    self.draw_frame(&mut screen, &current_status, poll.has_pending_completion())?;
                 }
                 Outcome::InspectSubagent(session_id) => {
                     screen.clear()?;
@@ -355,54 +277,10 @@ impl Composer {
                     return Ok(Input::StopSubagent(call_id));
                 }
                 Outcome::Submit => {
-                    let text = self.buffer.content();
-                    if text.trim().is_empty() {
+                    if self.buffer.content().trim().is_empty() {
                         continue;
                     }
-                    screen.clear()?;
-                    let preview_width = screen.content_width;
-                    drop(screen);
-                    let label = if self.buffer.pastes() > 0 {
-                        format!(
-                            "{} · {} paste blocks",
-                            buffer::size(text.len()),
-                            self.buffer.pastes()
-                        )
-                    } else {
-                        String::new()
-                    };
-                    let visible = self
-                        .buffer
-                        .draft
-                        .atoms
-                        .iter()
-                        .map(|atom| atom.display())
-                        .collect::<String>();
-                    let preview = layout::wrap(&visible, preview_width);
-                    println!(
-                        "\n  {} {}",
-                        theme::accent("›"),
-                        theme::title(&if label.is_empty() {
-                            "You".into()
-                        } else {
-                            format!("You · {label}")
-                        })
-                    );
-                    for line in preview.iter().take(6) {
-                        println!("    {}", safe(line));
-                    }
-                    if preview.len() > 6 {
-                        println!(
-                            "    {}",
-                            theme::muted(&format!(
-                                "… {} more lines · full prompt saved",
-                                preview.len() - 6
-                            ))
-                        );
-                    }
-                    self.remember();
-                    self.buffer.restore(Draft::default());
-                    return Ok(Input::Submit(text));
+                    return Ok(Input::Submit(self.finalize_submission(screen)?));
                 }
                 Outcome::Exit => {
                     screen.clear()?;
@@ -413,16 +291,188 @@ impl Composer {
                     return Ok(Input::Interrupt);
                 }
                 Outcome::Continue => {
-                    draw_frame(
-                        &mut screen,
-                        self,
-                        &current_status,
-                        poll.has_pending_completion(),
-                    )?;
+                    self.draw_frame(&mut screen, &current_status, poll.has_pending_completion())?;
                 }
             }
         }
     }
+
+    fn reset_interactive_state(&mut self) {
+        self.note.clear();
+        self.history_index = None;
+        self.menu_dismissed = false;
+        self.completion = 0;
+        self.panel.focused = false;
+    }
+
+    fn interactive_hint(&self, pending_reports: bool) -> String {
+        if self.panel.focused {
+            "↑/↓ select agent · enter open transcript · x stop · esc back to prompt".to_owned()
+        } else if pending_reports && !self.buffer.is_empty() {
+            format!("{} · subagent report ready", self.hint())
+        } else if self.panel.is_visible() {
+            format!("{} · ↓ agents · /tasks", self.hint())
+        } else {
+            self.hint()
+        }
+    }
+
+    fn draw_frame(
+        &self,
+        screen: &mut Screen,
+        status: &str,
+        pending_reports: bool,
+    ) -> io::Result<()> {
+        let panel_width = screen.width.saturating_sub(4) as usize;
+        let panel_lines = self.panel.render_lines(panel_width, 6);
+        let hint = self.interactive_hint(pending_reports);
+        screen.draw(
+            &self.buffer,
+            status,
+            &hint,
+            &self.menu(),
+            &panel_lines,
+            self.panel.focused,
+        )
+    }
+
+    fn pending_background_input(&self, poll: &mut dyn ComposerPoll) -> Option<Input> {
+        if poll.has_pending_approval() {
+            return Some(Input::SubagentApproval);
+        }
+        if poll.has_pending_completion() && self.buffer.is_empty() && !self.panel.focused {
+            return Some(Input::SubagentCompleted);
+        }
+        None
+    }
+
+    fn sync_background_state(
+        &mut self,
+        screen: &mut Screen,
+        poll: &mut dyn ComposerPoll,
+        current_status: &mut String,
+        last_agent_version: &mut Option<u64>,
+        last_tick: &mut Instant,
+    ) -> io::Result<bool> {
+        let notices = poll.notices();
+        let mut dirty = !notices.is_empty();
+        if dirty {
+            screen.print_above(&notices)?;
+        }
+        if let Some(updated) = poll.status_update()
+            && updated != *current_status
+        {
+            *current_status = updated;
+            dirty = true;
+        }
+        if let Some((ver, rows)) = poll.agent_rows() {
+            let active_tick = rows.iter().any(|r| {
+                matches!(
+                    r.status,
+                    subagents::AgentRowStatus::Running | subagents::AgentRowStatus::WaitingApproval
+                )
+            }) && last_tick.elapsed() >= Duration::from_secs(1);
+            if *last_agent_version != Some(ver) || active_tick {
+                *last_agent_version = Some(ver);
+                *last_tick = Instant::now();
+                self.panel.update(rows);
+                dirty = true;
+            }
+        }
+        Ok(dirty)
+    }
+
+    fn drain_input_burst(
+        &mut self,
+        first: Event,
+        width: usize,
+        poll: &mut dyn ComposerPoll,
+    ) -> io::Result<Outcome> {
+        let start = Instant::now();
+        let mut outcome = self.handle_with(first, width, poll);
+        // Drain an input burst within one frame, avoiding a full repaint per
+        // keystroke. A bracketed paste is one insertion and one repaint.
+        while matches!(outcome, Outcome::Continue)
+            && start.elapsed() < Duration::from_millis(8)
+            && event::poll(Duration::ZERO)?
+        {
+            outcome = self.handle_with(event::read()?, width, poll);
+        }
+        Ok(outcome)
+    }
+
+    fn read_clipboard_into_draft(
+        &mut self,
+        screen: &mut Screen,
+        status: &str,
+        poll: &mut dyn ComposerPoll,
+    ) -> io::Result<()> {
+        self.note = "Reading clipboard directly…".into();
+        self.draw_frame(screen, status, poll.has_pending_completion())?;
+        match clipboard::read(buffer::MAX_INPUT_BYTES - self.buffer.draft.bytes) {
+            Ok(text) if text.is_empty() => {
+                self.note = "Clipboard is empty or contains no text".into();
+            }
+            Ok(text) => {
+                self.handle_with(Event::Paste(text), screen.content_width, poll);
+            }
+            Err(error) => self.note = error.to_string(),
+        }
+        self.draw_frame(screen, status, poll.has_pending_completion())
+    }
+
+    fn finalize_submission(&mut self, mut screen: Screen) -> io::Result<String> {
+        let text = self.buffer.content();
+        screen.clear()?;
+        let preview_width = screen.content_width;
+        drop(screen);
+        self.print_submitted_preview(&text, preview_width);
+        self.remember();
+        self.buffer.restore(Draft::default());
+        Ok(text)
+    }
+
+    fn print_submitted_preview(&self, text: &str, preview_width: usize) {
+        let label = if self.buffer.pastes() > 0 {
+            format!(
+                "{} · {} paste blocks",
+                buffer::size(text.len()),
+                self.buffer.pastes()
+            )
+        } else {
+            String::new()
+        };
+        let visible = self
+            .buffer
+            .draft
+            .atoms
+            .iter()
+            .map(|atom| atom.display())
+            .collect::<String>();
+        let preview = layout::wrap(&visible, preview_width);
+        println!(
+            "\n  {} {}",
+            theme::accent("›"),
+            theme::title(&if label.is_empty() {
+                "You".into()
+            } else {
+                format!("You · {label}")
+            })
+        );
+        for line in preview.iter().take(6) {
+            println!("    {}", safe(line));
+        }
+        if preview.len() > 6 {
+            println!(
+                "    {}",
+                theme::muted(&format!(
+                    "… {} more lines · full prompt saved",
+                    preview.len() - 6
+                ))
+            );
+        }
+    }
+
     fn remember(&mut self) {
         let draft = self.buffer.draft.clone();
         self.history_bytes += draft.bytes;
@@ -540,131 +590,155 @@ impl Composer {
     fn handle_with(&mut self, event: Event, width: usize, poll: &mut dyn ComposerPoll) -> Outcome {
         match event {
             Event::Paste(text) => {
-                self.completion = 0;
-                self.menu_dismissed = false;
-                self.note = match self.buffer.insert(&text, true) {
-                    Ok(()) => format!(
-                        "{} pasted · full text retained · enter to send · ctrl+z undo",
-                        buffer::size(text.len())
-                    ),
-                    Err(error) => error.into(),
-                };
+                self.handle_paste(&text);
+                Outcome::Continue
             }
             Event::Key(key) if key.kind != KeyEventKind::Release => {
-                self.note.clear();
-                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-                let alt = key.modifiers.contains(KeyModifiers::ALT);
-                if self.panel.focused {
-                    if ctrl && key.code == KeyCode::Char('c') {
-                        self.panel.focused = false;
-                        return Outcome::Continue;
-                    }
-                    match self.panel.handle_key(key.code, key.modifiers) {
-                        PanelAction::None | PanelAction::ReturnToPrompt => {
-                            return Outcome::Continue;
-                        }
-                        PanelAction::Inspect(session_id) => {
-                            return Outcome::InspectSubagent(session_id);
-                        }
-                        PanelAction::Stop(call_id) => {
-                            return Outcome::StopSubagent(call_id);
-                        }
-                    }
-                }
-                match key.code {
-                    KeyCode::Enter if alt || key.modifiers.contains(KeyModifiers::SHIFT) => {
-                        self.insert("\n")
-                    }
-                    KeyCode::Enter => {
-                        let options = self.suggestions();
-                        if !options.is_empty()
-                            && self.buffer.content() != options[self.completion % options.len()].0
-                        {
-                            self.complete();
-                        } else {
-                            return Outcome::Submit;
-                        }
-                    }
-                    KeyCode::Char('b') if ctrl => return Outcome::BackgroundForeground,
-                    KeyCode::Char('j') if ctrl => self.insert("\n"),
-                    KeyCode::Char('v') if ctrl => return Outcome::Clipboard,
-                    KeyCode::Char('c') if ctrl => {
-                        if poll.cancel_background() {
-                            self.note = "Cancelling compaction…".into();
-                            return Outcome::Continue;
-                        }
-                        if self.buffer.is_empty() {
-                            return Outcome::Interrupt;
-                        }
-                        self.buffer.clear();
-                        self.note =
-                            "Draft cleared · ctrl+z restores it · ctrl+c again exits".into();
-                    }
-                    KeyCode::Char('d') if ctrl && self.buffer.is_empty() => return Outcome::Exit,
-                    KeyCode::Char('a') if ctrl => self.buffer.home(),
-                    KeyCode::Char('e') if ctrl => self.buffer.end(),
-                    KeyCode::Char('u') if ctrl => self.buffer.clear(),
-                    KeyCode::Char('w') if ctrl => self.buffer.delete_word(),
-                    KeyCode::Char('z') if ctrl => self.buffer.undo(),
-                    KeyCode::Char('y') if ctrl => self.buffer.redo(),
-                    KeyCode::Char('p') if ctrl => self.history(true),
-                    KeyCode::Char('n') if ctrl => self.history(false),
-                    KeyCode::Char(c) if !ctrl && !alt => self.insert(&c.to_string()),
-                    KeyCode::Left => self.buffer.left(),
-                    KeyCode::Right => self.buffer.right(),
-                    KeyCode::Home => self.buffer.home(),
-                    KeyCode::End => self.buffer.end(),
-                    KeyCode::Backspace => self.buffer.backspace(),
-                    KeyCode::Delete => self.buffer.delete(),
-                    KeyCode::Up | KeyCode::Down if !self.suggestions().is_empty() => {
-                        let count = self.suggestions().len();
-                        self.completion = if key.code == KeyCode::Down {
-                            (self.completion + 1) % count
-                        } else {
-                            (self.completion + count - 1) % count
-                        };
-                    }
-                    KeyCode::Down if alt && self.panel.is_visible() => {
-                        self.panel.focus_first_subagent();
-                    }
-                    KeyCode::Up | KeyCode::Down => {
-                        let layout = Layout::new(&self.buffer, width);
-                        let down = key.code == KeyCode::Down;
-                        if down
-                            && layout.cursor.0 + 1 == layout.lines.len()
-                            && self.history_index.is_none()
-                            && self.panel.is_visible()
-                        {
-                            self.panel.focus_first_subagent();
-                        } else if (!down && layout.cursor.0 == 0)
-                            || (down && layout.cursor.0 + 1 == layout.lines.len())
-                        {
-                            if self.buffer.is_empty() || self.history_index.is_some() {
-                                self.history(!down);
-                            }
-                        } else {
-                            self.buffer.draft.cursor =
-                                layout.vertical(self.buffer.draft.cursor, down);
-                        }
-                    }
-                    KeyCode::Tab => self.complete(),
-                    KeyCode::BackTab => {
-                        let count = self.suggestions().len();
-                        if count > 0 {
-                            self.completion = (self.completion + 1) % count;
-                        }
-                    }
-                    KeyCode::Esc => {
-                        self.menu_dismissed = true;
-                        self.note = "ctrl+u clear · ctrl+z undo · ctrl+p / ctrl+n history".into();
-                    }
-                    _ => {}
-                }
+                self.handle_key_event(key, width, poll)
+            }
+            _ => Outcome::Continue,
+        }
+    }
+
+    fn handle_paste(&mut self, text: &str) {
+        self.completion = 0;
+        self.menu_dismissed = false;
+        self.note = match self.buffer.insert(text, true) {
+            Ok(()) => format!(
+                "{} pasted · full text retained · enter to send · ctrl+z undo",
+                buffer::size(text.len())
+            ),
+            Err(error) => error.into(),
+        };
+    }
+
+    fn handle_key_event(
+        &mut self,
+        key: KeyEvent,
+        width: usize,
+        poll: &mut dyn ComposerPoll,
+    ) -> Outcome {
+        self.note.clear();
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if self.panel.focused {
+            return self.handle_panel_key(key, ctrl);
+        }
+        match key.code {
+            KeyCode::Enter => return self.handle_enter(key.modifiers, alt),
+            KeyCode::Char(c) if ctrl => return self.handle_ctrl_key(c, poll),
+            KeyCode::Char(c) if !alt => self.insert(&c.to_string()),
+            KeyCode::Left => self.buffer.left(),
+            KeyCode::Right => self.buffer.right(),
+            KeyCode::Home => self.buffer.home(),
+            KeyCode::End => self.buffer.end(),
+            KeyCode::Backspace => self.buffer.backspace(),
+            KeyCode::Delete => self.buffer.delete(),
+            KeyCode::Up | KeyCode::Down if !self.suggestions().is_empty() => {
+                self.step_completion(key.code == KeyCode::Down);
+            }
+            KeyCode::Down if alt && self.panel.is_visible() => {
+                self.panel.focus_first_subagent();
+            }
+            KeyCode::Up | KeyCode::Down => {
+                self.handle_vertical_navigation(key.code == KeyCode::Down, width);
+            }
+            KeyCode::Tab => self.complete(),
+            KeyCode::BackTab => self.step_completion(true),
+            KeyCode::Esc => {
+                self.menu_dismissed = true;
+                self.note = "ctrl+u clear · ctrl+z undo · ctrl+p / ctrl+n history".into();
             }
             _ => {}
         }
         Outcome::Continue
     }
+
+    fn handle_panel_key(&mut self, key: KeyEvent, ctrl: bool) -> Outcome {
+        if ctrl && key.code == KeyCode::Char('c') {
+            self.panel.focused = false;
+            return Outcome::Continue;
+        }
+        match self.panel.handle_key(key.code, key.modifiers) {
+            PanelAction::None | PanelAction::ReturnToPrompt => Outcome::Continue,
+            PanelAction::Inspect(session_id) => Outcome::InspectSubagent(session_id),
+            PanelAction::Stop(call_id) => Outcome::StopSubagent(call_id),
+        }
+    }
+
+    fn handle_enter(&mut self, modifiers: KeyModifiers, alt: bool) -> Outcome {
+        if alt || modifiers.contains(KeyModifiers::SHIFT) {
+            self.insert("\n");
+            return Outcome::Continue;
+        }
+        let options = self.suggestions();
+        if !options.is_empty()
+            && self.buffer.content() != options[self.completion % options.len()].0
+        {
+            self.complete();
+            Outcome::Continue
+        } else {
+            Outcome::Submit
+        }
+    }
+
+    fn handle_ctrl_key(&mut self, key: char, poll: &mut dyn ComposerPoll) -> Outcome {
+        match key {
+            'b' => return Outcome::BackgroundForeground,
+            'j' => self.insert("\n"),
+            'v' => return Outcome::Clipboard,
+            'c' => {
+                if poll.cancel_background() {
+                    self.note = "Cancelling compaction…".into();
+                    return Outcome::Continue;
+                }
+                if self.buffer.is_empty() {
+                    return Outcome::Interrupt;
+                }
+                self.buffer.clear();
+                self.note = "Draft cleared · ctrl+z restores it · ctrl+c again exits".into();
+            }
+            'd' if self.buffer.is_empty() => return Outcome::Exit,
+            'a' => self.buffer.home(),
+            'e' => self.buffer.end(),
+            'u' => self.buffer.clear(),
+            'w' => self.buffer.delete_word(),
+            'z' => self.buffer.undo(),
+            'y' => self.buffer.redo(),
+            'p' => self.history(true),
+            'n' => self.history(false),
+            _ => {}
+        }
+        Outcome::Continue
+    }
+
+    fn step_completion(&mut self, forward: bool) {
+        let count = self.suggestions().len();
+        if count == 0 {
+            return;
+        }
+        self.completion = if forward {
+            (self.completion + 1) % count
+        } else {
+            (self.completion + count - 1) % count
+        };
+    }
+
+    fn handle_vertical_navigation(&mut self, down: bool, width: usize) {
+        let layout = Layout::new(&self.buffer, width);
+        let at_bottom = layout.cursor.0 + 1 == layout.lines.len();
+        let at_top = layout.cursor.0 == 0;
+        if down && at_bottom && self.history_index.is_none() && self.panel.is_visible() {
+            self.panel.focus_first_subagent();
+        } else if (!down && at_top) || (down && at_bottom) {
+            if self.buffer.is_empty() || self.history_index.is_some() {
+                self.history(!down);
+            }
+        } else {
+            self.buffer.draft.cursor = layout.vertical(self.buffer.draft.cursor, down);
+        }
+    }
+
     fn insert(&mut self, text: &str) {
         self.completion = 0;
         self.menu_dismissed = false;
@@ -681,6 +755,36 @@ mod tests {
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> Event {
         Event::Key(KeyEvent::new(code, modifiers))
+    }
+
+    #[test]
+    fn plain_terminal_detection_checks_flag_term_and_ttys() {
+        assert!(!is_plain_terminal_with(
+            false,
+            Some("xterm-256color"),
+            true,
+            true
+        ));
+        assert!(!is_plain_terminal_with(false, None, true, true));
+        assert!(is_plain_terminal_with(
+            true,
+            Some("xterm-256color"),
+            true,
+            true
+        ));
+        assert!(is_plain_terminal_with(false, Some("dumb"), true, true));
+        assert!(is_plain_terminal_with(
+            false,
+            Some("xterm-256color"),
+            false,
+            true
+        ));
+        assert!(is_plain_terminal_with(
+            false,
+            Some("xterm-256color"),
+            true,
+            false
+        ));
     }
 
     #[test]

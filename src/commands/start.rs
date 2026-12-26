@@ -10,7 +10,10 @@ use anyhow::{Context, Result, bail, ensure};
 use builder::{
     presentation::{format_gate_status_line, format_model_entry_line},
     terminal::{
-        input::model::{Current, ModelPick},
+        input::{
+            is_plain_terminal,
+            model::{Current, ModelPick},
+        },
         ui,
     },
 };
@@ -32,6 +35,8 @@ use console::style;
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 
+type StoreLockGuard = <Store as SessionLocks>::Guard;
+
 /// Start the session `cli` asks for, or report on its profile.
 pub(crate) async fn run(
     cli: &Cli,
@@ -48,18 +53,94 @@ pub(crate) async fn run(
         .as_ref()
         .map_or_else(|| cli.workspace.clone(), |saved| saved.workspace.clone());
     let interactive = cli.is_interactive();
-    // The one read of the workspace's gated files for this start: the trust
-    // prompt, the project settings, the hooks and the MCP servers all use it.
-    let mut gate = Gate::read(&workspace_dir, &config.trusted_workspaces)?;
+    let gate = read_workspace_gate(
+        &workspace_dir,
+        interactive,
+        &mut config,
+        &mut baseline,
+        &config_home,
+    )?;
+    let diagnosing = matches!(cli.command, Some(Command::Models { .. } | Command::Doctor));
+    let selected =
+        resolve_selection(cli, &config, &gate, resume.as_ref(), diagnosing, &mut store).await?;
+
+    if diagnosing {
+        return run_diagnostics(cli, selected, &home, &config_home, &gate, &mut store).await;
+    }
+
+    let launch_dirs = LaunchDirs {
+        home,
+        config_home,
+        workspace_dir,
+    };
+    let Some(prepared) = open_workspace_and_session(
+        cli,
+        &launch_dirs,
+        &config,
+        &gate,
+        resume,
+        selected,
+        &mut store,
+    )
+    .await?
+    else {
+        return Ok(());
+    };
+
+    launch_agent(
+        interactive,
+        prepared,
+        launch_dirs,
+        config,
+        cli.plain,
+        &mut store,
+    )
+    .await
+}
+
+struct LaunchDirs {
+    home: PathBuf,
+    config_home: PathBuf,
+    workspace_dir: PathBuf,
+}
+
+/// The one read of the workspace's gated files for this start: the trust
+/// prompt, the project settings, the hooks and the MCP servers all use it.
+fn read_workspace_gate(
+    workspace_dir: &Path,
+    interactive: bool,
+    config: &mut Config,
+    baseline: &mut ConfigBaseline,
+    config_home: &Path,
+) -> Result<Gate> {
+    let mut gate = Gate::read(workspace_dir, &config.trusted_workspaces)?;
     if interactive && trust::may_prompt(io::stdin().is_terminal(), io::stderr().is_terminal()) {
         // The one place Builder asks about trust at start; everything else
         // only reports. The review goes to stderr, so both ends must be a
         // terminal or the user would answer a prompt they cannot see.
-        trust::offer(&mut config, &mut baseline, &config_home, &mut gate)?;
+        trust::offer(config, baseline, config_home, &mut gate)?;
     }
-    let diagnosing = matches!(cli.command, Some(Command::Models { .. } | Command::Doctor));
-    let mut selection =
-        Selection::open(cli, &config, &gate, resume.as_ref(), diagnosing, &mut store).await?;
+    Ok(gate)
+}
+
+/// Phase 1 output: selected profile stack, endpoint (except `models --all`),
+/// canonicalized model, and portable typed flags.
+struct SelectedProfile {
+    selection: Selection,
+    references: Option<anyhow::Error>,
+    provider: Option<Endpoint>,
+    typed: TypedFlags,
+}
+
+async fn resolve_selection(
+    cli: &Cli,
+    config: &Config,
+    gate: &Gate,
+    resume: Option<&Session>,
+    diagnosing: bool,
+    store: &mut Store,
+) -> Result<SelectedProfile> {
+    let mut selection = Selection::open(cli, config, gate, resume, diagnosing, store).await?;
     // Diagnostics report what the profile would trip over; every other command
     // refuses to start on it, before asking the server anything.
     let references = match selection
@@ -71,59 +152,119 @@ pub(crate) async fn run(
         checked => checked.map(|()| None)?,
     };
     // Each profile's failure to build an endpoint is a warning of its own, so
-    // an active profile that cannot build one does not stop the listing.
-    if let Some(Command::Models { all: true }) = &cli.command {
-        return diagnostics::list_all(&selection.stack, &selection.resolved).await;
-    }
-    let mut provider = Endpoint::new(selection.profile().clone())?;
-    selection.canonical_model(cli, &mut provider).await?;
+    // an active profile that cannot build one does not stop `models --all`.
+    let provider = if matches!(cli.command, Some(Command::Models { all: true })) {
+        None
+    } else {
+        let mut endpoint = Endpoint::new(selection.profile().clone())?;
+        selection.canonical_model(cli, &mut endpoint).await?;
+        Some(endpoint)
+    };
     // What was typed, and the endpoint it was typed for: a session that moves
     // to another profile keeps only the portable part, and gets all of it
     // back on returning here.
     let typed = TypedFlags::for_stack(selection.flags.clone(), &selection.stack);
-    if diagnosing {
-        let doctor = matches!(cli.command, Some(Command::Doctor));
-        let diagnosis = diagnostics::Diagnosis {
-            doctor,
-            references: references.as_ref(),
-            home: &home,
-            config_home: &config_home,
-            gate: &gate,
-            stack: &selection.stack,
-            resolved: &selection.resolved,
-        };
-        diagnostics::run(diagnosis, &provider, &mut store).await?;
-        // `doctor` prints each failure it finds; it must also say so in its
-        // exit status, so a script can tell.
-        ensure!(
-            !doctor || (references.is_none() && !selection.project_problem),
-            "doctor found a problem; see the lines marked ✗ above"
-        );
-        return Ok(());
+    Ok(SelectedProfile {
+        selection,
+        references,
+        provider,
+        typed,
+    })
+}
+
+/// Phase 2: run `builder models` or `builder doctor` against the resolved
+/// selection without opening a workspace or session.
+async fn run_diagnostics(
+    cli: &Cli,
+    selected: SelectedProfile,
+    home: &Path,
+    config_home: &Path,
+    gate: &Gate,
+    store: &mut Store,
+) -> Result<()> {
+    if matches!(cli.command, Some(Command::Models { all: true })) {
+        return diagnostics::list_all(&selected.selection.stack, &selected.selection.resolved)
+            .await;
     }
+    let provider = selected
+        .provider
+        .as_ref()
+        .context("Missing endpoint for diagnostics")?;
+    let doctor = matches!(cli.command, Some(Command::Doctor));
+    let diagnosis = diagnostics::Diagnosis {
+        doctor,
+        references: selected.references.as_ref(),
+        home,
+        config_home,
+        gate,
+        stack: &selected.selection.stack,
+        resolved: &selected.selection.resolved,
+    };
+    diagnostics::run(diagnosis, provider, store).await?;
+    // `doctor` prints each failure it finds; it must also say so in its
+    // exit status, so a script can tell.
+    ensure!(
+        !doctor || (selected.references.is_none() && !selected.selection.project_problem),
+        "doctor found a problem; see the lines marked ✗ above"
+    );
+    Ok(())
+}
+
+/// Phase 3 output: locked session, equipped agent, initial prompt/images, and
+/// any managed local-server interrupt guard.
+struct PreparedSession {
+    agent: Agent<Endpoint>,
+    stack: Stack,
+    typed: TypedFlags,
+    overrides: ProfileOverrides,
+    approval_locked: bool,
+    initial_prompt: Option<String>,
+    initial_images: Vec<String>,
+    interrupt: Option<local::ExitOnInterrupt>,
+    _lock_guard: StoreLockGuard,
+}
+
+/// Phase 3: validate interactive chat requirements, open the workspace and
+/// session lock, persist initial session metadata, and equip the agent.
+async fn open_workspace_and_session(
+    cli: &Cli,
+    dirs: &LaunchDirs,
+    config: &Config,
+    gate: &Gate,
+    resume: Option<Session>,
+    selected: SelectedProfile,
+    store: &mut Store,
+) -> Result<Option<PreparedSession>> {
+    let SelectedProfile {
+        mut selection,
+        provider,
+        typed,
+        ..
+    } = selected;
     ensure!(
         selection.profile().supports_chat(),
         "This profile is for embedding/autocomplete/reranking; select a chat model with --profile"
     );
+    let mut provider = provider.context("Missing endpoint for session start")?;
     if cli.pick_model
         && !selection
-            .pick_model(cli, &config, &typed, &mut provider)
+            .pick_model(cli, config, &typed, &mut provider)
             .await?
     {
-        return Ok(());
+        return Ok(None);
     }
-    if interactive {
+    if cli.is_interactive() {
         ensure!(
             io::stdin().is_terminal(),
             "Interactive mode requires a terminal. Use builder run - for piped input."
         );
     }
     // Once the model is settled, and before the session that needs it.
-    let interrupt = start_local_server(&selection, &provider, &home).await?;
+    let interrupt = start_local_server(&selection, &provider, &dirs.home).await?;
     let workspace = Workspace::open(
-        &workspace_dir,
-        &gate,
-        &config_home,
+        &dirs.workspace_dir,
+        gate,
+        &dirs.config_home,
         WorkspacePolicy::of(selection.stack.config()),
     )?;
     for notice in workspace.notices() {
@@ -138,15 +279,15 @@ pub(crate) async fn run(
     let session = match resume {
         Some(saved) => saved.id,
         None => create(
-            &mut store,
+            store,
             &selection,
             &workspace,
-            &config_home,
+            &dirs.config_home,
             initial_prompt.as_deref(),
         )?,
     };
-    let _guard = store.lock(&session)?;
-    let approval = save_start(cli, &mut store, &session, &selection, moved)?;
+    let lock_guard = store.lock(&session)?;
+    let approval = save_start(cli, store, &session, &selection, moved)?;
     let Selection {
         stack,
         overrides,
@@ -154,14 +295,14 @@ pub(crate) async fn run(
         ..
     } = selection;
     let small = stack.utility_target(
-        &config,
+        config,
         &resolved.profile,
         &SessionInputs {
             overrides,
             flags: typed.clone(),
         },
     )?;
-    let (mut agent, extensions_failed) = Agent::new(
+    let (agent, extensions_failed) = Agent::new(
         provider,
         resolved.profile,
         workspace,
@@ -169,7 +310,7 @@ pub(crate) async fn run(
         approval.mode,
         cli.max_rounds.map(usize::from),
     )
-    .equip(&config, &config_home, small)?;
+    .equip(config, &dirs.config_home, small)?;
     if let Some(error) = extensions_failed {
         eprintln!(
             "  {} extensions unavailable: {}",
@@ -180,32 +321,61 @@ pub(crate) async fn run(
     if let Some(fit) = agent.context_fit().await {
         eprintln!("{}", fit.notice());
     }
-    let options = interactive::SessionOptions {
-        home,
-        config_home,
-        config,
+    Ok(Some(PreparedSession {
+        agent,
         stack,
         typed,
         overrides: resolved.overrides,
-        plain_requested: cli.plain,
         approval_locked: approval.locked,
-    };
-    // From here on the session answers Ctrl+C.
-    drop(interrupt);
-    if !interactive {
-        let prompt = initial_prompt.context("Missing prompt")?;
-        return interactive::run_once(&mut agent, &mut store, &prompt, &initial_images, options)
-            .await;
-    }
-    let result = interactive::run(
-        &mut agent,
-        &mut store,
         initial_prompt,
         initial_images,
+        interrupt,
+        _lock_guard: lock_guard,
+    }))
+}
+
+/// Phase 4: hand control to the one-shot or interactive session loop and shut
+/// down extensions cleanly when an interactive session exits.
+async fn launch_agent(
+    interactive: bool,
+    mut prepared: PreparedSession,
+    dirs: LaunchDirs,
+    config: Config,
+    plain_requested: bool,
+    store: &mut Store,
+) -> Result<()> {
+    let options = interactive::SessionOptions {
+        home: dirs.home,
+        config_home: dirs.config_home,
+        config,
+        stack: prepared.stack,
+        typed: prepared.typed,
+        overrides: prepared.overrides,
+        plain_requested,
+        approval_locked: prepared.approval_locked,
+    };
+    // From here on the session answers Ctrl+C.
+    drop(prepared.interrupt);
+    if !interactive {
+        let prompt = prepared.initial_prompt.context("Missing prompt")?;
+        return interactive::run_once(
+            &mut prepared.agent,
+            store,
+            &prompt,
+            &prepared.initial_images,
+            options,
+        )
+        .await;
+    }
+    let result = interactive::run(
+        &mut prepared.agent,
+        store,
+        prepared.initial_prompt,
+        prepared.initial_images,
         options,
     )
     .await;
-    if let Some(extensions) = &agent.extensions {
+    if let Some(extensions) = &prepared.agent.extensions {
         extensions.shutdown().await;
     }
     result
@@ -467,11 +637,7 @@ impl Selection {
         provider: &mut Endpoint,
     ) -> Result<bool> {
         let catalog = provider.discover_models().await?;
-        let plain = cli.plain
-            || std::env::var("TERM").is_ok_and(|term| term == "dumb")
-            || !io::stdin().is_terminal()
-            || !io::stdout().is_terminal();
-        if plain {
+        if is_plain_terminal(cli.plain) {
             if let Some(gate) = &catalog.gate {
                 eprintln!("{}", ui::safe(&format_gate_status_line(gate)));
             }

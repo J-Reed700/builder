@@ -4,11 +4,16 @@ use anyhow::Result;
 use builder::terminal::ui;
 use builder_app::maintenance::{IdleWorker, configured_index_update_mode};
 use builder_app::{
-    agent::{Agent, ApprovalMode, pending},
+    agent::{Agent, pending},
     session,
 };
-use builder_core::domain::session::JournalRepository;
-use builder_provider::Endpoint;
+use builder_config::PipelineSettings;
+use builder_core::domain::{
+    code_index::{CodeIndexStatus, CodeQuerySummary},
+    protocol::Message,
+    session::JournalRepository,
+};
+use builder_provider::{Endpoint, GateStatus};
 use builder_store::Store;
 
 pub(in crate::interactive) async fn print_status_panel(
@@ -17,6 +22,28 @@ pub(in crate::interactive) async fn print_status_panel(
     state: &session::Session,
     idle_work: Option<&IdleWorker>,
 ) -> Result<()> {
+    let rows = build_status_rows(agent, store, state, idle_work).await?;
+    println!(
+        "\n{}",
+        ui::panel::render(
+            "Status",
+            &format!(
+                "session {}",
+                agent.session.chars().take(8).collect::<String>()
+            ),
+            &rows,
+            ui::panel::width()
+        )
+    );
+    Ok(())
+}
+
+async fn build_status_rows(
+    agent: &Agent<Endpoint>,
+    store: &Store,
+    state: &session::Session,
+    idle_work: Option<&IdleWorker>,
+) -> Result<Vec<ui::panel::Row>> {
     let messages = store.messages(&agent.session)?;
     let gate_status = agent.provider.gate_status().await;
     let index_status = builder_app::code_index::status(store, &agent.workspace)?;
@@ -30,7 +57,26 @@ pub(in crate::interactive) async fn print_status_panel(
         || configured_index_update_mode(&agent.profile),
         IdleWorker::index_update_description,
     );
-    let memory_status = idle_work
+    let memory_status = resolve_memory_status(agent, idle_work);
+    let used = agent.context_used(store, &messages);
+    let limit = agent.effective_context().await;
+
+    let mut rows = Vec::new();
+    rows.extend(context_section(agent, &messages, used, limit));
+    rows.extend(session_section(agent, state, limit, gate_status.as_ref()));
+    rows.extend(code_index_section(
+        index_status.as_ref(),
+        coverage,
+        &update_mode,
+        &query_summary,
+    ));
+    rows.extend(memory_section(&memory_status));
+    rows.extend(guards_section(&agent.profile.pipeline));
+    Ok(rows)
+}
+
+fn resolve_memory_status(agent: &Agent<Endpoint>, idle_work: Option<&IdleWorker>) -> String {
+    idle_work
         .and_then(IdleWorker::memory_status)
         .unwrap_or_else(|| {
             if agent.memory.is_some() {
@@ -38,12 +84,17 @@ pub(in crate::interactive) async fn print_status_panel(
             } else {
                 "disabled".into()
             }
-        });
-    let used = agent.context_used(store, &messages);
-    let limit = agent.effective_context().await;
+        })
+}
+
+fn context_section(
+    agent: &Agent<Endpoint>,
+    messages: &[Message],
+    used: usize,
+    limit: usize,
+) -> Vec<ui::panel::Row> {
     let percent = used.saturating_mul(100) / limit.max(1);
-    let pipeline = &agent.profile.pipeline;
-    let mut rows = vec![
+    vec![
         ui::panel::section("Context"),
         ui::panel::field("Messages", ui::panel::count(messages.len())),
         ui::panel::field(
@@ -72,37 +123,27 @@ pub(in crate::interactive) async fn print_status_panel(
         ),
         ui::panel::field(
             "State",
-            if pending(&messages) {
+            if pending(messages) {
                 "paused; send a follow-up, /retry, /cancel, or /rewind"
             } else {
                 "ready"
             },
         ),
+    ]
+}
+
+fn session_section(
+    agent: &Agent<Endpoint>,
+    state: &session::Session,
+    limit: usize,
+    gate_status: Option<&GateStatus>,
+) -> Vec<ui::panel::Row> {
+    let mut rows = vec![
         ui::panel::section("Session"),
-        ui::panel::field(
-            "Profile",
-            if state.overrides().get("model").is_some() {
-                format!(
-                    "{} · {} (override; config: {})",
-                    ui::safe(&state.profile_name),
-                    ui::safe(&agent.profile.model),
-                    ui::safe(&state.stack.base().model),
-                )
-            } else {
-                format!(
-                    "{} · {}",
-                    ui::safe(&state.profile_name),
-                    ui::safe(&agent.profile.model)
-                )
-            },
-        ),
+        ui::panel::field("Profile", format_profile_row(agent, state)),
         ui::panel::field(
             "Approval",
-            match agent.approval {
-                ApprovalMode::Ask => "approve changes",
-                ApprovalMode::ReadOnly => "read only",
-                ApprovalMode::Trust => "auto · all tools approved",
-            },
+            crate::interactive::approval_label(agent.approval),
         ),
         ui::panel::field(
             "Rounds per run",
@@ -121,25 +162,7 @@ pub(in crate::interactive) async fn print_status_panel(
     }
     // A review `/escalate <profile>` asked for routes without any roles.
     if state.router.is_configured() || state.router.reviewing() {
-        rows.push(ui::panel::field(
-            "Routing",
-            format!(
-                "phase: {} · {} model swap{} · {} profile switch{}",
-                state.router.phase(),
-                state.router.model_swaps(),
-                if state.router.model_swaps() == 1 {
-                    ""
-                } else {
-                    "s"
-                },
-                state.router.profile_switches(),
-                if state.router.profile_switches() == 1 {
-                    ""
-                } else {
-                    "es"
-                },
-            ),
-        ));
+        rows.push(ui::panel::field("Routing", format_routing_row(state)));
     }
     if let Some(session_allows) = state.permissions.session_summary() {
         rows.push(ui::panel::field(
@@ -159,7 +182,7 @@ pub(in crate::interactive) async fn print_status_panel(
     for note in agent.request_notes(limit) {
         rows.push(ui::panel::field("Not sent", ui::safe(&note)));
     }
-    if let Some(gate) = &gate_status
+    if let Some(gate) = gate_status
         && let Some(row) = builder::presentation::format_gate_status_row(gate)
     {
         rows.push(ui::panel::field("llama-gate", ui::safe(&row)));
@@ -173,7 +196,52 @@ pub(in crate::interactive) async fn print_status_panel(
             ));
         }
     }
-    rows.push(ui::panel::section("Code index"));
+    rows
+}
+
+fn format_profile_row(agent: &Agent<Endpoint>, state: &session::Session) -> String {
+    if state.overrides().get("model").is_some() {
+        format!(
+            "{} · {} (override; config: {})",
+            ui::safe(&state.profile_name),
+            ui::safe(&agent.profile.model),
+            ui::safe(&state.stack.base().model),
+        )
+    } else {
+        format!(
+            "{} · {}",
+            ui::safe(&state.profile_name),
+            ui::safe(&agent.profile.model)
+        )
+    }
+}
+
+fn format_routing_row(state: &session::Session) -> String {
+    format!(
+        "phase: {} · {} model swap{} · {} profile switch{}",
+        state.router.phase(),
+        state.router.model_swaps(),
+        if state.router.model_swaps() == 1 {
+            ""
+        } else {
+            "s"
+        },
+        state.router.profile_switches(),
+        if state.router.profile_switches() == 1 {
+            ""
+        } else {
+            "es"
+        },
+    )
+}
+
+fn code_index_section(
+    index_status: Option<&CodeIndexStatus>,
+    coverage: Option<(usize, usize)>,
+    update_mode: &str,
+    query_summary: &CodeQuerySummary,
+) -> Vec<ui::panel::Row> {
+    let mut rows = vec![ui::panel::section("Code index")];
     match index_status {
         None => rows.push(ui::panel::field("Build", "not built yet")),
         Some(status) => {
@@ -198,7 +266,7 @@ pub(in crate::interactive) async fn print_status_panel(
                     ui::safe(&status.completed_at)
                 ),
             ));
-            rows.push(ui::panel::field("Updates", ui::safe(&update_mode)));
+            rows.push(ui::panel::field("Updates", ui::safe(update_mode)));
             rows.push(ui::panel::field(
                 "Queries",
                 format!(
@@ -211,9 +279,18 @@ pub(in crate::interactive) async fn print_status_panel(
             ));
         }
     }
-    rows.extend([
+    rows
+}
+
+fn memory_section(memory_status: &str) -> Vec<ui::panel::Row> {
+    vec![
         ui::panel::section("Memory"),
-        ui::panel::field("Status", ui::safe(&memory_status)),
+        ui::panel::field("Status", ui::safe(memory_status)),
+    ]
+}
+
+fn guards_section(pipeline: &PipelineSettings) -> Vec<ui::panel::Row> {
+    vec![
         ui::panel::section("Guards"),
         ui::panel::field(
             "Stall",
@@ -236,18 +313,50 @@ pub(in crate::interactive) async fn print_status_panel(
                 pipeline.tool_calls_per_response, pipeline.identical_shell_calls
             ),
         ),
-    ]);
-    println!(
-        "\n{}",
-        ui::panel::render(
-            "Status",
-            &format!(
-                "session {}",
-                agent.session.chars().take(8).collect::<String>()
-            ),
-            &rows,
-            ui::panel::width()
-        )
-    );
-    Ok(())
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use builder_app::agent::ApprovalMode;
+    use builder_config::{Config, ProfileOverrides};
+    use builder_core::domain::session::SessionRepository;
+    use builder_tools::Workspace;
+
+    #[tokio::test]
+    async fn status_panel_renders_all_sections_and_reuses_approval_labels() {
+        let home = tempfile::tempdir().unwrap();
+        let mut store = Store::open(home.path()).unwrap();
+        let session = store.create("s", "local", home.path(), "system").unwrap();
+        let config = Config::default();
+        let state = crate::interactive::session_for_tests(
+            home.path(),
+            config.clone(),
+            "local",
+            ProfileOverrides::default(),
+        );
+        let profile = config.profiles["local"].clone();
+        for mode in ApprovalMode::ALL {
+            let agent = Agent::new(
+                Endpoint::new(profile.clone()).unwrap(),
+                profile.clone(),
+                Workspace::unenforced(home.path()).unwrap(),
+                session.clone(),
+                mode,
+                None,
+            );
+            let rows = build_status_rows(&agent, &store, &state, None)
+                .await
+                .unwrap();
+            let rendered = ui::panel::render("Status", "session test", &rows, 80);
+            for heading in ["Context", "Session", "Code index", "Memory", "Guards"] {
+                assert!(rendered.contains(heading), "missing {heading}: {rendered}");
+            }
+            assert!(
+                rendered.contains(crate::interactive::approval_label(mode)),
+                "missing approval label for {mode:?}: {rendered}"
+            );
+        }
+    }
 }

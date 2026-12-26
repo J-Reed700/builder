@@ -1,0 +1,79 @@
+//! `llama-gate` model-swap wait and pre-warm helpers.
+
+use anyhow::Result;
+use builder::terminal::ui;
+use builder_provider::{Endpoint, GateStatus, GateSwitchError, Provider};
+use console::style;
+use std::future::Future;
+use std::time::Instant;
+
+/// Await `swap`, the load of `model` on a `llama-gate`, telling the user it is
+/// under way. Ctrl+C abandons the wait: `None`, with the swap dropped. That is
+/// safe, because the endpoint does not know which model the host serves after
+/// a swap that did not finish and checks before its next request.
+pub(crate) async fn await_gate_swap<T>(
+    model: &str,
+    swap: impl Future<Output = T>,
+) -> Result<Option<T>> {
+    eprintln!(
+        "  Switching llama-gate to {} (~1–2 min; Ctrl+C to skip)…",
+        ui::safe(model)
+    );
+    tokio::select! {
+        result = swap => Ok(Some(result)),
+        signal = tokio::signal::ctrl_c() => {
+            signal?;
+            Ok(None)
+        }
+    }
+}
+
+/// Pre-warm `llama-gate` for `chosen` when `gate` says a swap would load it.
+/// Ctrl+C cancels waiting and leaves the session override intact for lazy
+/// switching on the next request.
+pub(crate) async fn prewarm_gate_if_needed(
+    endpoint: &Endpoint,
+    gate: Option<&GateStatus>,
+    chosen: &str,
+) -> Result<()> {
+    if !gate.is_some_and(|gate| gate.would_load(chosen)) {
+        return Ok(());
+    }
+    let started = Instant::now();
+    match await_gate_swap(chosen, endpoint.switch_model(chosen)).await? {
+        Some(Ok(true)) => {
+            println!(
+                "  Switched llama-gate to '{}' in {:.1}s.",
+                ui::safe(chosen),
+                started.elapsed().as_secs_f64()
+            );
+            Ok(())
+        }
+        Some(Ok(false)) => {
+            println!("  Model '{}' is already loaded.", ui::safe(chosen));
+            Ok(())
+        }
+        Some(Err(err)) => {
+            if matches!(
+                err.downcast_ref::<GateSwitchError>(),
+                Some(GateSwitchError::InvalidModel { .. })
+            ) {
+                Err(err)
+            } else {
+                eprintln!(
+                    "  {} llama-gate switch failed: {} (continuing with session selection)",
+                    style("!").yellow(),
+                    ui::safe(&format!("{err:#}"))
+                );
+                Ok(())
+            }
+        }
+        None => {
+            println!(
+                "  Skipped pre-warm; {} will load on next request.",
+                ui::safe(chosen)
+            );
+            Ok(())
+        }
+    }
+}
