@@ -17,7 +17,7 @@
 //!   companion files (`scripts/`, `references/`, `examples/`) on demand, applying
 //!   symlink-escape checks, size caps, and mechanical secret redaction.
 
-use crate::security::redact;
+use crate::{safe_io::read_validated_utf8, security::redact};
 use anyhow::{Context, Result, bail, ensure};
 use builder_core::text::{ELLIPSIS, clip, clip_marked};
 use serde::Serialize;
@@ -25,7 +25,6 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fmt,
-    io::Read as _,
     path::{Path, PathBuf},
 };
 
@@ -867,56 +866,6 @@ fn verify_skill_file_safe(skill_dir: &Path, skill_file: &Path) -> Result<std::fs
         "SKILL.md escapes skill directory"
     );
     Ok(file_meta)
-}
-
-/// Whether two metadata snapshots describe the same file: device and inode on
-/// Unix. Elsewhere `std` offers no stable file identity, so length and
-/// modification time stand in; that is weaker (a same-sized, same-timestamp
-/// replacement is not noticed) but still catches an ordinary swap.
-fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        a.dev() == b.dev() && a.ino() == b.ino()
-    }
-    #[cfg(not(unix))]
-    {
-        a.len() == b.len() && a.modified().ok() == b.modified().ok()
-    }
-}
-
-/// Read at most `max_bytes` of UTF-8 from `path`, which `validated` (from
-/// `symlink_metadata`) vouched for. The path is opened first and the opened
-/// file compared to `validated`, so a file or symlink swapped in after the
-/// validation is refused instead of read. The size bound is applied to the
-/// opened file.
-fn read_validated_utf8(
-    path: &Path,
-    validated: &std::fs::Metadata,
-    max_bytes: u64,
-) -> Result<String> {
-    let file = std::fs::File::open(path)?;
-    let opened = file.metadata()?;
-    ensure!(
-        same_file(validated, &opened),
-        "File changed after it was verified: {}",
-        path.display()
-    );
-    ensure!(
-        opened.len() <= max_bytes,
-        "File exceeds {max_bytes}-byte size limit: {}",
-        path.display()
-    );
-    let mut buf = String::new();
-    file.take(max_bytes + 1)
-        .read_to_string(&mut buf)
-        .with_context(|| format!("File is not valid UTF-8: {}", path.display()))?;
-    ensure!(
-        buf.len() as u64 <= max_bytes,
-        "File exceeds {max_bytes}-byte size limit: {}",
-        path.display()
-    );
-    Ok(buf)
 }
 
 fn list_companion_files(skill_dir: &Path) -> Vec<String> {

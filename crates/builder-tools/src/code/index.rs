@@ -9,7 +9,7 @@ use builder_core::domain::{
 use ignore::WalkBuilder;
 use std::{collections::BTreeSet, io::Read, path::Path};
 
-use crate::Workspace;
+use crate::{Workspace, code::lang};
 
 // Bump when extraction changes so unchanged checkouts rebuild their artifacts.
 const SNAPSHOT_FORMAT_VERSION: u32 = 3;
@@ -319,38 +319,7 @@ fn bound_function(line: &str) -> Option<String> {
 }
 
 fn language(path: &Path) -> Option<&'static str> {
-    let name = path.file_name()?.to_str()?;
-    if matches!(
-        name,
-        "Dockerfile" | "Makefile" | "Justfile" | "CMakeLists.txt"
-    ) {
-        return Some("build");
-    }
-    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
-        "rs" => Some("rust"),
-        "py" | "pyi" => Some("python"),
-        "js" | "mjs" | "cjs" | "jsx" => Some("javascript"),
-        "ts" | "mts" | "cts" | "tsx" => Some("typescript"),
-        "go" => Some("go"),
-        "java" => Some("java"),
-        "kt" | "kts" => Some("kotlin"),
-        "c" | "h" => Some("c"),
-        "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx" => Some("cpp"),
-        "cs" => Some("csharp"),
-        "rb" => Some("ruby"),
-        "php" => Some("php"),
-        "swift" => Some("swift"),
-        "sh" | "bash" | "zsh" | "fish" => Some("shell"),
-        "sql" => Some("sql"),
-        "html" | "htm" | "vue" | "svelte" => Some("web"),
-        "css" | "scss" | "sass" | "less" => Some("style"),
-        "json" | "jsonc" => Some("json"),
-        "yaml" | "yml" => Some("yaml"),
-        "toml" => Some("toml"),
-        "md" | "mdx" => Some("markdown"),
-        "proto" | "graphql" | "gql" => Some("schema"),
-        _ => None,
-    }
+    lang::language_for_path(path)
 }
 
 fn declared_symbol(language: &str, line: &str) -> Option<String> {
@@ -427,17 +396,9 @@ fn declared_symbol(language: &str, line: &str) -> Option<String> {
 }
 
 fn syntax_declarations(language: &str, content: &str) -> Option<Vec<(usize, String)>> {
-    let grammar = match language {
-        "rust" => tree_sitter_rust::LANGUAGE,
-        "python" => tree_sitter_python::LANGUAGE,
-        "javascript" => tree_sitter_javascript::LANGUAGE,
-        "typescript" => tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
-        "go" => tree_sitter_go::LANGUAGE,
-        "java" => tree_sitter_java::LANGUAGE,
-        _ => return None,
-    };
+    let grammar = lang::tree_sitter_language_for_name(language)?;
     let mut parser = tree_sitter::Parser::new();
-    parser.set_language(&grammar.into()).ok()?;
+    parser.set_language(&grammar).ok()?;
     let tree = parser.parse(content, None)?;
     let mut declarations: Vec<(usize, String)> = Vec::new();
     let mut stack = vec![tree.root_node()];
