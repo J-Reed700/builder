@@ -1,8 +1,10 @@
 //! Anthropic Messages API (`/messages`), selected by `api = "anthropic"`.
 //! Authenticates with an API key sent as `x-api-key`.
 use super::{
-    Descriptor, Options, Progress, Request, in_stream_error, normalize_tool_calls, read_events,
-    resolve_credential, sensitive, split_system, tool_parts,
+    Descriptor, Options, Progress, Request, check_error_field, emit_tool_progress,
+    has_explicit_auth, in_stream_error, insert_sensitive_header, merge_extra_body,
+    normalize_tool_calls, orphan_tool_result_text, read_events, resolve_credential, split_system,
+    tool_parts,
 };
 use crate::{
     Activity, Event, OutputLimit,
@@ -13,9 +15,9 @@ use crate::{
 use anyhow::{Result, bail, ensure};
 use builder_config::{Api, Profile, ReasoningEffort, SessionRuntimeConfig, ToolChoice};
 use builder_core::domain::protocol::{Function, Message, ProviderState, Role, ToolCall, Usage};
-use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 pub(super) const VERSION: &str = "2023-06-01";
 /// Claude Pro/Max subscription tokens carry this marker; API keys never do.
@@ -34,11 +36,12 @@ pub fn refuse_subscription_token(token: &str) -> Result<()> {
 
 /// Adds Anthropic auth and version headers.
 pub(super) fn authorize(profile: &Profile, headers: &mut HeaderMap) -> Result<()> {
+    let key_header = HeaderName::from_static("x-api-key");
     headers
         .entry(HeaderName::from_static("anthropic-version"))
         .or_insert(HeaderValue::from_static(VERSION));
     // Explicit proxy auth wins, as for OpenAI-compatible profiles.
-    if headers.contains_key(AUTHORIZATION) || headers.contains_key("x-api-key") {
+    if has_explicit_auth(headers, Some(&key_header)) {
         return Ok(());
     }
     let Some(token) = resolve_credential(profile)? else {
@@ -48,10 +51,7 @@ pub(super) fn authorize(profile: &Profile, headers: &mut HeaderMap) -> Result<()
     };
     let token = token.trim();
     refuse_subscription_token(token)?;
-    headers.insert(
-        HeaderName::from_static("x-api-key"),
-        sensitive(token, "Claude credential")?,
-    );
+    insert_sensitive_header(headers, key_header, token, "Claude credential")?;
     Ok(())
 }
 
@@ -259,6 +259,7 @@ pub(super) fn encode(
     let thinking_on = effort::claude_thinks(&runtime.model, thinking.as_ref());
     let mut system: Vec<Value> = system_texts.into_iter().map(text_block).collect();
     let mut wire: Vec<Value> = Vec::with_capacity(messages.len());
+    let mut seen_call_ids: HashSet<String> = HashSet::new();
     for message in conversation {
         let text = message.content.as_deref().filter(|t| !t.trim().is_empty());
         match message.role {
@@ -287,6 +288,9 @@ pub(super) fn encode(
                 push(&mut wire, "user", blocks);
             }
             Role::Assistant => {
+                for call in &message.tool_calls {
+                    seen_call_ids.insert(tool_id(&call.id));
+                }
                 let stored_thinking = thinking_blocks(message, runtime);
                 let blocks: Vec<Value> =
                     if thinking_on && let Some(sequence) = interleaved_sequence(message, runtime) {
@@ -335,15 +339,19 @@ pub(super) fn encode(
             }
             Role::Tool => {
                 let id = message.tool_call_id.as_deref().unwrap_or_default();
-                push(
-                    &mut wire,
-                    "user",
-                    vec![json!({
+                let sanitized = tool_id(id);
+                let block = if !id.is_empty() && seen_call_ids.contains(&sanitized) {
+                    json!({
                         "type": "tool_result",
-                        "tool_use_id": tool_id(id),
+                        "tool_use_id": sanitized,
                         "content": text.unwrap_or("(no output)"),
-                    })],
-                );
+                    })
+                } else {
+                    text_block(&orphan_tool_result_text(
+                        message.content.as_deref().unwrap_or(""),
+                    ))
+                };
+                push(&mut wire, "user", vec![block]);
             }
         }
     }
@@ -411,17 +419,29 @@ pub(super) fn encode(
     {
         body["output_config"] = json!({"effort": level});
     }
-    for (key, value) in &runtime.extra_body {
-        body[key] = value.clone();
-    }
+    merge_extra_body(&mut body, &runtime.extra_body);
     // `extra_body.thinking` of a request that must not think (memory
     // extraction) or whose loop cannot replay its blocks was not sent above;
     // the merge must not bring it back.
-    if !thinking_on
+    if (!thinking_on || options.suppress_thinking)
         && let Some(object) = body.as_object_mut()
         && object.get("thinking").is_some_and(thinks)
     {
         object.remove("thinking");
+    }
+    if options.suppress_thinking
+        && let Some(object) = body.as_object_mut()
+    {
+        let remove_output_config = object
+            .get_mut("output_config")
+            .and_then(Value::as_object_mut)
+            .is_some_and(|cfg| {
+                cfg.remove("effort");
+                cfg.is_empty()
+            });
+        if remove_output_config {
+            object.remove("output_config");
+        }
     }
     // Thinking takes no `top_k`, `top_p` outside 0.95..1 or `temperature`
     // other than 1, so none is sent with it. Judged on the final body.
@@ -593,9 +613,7 @@ pub(super) fn parse(
     value: &Value,
     emit: &mut dyn FnMut(Event),
 ) -> std::result::Result<Reply, Failure> {
-    if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
-        return Err(in_stream_error("Claude", error));
-    }
+    check_error_field("Claude", value)?;
     if value.get("type").and_then(Value::as_str) == Some("error") {
         return Err(in_stream_error("Claude", value));
     }
@@ -710,7 +728,13 @@ impl StreamState {
         let value: Value = serde_json::from_str(event)
             .map_err(|e| Failure::permanent(format!("Invalid SSE JSON: {e}")))?;
         match value["type"].as_str() {
-            Some("error") => return Err(in_stream_error("Claude", &value["error"])),
+            Some("error") => {
+                let error = value
+                    .get("error")
+                    .filter(|error| !error.is_null())
+                    .unwrap_or(&value);
+                return Err(in_stream_error("Claude", error));
+            }
             Some("message_start") => {
                 if let Some(u) = parse_usage(&value["message"]["usage"]) {
                     self.usage.merge(u);
@@ -804,17 +828,7 @@ impl StreamState {
                         {
                             call.function.arguments.push_str(part);
                         }
-                        if let Some(latest) = self.calls.values().next_back() {
-                            emit(Event::ToolProgress {
-                                name: latest.function.name.clone(),
-                                calls: self.calls.len(),
-                                bytes: self
-                                    .calls
-                                    .values()
-                                    .map(|c| c.function.arguments.len())
-                                    .sum(),
-                            });
-                        }
+                        emit_tool_progress(&self.calls, emit);
                     }
                     _ => {}
                 }
@@ -828,7 +842,9 @@ impl StreamState {
                 }
             }
             Some("message_stop") => return Ok(Progress::Terminal),
-            _ => {}
+            _ => {
+                check_error_field("Claude", &value)?;
+            }
         }
         Ok(if self.stop.is_some() {
             Progress::Finished
@@ -1000,6 +1016,7 @@ fn describe_effort(model: &str, effort: ReasoningEffort, max_output_tokens: usiz
 mod tests {
     use super::*;
     use builder_config::{Api, Secret};
+    use reqwest::header::AUTHORIZATION;
 
     fn call(id: &str, args: &str) -> ToolCall {
         ToolCall {
@@ -1878,5 +1895,53 @@ mod tests {
         .unwrap_err();
         assert!(!invalid.retry, "{invalid:?}");
         assert!(invalid.reason.contains("bad input"));
+    }
+
+    #[test]
+    fn orphan_tool_result_degrades_to_user_text_and_suppress_thinking_strips_extra_body() {
+        let runtime = SessionRuntimeConfig::from(&Profile {
+            model: "claude-sonnet-5".into(),
+            ..Profile::default()
+        });
+        let orphan = encode(
+            &runtime,
+            &[
+                Message::text(Role::User, "go"),
+                Message::tool("ghost", "orphan-output".into()),
+            ],
+            &[],
+            &options(),
+        )
+        .unwrap()
+        .body;
+        let serialized = orphan.to_string();
+        assert!(!serialized.contains("tool_result"), "{serialized}");
+        assert!(serialized.contains("orphan-output"), "{serialized}");
+        assert!(
+            serialized.contains("no longer in the conversation"),
+            "{serialized}"
+        );
+
+        let mut suppressed_rt = runtime;
+        suppressed_rt.extra_body.insert(
+            "thinking".into(),
+            json!({"type": "enabled", "budget_tokens": 2048}),
+        );
+        suppressed_rt
+            .extra_body
+            .insert("output_config".into(), json!({"effort": "high"}));
+        let body = encode(
+            &suppressed_rt,
+            &[Message::text(Role::User, "hi")],
+            &[],
+            &Options {
+                suppress_thinking: true,
+                ..thinking_options(4096)
+            },
+        )
+        .unwrap()
+        .body;
+        assert!(body.get("thinking").is_none(), "{body}");
+        assert!(body.get("output_config").is_none(), "{body}");
     }
 }

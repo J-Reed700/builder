@@ -1,7 +1,8 @@
 //! OpenAI-compatible `/chat/completions` (llama.cpp, Strata, Ollama, vLLM, gateways).
 use super::{
-    Descriptor, Options, Progress, Request, in_stream_error, normalize_tool_calls, read_events,
-    resolve_credential, sensitive,
+    Descriptor, Options, Progress, Request, check_error_field, emit_tool_progress,
+    has_explicit_auth, insert_sensitive_header, merge_extra_body, normalize_tool_calls,
+    orphan_tool_result_text, read_events, resolve_credential,
 };
 use crate::{
     Activity, Event, OutputLimit,
@@ -16,7 +17,7 @@ use builder_config::{
 use builder_core::domain::protocol::{Function, Message, Role, Timings, ToolCall, Usage};
 use reqwest::header::{AUTHORIZATION, HeaderMap};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 const OPEN_THINK: &str = "<think>";
 const CLOSE_THINK: &str = "</think>";
@@ -25,14 +26,16 @@ const CLOSE_THINK: &str = "</think>";
 /// vendor host (see `resolve_credential`); shared by the Responses API.
 /// Explicit proxy auth wins, and a shadowed API-key env var need not exist.
 pub(super) fn authorize(profile: &Profile, headers: &mut HeaderMap) -> Result<()> {
-    if headers.contains_key(AUTHORIZATION) {
+    if has_explicit_auth(headers, None) {
         return Ok(());
     }
     if let Some(key) = resolve_credential(profile)? {
-        headers.insert(
+        insert_sensitive_header(
+            headers,
             AUTHORIZATION,
-            sensitive(&format!("Bearer {key}"), "API key")?,
-        );
+            &format!("Bearer {}", key.trim()),
+            "API key",
+        )?;
     }
     Ok(())
 }
@@ -79,7 +82,25 @@ pub(super) fn encode(
         .rposition(|m| m.role == Role::User && !is_ephemeral_runtime_user_message(m))
         .map_or(0, |idx| idx + 1);
     let mut wire = Vec::with_capacity(outbound.len());
+    let mut seen_call_ids: HashSet<&str> = HashSet::new();
     for (idx, message) in outbound.iter().enumerate() {
+        if message.role == Role::Assistant {
+            for call in &message.tool_calls {
+                seen_call_ids.insert(call.id.as_str());
+            }
+        }
+        if message.role == Role::Tool
+            && !message
+                .tool_call_id
+                .as_deref()
+                .is_some_and(|id| !id.is_empty() && seen_call_ids.contains(id))
+        {
+            wire.push(json!({
+                "role": "user",
+                "content": orphan_tool_result_text(message.content.as_deref().unwrap_or("")),
+            }));
+            continue;
+        }
         let mut value = serde_json::to_value(message)?;
         let object = value
             .as_object_mut()
@@ -169,15 +190,17 @@ pub(super) fn encode(
         // `extra_body` entry for it replaces this.
         body["return_progress"] = json!(true);
     }
-    for (key, value) in &runtime.extra_body {
-        body[key] = value.clone();
-    }
-    if options.suppress_thinking
-        && (runtime.extra_body.contains_key("chat_template_kwargs") || options.llama_cpp)
-    {
-        // Only where the switch is understood: an explicit extra_body entry
-        // or a server that answered the llama.cpp probe.
-        switch_thinking_off(&mut body);
+    merge_extra_body(&mut body, &runtime.extra_body);
+    if options.suppress_thinking {
+        if let Some(object) = body.as_object_mut() {
+            object.remove("reasoning_effort");
+            object.remove("reasoning_budget_tokens");
+        }
+        if runtime.extra_body.contains_key("chat_template_kwargs") || options.llama_cpp {
+            // Only where the switch is understood: an explicit extra_body entry
+            // or a server that answered the llama.cpp probe.
+            switch_thinking_off(&mut body);
+        }
     }
     // OpenAI's reasoning families reject sampling; every other model behind
     // this API keeps what the user configured, `reasoning_effort` or not.
@@ -296,22 +319,26 @@ struct ThinkSplitter {
 }
 
 impl ThinkSplitter {
-    /// Classify `chunk`. `reasoning_field` is whether the response has a
-    /// structured reasoning field (`reasoning_content`, `reasoning`), in which
-    /// case inline tags are never interpreted.
-    fn push(&mut self, chunk: &str, reasoning_field: bool) -> Vec<Piece> {
-        let mut out = vec![];
-        self.pending.push_str(chunk);
+    /// Classify `chunk` and pass each emitted [`Piece`] to `on_piece` without
+    /// allocating an intermediate `Vec`. `reasoning_field` is whether the
+    /// response has a structured reasoning field (`reasoning_content`,
+    /// `reasoning`), in which case inline tags are never interpreted.
+    fn push_with(&mut self, chunk: &str, reasoning_field: bool, mut on_piece: impl FnMut(Piece)) {
         if reasoning_field && matches!(self.mode, Mode::Start | Mode::Answer | Mode::BetweenBlocks)
         {
             self.mode = Mode::Passthrough;
         }
+        if self.mode == Mode::Passthrough && self.pending.is_empty() {
+            self.visible(chunk, &mut on_piece);
+            return;
+        }
+        self.pending.push_str(chunk);
         loop {
             match self.mode {
                 Mode::Passthrough => {
                     let text = std::mem::take(&mut self.pending);
-                    self.visible(&text, &mut out);
-                    return out;
+                    self.visible_owned(text, &mut on_piece);
+                    return;
                 }
                 Mode::Start => {
                     let body = self.pending.trim_start();
@@ -319,7 +346,7 @@ impl ThinkSplitter {
                         self.pending = rest.to_owned();
                         self.mode = Mode::Thinking;
                     } else if body.is_empty() || OPEN_THINK.starts_with(body) {
-                        return out;
+                        return;
                     } else {
                         self.mode = Mode::Answer;
                     }
@@ -331,28 +358,35 @@ impl ThinkSplitter {
                             self.mode = Mode::Passthrough;
                             continue;
                         }
-                        let before: String = self.pending.drain(..pos).collect();
-                        self.pending.drain(..CLOSE_THINK.len());
-                        self.push_think_chunk(before, &mut out);
+                        let before = self.pending[..pos].to_owned();
+                        self.pending.drain(..pos + CLOSE_THINK.len());
+                        self.push_think_chunk(before, &mut on_piece);
                         self.mode = Mode::BetweenBlocks;
                         self.trim_newlines = true;
                         continue;
                     }
                     // Hold back only a suffix that may become the closing tag.
                     let keep = partial_tag_suffix_len(&self.pending, CLOSE_THINK);
-                    let flush: String = self.pending.drain(..self.pending.len() - keep).collect();
+                    let flush = if keep == 0 {
+                        std::mem::take(&mut self.pending)
+                    } else {
+                        let split = self.pending.len() - keep;
+                        let head = self.pending[..split].to_owned();
+                        self.pending.drain(..split);
+                        head
+                    };
                     if self.mode == Mode::Thinking {
-                        self.push_think_chunk(flush, &mut out);
-                        return out;
+                        self.push_think_chunk(flush, &mut on_piece);
+                        return;
                     }
-                    self.visible(&flush, &mut out);
+                    self.visible_owned(flush, &mut on_piece);
                     if self.mode == Mode::Answer {
-                        return out;
+                        return;
                     }
                 }
                 Mode::BetweenBlocks => {
                     if self.pending.is_empty() {
-                        return out;
+                        return;
                     }
                     // Only consecutive `<think>...</think>` blocks separated
                     // purely by whitespace are parsed as reasoning. The instant
@@ -363,48 +397,46 @@ impl ThinkSplitter {
                     let rest = &self.pending[ws_len..];
                     if rest.is_empty() || OPEN_THINK.starts_with(rest) {
                         // Hold whitespace or a partial `<think` until the next chunk clarifies.
-                        return out;
+                        return;
                     }
                     if let Some(after_open) = rest.strip_prefix(OPEN_THINK) {
                         let tail = after_open.to_owned();
                         self.pending = tail;
                         self.trim_newlines = false;
                         if self.emitted_think && !self.last_think_ended_newline {
-                            self.push_think_chunk("\n".to_owned(), &mut out);
+                            self.push_think_chunk("\n".to_owned(), &mut on_piece);
                         }
                         self.mode = Mode::Thinking;
                         continue;
                     }
                     let text = std::mem::take(&mut self.pending);
                     self.mode = Mode::Passthrough;
-                    self.visible(&text, &mut out);
-                    return out;
+                    self.visible_owned(text, &mut on_piece);
+                    return;
                 }
             }
         }
     }
 
     /// Flush whatever is held back when the content ends.
-    fn finish(&mut self) -> Vec<Piece> {
-        let mut out = vec![];
+    fn finish_with(&mut self, mut on_piece: impl FnMut(Piece)) {
         let rest = std::mem::take(&mut self.pending);
         if self.mode == Mode::Thinking {
-            self.push_think_chunk(rest, &mut out);
+            self.push_think_chunk(rest, &mut on_piece);
         } else {
-            self.visible(&rest, &mut out);
+            self.visible_owned(rest, &mut on_piece);
         }
-        out
     }
 
-    fn push_think_chunk(&mut self, text: String, out: &mut Vec<Piece>) {
+    fn push_think_chunk(&mut self, text: String, on_piece: &mut impl FnMut(Piece)) {
         if !text.is_empty() {
             self.emitted_think = true;
             self.last_think_ended_newline = text.ends_with('\n');
-            out.push(Piece::Think(text));
+            on_piece(Piece::Think(text));
         }
     }
 
-    fn visible(&mut self, text: &str, out: &mut Vec<Piece>) {
+    fn visible(&mut self, text: &str, on_piece: &mut impl FnMut(Piece)) {
         let text = if self.trim_newlines {
             text.trim_start_matches(['\r', '\n'])
         } else {
@@ -418,7 +450,25 @@ impl ThinkSplitter {
             // Visible text is out: a later `</think>` is no longer a template tag.
             self.mode = Mode::Passthrough;
         }
-        out.push(Piece::Visible(text.to_owned()));
+        on_piece(Piece::Visible(text.to_owned()));
+    }
+
+    fn visible_owned(&mut self, mut text: String, on_piece: &mut impl FnMut(Piece)) {
+        if self.trim_newlines {
+            let trimmed_len = text.len() - text.trim_start_matches(['\r', '\n']).len();
+            if trimmed_len > 0 {
+                text.drain(..trimmed_len);
+            }
+        }
+        if text.is_empty() {
+            return;
+        }
+        self.trim_newlines = false;
+        if self.mode == Mode::Answer && !text.trim().is_empty() {
+            // Visible text is out: a later `</think>` is no longer a template tag.
+            self.mode = Mode::Passthrough;
+        }
+        on_piece(Piece::Visible(text));
     }
 }
 
@@ -428,16 +478,15 @@ impl ThinkSplitter {
 /// is appended to it. Reasoning is `None` when there is none.
 fn split_content(content: &str, structured: Option<String>) -> (String, Option<String>) {
     let mut splitter = ThinkSplitter::default();
-    let mut pieces = splitter.push(content, structured.is_some());
-    pieces.extend(splitter.finish());
     let mut visible = String::new();
+    let has_structured = structured.is_some();
     let mut reasoning = structured;
-    for piece in pieces {
-        match piece {
-            Piece::Visible(text) => visible.push_str(&text),
-            Piece::Think(text) => reasoning.get_or_insert_with(String::new).push_str(&text),
-        }
-    }
+    let mut collect = |piece: Piece| match piece {
+        Piece::Visible(text) => visible.push_str(&text),
+        Piece::Think(text) => reasoning.get_or_insert_with(String::new).push_str(&text),
+    };
+    splitter.push_with(content, has_structured, &mut collect);
+    splitter.finish_with(&mut collect);
     (visible, reasoning)
 }
 
@@ -490,9 +539,7 @@ pub(super) fn parse(
     value: &Value,
     emit: &mut dyn FnMut(Event),
 ) -> std::result::Result<Reply, Failure> {
-    if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
-        return Err(in_stream_error("Endpoint", error));
-    }
+    check_error_field("Endpoint", value)?;
     // Reported even when the reply is then rejected: the agent sizes the retry
     // of a response cut off at the output limit from this prompt size.
     let usage = parse_usage_and_timings(value);
@@ -561,21 +608,25 @@ impl StreamAccumulator {
         }
     }
 
-    fn show_reasoning(&mut self, text: &str, emit: &mut dyn FnMut(Event)) {
-        if !self.thinking_shown {
-            self.thinking_shown = true;
-            emit(Event::Activity(Activity::Thinking));
+    fn emit_piece(thinking_shown: &mut bool, piece: Piece, emit: &mut dyn FnMut(Event)) {
+        match piece {
+            Piece::Think(text) => {
+                if !*thinking_shown {
+                    *thinking_shown = true;
+                    emit(Event::Activity(Activity::Thinking));
+                }
+                emit(Event::Reasoning(text));
+            }
+            Piece::Visible(text) => emit(Event::Delta(text)),
         }
-        emit(Event::Reasoning(text.to_owned()));
     }
 
-    fn show_pieces(&mut self, pieces: Vec<Piece>, emit: &mut dyn FnMut(Event)) {
-        for piece in pieces {
-            match piece {
-                Piece::Think(text) => self.show_reasoning(&text, emit),
-                Piece::Visible(text) => emit(Event::Delta(text)),
-            }
-        }
+    fn show_reasoning(&mut self, text: &str, emit: &mut dyn FnMut(Event)) {
+        Self::emit_piece(
+            &mut self.thinking_shown,
+            Piece::Think(text.to_owned()),
+            emit,
+        );
     }
 
     /// Process one decoded SSE event string and report how far the reply got.
@@ -593,9 +644,7 @@ impl StreamAccumulator {
         }
         let value: Value = serde_json::from_str(event)
             .map_err(|e| Failure::permanent(format!("Invalid SSE JSON: {e}")))?;
-        if let Some(error) = value.get("error") {
-            return Err(in_stream_error("Endpoint", error));
-        }
+        check_error_field("Endpoint", &value)?;
         if let Some(u) = parse_usage_and_timings(&value) {
             self.usage.merge(u);
         }
@@ -624,8 +673,11 @@ impl StreamAccumulator {
         }
         if let Some(content) = delta["content"].as_str().filter(|s| !s.is_empty()) {
             self.content.push_str(content);
-            let pieces = self.display.push(content, self.reasoning_field);
-            self.show_pieces(pieces, emit);
+            let thinking_shown = &mut self.thinking_shown;
+            self.display
+                .push_with(content, self.reasoning_field, |piece| {
+                    Self::emit_piece(thinking_shown, piece, emit);
+                });
         }
         if let Some(parts) = delta["tool_calls"].as_array() {
             if !self.preparing_tools && !parts.is_empty() {
@@ -654,17 +706,7 @@ impl StreamAccumulator {
                     call.function.arguments.push_str(args);
                 }
             }
-            if let Some(latest) = self.calls.values().next_back() {
-                emit(Event::ToolProgress {
-                    name: latest.function.name.clone(),
-                    calls: self.calls.len(),
-                    bytes: self
-                        .calls
-                        .values()
-                        .map(|call| call.function.arguments.len())
-                        .sum(),
-                });
-            }
+            emit_tool_progress(&self.calls, emit);
         }
         Ok(if self.finish.is_some() {
             Progress::Finished
@@ -674,8 +716,10 @@ impl StreamAccumulator {
     }
 
     fn finalize(mut self, emit: &mut dyn FnMut(Event)) -> std::result::Result<Reply, Failure> {
-        let pieces = self.display.finish();
-        self.show_pieces(pieces, emit);
+        let thinking_shown = &mut self.thinking_shown;
+        self.display.finish_with(|piece| {
+            Self::emit_piece(thinking_shown, piece, emit);
+        });
 
         let (content, reasoning) = split_content(&self.content, self.message.reasoning.take());
         self.message.content = Some(content);
@@ -1634,5 +1678,65 @@ mod tests {
         )
         .unwrap_err();
         assert!(!permanent.retry, "{permanent:?}");
+    }
+
+    #[test]
+    fn stream_ignores_null_error_field_and_encode_handles_suppressed_extra_body_and_orphan_tools() {
+        let mut acc = StreamAccumulator::new();
+        let progress = acc
+            .process_event(
+                r#"{"error":null,"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}"#,
+                &mut |_| {},
+            )
+            .unwrap();
+        assert_eq!(progress, Progress::Finished);
+        let reply = acc.finalize(&mut |_| {}).unwrap();
+        assert_eq!(reply.message.content.as_deref(), Some("ok"));
+
+        // suppress_thinking must strip extra_body reasoning fields instead of letting them leak back in.
+        let mut runtime = SessionRuntimeConfig::from(&Profile::default());
+        runtime
+            .extra_body
+            .insert("reasoning_effort".into(), json!("high"));
+        runtime
+            .extra_body
+            .insert("reasoning_budget_tokens".into(), json!(4096));
+        let suppressed = encode(
+            &runtime,
+            &[Message::text(Role::User, "hi")],
+            &[],
+            &Options {
+                suppress_thinking: true,
+                ..effort_options(true)
+            },
+        )
+        .unwrap()
+        .body;
+        assert!(suppressed.get("reasoning_effort").is_none(), "{suppressed}");
+        assert!(
+            suppressed.get("reasoning_budget_tokens").is_none(),
+            "{suppressed}"
+        );
+        assert_eq!(suppressed["chat_template_kwargs"]["enable_thinking"], false);
+
+        // Orphan tool results degrade to user text rather than emitting an invalid tool role turn.
+        let orphan_body = encode(
+            &SessionRuntimeConfig::from(&Profile::default()),
+            &[
+                Message::text(Role::User, "go"),
+                Message::tool("ghost", "orphan-output".into()),
+            ],
+            &[],
+            &effort_options(false),
+        )
+        .unwrap()
+        .body;
+        assert_eq!(orphan_body["messages"][1]["role"], "user");
+        let content = orphan_body["messages"][1]["content"].as_str().unwrap();
+        assert!(content.contains("orphan-output"), "{content}");
+        assert!(
+            content.contains("no longer in the conversation"),
+            "{content}"
+        );
     }
 }
