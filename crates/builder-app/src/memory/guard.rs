@@ -67,7 +67,7 @@ pub fn resolve_extraction_profile<'a>(
     utility: &'a Profile,
 ) -> Result<(&'a Profile, bool)> {
     let chosen = named.unwrap_or(utility);
-    chosen.validate()?;
+    chosen.validate_effective()?;
     Ok((
         chosen,
         !same_endpoint(&chosen.base_url, &foreground.base_url),
@@ -469,5 +469,36 @@ mod tests {
         // Text that is not a URL is compared as written.
         assert!(same_endpoint("not a url/", "not a url"));
         assert!(!same_endpoint("not a url", "Not a url"));
+    }
+
+    #[test]
+    fn resolve_extraction_profile_ignores_invalid_unused_sibling_model() {
+        let foreground = local_profile("qwen4-35b-a3b");
+        let mut extractor = local_profile("qwen4-8b");
+        extractor.models.insert(
+            "broken-sibling".into(),
+            builder_config::ModelSettings {
+                context_tokens: Some(4_096),
+                max_output_tokens: Some(8_192),
+                ..Default::default()
+            },
+        );
+        assert!(
+            extractor.validate().is_err(),
+            "whole-profile validate() should reject the broken sibling entry"
+        );
+
+        let (chosen, separate) =
+            resolve_extraction_profile(Some(&extractor), &foreground, &foreground)
+                .expect("runtime extraction resolution must use validate_effective()");
+        assert_eq!(chosen.model, "qwen4-8b");
+        assert!(!separate);
+
+        // An invalid active profile still fails runtime validation.
+        let mut broken_active = extractor.clone();
+        broken_active.model = "   ".into();
+        assert!(
+            resolve_extraction_profile(Some(&broken_active), &foreground, &foreground).is_err()
+        );
     }
 }
