@@ -114,6 +114,25 @@ pub fn consolidate_memories_at(
         return Ok(report);
     }
 
+    let mut records = score_and_rank_records(store, workspace, memories, now, policy);
+    report.merged_duplicates = merge_near_duplicates(store, &scope, &mut records, policy)?;
+    let (pruned_stale, preserved_pins) = prune_expired(store, &scope, &mut records, policy)?;
+    report.pruned_stale = pruned_stale;
+    report.preserved_pins = preserved_pins;
+    report.pruned_capacity = evict_over_capacity(store, &scope, &mut records, policy)?;
+
+    Ok(report)
+}
+
+/// Score each note once (precomputing evidence status, decayed confidence,
+/// normalized text, and token sets) and rank preferred survivors first.
+fn score_and_rank_records(
+    store: &dyn MemoryRepository,
+    workspace: &Workspace,
+    memories: Vec<Memory>,
+    now: DateTime<Utc>,
+    policy: &ConsolidationPolicy,
+) -> Vec<ScoredRecord> {
     let mut hashes = HashMap::new();
     let mut records: Vec<ScoredRecord> = memories
         .into_iter()
@@ -132,7 +151,7 @@ pub fn consolidate_memories_at(
             };
             let decayed = decayed_for(&memory, status, age_days, policy);
             let norm_key = normalize_identifier(&memory.key);
-            let tokens = normalized_tokens(&format!("{} {}", memory.key, memory.text));
+            let tokens = record_tokens(&memory.key, &memory.text);
             let norm_text = normalize_body(&memory.text);
             let negations = negation_signature(&memory.text);
             ScoredRecord {
@@ -163,10 +182,19 @@ pub fn consolidate_memories_at(
             .then_with(|| b.memory.text.len().cmp(&a.memory.text.len()))
             .then_with(|| a.memory.key.cmp(&b.memory.key))
     });
+    records
+}
 
-    // Pass 1: Near-duplicate merging. Each duplicate's contribution is saved
-    // onto the survivor first; the duplicate is forgotten only once that
-    // succeeded, so a failure never loses confidence or evidence.
+/// Pass 1: Near-duplicate merging. Each duplicate's contribution is saved
+/// onto the survivor first; the duplicate is forgotten only once that
+/// succeeded, so a failure never loses confidence or evidence.
+fn merge_near_duplicates(
+    store: &mut dyn MemoryRepository,
+    scope: &str,
+    records: &mut [ScoredRecord],
+    policy: &ConsolidationPolicy,
+) -> Result<usize> {
+    let mut merged_duplicates = 0usize;
     for i in 0..records.len() {
         if records[i].removed {
             continue;
@@ -190,25 +218,43 @@ pub fn consolidate_memories_at(
                 None
             };
             if let Some(merged) = merged {
-                records[i].memory = store.memory_put(&scope, records[i].memory.revision, merged)?;
+                records[i].memory = store.memory_put(scope, records[i].memory.revision, merged)?;
                 records[i].protected = records[i].memory.is_protected();
+                // Keep decayed confidence in sync with the absorbed survivor so
+                // subsequent pruning and capacity eviction use the updated score.
+                records[i].decayed = decayed_for(
+                    &records[i].memory,
+                    records[i].status,
+                    records[i].age_days,
+                    policy,
+                );
             }
             // Forget the duplicate note; revision history stays auditable in SQLite.
-            store.memory_forget(&scope, &records[j].memory.key, records[j].memory.revision)?;
+            store.memory_forget(scope, &records[j].memory.key, records[j].memory.revision)?;
             records[j].removed = true;
-            report.merged_duplicates += 1;
+            merged_duplicates += 1;
         }
     }
+    Ok(merged_duplicates)
+}
 
-    // Pass 2: Pruning, one rule per evidence status. A changed file proves a
-    // note wrong, whereas low confidence only says it has gone unconfirmed for
-    // long, and a note that verifies right now has not.
-    for record in &mut records {
+/// Pass 2: Pruning, one rule per evidence status. A changed file proves a
+/// note wrong, whereas low confidence only says it has gone unconfirmed for
+/// long, and a note that verifies right now has not.
+fn prune_expired(
+    store: &mut dyn MemoryRepository,
+    scope: &str,
+    records: &mut [ScoredRecord],
+    policy: &ConsolidationPolicy,
+) -> Result<(usize, usize)> {
+    let mut pruned_stale = 0usize;
+    let mut preserved_pins = 0usize;
+    for record in records {
         if record.removed {
             continue;
         }
         if record.protected {
-            report.preserved_pins += 1;
+            preserved_pins += 1;
             continue;
         }
         let expired = match record.status {
@@ -221,45 +267,54 @@ pub fn consolidate_memories_at(
         };
 
         if expired {
-            store.memory_forget(&scope, &record.memory.key, record.memory.revision)?;
+            store.memory_forget(scope, &record.memory.key, record.memory.revision)?;
             record.removed = true;
-            report.pruned_stale += 1;
+            pruned_stale += 1;
         }
     }
+    Ok((pruned_stale, preserved_pins))
+}
 
-    // Pass 3: Capacity guard well before the 10K SQLite limit.
+/// Pass 3: Capacity guard well before the 10K SQLite limit.
+fn evict_over_capacity(
+    store: &mut dyn MemoryRepository,
+    scope: &str,
+    records: &mut [ScoredRecord],
+    policy: &ConsolidationPolicy,
+) -> Result<usize> {
     let active_count = records.iter().filter(|r| !r.removed).count();
-    if active_count > policy.max_active_notes {
-        let mut to_evict = active_count - policy.max_active_notes;
-        let mut candidates: Vec<usize> = records
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| !r.removed && !r.protected)
-            .map(|(idx, _)| idx)
-            .collect();
-        // Evict stalest, lowest-confidence, oldest notes first.
-        candidates.sort_by(|&a, &b| {
-            let ra = &records[a];
-            let rb = &records[b];
-            ra.status
-                .cmp(&rb.status)
-                .then_with(|| ra.decayed.total_cmp(&rb.decayed))
-                .then_with(|| ra.timestamp.cmp(&rb.timestamp))
-                .then_with(|| ra.memory.key.cmp(&rb.memory.key))
-        });
-        for idx in candidates {
-            if to_evict == 0 {
-                break;
-            }
-            let record = &mut records[idx];
-            store.memory_forget(&scope, &record.memory.key, record.memory.revision)?;
-            record.removed = true;
-            report.pruned_capacity += 1;
-            to_evict -= 1;
-        }
+    if active_count <= policy.max_active_notes {
+        return Ok(0);
     }
-
-    Ok(report)
+    let mut to_evict = active_count - policy.max_active_notes;
+    let mut candidates: Vec<usize> = records
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| !r.removed && !r.protected)
+        .map(|(idx, _)| idx)
+        .collect();
+    // Evict stalest, lowest-confidence, oldest notes first.
+    candidates.sort_by(|&a, &b| {
+        let ra = &records[a];
+        let rb = &records[b];
+        ra.status
+            .cmp(&rb.status)
+            .then_with(|| ra.decayed.total_cmp(&rb.decayed))
+            .then_with(|| ra.timestamp.cmp(&rb.timestamp))
+            .then_with(|| ra.memory.key.cmp(&rb.memory.key))
+    });
+    let mut pruned_capacity = 0usize;
+    for idx in candidates {
+        if to_evict == 0 {
+            break;
+        }
+        let record = &mut records[idx];
+        store.memory_forget(scope, &record.memory.key, record.memory.revision)?;
+        record.removed = true;
+        pruned_capacity += 1;
+        to_evict -= 1;
+    }
+    Ok(pruned_capacity)
 }
 
 struct ScoredRecord {
@@ -368,7 +423,9 @@ fn decayed_confidence(memory: &Memory, age_days: i64, half_life_days: f32) -> f3
 }
 
 /// The survivor with the verified `duplicate`'s higher confidence and extra
-/// evidence merged in, or `None` if the survivor would not change. Every event
+/// evidence merged in, or `None` if the survivor would not change. A survivor
+/// that states no confidence has the one its evidence implies, which a lower
+/// one never replaces: two notes that agree make neither less certain. Every event
 /// the merged evidence cites is active, and the survivor's own are: it is the
 /// better or equal note, so it is verified or the duplicate lends nothing. A
 /// store error is returned, stopping the pass.
@@ -380,7 +437,7 @@ fn absorb(
     let mut merged = survivor.clone();
     let mut changed = false;
     if let Some(other) = duplicate.confidence
-        && merged.confidence.is_none_or(|c| other > c)
+        && other > survivor.base_confidence()
     {
         merged.confidence = Some(other);
         changed = true;
@@ -448,10 +505,24 @@ fn normalize_body(raw: &str) -> String {
 }
 
 pub(super) fn normalized_tokens(raw: &str) -> HashSet<String> {
-    raw.split(|c: char| !c.is_alphanumeric() && c != '_')
-        .map(|part| part.to_ascii_lowercase())
-        .filter(|token| token.len() >= 2 && !is_stopword(token))
-        .collect()
+    let mut tokens = HashSet::new();
+    extend_normalized_tokens(&mut tokens, raw);
+    tokens
+}
+
+fn record_tokens(key: &str, text: &str) -> HashSet<String> {
+    let mut tokens = HashSet::new();
+    extend_normalized_tokens(&mut tokens, key);
+    extend_normalized_tokens(&mut tokens, text);
+    tokens
+}
+
+fn extend_normalized_tokens(out: &mut HashSet<String>, raw: &str) {
+    out.extend(
+        raw.split(|c: char| !c.is_alphanumeric() && c != '_')
+            .map(|part| part.to_ascii_lowercase())
+            .filter(|token| token.len() >= 2 && !is_stopword(token)),
+    );
 }
 
 /// The negations in `text`, with every "not"/"n't" form folded to `"not"`.
@@ -505,9 +576,10 @@ fn jaccard_similarity(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
     if a.is_empty() || b.is_empty() {
         return 0.0;
     }
-    let intersection = a.intersection(b).count() as f64;
-    let union = a.union(b).count() as f64;
-    intersection / union
+    let (small, big) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    let intersection = small.iter().filter(|token| big.contains(*token)).count();
+    let union = a.len() + b.len() - intersection;
+    intersection as f64 / union as f64
 }
 
 #[cfg(test)]
@@ -1055,5 +1127,55 @@ mod tests {
         let report = fx.run(120);
         assert_eq!(report.pruned_stale, 1, "{report:?}");
         assert_eq!(fx.keys(), ["still_true"]);
+    }
+
+    #[test]
+    fn a_less_certain_duplicate_does_not_cost_the_survivor_its_place() {
+        let mut fx = Fixture::new();
+        fx.write("a.rs", "pub fn a() {}\n");
+        fx.write("b.rs", "pub fn b() {}\n");
+        let (ev_a1, ev_a2, ev_b) = (
+            fx.read_evidence("a.rs", "ra1"),
+            fx.read_evidence("a.rs", "ra2"),
+            fx.read_evidence("b.rs", "rb"),
+        );
+        // `alpha` states no confidence, so it has the 0.75 its file evidence
+        // implies. Its verified duplicate states 0.50, which must not replace
+        // that: `alpha` still outranks `beta`, and pass 3 evicts `beta`.
+        fx.note(
+            "alpha",
+            "a.rs registers the primary startup pipeline handler for requests",
+            vec![ev_a1],
+            false,
+            None,
+        );
+        fx.note(
+            "alpha_dup",
+            "a.rs registers the primary startup pipeline handler for requests.",
+            vec![ev_a2],
+            false,
+            Some(0.50),
+        );
+        fx.note(
+            "beta",
+            "b.rs formats diagnostic snapshots for offline telemetry exports",
+            vec![ev_b],
+            false,
+            Some(0.65),
+        );
+
+        let policy = ConsolidationPolicy {
+            max_active_notes: 1,
+            ..ConsolidationPolicy::default()
+        };
+        let report =
+            consolidate_memories_at(&mut fx.store, &fx.workspace, Utc::now(), &policy).unwrap();
+        assert_eq!(report.merged_duplicates, 1, "{report:?}");
+        assert_eq!(report.pruned_capacity, 1, "{report:?}");
+        assert_eq!(fx.keys(), ["alpha"]);
+        let survivor = fx.store.memory_list(&fx.scope).unwrap().remove(0);
+        assert_eq!(survivor.evidence.len(), 2);
+        assert_eq!(survivor.confidence, None);
+        assert_eq!(survivor.base_confidence(), 0.75);
     }
 }

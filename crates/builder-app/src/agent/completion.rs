@@ -1,13 +1,14 @@
 //! Completion is derived from durable execution facts, never assistant prose.
 use anyhow::Result;
-use builder_core::domain::research::ResearchRepository;
+use builder_core::domain::research::{Request as ResearchRequest, ResearchRepository};
 use builder_core::{
     domain::execution::{ExecutionRepository, ToolOutcome},
-    domain::protocol::Role,
+    domain::protocol::{Message, Role, ToolCall},
     domain::session::JournalRepository,
 };
-use builder_tools::Workspace;
+use builder_tools::{Action, Workspace};
 use serde::Serialize;
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -70,6 +71,18 @@ impl Assessment {
     }
 }
 
+/// Whether a `ToolOutcome::Failed` tool result is a mechanical mode or phase
+/// redirection rather than a failed execution: `/plan` mode blocks,
+/// planner-to-implementer handoffs, and automated review write blocks.
+pub(super) fn is_mechanical_refusal(outcome: ToolOutcome, result: Option<&str>) -> bool {
+    outcome == ToolOutcome::Failed
+        && result.is_some_and(|text| {
+            text.starts_with(crate::agent::PLAN_MODE_REFUSAL_PREFIX)
+                || crate::agent::handed_off(text)
+                || text.starts_with(crate::agent::REVIEW_MODE_WRITE_REFUSAL)
+        })
+}
+
 /// The calls as a list, each distinct name once with how often it failed: a
 /// script retried under the same first line is one thing to look at.
 fn named(calls: &[String]) -> Option<String> {
@@ -101,6 +114,20 @@ enum Weight {
     Edit,
     /// Anything else: a failure is reported, not judged.
     Other,
+}
+
+struct CallEntry {
+    weight: Weight,
+    outcome: ToolOutcome,
+    position: usize,
+    label: String,
+}
+
+#[derive(Default)]
+struct TurnLedger {
+    latest: HashMap<(String, String), CallEntry>,
+    blocked: bool,
+    last_finish: Option<usize>,
 }
 
 pub fn assess(
@@ -136,11 +163,7 @@ pub fn assess_in_detail(
 ) -> Result<Assessment> {
     let history = store.messages(session)?;
     if crate::agent::pending(&history) {
-        return Ok(Assessment {
-            outcome: Outcome::Pending,
-            failed_work: Vec::new(),
-            failed_calls: Vec::new(),
-        });
+        return Ok(empty_assessment(Outcome::Pending));
     }
     // Full history survives automatic compaction; old turns cannot poison a
     // new instruction. A call run again with the same arguments, apart from
@@ -148,14 +171,58 @@ pub fn assess_in_detail(
     // again, replaces what its earlier attempt said.
     let history = store.history_messages(session)?;
     let outcomes = store.tool_outcomes(session)?;
+    let slice = active_turn_slice(&history);
+    let results = tool_results_index(slice);
+
+    let mut ledger = TurnLedger::default();
+    for (position, message) in slice.iter().enumerate() {
+        for call in &message.tool_calls {
+            let Some(&outcome) = outcomes.get(&call.id) else {
+                continue;
+            };
+            record_turn_call(
+                &mut ledger,
+                call,
+                position,
+                outcome,
+                results.get(call.id.as_str()).copied(),
+                workspace,
+            );
+        }
+    }
+    if ledger.blocked {
+        return Ok(empty_assessment(Outcome::Blocked));
+    }
+    let research = crate::research::status_with_settings(store, session, workspace, settings)?;
+    if research["finish_valid"] == true && research["outcome"] == "blocked" {
+        return Ok(empty_assessment(Outcome::Blocked));
+    }
+    let verified = research["finish_valid"] == true && research["outcome"] == "verified";
+    Ok(summarize_assessment(
+        ledger.latest,
+        verified,
+        ledger.last_finish,
+    ))
+}
+
+fn empty_assessment(outcome: Outcome) -> Assessment {
+    Assessment {
+        outcome,
+        failed_work: Vec::new(),
+        failed_calls: Vec::new(),
+    }
+}
+
+fn active_turn_slice(history: &[Message]) -> &[Message] {
     let start = history
         .iter()
         .rposition(|m| m.role == Role::User)
         .map_or(0, |i| i + 1);
-    let mut latest = std::collections::HashMap::new();
-    let mut blocked = false;
-    let mut last_finish = None;
-    let results: std::collections::HashMap<_, _> = history[start..]
+    &history[start..]
+}
+
+fn tool_results_index(slice: &[Message]) -> HashMap<&str, &str> {
+    slice
         .iter()
         .filter_map(|message| {
             message
@@ -163,155 +230,170 @@ pub fn assess_in_detail(
                 .as_deref()
                 .map(|id| (id, message.content.as_deref().unwrap_or_default()))
         })
-        .collect();
-    for (position, message) in history[start..].iter().enumerate() {
-        for call in &message.tool_calls {
-            let Some(outcome) = outcomes.get(&call.id) else {
-                continue;
-            };
-            if *outcome == ToolOutcome::Failed
-                && results.get(call.id.as_str()).is_some_and(|text| {
-                    text.starts_with(crate::agent::PLAN_MODE_REFUSAL_PREFIX)
-                        || crate::agent::handed_off(text)
-                })
-            {
-                // Mechanical refusal while /plan mode is active, or a change
-                // handed to the implementer, is a redirection, not a failed
-                // execution.
-                continue;
-            }
-            let mut outcome = *outcome;
-            blocked |= matches!(outcome, ToolOutcome::Denied | ToolOutcome::Uncertain);
-            let action = builder_tools::Action::from_call(call).ok();
-            let mut weight = Weight::Other;
-            if let Some(builder_tools::Action::Research { request }) = &action
-                && outcome == ToolOutcome::Succeeded
-            {
-                if matches!(
-                    request,
-                    builder_core::domain::research::Request::Finish { .. }
-                ) {
-                    last_finish = Some(position);
-                }
-                if let Some(result) = results
-                    .get(call.id.as_str())
-                    .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
-                {
-                    // A check's command is one fact however it was run, by a
-                    // verify or a recheck: its newest run stands, so a passing
-                    // recheck redoes the failed verify it reruns. The call
-                    // itself succeeded, and is recorded as such below.
-                    if let Some(run) = crate::research::Run::of(request, &result) {
-                        let measured = if run.passed() {
-                            ToolOutcome::Succeeded
-                        } else {
-                            ToolOutcome::Failed
-                        };
-                        latest.insert(
-                            ("research check".to_owned(), run.command().to_string()),
-                            (
-                                Weight::Check,
-                                measured,
-                                position,
-                                label(&call.function.name, action.as_ref()),
-                            ),
-                        );
-                    } else if result["passed"] == false || result["verdict"] == "needs_work" {
-                        weight = Weight::Check;
-                        outcome = ToolOutcome::Failed;
-                    }
-                }
-            }
-            // An edit is redone by any later edit of the same file, which
-            // seldom repeats the failed one's arguments.
-            let key = match action.as_ref().filter(|action| action.is_file_mutation()) {
-                Some(edit) => {
-                    let path = edit.target_path().unwrap_or_default();
-                    if !workspace.is_outside(path) {
-                        weight = Weight::Edit;
-                    }
-                    ("file edit".to_owned(), path.to_owned())
-                }
-                None => {
-                    let mut arguments =
-                        serde_json::from_str::<serde_json::Value>(&call.function.arguments)
-                            .unwrap_or(serde_json::Value::Null);
-                    if let Some(object) = arguments.as_object_mut() {
-                        for option in shaping_options(&call.function.name) {
-                            object.remove(*option);
-                        }
-                    }
-                    arguments.sort_all_objects();
-                    // A review report sent back is settled by the next one,
-                    // whatever it says, as an accepted report replaces the
-                    // one before.
-                    let key = if call.function.name == builder_tools::REVIEW_TOOL {
-                        String::new()
-                    } else {
-                        arguments.to_string()
-                    };
-                    (call.function.name.clone(), key)
-                }
-            };
-            let label = label(&call.function.name, action.as_ref());
-            let entry = (weight, outcome, position, label);
-            // The newest review stands for the work, whichever checks it
-            // cites, as it does for a verified finish. One that ended without
-            // a verdict never erases an active objection, while still recording
-            // its own failure after an earlier pass.
-            if let Some(builder_tools::Action::Research {
-                request: builder_core::domain::research::Request::Review { .. },
-            }) = &action
-            {
-                let key = ("research review".to_owned(), String::new());
-                let keeps_objection = matches!(entry.0, Weight::Other)
-                    && outcome == ToolOutcome::Failed
-                    && latest.get(&key).is_some_and(|(w, o, ..)| {
-                        matches!(w, Weight::Check) && *o == ToolOutcome::Failed
-                    });
-                if !keeps_objection {
-                    latest.insert(key, entry);
-                }
-                continue;
-            }
-            latest.insert(key, entry);
+        .collect()
+}
+
+fn record_turn_call(
+    ledger: &mut TurnLedger,
+    call: &ToolCall,
+    position: usize,
+    mut outcome: ToolOutcome,
+    result_text: Option<&str>,
+    workspace: &Workspace,
+) {
+    if is_mechanical_refusal(outcome, result_text) {
+        return;
+    }
+    ledger.blocked |= matches!(outcome, ToolOutcome::Denied | ToolOutcome::Uncertain);
+    let action = Action::from_call(call).ok();
+    let call_label = label(&call.function.name, action.as_ref());
+    let mut weight = Weight::Other;
+
+    if let Some(Action::Research { request }) = &action
+        && outcome == ToolOutcome::Succeeded
+    {
+        if matches!(request, ResearchRequest::Finish { .. }) {
+            ledger.last_finish = Some(position);
+        }
+        classify_research_result(
+            ledger,
+            request,
+            result_text,
+            position,
+            &call_label,
+            &mut weight,
+            &mut outcome,
+        );
+    }
+
+    let (edit_weight, key) = call_dedup_key(call, action.as_ref(), workspace);
+    if let Some(edit_weight) = edit_weight {
+        weight = edit_weight;
+    }
+    let entry = CallEntry {
+        weight,
+        outcome,
+        position,
+        label: call_label,
+    };
+
+    if matches!(
+        &action,
+        Some(Action::Research {
+            request: ResearchRequest::Review { .. }
+        })
+    ) {
+        insert_review_entry(&mut ledger.latest, entry);
+    } else {
+        ledger.latest.insert(key, entry);
+    }
+}
+
+fn classify_research_result(
+    ledger: &mut TurnLedger,
+    request: &ResearchRequest,
+    result_text: Option<&str>,
+    position: usize,
+    call_label: &str,
+    weight: &mut Weight,
+    outcome: &mut ToolOutcome,
+) {
+    let Some(result) =
+        result_text.and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+    else {
+        return;
+    };
+    // A check's command is one fact however it was run, by a verify or a
+    // recheck: its newest run stands, so a passing recheck redoes the failed
+    // verify it reruns. The call itself succeeded, and is recorded as such below.
+    if let Some(run) = crate::research::Run::of(request, &result) {
+        let measured = if run.passed() {
+            ToolOutcome::Succeeded
+        } else {
+            ToolOutcome::Failed
+        };
+        ledger.latest.insert(
+            ("research check".to_owned(), run.command().to_string()),
+            CallEntry {
+                weight: Weight::Check,
+                outcome: measured,
+                position,
+                label: call_label.to_owned(),
+            },
+        );
+    } else if result["passed"] == false || result["verdict"] == "needs_work" {
+        *weight = Weight::Check;
+        *outcome = ToolOutcome::Failed;
+    }
+}
+
+/// Deduplication key for a tool call, plus `Some(Weight::Edit)` when it is an
+/// in-workspace file mutation.
+fn call_dedup_key(
+    call: &ToolCall,
+    action: Option<&Action>,
+    workspace: &Workspace,
+) -> (Option<Weight>, (String, String)) {
+    // An edit is redone by any later edit of the same file, which seldom
+    // repeats the failed one's arguments.
+    if let Some(edit) = action.filter(|action| action.is_file_mutation()) {
+        let path = edit.target_path().unwrap_or_default();
+        let weight = (!workspace.is_outside(path)).then_some(Weight::Edit);
+        return (weight, ("file edit".to_owned(), path.to_owned()));
+    }
+    let mut arguments = serde_json::from_str::<serde_json::Value>(&call.function.arguments)
+        .unwrap_or(serde_json::Value::Null);
+    if let Some(object) = arguments.as_object_mut() {
+        for option in shaping_options(&call.function.name) {
+            object.remove(*option);
         }
     }
-    if blocked {
-        return Ok(Assessment {
-            outcome: Outcome::Blocked,
-            failed_work: Vec::new(),
-            failed_calls: Vec::new(),
+    arguments.sort_all_objects();
+    // A review report sent back is settled by the next one, whatever it says,
+    // as an accepted report replaces the one before.
+    let key = if call.function.name == builder_tools::REVIEW_TOOL {
+        String::new()
+    } else {
+        arguments.to_string()
+    };
+    (None, (call.function.name.clone(), key))
+}
+
+/// The newest review stands for the work, whichever checks it cites, as it
+/// does for a verified finish. One that ended without a verdict never erases
+/// an active objection, while still recording its own failure after an earlier
+/// pass.
+fn insert_review_entry(latest: &mut HashMap<(String, String), CallEntry>, entry: CallEntry) {
+    let key = ("research review".to_owned(), String::new());
+    let keeps_objection = matches!(entry.weight, Weight::Other)
+        && entry.outcome == ToolOutcome::Failed
+        && latest.get(&key).is_some_and(|prev| {
+            matches!(prev.weight, Weight::Check) && prev.outcome == ToolOutcome::Failed
         });
+    if !keeps_objection {
+        latest.insert(key, entry);
     }
-    let research = crate::research::status_with_settings(store, session, workspace, settings)?;
-    if research["finish_valid"] == true && research["outcome"] == "blocked" {
-        return Ok(Assessment {
-            outcome: Outcome::Blocked,
-            failed_work: Vec::new(),
-            failed_calls: Vec::new(),
-        });
-    }
-    let verified = research["finish_valid"] == true && research["outcome"] == "verified";
+}
+
+fn summarize_assessment(
+    latest: HashMap<(String, String), CallEntry>,
+    verified: bool,
+    last_finish: Option<usize>,
+) -> Assessment {
     // A verified finish answers the failures recorded before it.
     let mut failures = latest
         .into_values()
-        .filter(|(_, outcome, position, _)| {
-            *outcome == ToolOutcome::Failed
-                && !(verified && last_finish.is_some_and(|finish| finish > *position))
+        .filter(|entry| {
+            entry.outcome == ToolOutcome::Failed
+                && !(verified && last_finish.is_some_and(|finish| finish > entry.position))
         })
         .collect::<Vec<_>>();
-    failures.sort_by_key(|(_, _, position, _)| *position);
+    failures.sort_by_key(|entry| entry.position);
     let (judged, said): (Vec<_>, Vec<_>) = failures
         .into_iter()
-        .partition(|(weight, ..)| matches!(weight, Weight::Check | Weight::Edit));
-    let labels = |calls: Vec<(Weight, ToolOutcome, usize, String)>| {
-        calls
-            .into_iter()
-            .map(|(.., label)| label)
-            .collect::<Vec<_>>()
-    };
-    let (failed_work, failed_calls) = (labels(judged), labels(said));
+        .partition(|entry| matches!(entry.weight, Weight::Check | Weight::Edit));
+    let failed_work: Vec<String> = judged.into_iter().map(|entry| entry.label).collect();
+    let failed_calls: Vec<String> = said.into_iter().map(|entry| entry.label).collect();
     let outcome = if !failed_work.is_empty() {
         Outcome::Failed
     } else if verified && failed_calls.is_empty() {
@@ -319,11 +401,11 @@ pub fn assess_in_detail(
     } else {
         Outcome::Unverified
     };
-    Ok(Assessment {
+    Assessment {
         outcome,
         failed_work,
         failed_calls,
-    })
+    }
 }
 
 /// Arguments that shape how a call runs or what it shows, not what it is
@@ -343,18 +425,16 @@ fn shaping_options(tool: &str) -> &'static [&'static str] {
 /// A failed call as the user would recognize it: a command by its first line,
 /// a file tool by its path, a search by its query, a research step by its
 /// operation.
-fn label(name: &str, action: Option<&builder_tools::Action>) -> String {
+fn label(name: &str, action: Option<&Action>) -> String {
     const LIMIT: usize = 80;
     let detail = match action {
-        Some(builder_tools::Action::Shell { command, .. })
-        | Some(builder_tools::Action::ShellBg { command, .. }) => {
+        Some(Action::Shell { command, .. }) | Some(Action::ShellBg { command, .. }) => {
             return clip(command.lines().next().unwrap_or_default().trim(), LIMIT);
         }
-        Some(builder_tools::Action::Research { request }) => Some(request.operation()),
-        Some(
-            builder_tools::Action::Search { query, .. }
-            | builder_tools::Action::CodeSearch { query, .. },
-        ) => query.lines().next(),
+        Some(Action::Research { request }) => Some(request.operation()),
+        Some(Action::Search { query, .. } | Action::CodeSearch { query, .. }) => {
+            query.lines().next()
+        }
         Some(action) => action.target_path(),
         None => None,
     };
@@ -366,4 +446,43 @@ fn label(name: &str, action: Option<&builder_tools::Action>) -> String {
 
 fn clip(text: &str, limit: usize) -> String {
     builder_core::text::clip_marked(text, limit, builder_core::text::ELLIPSIS).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::{
+        IMPLEMENTATION_HANDOFF_FOLLOWUP, IMPLEMENTATION_HANDOFF_REFUSAL, PLAN_MODE_REFUSAL,
+        REVIEW_MODE_WRITE_REFUSAL,
+    };
+
+    #[test]
+    fn mechanical_refusals_cover_plan_handoff_and_review_blocks_only() {
+        for text in [
+            PLAN_MODE_REFUSAL,
+            IMPLEMENTATION_HANDOFF_REFUSAL,
+            IMPLEMENTATION_HANDOFF_FOLLOWUP,
+            REVIEW_MODE_WRITE_REFUSAL,
+        ] {
+            assert!(
+                is_mechanical_refusal(ToolOutcome::Failed, Some(text)),
+                "expected refusal to be ignored: {text}"
+            );
+            assert!(
+                !is_mechanical_refusal(ToolOutcome::Succeeded, Some(text)),
+                "non-failed outcome must not match refusal"
+            );
+        }
+        for genuine_error in [
+            "ERROR: old text not found",
+            "DENIED: invalid token",
+            "exit status 1",
+        ] {
+            assert!(
+                !is_mechanical_refusal(ToolOutcome::Failed, Some(genuine_error)),
+                "genuine error must not be ignored: {genuine_error}"
+            );
+        }
+        assert!(!is_mechanical_refusal(ToolOutcome::Failed, None));
+    }
 }

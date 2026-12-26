@@ -41,6 +41,11 @@ pub struct CompletionGateFacts {
     pub unverified_edits: Vec<String>,
     /// Files whose latest edit attempt in this turn ended in `ToolOutcome::Failed`.
     pub unresolved_failed_edits: Vec<String>,
+    /// The file (or tool, when it names none) of the latest change the planner
+    /// handed to the implementer in this turn, while no file has changed since:
+    /// the refusal that hands a change over writes nothing, so the change is
+    /// still to be made. The implementer may well make it in another file.
+    pub unmade_handoff: Option<String>,
     /// Verification commands or research checks that failed in this turn with no
     /// subsequent passing verification.
     pub unresolved_failed_verifications: Vec<String>,
@@ -51,6 +56,7 @@ impl CompletionGateFacts {
         self.pending_todos == 0
             && self.unverified_edits.is_empty()
             && self.unresolved_failed_edits.is_empty()
+            && self.unmade_handoff.is_none()
             && self.unresolved_failed_verifications.is_empty()
     }
 }
@@ -103,6 +109,7 @@ impl CompletionGatePolicy {
         let mut changed_files: Vec<(usize, String)> = Vec::new();
         let mut latest_edit_state: HashMap<String, (usize, bool)> = HashMap::new();
         let mut failed_verifications: Vec<(usize, String)> = Vec::new();
+        let mut unmade_handoff: Option<String> = None;
 
         let mut seq = 0usize;
         for message in slice {
@@ -114,9 +121,25 @@ impl CompletionGatePolicy {
                 if matches!(outcome, ToolOutcome::Denied | ToolOutcome::Uncertain) {
                     continue;
                 }
+                let result = results.get(call.id.as_str()).copied();
                 let Ok(action) = Action::from_call(call) else {
                     continue;
                 };
+                if super::completion::is_mechanical_refusal(outcome, result) {
+                    if result.is_some_and(super::hands_change_off) {
+                        unmade_handoff = Some(
+                            action
+                                .target_path()
+                                .map(super::micro_compact::normalize_tool_path)
+                                .filter(|path| !path.is_empty())
+                                .unwrap_or_else(|| call.function.name.clone()),
+                        );
+                    }
+                    continue;
+                }
+                if outcome == ToolOutcome::Changed {
+                    unmade_handoff = None;
+                }
                 if action.is_file_mutation() {
                     let path = action
                         .target_path()
@@ -146,9 +169,7 @@ impl CompletionGatePolicy {
                     changed_files.push((seq, "candidate patch".to_owned()));
                     continue;
                 }
-                if let Some(status) =
-                    classify_verification(&action, outcome, results.get(call.id.as_str()).copied())
-                {
+                if let Some(status) = classify_verification(&action, outcome, result) {
                     match status {
                         VerificationStatus::Passed => {
                             last_pass_verify_pos = Some(seq);
@@ -187,6 +208,7 @@ impl CompletionGatePolicy {
             pending_todos,
             unverified_edits,
             unresolved_failed_edits,
+            unmade_handoff,
             unresolved_failed_verifications,
         }
     }
@@ -386,6 +408,11 @@ fn format_receipt(facts: &CompletionGateFacts, pass: usize) -> String {
         lines.push(format!(
             "- Failed edits still unresolved: {}.",
             facts.unresolved_failed_edits.join(", ")
+        ));
+    }
+    if let Some(target) = &facts.unmade_handoff {
+        lines.push(format!(
+            "- A file change handed to the implementer was not made: {target}."
         ));
     }
     if !facts.unresolved_failed_verifications.is_empty() {
@@ -687,5 +714,106 @@ mod tests {
         assert!(is_verifiable_code_path("Cargo.toml"));
         assert!(!is_verifiable_code_path("result.txt"));
         assert!(!is_verifiable_code_path("README.md"));
+    }
+
+    #[test]
+    fn a_change_handed_to_the_implementer_holds_the_turn_until_a_file_changes() {
+        let mut history = vec![
+            Message::text(Role::User, "Fix it"),
+            call_msg(
+                "handoff",
+                "edit_file",
+                json!({"path": "src/lib.rs", "old": "a", "new": "b"}),
+            ),
+            Message::tool(
+                "handoff",
+                crate::agent::IMPLEMENTATION_HANDOFF_REFUSAL.into(),
+            ),
+        ];
+        let mut outcomes = HashMap::from([("handoff".to_owned(), ToolOutcome::Failed)]);
+
+        // The implementer only answered: nothing was written.
+        let facts = CompletionGatePolicy::collect_facts(&history, &outcomes, true);
+        assert_eq!(facts.unmade_handoff.as_deref(), Some("src/lib.rs"));
+        let GateDecision::Block(receipt) =
+            CompletionGatePolicy::evaluate(&history, &outcomes, true, 0)
+        else {
+            panic!("a turn must not end with the handed-off change unmade");
+        };
+        assert!(
+            receipt.contains("handed to the implementer was not made: src/lib.rs"),
+            "{receipt}"
+        );
+
+        // It makes the change, in the file it judged right.
+        history.push(call_msg(
+            "made",
+            "edit_file",
+            json!({"path": "docs/notes.md", "old": "a", "new": "b"}),
+        ));
+        history.push(Message::tool("made", "Edited".into()));
+        outcomes.insert("made".to_owned(), ToolOutcome::Changed);
+        assert_eq!(
+            CompletionGatePolicy::evaluate(&history, &outcomes, true, 0),
+            GateDecision::Allow
+        );
+    }
+
+    #[test]
+    fn mechanical_followup_plan_and_review_refusals_do_not_trigger_completion_gate() {
+        use crate::agent::{
+            IMPLEMENTATION_HANDOFF_FOLLOWUP, PLAN_MODE_REFUSAL, REVIEW_MODE_WRITE_REFUSAL,
+        };
+
+        let history = vec![
+            Message::text(Role::User, "Implement and review the fix"),
+            call_msg("handoff_test", "shell", json!({"command": "cargo test"})),
+            Message::tool("handoff_test", IMPLEMENTATION_HANDOFF_FOLLOWUP.into()),
+            call_msg(
+                "review_write",
+                "write_file",
+                json!({"path": "src/other.rs", "content": "fn x() {}\n"}),
+            ),
+            Message::tool("review_write", REVIEW_MODE_WRITE_REFUSAL.into()),
+            call_msg(
+                "plan_edit",
+                "edit_file",
+                json!({"path": "src/plan.rs", "old": "a", "new": "b"}),
+            ),
+            Message::tool("plan_edit", PLAN_MODE_REFUSAL.into()),
+        ];
+        let outcomes = HashMap::from([
+            ("handoff_test".into(), ToolOutcome::Failed),
+            ("review_write".into(), ToolOutcome::Failed),
+            ("plan_edit".into(), ToolOutcome::Failed),
+        ]);
+
+        let facts = CompletionGatePolicy::collect_facts(&history, &outcomes, true);
+        assert!(facts.is_clean(), "expected clean facts, got {facts:?}");
+        assert_eq!(
+            CompletionGatePolicy::evaluate(&history, &outcomes, true, 0),
+            GateDecision::Allow
+        );
+
+        // A genuine edit failure on the same turn still blocks completion.
+        let mut with_real_failure = history;
+        with_real_failure.push(call_msg(
+            "real_fail",
+            "edit_file",
+            json!({"path": "src/real.rs", "old": "missing", "new": "fixed"}),
+        ));
+        with_real_failure.push(Message::tool(
+            "real_fail",
+            "ERROR: old text not found".into(),
+        ));
+        let mut outcomes_with_fail = outcomes;
+        outcomes_with_fail.insert("real_fail".into(), ToolOutcome::Failed);
+        let facts =
+            CompletionGatePolicy::collect_facts(&with_real_failure, &outcomes_with_fail, true);
+        assert_eq!(facts.unresolved_failed_edits, vec!["src/real.rs"]);
+        assert!(matches!(
+            CompletionGatePolicy::evaluate(&with_real_failure, &outcomes_with_fail, true, 0),
+            GateDecision::Block(_)
+        ));
     }
 }
