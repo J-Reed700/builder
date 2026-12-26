@@ -248,12 +248,10 @@ pub fn assess(
                 let text = result["excerpt"]
                     .as_str()
                     .ok_or_else(|| anyhow::anyhow!("Missing excerpt"))?;
-                let complete = text
-                    .strip_suffix(crate::code_index::EXCERPT_LIMITED)
-                    .map_or_else(
-                        || text.lines().count(),
-                        |prefix| prefix.bytes().filter(|byte| *byte == b'\n').count(),
-                    );
+                let complete = text.strip_suffix(super::EXCERPT_LIMITED).map_or_else(
+                    || text.lines().count(),
+                    |prefix| prefix.bytes().filter(|byte| *byte == b'\n').count(),
+                );
                 if complete > 0 {
                     excerpts.push(Region {
                         path: region.path.clone(),

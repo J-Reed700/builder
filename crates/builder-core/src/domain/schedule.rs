@@ -116,8 +116,8 @@ impl Definition {
         );
         ensure!(!self.profile.is_empty(), "Profile is required");
         ensure!(
-            self.workspace.is_absolute() && self.workspace.is_dir(),
-            "Workspace must be an existing absolute directory"
+            !self.workspace.as_os_str().is_empty() && self.workspace.is_absolute(),
+            "Workspace must be a non-empty absolute path"
         );
         ensure!(
             (1..=86400).contains(&self.timeout_seconds),
@@ -536,5 +536,32 @@ mod cadence_tests {
             format_cadence(&Cadence::At { timestamp: 0 }),
             "Once · 1970-01-01 00:00:00 UTC"
         );
+    }
+
+    #[test]
+    fn definition_validation_checks_workspace_path_purely_without_probing_disk() {
+        #[cfg(windows)]
+        let nonexistent_absolute = PathBuf::from(r"C:\builder-nonexistent-workspace-validation");
+        #[cfg(not(windows))]
+        let nonexistent_absolute = PathBuf::from("/builder-nonexistent-workspace-validation");
+
+        let base = Definition {
+            name: "Nightly check".into(),
+            prompt: "Inspect status".into(),
+            workspace: nonexistent_absolute,
+            profile: "local".into(),
+            cadence: Cadence::Every { seconds: 300 },
+            access: Access::ReadOnly,
+            timeout_seconds: 60,
+        };
+        assert!(base.validate().is_ok());
+
+        let mut empty = base.clone();
+        empty.workspace = PathBuf::new();
+        assert!(empty.validate().is_err());
+
+        let mut relative = base;
+        relative.workspace = PathBuf::from("relative/workspace");
+        assert!(relative.validate().is_err());
     }
 }

@@ -29,10 +29,66 @@ fn rust_files(path: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+fn has_cfg_test(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        if !attr.path().is_ident("cfg") {
+            return false;
+        }
+        let mut is_test = false;
+        let _ = attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("test") {
+                is_test = true;
+            } else if meta.path.is_ident("all") {
+                let _ = meta.parse_nested_meta(|inner| {
+                    if inner.path.is_ident("test") {
+                        is_test = true;
+                    }
+                    Ok(())
+                });
+            }
+            Ok(())
+        });
+        is_test
+    })
+}
+
+fn item_attrs(item: &syn::Item) -> &[syn::Attribute] {
+    match item {
+        syn::Item::Const(i) => &i.attrs,
+        syn::Item::Enum(i) => &i.attrs,
+        syn::Item::ExternCrate(i) => &i.attrs,
+        syn::Item::Fn(i) => &i.attrs,
+        syn::Item::ForeignMod(i) => &i.attrs,
+        syn::Item::Impl(i) => &i.attrs,
+        syn::Item::Macro(i) => &i.attrs,
+        syn::Item::Mod(i) => &i.attrs,
+        syn::Item::Static(i) => &i.attrs,
+        syn::Item::Struct(i) => &i.attrs,
+        syn::Item::Trait(i) => &i.attrs,
+        syn::Item::TraitAlias(i) => &i.attrs,
+        syn::Item::Type(i) => &i.attrs,
+        syn::Item::Union(i) => &i.attrs,
+        syn::Item::Use(i) => &i.attrs,
+        _ => &[],
+    }
+}
+
 #[derive(Default)]
-struct Dependencies(Vec<Vec<String>>);
+struct Dependencies {
+    paths: Vec<Vec<String>>,
+    methods: Vec<String>,
+    skip_cfg_test: bool,
+}
 
 impl Dependencies {
+    fn production_only() -> Self {
+        Self {
+            paths: Vec::new(),
+            methods: Vec::new(),
+            skip_cfg_test: true,
+        }
+    }
+
     fn use_tree(&mut self, tree: &syn::UseTree, prefix: &[String]) {
         match tree {
             syn::UseTree::Path(path) => {
@@ -48,31 +104,65 @@ impl Dependencies {
             syn::UseTree::Name(name) => {
                 let mut path = prefix.to_vec();
                 path.push(name.ident.to_string());
-                self.0.push(path);
+                self.paths.push(path);
             }
             syn::UseTree::Rename(rename) => {
                 let mut path = prefix.to_vec();
                 path.push(rename.ident.to_string());
-                self.0.push(path);
+                self.paths.push(path);
             }
-            syn::UseTree::Glob(_) => self.0.push(prefix.to_vec()),
+            syn::UseTree::Glob(_) => self.paths.push(prefix.to_vec()),
         }
     }
 }
 
 impl<'ast> Visit<'ast> for Dependencies {
+    fn visit_item(&mut self, item: &'ast syn::Item) {
+        if self.skip_cfg_test && has_cfg_test(item_attrs(item)) {
+            return;
+        }
+        syn::visit::visit_item(self, item);
+    }
+
     fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
         self.use_tree(&item.tree, &[]);
     }
 
+    fn visit_item_extern_crate(&mut self, item: &'ast syn::ItemExternCrate) {
+        self.paths.push(vec![item.ident.to_string()]);
+        syn::visit::visit_item_extern_crate(self, item);
+    }
+
     fn visit_path(&mut self, path: &'ast syn::Path) {
-        self.0.push(
+        self.paths.push(
             path.segments
                 .iter()
                 .map(|part| part.ident.to_string())
                 .collect(),
         );
         syn::visit::visit_path(self, path);
+    }
+
+    fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+        self.methods.push(call.method.to_string());
+        syn::visit::visit_expr_method_call(self, call);
+    }
+}
+
+fn assert_no_forbidden_paths(file: &Path, dependencies: &Dependencies, forbidden: &[&[&str]]) {
+    for dependency in &dependencies.paths {
+        for prefix in forbidden {
+            assert!(
+                !dependency
+                    .iter()
+                    .map(String::as_str)
+                    .take(prefix.len())
+                    .eq(prefix.iter().copied()),
+                "{} crosses an architecture boundary via {}",
+                file.display(),
+                dependency.join("::"),
+            );
+        }
     }
 }
 
@@ -82,19 +172,27 @@ fn assert_boundaries(path: &Path, forbidden: &[&[&str]]) {
             .unwrap_or_else(|error| panic!("{}: {error}", file.display()));
         let mut dependencies = Dependencies::default();
         dependencies.visit_file(&syntax);
-        for dependency in dependencies.0 {
-            for prefix in forbidden {
-                assert!(
-                    !dependency
-                        .iter()
-                        .map(String::as_str)
-                        .take(prefix.len())
-                        .eq(prefix.iter().copied()),
-                    "{} crosses an architecture boundary via {}",
-                    file.display(),
-                    dependency.join("::"),
-                );
-            }
+        assert_no_forbidden_paths(&file, &dependencies, forbidden);
+    }
+}
+
+fn assert_production_boundaries(
+    path: &Path,
+    forbidden_paths: &[&[&str]],
+    forbidden_methods: &[&str],
+) {
+    for file in rust_files(path) {
+        let syntax = syn::parse_file(&fs::read_to_string(&file).unwrap())
+            .unwrap_or_else(|error| panic!("{}: {error}", file.display()));
+        let mut dependencies = Dependencies::production_only();
+        dependencies.visit_file(&syntax);
+        assert_no_forbidden_paths(&file, &dependencies, forbidden_paths);
+        for method in &dependencies.methods {
+            assert!(
+                !forbidden_methods.contains(&method.as_str()),
+                "{} crosses an architecture boundary via .{method}()",
+                file.display(),
+            );
         }
     }
 }
@@ -147,11 +245,55 @@ fn domain_values_do_not_depend_on_storage_or_adapters() {
         "clap",
         "console",
         "crossterm",
+        "indicatif",
     ];
     for package in production_dependencies(&manifest("crates/builder-core")) {
         assert!(
             !adapters.contains(&package.as_str()) && !package.starts_with("builder"),
             "builder-core must not depend on {package}"
+        );
+    }
+}
+
+#[test]
+fn domain_production_code_does_not_perform_os_io() {
+    // Domain logic in builder-core stays pure: filesystem, process and network
+    // I/O belong in outer infrastructure or application adapters.
+    assert_production_boundaries(
+        &root().join("crates/builder-core/src"),
+        &[&["std", "fs"], &["std", "process"], &["std", "net"]],
+        &[
+            "is_dir",
+            "is_file",
+            "exists",
+            "try_exists",
+            "metadata",
+            "symlink_metadata",
+            "read_dir",
+            "read_link",
+            "canonicalize",
+        ],
+    );
+}
+
+#[test]
+fn config_does_not_depend_on_runtime_network_storage_or_ui_adapters() {
+    // Configuration loads and validates settings without pulling in async
+    // runtimes, HTTP/server layers, CLI/terminal crates, or SQLite.
+    let adapters = [
+        "tokio",
+        "reqwest",
+        "axum",
+        "clap",
+        "console",
+        "crossterm",
+        "indicatif",
+        "rusqlite",
+    ];
+    for package in production_dependencies(&manifest("crates/builder-config")) {
+        assert!(
+            !adapters.contains(&package.as_str()),
+            "builder-config must not depend on {package}"
         );
     }
 }
@@ -210,13 +352,27 @@ fn application_policy_does_not_depend_on_ui_or_remote_adapters() {
             &["indicatif"],
         ],
     );
-    // Code-index policy requires embeddings, never the memory record runtime.
-    // Test fixtures may construct MemoryRuntime to check compatibility.
+    // Code-index policy requires embeddings and the session journal, never the
+    // memory record runtime or memory domain port. Test fixtures may construct
+    // MemoryRuntime to check compatibility.
     for file in rust_files(&root().join("crates/builder-app/src/code_index")) {
         if file.file_name().is_some_and(|name| name != "tests.rs") {
-            assert_boundaries(&file, &[&["crate", "memory"]]);
+            assert_boundaries(
+                &file,
+                &[&["crate", "memory"], &["builder_core", "domain", "memory"]],
+            );
         }
     }
+    // Shared retrieval helpers sit strictly below code_index, memory and
+    // research so no cycle forms back into a bounded context.
+    assert_boundaries(
+        &root().join("crates/builder-app/src/retrieval"),
+        &[
+            &["crate", "code_index"],
+            &["crate", "memory"],
+            &["crate", "research"],
+        ],
+    );
 }
 
 #[test]
@@ -285,4 +441,60 @@ fn workspace_dependencies_follow_the_inward_rule() {
             );
         }
     }
+}
+
+#[test]
+fn ast_boundary_visitor_catches_extern_crate_and_respects_cfg_test() {
+    let syntax = syn::parse_file(
+        r#"
+        extern crate tokio;
+        extern crate reqwest as http;
+        use std::{fs, net::TcpStream};
+
+        fn prod(p: &std::path::Path) {
+            let _ = p.is_dir();
+        }
+
+        #[cfg(test)]
+        mod tests {
+            use std::process::Command;
+            fn helper(p: &std::path::Path) {
+                let _ = p.is_file();
+                let _ = Command::new("echo");
+            }
+        }
+        "#,
+    )
+    .unwrap();
+
+    let mut prod = Dependencies::production_only();
+    prod.visit_file(&syntax);
+    assert!(prod.paths.contains(&vec!["tokio".to_owned()]));
+    assert!(prod.paths.contains(&vec!["reqwest".to_owned()]));
+    assert!(
+        prod.paths
+            .contains(&vec!["std".to_owned(), "fs".to_owned()])
+    );
+    assert!(prod.paths.contains(&vec![
+        "std".to_owned(),
+        "net".to_owned(),
+        "TcpStream".to_owned()
+    ]));
+    assert!(prod.methods.contains(&"is_dir".to_owned()));
+    assert!(
+        !prod
+            .paths
+            .iter()
+            .any(|p| p.starts_with(&["std".to_owned(), "process".to_owned()]))
+    );
+    assert!(!prod.methods.contains(&"is_file".to_owned()));
+
+    let mut all = Dependencies::default();
+    all.visit_file(&syntax);
+    assert!(
+        all.paths
+            .iter()
+            .any(|p| p.starts_with(&["std".to_owned(), "process".to_owned()]))
+    );
+    assert!(all.methods.contains(&"is_file".to_owned()));
 }

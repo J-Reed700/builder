@@ -3,15 +3,19 @@ use super::{
     indexing::{refresh_history_locked, refresh_locked},
     scope,
 };
-use crate::retrieval::embedding::EmbeddingRuntime;
+use crate::retrieval::{
+    embedding::EmbeddingRuntime,
+    text::{identifier_parts, query_terms},
+};
 use anyhow::{Result, ensure};
 use builder_config::PipelineSettings;
 use builder_core::domain::{
     code_index::{
         CodeChunk, CodeHistoryEntry, CodeIndexRepository, CodeQuerySource, CodeQueryTelemetry,
     },
-    memory::{MemoryRepository, cosine},
     protocol::{Message, Role},
+    session::JournalRepository,
+    vector::cosine,
 };
 use builder_tools::Workspace;
 use serde_json::json;
@@ -518,7 +522,7 @@ fn select(
 /// cannot wait on or fail behind a publishing writer. Stale candidates are
 /// skipped and left for maintenance, which is already rescanning the change.
 pub fn packet(
-    store: &(impl CodeIndexRepository + MemoryRepository),
+    store: &(impl CodeIndexRepository + JournalRepository),
     session: &str,
     workspace: &Workspace,
     settings: &PipelineSettings,
@@ -530,7 +534,7 @@ pub fn packet(
     if store.code_index_status(&index_scope)?.is_none() {
         return Ok(None);
     }
-    let Some((_, latest)) = store.memory_latest_user(session)? else {
+    let Some((_, latest)) = store.user_sources(session)?.into_iter().last() else {
         return Ok(None);
     };
     let query = latest.content.unwrap_or_default();
@@ -587,54 +591,6 @@ fn compare_ranked(left: &Ranked, right: &Ranked) -> std::cmp::Ordering {
 pub(super) fn reciprocal(rank: usize, weight: f64) -> f64 {
     weight / (60 + rank + 1) as f64
 }
-
-pub(super) fn query_terms(query: &str) -> Vec<String> {
-    let mut terms = BTreeSet::new();
-    for token in
-        query.split(|character: char| !character.is_ascii_alphanumeric() && character != '_')
-    {
-        if (2..=80).contains(&token.len())
-            && !QUERY_STOP_WORDS.contains(&token.to_ascii_lowercase().as_str())
-        {
-            terms.insert(token.to_owned());
-            for part in identifier_parts(token) {
-                if !QUERY_STOP_WORDS.contains(&part.as_str()) {
-                    terms.insert(part);
-                }
-            }
-        }
-        if terms.len() >= 16 {
-            break;
-        }
-    }
-    terms.into_iter().take(16).collect()
-}
-
-fn identifier_parts(identifier: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    for section in identifier.split('_') {
-        let bytes = section.as_bytes();
-        let mut start = 0;
-        for index in 1..bytes.len() {
-            if bytes[index].is_ascii_uppercase() && bytes[index - 1].is_ascii_lowercase() {
-                if index - start >= 2 {
-                    parts.push(section[start..index].to_ascii_lowercase());
-                }
-                start = index;
-            }
-        }
-        if section.len().saturating_sub(start) >= 2 {
-            parts.push(section[start..].to_ascii_lowercase());
-        }
-    }
-    parts
-}
-
-const QUERY_STOP_WORDS: &[&str] = &[
-    "a", "an", "and", "are", "be", "can", "could", "do", "does", "for", "from", "how", "i", "in",
-    "is", "it", "make", "of", "on", "or", "should", "so", "that", "the", "this", "to", "was",
-    "what", "when", "where", "which", "with", "would", "you",
-];
 
 struct Ranked {
     chunk: CodeChunk,

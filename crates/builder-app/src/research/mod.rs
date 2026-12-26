@@ -6,13 +6,9 @@ mod measurement;
 mod retrieval;
 mod silence;
 
-use builder_tools::Workspace;
+use crate::retrieval::text::scope;
 pub use evidence::Run;
 pub use execution::{execute, execute_with_settings};
 pub use retrieval::{
     packet, packet_with_settings, packet_with_settings_for_phase, status, status_with_settings,
 };
-
-fn scope(workspace: &Workspace) -> String {
-    workspace.root().to_string_lossy().into_owned()
-}
