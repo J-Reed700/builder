@@ -327,7 +327,7 @@ pub struct McpClient {
     server_name: String,
     child: Child,
     #[cfg(unix)]
-    _group: crate::workspace::ProcessGroup,
+    group: crate::workspace::ProcessGroup,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     next_id: u64,
@@ -372,7 +372,7 @@ impl McpClient {
             )
         })?;
         #[cfg(unix)]
-        let group = crate::workspace::ProcessGroup(
+        let group = crate::workspace::ProcessGroup::new(
             child
                 .id()
                 .with_context(|| format!("Missing PID for MCP server '{server_name}'"))?,
@@ -390,7 +390,7 @@ impl McpClient {
             server_name: server_name.to_owned(),
             child,
             #[cfg(unix)]
-            _group: group,
+            group,
             stdin,
             stdout: BufReader::new(stdout),
             next_id: 1,
@@ -457,7 +457,15 @@ impl McpClient {
 
     /// Returns true if the child server process has not exited yet.
     pub fn is_alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        match self.child.try_wait() {
+            Ok(None) => true,
+            Ok(Some(_)) => {
+                #[cfg(unix)]
+                self.group.release();
+                false
+            }
+            Err(_) => false,
+        }
     }
 
     /// Server metadata reported during `initialize`.
@@ -560,24 +568,39 @@ impl McpClient {
     /// Invoke a tool on this server with JSON arguments, applying secret
     /// redaction and spill-to-disk output bounding.
     pub async fn call_tool(&mut self, tool_name: &str, arguments: Value) -> Result<McpCallOutput> {
-        ensure!(
-            !tool_name.trim().is_empty(),
-            "MCP tool name cannot be empty"
-        );
+        self.call_tool_tracked(tool_name, arguments)
+            .await
+            .map_err(|(err, _)| err)
+    }
+
+    /// Invoke a tool and also report whether the request was already dispatched
+    /// to the server's stdin (`true`) or failed before delivery on a dead pipe
+    /// (`false`, safe to respawn and send once).
+    async fn call_tool_tracked(
+        &mut self,
+        tool_name: &str,
+        arguments: Value,
+    ) -> std::result::Result<McpCallOutput, (anyhow::Error, bool)> {
+        if tool_name.trim().is_empty() {
+            return Err((anyhow!("MCP tool name cannot be empty"), false));
+        }
         let args = match arguments {
             Value::Null => json!({}),
             Value::Object(_) => arguments,
             other => {
-                bail!(
-                    "MCP tool '{}' expects JSON object arguments, got {}",
-                    tool_name,
-                    json_type_name(&other)
-                );
+                return Err((
+                    anyhow!(
+                        "MCP tool '{}' expects JSON object arguments, got {}",
+                        tool_name,
+                        json_type_name(&other)
+                    ),
+                    false,
+                ));
             }
         };
 
         let result = self
-            .request(
+            .request_tracked(
                 "tools/call",
                 json!({
                     "name": tool_name,
@@ -624,6 +647,19 @@ impl McpClient {
 
     /// Send a JSON-RPC 2.0 request and wait for the matching response within `self.timeout`.
     pub async fn request(&mut self, method: &str, params: Value) -> Result<Value> {
+        self.request_tracked(method, params)
+            .await
+            .map_err(|(err, _)| err)
+    }
+
+    /// Send a JSON-RPC 2.0 request, returning `Err((error, dispatched))` where
+    /// `dispatched` is `false` only when the connection was already closed
+    /// before the request could be written (`BrokenPipe` on stdin).
+    async fn request_tracked(
+        &mut self,
+        method: &str,
+        params: Value,
+    ) -> std::result::Result<Value, (anyhow::Error, bool)> {
         let id = self.next_id;
         self.next_id += 1;
         let payload = json!({
@@ -636,9 +672,16 @@ impl McpClient {
         let server_name = self.server_name.clone();
         let timeout = self.timeout;
         let work = async {
-            write_json_line(&mut self.stdin, &payload).await?;
+            if let Err(err) = write_json_line(&mut self.stdin, &payload).await {
+                let is_broken_pipe = err
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe);
+                return Err((err, !is_broken_pipe));
+            }
             for _ in 0..MAX_INTERLEAVED_MESSAGES {
-                let message = read_json_frame(&mut self.stdout).await?;
+                let message = read_json_frame(&mut self.stdout)
+                    .await
+                    .map_err(|err| (err, true))?;
                 if message.get("method").is_none() && message.get("id") == Some(&json!(id)) {
                     if let Some(error) = message.get("error").filter(|v| !v.is_null()) {
                         let code = error.get("code").and_then(Value::as_i64).unwrap_or(-32000);
@@ -647,9 +690,12 @@ impl McpClient {
                             .and_then(Value::as_str)
                             .unwrap_or("unknown MCP error");
                         let safe_msg = redact::redact_secrets(msg);
-                        bail!(
-                            "MCP server '{server_name}' error on '{method}' (code {code}): {safe_msg}"
-                        );
+                        return Err((
+                            anyhow!(
+                                "MCP server '{server_name}' error on '{method}' (code {code}): {safe_msg}"
+                            ),
+                            true,
+                        ));
                     }
                     return Ok(message.get("result").cloned().unwrap_or(Value::Null));
                 }
@@ -671,31 +717,56 @@ impl McpClient {
                             }
                         })
                     };
-                    write_json_line(&mut self.stdin, &reply).await?;
+                    write_json_line(&mut self.stdin, &reply)
+                        .await
+                        .map_err(|err| (err, true))?;
                 }
             }
-            bail!(
-                "MCP server '{server_name}' exceeded {MAX_INTERLEAVED_MESSAGES} messages without replying to '{method}'"
-            );
+            Err((
+                anyhow!(
+                    "MCP server '{server_name}' exceeded {MAX_INTERLEAVED_MESSAGES} messages without replying to '{method}'"
+                ),
+                true,
+            ))
         };
 
-        tokio::time::timeout(timeout, work).await.map_err(|_| {
-            anyhow!(
-                "MCP server '{}' timed out after {}s on '{}'",
-                self.server_name,
-                timeout.as_secs(),
-                method
-            )
-        })?
+        match tokio::time::timeout(timeout, work).await {
+            Ok(result) => result,
+            Err(_) => Err((
+                anyhow!(
+                    "MCP server '{}' timed out after {}s on '{}'",
+                    self.server_name,
+                    timeout.as_secs(),
+                    method
+                ),
+                true,
+            )),
+        }
     }
 
     /// Gracefully close stdin and wait briefly before forcing process-group teardown.
     pub async fn shutdown(mut self) {
         let _ = self.stdin.shutdown().await;
         drop(self.stdin);
-        let _ = tokio::time::timeout(SHUTDOWN_GRACE, self.child.wait()).await;
-        let _ = self.child.start_kill();
-        // Dropping `self` also drops `_group` on Unix, sending SIGKILL to the process group.
+        let reaped = matches!(
+            tokio::time::timeout(SHUTDOWN_GRACE, self.child.wait()).await,
+            Ok(Ok(_))
+        );
+        if reaped {
+            #[cfg(unix)]
+            self.group.release();
+        } else {
+            let _ = self.child.start_kill();
+            #[cfg(unix)]
+            self.group.kill_now();
+            if matches!(
+                tokio::time::timeout(SHUTDOWN_GRACE, self.child.wait()).await,
+                Ok(Ok(_))
+            ) {
+                #[cfg(unix)]
+                self.group.release();
+            }
+        }
     }
 }
 
@@ -893,15 +964,17 @@ impl McpManager {
 
         let existing = guard.take().and_then(|mut c| c.is_alive().then_some(c));
         let (mut client, output) = match existing {
-            Some(mut warm) => match warm.call_tool(tool_name, arguments.clone()).await {
+            Some(mut warm) => match warm.call_tool_tracked(tool_name, arguments.clone()).await {
                 Ok(out) => (warm, out),
-                Err(first_err) => {
-                    // Only retry automatically if the warm process died (crash/EOF),
-                    // never on a timeout or explicit server JSON-RPC error where the
-                    // call may have already produced side effects.
-                    let exited = !warm.is_alive();
+                Err((first_err, dispatched)) => {
+                    // Never automatically retry a `tools/call` after the request
+                    // was written to stdin: the server may have already performed
+                    // non-idempotent side effects before crashing or timing out.
+                    // Only respawn when the idle connection was already dead before
+                    // the request could be written (`!dispatched && !warm.is_alive()`).
+                    let dead_before_write = !dispatched && !warm.is_alive();
                     drop(warm);
-                    if exited {
+                    if dead_before_write {
                         let mut fresh =
                             McpClient::connect(server_name, &cfg, &self.workspace_root).await?;
                         let out = fresh.call_tool(tool_name, arguments).await?;

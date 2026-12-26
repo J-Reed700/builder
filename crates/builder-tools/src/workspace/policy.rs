@@ -80,9 +80,18 @@ pub fn is_sensitive_path(relative: &Path) -> bool {
         return false;
     }
 
+    // Protect `.gnupg`, `.azure`, `.terraform.d` in full (matching sandbox.rs).
+    if components
+        .iter()
+        .any(|c| matches!(c.as_str(), ".gnupg" | ".azure" | ".terraform.d"))
+    {
+        return true;
+    }
+
     // Protect `.aws/credentials` and its SSO token cache, `.docker/config.json`
     // (registry auth), `.kube/config` (cluster tokens), `.config/gh/hosts.yml`
-    // (GitHub tokens), `.cargo/credentials*` (registry tokens), Builder's
+    // (GitHub tokens), `.config/gcloud` and `.config/hub` (matching sandbox.rs),
+    // `.cargo/credentials*` (registry tokens), Builder's
     // `.builder/{config.local.toml,hooks.toml,mcp.json}` and `.ssh/*`
     // except public keys, `known_hosts`, and `config`.
     for pair in components.windows(2) {
@@ -91,6 +100,7 @@ pub fn is_sensitive_path(relative: &Path) -> bool {
             (".aws", "credentials" | "config" | "sso")
                 | (".docker", "config.json")
                 | (".kube", "config")
+                | (".config", "gcloud" | "hub")
                 | ("gh", "hosts.yml")
                 | (".cargo", "credentials" | "credentials.toml")
                 // Builder's own project files: a local profile may hold an
@@ -229,6 +239,16 @@ mod tests {
             ".builder/config.local.toml",
             "app/.builder/hooks.toml",
             ".builder/mcp.json",
+            ".gnupg/secring.gpg",
+            ".gnupg/private-keys-v1.d/key.key",
+            "home/.gnupg/trustdb.gpg",
+            ".config/gcloud/credentials.db",
+            "home/.config/gcloud/application_default_credentials.json",
+            ".azure/accessTokens.json",
+            "home/.azure/msal_token_cache.json",
+            ".terraform.d/credentials.tfrc.json",
+            ".config/hub",
+            "home/.config/hub/config",
         ] {
             assert!(
                 is_sensitive_path(Path::new(blocked)),

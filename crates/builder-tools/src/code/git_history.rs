@@ -132,7 +132,9 @@ fn parse(output: &str) -> Result<Vec<CodeHistoryEntry>> {
             .next()
             .context("Git history record has no timestamp")?
             .parse::<i64>()?;
-        let subject = sanitize(fields.next().unwrap_or_default(), 1000);
+        let raw_subject = fields.next().unwrap_or_default();
+        let redacted_subject = crate::security::redact::redact_secrets(raw_subject);
+        let subject = sanitize(&redacted_subject, 1000);
         ensure!(
             !revision.is_empty() && revision.len() <= 128,
             "Git history record has invalid revision"
@@ -180,5 +182,18 @@ mod tests {
         assert_eq!(entries[0].subject, "Reduce arena shield drops");
         assert_eq!(entries[0].paths, ["src/arena.rs"]);
         assert_eq!(entries[1].revision, "def");
+    }
+
+    #[test]
+    fn commit_subjects_redact_embedded_secrets() {
+        let entries = parse(
+            "\u{1e}abc\u{1f}100\u{1f}Revert accidental sk-ant-api03-abcdefghijklmnop1234567890 and Authorization: Basic dXNlcjpzZWNyZXQ=\n\nsrc/lib.rs\n",
+        )
+        .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(!entries[0].subject.contains("sk-ant-api03"));
+        assert!(!entries[0].subject.contains("dXNlcjpzZWNyZXQ="));
+        assert!(entries[0].subject.contains("[REDACTED:ANTHROPIC_KEY]"));
+        assert!(entries[0].subject.contains("[REDACTED:BASIC_AUTH]"));
     }
 }

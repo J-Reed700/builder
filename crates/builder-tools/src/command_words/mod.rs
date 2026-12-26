@@ -80,7 +80,7 @@ pub fn resolve(line: &str) -> Resolution {
 /// A Windows executable suffix (`.exe`, `.cmd`, `.bat`, `.com`) is dropped, so
 /// `rm.exe` is `rm`.
 pub fn program_name(word: &str) -> &str {
-    let name = word.rsplit('/').next().unwrap_or(word);
+    let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
     for suffix in [".exe", ".cmd", ".bat", ".com"] {
         if name.len() > suffix.len()
             && name.is_char_boundary(name.len() - suffix.len())

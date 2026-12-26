@@ -39,6 +39,10 @@ const MAX_OUTLINE_BYTES: u64 = 8 * 1024 * 1024;
 /// Cap initial upfront capacity when reading a file into memory so a huge or
 /// sparse file never triggers an unbounded upfront allocation.
 const INITIAL_READ_CAPACITY_CAP: usize = 1024 * 1024;
+/// Maximum bytes buffered for a single physical line in [`OpenedTextFile::next_line`].
+/// Larger than [`MAX_READ_OUTPUT`] so normal and moderately long lines are kept
+/// intact while a 500 MiB minified line cannot OOM the process.
+const MAX_LINE_BYTES: usize = 256 * 1024;
 
 /// Compile the optional regex matcher for `search_files`; plain case-sensitive
 /// queries use direct substring matching instead of a regex engine.
@@ -98,6 +102,66 @@ struct SearchPass {
     files: usize,
 }
 
+/// One line yielded by [`OpenedTextFile::next_line`].
+struct ReadLine {
+    text: String,
+    /// True when the physical line exceeded [`MAX_LINE_BYTES`] and its tail was
+    /// streamed through validation and hashing without being buffered in RAM.
+    truncated: bool,
+}
+
+/// Incremental UTF-8 validator across arbitrary `BufReader` chunk boundaries.
+#[derive(Default)]
+struct Utf8StreamValidator {
+    carry: [u8; 4],
+    carry_len: usize,
+}
+
+impl Utf8StreamValidator {
+    fn push(&mut self, mut bytes: &[u8]) -> Result<()> {
+        if self.carry_len > 0 {
+            while !bytes.is_empty() && self.carry_len < 4 {
+                self.carry[self.carry_len] = bytes[0];
+                self.carry_len += 1;
+                bytes = &bytes[1..];
+                match std::str::from_utf8(&self.carry[..self.carry_len]) {
+                    Ok(_) => {
+                        self.carry_len = 0;
+                        break;
+                    }
+                    Err(error) if error.error_len().is_some() => {
+                        bail!("Cannot read file as UTF-8");
+                    }
+                    Err(_) => {}
+                }
+            }
+            if self.carry_len == 4 {
+                bail!("Cannot read file as UTF-8");
+            }
+            if bytes.is_empty() {
+                return Ok(());
+            }
+        }
+        match std::str::from_utf8(bytes) {
+            Ok(_) => Ok(()),
+            Err(error) if error.error_len().is_some() => {
+                bail!("Cannot read file as UTF-8");
+            }
+            Err(error) => {
+                let tail = &bytes[error.valid_up_to()..];
+                self.carry[..tail.len()].copy_from_slice(tail);
+                self.carry_len = tail.len();
+                Ok(())
+            }
+        }
+    }
+
+    fn finish(&self) -> Result<()> {
+        ensure!(self.carry_len == 0, "Cannot read file as UTF-8");
+        Ok(())
+    }
+}
+
 /// Regular text file opened once, sniffed for images/binary bytes, and ready
 /// for streaming line-by-line or chunked reads without holding the whole file
 /// in memory.
@@ -148,36 +212,79 @@ impl OpenedTextFile {
         })
     }
 
-    /// Read the next line, feeding its raw bytes into `hasher`, rejecting NUL
-    /// bytes and invalid UTF-8, and stopping cleanly at a line boundary once
-    /// `snapshot_len` bytes of a growing file have been read.
+    /// Read the next line with bounded per-line memory ([`MAX_LINE_BYTES`]),
+    /// feeding ALL raw bytes (even past the per-line buffer cap) into `hasher`,
+    /// rejecting NUL bytes and invalid UTF-8 across the full line, and stopping
+    /// cleanly at a line boundary once `snapshot_len` bytes of a growing file
+    /// have been read.
     fn next_line(
         &mut self,
         raw: &mut Vec<u8>,
         bytes_read: &mut u64,
-        hasher: Option<&mut DigestHasher>,
-    ) -> Result<Option<String>> {
+        mut hasher: Option<&mut DigestHasher>,
+    ) -> Result<Option<ReadLine>> {
         if self.max_bytes.is_none() && *bytes_read >= self.snapshot_len {
             return Ok(None);
         }
         raw.clear();
-        let n = self.reader.read_until(b'\n', raw)?;
-        if n == 0 {
+        let mut line_bytes = 0usize;
+        let mut truncated = false;
+        let mut utf8 = Utf8StreamValidator::default();
+        loop {
+            let available = match self.reader.fill_buf() {
+                Ok(buf) => buf,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if available.is_empty() {
+                break;
+            }
+            let (take, found_newline) = match available.iter().position(|&b| b == b'\n') {
+                Some(pos) => (pos + 1, true),
+                None => (available.len(), false),
+            };
+            let chunk = &available[..take];
+            if chunk.contains(&0) {
+                bail!("Cannot read file as UTF-8: it is not text");
+            }
+            utf8.push(chunk)?;
+            *bytes_read += take as u64;
+            if let Some(limit) = self.max_bytes {
+                ensure!(
+                    *bytes_read <= limit,
+                    "Existing file exceeds {} bytes; refusing an unbounded read or backup",
+                    limit
+                );
+            }
+            if let Some(hasher) = hasher.as_deref_mut() {
+                hasher.update(chunk);
+            }
+            if raw.len() < MAX_LINE_BYTES {
+                let room = MAX_LINE_BYTES - raw.len();
+                let copy = room.min(take);
+                raw.extend_from_slice(&chunk[..copy]);
+                if copy < take {
+                    truncated = true;
+                }
+            } else {
+                truncated = true;
+            }
+            line_bytes += take;
+            self.reader.consume(take);
+            if found_newline {
+                break;
+            }
+        }
+        if line_bytes == 0 {
             return Ok(None);
         }
-        *bytes_read += n as u64;
-        if let Some(limit) = self.max_bytes {
-            ensure!(
-                *bytes_read <= limit,
-                "Existing file exceeds {} bytes; refusing an unbounded read or backup",
-                limit
-            );
-        }
-        if raw.contains(&0) {
-            bail!("Cannot read file as UTF-8: it is not text");
-        }
-        if let Some(hasher) = hasher {
-            hasher.update(raw);
+        utf8.finish()?;
+        if truncated {
+            // Trim any trailing incomplete multi-byte UTF-8 character at the cap boundary.
+            if let Err(error) = std::str::from_utf8(raw) {
+                ensure!(error.error_len().is_none(), "Cannot read file as UTF-8");
+                raw.truncate(error.valid_up_to());
+            }
         }
         let text = std::str::from_utf8(raw).context("Cannot read file as UTF-8")?;
         let line = text
@@ -185,7 +292,10 @@ impl OpenedTextFile {
             .unwrap_or(text)
             .strip_suffix('\r')
             .unwrap_or_else(|| text.strip_suffix('\n').unwrap_or(text));
-        Ok(Some(line.to_owned()))
+        Ok(Some(ReadLine {
+            text: line.to_owned(),
+            truncated,
+        }))
     }
 
     /// Read the whole file into a `String` in chunks with NUL-byte checks,
@@ -425,8 +535,9 @@ impl Workspace {
         let mut window_bytes = 0usize;
         let mut outline_text = String::new();
 
-        while let Some(line) = file.next_line(&mut raw, &mut total_bytes, Some(&mut hasher))? {
+        while let Some(read_line) = file.next_line(&mut raw, &mut total_bytes, Some(&mut hasher))? {
             total_lines += 1;
+            let line = read_line.text;
             let redacted = redactor.redact_line(&line);
             let was_redacted = redacted != line;
             if collect_outline {
@@ -439,7 +550,7 @@ impl Workspace {
                 && total_lines <= max_window_end
                 && (window.is_empty() || window_bytes <= MAX_READ_OUTPUT)
             {
-                let hash = (hashline && !was_redacted)
+                let hash = (hashline && !was_redacted && !read_line.truncated)
                     .then(|| super::hashline::line_hash(total_lines, &line));
                 let owned = redacted.into_owned();
                 // Lower bound on the formatted line cost (`{:>5}|` + line + `\n`)
@@ -724,7 +835,7 @@ impl Workspace {
 
             loop {
                 let line = match file.next_line(&mut raw, &mut bytes_read, None) {
-                    Ok(Some(line)) => line,
+                    Ok(Some(read_line)) => read_line.text,
                     Ok(None) | Err(_) => break,
                 };
                 // Match against what the model may see: a pattern can neither
@@ -1129,5 +1240,69 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("exceeds"), "{error}");
+    }
+
+    #[test]
+    fn oversized_single_line_bounds_ram_and_still_hashes_and_validates_full_line() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = Workspace::unenforced(temp.path()).unwrap();
+
+        // Single physical line larger than MAX_LINE_BYTES with multi-byte UTF-8
+        // straddling the MAX_LINE_BYTES cap boundary.
+        let mut huge_line = "a".repeat(MAX_LINE_BYTES - 1);
+        huge_line.push('🦀');
+        huge_line.push_str(&"b".repeat(128 * 1024));
+        huge_line.push_str("\nsecond line\n");
+        let path = temp.path().join("minified.js");
+        std::fs::write(&path, &huge_line).unwrap();
+
+        // Direct OpenedTextFile::next_line bounds `raw` to MAX_LINE_BYTES while
+        // hashing every byte of the physical line accurately.
+        let mut opened = OpenedTextFile::open(&path, None).unwrap();
+        let mut raw = Vec::new();
+        let mut bytes_read = 0u64;
+        let mut hasher = DigestHasher::new();
+        let first = opened
+            .next_line(&mut raw, &mut bytes_read, Some(&mut hasher))
+            .unwrap()
+            .unwrap();
+        assert!(first.truncated);
+        assert!(raw.len() <= MAX_LINE_BYTES);
+        assert!(first.text.len() <= MAX_LINE_BYTES);
+        let second = opened
+            .next_line(&mut raw, &mut bytes_read, Some(&mut hasher))
+            .unwrap()
+            .unwrap();
+        assert!(!second.truncated);
+        assert_eq!(second.text, "second line");
+        assert!(
+            opened
+                .next_line(&mut raw, &mut bytes_read, Some(&mut hasher))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(bytes_read, huge_line.len() as u64);
+        assert_eq!(
+            hasher.finish(),
+            builder_core::domain::memory::digest(huge_line.as_bytes())
+        );
+
+        // `source_hash` and `read_range` work seamlessly on the oversized line.
+        assert_eq!(
+            workspace.source_hash("minified.js").unwrap(),
+            builder_core::domain::memory::digest(huge_line.as_bytes())
+        );
+        let shown = workspace
+            .read_range("minified.js", Some(2), Some(2), false)
+            .unwrap();
+        assert!(shown.contains("    2|second line"), "{shown}");
+
+        // A NUL byte past MAX_LINE_BYTES is still rejected as non-text.
+        let mut bad_tail = vec![b'a'; MAX_LINE_BYTES + 1024];
+        bad_tail.push(0);
+        bad_tail.push(b'\n');
+        std::fs::write(temp.path().join("bad_tail.txt"), bad_tail).unwrap();
+        let err = workspace.source_hash("bad_tail.txt").unwrap_err();
+        assert!(err.to_string().contains("not text"), "{err}");
     }
 }

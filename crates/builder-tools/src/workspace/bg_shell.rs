@@ -87,8 +87,8 @@ impl LogRing {
         }
     }
 
-    fn push_line(&mut self, raw: &str) {
-        let mut line = redact::redact_secrets(raw).into_owned();
+    fn push_line(&mut self, raw: &str, redactor: &mut redact::LineRedactor) {
+        let mut line = redactor.redact_line(raw).into_owned();
         // Bound individual lines so one giant line cannot evict the whole ring.
         if line.len() > MAX_SINGLE_LINE {
             line = clip_marked(&line, MAX_SINGLE_LINE, ELLIPSIS).into_owned();
@@ -452,8 +452,11 @@ impl Drop for BgShellManager {
 /// the next chunk. A newline that arrives right after a cap flush ends that
 /// line rather than starting an empty one.
 async fn pump_lines(mut reader: impl AsyncRead + Unpin, logs: Arc<Mutex<LogRing>>) {
+    // One LineRedactor per stream so multi-line PEM blocks and dangling-key
+    // secrets stay tracked across lines without interleaving with the other stream.
+    let mut redactor = redact::LineRedactor::default();
     // `at_cap` flushes only the complete characters; otherwise all of `pending`.
-    let flush = |pending: &mut Vec<u8>, at_cap: bool| {
+    let mut flush = |pending: &mut Vec<u8>, at_cap: bool| {
         let len = if at_cap {
             complete_prefix_len(pending)
         } else {
@@ -462,7 +465,7 @@ async fn pump_lines(mut reader: impl AsyncRead + Unpin, logs: Arc<Mutex<LogRing>
         let text = String::from_utf8_lossy(&pending[..len]);
         logs.lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push_line(text.strip_suffix('\r').unwrap_or(&text));
+            .push_line(text.strip_suffix('\r').unwrap_or(&text), &mut redactor);
         pending.drain(..len);
     };
     let mut chunk = [0u8; 8192];
@@ -772,5 +775,37 @@ mod tests {
         }
         let _ = signal::kill(orphan, signal::Signal::SIGKILL);
         assert!(gone, "orphan {orphan} outlived its job's leader");
+    }
+
+    #[tokio::test]
+    async fn pump_lines_uses_per_stream_line_redactor_for_pem_and_dangling_keys() {
+        let logs = Arc::new(Mutex::new(LogRing::new()));
+        let pem_stream = concat!(
+            "before\n",
+            "-----BEGIN RSA PRIVATE KEY-----\n",
+            "MIIEpAIBAAKCAQEA1234567890secretbody\n",
+            "-----END RSA PRIVATE KEY-----\n",
+            "db:\n",
+            "  password:\n",
+            "    hunter2hunter2\n",
+            "after\n",
+        );
+        let other_stream = "unrelated stderr line 1\nunrelated stderr line 2\n";
+        tokio::join!(
+            pump_lines(
+                std::io::Cursor::new(pem_stream.as_bytes().to_vec()),
+                Arc::clone(&logs)
+            ),
+            pump_lines(
+                std::io::Cursor::new(other_stream.as_bytes().to_vec()),
+                Arc::clone(&logs)
+            ),
+        );
+        let tail = logs.lock().unwrap().tail(50);
+        assert!(tail.contains("[REDACTED:PEM_PRIVATE_KEY]"), "{tail}");
+        assert!(!tail.contains("MIIEpAIBAAKCAQEA"), "{tail}");
+        assert!(!tail.contains("hunter2hunter2"), "{tail}");
+        assert!(tail.contains("[REDACTED:SECRET]"), "{tail}");
+        assert!(tail.contains("after"), "{tail}");
     }
 }

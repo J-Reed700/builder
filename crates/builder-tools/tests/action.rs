@@ -313,10 +313,6 @@ fn risk_follows_what_the_action_can_change() {
         ("code_search", json!({"query":"q"})),
         ("memory_search", json!({"query":"q"})),
         ("memory_get", json!({"key":"k"})),
-        (
-            "memory_upsert",
-            json!({"key":"k","text":"t","expected_revision":0,"evidence_call_ids":[]}),
-        ),
         ("todo_write", json!({"todos":[]})),
         ("subagent", json!({"description":"d","prompt":"p"})),
         ("shell_logs", json!({"id":"bg-1"})),
@@ -333,6 +329,10 @@ fn risk_follows_what_the_action_can_change() {
         (
             "apply_patch",
             json!({"path":"a","patch":"@@ -1,1 +1,1 @@\n-x\n+y\n"}),
+        ),
+        (
+            "memory_upsert",
+            json!({"key":"k","text":"t","expected_revision":0,"evidence_call_ids":[]}),
         ),
         ("memory_forget", json!({"key":"k","expected_revision":1})),
     ] {

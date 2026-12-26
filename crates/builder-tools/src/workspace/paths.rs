@@ -60,12 +60,14 @@ impl Workspace {
     }
 
     /// Whether the workspace-relative `relative` is a secret or credential
-    /// file, or inside Builder's configuration directory, so that whole-tree
-    /// walks (search, listing, indexing, snapshots) skip it as [`Self::resolve`]
-    /// refuses it.
+    /// file, a trust-gated or protected git metadata path, or inside Builder's
+    /// configuration directory, so that whole-tree walks (search, listing,
+    /// indexing, snapshots) skip it as [`Self::resolve`] refuses it.
     pub(crate) fn is_protected(&self, relative: &Path) -> bool {
         policy::is_sensitive_path(relative)
             || policy::is_user_config_path(&self.root.join(relative), &self.config_dir)
+            || builder_config::trust::is_gated_path(relative)
+            || builder_config::trust::is_protected_git_path(relative)
     }
 
     /// Like [`Self::resolve`], but additionally permits read-only access to

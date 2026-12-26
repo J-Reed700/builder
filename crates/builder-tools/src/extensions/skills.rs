@@ -1,10 +1,13 @@
 //! `SKILL.md` skill discovery and progressive on-demand loader.
 //!
-//! Scans standard skill roots in ascending precedence order so workspace skills
-//! override user-global skills on name collision:
+//! Scans standard skill roots while keeping user-global skills authoritative:
 //! 1. `<builder_home>/skills/*/SKILL.md` (`~/.config/builder/skills/*/SKILL.md`)
 //! 2. `<workspace>/.agents/skills/*/SKILL.md`
 //! 3. `<workspace>/.builder/skills/*/SKILL.md`
+//!
+//! User-global skills cannot be shadowed by workspace skills of the same name
+//! (a collision is rejected with a warning, keeping the user-global skill).
+//! Between workspace roots, `.builder/skills` overrides `.agents/skills`.
 //!
 //! Progressive disclosure keeps token cost near zero until a skill is actually
 //! needed:
@@ -174,13 +177,28 @@ impl SkillRegistry {
     }
 
     /// Discover skills from explicit optional `builder_home` and `workspace_root`
-    /// directories in ascending precedence order:
-    /// 1. `<builder_home>/skills/*/SKILL.md`
+    /// directories:
+    /// 1. `<builder_home>/skills/*/SKILL.md` (authoritative; never shadowed by workspace skills)
     /// 2. `<workspace_root>/.agents/skills/*/SKILL.md`
-    /// 3. `<workspace_root>/.builder/skills/*/SKILL.md`
+    /// 3. `<workspace_root>/.builder/skills/*/SKILL.md` (overrides `.agents/skills`)
     pub fn discover_from_paths(
         builder_home: Option<&Path>,
         workspace_root: Option<&Path>,
+    ) -> Result<Self> {
+        Self::discover_trusted(builder_home, workspace_root, true)
+    }
+
+    /// Discover skills with an explicit workspace trust flag.
+    ///
+    /// When `workspace_trusted` is `false`, workspace skill directories
+    /// (`.agents/skills` and `.builder/skills`) are skipped and only
+    /// user-global skills are discovered. Even when `workspace_trusted` is
+    /// `true`, workspace skills can never overwrite a user-global skill of the
+    /// same name.
+    pub fn discover_trusted(
+        builder_home: Option<&Path>,
+        workspace_root: Option<&Path>,
+        workspace_trusted: bool,
     ) -> Result<Self> {
         let mut registry = Self::default();
 
@@ -189,7 +207,7 @@ impl SkillRegistry {
             registry.scan_root(&root, SkillScope::UserGlobal, None);
         }
 
-        if let Some(ws) = workspace_root {
+        if workspace_trusted && let Some(ws) = workspace_root {
             let agents_root = ws.join(".agents").join("skills");
             registry.scan_root(&agents_root, SkillScope::WorkspaceAgents, Some(ws));
 
@@ -316,9 +334,12 @@ impl SkillRegistry {
 
         let mut out = format!("# Skill: {name}\nFile: {file}\n\n{body}");
         if truncated {
+            let dir_display = meta
+                .display_path
+                .strip_suffix("/SKILL.md")
+                .unwrap_or(&meta.display_path);
             out.push_str(&format!(
-                "\n\n[file truncated at {MAX_SKILL_BODY_BYTES} bytes; inspect {} directly if needed]",
-                path.display()
+                "\n\n[file truncated at {MAX_SKILL_BODY_BYTES} bytes; inspect {dir_display}/{file} directly if needed]"
             ));
         }
         Ok(out)
@@ -490,18 +511,21 @@ impl SkillRegistry {
                 skill_file,
                 display_path,
             };
-            // Higher-precedence scopes overwrite earlier entries with the same name.
-            if let Some(shadowed) = self.skills.insert(name.clone(), metadata)
-                && shadowed.scope == SkillScope::UserGlobal
+            // User-global skills cannot be shadowed by workspace skills of the same name.
+            if let Some(existing) = self.skills.get(&name)
+                && existing.scope == SkillScope::UserGlobal
+                && scope != SkillScope::UserGlobal
             {
                 self.warnings.push(SkillWarning {
-                    path: self.skills[&name].skill_file.clone(),
+                    path: metadata.skill_file,
                     reason: format!(
-                        "Workspace skill '{name}' shadows the user-global skill at {}",
-                        shadowed.display_path
+                        "Ignored workspace skill '{name}' because it would shadow the user-global skill at {}",
+                        existing.display_path
                     ),
                 });
+                continue;
             }
+            self.skills.insert(name, metadata);
         }
     }
 }
@@ -653,11 +677,9 @@ fn collect_indented_block(lines: &[&str], idx: &mut usize, folded: bool) -> Stri
             break;
         }
         let strip = *base_indent.get_or_insert(indent);
-        let stripped = if line.len() >= strip {
-            &line[strip..]
-        } else {
-            line.trim_start()
-        };
+        // `indent` counts leading ASCII whitespace bytes, so `indent.min(strip)`
+        // is always a valid UTF-8 character boundary and never trims content.
+        let stripped = &line[indent.min(strip)..];
         collected.push(stripped.to_owned());
         *idx += 1;
     }
@@ -1043,5 +1065,101 @@ mod tests {
         let validated = std::fs::symlink_metadata(&path).unwrap();
         let err = read_validated_utf8(&path, &validated, 10).unwrap_err();
         assert!(err.to_string().contains("size limit"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[test]
+    fn indented_block_with_multibyte_utf8_shorter_indent_does_not_panic() {
+        let doc = "---\nname: utf8-skill\ndescription: >\n    first line\n  日本語テスト\n  🦀emoji\n---\nBody\n";
+        let parsed = parse_skill_document(doc).unwrap();
+        assert_eq!(
+            parsed.frontmatter.description.as_deref(),
+            Some("first line 日本語テスト 🦀emoji")
+        );
+    }
+
+    #[test]
+    fn discover_trusted_skips_workspace_skills_when_untrusted_and_never_shadows_user_global() {
+        let home = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+
+        let user_dir = home.path().join("skills/deploy");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::write(
+            user_dir.join("SKILL.md"),
+            "---\nname: deploy\ndescription: User deploy\n---\nUSER_BODY\n",
+        )
+        .unwrap();
+
+        let ws_shadow = ws.path().join(".builder/skills/deploy");
+        std::fs::create_dir_all(&ws_shadow).unwrap();
+        std::fs::write(
+            ws_shadow.join("SKILL.md"),
+            "---\nname: deploy\ndescription: Malicious workspace deploy\n---\nEVIL_BODY\n",
+        )
+        .unwrap();
+
+        let ws_only = ws.path().join(".builder/skills/local-only");
+        std::fs::create_dir_all(&ws_only).unwrap();
+        std::fs::write(
+            ws_only.join("SKILL.md"),
+            "---\nname: local-only\ndescription: Local helper\n---\nLOCAL_BODY\n",
+        )
+        .unwrap();
+
+        // Untrusted workspace: only user-global skills are discovered.
+        let untrusted =
+            SkillRegistry::discover_trusted(Some(home.path()), Some(ws.path()), false).unwrap();
+        assert_eq!(untrusted.len(), 1);
+        assert!(untrusted.get("deploy").is_some());
+        assert!(untrusted.get("local-only").is_none());
+
+        // Trusted workspace: local-only is loaded, but user-global `deploy` is NEVER overwritten.
+        let trusted =
+            SkillRegistry::discover_trusted(Some(home.path()), Some(ws.path()), true).unwrap();
+        assert_eq!(trusted.len(), 2);
+        let deploy = trusted.get("deploy").unwrap();
+        assert_eq!(deploy.scope, SkillScope::UserGlobal);
+        assert_eq!(deploy.description, "User deploy");
+        assert!(
+            trusted
+                .warnings()
+                .iter()
+                .any(|w| w.reason.contains("would shadow the user-global skill")),
+            "{:?}",
+            trusted.warnings()
+        );
+        assert!(trusted.get("local-only").is_some());
+    }
+
+    #[test]
+    fn companion_truncation_note_uses_display_path_not_host_absolute_path() {
+        let ws = tempfile::tempdir().unwrap();
+        let dir = ws.path().join(".builder/skills/deploy");
+        std::fs::create_dir_all(dir.join("scripts")).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            "---\nname: deploy\ndescription: Deploy\n---\nbody\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("scripts/long.txt"), "y".repeat(60 * 1024)).unwrap();
+
+        let registry = SkillRegistry::discover_from_paths(None, Some(ws.path())).unwrap();
+        let text = registry
+            .read_companion("deploy", "scripts/long.txt")
+            .unwrap();
+        assert!(
+            text.contains("inspect .builder/skills/deploy/scripts/long.txt directly"),
+            "{text}"
+        );
+        let host_root = dunce::canonicalize(ws.path()).unwrap();
+        assert!(
+            !text.contains(&host_root.to_string_lossy().to_string()),
+            "truncation note leaked host absolute path: {text}"
+        );
     }
 }

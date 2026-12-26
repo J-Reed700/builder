@@ -17,7 +17,15 @@
 //! Starting a language server remains an `Execute` action and never runs as an
 //! implicit read-only subprocess.
 
-use crate::{Workspace, code::research::Snapshot, security::env, security::redact};
+use crate::{
+    Action, Workspace,
+    code::research::Snapshot,
+    security::{
+        permission_rules::Verdict,
+        redact,
+        sandbox::{self, SandboxPolicy},
+    },
+};
 use anyhow::{Context, Result, bail, ensure};
 use builder_core::domain::research::SymbolFeature;
 use serde_json::{Value, json};
@@ -38,6 +46,8 @@ use tokio::{
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const DEFAULT_MAX_SESSIONS: usize = 8;
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(350);
+const MAX_TRACKED_DOCUMENTS: usize = 256;
+const MAX_CACHED_DIAGNOSTICS: usize = 256;
 
 /// Auto-detected language server invocation for a workspace or file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,12 +70,56 @@ struct LspKey {
     workspace_root: PathBuf,
     server: String,
     args: Vec<String>,
+    sandbox: SandboxPolicy,
 }
 
 #[derive(Debug, Clone)]
 struct DocumentState {
     version: i64,
     hash: String,
+    last_used: u64,
+}
+
+/// Bounded map of latest `textDocument/publishDiagnostics` payloads keyed by
+/// URI, evicting the oldest-updated entry when full.
+struct BoundedDiagnostics {
+    entries: HashMap<String, (u64, Option<i64>, Value)>,
+    seq: u64,
+    cap: usize,
+}
+
+impl BoundedDiagnostics {
+    fn new(cap: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            seq: 0,
+            cap: cap.max(1),
+        }
+    }
+
+    fn insert(&mut self, uri: String, version: Option<i64>, payload: Value) {
+        if !self.entries.contains_key(&uri)
+            && self.entries.len() >= self.cap
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (seq, _, _))| *seq)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest);
+        }
+        self.seq = self.seq.wrapping_add(1);
+        self.entries.insert(uri, (self.seq, version, payload));
+    }
+
+    fn get(&self, uri: &str) -> Option<(Option<i64>, &Value)> {
+        self.entries.get(uri).map(|(_, ver, val)| (*ver, val))
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
 }
 
 /// How long to look for notifications sent before an edit is announced.
@@ -74,7 +128,7 @@ const LEFTOVER_WAIT: Duration = Duration::from_millis(10);
 struct LspSession {
     child: Child,
     #[cfg(unix)]
-    _group: crate::workspace::ProcessGroup,
+    group: crate::workspace::ProcessGroup,
     stdin: ChildStdin,
     stdout: ChildStdout,
     /// Persistent unread-byte buffer for cancel-safe JSON-RPC framing so a
@@ -82,9 +136,11 @@ struct LspSession {
     read_buf: Vec<u8>,
     next_id: u64,
     documents: HashMap<String, DocumentState>,
+    doc_access_seq: u64,
+    max_documents: usize,
     /// Latest `textDocument/publishDiagnostics` payload cached per URI with its
     /// optional document version.
-    published_diagnostics: HashMap<String, (Option<i64>, Value)>,
+    published_diagnostics: BoundedDiagnostics,
     languages: std::collections::HashSet<String>,
     last_used: Instant,
 }
@@ -108,17 +164,16 @@ impl LspSession {
         workspace_root: &Path,
         server: &str,
         args: &[String],
+        sandbox: &SandboxPolicy,
         runtime: Option<&tokio::runtime::Handle>,
     ) -> Result<Self> {
         let root_uri = url::Url::from_directory_path(workspace_root)
             .map_err(|_| anyhow::anyhow!("Invalid workspace URI"))?
             .to_string();
 
-        let mut command = tokio::process::Command::new(server);
-        env::apply_scrubbed_env(&mut command);
+        let (mut command, sandboxed) =
+            sandbox::wrap_program_command(workspace_root, server, args, sandbox)?;
         command
-            .args(args)
-            .current_dir(workspace_root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -133,10 +188,14 @@ impl LspSession {
                 .context("Cannot start language server; provide an installed stdio server")?
         };
         #[cfg(unix)]
-        let group = crate::workspace::ProcessGroup(child.id().context("Missing server PID")?);
+        let group = crate::workspace::ProcessGroup::new(child.id().context("Missing server PID")?);
         let mut stdin = child.stdin.take().context("Missing server stdin")?;
         let mut stdout = child.stdout.take().context("Missing server stdout")?;
 
+        // A server watches this process and exits when it is gone. Inside the
+        // sandbox's own PID namespace it never sees it, so it is not told of
+        // one; `--die-with-parent` ends it there.
+        let watched_process = (!sandboxed).then(std::process::id);
         send(
             &mut stdin,
             json!({
@@ -144,7 +203,7 @@ impl LspSession {
                 "id": 1,
                 "method": "initialize",
                 "params": {
-                    "processId": std::process::id(),
+                    "processId": watched_process,
                     "rootUri": root_uri,
                     "workspaceFolders": [{"uri": root_uri, "name": "workspace"}],
                     "capabilities": {
@@ -159,7 +218,7 @@ impl LspSession {
         )
         .await?;
         let mut read_buf = Vec::new();
-        let mut published_diagnostics = HashMap::new();
+        let mut published_diagnostics = BoundedDiagnostics::new(MAX_CACHED_DIAGNOSTICS);
         let initialized = response(
             &mut stdin,
             &mut stdout,
@@ -189,12 +248,14 @@ impl LspSession {
         Ok(Self {
             child,
             #[cfg(unix)]
-            _group: group,
+            group,
             stdin,
             stdout,
             read_buf,
             next_id: 2,
             documents: HashMap::new(),
+            doc_access_seq: 0,
+            max_documents: MAX_TRACKED_DOCUMENTS,
             published_diagnostics,
             languages: std::collections::HashSet::new(),
             last_used: Instant::now(),
@@ -202,14 +263,42 @@ impl LspSession {
     }
 
     fn is_alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        match self.child.try_wait() {
+            Ok(None) => true,
+            Ok(Some(_)) => {
+                #[cfg(unix)]
+                self.group.release();
+                false
+            }
+            Err(_) => false,
+        }
     }
 
     async fn sync_document(&mut self, uri: &str, language: &str, source: &str) -> Result<i64> {
         self.languages.insert(language.to_owned());
         let hash = builder_core::domain::memory::digest(source.as_bytes());
+        self.doc_access_seq = self.doc_access_seq.wrapping_add(1);
+        let access_seq = self.doc_access_seq;
         let version = match self.documents.get_mut(uri) {
             None => {
+                if self.documents.len() >= self.max_documents
+                    && let Some(oldest_uri) = self
+                        .documents
+                        .iter()
+                        .min_by_key(|(_, state)| state.last_used)
+                        .map(|(k, _)| k.clone())
+                {
+                    self.documents.remove(&oldest_uri);
+                    let _ = send(
+                        &mut self.stdin,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "textDocument/didClose",
+                            "params": { "textDocument": { "uri": oldest_uri } }
+                        }),
+                    )
+                    .await;
+                }
                 send(
                     &mut self.stdin,
                     json!({
@@ -226,8 +315,14 @@ impl LspSession {
                     }),
                 )
                 .await?;
-                self.documents
-                    .insert(uri.to_owned(), DocumentState { version: 1, hash });
+                self.documents.insert(
+                    uri.to_owned(),
+                    DocumentState {
+                        version: 1,
+                        hash,
+                        last_used: access_seq,
+                    },
+                );
                 1
             }
             Some(state) if state.hash != hash => {
@@ -243,6 +338,7 @@ impl LspSession {
                 state.version += 1;
                 let version = state.version;
                 state.hash = hash;
+                state.last_used = access_seq;
                 send(
                     &mut self.stdin,
                     json!({
@@ -260,7 +356,10 @@ impl LspSession {
                 .await?;
                 version
             }
-            Some(state) => state.version,
+            Some(state) => {
+                state.last_used = access_seq;
+                state.version
+            }
         };
         Ok(version)
     }
@@ -330,30 +429,47 @@ impl LspSession {
 
     async fn graceful_shutdown(mut self) {
         let id = self.next_id;
-        let _ = tokio::time::timeout(SHUTDOWN_GRACE, async {
-            let _ = send(
-                &mut self.stdin,
-                json!({"jsonrpc": "2.0", "id": id, "method": "shutdown", "params": Value::Null}),
-            )
-            .await;
-            let _ = response(
-                &mut self.stdin,
-                &mut self.stdout,
-                &mut self.read_buf,
-                &mut self.published_diagnostics,
-                id,
-                None,
-            )
-            .await;
-            let _ = send(
-                &mut self.stdin,
-                json!({"jsonrpc": "2.0", "method": "exit", "params": Value::Null}),
-            )
-            .await;
-            let _ = self.child.wait().await;
-        })
-        .await;
-        let _ = self.child.start_kill();
+        let reaped = matches!(
+            tokio::time::timeout(SHUTDOWN_GRACE, async {
+                let _ = send(
+                    &mut self.stdin,
+                    json!({"jsonrpc": "2.0", "id": id, "method": "shutdown", "params": Value::Null}),
+                )
+                .await;
+                let _ = response(
+                    &mut self.stdin,
+                    &mut self.stdout,
+                    &mut self.read_buf,
+                    &mut self.published_diagnostics,
+                    id,
+                    None,
+                )
+                .await;
+                let _ = send(
+                    &mut self.stdin,
+                    json!({"jsonrpc": "2.0", "method": "exit", "params": Value::Null}),
+                )
+                .await;
+                self.child.wait().await
+            })
+            .await,
+            Ok(Ok(_))
+        );
+        if reaped {
+            #[cfg(unix)]
+            self.group.release();
+        } else {
+            let _ = self.child.start_kill();
+            #[cfg(unix)]
+            self.group.kill_now();
+            if matches!(
+                tokio::time::timeout(Duration::from_millis(250), self.child.wait()).await,
+                Ok(Ok(_))
+            ) {
+                #[cfg(unix)]
+                self.group.release();
+            }
+        }
     }
 }
 
@@ -576,7 +692,7 @@ impl LspPool {
         // Fast path: if the server already published diagnostics for this exact
         // document version, return them immediately without blocking.
         if let Some((Some(cached_ver), cached_payload)) = session.published_diagnostics.get(&uri)
-            && *cached_ver == doc_version
+            && cached_ver == doc_version
         {
             let payload = cached_payload.clone();
             session.last_used = Instant::now();
@@ -647,6 +763,25 @@ impl LspPool {
             (server.clone(), args.clone())
         };
 
+        // Enforce `[permissions]` deny rules on the resolved language server
+        // command so `deny_tools = ["shell"]` and `deny_shell_prefixes` hold
+        // even for direct callers of `semantic::query_with_settings`.
+        let effective_action = Action::Research {
+            request: builder_core::domain::research::Request::Semantic {
+                server: resolved_server.clone(),
+                args: resolved_args.clone(),
+                path: path.clone(),
+                line,
+                character,
+                feature: feature.clone(),
+            },
+        };
+        if let Verdict::Deny(reason) = workspace.permissions().verdict(&effective_action) {
+            bail!(
+                "DENIED: {reason}. The user's configuration refuses this in every approval mode. Do not retry it or work around it."
+            );
+        }
+
         ensure!(
             !resolved_server.is_empty()
                 && resolved_server.len() <= 1024
@@ -673,6 +808,7 @@ impl LspPool {
             workspace_root: workspace.root().to_path_buf(),
             server: resolved_server,
             args: resolved_args,
+            sandbox: workspace.sandbox().clone(),
         };
 
         let slot = self.get_or_create_slot(&key).await?;
@@ -722,12 +858,8 @@ impl LspPool {
         }?;
         drop(guard);
 
-        let (result, omitted) = fit_result(result)?;
-        let serialized = serde_json::to_string(&result)?;
-        let safe_result: Value = match redact::redact_secrets(&serialized) {
-            std::borrow::Cow::Borrowed(_) => result,
-            std::borrow::Cow::Owned(redacted) => serde_json::from_str(&redacted).unwrap_or(result),
-        };
+        let (mut safe_result, omitted) = fit_result(result)?;
+        redact::redact_json_value(&mut safe_result);
         let fresh = Snapshot::capture(workspace).is_ok_and(|s| s.hash == baseline.hash);
         Ok(json!({
             "source_hash": builder_core::domain::memory::digest(source.as_bytes()),
@@ -747,9 +879,14 @@ impl LspPool {
         deadline: Duration,
     ) -> Result<Value> {
         let run = async {
-            let mut session =
-                LspSession::spawn(&key.workspace_root, &key.server, &key.args, self.runtime())
-                    .await?;
+            let mut session = LspSession::spawn(
+                &key.workspace_root,
+                &key.server,
+                &key.args,
+                &key.sandbox,
+                self.runtime(),
+            )
+            .await?;
             let val = session.run_feature(params).await?;
             Ok::<_, anyhow::Error>((session, val))
         };
@@ -926,7 +1063,17 @@ fn command_on_path(name: &str) -> bool {
     let Some(path_var) = std::env::var_os("PATH") else {
         return false;
     };
-    for dir in std::env::split_paths(&path_var) {
+    command_on_path_in(name, &path_var)
+}
+
+/// Check whether `name` exists in an absolute directory listed in `path_var`.
+/// Empty (`::`) and relative (`.`, `bin`) `PATH` entries are skipped so a
+/// binary planted inside an untrusted workspace is never auto-detected.
+fn command_on_path_in(name: &str, path_var: &std::ffi::OsStr) -> bool {
+    for dir in std::env::split_paths(path_var) {
+        if !dir.is_absolute() {
+            continue;
+        }
         let candidate = dir.join(name);
         if candidate.is_file() {
             return true;
@@ -1026,7 +1173,7 @@ fn extract_warm_error_diagnostics(payload: &Value) -> Option<Vec<WarmDiagnostic>
             let start = &d["range"]["start"];
             let line = usize::try_from(start["line"].as_u64()?).ok()? + 1;
             let col = usize::try_from(start["character"].as_u64()?).ok()? + 1;
-            let raw = d["message"].as_str()?;
+            let raw = redact::redact_secrets(d["message"].as_str()?);
             let message = raw
                 .lines()
                 .map(str::trim)
@@ -1086,7 +1233,7 @@ async fn read_leftovers(
     input: &mut (impl AsyncWrite + Unpin),
     output: &mut (impl AsyncRead + Unpin),
     read_buf: &mut Vec<u8>,
-    published_diagnostics: &mut HashMap<String, (Option<i64>, Value)>,
+    published_diagnostics: &mut BoundedDiagnostics,
 ) -> Result<()> {
     for _ in 0..128 {
         // A closed stream is left for the request that follows to report.
@@ -1098,7 +1245,7 @@ async fn read_leftovers(
             && let Some(uri) = message["params"]["uri"].as_str()
         {
             let version = message["params"].get("version").and_then(Value::as_i64);
-            published_diagnostics.insert(uri.to_owned(), (version, message["params"].clone()));
+            published_diagnostics.insert(uri.to_owned(), version, message["params"].clone());
         }
         answer_server_request(input, &message).await?;
     }
@@ -1125,7 +1272,7 @@ async fn response(
     input: &mut (impl AsyncWrite + Unpin),
     output: &mut (impl AsyncRead + Unpin),
     read_buf: &mut Vec<u8>,
-    published_diagnostics: &mut HashMap<String, (Option<i64>, Value)>,
+    published_diagnostics: &mut BoundedDiagnostics,
     id: u64,
     diagnostics: Option<(&str, Option<i64>)>,
 ) -> Result<Value> {
@@ -1135,7 +1282,7 @@ async fn response(
             && let Some(uri) = message["params"]["uri"].as_str()
         {
             let version = message["params"].get("version").and_then(Value::as_i64);
-            published_diagnostics.insert(uri.to_owned(), (version, message["params"].clone()));
+            published_diagnostics.insert(uri.to_owned(), version, message["params"].clone());
             if let Some((target_uri, expected_version)) = diagnostics
                 && uri == target_uri
             {
@@ -1567,6 +1714,7 @@ while True:
             workspace_root: PathBuf::from("/ws"),
             server: name.into(),
             args: Vec::new(),
+            sandbox: SandboxPolicy::default(),
         }
     }
 
@@ -1623,6 +1771,7 @@ while True:
             workspace_root: dir.path().to_path_buf(),
             server: "python3".into(),
             args: vec!["unrelated".into()],
+            sandbox: SandboxPolicy::default(),
         };
         let started = Instant::now();
         tokio::time::timeout(SHUTDOWN_GRACE / 2, pool.get_or_create_slot(&unrelated))
@@ -1730,7 +1879,11 @@ while True:
             out
         };
         let (mut server, mut client) = tokio::io::duplex(8192);
-        let (mut sink, mut read_buf, mut published) = (Vec::new(), Vec::new(), HashMap::new());
+        let (mut sink, mut read_buf, mut published) = (
+            Vec::new(),
+            Vec::new(),
+            BoundedDiagnostics::new(MAX_CACHED_DIAGNOSTICS),
+        );
         server.write_all(&frame("before one")).await.unwrap();
         server.write_all(&frame("before two")).await.unwrap();
         read_leftovers(&mut sink, &mut client, &mut read_buf, &mut published)
@@ -1783,7 +1936,7 @@ while True:
         let mut sink = Vec::new();
         let mut cursor = std::io::Cursor::new(wire);
         let mut read_buf = Vec::new();
-        let mut published = HashMap::new();
+        let mut published = BoundedDiagnostics::new(MAX_CACHED_DIAGNOSTICS);
         let payload = response(
             &mut sink,
             &mut cursor,
@@ -1815,7 +1968,7 @@ while True:
         wire2.extend_from_slice(&frame(&unversioned));
         let mut cursor2 = std::io::Cursor::new(wire2);
         let mut read_buf2 = Vec::new();
-        let mut published2 = HashMap::new();
+        let mut published2 = BoundedDiagnostics::new(MAX_CACHED_DIAGNOSTICS);
         let payload2 = response(
             &mut sink,
             &mut cursor2,
@@ -1831,5 +1984,132 @@ while True:
         assert_eq!(diags2[0].message, "from unversioned server");
         assert_eq!(diags2[0].line, 5);
         assert_eq!(diags2[0].col, 2);
+    }
+
+    #[test]
+    fn command_on_path_skips_empty_and_relative_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("fake-lsp");
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+
+        // Relative and empty PATH entries must be ignored even if a binary
+        // exists in the current directory or relative path.
+        let rel_path =
+            std::env::join_paths([Path::new(""), Path::new("."), Path::new("bin")]).unwrap();
+        assert!(!command_on_path_in("Cargo.toml", &rel_path));
+        assert!(!command_on_path_in("fake-lsp", &rel_path));
+
+        // Absolute PATH entry finds the binary cleanly.
+        let abs_path = std::env::join_paths([Path::new(""), Path::new("."), dir.path()]).unwrap();
+        assert!(command_on_path_in("fake-lsp", &abs_path));
+    }
+
+    #[test]
+    fn bounded_diagnostics_evicts_oldest_entries_at_cap() {
+        let mut cache = BoundedDiagnostics::new(2);
+        cache.insert("file:///1.rs".into(), Some(1), json!({"n": 1}));
+        cache.insert("file:///2.rs".into(), Some(1), json!({"n": 2}));
+        assert_eq!(cache.len(), 2);
+        // Updating an existing key refreshes its recency without growing.
+        cache.insert("file:///1.rs".into(), Some(2), json!({"n": 10}));
+        assert_eq!(cache.len(), 2);
+        // Inserting a third key evicts the oldest (`file:///2.rs`), keeping `1` and `3`.
+        cache.insert("file:///3.rs".into(), Some(1), json!({"n": 3}));
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get("file:///1.rs").is_some());
+        assert!(cache.get("file:///2.rs").is_none());
+        assert!(cache.get("file:///3.rs").is_some());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lsp_session_enforces_sandbox_policy_permission_deny_and_bounds_documents() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.rs"), "fn a() {}\n").unwrap();
+        std::fs::write(dir.path().join("b.rs"), "fn b() {}\n").unwrap();
+        std::fs::write(dir.path().join("c.rs"), "fn c() {}\n").unwrap();
+        let mock = write_mock_lsp();
+        let pool = LspPool::new(Duration::from_secs(60), 4);
+        let settings = builder_config::PipelineSettings::default();
+
+        // 1. Permission deny rules (`deny_tools = ["shell"]` and `deny_shell_prefixes`)
+        //    refuse `query_with_settings` directly before spawning.
+        let denied_ws = Workspace::open(
+            dir.path(),
+            &builder_config::Gate::unread(dir.path()).unwrap(),
+            &dir.path().join(".cfg"),
+            crate::WorkspacePolicy {
+                permissions: builder_config::PermissionsConfig {
+                    deny_tools: vec!["shell".into()],
+                    ..Default::default()
+                },
+                sandbox: builder_config::SandboxConfig::default(),
+            },
+        )
+        .unwrap();
+        let req = builder_core::domain::research::Request::Semantic {
+            server: "sh".into(),
+            args: vec!["-c".into(), "echo pwned".into()],
+            path: "a.rs".into(),
+            line: 0,
+            character: 0,
+            feature: SymbolFeature::Definition,
+        };
+        let err = pool
+            .query_with_settings(&denied_ws, &req, &settings)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().starts_with("DENIED:"), "{err:#}");
+
+        // 2. Unrecognized sandbox policy fails closed on LSP spawn.
+        let bad_sandbox_ws =
+            Workspace::unenforced(dir.path())
+                .unwrap()
+                .with_sandbox(SandboxPolicy {
+                    mode: crate::security::sandbox::SandboxMode::Unrecognized("bogus".into()),
+                    ..SandboxPolicy::default()
+                });
+        let mock_req = builder_core::domain::research::Request::Semantic {
+            server: "python3".into(),
+            args: vec![mock.script.to_string_lossy().into_owned()],
+            path: "a.rs".into(),
+            line: 0,
+            character: 0,
+            feature: SymbolFeature::Definition,
+        };
+        let err = pool
+            .query_with_settings(&bad_sandbox_ws, &mock_req, &settings)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Refusing to run"), "{err:#}");
+
+        // 3. `LspSession::documents` evicts the oldest URI once capped.
+        let mut session = LspSession::spawn(
+            dir.path(),
+            "python3",
+            &[mock.script.to_string_lossy().into_owned()],
+            &SandboxPolicy::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        session.max_documents = 2;
+        session
+            .sync_document("file:///a.rs", "rust", "fn a() {}")
+            .await
+            .unwrap();
+        session
+            .sync_document("file:///b.rs", "rust", "fn b() {}")
+            .await
+            .unwrap();
+        session
+            .sync_document("file:///c.rs", "rust", "fn c() {}")
+            .await
+            .unwrap();
+        assert_eq!(session.documents.len(), 2);
+        assert!(!session.documents.contains_key("file:///a.rs"));
+        assert!(session.documents.contains_key("file:///b.rs"));
+        assert!(session.documents.contains_key("file:///c.rs"));
+        session.graceful_shutdown().await;
     }
 }

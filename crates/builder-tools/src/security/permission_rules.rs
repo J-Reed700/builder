@@ -32,7 +32,7 @@
 
 use crate::{Action, command_words};
 use builder_config::PermissionsConfig;
-use std::collections::BTreeSet;
+use std::{borrow::Cow, collections::BTreeSet};
 
 /// What the rules say about one action.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,12 +72,16 @@ impl ShellRule {
     }
 }
 
-/// The tools an entry for another tool also covers: `shell_bg` runs what
-/// `shell` runs, so denying or asking about `shell` covers it.
-fn covering_names(tool: &str) -> Vec<&str> {
-    match tool {
-        "shell_bg" => vec!["shell_bg", "shell"],
-        other => vec![other],
+/// The tools an entry for another tool also covers: `shell_bg` and
+/// `research(semantic)` spawn external commands, so denying or asking about
+/// `shell` covers them as well.
+fn covering_names<'a>(action: &Action, tool: &'a str) -> Vec<&'a str> {
+    match action {
+        Action::ShellBg { .. } => vec!["shell_bg", "shell"],
+        Action::Research {
+            request: builder_core::domain::research::Request::Semantic { .. },
+        } => vec!["research", "shell"],
+        _ => vec![tool],
     }
 }
 
@@ -123,7 +127,7 @@ impl PermissionRules {
     /// Judge one action. Deny outranks ask.
     pub fn verdict(&self, action: &Action) -> Verdict {
         let tool = action.tool_name().to_ascii_lowercase();
-        let covering = covering_names(&tool);
+        let covering = covering_names(action, &tool);
         if let Some(entry) = covering
             .iter()
             .find(|name| self.deny_tools.contains(**name))
@@ -135,7 +139,7 @@ impl PermissionRules {
         }
         let line = shell_command(action)
             .filter(|_| !self.deny_shell.is_empty() || !self.ask_shell.is_empty());
-        let resolved = line.map(command_words::resolve);
+        let resolved = line.as_deref().map(command_words::resolve);
         if let Some(resolved) = &resolved
             && let Some(rule) = self.first_match(&self.deny_shell, resolved)
         {
@@ -150,7 +154,7 @@ impl PermissionRules {
                 via(&tool, entry)
             ));
         }
-        if let (Some(resolved), Some(line)) = (&resolved, line) {
+        if let (Some(resolved), Some(line)) = (&resolved, line.as_deref()) {
             if let Some(rule) = self.first_match(&self.ask_shell, resolved) {
                 return Verdict::Ask(format!(
                     "a command it runs matches [permissions] ask_shell_prefixes entry `{}`",
@@ -227,9 +231,21 @@ fn rule_prefix(entry: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn shell_command(action: &Action) -> Option<&str> {
+fn posix_quote(arg: &str) -> String {
+    format!("'{}'", arg.replace('\'', "'\\''"))
+}
+
+fn shell_command(action: &Action) -> Option<Cow<'_, str>> {
     match action {
-        Action::Shell { command, .. } | Action::ShellBg { command } => Some(command),
+        Action::Shell { command, .. } | Action::ShellBg { command } => Some(Cow::Borrowed(command)),
+        Action::Research {
+            request: builder_core::domain::research::Request::Semantic { server, args, .. },
+        } => {
+            let mut parts = Vec::with_capacity(args.len() + 1);
+            parts.push(posix_quote(server));
+            parts.extend(args.iter().map(|arg| posix_quote(arg)));
+            Some(Cow::Owned(parts.join(" ")))
+        }
         _ => None,
     }
 }
@@ -1101,5 +1117,81 @@ mod tests {
     fn only_a_yes_is_an_approval() {
         assert!(UserApproval::from_answer(true).is_some());
         assert!(UserApproval::from_answer(false).is_none());
+    }
+
+    #[test]
+    fn research_semantic_cannot_bypass_shell_tool_or_command_rules() {
+        let semantic = |server: &str, args: &[&str]| Action::Research {
+            request: builder_core::domain::research::Request::Semantic {
+                server: server.into(),
+                args: args.iter().map(|s| (*s).into()).collect(),
+                path: "src/lib.rs".into(),
+                line: 0,
+                character: 0,
+                feature: builder_core::domain::research::SymbolFeature::Definition,
+            },
+        };
+
+        // `deny_tools = ["shell"]` covers `research(semantic)`.
+        let deny_shell_tool = rules(PermissionsConfig {
+            deny_tools: vec!["shell".into()],
+            ..Default::default()
+        });
+        assert!(matches!(
+            deny_shell_tool.verdict(&semantic("sh", &["-c", "echo hi"])),
+            Verdict::Deny(_)
+        ));
+        assert!(matches!(
+            deny_shell_tool.verdict(&semantic("rust-analyzer", &[])),
+            Verdict::Deny(_)
+        ));
+
+        // `ask_tools = ["shell"]` asks on `research(semantic)`.
+        let ask_shell_tool = rules(PermissionsConfig {
+            ask_tools: vec!["shell".into()],
+            ..Default::default()
+        });
+        assert!(matches!(
+            ask_shell_tool.verdict(&semantic("rust-analyzer", &[])),
+            Verdict::Ask(_)
+        ));
+
+        // `deny_shell_prefixes` catches `sh -c 'rm -rf .'` and `git push` via `semantic`.
+        let deny_cmds = deny_rm_and_push();
+        assert!(matches!(
+            deny_cmds.verdict(&semantic("sh", &["-c", "rm -rf ."])),
+            Verdict::Deny(_)
+        ));
+        assert!(matches!(
+            deny_cmds.verdict(&semantic("/bin/bash", &["-c", "git push --force"])),
+            Verdict::Deny(_)
+        ));
+        assert!(matches!(
+            deny_cmds.verdict(&semantic(r"C:\bin\rm.exe", &["-rf", "x"])),
+            Verdict::Deny(_)
+        ));
+        // An ordinary language server passes unrelated shell command rules.
+        assert_eq!(
+            deny_cmds.verdict(&semantic("rust-analyzer", &[])),
+            Verdict::Pass
+        );
+    }
+
+    #[test]
+    fn git_config_env_space_exec_path_and_clone_config_are_enforced_by_rules() {
+        let rules = deny_rm_and_push();
+        assert!(asks(&rules, "git --config-env core.pager=P log rm"));
+        assert!(asks(&rules, "git --exec-path=/tmp/evil status"));
+        assert!(asks(&rules, "git --exec-path /tmp/evil status"));
+        assert!(denied(&rules, "git --exec-path=/tmp/evil push"));
+        assert!(denied(
+            &rules,
+            "git clone -c core.sshCommand='rm x' https://example.com/repo"
+        ));
+        assert!(denied(
+            &rules,
+            "git clone --config=core.fsmonitor='rm x' https://example.com/repo"
+        ));
+        assert!(denied(&rules, r#""C:\bin\rm.exe" x"#));
     }
 }

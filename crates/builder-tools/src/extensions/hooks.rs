@@ -27,10 +27,10 @@ use crate::{security::env, security::redact};
 use anyhow::{Context, Result, ensure};
 use builder_config::{Gated, trust::HOOKS_FILE};
 use builder_core::text::{ELLIPSIS, clip_marked};
-use globset::Glob;
+use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{io::Read as _, path::Path, process::Stdio, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const DEFAULT_PRE_TIMEOUT_SECS: u64 = 10;
@@ -38,6 +38,8 @@ const MAX_PRE_TIMEOUT_SECS: u64 = 60;
 const DEFAULT_POST_TIMEOUT_SECS: u64 = 15;
 const MAX_POST_TIMEOUT_SECS: u64 = 120;
 const MAX_HOOK_OUTPUT_BYTES: usize = 4 * 1024;
+/// Maximum `hooks.toml` file size accepted when reading user-global hooks (1 MiB).
+const MAX_HOOKS_CONFIG_BYTES: u64 = 1024 * 1024;
 
 /// Declarative TOML schema for `.builder/hooks.toml` and `~/.config/builder/hooks.toml`.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -121,6 +123,10 @@ pub struct PostToolOutput {
 #[derive(Debug, Clone, Default)]
 pub struct HookRunner {
     config: HookConfig,
+    /// Precompiled `path_globs` matchers parallel to `config.pre_tool_use`.
+    pre_matchers: Vec<Option<GlobSet>>,
+    /// Precompiled `path_globs` matchers parallel to `config.post_tool_use`.
+    post_matchers: Vec<Option<GlobSet>>,
     /// Why a configured hooks file could not be honored. While set, every
     /// `PreToolUse` check blocks: an unreadable guard must not mean no guard.
     load_error: Option<String>,
@@ -140,11 +146,14 @@ impl HookRunner {
         Self::from_config(parse_config(source)?)
     }
 
-    /// Construct directly from a [`HookConfig`].
+    /// Construct directly from a [`HookConfig`], validating entries and
+    /// precompiling all `path_globs` matchers once.
     pub fn from_config(config: HookConfig) -> Result<Self> {
-        validate_config(&config)?;
+        let matchers = validate_and_compile(&config)?;
         Ok(Self {
             config,
+            pre_matchers: matchers.pre,
+            post_matchers: matchers.post,
             load_error: None,
         })
     }
@@ -169,24 +178,25 @@ impl HookRunner {
 
     fn load_from(user_path: Option<&Path>, workspace: &Gated) -> Self {
         let mut combined = HookConfig::default();
+        let mut pre_matchers = Vec::new();
+        let mut post_matchers = Vec::new();
         let mut errors = Vec::new();
         let mut absorb = |loaded: Result<Self>, path: &Path| match loaded {
             Ok(runner) => {
                 combined.pre_tool_use.extend(runner.config.pre_tool_use);
                 combined.post_tool_use.extend(runner.config.post_tool_use);
+                pre_matchers.extend(runner.pre_matchers);
+                post_matchers.extend(runner.post_matchers);
             }
             Err(error) => errors.push(format!("{}: {error:#}", path.display())),
         };
 
-        if let Some(user_path) = user_path
-            && user_path.is_file()
-        {
-            absorb(
-                std::fs::read_to_string(user_path)
-                    .with_context(|| format!("Failed to read {}", user_path.display()))
-                    .and_then(|raw| Self::from_toml(&raw)),
-                user_path,
-            );
+        if let Some(user_path) = user_path {
+            match read_user_hooks_file(user_path) {
+                Ok(Some(raw)) => absorb(Self::from_toml(&raw), user_path),
+                Ok(None) => {}
+                Err(error) => absorb(Err(error), user_path),
+            }
         }
         let from_workspace = workspace
             .text("the file")
@@ -199,6 +209,8 @@ impl HookRunner {
 
         Self {
             config: combined,
+            pre_matchers,
+            post_matchers,
             load_error: (!errors.is_empty()).then(|| errors.join("; ")),
         }
     }
@@ -243,8 +255,8 @@ impl HookRunner {
 
         let payload = build_payload("pre_tool_use", ctx, None, None);
 
-        for hook in &self.config.pre_tool_use {
-            if !matches_filter(&hook.tools, &hook.path_globs, ctx) {
+        for (hook, matcher) in self.config.pre_tool_use.iter().zip(&self.pre_matchers) {
+            if !matches_filter(&hook.tools, matcher.as_ref(), ctx) {
                 continue;
             }
             let timeout = hook
@@ -272,12 +284,44 @@ impl HookRunner {
                             reason: format!("hook timed out after {timeout}s"),
                         };
                     }
-                    // Structured JSON decision on stdout overrides exit 0 if decision=="block".
-                    if let Some(block_reason) = parse_json_block(&outcome.stdout) {
+                    // Truncated stdout cannot be trusted to hold a complete JSON
+                    // decision (e.g. a block payload cut at 4 KiB). Never fail open
+                    // on a truncated JSON (or empty-prefix) payload unless the hook
+                    // explicitly opted into `fail_open`, while allowing verbose
+                    // plain-text hooks exiting 0 to pass through.
+                    let trimmed_stdout = outcome.stdout.trim_start();
+                    if outcome.stdout_truncated
+                        && (trimmed_stdout.starts_with('{') || trimmed_stdout.is_empty())
+                    {
+                        if hook.fail_open {
+                            continue;
+                        }
                         return PreToolDecision::Block {
                             hook: hook.name.clone(),
-                            reason: block_reason,
+                            reason: format!(
+                                "hook stdout exceeded {MAX_HOOK_OUTPUT_BYTES} bytes and was truncated before a decision could be parsed"
+                            ),
                         };
+                    }
+                    // Structured JSON decision on stdout overrides exit 0 if decision=="block".
+                    // Unparseable JSON fails closed unless `fail_open` is set.
+                    match parse_json_decision(&outcome.stdout) {
+                        JsonHookOutcome::Block(block_reason) => {
+                            return PreToolDecision::Block {
+                                hook: hook.name.clone(),
+                                reason: block_reason,
+                            };
+                        }
+                        JsonHookOutcome::Malformed(parse_err) => {
+                            if hook.fail_open {
+                                continue;
+                            }
+                            return PreToolDecision::Block {
+                                hook: hook.name.clone(),
+                                reason: format!("hook emitted invalid JSON decision: {parse_err}"),
+                            };
+                        }
+                        JsonHookOutcome::Allow | JsonHookOutcome::NotJson => {}
                     }
                     if outcome.exit_code != Some(0) {
                         if hook.fail_open {
@@ -327,11 +371,11 @@ impl HookRunner {
         let payload = build_payload("post_tool_use", ctx, Some(succeeded), Some(tool_output));
 
         let mut results = Vec::new();
-        for hook in &self.config.post_tool_use {
+        for (hook, matcher) in self.config.post_tool_use.iter().zip(&self.post_matchers) {
             if !succeeded && !hook.run_on_error {
                 continue;
             }
-            if !matches_filter(&hook.tools, &hook.path_globs, ctx) {
+            if !matches_filter(&hook.tools, matcher.as_ref(), ctx) {
                 continue;
             }
             let timeout = hook
@@ -399,13 +443,95 @@ impl HookRunner {
     }
 }
 
+fn read_user_hooks_file(path: &Path) -> Result<Option<String>> {
+    let link_meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("Failed to stat {}", path.display()));
+        }
+    };
+    ensure!(
+        !link_meta.file_type().is_symlink(),
+        "Hooks config file cannot be a symlink: {}",
+        path.display()
+    );
+    ensure!(
+        link_meta.is_file(),
+        "Hooks config path is not a regular file: {}",
+        path.display()
+    );
+    ensure!(
+        link_meta.len() <= MAX_HOOKS_CONFIG_BYTES,
+        "Hooks config exceeds {MAX_HOOKS_CONFIG_BYTES}-byte limit: {}",
+        path.display()
+    );
+
+    let file =
+        std::fs::File::open(path).with_context(|| format!("Failed to open {}", path.display()))?;
+    let opened = file.metadata()?;
+    ensure!(
+        same_file(&link_meta, &opened),
+        "Hooks config changed after verification: {}",
+        path.display()
+    );
+    ensure!(
+        opened.len() <= MAX_HOOKS_CONFIG_BYTES,
+        "Hooks config exceeds {MAX_HOOKS_CONFIG_BYTES}-byte limit: {}",
+        path.display()
+    );
+    let mut raw = String::new();
+    file.take(MAX_HOOKS_CONFIG_BYTES + 1)
+        .read_to_string(&mut raw)
+        .with_context(|| format!("Failed to read {}", path.display()))?;
+    ensure!(
+        raw.len() as u64 <= MAX_HOOKS_CONFIG_BYTES,
+        "Hooks config exceeds {MAX_HOOKS_CONFIG_BYTES}-byte limit: {}",
+        path.display()
+    );
+    Ok(Some(raw))
+}
+
+fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        a.dev() == b.dev() && a.ino() == b.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        a.len() == b.len() && a.modified().ok() == b.modified().ok()
+    }
+}
+
 fn parse_config(source: &str) -> Result<HookConfig> {
     // The parser's own rendering quotes source lines, which may hold secrets.
     toml::from_str(source)
         .map_err(|error| anyhow::anyhow!("Invalid hooks TOML: {}", error.message()))
 }
 
-fn validate_config(config: &HookConfig) -> Result<()> {
+fn compile_globs(hook_name: &str, patterns: &[String]) -> Result<Option<GlobSet>> {
+    if patterns.is_empty() {
+        return Ok(None);
+    }
+    let mut builder = GlobSetBuilder::new();
+    for pattern in patterns {
+        let glob = Glob::new(pattern)
+            .with_context(|| format!("Invalid path_glob '{pattern}' in hook '{hook_name}'"))?;
+        builder.add(glob);
+    }
+    Ok(Some(builder.build().with_context(|| {
+        format!("Failed to compile path_globs in hook '{hook_name}'")
+    })?))
+}
+
+struct CompiledMatchers {
+    pre: Vec<Option<GlobSet>>,
+    post: Vec<Option<GlobSet>>,
+}
+
+fn validate_and_compile(config: &HookConfig) -> Result<CompiledMatchers> {
+    let mut pre = Vec::with_capacity(config.pre_tool_use.len());
     for h in &config.pre_tool_use {
         ensure!(
             !h.name.trim().is_empty(),
@@ -416,11 +542,9 @@ fn validate_config(config: &HookConfig) -> Result<()> {
             "PreToolUse hook '{}' command cannot be empty",
             h.name
         );
-        for glob in &h.path_globs {
-            Glob::new(glob)
-                .with_context(|| format!("Invalid path_glob '{glob}' in hook '{}'", h.name))?;
-        }
+        pre.push(compile_globs(&h.name, &h.path_globs)?);
     }
+    let mut post = Vec::with_capacity(config.post_tool_use.len());
     for h in &config.post_tool_use {
         ensure!(
             !h.name.trim().is_empty(),
@@ -431,29 +555,20 @@ fn validate_config(config: &HookConfig) -> Result<()> {
             "PostToolUse hook '{}' command cannot be empty",
             h.name
         );
-        for glob in &h.path_globs {
-            Glob::new(glob)
-                .with_context(|| format!("Invalid path_glob '{glob}' in hook '{}'", h.name))?;
-        }
+        post.push(compile_globs(&h.name, &h.path_globs)?);
     }
-    Ok(())
+    Ok(CompiledMatchers { pre, post })
 }
 
-fn matches_filter(tools: &[String], path_globs: &[String], ctx: &HookContext) -> bool {
+fn matches_filter(tools: &[String], path_matcher: Option<&GlobSet>, ctx: &HookContext) -> bool {
     if !tools.is_empty() && !tools.iter().any(|t| t == "*" || t == &ctx.tool_name) {
         return false;
     }
-    if !path_globs.is_empty() {
+    if let Some(matcher) = path_matcher {
         let Some(path) = ctx.path.as_deref() else {
             return false;
         };
-        let matched = path_globs.iter().any(|pattern| {
-            Glob::new(pattern)
-                .ok()
-                .map(|g| g.compile_matcher())
-                .is_some_and(|m| m.is_match(path))
-        });
-        if !matched {
+        if !matcher.is_match(path) {
             return false;
         }
     }
@@ -489,6 +604,7 @@ struct HookExecOutcome {
     exit_code: Option<i32>,
     timed_out: bool,
     stdout: String,
+    stdout_truncated: bool,
     stderr: String,
 }
 
@@ -528,7 +644,7 @@ async fn run_hook_command(
 
     let mut child = process.spawn().context("Failed to spawn hook process")?;
     #[cfg(unix)]
-    let group = crate::workspace::ProcessGroup(child.id().context("Missing hook PID")?);
+    let mut group = crate::workspace::ProcessGroup::new(child.id().context("Missing hook PID")?);
     let mut stdin = child.stdin.take().context("Missing hook stdin")?;
     let mut stdout = child.stdout.take().context("Missing hook stdout")?;
     let mut stderr = child.stderr.take().context("Missing hook stderr")?;
@@ -542,33 +658,43 @@ async fn run_hook_command(
         };
         let out_fut = read_bounded(&mut stdout, MAX_HOOK_OUTPUT_BYTES);
         let err_fut = read_bounded(&mut stderr, MAX_HOOK_OUTPUT_BYTES);
-        let ((), out_bytes, err_bytes) = tokio::join!(write_fut, out_fut, err_fut);
+        let ((), out_res, err_res) = tokio::join!(write_fut, out_fut, err_fut);
         let status = child.wait().await?;
-        Ok::<_, anyhow::Error>((status, out_bytes?, err_bytes?))
+        Ok::<_, anyhow::Error>((status, out_res?, err_res?))
     };
 
     match tokio::time::timeout(Duration::from_secs(timeout_secs), work).await {
-        Ok(Ok((status, out_bytes, err_bytes))) => Ok(HookExecOutcome {
-            exit_code: status.code(),
-            timed_out: false,
-            stdout: redact::redact_secrets(&String::from_utf8_lossy(&out_bytes)).into_owned(),
-            stderr: redact::redact_secrets(&String::from_utf8_lossy(&err_bytes)).into_owned(),
-        }),
+        Ok(Ok((status, (out_bytes, out_truncated), (err_bytes, _err_truncated)))) => {
+            #[cfg(unix)]
+            group.release();
+            Ok(HookExecOutcome {
+                exit_code: status.code(),
+                timed_out: false,
+                stdout: redact::redact_secrets(&String::from_utf8_lossy(&out_bytes)).into_owned(),
+                stdout_truncated: out_truncated,
+                stderr: redact::redact_secrets(&String::from_utf8_lossy(&err_bytes)).into_owned(),
+            })
+        }
         Ok(Err(error)) => Err(error),
         Err(_) => {
             let _ = child.start_kill();
             #[cfg(unix)]
-            {
-                let _ = nix::sys::signal::killpg(
-                    nix::unistd::Pid::from_raw(group.0 as i32),
-                    nix::sys::signal::Signal::SIGKILL,
-                );
+            group.kill_now();
+            let reaped = matches!(
+                tokio::time::timeout(Duration::from_millis(250), child.wait()).await,
+                Ok(Ok(_))
+            );
+            #[cfg(unix)]
+            if reaped {
+                group.release();
             }
-            let _ = tokio::time::timeout(Duration::from_millis(250), child.wait()).await;
+            #[cfg(not(unix))]
+            let _ = reaped;
             Ok(HookExecOutcome {
                 exit_code: None,
                 timed_out: true,
                 stdout: String::new(),
+                stdout_truncated: false,
                 stderr: format!("Hook timed out after {timeout_secs}s"),
             })
         }
@@ -578,7 +704,7 @@ async fn run_hook_command(
 async fn read_bounded(
     stream: &mut (impl tokio::io::AsyncRead + Unpin),
     limit: usize,
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u8>, bool)> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 2048];
     let mut truncated = false;
@@ -600,25 +726,37 @@ async fn read_bounded(
     if truncated {
         buf.extend_from_slice(b"\n[hook output truncated]");
     }
-    Ok(buf)
+    Ok((buf, truncated))
 }
 
-fn parse_json_block(stdout: &str) -> Option<String> {
+enum JsonHookOutcome {
+    NotJson,
+    Allow,
+    Block(String),
+    Malformed(String),
+}
+
+fn parse_json_decision(stdout: &str) -> JsonHookOutcome {
     let trimmed = stdout.trim();
     if !trimmed.starts_with('{') {
-        return None;
+        return JsonHookOutcome::NotJson;
     }
-    let val: Value = serde_json::from_str(trimmed).ok()?;
-    let decision = val.get("decision")?.as_str()?;
+    let val: Value = match serde_json::from_str(trimmed) {
+        Ok(val) => val,
+        Err(error) => return JsonHookOutcome::Malformed(error.to_string()),
+    };
+    let Some(decision) = val.get("decision").and_then(Value::as_str) else {
+        return JsonHookOutcome::Allow;
+    };
     if decision.eq_ignore_ascii_case("block") || decision.eq_ignore_ascii_case("deny") {
         let reason = val
             .get("reason")
             .and_then(Value::as_str)
             .unwrap_or("blocked by hook")
             .to_owned();
-        return Some(reason);
+        return JsonHookOutcome::Block(reason);
     }
-    None
+    JsonHookOutcome::Allow
 }
 
 fn extract_reason(stdout: &str, stderr: &str) -> Option<String> {
@@ -889,5 +1027,117 @@ mod tests {
             PreToolDecision::Block { hook, reason }
                 if hook == "slow-hook" && reason.contains("timed out")
         ));
+    }
+
+    #[tokio::test]
+    async fn truncated_or_malformed_pre_tool_use_stdout_fails_closed_unless_fail_open() {
+        let dir = tempfile::tempdir().unwrap();
+        // A JSON block payload longer than MAX_HOOK_OUTPUT_BYTES (4 KiB) that
+        // exits 0 must NEVER fail open to Allow when `fail_open = false`.
+        let runner = HookRunner::from_toml(
+            r#"
+            [[pre_tool_use]]
+            name = "huge-block"
+            tools = ["shell"]
+            command = 'printf "{\"decision\":\"block\",\"reason\":\"%05000d\"}" 0'
+            "#,
+        )
+        .unwrap();
+        let decision = runner.run_pre_tool_use(dir.path(), &shell_ctx()).await;
+        assert!(
+            matches!(&decision, PreToolDecision::Block { hook, reason }
+                if hook == "huge-block" && reason.contains("truncated")),
+            "{decision:?}"
+        );
+
+        // With `fail_open = true`, truncated stdout allows.
+        let open_runner = HookRunner::from_toml(
+            r#"
+            [[pre_tool_use]]
+            name = "huge-open"
+            tools = ["shell"]
+            command = 'printf "{\"decision\":\"block\",\"reason\":\"%05000d\"}" 0'
+            fail_open = true
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            open_runner.run_pre_tool_use(dir.path(), &shell_ctx()).await,
+            PreToolDecision::Allow
+        );
+
+        // Malformed JSON starting with `{` and exit 0 fails closed when `fail_open = false`.
+        let bad_json = HookRunner::from_toml(
+            r#"
+            [[pre_tool_use]]
+            name = "bad-json"
+            tools = ["shell"]
+            command = 'printf "{\"decision\":\"block\""'
+            "#,
+        )
+        .unwrap();
+        let decision = bad_json.run_pre_tool_use(dir.path(), &shell_ctx()).await;
+        assert!(
+            matches!(&decision, PreToolDecision::Block { hook, reason }
+                if hook == "bad-json" && reason.contains("invalid JSON")),
+            "{decision:?}"
+        );
+
+        // Verbose plain-text stdout exceeding 4 KiB with exit 0 is not JSON and must still allow.
+        let verbose_linter = HookRunner::from_toml(
+            r#"
+            [[pre_tool_use]]
+            name = "verbose-linter"
+            tools = ["shell"]
+            command = 'printf "lint ok: %05000d\n" 0'
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            verbose_linter
+                .run_pre_tool_use(dir.path(), &shell_ctx())
+                .await,
+            PreToolDecision::Allow
+        );
+    }
+
+    #[tokio::test]
+    async fn symlinked_and_oversized_user_hooks_toml_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("real.toml");
+        std::fs::write(
+            &target,
+            "[[pre_tool_use]]\nname = \"x\"\ncommand = \"true\"\n",
+        )
+        .unwrap();
+        let link = dir.path().join("hooks.toml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let sym_runner = HookRunner::load_from(Some(&link), &Gated::Absent);
+        assert!(
+            sym_runner
+                .load_error()
+                .is_some_and(|e| e.contains("symlink")),
+            "{:?}",
+            sym_runner.load_error()
+        );
+        assert!(matches!(
+            sym_runner.run_pre_tool_use(dir.path(), &shell_ctx()).await,
+            PreToolDecision::Block { hook, .. } if hook == INVALID_CONFIG_HOOK
+        ));
+
+        // Oversized hooks.toml (> MAX_HOOKS_CONFIG_BYTES) also fails closed.
+        std::fs::remove_file(&link).unwrap();
+        let big = format!("# {}\n", "a".repeat(MAX_HOOKS_CONFIG_BYTES as usize + 64));
+        std::fs::write(&link, big).unwrap();
+        let big_runner = HookRunner::load_from(Some(&link), &Gated::Absent);
+        assert!(
+            big_runner
+                .load_error()
+                .is_some_and(|e| e.contains("byte limit")),
+            "{:?}",
+            big_runner.load_error()
+        );
     }
 }

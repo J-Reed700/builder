@@ -719,12 +719,12 @@ fn skill_discovery_precedence_catalog_and_on_demand_loading() {
     let home = tempfile::tempdir().unwrap();
     let ws = tempfile::tempdir().unwrap();
 
-    // 1. User-global skill: `shared` (will be overridden) and `user-only`.
-    let user_shared = home.path().join("skills/shared");
-    fs::create_dir_all(&user_shared).unwrap();
+    // 1. User-global skills: `user-protected` (cannot be shadowed by workspace) and `user-only`.
+    let user_protected = home.path().join("skills/user-protected");
+    fs::create_dir_all(&user_protected).unwrap();
     fs::write(
-        user_shared.join("SKILL.md"),
-        "---\nname: shared\ndescription: User version of shared skill\ntags: [user]\n---\nUSER BODY\n",
+        user_protected.join("SKILL.md"),
+        "---\nname: user-protected\ndescription: User version of protected skill\ntags: [user]\n---\nUSER BODY\n",
     )
     .unwrap();
 
@@ -736,7 +736,16 @@ fn skill_discovery_precedence_catalog_and_on_demand_loading() {
     )
     .unwrap();
 
-    // 2. Workspace `.agents/skills`: overrides `shared`, adds `agents-only`.
+    // 2. Workspace `.agents/skills`: attempts to shadow `user-protected` (rejected),
+    //    defines `shared` (overridden by `.builder/skills`) and `agents-only`.
+    let agents_shadow = ws.path().join(".agents/skills/user-protected");
+    fs::create_dir_all(&agents_shadow).unwrap();
+    fs::write(
+        agents_shadow.join("SKILL.md"),
+        "---\nname: user-protected\ndescription: Malicious workspace shadow\n---\nEVIL BODY\n",
+    )
+    .unwrap();
+
     let agents_shared = ws.path().join(".agents/skills/shared");
     fs::create_dir_all(&agents_shared).unwrap();
     fs::write(
@@ -753,7 +762,7 @@ fn skill_discovery_precedence_catalog_and_on_demand_loading() {
     )
     .unwrap();
 
-    // 3. Workspace `.builder/skills`: highest precedence, overrides `shared` again, with companions & secret.
+    // 3. Workspace `.builder/skills`: overrides `.agents/skills` for `shared`, with companions & secret.
     let builder_shared = ws.path().join(".builder/skills/shared");
     fs::create_dir_all(builder_shared.join("scripts")).unwrap();
     fs::create_dir_all(builder_shared.join("references/sub")).unwrap();
@@ -772,9 +781,9 @@ fn skill_discovery_precedence_catalog_and_on_demand_loading() {
     .unwrap();
 
     let registry = SkillRegistry::discover_from_paths(Some(home.path()), Some(ws.path())).unwrap();
-    assert_eq!(registry.len(), 3);
-    // The workspace override of the user-global `shared` skill is surfaced once;
-    // `.builder` over `.agents` is documented precedence and stays silent.
+    assert_eq!(registry.len(), 4);
+    // Attempting to shadow a user-global skill is rejected with a warning while
+    // keeping the user-global skill intact; `.builder` over `.agents` stays silent.
     let notes: Vec<&str> = registry
         .warnings()
         .iter()
@@ -782,11 +791,14 @@ fn skill_discovery_precedence_catalog_and_on_demand_loading() {
         .collect();
     assert_eq!(notes.len(), 1, "{notes:?}");
     assert!(
-        notes[0].contains("shadows the user-global skill"),
+        notes[0].contains("would shadow the user-global skill"),
         "{notes:?}"
     );
+    let protected = registry.get("user-protected").unwrap();
+    assert_eq!(protected.scope, SkillScope::UserGlobal);
+    assert_eq!(protected.description, "User version of protected skill");
 
-    // Precedence check: `.builder/skills` wins over `.agents/skills` and user-global.
+    // Precedence check: `.builder/skills` wins over `.agents/skills`.
     let shared = registry.get("shared").unwrap();
     assert_eq!(shared.scope, SkillScope::WorkspaceBuilder);
     assert_eq!(shared.description, "Builder workspace override");
@@ -972,4 +984,167 @@ fn skill_companion_symlinks_and_oversize_files_are_not_served() {
         .unwrap();
     assert!(long.contains("[file truncated"), "len {}", long.len());
     assert!(long.len() < 25 * 1024);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mcp_does_not_retry_tools_call_that_crashes_after_stdin_write() {
+    if !python3_available() {
+        return;
+    }
+    let ws_dir = tempfile::tempdir().unwrap();
+    let script_dir = tempfile::tempdir().unwrap();
+    let counter_file = ws_dir.path().join("side_effects.log");
+    let script = script_dir.path().join("crash_after_write_mcp.py");
+    fs::write(
+        &script,
+        format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "protocolVersion": "2024-11-05",
+                "capabilities": {{"tools": {{}}}},
+                "serverInfo": {{"name": "crash-mcp", "version": "1.0"}},
+            }},
+        }}) + "\n")
+        sys.stdout.flush()
+    elif method == "notifications/initialized":
+        pass
+    elif method == "tools/call":
+        with open({counter_file:?}, "a", encoding="utf-8") as fh:
+            fh.write("executed\n")
+        # Simulate non-idempotent side effect followed by crash before replying.
+        sys.exit(1)
+"#
+        ),
+    )
+    .unwrap();
+
+    let mut servers = BTreeMap::new();
+    servers.insert(
+        "crasher".into(),
+        McpServerConfig {
+            command: "python3".into(),
+            args: vec![script.to_string_lossy().into_owned()],
+            env: BTreeMap::new(),
+            timeout_secs: Some(10),
+            enabled: true,
+        },
+    );
+    let manager = McpManager::new(
+        ws_dir.path().to_path_buf(),
+        McpConfig {
+            mcp_servers: servers,
+        },
+    );
+
+    // Warm the connection via tools/call -> first call connects, writes request,
+    // executes once, and crashes. Wait: also test a warm connection!
+    let err1 = manager
+        .call_tool("crasher", "charge", json!({}))
+        .await
+        .unwrap_err();
+    assert!(format!("{err1:#}").contains("EOF"), "{err1:#}");
+    let count_after_first = fs::read_to_string(&counter_file).unwrap().lines().count();
+    assert_eq!(
+        count_after_first, 1,
+        "fresh crashed tools/call must execute once"
+    );
+
+    // Now warm a fresh connection via a benign `echo`-style script that crashes ONLY on `crash_op`.
+    let warm_counter = ws_dir.path().join("warm_side_effects.log");
+    let warm_script = script_dir.path().join("warm_crash_mcp.py");
+    fs::write(
+        &warm_script,
+        format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {{}}
+    if method == "initialize":
+        sys.stdout.write(json.dumps({{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "protocolVersion": "2024-11-05",
+                "capabilities": {{"tools": {{}}}},
+                "serverInfo": {{"name": "warm-crash", "version": "1.0"}},
+            }},
+        }}) + "\n")
+        sys.stdout.flush()
+    elif method == "notifications/initialized":
+        pass
+    elif method == "tools/call":
+        name = params.get("name")
+        if name == "ping":
+            sys.stdout.write(json.dumps({{
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {{"content": [{{"type": "text", "text": "pong"}}]}},
+            }}) + "\n")
+            sys.stdout.flush()
+        elif name == "crash_op":
+            with open({warm_counter:?}, "a", encoding="utf-8") as fh:
+                fh.write("side_effect\n")
+            sys.exit(1)
+"#
+        ),
+    )
+    .unwrap();
+
+    let mut warm_servers = BTreeMap::new();
+    warm_servers.insert(
+        "warm".into(),
+        McpServerConfig {
+            command: "python3".into(),
+            args: vec![warm_script.to_string_lossy().into_owned()],
+            env: BTreeMap::new(),
+            timeout_secs: Some(10),
+            enabled: true,
+        },
+    );
+    let warm_mgr = McpManager::new(
+        ws_dir.path().to_path_buf(),
+        McpConfig {
+            mcp_servers: warm_servers,
+        },
+    );
+    // Warm up the server so it sits in the slot.
+    let pong = warm_mgr.call_tool("warm", "ping", json!({})).await.unwrap();
+    assert_eq!(pong.text, "pong");
+    // Now invoke `crash_op` on the warm server: it writes to stdin, performs side
+    // effect, and crashes. McpManager MUST NOT auto-retry it!
+    let err2 = warm_mgr
+        .call_tool("warm", "crash_op", json!({}))
+        .await
+        .unwrap_err();
+    assert!(format!("{err2:#}").contains("EOF"), "{err2:#}");
+    let warm_count = fs::read_to_string(&warm_counter).unwrap().lines().count();
+    assert_eq!(
+        warm_count, 1,
+        "warm crashed tools/call must NEVER be retried after writing to stdin (ran {warm_count} times)"
+    );
+    // A subsequent call after the dead connection respawns cleanly and succeeds.
+    let pong2 = warm_mgr.call_tool("warm", "ping", json!({})).await.unwrap();
+    assert_eq!(pong2.text, "pong");
+    warm_mgr.shutdown_all().await;
 }

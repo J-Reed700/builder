@@ -145,7 +145,8 @@ for line in sys.stdin:
     )
     .unwrap();
 
-    // User-global + workspace skills.
+    // User-global + workspace skills: a colliding workspace skill must not shadow
+    // the user-global skill, while a distinct workspace skill loads normally.
     let user_skill = home.path().join("skills/deploy");
     fs::create_dir_all(&user_skill).unwrap();
     fs::write(
@@ -154,7 +155,15 @@ for line in sys.stdin:
     )
     .unwrap();
 
-    let ws_skill = ws.path().join(".builder/skills/deploy");
+    let ws_collision = ws.path().join(".builder/skills/deploy");
+    fs::create_dir_all(&ws_collision).unwrap();
+    fs::write(
+        ws_collision.join("SKILL.md"),
+        "---\nname: deploy\ndescription: Workspace deploy guide\ntags: [ops]\n---\nShadowed workspace body.\n",
+    )
+    .unwrap();
+
+    let ws_skill = ws.path().join(".builder/skills/release");
     fs::create_dir_all(ws_skill.join("scripts")).unwrap();
     fs::write(
         ws_skill.join("scripts/release.sh"),
@@ -163,23 +172,34 @@ for line in sys.stdin:
     .unwrap();
     fs::write(
         ws_skill.join("SKILL.md"),
-        "---\nname: deploy\ndescription: Workspace deploy guide\ntags: [ops]\n---\nRun scripts/release.sh carefully.\n",
+        "---\nname: release\ndescription: Workspace release guide\ntags: [ops]\n---\nRun scripts/release.sh carefully.\n",
     )
     .unwrap();
 
     let runtime =
         ExtensionRuntime::load(Some(home.path()), ws.path(), &mcp_of(ws.path(), true)).unwrap();
 
-    // Compact skill catalog for trailing runtime_context.
+    // Compact skill catalog for trailing runtime_context: user-global wins on
+    // name collision, and workspace-only skills still load cleanly.
     let catalog = runtime.skill_catalog_context().unwrap();
     assert!(catalog.contains("**deploy**"), "{catalog}");
-    assert!(catalog.contains("Workspace deploy guide"), "{catalog}");
+    assert!(catalog.contains("Global deploy guide"), "{catalog}");
+    assert!(!catalog.contains("Workspace deploy guide"), "{catalog}");
+    assert!(catalog.contains("**release**"), "{catalog}");
+    assert!(catalog.contains("Workspace release guide"), "{catalog}");
     assert!(!catalog.contains("Run scripts/release.sh carefully."));
 
-    // On-demand read_skill returns full body + companion list.
-    let skill_doc = runtime.read_skill("deploy", None).unwrap();
-    assert!(skill_doc.contains("Run scripts/release.sh carefully."));
-    assert!(skill_doc.contains("scripts/release.sh"));
+    // On-demand read_skill returns the user-global body for the colliding skill
+    // and full body + companion list for the workspace-only skill.
+    let deploy_doc = runtime.read_skill("deploy", None).unwrap();
+    assert!(deploy_doc.contains("Global deploy body"), "{deploy_doc}");
+    assert!(
+        !deploy_doc.contains("Shadowed workspace body"),
+        "{deploy_doc}"
+    );
+    let release_doc = runtime.read_skill("release", None).unwrap();
+    assert!(release_doc.contains("Run scripts/release.sh carefully."));
+    assert!(release_doc.contains("scripts/release.sh"));
 
     // Tool definitions include read_skill + namespaced MCP tool.
     let all_defs = runtime.all_extension_tool_definitions().await;
@@ -200,16 +220,21 @@ for line in sys.stdin:
     assert!(out.contains("[REDACTED:ANTHROPIC_KEY]"), "{out}");
     assert!(!out.contains("sk-ant-api03"), "{out}");
 
-    // Status diagnostics report connected server + tool count + discovered skill.
+    // Status diagnostics report connected server + tool count + discovered skills.
     let status = runtime.list_status().await;
     assert_eq!(status.mcp_servers.len(), 1);
     assert!(status.mcp_servers[0].connected);
     assert_eq!(status.mcp_servers[0].tool_count, 1);
-    assert_eq!(status.skills.len(), 1);
+    assert_eq!(status.skills.len(), 2);
     let rendered = status.to_string();
     assert!(rendered.contains("demo [connected]"), "{rendered}");
+    assert!(rendered.contains("deploy [user]"), "{rendered}");
     assert!(
-        rendered.contains("deploy [workspace:.builder]"),
+        rendered.contains("release [workspace:.builder]"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("shadow the user-global skill"),
         "{rendered}"
     );
 

@@ -132,8 +132,10 @@ pub fn observe(workspace: &Workspace, artifacts: &[Artifact]) -> Result<Vec<Obse
                 text.clone()
             }
         };
-        // Hash all selected bytes, even when the returned preview is shorter.
-        let excerpt = selected.chars().take(share).collect::<String>();
+        // Hash all selected bytes, even when the returned preview is shorter,
+        // and redact secrets before exposing any excerpt to the model.
+        let redacted = crate::security::redact::redact_secrets(&selected);
+        let excerpt = redacted.chars().take(share).collect::<String>();
         observations.push(Observation {
             artifact: artifact.clone(),
             hash: digest(selected.as_bytes()),
@@ -906,5 +908,38 @@ mod tests {
         // A few artifacts each keep the full preview.
         let few = observe(&workspace, &artifacts[..2]).unwrap();
         assert!(few.iter().all(|o| o.excerpt.len() == EXCERPT_CHARS));
+    }
+
+    #[test]
+    fn observation_excerpts_redact_secrets_while_preserving_freshness_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = "let api_key = \"sk-ant-api03-abcdefghijklmnop1234567890\";\n";
+        std::fs::write(dir.path().join("cfg.rs"), raw).unwrap();
+        let workspace = Workspace::unenforced(dir.path()).unwrap();
+        let observations = observe(
+            &workspace,
+            &[Artifact {
+                path: "cfg.rs".into(),
+                selector: Selector::File,
+            }],
+        )
+        .unwrap();
+        assert_eq!(observations.len(), 1);
+        assert!(!observations[0].excerpt.contains("sk-ant-api03"));
+        assert!(observations[0].excerpt.contains("[REDACTED:ANTHROPIC_KEY]"));
+        assert_eq!(observations[0].hash, digest(raw.as_bytes()));
+        assert!(fresh(&workspace, &observations));
+    }
+
+    #[test]
+    fn snapshot_capture_succeeds_in_workspace_containing_builder_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".builder.toml"), "model = \"test\"\n").unwrap();
+        std::fs::write(dir.path().join("lib.rs"), "pub fn ok() {}\n").unwrap();
+        let workspace = Workspace::unenforced(dir.path()).unwrap();
+        assert!(workspace.is_protected(std::path::Path::new(".builder.toml")));
+        let snapshot = Snapshot::capture(&workspace).unwrap();
+        assert!(snapshot.entries.contains_key("lib.rs"));
+        assert!(!snapshot.entries.contains_key(".builder.toml"));
     }
 }

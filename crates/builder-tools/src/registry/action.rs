@@ -515,7 +515,7 @@ impl Action {
                     Risk::Read
                 }
             }
-            Self::MemoryForget { .. } => Risk::Write,
+            Self::MemoryUpsert { .. } | Self::MemoryForget { .. } => Risk::Write,
             Self::Shell { .. }
             | Self::ShellBg { .. }
             | Self::ShellStop { .. }
