@@ -126,7 +126,7 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
         let stall_escalation = proposal
             .transition()
             .is_some_and(|transition| transition.reason == TransitionReason::StallEscalation);
-        if self.route(proposal).await? {
+        if Box::pin(self.route(proposal)).await? {
             // The round's guidance, tools and thresholds must describe the
             // profile that will answer it. Analyze again from the counters
             // the round began with; its events were already announced. A

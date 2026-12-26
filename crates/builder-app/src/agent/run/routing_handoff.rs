@@ -39,9 +39,12 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
                     transition.reason.label()
                 )));
             }
-            let applied = agent
-                .apply_transition_gated(transition, self.config.subagents.as_deref(), self.emit)
-                .await?;
+            let applied = Box::pin(agent.apply_transition_gated(
+                transition,
+                self.config.subagents.as_deref(),
+                self.emit,
+            ))
+            .await?;
             if !applied {
                 // Deferred while subagents run on this llama-gate endpoint: do not
                 // commit so the router re-proposes the switch once they finish.
@@ -63,7 +66,7 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
         if let Some(fit) = agent.context_fit().await {
             (self.emit)(AgentEvent::MemoryNotice(fit.notice()));
         }
-        self.setup = RunSetup::build(agent, self.include_phase_handoff).await;
+        self.setup = Box::pin(RunSetup::build(agent, self.include_phase_handoff)).await;
         *self.allowance = OutputAllowance::new(agent.profile.max_output_tokens);
         let window = agent.effective_context().await;
         crate::agent::request_notes::announce(
@@ -109,7 +112,7 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
                 });
                 if let Access::Routed { router, .. } = &self.access {
                     let proposal = router.propose_workflow_phase(phase, reason)?;
-                    self.route(proposal).await?;
+                    Box::pin(self.route(proposal)).await?;
                 }
                 self.store.append(
                     &self.access.agent().session,

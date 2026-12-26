@@ -502,3 +502,77 @@ async fn parallel_batch_enforces_tool_guard_violation_on_later_calls() {
         by_id("viol")
     );
 }
+
+#[test]
+fn execution_futures_stay_compact_on_the_stack() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::default();
+    let agent = Agent::new(
+        builder_provider::Endpoint::new(profile.clone()).unwrap(),
+        profile,
+        Workspace::unenforced(dir.path()).unwrap(),
+        "size-test".into(),
+        ApprovalMode::Trust,
+        None,
+    );
+    let mut store = Store::open(home.path()).unwrap();
+    let mut emit = |_: crate::agent::AgentEvent| {};
+    let mut approve = |_: &Approval<'_>| false;
+    let tc = call("c1", "read_file", json!({"path": "a.rs"}));
+    let entry = Admitted {
+        call: &tc,
+        action: Action::from_call(&tc),
+        detail: String::new(),
+        refusal: None,
+        asked: None,
+        feedback: None,
+    };
+
+    let sz_recover = std::mem::size_of_val(&agent.recover_tools(
+        &mut store,
+        &mut emit,
+        &mut approve,
+        ToolRunPolicy::default(),
+    ));
+    let sz_sef =
+        std::mem::size_of_val(&agent.execute_side_effect_free(&store, &[], &mut emit, None));
+    let sz_execute = std::mem::size_of_val(&agent.execute(
+        &mut store,
+        &entry,
+        &mut emit,
+        &mut approve,
+        ToolRunPolicy::default(),
+    ));
+    let sz_worktree = std::mem::size_of_val(&agent.execute_worktree_subagent(
+        &mut store,
+        &tc,
+        None,
+        super::subagent_dispatch::WorktreeDispatch {
+            description: "d",
+            prompt: "p",
+            isolation: Some("worktree"),
+            apply_patch: false,
+            model: None,
+            background: None,
+        },
+        &mut emit,
+    ));
+
+    assert!(
+        sz_recover <= 2048,
+        "Agent::recover_tools future grew to {sz_recover} bytes"
+    );
+    assert!(
+        sz_sef <= 8192,
+        "Agent::execute_side_effect_free future grew to {sz_sef} bytes"
+    );
+    assert!(
+        sz_execute <= 2048,
+        "Agent::execute future grew to {sz_execute} bytes"
+    );
+    assert!(
+        sz_worktree <= 8192,
+        "Agent::execute_worktree_subagent future grew to {sz_worktree} bytes"
+    );
+}

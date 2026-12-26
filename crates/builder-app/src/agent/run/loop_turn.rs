@@ -63,8 +63,8 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
             {
                 break;
             }
-            let handoff = self.recover_tools().await?;
-            if self.hand_off(handoff).await? == Next::Done {
+            let handoff = Box::pin(self.recover_tools()).await?;
+            if Box::pin(self.hand_off(handoff)).await? == Next::Done {
                 return Ok(());
             }
             let messages = self.store.messages(&self.access.agent().session)?;
@@ -74,7 +74,7 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
             }
             let history = self.store.history_messages(&self.access.agent().session)?;
             let outcomes = self.store.tool_outcomes(&self.access.agent().session)?;
-            let (facts, mut round_plan) = self.plan_round(&history, &outcomes).await?;
+            let (facts, mut round_plan) = Box::pin(self.plan_round(&history, &outcomes)).await?;
 
             let effective_context_tokens = self.access.agent().effective_context().await;
             self.allowance.fit_to(effective_context_tokens);
@@ -84,21 +84,20 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
 
             let remaining = self.access.agent().max_rounds.map(|cap| cap - round);
             self.ask_for_report(&mut round_plan, &history, &outcomes);
-            let prepared = self
-                .prepare_round_request(RoundRequestInputs {
-                    messages,
-                    history: &history,
-                    outcomes: &outcomes,
-                    facts: &facts,
-                    round_plan,
-                    remaining,
-                    effective_context_tokens,
-                })
-                .await?;
+            let prepared = Box::pin(self.prepare_round_request(RoundRequestInputs {
+                messages,
+                history: &history,
+                outcomes: &outcomes,
+                facts: &facts,
+                round_plan,
+                remaining,
+                effective_context_tokens,
+            }))
+            .await?;
             let raw = prepared.size;
             let sent_output = prepared.max_output_tokens;
             let attempt = self.store.begin_attempt(&self.access.agent().session)?;
-            let (result, reported) = self.complete(&prepared.messages, sent_output).await;
+            let (result, reported) = Box::pin(self.complete(&prepared.messages, sent_output)).await;
             let recorded = self.calibrate(raw, reported);
 
             match result {
@@ -133,20 +132,20 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
                     }
                 }
                 Err(error) => {
-                    self.retry(
+                    Box::pin(self.retry(
                         error,
                         attempt,
                         raw,
                         recorded,
                         effective_context_tokens,
                         sent_output,
-                    )
+                    ))
                     .await?;
                 }
             }
         }
         if self.config.budget_end == BudgetEnd::Report {
-            self.recover_tools().await?;
+            Box::pin(self.recover_tools()).await?;
             return Ok(());
         }
         bail!(
@@ -197,49 +196,45 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
             .filter(|wf| !wf.is_finished())
             .map(AutomatedPlanWorkflow::runtime_guidance);
         let guidance = combine_guidance(workflow_guidance, round_plan.guidance.take());
-        self.access
-            .agent()
-            .prepare_request(
-                self.store,
-                RequestContext {
-                    messages,
-                    history,
-                    outcomes,
-                    definitions: &self.setup.definitions,
-                    parallel_notice: self.setup.parallel_notice.as_ref(),
-                    remaining,
-                    phase: &facts.phase,
-                    guidance,
-                    continuation: round_plan.continuation.take(),
-                    todo_packet: round_plan.todo_packet.take(),
-                    completion_gate_notice: self.state.completion_gate_notice.take(),
-                    effective_context_tokens,
-                    plan_mode: self.config.mode.plan,
-                    reported_warnings: &mut self.reported_warnings,
-                },
-                self.allowance,
-                self.emit,
-            )
-            .await
+        Box::pin(self.access.agent().prepare_request(
+            self.store,
+            RequestContext {
+                messages,
+                history,
+                outcomes,
+                definitions: &self.setup.definitions,
+                parallel_notice: self.setup.parallel_notice.as_ref(),
+                remaining,
+                phase: &facts.phase,
+                guidance,
+                continuation: round_plan.continuation.take(),
+                todo_packet: round_plan.todo_packet.take(),
+                completion_gate_notice: self.state.completion_gate_notice.take(),
+                effective_context_tokens,
+                plan_mode: self.config.mode.plan,
+                reported_warnings: &mut self.reported_warnings,
+            },
+            self.allowance,
+            self.emit,
+        ))
+        .await
     }
 
     /// Settle the tool calls the journal left open; a workflow stage that one
     /// of them ended comes back as its handoff.
     async fn recover_tools(&mut self) -> Result<Option<WorkflowHandoffSignal>> {
-        self.access
-            .agent()
-            .recover_tools(
-                self.store,
-                self.emit,
-                self.approve,
-                ToolRunPolicy {
-                    plan_mode: self.config.mode.plan,
-                    implementation_handoff: self.access.implementation_handoff(),
-                    subagents: self.config.subagents.as_ref(),
-                    workflow: self.access.workflow(),
-                },
-            )
-            .await
+        Box::pin(self.access.agent().recover_tools(
+            self.store,
+            self.emit,
+            self.approve,
+            ToolRunPolicy {
+                plan_mode: self.config.mode.plan,
+                implementation_handoff: self.access.implementation_handoff(),
+                subagents: self.config.subagents.as_ref(),
+                workflow: self.access.workflow(),
+            },
+        ))
+        .await
     }
 
     /// Send the round's request and stream its response, with the prompt
@@ -391,7 +386,7 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
             return Err(error);
         };
         match router.propose_fallback(&error) {
-            Ok(Some(proposal)) => match self.route(proposal).await {
+            Ok(Some(proposal)) => match Box::pin(self.route(proposal)).await {
                 Ok(_) => Ok(()),
                 Err(switch) => Err(error.context(format!("The fallback failed too: {switch:#}"))),
             },

@@ -85,3 +85,224 @@ mod markup_tests {
         assert!(bounded.starts_with("builder-"));
     }
 }
+
+mod future_size_tests {
+    use super::super::{Access, BudgetEnd, LoopConfig, LoopState, Mode, RunSetup, Turn, run_loop};
+    use crate::agent::{
+        Agent, AgentEvent, Approval, ApprovalMode, RunOptions, allowance::OutputAllowance,
+        execution::ToolRunPolicy, instructions::ReportedWarnings,
+    };
+    use anyhow::Result;
+    use builder_config::Profile;
+    use builder_core::domain::{
+        protocol::{Function, Message, Role, ToolCall},
+        session::{JournalRepository, SessionRepository},
+    };
+    use builder_provider::{Endpoint, Event, Provider};
+    use builder_store::Store;
+    use builder_tools::Workspace;
+    use serde_json::Value;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct ToolThenAnswer {
+        calls: AtomicUsize,
+    }
+
+    impl Provider for ToolThenAnswer {
+        async fn complete(
+            &self,
+            _: &[Message],
+            _: &[Value],
+            _: &mut dyn FnMut(Event),
+        ) -> Result<Message> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                let mut msg = Message::text(Role::Assistant, "");
+                msg.tool_calls = vec![ToolCall {
+                    id: "call-1".into(),
+                    kind: "function".into(),
+                    function: Function {
+                        name: "read_file".into(),
+                        arguments: serde_json::json!({"path": "note.txt"}).to_string(),
+                    },
+                }];
+                Ok(msg)
+            } else {
+                Ok(Message::text(Role::Assistant, "done"))
+            }
+        }
+    }
+
+    #[test]
+    fn agent_run_futures_stay_compact_on_the_stack() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::default();
+        let mut agent = Agent::new(
+            Endpoint::new(profile.clone()).unwrap(),
+            profile,
+            Workspace::unenforced(dir.path()).unwrap(),
+            "size-test".into(),
+            ApprovalMode::Trust,
+            None,
+        );
+        let mut store = Store::open(home.path()).unwrap();
+        let mut emit = |_: AgentEvent| {};
+        let mut approve = |_: &Approval<'_>| false;
+        let mut allowance = OutputAllowance::new(1024);
+
+        let sz_run = std::mem::size_of_val(&agent.run(&mut store, &mut emit, &mut approve));
+        let sz_run_with_options = std::mem::size_of_val(&agent.run_with_options(
+            &mut store,
+            &mut emit,
+            &mut approve,
+            RunOptions::default(),
+        ));
+        let sz_run_until = std::mem::size_of_val(&agent.run_until(
+            &mut store,
+            &mut emit,
+            &mut approve,
+            BudgetEnd::Pause,
+            &mut allowance,
+        ));
+        let sz_run_loop = std::mem::size_of_val(&run_loop(
+            Access::Fixed(&agent),
+            &mut store,
+            &mut emit,
+            &mut approve,
+            &mut allowance,
+            LoopConfig {
+                budget_end: BudgetEnd::Pause,
+                mode: Mode::default(),
+                subagents: None,
+            },
+        ));
+        let sz_recover_tools = std::mem::size_of_val(&agent.recover_tools(
+            &mut store,
+            &mut emit,
+            &mut approve,
+            ToolRunPolicy::default(),
+        ));
+        let empty_outcomes = std::collections::HashMap::new();
+        fn make_turn<'t, 'a>(
+            agent: &'a Agent<Endpoint>,
+            store: &'t mut Store,
+            emit: &'t mut dyn FnMut(AgentEvent),
+            approve: &'t mut dyn FnMut(&Approval<'_>) -> bool,
+            allowance: &'t mut OutputAllowance,
+        ) -> Turn<'t, 'a, Endpoint, Store> {
+            Turn {
+                access: Access::Fixed(agent),
+                store,
+                emit,
+                approve,
+                allowance,
+                config: LoopConfig {
+                    budget_end: BudgetEnd::Pause,
+                    mode: Mode::default(),
+                    subagents: None,
+                },
+                include_phase_handoff: false,
+                setup: RunSetup {
+                    runtime: builder_config::SessionRuntimeConfig::from_profile(&agent.profile),
+                    definitions: Vec::new(),
+                    parallel_notice: None,
+                },
+                state: LoopState::default(),
+                reported_warnings: ReportedWarnings::default(),
+            }
+        }
+        let sz_turn_run = std::mem::size_of_val(
+            &make_turn(&agent, &mut store, &mut emit, &mut approve, &mut allowance).run(),
+        );
+        let mut turn = make_turn(&agent, &mut store, &mut emit, &mut approve, &mut allowance);
+        let sz_plan_round = std::mem::size_of_val(&turn.plan_round(&[], &empty_outcomes));
+        let sz_hand_off = std::mem::size_of_val(&turn.hand_off(None));
+
+        assert!(sz_run <= 1024, "Agent::run future grew to {sz_run} bytes");
+        assert!(
+            sz_run_with_options <= 1024,
+            "Agent::run_with_options future grew to {sz_run_with_options} bytes"
+        );
+        assert!(
+            sz_run_until <= 1024,
+            "Agent::run_until future grew to {sz_run_until} bytes"
+        );
+        assert!(
+            sz_run_loop <= 8192,
+            "run_loop future grew to {sz_run_loop} bytes"
+        );
+        assert!(
+            sz_turn_run <= 12288,
+            "Turn::run future grew to {sz_turn_run} bytes"
+        );
+        assert!(
+            sz_plan_round <= 8192,
+            "Turn::plan_round future grew to {sz_plan_round} bytes"
+        );
+        assert!(
+            sz_hand_off <= 2048,
+            "Turn::hand_off future grew to {sz_hand_off} bytes"
+        );
+        assert!(
+            sz_recover_tools <= 2048,
+            "Agent::recover_tools future grew to {sz_recover_tools} bytes"
+        );
+    }
+
+    #[test]
+    fn agent_run_with_options_completes_on_a_one_mib_worker_stack() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("note.txt"), "hello from tight stack\n").unwrap();
+        let root = dir.path().to_path_buf();
+        let home_path = home.path().to_path_buf();
+
+        let handle = std::thread::Builder::new()
+            .name("tight-stack-agent".into())
+            .stack_size(1024 * 1024)
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime.block_on(async move {
+                    let profile = Profile::default();
+                    let mut store = Store::open(&home_path).unwrap();
+                    let session = store
+                        .create("tight-stack", "local", &root, "system")
+                        .unwrap();
+                    store
+                        .append(&session, &Message::text(Role::User, "read note.txt"))
+                        .unwrap();
+                    let mut agent = Agent::new(
+                        ToolThenAnswer {
+                            calls: AtomicUsize::new(0),
+                        },
+                        profile,
+                        Workspace::unenforced(&root).unwrap(),
+                        session.clone(),
+                        ApprovalMode::Trust,
+                        None,
+                    );
+                    let mut emit = |_: AgentEvent| {};
+                    let mut approve = |_: &Approval<'_>| true;
+                    agent
+                        .run_with_options(
+                            &mut store,
+                            &mut emit,
+                            &mut approve,
+                            RunOptions::default(),
+                        )
+                        .await
+                        .unwrap();
+                    let messages = store.messages(&session).unwrap();
+                    assert_eq!(
+                        messages.last().and_then(|m| m.content.as_deref()),
+                        Some("done")
+                    );
+                });
+            })
+            .unwrap();
+        handle.join().unwrap();
+    }
+}

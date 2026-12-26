@@ -59,8 +59,15 @@ impl<P: Provider> Agent<P> {
             );
         }
 
-        self.execute_unresolved_batches(store, &messages, &unresolved, emit, approve, policy)
-            .await
+        Box::pin(self.execute_unresolved_batches(
+            store,
+            &messages,
+            &unresolved,
+            emit,
+            approve,
+            policy,
+        ))
+        .await
     }
 
     /// Close any interrupted side-effect-free tool calls on the newest
@@ -202,9 +209,13 @@ impl<P: Provider> Agent<P> {
                 .first()
                 .is_some_and(|entry| self.side_effect_free(&entry.action))
             {
-                let mut results = self
-                    .execute_side_effect_free(store, &admitted, emit, policy.subagents)
-                    .await;
+                let mut results = Box::pin(self.execute_side_effect_free(
+                    store,
+                    &admitted,
+                    emit,
+                    policy.subagents,
+                ))
+                .await;
                 read_deduper.apply_to_batch(
                     store,
                     &self.session,
@@ -217,7 +228,7 @@ impl<P: Provider> Agent<P> {
                 let mut results = Vec::with_capacity(admitted.len());
                 for entry in &admitted {
                     let (text, outcome, signal) =
-                        self.execute(store, entry, emit, approve, policy).await;
+                        Box::pin(self.execute(store, entry, emit, approve, policy)).await;
                     if signal.is_some() {
                         handoff_signal = signal;
                     }

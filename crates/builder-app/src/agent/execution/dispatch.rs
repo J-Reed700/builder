@@ -76,7 +76,9 @@ impl<P: Provider> Agent<P> {
         };
         let slots = tokio::sync::Semaphore::new(subagent_slots(&self.profile, capacity));
         let runs = admitted.iter().map(|entry| {
-            self.execute_one_side_effect_free(store, entry, &emit, subagents, capacity, &slots)
+            Box::pin(
+                self.execute_one_side_effect_free(store, entry, &emit, subagents, capacity, &slots),
+            )
         });
         futures_util::future::join_all(runs).await
     }
@@ -102,22 +104,21 @@ impl<P: Provider> Agent<P> {
         }) = &entry.action
             && let Some(manager) = subagents
         {
-            match self
-                .dispatch_managed_subagent(
-                    store,
-                    manager,
-                    ManagedSubagentCall {
-                        call: entry.call,
-                        description,
-                        prompt,
-                        isolation: SubagentIsolation::ReadOnly,
-                        apply_patch: false,
-                        model: model.as_deref(),
-                        background: *background,
-                        capacity,
-                    },
-                )
-                .await
+            match Box::pin(self.dispatch_managed_subagent(
+                store,
+                manager,
+                ManagedSubagentCall {
+                    call: entry.call,
+                    description,
+                    prompt,
+                    isolation: SubagentIsolation::ReadOnly,
+                    apply_patch: false,
+                    model: model.as_deref(),
+                    background: *background,
+                    capacity,
+                },
+            ))
+            .await
             {
                 Ok(Some(res)) => return res,
                 Ok(None) => {}
@@ -132,14 +133,14 @@ impl<P: Provider> Agent<P> {
                 ..
             }) => match slots.acquire().await {
                 Ok(_slot) => {
-                    self.delegate(
+                    Box::pin(self.delegate(
                         store,
                         entry.call,
                         description,
                         prompt,
                         model.as_deref(),
                         emit,
-                    )
+                    ))
                     .await
                 }
                 Err(error) => Err(error.into()),
@@ -150,7 +151,7 @@ impl<P: Provider> Agent<P> {
             }
             Ok(Action::CodeSearch { query, limit }) => match store.reopen() {
                 Ok(mut reopened) => {
-                    crate::code_index::search(
+                    Box::pin(crate::code_index::search(
                         &mut reopened,
                         &self.session,
                         &self.workspace,
@@ -158,7 +159,7 @@ impl<P: Provider> Agent<P> {
                         &self.profile.pipeline,
                         query,
                         *limit,
-                    )
+                    ))
                     .await
                 }
                 Err(error) => Err(error),
@@ -166,15 +167,14 @@ impl<P: Provider> Agent<P> {
             Ok(action @ (Action::MemorySearch { .. } | Action::MemoryGet { .. })) => {
                 match (&self.memory, store.reopen()) {
                     (Some(memory), Ok(mut reopened)) => {
-                        memory
-                            .execute_with_settings(
-                                &mut reopened,
-                                &self.session,
-                                &self.workspace,
-                                action,
-                                Some(&self.profile.pipeline),
-                            )
-                            .await
+                        Box::pin(memory.execute_with_settings(
+                            &mut reopened,
+                            &self.session,
+                            &self.workspace,
+                            action,
+                            Some(&self.profile.pipeline),
+                        ))
+                        .await
                     }
                     (None, _) => Err(anyhow::anyhow!("Memory is disabled")),
                     (_, Err(error)) => Err(error),
@@ -191,15 +191,16 @@ impl<P: Provider> Agent<P> {
                         "Memory is disabled; procedural learning/recall is unavailable"
                     ))
                 } else {
-                    crate::research::execute_with_settings(
+                    let context_tokens = self.effective_context().await;
+                    Box::pin(crate::research::execute_with_settings(
                         &self.provider,
                         store,
                         &self.session,
                         &self.workspace,
                         request,
-                        self.effective_context().await,
+                        context_tokens,
                         &self.profile.pipeline,
-                    )
+                    ))
                     .await
                 }
             }
@@ -256,19 +257,18 @@ impl<P: Provider> Agent<P> {
             self.workspace.set_protected_backups(referenced);
         }
 
-        let dispatched = self
-            .dispatch_action(
-                store,
-                ActionDispatch {
-                    call: entry.call,
-                    action,
-                    user_approval,
-                    policy,
-                },
-                &mut mutations,
-                emit,
-            )
-            .await;
+        let dispatched = Box::pin(self.dispatch_action(
+            store,
+            ActionDispatch {
+                call: entry.call,
+                action,
+                user_approval,
+                policy,
+            },
+            &mut mutations,
+            emit,
+        ))
+        .await;
 
         // Record undo checkpoints before reporting, on success and failure
         // alike: a tool that errors after writing still changed the file.
@@ -327,9 +327,9 @@ impl<P: Provider> Agent<P> {
         let mut worktree_outcome = ToolOutcome::Succeeded;
         let mut handoff_signal: Option<WorkflowHandoffSignal> = None;
         let execution = match action {
-            Action::Research { request } => self.execute_research(store, request).await,
+            Action::Research { request } => Box::pin(self.execute_research(store, request)).await,
             Action::CodeSearch { query, limit } => {
-                crate::code_index::search(
+                Box::pin(crate::code_index::search(
                     store,
                     &self.session,
                     &self.workspace,
@@ -337,7 +337,7 @@ impl<P: Provider> Agent<P> {
                     &self.profile.pipeline,
                     query,
                     *limit,
-                )
+                ))
                 .await
             }
             Action::ReviewReport {
@@ -345,14 +345,14 @@ impl<P: Provider> Agent<P> {
                 items,
                 findings,
             } => {
-                self.execute_review_report(
+                Box::pin(self.execute_review_report(
                     store,
                     crate::review::report::Report {
                         summary,
                         items,
                         findings,
                     },
-                )
+                ))
                 .await
             }
             Action::TodoWrite { .. } if !self.profile.pipeline.todos => Err(anyhow::anyhow!(
@@ -366,22 +366,21 @@ impl<P: Provider> Agent<P> {
                 model,
                 background,
             } => {
-                match self
-                    .execute_worktree_subagent(
-                        store,
-                        call,
-                        policy.subagents,
-                        WorktreeDispatch {
-                            description,
-                            prompt,
-                            isolation: isolation.as_deref(),
-                            apply_patch: *apply_patch,
-                            model: model.as_deref(),
-                            background: *background,
-                        },
-                        emit,
-                    )
-                    .await
+                match Box::pin(self.execute_worktree_subagent(
+                    store,
+                    call,
+                    policy.subagents,
+                    WorktreeDispatch {
+                        description,
+                        prompt,
+                        isolation: isolation.as_deref(),
+                        apply_patch: *apply_patch,
+                        model: model.as_deref(),
+                        background: *background,
+                    },
+                    emit,
+                ))
+                .await
                 {
                     Ok((report, outcome)) => {
                         worktree_outcome = outcome;
@@ -392,15 +391,14 @@ impl<P: Provider> Agent<P> {
             }
             action if crate::memory::is_memory(action) => match &self.memory {
                 Some(memory) => {
-                    memory
-                        .execute_with_settings(
-                            store,
-                            &self.session,
-                            &self.workspace,
-                            action,
-                            Some(&self.profile.pipeline),
-                        )
-                        .await
+                    Box::pin(memory.execute_with_settings(
+                        store,
+                        &self.session,
+                        &self.workspace,
+                        action,
+                        Some(&self.profile.pipeline),
+                    ))
+                    .await
                 }
                 None => Err(anyhow::anyhow!("Memory is disabled")),
             },
@@ -412,7 +410,7 @@ impl<P: Provider> Agent<P> {
                     command: command.clone(),
                     timeout_secs: self.profile.pipeline.command_timeout(*timeout_secs),
                 };
-                self.run_allowed(&shell, user_approval, mutations).await
+                Box::pin(self.run_allowed(&shell, user_approval, mutations)).await
             }
             Action::ReadSkill { name, file } => self.read_skill(name, file.as_deref()),
             Action::PhaseHandoff { outcome, summary } => match policy.workflow {
@@ -434,10 +432,12 @@ impl<P: Provider> Agent<P> {
                 )),
             },
             Action::McpTool { name, arguments } => match &self.extensions {
-                Some(extensions) => extensions.dispatch_mcp_tool(name, arguments.clone()).await,
+                Some(extensions) => {
+                    Box::pin(extensions.dispatch_mcp_tool(name, arguments.clone())).await
+                }
                 None => Err(anyhow::anyhow!("No MCP servers are configured")),
             },
-            action => self.run_allowed(action, user_approval, mutations).await,
+            action => Box::pin(self.run_allowed(action, user_approval, mutations)).await,
         };
         DispatchResult {
             execution,
@@ -525,15 +525,16 @@ impl<P: Provider> Agent<P> {
             bail!("Memory is disabled; procedural learning/recall is unavailable");
         }
         let metered = usage::Metered::new(&self.provider);
-        let result = crate::research::execute_with_settings(
+        let context_tokens = self.effective_context().await;
+        let result = Box::pin(crate::research::execute_with_settings(
             &metered,
             store,
             &self.session,
             &self.workspace,
             request,
-            self.effective_context().await,
+            context_tokens,
             &self.profile.pipeline,
-        )
+        ))
         .await;
         // Recorded even when the analysis was then rejected.
         self.finish_metered(store, metered, result)
@@ -551,17 +552,18 @@ impl<P: Provider> Agent<P> {
         let result = async {
             let history = store.history_messages(&self.session)?;
             let outcomes = store.tool_outcomes(&self.session)?;
-            let accepted = crate::review::report::submit_detailed(
+            let context_tokens = self.effective_context().await;
+            let accepted = Box::pin(crate::review::report::submit_detailed(
                 &metered,
                 crate::review::report::Room {
-                    context_tokens: self.effective_context().await,
+                    context_tokens,
                     settings: &self.profile.pipeline,
                 },
                 brief,
                 &history,
                 &outcomes,
                 report,
-            )
+            ))
             .await?;
             let rendered = accepted.rendered.clone();
             *self

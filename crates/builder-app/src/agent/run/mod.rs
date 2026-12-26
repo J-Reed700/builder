@@ -168,8 +168,7 @@ impl<P: Provider> Agent<P> {
         approve: &mut dyn FnMut(&Approval<'_>) -> bool,
     ) -> Result<()> {
         let mut allowance = OutputAllowance::new(self.profile.max_output_tokens);
-        self.run_until(store, emit, approve, BudgetEnd::Pause, &mut allowance)
-            .await
+        Box::pin(self.run_until(store, emit, approve, BudgetEnd::Pause, &mut allowance)).await
     }
 
     /// Run with swap-minimizing [`MacroPhaseRouter`] orchestration. Plan mode
@@ -197,7 +196,7 @@ impl<P: Provider> Agent<P> {
             }
             None => (Access::Fixed(self), Mode::default()),
         };
-        run_loop(
+        Box::pin(run_loop(
             access,
             store,
             emit,
@@ -208,7 +207,7 @@ impl<P: Provider> Agent<P> {
                 mode,
                 subagents: options.subagents,
             },
-        )
+        ))
         .await
     }
 
@@ -220,7 +219,7 @@ impl<P: Provider> Agent<P> {
         budget_end: BudgetEnd,
         allowance: &mut OutputAllowance,
     ) -> Result<()> {
-        run_loop(
+        Box::pin(run_loop(
             Access::Fixed(self),
             store,
             emit,
@@ -231,7 +230,7 @@ impl<P: Provider> Agent<P> {
                 mode: Mode::default(),
                 subagents: None,
             },
-        )
+        ))
         .await
     }
 }
@@ -251,7 +250,7 @@ async fn run_loop<P: Provider, S: Repositories>(
         memory.reset_network();
     }
     let include_phase_handoff = access.workflow().is_some();
-    let setup = RunSetup::build(access.agent(), include_phase_handoff).await;
+    let setup = Box::pin(RunSetup::build(access.agent(), include_phase_handoff)).await;
     let window = access.agent().effective_context().await;
     super::request_notes::announce(
         &access.agent().notes_shown,
@@ -259,18 +258,20 @@ async fn run_loop<P: Provider, S: Repositories>(
         window,
         emit,
     );
-    Turn {
-        access,
-        store,
-        emit,
-        approve,
-        allowance,
-        config,
-        include_phase_handoff,
-        setup,
-        state: LoopState::default(),
-        reported_warnings: ReportedWarnings::default(),
-    }
-    .run()
+    Box::pin(
+        Turn {
+            access,
+            store,
+            emit,
+            approve,
+            allowance,
+            config,
+            include_phase_handoff,
+            setup,
+            state: LoopState::default(),
+            reported_warnings: ReportedWarnings::default(),
+        }
+        .run(),
+    )
     .await
 }

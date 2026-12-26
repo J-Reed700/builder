@@ -168,40 +168,38 @@ impl<P: Provider> Agent<P> {
         }
         if let Some(manager) = subagents {
             let capacity = self.provider.parallel_capacity().await;
-            if let Some(managed) = self
-                .dispatch_managed_subagent(
-                    store,
-                    manager,
-                    ManagedSubagentCall {
-                        call,
-                        description: req.description,
-                        prompt: req.prompt,
-                        isolation: SubagentIsolation::Worktree,
-                        apply_patch: req.apply_patch,
-                        model: req.model,
-                        background: req.background,
-                        capacity,
-                    },
-                )
-                .await?
+            if let Some(managed) = Box::pin(self.dispatch_managed_subagent(
+                store,
+                manager,
+                ManagedSubagentCall {
+                    call,
+                    description: req.description,
+                    prompt: req.prompt,
+                    isolation: SubagentIsolation::Worktree,
+                    apply_patch: req.apply_patch,
+                    model: req.model,
+                    background: req.background,
+                    capacity,
+                },
+            ))
+            .await?
             {
                 return Ok(managed);
             }
         }
         let emit_cell = std::cell::RefCell::new(emit);
-        let outcome = self
-            .delegate_worktree(
-                store,
-                call,
-                WorktreeSubagentRequest {
-                    description: req.description,
-                    prompt: req.prompt,
-                    apply_patch: req.apply_patch,
-                    model: req.model,
-                },
-                &emit_cell,
-            )
-            .await?;
+        let outcome = Box::pin(self.delegate_worktree(
+            store,
+            call,
+            WorktreeSubagentRequest {
+                description: req.description,
+                prompt: req.prompt,
+                apply_patch: req.apply_patch,
+                model: req.model,
+            },
+            &emit_cell,
+        ))
+        .await?;
         Ok((outcome.report, outcome.outcome))
     }
 }
