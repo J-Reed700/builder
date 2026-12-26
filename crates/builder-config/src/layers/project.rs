@@ -52,6 +52,20 @@ pub struct ProjectRouting {
     pub small: Option<RoleTarget>,
 }
 
+impl ProjectRouting {
+    /// Configured routing role targets in [`crate::ROUTING_ROLES`] order.
+    pub fn targets(&self) -> impl Iterator<Item = (&'static str, &RoleTarget)> {
+        [
+            ("planner", &self.planner),
+            ("implementer", &self.implementer),
+            ("reviewer", &self.reviewer),
+            ("small", &self.small),
+        ]
+        .into_iter()
+        .filter_map(|(role, target)| target.as_ref().map(|target| (role, target)))
+    }
+}
+
 /// `[permissions]` in a project file. Adding to `deny_*` and `ask_*` only
 /// narrows what runs unattended. An `allow_*` list keeps only the entries the
 /// user's own list also holds, so it can shrink the user's allow-list and
