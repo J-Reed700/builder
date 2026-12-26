@@ -585,7 +585,13 @@ pub(super) const DESCRIPTOR: Descriptor = Descriptor {
 fn describe_effort(model: &str, effort: ReasoningEffort, max_output_tokens: usize) -> String {
     match effort::gemini(model, effort, max_output_tokens) {
         None => format!("no effect: {model} has no thinking control"),
+        Some(effort::Thinking::Budget(0)) if effort != ReasoningEffort::None => format!(
+            "thinkingBudget=0: thinking off, since maxOutputTokens ({max_output_tokens}) leaves no room for it"
+        ),
         Some(effort::Thinking::Budget(0)) => "thinkingBudget=0: thinking off".into(),
+        Some(effort::Thinking::Budget(budget)) if budget + 1024 > max_output_tokens => format!(
+            "thinkingBudget={budget}, the least {model} allows, though maxOutputTokens ({max_output_tokens}) leaves little room beside it"
+        ),
         Some(effort::Thinking::Budget(budget)) => format!(
             "thinkingBudget={budget}, clamped to the model's range and kept 1024 below maxOutputTokens ({max_output_tokens})"
         ),

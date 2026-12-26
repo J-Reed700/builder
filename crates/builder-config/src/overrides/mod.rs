@@ -146,12 +146,12 @@ impl ProfilePatch {
             (spec.merge)(self, other);
         }
         for kind in Header::ALL {
-            self.headers_mut(kind).extend(
-                other
-                    .headers_of(kind)
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone())),
-            );
+            for (k, v) in other.headers_of(kind) {
+                if matches!(v, FieldPatch::Set(_)) {
+                    self.headers_mut(kind.other()).remove(k);
+                }
+                self.headers_mut(kind).insert(k.clone(), v.clone());
+            }
         }
         self.extra_body
             .extend(other.extra_body.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -493,7 +493,7 @@ impl ProfileOverrides {
         for patch in [&self.project, &self.patch, &self.cli] {
             patch.apply_onto(&mut profile)?;
         }
-        profile.validate()?;
+        profile.validate_effective()?;
         Ok(profile)
     }
 
@@ -1810,5 +1810,121 @@ mod tests {
             .map(|(key, action)| describe_override(&key, &action))
             .collect();
         assert_eq!(listed, ["headers.authorization=<env:BUILDER_TEST_TOKEN>"]);
+    }
+
+    #[test]
+    fn apply_to_ignores_unrelated_sibling_models_while_profile_validate_stays_strict() {
+        let mut base = sample_profile();
+        base.context_tokens = Some(128_000);
+        base.max_output_tokens = 4_096;
+        base.models.insert(
+            "small-model".into(),
+            crate::ModelSettings {
+                context_tokens: Some(8_192),
+                ..Default::default()
+            },
+        );
+        base.models.insert(
+            "large-model".into(),
+            crate::ModelSettings {
+                context_tokens: Some(128_000),
+                ..Default::default()
+            },
+        );
+        base.validate().unwrap();
+
+        let mut overrides = ProfileOverrides::default();
+        overrides
+            .apply_assignments(&["model=large-model".into(), "max_output_tokens=16384".into()])
+            .unwrap();
+        let effective = overrides.apply_to(&base).unwrap();
+        assert_eq!(effective.model, "large-model");
+        assert_eq!(effective.max_output_tokens, 16_384);
+        // Stored profile validation remains strict when writing config.toml.
+        assert!(overrides.apply_to_stored(&base).is_err());
+    }
+
+    #[test]
+    fn patch_merge_from_preserves_header_and_env_header_mutual_exclusion() {
+        let mut first = ProfileOverrides::default();
+        first.parse_and_apply("headers.X-Org=literal").unwrap();
+        let mut second = ProfileOverrides::default();
+        second.parse_and_apply("env_headers.X-Org=ORG_VAR").unwrap();
+
+        first.merge_from(&second);
+        assert!(first.patch().headers.is_empty());
+        assert_eq!(
+            first.patch().env_headers.get("x-org"),
+            Some(&FieldPatch::Set("ORG_VAR".into()))
+        );
+        let applied = first.apply_to(&sample_profile()).unwrap();
+        assert!(!applied.headers.contains_key("x-org"));
+        assert_eq!(
+            applied.env_headers.get("x-org").map(String::as_str),
+            Some("ORG_VAR")
+        );
+
+        let mut third = ProfileOverrides::default();
+        third.parse_and_apply("headers.X-Org=override").unwrap();
+        first.merge_from(&third);
+        assert!(first.patch().env_headers.is_empty());
+        assert_eq!(
+            first.patch().headers.get("x-org"),
+            Some(&FieldPatch::Set("override".into()))
+        );
+    }
+
+    #[test]
+    fn routing_max_review_cycles_and_pipeline_subkeys_and_extra_body_unset_invariants() {
+        let mut overrides = ProfileOverrides::default();
+        assert!(
+            overrides
+                .parse_and_apply("routing.max_review_cycles=0")
+                .is_err()
+        );
+        assert!(
+            overrides
+                .parse_and_apply("routing.max_review_cycles=11")
+                .is_err()
+        );
+        overrides
+            .parse_and_apply("routing.max_review_cycles=5")
+            .unwrap();
+
+        // Unknown pipeline subkeys are rejected by canonicalize_key.
+        assert!(!ProfileOverrides::is_remotely_settable(
+            "pipeline.not_a_real_key"
+        ));
+        assert!(ProfileOverrides::is_endpoint_bound(
+            "pipeline.not_a_real_key"
+        ));
+        assert!(ProfileOverrides::is_remotely_settable("pipeline.enabled"));
+        assert!(!ProfileOverrides::is_endpoint_bound("pipeline.enabled"));
+
+        // Keys valid for OpenAI Chat Completions (like `store`, reserved only on Responses)
+        // can be described and unset on an OpenAI profile.
+        let mut openai = sample_profile();
+        openai.api = Api::OpenAi;
+        openai
+            .extra_body
+            .insert("store".into(), serde_json::json!(false));
+        assert_eq!(
+            describe_profile_setting(&openai, "extra_body.store").as_deref(),
+            Some("false")
+        );
+        assert_eq!(
+            describe_profile_setting(&openai, "extra_body.messages"),
+            None
+        );
+
+        let mut unset_ov = ProfileOverrides::default();
+        unset_ov.parse_and_apply("extra_body.store=unset").unwrap();
+        let after = unset_ov.apply_to(&openai).unwrap();
+        assert!(!after.extra_body.contains_key("store"));
+
+        let mut unset_ov2 = ProfileOverrides::default();
+        unset_ov2.unset_field("extra_body.store").unwrap();
+        let after2 = unset_ov2.apply_to(&openai).unwrap();
+        assert!(!after2.extra_body.contains_key("store"));
     }
 }

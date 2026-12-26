@@ -1076,11 +1076,11 @@ async fn config_commands_add_select_show_and_update_profiles() {
             "--activate",
         ])
         .await);
-    assert!(text.contains("Imported profile: private/qwen"), "{text}");
-    assert!(text.contains("Default profile: private/qwen"), "{text}");
+    assert!(text.contains("Imported profile: private-qwen"), "{text}");
+    assert!(text.contains("Default profile: private-qwen"), "{text}");
     let config = Config::load(home.path()).unwrap();
-    assert_eq!(config.default_profile, "private/qwen");
-    assert_eq!(config.profiles["private/qwen"].model, "Qwen3.8.gguf");
+    assert_eq!(config.default_profile, "private-qwen");
+    assert_eq!(config.profiles["private-qwen"].model, "Qwen3.8.gguf");
     assert!(
         cli.run(&[
             "config",

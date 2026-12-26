@@ -5,7 +5,7 @@
 //! [`Config::check_references`] is the gate where an agent starts and follows
 //! only what that run reads; [`Config::validate_all`] audits the whole file for
 //! `builder config validate`. Both walk the same references.
-use super::{Config, EmbeddingBackend, Profile, RoleTarget, Secret};
+use super::{Config, EmbeddingBackend, Profile, RoleTarget};
 use serde::{Deserialize, Serialize};
 
 /// A setting that names a profile, and the name it gives.
@@ -206,17 +206,24 @@ impl Config {
             let secrets = profile
                 .api_key
                 .iter()
-                .map(|secret| ("api_key".to_owned(), secret))
+                .flat_map(|secret| {
+                    secret
+                        .env_vars()
+                        .into_iter()
+                        .map(|var| ("api_key".to_owned(), var))
+                })
+                .chain(profile.headers.iter().flat_map(|(header, secret)| {
+                    secret
+                        .env_vars()
+                        .into_iter()
+                        .map(move |var| (format!("headers.{header}"), var))
+                }))
                 .chain(
                     profile
-                        .headers
+                        .env_headers
                         .iter()
-                        .map(|(header, secret)| (format!("headers.{header}"), secret)),
-                )
-                .filter_map(|(what, secret)| match secret {
-                    Secret::Environment { env } => Some((what, env.as_str())),
-                    Secret::Literal(_) => None,
-                });
+                        .map(|(header, var)| (format!("env_headers.{header}"), var.as_str())),
+                );
             let key_env = profile
                 .api_key_env
                 .as_deref()

@@ -90,7 +90,7 @@ impl RoleTarget {
             profile = profile.effective_for_model(model);
         }
         profile
-            .validate()
+            .validate_effective()
             .with_context(|| format!("Target '{self}'"))?;
         ensure!(
             profile.supports_chat(),

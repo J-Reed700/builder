@@ -593,6 +593,12 @@ pub(super) fn parse(
     value: &Value,
     emit: &mut dyn FnMut(Event),
 ) -> std::result::Result<Reply, Failure> {
+    if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
+        return Err(in_stream_error("Claude", error));
+    }
+    if value.get("type").and_then(Value::as_str) == Some("error") {
+        return Err(in_stream_error("Claude", value));
+    }
     let mut message = Message::text(Role::Assistant, "");
     let mut calls = BTreeMap::new();
     let mut blocks = BTreeMap::new();
@@ -1847,5 +1853,30 @@ mod tests {
             );
             assert!(headers.get("x-api-key").is_none() && headers.get(AUTHORIZATION).is_none());
         }
+    }
+
+    #[test]
+    fn parse_detects_in_body_error_objects() {
+        let overloaded = parse(
+            &json!({
+                "type": "error",
+                "error": {"type": "overloaded_error", "message": "Try again"}
+            }),
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(overloaded.retry, "{overloaded:?}");
+        assert!(overloaded.reason.contains("overloaded_error"));
+
+        let invalid = parse(
+            &json!({
+                "type": "error",
+                "error": {"type": "invalid_request_error", "message": "bad input"}
+            }),
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(!invalid.retry, "{invalid:?}");
+        assert!(invalid.reason.contains("bad input"));
     }
 }

@@ -168,7 +168,15 @@ fn opencode_custom_provider_jsonc_maps_auth_limits_and_selected_model() {
     }"#;
     let imported = import::parse(source, Format::OpenCode).unwrap();
     assert!(imported.warnings.is_empty());
-    let p = &imported.config.profiles["private/qwen"];
+    let p = &imported.config.profiles["private-qwen"];
+    assert_eq!(imported.config.default_profile, "private-qwen");
+    assert!(
+        imported
+            .config
+            .profiles
+            .keys()
+            .all(|name| !name.contains('/'))
+    );
     assert_eq!(p.model, "Qwen3.8.gguf");
     assert_eq!(p.max_attempts, 5);
     assert!(matches!(&p.api_key, Some(Secret::Environment { env }) if env == "PRIVATE_MODEL_KEY"));
@@ -232,7 +240,7 @@ fn oversized_save_keeps_the_previous_readable_config() {
 fn opencode_provider_sampling_and_basic_auth_import_together() {
     let source = r#"{"model":"remote/qwen","provider":{"remote":{"npm":"@ai-sdk/openai-compatible","options":{"baseURL":"https://example.test/v1","headers":{"Authorization":"Basic fixture"},"temperature":0.6,"topP":0.85,"topK":20},"models":{"qwen":{"limit":{"context":32768,"output":4096}}}}}}"#;
     let imported = import::parse(source, Format::OpenCode).unwrap();
-    let profile = &imported.config.profiles["remote/qwen"];
+    let profile = &imported.config.profiles["remote-qwen"];
     assert_eq!(profile.completion.temperature, Some(0.6));
     assert_eq!(profile.completion.top_p, Some(0.85));
     assert_eq!(profile.completion.top_k, Some(20));
@@ -496,6 +504,33 @@ fn local_endpoints_are_classified_by_one_function_for_urls_profiles_and_presets(
             preset.to_profile().is_local(),
             "{}",
             preset.id
+        );
+    }
+}
+
+#[test]
+fn validate_all_warns_on_missing_env_headers_and_literal_secret_env_refs() {
+    let mut config = Config::default();
+    let profile = config.profiles.get_mut("local").unwrap();
+    profile.api_key = Some(Secret::Literal("env:BUILDER_MISSING_API_KEY_TEST".into()));
+    profile.headers.insert(
+        "Authorization".into(),
+        Secret::Literal("Bearer ${BUILDER_MISSING_HEADER_REF_TEST}".into()),
+    );
+    profile
+        .env_headers
+        .insert("X-Tenant".into(), "BUILDER_MISSING_ENV_HEADER_TEST".into());
+
+    let issues = config.validate_all();
+    let messages: Vec<&str> = issues.iter().map(|i| i.message.as_str()).collect();
+    for var in [
+        "BUILDER_MISSING_API_KEY_TEST",
+        "BUILDER_MISSING_HEADER_REF_TEST",
+        "BUILDER_MISSING_ENV_HEADER_TEST",
+    ] {
+        assert!(
+            messages.iter().any(|m| m.contains(var)),
+            "expected warning for {var}, got: {messages:?}"
         );
     }
 }

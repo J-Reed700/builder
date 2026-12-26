@@ -155,7 +155,7 @@ impl ScheduleRepository for Store {
     fn schedule_resolve(&self, prefix: &str) -> Result<Schedule> {
         ensure!(!prefix.is_empty(), "Schedule ID is required");
         let mut stmt = self.conn.prepare(
-            "SELECT id,definition,state,next_due FROM schedules WHERE substr(id,1,length(?1))=?1",
+            "SELECT id,definition,state,next_due FROM schedules WHERE substr(id,1,length(?1))=?1 LIMIT 2",
         )?;
         let rows = stmt
             .query_map([prefix], schedule_row)?
@@ -184,9 +184,23 @@ impl ScheduleRepository for Store {
     }
 
     fn schedule_resume(&mut self, id: &str, now: i64) -> Result<()> {
-        let schedule = self.schedule_get(id)?;
+        let tx = self.journal_transaction()?;
+        let schedule = tx
+            .query_row(
+                "SELECT id,definition,state,next_due FROM schedules WHERE id=?1",
+                [id],
+                schedule_row,
+            )
+            .context("Schedule not found")?;
         let next = schedule.definition.cadence.first(now)?;
-        ensure!(self.conn.execute("UPDATE schedules SET state='active',next_due=?2 WHERE id=?1 AND state!='deleted' AND NOT EXISTS(SELECT 1 FROM schedule_runs WHERE schedule_id=?1 AND status IN ('queued','running'))", params![id,next])? == 1, "Cannot resume a deleted schedule or one with pending work");
+        ensure!(
+            tx.execute(
+                "UPDATE schedules SET state='active',next_due=?2 WHERE id=?1 AND state!='deleted' AND NOT EXISTS(SELECT 1 FROM schedule_runs WHERE schedule_id=?1 AND status IN ('queued','running'))",
+                params![id, next]
+            )? == 1,
+            "Cannot resume a deleted schedule or one with pending work"
+        );
+        tx.commit()?;
         Ok(())
     }
 

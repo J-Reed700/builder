@@ -62,25 +62,50 @@ pub fn gated_top_level() -> std::collections::BTreeSet<(&'static str, bool)> {
         .collect()
 }
 
+/// Lexical normalization of a workspace-relative path so `..` segments cannot
+/// mask a gated or protected prefix (`foo/../.builder/hooks.toml`).
+enum Normalized<'a> {
+    Relative(Vec<&'a std::ffi::OsStr>),
+    Escapes,
+}
+
+fn normalize_relative(relative: &Path) -> Normalized<'_> {
+    let mut parts = Vec::new();
+    for component in relative.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(name) => parts.push(name),
+            std::path::Component::ParentDir => {
+                if parts.pop().is_none() {
+                    return Normalized::Escapes;
+                }
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                return Normalized::Escapes;
+            }
+        }
+    }
+    Normalized::Relative(parts)
+}
+
 /// Whether the workspace-relative `relative` is a gated file, or inside a
 /// directory that holds some, so that Builder's own file tools refuse to
 /// change what the trust gate reads.
 pub fn is_gated_path(relative: &Path) -> bool {
-    let mut components = relative
-        .components()
-        .filter_map(|component| match component {
-            std::path::Component::Normal(name) => name.to_str(),
-            _ => None,
-        });
-    let (Some(first), rest) = (components.next(), components.next()) else {
+    let parts = match normalize_relative(relative) {
+        Normalized::Relative(parts) => parts,
+        Normalized::Escapes => return true,
+    };
+    let Some(first) = parts.first().and_then(|name| name.to_str()) else {
         return false;
     };
+    let has_rest = parts.len() > 1;
     // Case is folded on every platform: a volume that ignores case opens
     // `.BUILDER/hooks.toml` as `.builder/hooks.toml`, including a file that
     // does not exist yet, so an exact comparison would let a tool create it.
     gated_top_level()
         .iter()
-        .any(|&(name, is_dir)| name.eq_ignore_ascii_case(first) && (is_dir || rest.is_none()))
+        .any(|&(name, is_dir)| name.eq_ignore_ascii_case(first) && (is_dir || !has_rest))
 }
 
 /// Git paths whose contents git later runs or acts on outside Builder (a hook,
@@ -92,20 +117,17 @@ pub const PROTECTED_GIT_PATHS: &[&str] = &[".git/config", ".git/hooks", ".git/in
 /// Whether the workspace-relative `relative` is one of [`PROTECTED_GIT_PATHS`]
 /// or inside one, comparing names with ASCII case folded.
 pub fn is_protected_git_path(relative: &Path) -> bool {
-    let names: Vec<&str> = relative
-        .components()
-        .filter_map(|component| match component {
-            std::path::Component::Normal(name) => name.to_str(),
-            _ => None,
-        })
-        .collect();
+    let parts = match normalize_relative(relative) {
+        Normalized::Relative(parts) => parts,
+        Normalized::Escapes => return true,
+    };
     PROTECTED_GIT_PATHS.iter().any(|protected| {
-        let parts: Vec<&str> = protected.split('/').collect();
-        names.len() >= parts.len()
-            && parts
-                .iter()
-                .zip(&names)
-                .all(|(part, name)| part.eq_ignore_ascii_case(name))
+        let wanted: Vec<&str> = protected.split('/').collect();
+        parts.len() >= wanted.len()
+            && wanted.iter().zip(&parts).all(|(part, name)| {
+                name.to_str()
+                    .is_some_and(|name| part.eq_ignore_ascii_case(name))
+            })
     })
 }
 
@@ -1125,6 +1147,18 @@ mod tests {
             assert!(!is_protected_git_path(Path::new(path)), "{path}");
         }
         assert!(!is_gated_path(Path::new("")));
+
+        // ParentDir segments must be normalized, and escaping traversals rejected.
+        assert!(is_gated_path(Path::new("foo/../.builder/hooks.toml")));
+        assert!(is_gated_path(Path::new("a/b/../../.builder.toml")));
+        assert!(is_gated_path(Path::new("../.builder/hooks.toml")));
+        assert!(!is_gated_path(Path::new("src/foo/../bar.rs")));
+        assert!(is_protected_git_path(Path::new("foo/../.git/config")));
+        assert!(is_protected_git_path(Path::new(
+            "foo/../.git/hooks/pre-commit"
+        )));
+        assert!(is_protected_git_path(Path::new("../.git/config")));
+        assert!(!is_protected_git_path(Path::new("src/foo/../bar.rs")));
     }
 
     #[test]

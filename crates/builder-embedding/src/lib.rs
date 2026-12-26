@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, ensure};
 use builder_core::domain::{
     embedding::{BoxedEmbedding, Embedder},
-    memory::{digest, validate_vector},
+    memory::{DigestHasher, digest, validate_vector},
 };
 use fastembed::{
     InitOptionsUserDefined, Pooling, TextEmbedding, TokenizerFiles, UserDefinedEmbeddingModel,
@@ -15,7 +15,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, mpsc};
 
 pub const MODEL: &str = "all-MiniLM-L6-v2";
 pub const REVISION: &str = "5f1b8cd78bc4fb444dd171e59b18f3a3af89a079";
@@ -72,13 +72,50 @@ fn checked_asset(files: &[Asset], root: &Path, name: &str) -> Result<Vec<u8>> {
         file.metadata()?.len() == *size,
         "Local embedding asset size mismatch: {name}; run local setup again"
     );
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(usize::try_from(*size).unwrap_or(0));
     file.take(size + 1).read_to_end(&mut bytes)?;
     ensure!(
         bytes.len() as u64 == *size && digest(&bytes) == *hash,
         "Local embedding asset checksum mismatch: {name}; run local setup again"
     );
     Ok(bytes)
+}
+
+/// Verify an on-disk asset's size and SHA-256 by streaming in fixed chunks
+/// without loading the entire file into memory.
+fn verify_asset_on_disk(root: &Path, (name, size, hash): Asset) -> Result<()> {
+    let mut file = std::fs::File::open(root.join(name))
+        .context("Local embedding model missing; open /memory and choose local setup")?;
+    ensure!(
+        file.metadata()?.len() == size,
+        "Local embedding asset size mismatch: {name}; run local setup again"
+    );
+    let mut hasher = DigestHasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut read_total = 0u64;
+    let mut limited = (&mut file).take(size.saturating_add(1));
+    loop {
+        let n = limited.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        read_total = read_total.saturating_add(n as u64);
+        ensure!(
+            read_total <= size,
+            "Local embedding asset size mismatch: {name}; run local setup again"
+        );
+        hasher.update(&buf[..n]);
+    }
+    ensure!(
+        read_total == size && hasher.finish() == hash,
+        "Local embedding asset checksum mismatch: {name}; run local setup again"
+    );
+    Ok(())
+}
+
+enum DownloadChunk {
+    Data(Vec<u8>),
+    Done,
 }
 
 /// Download only pinned public model assets, without using chat/API credentials.
@@ -89,35 +126,90 @@ pub async fn install(root: &Path) -> Result<()> {
 
 /// [`install`] from `base`, which serves each of `files` at `{base}/{name}`.
 async fn install_from(root: &Path, base: &str, files: &[Asset]) -> Result<()> {
-    std::fs::create_dir_all(root)?;
+    let root_dir = root.to_path_buf();
+    tokio::task::spawn_blocking(move || std::fs::create_dir_all(&root_dir))
+        .await
+        .context("Local embedding directory setup failed")??;
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(120))
+        .read_timeout(Duration::from_secs(60))
         .build()?;
-    for (name, size, hash) in files {
-        if checked_asset(files, root, name).is_ok() {
+    for &(name, size, hash) in files {
+        let check_root = root.to_path_buf();
+        let valid = tokio::task::spawn_blocking(move || {
+            verify_asset_on_disk(&check_root, (name, size, hash)).is_ok()
+        })
+        .await
+        .context("Local embedding asset check failed")?;
+        if valid {
             continue;
         }
         let url = format!("{base}/{name}");
         let response = client.get(url).send().await?.error_for_status()?;
-        let mut bytes = Vec::new();
-        let mut stream = response.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
+        let (tx, mut rx) = mpsc::channel::<DownloadChunk>(4);
+        let write_root = root.to_path_buf();
+        let writer = tokio::task::spawn_blocking(move || -> Result<()> {
+            let mut temp = tempfile::NamedTempFile::new_in(&write_root)?;
+            let mut hasher = DigestHasher::new();
+            let mut written = 0u64;
+            let mut completed = false;
+            while let Some(msg) = rx.blocking_recv() {
+                match msg {
+                    DownloadChunk::Data(chunk) => {
+                        let next = written.checked_add(chunk.len() as u64);
+                        ensure!(
+                            next.is_some_and(|total| total <= size),
+                            "Model download exceeds expected size"
+                        );
+                        temp.write_all(&chunk)?;
+                        hasher.update(&chunk);
+                        written = next.expect("checked above");
+                    }
+                    DownloadChunk::Done => {
+                        completed = true;
+                        break;
+                    }
+                }
+            }
+            if !completed {
+                // Sender dropped due to cancellation or transport error; temp file cleans up on drop.
+                return Ok(());
+            }
             ensure!(
-                bytes.len() + chunk.len() <= *size as usize,
-                "Model download exceeds expected size"
+                written == size && hasher.finish() == hash,
+                "Model download failed checksum validation: {name}"
             );
-            bytes.extend_from_slice(&chunk);
+            temp.as_file().sync_all()?;
+            temp.persist(write_root.join(name))?;
+            Ok(())
+        });
+
+        let mut stream = response.bytes_stream();
+        let mut stream_err: Option<reqwest::Error> = None;
+        let mut writer_stopped = false;
+        while let Some(chunk) = stream.next().await {
+            match chunk {
+                Ok(bytes) => {
+                    if tx.send(DownloadChunk::Data(bytes.to_vec())).await.is_err() {
+                        writer_stopped = true;
+                        break;
+                    }
+                }
+                Err(error) => {
+                    stream_err = Some(error);
+                    break;
+                }
+            }
         }
-        ensure!(
-            bytes.len() == *size as usize && digest(&bytes) == *hash,
-            "Model download failed checksum validation: {name}"
-        );
-        let mut temp = tempfile::NamedTempFile::new_in(root)?;
-        temp.write_all(&bytes)?;
-        temp.as_file().sync_all()?;
-        temp.persist(root.join(name))?;
+        if stream_err.is_none() && !writer_stopped {
+            let _ = tx.send(DownloadChunk::Done).await;
+        }
+        drop(tx);
+        let write_result = writer.await.context("Local embedding writer task failed")?;
+        if let Some(error) = stream_err {
+            return Err(error.into());
+        }
+        write_result?;
     }
     Ok(())
 }

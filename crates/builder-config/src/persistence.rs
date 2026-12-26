@@ -58,6 +58,9 @@ impl Config {
             let mut file = options.open(&tmp)?;
             file.write_all(source.as_bytes())?;
             file.sync_all()?;
+            // Close the temporary handle before renaming so Windows does not
+            // refuse replacement with a sharing violation.
+            drop(file);
             // The file has changed once the rename has happened, so a
             // directory that cannot be flushed afterwards is not a failed
             // write: the new config is in place, only its survival of a crash

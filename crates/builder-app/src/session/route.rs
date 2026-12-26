@@ -145,7 +145,7 @@ impl Session {
         }
         transition
             .resulting_profile(&running)
-            .validate()
+            .validate_effective()
             .map_err(NotEscalated::Refused)?;
         let crossed = changes_trust_boundary(transition.same_endpoint);
         if crossed {

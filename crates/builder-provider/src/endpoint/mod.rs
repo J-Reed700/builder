@@ -25,8 +25,8 @@ use futures_util::StreamExt;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Value, json};
 use std::sync::{
-    Mutex as StdMutex, MutexGuard as StdMutexGuard, RwLock as StdRwLock,
-    atomic::{AtomicBool, Ordering},
+    Mutex as StdMutex, MutexGuard as StdMutexGuard, PoisonError, RwLock as StdRwLock,
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::Duration;
 use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock};
@@ -264,12 +264,12 @@ impl LocalServerBinding {
     fn live_snapshot(&self) -> Option<LiveLocalTarget> {
         self.live
             .read()
-            .expect("local server live lock poisoned")
+            .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
 
     fn set_live(&self, target: Option<LiveLocalTarget>) {
-        *self.live.write().expect("local server live lock poisoned") = target;
+        *self.live.write().unwrap_or_else(PoisonError::into_inner) = target;
     }
 }
 
@@ -286,6 +286,9 @@ pub struct Endpoint {
     /// Model-keyed, invalidatable server capability cache. Transient errors and
     /// `llama-gate` active-model mismatches are never cached.
     props: AsyncRwLock<Option<CachedProps>>,
+    /// Monotonic generation bumped on every `invalidate_props()` call so an
+    /// in-flight probe cannot write stale results back after invalidation.
+    probe_generation: AtomicU64,
     /// Serializes concurrent cache-miss probes so parallel callers fire one HTTP probe.
     probe_lock: AsyncMutex<()>,
     /// Serializes model swaps: each reads which model the host served before
@@ -430,7 +433,7 @@ impl Endpoint {
     }
 
     pub fn new(profile: Profile) -> Result<Self> {
-        profile.validate()?;
+        profile.validate_effective()?;
         let transport = TransportConfig::from_profile(&profile)?;
         let local_server = LocalServerBinding::from_profile(&profile);
         let runtime = SessionRuntimeConfig::from_profile(&profile);
@@ -440,6 +443,7 @@ impl Endpoint {
             local_runtime_dir: None,
             runtime: StdRwLock::new(runtime),
             props: AsyncRwLock::new(None),
+            probe_generation: AtomicU64::new(0),
             probe_lock: AsyncMutex::new(()),
             swap_lock: AsyncMutex::new(()),
             suppress_thinking: false,
@@ -589,12 +593,12 @@ impl Endpoint {
     pub fn runtime(&self) -> SessionRuntimeConfig {
         self.runtime
             .read()
-            .expect("endpoint runtime lock poisoned")
+            .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
 
     fn host_lock(&self) -> StdMutexGuard<'_, HostModel> {
-        self.host.lock().expect("endpoint host lock poisoned")
+        self.host.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Whether `profile` can reuse this endpoint's existing HTTP transport
@@ -609,16 +613,18 @@ impl Endpoint {
     /// `reqwest::Client`. Note: capability cache is keyed by `model`, so a model
     /// change automatically triggers a fresh probe on the next capacity check.
     pub fn update_runtime(&self, next: SessionRuntimeConfig) {
-        let mut guard = self
-            .runtime
-            .write()
-            .expect("endpoint runtime lock poisoned");
-        let model_changed = !guard.model.eq_ignore_ascii_case(&next.model);
-        *guard = next;
+        let model_changed = {
+            let mut guard = self.runtime.write().unwrap_or_else(PoisonError::into_inner);
+            let changed = !guard.model.eq_ignore_ascii_case(&next.model);
+            *guard = next;
+            changed
+        };
         // Giving the endpoint another model is choosing it: the host is not
         // swapped to it here, so whatever the last swap left is no longer a
         // swap this endpoint has to undo. An unfinished swap still is.
         if model_changed {
+            self.tool_choice_declined.store(false, Ordering::Relaxed);
+            self.state_declined.store(false, Ordering::Relaxed);
             let mut host = self.host_lock();
             if matches!(*host, HostModel::Serving(_)) {
                 *host = HostModel::Unmoved;
@@ -637,7 +643,7 @@ impl Endpoint {
     /// `Agent::switch_profile`, which reaches this through
     /// [`Provider::switch_profile`] and also updates the agent's profile.
     pub async fn reconfigure_in_place(&mut self, profile: &Profile) -> Result<bool> {
-        profile.validate()?;
+        profile.validate_effective()?;
         let next_runtime = SessionRuntimeConfig::from_profile(profile);
         let prev_model = self.runtime().model;
         let reused = if self.can_reuse_transport(profile) {
@@ -647,7 +653,7 @@ impl Endpoint {
             self.transport = TransportConfig::from_profile(profile)?;
             self.local_server = LocalServerBinding::from_profile(profile);
             // A different server: nothing is known of the model it serves.
-            *self.host.get_mut().expect("endpoint host lock poisoned") = HostModel::Unmoved;
+            *self.host.get_mut().unwrap_or_else(PoisonError::into_inner) = HostModel::Unmoved;
             self.update_runtime(next_runtime);
             false
         };
@@ -928,10 +934,11 @@ impl Endpoint {
             runtime.tools && !tools.is_empty() && runtime.tool_choice != ToolChoice::None;
         let mut last_reasoning = String::new();
         let mut questioned = false;
-        for number in 1..=runtime.max_attempts {
+        let max_attempts = runtime.max_attempts.clamp(1, 20);
+        for number in 1..=max_attempts {
             emit(Event::Attempt {
                 number,
-                maximum: runtime.max_attempts,
+                maximum: max_attempts,
             });
             let mut outcome = self
                 .attempt(&path, &request.body, runtime.stream, runtime, emit)
@@ -939,7 +946,7 @@ impl Endpoint {
             // Asked about once: a model that says the same again means it, as
             // when the user wants exactly that JSON.
             if !questioned
-                && number < runtime.max_attempts
+                && number < max_attempts
                 && can_call_tools
                 && !json_mode
                 && let Ok(reply) = &outcome
@@ -954,7 +961,7 @@ impl Endpoint {
                     // A refusal of images does not wait out a backoff: the
                     // agent drops the images and asks again.
                     let images = messages.iter().any(|m| !m.images.is_empty());
-                    if !failure.retries(images) || number == runtime.max_attempts {
+                    if !failure.retries(images) || number == max_attempts {
                         if failure.output_limit {
                             return Err(OutputLimit.into());
                         }
@@ -973,8 +980,8 @@ impl Endpoint {
                             return Err(StateRejected(failure.reason).into());
                         }
                         let message = format!(
-                            "{} (attempt {number}/{}). Conversation saved; resume to retry.",
-                            failure.reason, runtime.max_attempts
+                            "{} (attempt {number}/{max_attempts}). Conversation saved; resume to retry.",
+                            failure.reason
                         );
                         return Err(if failure.retry {
                             TransientFailure(message).into()
@@ -982,7 +989,7 @@ impl Endpoint {
                             anyhow::anyhow!(message)
                         });
                     }
-                    let ceiling = (500u64 * 2u64.pow(number - 1)).min(30_000);
+                    let ceiling = 500u64.saturating_mul(1u64 << (number - 1)).min(30_000);
                     let jitter = rand::random_range(ceiling / 2..=ceiling);
                     let delay_ms = failure
                         .retry_after
@@ -1199,5 +1206,96 @@ mod tests {
         }
         // No home to expand to: the path stays as written and fails to open.
         assert_eq!(expand_home("~/a.pem", None), Path::new("~/a.pem"));
+    }
+
+    #[test]
+    fn update_runtime_resets_declined_flags_on_model_change_and_recovers_poisoned_locks() {
+        let endpoint = Endpoint::new(Profile::default()).unwrap();
+        endpoint.tool_choice_declined.store(true, Ordering::Relaxed);
+        endpoint.state_declined.store(true, Ordering::Relaxed);
+
+        // Same model keeps declined flags.
+        let same = endpoint.runtime();
+        endpoint.update_runtime(same);
+        assert!(endpoint.tool_choice_declined.load(Ordering::Relaxed));
+        assert!(endpoint.state_declined.load(Ordering::Relaxed));
+
+        // Changing model resets both flags without nested locking.
+        let mut next = endpoint.runtime();
+        next.model = "other-model".into();
+        endpoint.update_runtime(next);
+        assert!(!endpoint.tool_choice_declined.load(Ordering::Relaxed));
+        assert!(!endpoint.state_declined.load(Ordering::Relaxed));
+
+        // Poison the runtime lock and confirm reads/writes recover cleanly.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = endpoint.runtime.write().unwrap();
+            panic!("simulated panic holding runtime lock");
+        }));
+        assert_eq!(endpoint.runtime().model, "other-model");
+    }
+
+    #[tokio::test]
+    async fn respond_once_clamps_zero_and_oversized_max_attempts_without_panicking() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let endpoint = Endpoint::new(Profile {
+            base_url: format!("http://{addr}/v1"),
+            ..Profile::default()
+        })
+        .unwrap();
+        let mut runtime = endpoint.runtime();
+        runtime.max_attempts = 0;
+        let mut attempts = 0u32;
+        let err = endpoint
+            .complete_reply(
+                &runtime,
+                &[Message::text(Role::User, "hi")],
+                &[],
+                64,
+                &mut |event| {
+                    if let Event::Attempt { maximum, .. } = event {
+                        attempts = maximum;
+                    }
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(attempts, 1, "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn endpoint_new_and_reconfigure_use_validate_effective_ignoring_unrelated_sibling_models()
+    {
+        let mut base = Profile {
+            context_tokens: Some(128_000),
+            max_output_tokens: 4_096,
+            ..Profile::default()
+        };
+        base.models.insert(
+            "small".into(),
+            builder_config::ModelSettings {
+                context_tokens: Some(8_192),
+                ..Default::default()
+            },
+        );
+        base.models.insert(
+            "large".into(),
+            builder_config::ModelSettings {
+                context_tokens: Some(128_000),
+                ..Default::default()
+            },
+        );
+        let mut overrides = builder_config::ProfileOverrides::default();
+        overrides
+            .apply_assignments(&["model=large".into(), "max_output_tokens=16384".into()])
+            .unwrap();
+        let effective = overrides.apply_to(&base).unwrap();
+        // Stored Profile::validate() would reject the unrelated `models."small"` sibling,
+        // while Endpoint::new and reconfigure_in_place validate the effective profile.
+        assert!(effective.validate().is_err());
+        let mut endpoint = Endpoint::new(effective.clone()).unwrap();
+        assert!(endpoint.reconfigure_in_place(&effective).await.unwrap());
     }
 }

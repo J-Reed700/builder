@@ -22,7 +22,7 @@ use builder_core::domain::{
     todo::List,
 };
 use fs2::FileExt;
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -328,11 +328,17 @@ impl Store {
     }
 
     fn read_messages(&self, id: &str, filter: &str) -> Result<Vec<Message>> {
-        let mut stmt = self.conn.prepare(&format!(
-            "SELECT body FROM messages WHERE session_id=?1 {filter} ORDER BY seq"
-        ))?;
-        let rows = stmt.query_map([id], |r| r.get::<_, String>(0))?;
-        rows.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
+        read_messages_on(&self.conn, id, filter)
+    }
+
+    fn try_lock_session(&self, id: &str) -> Result<Option<SessionGuard>> {
+        uuid::Uuid::parse_str(id).context("Invalid session ID")?;
+        let file = private_lock_options().open(self.home.join(format!("{id}.lock")))?;
+        match file.try_lock_exclusive() {
+            Ok(()) => Ok(Some(SessionGuard { file })),
+            Err(error) if super::lock_contended(&error) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     }
 
     fn claim(&self, session: &str, call: &str, side_effect_free: bool) -> Result<bool> {
@@ -341,6 +347,34 @@ impl Store {
             params![session, call, side_effect_free],
         )? == 1)
     }
+}
+
+fn read_messages_on(conn: &Connection, id: &str, filter: &str) -> Result<Vec<Message>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT body FROM messages WHERE session_id=?1 {filter} ORDER BY seq"
+    ))?;
+    let rows = stmt.query_map([id], |r| r.get::<_, String>(0))?;
+    rows.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
+}
+
+fn messages_on(conn: &Connection, id: &str) -> Result<Vec<Message>> {
+    let checkpoint: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT through_seq,context FROM context_checkpoints WHERE session_id=?1 AND active=1 ORDER BY id DESC LIMIT 1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((through, context)) = checkpoint else {
+        return read_messages_on(conn, id, "AND active=1");
+    };
+    let mut messages: Vec<Message> = serde_json::from_str(&context)?;
+    messages.extend(read_messages_on(
+        conn,
+        id,
+        &format!("AND active=1 AND seq>{through}"),
+    )?);
+    Ok(messages)
 }
 
 impl SessionProfileRepository for Store {
@@ -364,8 +398,11 @@ impl SessionProfileRepository for Store {
         write_overrides(&tx, id, overrides)?;
         touch(&tx, id)?;
         tx.commit()?;
-        // The saved overrides may have held a literal that is now gone.
-        self.scrub_wal()
+        // Best-effort WAL scrub: the saved overrides may have held a literal
+        // that is now gone, but an active reader snapshot must not turn a
+        // committed write into an error.
+        let _ = self.scrub_wal()?;
+        Ok(())
     }
 
     fn session_overrides(
@@ -406,8 +443,9 @@ impl SessionRepository for Store {
     }
 
     fn resolve(&self, prefix: &str) -> Result<Session> {
+        ensure!(!prefix.is_empty(), "Session ID prefix cannot be empty");
         let mut stmt = self.conn.prepare(
-            "SELECT id,title,profile,workspace,updated_at FROM sessions WHERE substr(id,1,length(?1))=?1",
+            "SELECT id,title,profile,workspace,updated_at FROM sessions WHERE substr(id,1,length(?1))=?1 LIMIT 2",
         )?;
         let matches = stmt
             .query_map([prefix], session_row)?
@@ -649,18 +687,17 @@ impl SubagentRepository for Store {
             )?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
-        // A worker holds its subagent's session for as long as it runs, so a
-        // session no process holds is one nothing runs; held here until the
-        // write is done, none can start meanwhile.
-        let stale: Vec<(String, SessionGuard)> = recorded
-            .into_iter()
-            .filter(|id| !live.contains(id))
-            .filter_map(|id| self.lock(&id).ok().map(|guard| (id, guard)))
-            .collect();
-        let tx = self.journal_transaction()?;
+        // A worker holds its subagent's session lock for as long as it runs.
+        // Check one subagent at a time so we never hold unbounded lock FDs,
+        // treating only lock contention as an active worker and propagating
+        // real OS/ID errors cleanly.
         let finished = now();
         let mut marked = 0;
-        for (id, _) in &stale {
+        for id in recorded.into_iter().filter(|id| !live.contains(id)) {
+            let Some(_guard) = self.try_lock_session(&id)? else {
+                continue;
+            };
+            let tx = self.journal_transaction()?;
             marked += tx.execute(
                 "UPDATE subagent_sessions
                  SET status=?2, finished_at=?3, error=?4, report=?5,
@@ -677,8 +714,8 @@ impl SubagentRepository for Store {
                     SubagentStatus::WaitingApproval.as_str(),
                 ],
             )?;
+            tx.commit()?;
         }
-        tx.commit()?;
         Ok(marked)
     }
 
@@ -832,15 +869,7 @@ impl JournalRepository for Store {
     }
 
     fn messages(&self, id: &str) -> Result<Vec<Message>> {
-        let checkpoint: Option<(i64, String)> = self.conn.query_row(
-            "SELECT through_seq,context FROM context_checkpoints WHERE session_id=?1 AND active=1 ORDER BY id DESC LIMIT 1",
-            [id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
-        let Some((through, context)) = checkpoint else {
-            return self.history_messages(id);
-        };
-        let mut messages: Vec<Message> = serde_json::from_str(&context)?;
-        messages.extend(self.read_messages(id, &format!("AND active=1 AND seq>{through}"))?);
-        Ok(messages)
+        messages_on(&self.conn, id)
     }
 
     fn history_messages(&self, id: &str) -> Result<Vec<Message>> {
@@ -861,16 +890,18 @@ impl JournalRepository for Store {
     }
 
     fn checkpoint(&mut self, id: &str, expected: &[Message], context: &[Message]) -> Result<()> {
+        let tx = self.journal_transaction()?;
         ensure!(
-            self.messages(id)? == expected,
+            messages_on(&tx, id)? == expected,
             "Conversation changed while compacting; history is intact"
         );
-        let tx = self.journal_transaction()?;
-        let through: i64 = tx.query_row(
-            "SELECT MAX(seq) FROM messages WHERE session_id=?1",
-            [id],
-            |r| r.get(0),
-        )?;
+        let through: i64 = tx
+            .query_row(
+                "SELECT MAX(seq) FROM messages WHERE session_id=?1 AND active=1",
+                [id],
+                |r| r.get::<_, Option<i64>>(0),
+            )?
+            .context("Session has no active messages to checkpoint")?;
         tx.execute(
             "UPDATE context_checkpoints SET active=0 WHERE session_id=?1",
             [id],
@@ -996,8 +1027,8 @@ impl ExecutionRepository for Store {
         session: &str,
         call: &str,
     ) -> Result<bool> {
-        let free: bool = self
-            .conn
+        let tx = self.journal_transaction()?;
+        let free: bool = tx
             .query_row(
                 "SELECT side_effect_free FROM tool_runs WHERE session_id=?1 AND call_id=?2 AND state='started'",
                 params![session, call],
@@ -1006,13 +1037,24 @@ impl ExecutionRepository for Store {
             .optional()?
             .unwrap_or(false);
         if free {
-            self.complete_tool_with_outcome(
-                session,
-                call,
-                INTERRUPTED_SIDE_EFFECT_FREE,
-                ToolOutcome::Failed,
+            let updated = tx.execute(
+                "UPDATE tool_runs SET state='finished',result=?3,outcome=?4 WHERE session_id=?1 AND call_id=?2 AND state='started'",
+                params![
+                    session,
+                    call,
+                    INTERRUPTED_SIDE_EFFECT_FREE,
+                    serde_json::to_string(&ToolOutcome::Failed)?
+                ],
             )?;
+            if updated == 1 {
+                insert_message(
+                    &tx,
+                    session,
+                    &Message::tool(call, INTERRUPTED_SIDE_EFFECT_FREE.into()),
+                )?;
+            }
         }
+        tx.commit()?;
         Ok(free)
     }
 
@@ -1164,8 +1206,8 @@ impl TurnRepository for Store {
                 "Prompt is empty"
             );
         }
-        let messages = self.messages(id)?;
         let tx = self.journal_transaction()?;
+        let messages = messages_on(&tx, id)?;
         let uncertain = close_pending(&tx, id, &messages)?;
         if let Some(message) = next {
             let seq = insert_message(&tx, id, &message)?;
@@ -1186,14 +1228,16 @@ impl TurnRepository for Store {
         files_restored: bool,
         save_draft: bool,
     ) -> Result<RewindOutcome> {
-        let messages = self.history_messages(id)?;
+        ensure!(turns >= 1, "Must undo at least 1 turn");
+        let limit = i64::try_from(turns).unwrap_or(i64::MAX);
         let tx = self.journal_transaction()?;
+        let messages = read_messages_on(&tx, id, "AND active=1")?;
         let user_turns: Vec<(i64, String)> = {
             let mut stmt = tx.prepare(
                 "SELECT seq,body FROM messages WHERE session_id=?1 AND active=1
                  AND json_extract(body, '$.role')='user' ORDER BY seq DESC LIMIT ?2",
             )?;
-            let rows = stmt.query_map(params![id, turns as i64], |r| {
+            let rows = stmt.query_map(params![id, limit], |r| {
                 Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
             })?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
@@ -1253,8 +1297,8 @@ impl TurnRepository for Store {
     }
 
     fn close_pending_turn(&mut self, id: &str) -> Result<usize> {
-        let messages = self.messages(id)?;
         let tx = self.journal_transaction()?;
+        let messages = messages_on(&tx, id)?;
         let uncertain = close_pending(&tx, id, &messages)?;
         touch(&tx, id)?;
         tx.commit()?;
@@ -1263,16 +1307,20 @@ impl TurnRepository for Store {
 
     fn clear(&mut self, id: &str) -> Result<usize> {
         let tx = self.journal_transaction()?;
-        let (system_seq, active): (i64, i64) = tx
-            .query_row(
-                "SELECT (SELECT seq FROM messages WHERE session_id=?1
-                    AND json_extract(body,'$.role')='system' ORDER BY seq LIMIT 1),
-                 (SELECT COUNT(*) FROM messages WHERE session_id=?1 AND active=1)",
-                [id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?
-            .context("Session not found")?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)",
+            [id],
+            |r| r.get(0),
+        )?;
+        ensure!(exists, "Session not found");
+        let (system_seq, active): (Option<i64>, i64) = tx.query_row(
+            "SELECT (SELECT seq FROM messages WHERE session_id=?1
+                AND json_extract(body,'$.role')='system' ORDER BY seq LIMIT 1),
+             (SELECT COUNT(*) FROM messages WHERE session_id=?1 AND active=1)",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let system_seq = system_seq.context("Session not found")?;
         let archived = if active <= 1 {
             0
         } else {

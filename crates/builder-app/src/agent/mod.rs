@@ -440,7 +440,7 @@ impl<P: Provider> Agent<P> {
     /// Validate `profile`, atomically replace the active profile and provider,
     /// and synchronize runtime config.
     pub async fn reconfigure(&mut self, profile: Profile, provider: P) -> Result<()> {
-        profile.validate()?;
+        profile.validate_effective()?;
         provider.sync_runtime(&SessionRuntimeConfig::from_profile(&profile));
         self.endpoint_profile = profile.clone();
         self.profile = profile;
@@ -455,7 +455,7 @@ impl<P: Provider> Agent<P> {
     /// its transport only when the transport settings changed
     /// ([`Provider::switch_profile`]).
     pub async fn switch_profile(&mut self, profile: Profile) -> Result<()> {
-        profile.validate()?;
+        profile.validate_effective()?;
         self.provider.switch_profile(&profile).await?;
         self.endpoint_profile = profile.clone();
         self.profile = profile;
@@ -493,7 +493,7 @@ impl<P: Provider> Agent<P> {
         emit: &mut dyn FnMut(AgentEvent),
     ) -> Result<bool> {
         let profile = transition.resulting_profile(&self.endpoint_profile);
-        profile.validate()?;
+        profile.validate_effective()?;
         let mut gate_active = false;
         let mut waiting = false;
         let switch_permit = if transition.same_endpoint
@@ -598,7 +598,7 @@ impl Agent<Endpoint> {
     pub fn route_utility_to(&mut self, small: Option<Profile>) -> Result<()> {
         self.utility = small
             .map(|profile| {
-                profile.validate()?;
+                profile.validate_effective()?;
                 Ok::<_, anyhow::Error>(Box::new(Agent::new(
                     Endpoint::new(profile.clone())?,
                     profile,

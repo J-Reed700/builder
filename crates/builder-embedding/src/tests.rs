@@ -178,6 +178,29 @@ fn a_stored_asset_is_read_only_when_its_size_and_digest_match() {
     assert!(refusal("a.json").starts_with("Local embedding asset checksum mismatch: a.json"));
     std::fs::write(root.join("a.json"), A).unwrap();
     assert_eq!(checked_asset(&files, root, "a.json").unwrap(), A);
+    verify_asset_on_disk(root, files[0]).unwrap();
+    std::fs::write(root.join("a.json"), corrupt(A)).unwrap();
+    assert!(verify_asset_on_disk(root, files[0]).is_err());
+}
+
+#[tokio::test]
+async fn install_streams_multi_chunk_asset_without_leaving_temp_files() {
+    let payload: Vec<u8> = (0..(150 * 1024)).map(|i| (i % 251) as u8).collect();
+    let files = vec![asset("big.onnx", &payload)];
+    let server = Server::start(&[("big.onnx", &payload)]);
+    let dir = tempfile::tempdir().unwrap();
+
+    install_from(dir.path(), &server.base, &files)
+        .await
+        .unwrap();
+
+    assert_eq!(std::fs::read(dir.path().join("big.onnx")).unwrap(), payload);
+    assert_eq!(names(dir.path()), ["big.onnx"]);
+    // Second run verifies on disk in streaming chunks and skips network.
+    install_from(dir.path(), &server.base, &files)
+        .await
+        .unwrap();
+    assert_eq!(server.asked(), ["big.onnx"]);
 }
 
 #[test]

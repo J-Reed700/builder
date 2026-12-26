@@ -1,5 +1,5 @@
 //! Human-edited configuration is separate from durable application data.
-use super::{Config, ensure_home};
+use super::Config;
 use anyhow::{Context, Result, ensure};
 use std::{
     io::{Read, Write},
@@ -65,7 +65,10 @@ pub fn migrate_legacy(data: &Path, config: &Path) -> Result<bool> {
             old.display()
         )
     })?;
-    ensure_home(config)?;
+    let _lock = Config::lock(config)?;
+    if destination.try_exists()? {
+        return Ok(false);
+    }
     let tmp = config.join(format!("config-migration-{}.tmp", uuid::Uuid::new_v4()));
     let result = (|| -> Result<bool> {
         let mut options = std::fs::OpenOptions::new();
@@ -84,8 +87,12 @@ pub fn migrate_legacy(data: &Path, config: &Path) -> Result<bool> {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
             Err(e) => return Err(e.into()),
         }
+        // The destination is already published via hard_link; do not fail
+        // migration if the parent directory cannot be fsynced afterwards.
         #[cfg(unix)]
-        std::fs::File::open(config)?.sync_all()?;
+        if let Ok(dir) = std::fs::File::open(config) {
+            let _ = dir.sync_all();
+        }
         Ok(true)
     })();
     let _ = std::fs::remove_file(tmp);

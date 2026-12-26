@@ -1,10 +1,10 @@
 //! Journal schema upgrades run in one writer-reserved transaction.
-use super::{images, memory, schedules, session_state, sessions, usage};
+use super::{database, images, memory, schedules, session_state, sessions, usage};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, TransactionBehavior};
 
 /// The schema this build writes; a journal from a newer build is refused.
-const CURRENT: u32 = 25;
+const CURRENT: u32 = 26;
 
 pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
     let mut version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -16,16 +16,23 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
         // WAL mode is persistent. Only migrations may change it or acquire
         // a write lock; opening a current journal is a read-only fast path.
         conn.execute_batch("PRAGMA journal_mode=WAL;")?;
+        // Re-check version before a full VACUUM in case a concurrent process
+        // already upgraded while this connection switched WAL mode.
+        version = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        ensure!(
+            version <= CURRENT,
+            "Session database was created by a newer Builder version; upgrade Builder"
+        );
         // `secure_delete` only clears pages freed from now on. An existing
         // journal is rebuilt once, before the version moves, so pages freed by
         // an older release (a legacy literal header) are cleared too, and the
         // WAL that holds the rebuilt pages is truncated. A busy journal fails
         // the open and the next one tries again.
-        if version > 0 {
+        if version > 0 && version < 22 {
             // The same rebuild switches the file to incremental auto-vacuum
             // (schema 23), which only a VACUUM can do.
             conn.execute_batch("PRAGMA secure_delete=ON; PRAGMA auto_vacuum=INCREMENTAL; VACUUM;")?;
-            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+            let _ = database::checkpoint_truncate(conn)?;
         }
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -183,10 +190,13 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
         // changes only by a one-time VACUUM, then a WAL truncate so the rebuilt
         // pages are not also in the log. A busy journal fails the open and the
         // next one tries again. An upgrade from before 22 did this already.
-        let mode: i64 = conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
-        if mode != 2 {
-            conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL; VACUUM;")?;
-            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        let current_version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if current_version < 23 {
+            let mode: i64 = conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
+            if mode != 2 {
+                conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL; VACUUM;")?;
+            }
+            let _ = database::checkpoint_truncate(conn)?;
         }
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -227,6 +237,28 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
         if version < 25 {
             sessions::add_subagent_reports(&tx)?;
             tx.execute_batch(session_state::SCHEMA)?;
+        }
+        tx.commit()?;
+    }
+    if version < 26 {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("Authoritative journal is busy while applying a schema migration")?;
+        version = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        ensure!(
+            version <= CURRENT,
+            "Session database was created by a newer Builder version; upgrade Builder"
+        );
+        if version < 26 {
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS context_checkpoints_session_id
+                    ON context_checkpoints(session_id, id);
+                 CREATE INDEX IF NOT EXISTS attempts_session_status
+                    ON attempts(session_id, status);
+                 CREATE INDEX IF NOT EXISTS schedule_runs_status_occurrence
+                    ON schedule_runs(status, occurrence);
+                 PRAGMA user_version=26;",
+            )?;
         }
         tx.commit()?;
     }
