@@ -74,7 +74,7 @@ impl<P: Provider> Agent<P> {
         emit: &mut dyn FnMut(AgentEvent),
     ) -> Result<bool> {
         let context_tokens = self.effective_context().await;
-        let reserved = self.fitted_output(context_tokens);
+        let reserved = self.reserved_output(context_tokens);
         let compacted = self
             .checkpoint_context(store, emit, context_tokens, reserved)
             .await?;
@@ -132,7 +132,7 @@ impl<P: Provider> Agent<P> {
 
         // The output a request may reserve in this window, not the configured
         // one: the server's window can be the smaller.
-        let max_output_tokens = self.fitted_output(context_tokens);
+        let max_output_tokens = self.reserved_output(context_tokens);
         let reserved_output = reserved_output.max(max_output_tokens);
         let outcomes = store.tool_outcomes(&self.session)?;
         let systems = collect_preserved_systems(&original, &older, &outcomes)?;

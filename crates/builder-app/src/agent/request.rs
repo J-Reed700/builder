@@ -601,10 +601,10 @@ impl<P: Provider> Agent<P> {
             plan_mode,
             reported_warnings,
         } = context;
-        // The request must leave room for the configured output, and that is
-        // what decides when to compact. An allowance grown past it is used
+        // The request must leave this much room for the output, and that is
+        // what decides when to compact. The rest of the allowance is used
         // where the window has the room, not set aside on every request.
-        let output_budget = self.fitted_output(effective_context_tokens);
+        let output_budget = self.reserved_output(effective_context_tokens);
         let reserved = allowance.reserve(output_budget);
 
         let unmasked_messages = self.load_and_mask_history(store, &mut messages, emit)?;

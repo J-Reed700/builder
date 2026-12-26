@@ -110,7 +110,7 @@ fn context_section(
             "Reserved",
             format!(
                 "{} output tokens",
-                ui::panel::count(agent.fitted_output(limit))
+                ui::panel::count(agent.reserved_output(limit))
             ),
         ),
         ui::panel::field(

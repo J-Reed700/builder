@@ -17,6 +17,15 @@ pub(super) fn fit_output(context: usize, budget: usize) -> usize {
     }
 }
 
+/// The part of an output budget that every request sets aside in a window of
+/// `context` tokens: `budget`, but at most a quarter of the window. A response
+/// may still use the whole budget where the window has it to spare
+/// ([`OutputAllowance::limit`]). Setting aside all of a budget that is half the
+/// window leaves so little for the conversation that reading one file fills it.
+pub(super) fn reserve_output(context: usize, budget: usize) -> usize {
+    budget.min(context / 4)
+}
+
 /// How many tokens the next response may generate, shared by everything that
 /// answers for one run: its rounds and, for a subagent, its final report.
 ///
@@ -26,9 +35,9 @@ pub(super) fn fit_output(context: usize, budget: usize) -> usize {
 /// needed the room once usually needs it again.
 ///
 /// What is kept is what a response *may* use when the window has it to spare.
-/// It is not set aside on every request: compaction starts by the configured
-/// budget ([`Self::reserve`]), or one long answer would shrink the
-/// conversation the window holds for the rest of the turn.
+/// It is not set aside on every request: compaction starts by the reserve of
+/// the configured budget ([`reserve_output`]), or one long answer would shrink
+/// the conversation the window holds for the rest of the turn.
 #[derive(Debug)]
 pub(super) struct OutputAllowance {
     tokens: usize,
@@ -58,25 +67,27 @@ impl OutputAllowance {
     }
 
     /// The output the next request sets aside when deciding whether the
-    /// conversation must be compacted: the `configured` budget, or the room
-    /// requested for the retry of a response the prompt left too little room.
-    pub(super) fn reserve(&self, configured: usize) -> usize {
-        self.short_of_room.unwrap_or(configured).max(configured)
+    /// conversation must be compacted: `least` (see [`reserve_output`]), or the
+    /// room requested for the retry of a response the prompt left too little
+    /// room.
+    pub(super) fn reserve(&self, least: usize) -> usize {
+        self.short_of_room.unwrap_or(least).max(least)
     }
 
     /// The output limit to send with a prompt that leaves `room` tokens of the
-    /// window: the allowance as far as it fits, never less than `configured`,
-    /// which the request was sized for.
-    pub(super) fn limit(&self, room: usize, configured: usize) -> usize {
+    /// window: the allowance as far as it fits, never less than `least`, which
+    /// the request was sized for.
+    pub(super) fn limit(&self, room: usize, least: usize) -> usize {
         self.tokens
             .min(room.saturating_sub(CONTEXT_HEADROOM))
-            .max(configured)
+            .max(least)
     }
 
     /// The most output the current response may need, for reserving room
     /// before it starts: the allowance, or its one larger retry while that
     /// retry can still happen (not yet spent, allowance below the ceiling).
-    /// Ignores the context, which `grow` also checks, so it is an upper bound.
+    /// Ignores the context, which `grow` also checks, so it is an upper bound:
+    /// reserve at most half the window for it, or a small one has no room left.
     pub(super) fn largest_output(&self) -> usize {
         if self.retried {
             self.tokens
@@ -203,6 +214,23 @@ mod tests {
         allowance.fit_to(8_192);
         assert_eq!(allowance.tokens(), 2_048);
         assert_eq!(allowance.grow(ROOM), None, "the retry was already spent");
+    }
+
+    #[test]
+    fn a_request_sets_aside_at_most_a_quarter_of_the_window() {
+        // The defaults on a 32k window: half of it is not kept from the prompt,
+        // but a response may still use it while it is free.
+        let least = reserve_output(32_768, 16_384);
+        assert_eq!(least, 8_192);
+        let mut allowance = OutputAllowance::new(16_384);
+        allowance.fit_to(32_768);
+        assert_eq!(allowance.reserve(least), 8_192);
+        assert_eq!(allowance.limit(32_768 - 6_000, least), 16_384);
+        assert_eq!(allowance.limit(12_000, least), 12_000 - CONTEXT_HEADROOM);
+        assert_eq!(allowance.limit(8_192, least), 8_192, "what was set aside");
+        // A window with the room keeps the whole budget.
+        assert_eq!(reserve_output(65_536, 16_384), 16_384);
+        assert_eq!(reserve_output(200_000, 32_768), 32_768);
     }
 
     #[test]

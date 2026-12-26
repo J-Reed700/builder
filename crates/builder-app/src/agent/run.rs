@@ -436,13 +436,19 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
 
             let effective_context_tokens = self.access.agent().effective_context().await;
             self.allowance.fit_to(effective_context_tokens);
-            // Room for the answer and its one larger retry.
+            // Room for the answer and its one larger retry, which may be more
+            // than a small window has: then half of it, as compaction reserves,
+            // or the run would end before its first request.
             if self.config.budget_end == BudgetEnd::Report
                 && self
                     .access
                     .agent()
                     .tool_free_tokens(&*self.store, &messages)
-                    .saturating_add(self.allowance.largest_output())
+                    .saturating_add(
+                        self.allowance
+                            .largest_output()
+                            .min(effective_context_tokens / 2),
+                    )
                     >= effective_context_tokens
                         * usize::from(self.access.agent().profile.compact_at_percent)
                         / 100
