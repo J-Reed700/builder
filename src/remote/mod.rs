@@ -322,8 +322,8 @@ struct Shared {
     subagents: Arc<SubagentManager>,
     /// Pending permission requests raised by running subagents, keyed by approval ID.
     subagent_approvals: Mutex<HashMap<String, subagents::SubagentApprovalPending>>,
-    /// Chats a delivery of subagent reports is under way for.
-    delivering: Mutex<std::collections::HashSet<String>>,
+    /// Chats a delivery of subagent reports is under way for, or put off.
+    delivering: Mutex<subagents::DeliverySlots>,
     /// Whether the background subagent coordinator pump has been spawned.
     subagent_pump_started: AtomicBool,
     /// Broadcast signal telling background host tasks to stop on shutdown/drop.
@@ -443,7 +443,7 @@ impl RemoteControl {
             searches: Arc::new(Semaphore::new(memory::MAX_SEARCHES)),
             subagents: SubagentManager::new(true),
             subagent_approvals: Mutex::new(HashMap::new()),
-            delivering: Mutex::new(std::collections::HashSet::new()),
+            delivering: Mutex::new(subagents::DeliverySlots::default()),
             subagent_pump_started: AtomicBool::new(false),
             shutdown_tx,
             subagent_wake: Arc::new(Notify::new()),

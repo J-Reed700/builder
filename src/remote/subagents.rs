@@ -30,10 +30,15 @@ use builder_store::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, atomic::Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+/// How long a chat that could not take its subagents' reports is left alone.
+/// Another process can free the chat without this host hearing of it, so the
+/// chat is asked again, and each time opens the store.
+const DELIVERY_RETRY: Duration = Duration::from_secs(2);
 
 /// Pending permission request raised by a running subagent, exposed in
 /// `GET /api/status` and answered via `POST /api/approval`.
@@ -96,9 +101,10 @@ pub(super) fn ensure_background_pump(shared: &Arc<Shared>) {
             }
             drain_approvals(&shared);
             dispatch_completions(&shared);
+            // Reports waiting for their chat need no faster turn: a run that
+            // ends wakes this loop, and any other wait has its own delay.
             let active = !shared.subagents.panel_snapshots(None).is_empty()
-                || !locked(&shared.subagent_approvals).is_empty()
-                || !shared.subagents.parents_awaiting_delivery().is_empty();
+                || !locked(&shared.subagent_approvals).is_empty();
             let delay = if active {
                 Duration::from_millis(50)
             } else {
@@ -148,7 +154,8 @@ pub(super) fn try_answer_approval(
 /// batch as a follow-up turn the host starts. A chat that is running,
 /// archived or paused on a turn keeps its reports queued: a report is not the
 /// instruction a paused turn waits for from the person. One delivery per chat
-/// at a time.
+/// at a time, and none for [`DELIVERY_RETRY`] after one the chat could not
+/// take.
 pub(super) fn dispatch_completions(shared: &Arc<Shared>) {
     if shared.closing.load(std::sync::atomic::Ordering::Acquire) {
         return;
@@ -162,18 +169,54 @@ pub(super) fn dispatch_completions(shared: &Arc<Shared>) {
             .map(|(id, _)| id.clone())
             .collect()
     };
-    for parent in shared.subagents.parents_awaiting_delivery() {
-        if busy.contains(&parent) || !locked(&shared.delivering).insert(parent.clone()) {
+    let awaiting = shared.subagents.parents_awaiting_delivery();
+    let now = Instant::now();
+    locked(&shared.delivering).forget_all_but(&awaiting);
+    for parent in awaiting {
+        if busy.contains(&parent) || !locked(&shared.delivering).begin(&parent, now) {
             continue;
         }
         let mut delivery = Delivery {
             shared: Arc::clone(shared),
             parent,
             in_flight: Vec::new(),
+            refused: false,
         };
-        tokio::spawn(async move {
-            deliver_reports(&delivery.shared, &delivery.parent, &mut delivery.in_flight).await;
-        });
+        tokio::spawn(async move { deliver_reports(&mut delivery).await });
+    }
+}
+
+/// The chats a delivery of subagent reports is under way for, and when those
+/// that could not take one are tried again.
+#[derive(Default)]
+pub(super) struct DeliverySlots {
+    under_way: HashSet<String>,
+    retry_at: HashMap<String, Instant>,
+}
+
+impl DeliverySlots {
+    /// Take `parent`'s slot, unless a delivery holds it or its retry is not
+    /// due at `now`.
+    fn begin(&mut self, parent: &str, now: Instant) -> bool {
+        if self.retry_at.get(parent).is_some_and(|at| now < *at) {
+            return false;
+        }
+        self.retry_at.remove(parent);
+        self.under_way.insert(parent.to_owned())
+    }
+
+    /// Free `parent`'s slot, for a delivery from `retry_at` on if given.
+    fn end(&mut self, parent: &str, retry_at: Option<Instant>) {
+        self.under_way.remove(parent);
+        if let Some(at) = retry_at {
+            self.retry_at.insert(parent.to_owned(), at);
+        }
+    }
+
+    /// Drop the retries of chats whose reports no longer wait: a run of the
+    /// chat may have taken them.
+    fn forget_all_but(&mut self, awaiting: &[String]) {
+        self.retry_at.retain(|parent, _| awaiting.contains(parent));
     }
 }
 
@@ -188,12 +231,15 @@ struct Delivery {
     parent: String,
     /// The sessions of the reports taken for this delivery and not settled.
     in_flight: Vec<String>,
+    /// The chat could not take its reports for now; they are still queued.
+    refused: bool,
 }
 
 impl Drop for Delivery {
     fn drop(&mut self) {
         self.shared.subagents.settle(&self.in_flight);
-        locked(&self.shared.delivering).remove(&self.parent);
+        let retry_at = self.refused.then(|| Instant::now() + DELIVERY_RETRY);
+        locked(&self.shared.delivering).end(&self.parent, retry_at);
     }
 }
 
@@ -206,10 +252,12 @@ enum Readiness {
     Gone,
 }
 
-async fn deliver_reports(shared: &Arc<Shared>, parent: &str, in_flight: &mut Vec<String>) {
+async fn deliver_reports(delivery: &mut Delivery) {
+    let shared = Arc::clone(&delivery.shared);
+    let parent = delivery.parent.clone();
     let readiness = {
-        let shared = Arc::clone(shared);
-        let parent = parent.to_owned();
+        let shared = Arc::clone(&shared);
+        let parent = parent.clone();
         tokio::task::spawn_blocking(move || -> anyhow::Result<Readiness> {
             let store = Store::open(&shared.options.home)?;
             if store.session(&parent).is_err() {
@@ -228,28 +276,27 @@ async fn deliver_reports(shared: &Arc<Shared>, parent: &str, in_flight: &mut Vec
     match readiness {
         Ok(Ok(Readiness::Ready)) => {}
         Ok(Ok(Readiness::Gone)) => {
-            let gone = shared.subagents.take_completions(Some(parent));
+            let gone = shared.subagents.take_completions(Some(&parent));
             shared.subagents.settle(&session_ids(&gone));
             return;
         }
-        _ => return,
+        _ => {
+            delivery.refused = true;
+            return;
+        }
     }
     let items = shared
         .subagents
-        .take_batch(parent, execution::MAX_PROMPT_BYTES);
+        .take_batch(&parent, execution::MAX_PROMPT_BYTES);
     if items.is_empty() {
         return;
     }
     let ids = session_ids(&items);
-    in_flight.clone_from(&ids);
+    delivery.in_flight.clone_from(&ids);
     let prompt = format_subagent_completion_prompt(&items);
-    let response = execution::trigger_background_followup(
-        Arc::clone(shared),
-        parent.to_owned(),
-        prompt,
-        ids.clone(),
-    )
-    .await;
+    let response =
+        execution::trigger_background_followup(Arc::clone(&shared), parent, prompt, ids.clone())
+            .await;
     let transient = response.status() == StatusCode::SERVICE_UNAVAILABLE
         || response.extensions().get::<Transient>().is_some();
     if response.status() == StatusCode::ACCEPTED {
@@ -259,13 +306,14 @@ async fn deliver_reports(shared: &Arc<Shared>, parent: &str, in_flight: &mut Vec
         // Busy for now (a run, another process, the host's run limit), or
         // paused or archived since it was checked: tried again later.
         shared.subagents.requeue(items);
+        delivery.refused = true;
     } else {
         // Refused for good (an unrunnable profile, a run that could not
         // start): the store keeps them undelivered, and the chat's next run
         // finds them ([`SubagentManager::recover`]).
         shared.subagents.settle(&ids);
     }
-    in_flight.clear();
+    delivery.in_flight.clear();
 }
 
 fn session_ids(items: &[builder_app::agent::SubagentCompletion]) -> Vec<String> {
@@ -527,17 +575,18 @@ mod tests {
         })
         .unwrap();
         let shared = control.shared.clone();
-        assert!(locked(&shared.delivering).insert("chat".into()));
+        assert!(locked(&shared.delivering).begin("chat", Instant::now()));
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _delivery = Delivery {
                 shared: Arc::clone(&shared),
                 parent: "chat".into(),
                 in_flight: vec!["child".into()],
+                refused: false,
             };
             panic!("the delivery panicked");
         }));
         assert!(panicked.is_err());
-        assert!(locked(&shared.delivering).insert("chat".into()));
+        assert!(locked(&shared.delivering).begin("chat", Instant::now()));
     }
 
     #[tokio::test]
@@ -782,22 +831,21 @@ mod tests {
         control.shutdown().await;
     }
 
-    #[tokio::test]
-    async fn get_status_is_read_only_and_does_not_dispatch_deliveries() {
-        use axum::body::Body;
-        use axum::http::Request;
+    /// A host whose background pump is stopped, and a chat with one finished
+    /// subagent whose report is queued for it.
+    fn host_with_a_queued_report(
+        home: &std::path::Path,
+        workspace: &std::path::Path,
+    ) -> (RemoteControl, Store, String) {
         use builder_core::domain::subagent::{
             SavedReport, SubagentFinishMeta, SubagentIsolation, SubagentMode, SubagentStartMeta,
             SubagentStatus,
         };
-        use tower::ServiceExt;
 
-        let home = tempfile::tempdir().unwrap();
-        let workspace = tempfile::tempdir().unwrap();
         let control = RemoteControl::new(RemoteOptions {
-            home: home.path().into(),
-            config_home: home.path().into(),
-            workspace: workspace.path().into(),
+            home: home.into(),
+            config_home: home.into(),
+            workspace: workspace.into(),
             profile: None,
             flags: Default::default(),
             approval: ApprovalMode::Ask,
@@ -805,15 +853,10 @@ mod tests {
             origin: "http://127.0.0.1:7432".into(),
         })
         .unwrap();
-        // Stop the background pump so we test GET /api/status in isolation.
         let _ = control.shared.shutdown_tx.send(true);
-        let token = control.token().to_owned();
-        let app = control.router();
 
-        let mut store = Store::open(home.path()).unwrap();
-        let parent = store
-            .create("hi", "local", workspace.path(), "system")
-            .unwrap();
+        let mut store = Store::open(home).unwrap();
+        let parent = store.create("hi", "local", workspace, "system").unwrap();
         let child = store
             .create_subagent(&parent, "call-done", "done", "system")
             .unwrap();
@@ -856,6 +899,20 @@ mod tests {
                 .unwrap(),
             1
         );
+        (control, store, parent)
+    }
+
+    #[tokio::test]
+    async fn get_status_is_read_only_and_does_not_dispatch_deliveries() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let (control, _store, parent) = host_with_a_queued_report(home.path(), workspace.path());
+        let token = control.token().to_owned();
+        let app = control.router();
         let version_before = control.shared.subagents.version();
 
         let req = Request::builder()
@@ -872,7 +929,60 @@ mod tests {
             control.shared.subagents.parents_awaiting_delivery(),
             vec![parent]
         );
-        assert!(locked(&control.shared.delivering).is_empty());
+        assert!(locked(&control.shared.delivering).under_way.is_empty());
         control.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_report_for_an_archived_chat_waits_without_being_tried_again_at_once() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let (control, mut store, parent) = host_with_a_queued_report(home.path(), workspace.path());
+        store.archive_chat(&parent, true).unwrap();
+
+        dispatch_completions(&control.shared);
+        assert!(
+            locked(&control.shared.delivering)
+                .under_way
+                .contains(&parent)
+        );
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !locked(&control.shared.delivering).under_way.is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            control.shared.subagents.parents_awaiting_delivery(),
+            vec![parent.clone()],
+            "the report stays queued"
+        );
+        let retry_at = locked(&control.shared.delivering).retry_at[&parent];
+        assert!(retry_at <= Instant::now() + DELIVERY_RETRY);
+        assert!(
+            !locked(&control.shared.delivering).begin(&parent, retry_at - Duration::from_millis(1))
+        );
+        assert!(locked(&control.shared.delivering).begin(&parent, retry_at));
+        control.shutdown().await;
+    }
+
+    #[test]
+    fn delivery_slots_hold_one_delivery_a_chat_and_forget_retries_no_longer_needed() {
+        let now = Instant::now();
+        let mut slots = DeliverySlots::default();
+        assert!(slots.begin("chat", now));
+        assert!(!slots.begin("chat", now), "one delivery at a time");
+        slots.end("chat", None);
+        assert!(slots.begin("chat", now), "a finished delivery frees it");
+
+        let later = now + DELIVERY_RETRY;
+        slots.end("chat", Some(later));
+        assert!(!slots.begin("chat", now));
+        assert!(slots.begin("other", now), "only the refusing chat waits");
+        slots.forget_all_but(&["chat".into()]);
+        assert!(!slots.begin("chat", now));
+        slots.forget_all_but(&[]);
+        assert!(slots.begin("chat", now), "its reports were taken since");
     }
 }

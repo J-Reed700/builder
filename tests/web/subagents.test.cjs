@@ -290,6 +290,25 @@ describe('subagent panel, /tasks, transcript viewer, and approvals', () => {
     expect(listLoads().map(c => c.path)).toEqual(['/api/sessions/one/subagents', '/api/sessions/one/subagents']);
   });
 
+  test('the Tasks list has the host look for tasks a restart cut short, and loads when it cannot', async () => {
+    await ready();
+    const recover = '/api/sessions/one/subagents/recover';
+    let status = 'running';
+    app.override(c => c.path === recover && c.method === 'POST', () => { status = 'failed'; return response({ recovered: 1 }); });
+    app.override(c => c.path === '/api/sessions/one/subagents', () => response({ subagents: [sampleSubagent({ status })] }));
+    await app.click('palette-open');
+    await app.type('palette-input', '/tasks');
+    app.get('palette-list').querySelector('button').click();
+    await app.flush();
+    expect(app.get('tasks-list').querySelector('.tag').textContent).toBe('failed');
+
+    route(recover, { error: 'The chat is in use' }, 409, 'POST');
+    await app.click('tasks-refresh');
+    expect(app.posts(recover)).toHaveLength(2);
+    expect(text('tasks-list')).toContain('Explore auth');
+    expect(app.get('error').hidden).toBe(true);
+  });
+
   test('a transcript turn with only tool calls shows the calls without an empty body', async () => {
     await ready();
     route('/api/status', { workspace: '/tmp/ws', approval_mode: 'ask', states: [{ phase: 'idle', session: 'one' }], subagents: [sampleSubagent()], subagent_approvals: [] });

@@ -81,6 +81,9 @@ async function loadTasks() {
   const list = $('tasks-list');
   list.replaceChildren(empty('Loading subagent tasks…'));
   try {
+    // Tasks a host restart cut short are still saved as running until the host
+    // looks for them. It cannot while the chat is busy; the list is right then.
+    await api(`sessions/${encodeURIComponent(chatId)}/subagents/recover`, {}).catch(() => {});
     const { subagents } = await api(`sessions/${encodeURIComponent(chatId)}/subagents`);
     if (version !== tasksVersion || epoch !== app.epoch || !$('tasks-dialog').open) return;
     if (!subagents.length) { list.replaceChildren(empty('No subagent tasks in this chat yet.')); return; }
