@@ -12,7 +12,7 @@ use crate::agent::{
     allowance::OutputAllowance,
     run::BudgetEnd,
     subagent::{
-        Delegated, FinalizePolicy, INSPECTION_TOOLS, MAX_REPORT_BYTES, Progress,
+        Delegated, FinalizePolicy, INSPECTION_TOOLS, MAX_REPORT_BYTES, Progress, ToolAllowlist,
         WorktreeFinalizeInput, clip, conclude_child_run, final_answer, finalize_readonly_outcome,
         finalize_worktree_outcome,
     },
@@ -38,7 +38,7 @@ pub(super) struct SpawnWorkerContext<'a> {
     pub(super) apply_patch: bool,
     pub(super) profile: &'a Profile,
     pub(super) workspace: &'a Workspace,
-    pub(super) tools: &'static [&'static str],
+    pub(super) tools: ToolAllowlist,
     pub(super) approval_mode: ApprovalMode,
     pub(super) endpoint_key: &'a str,
     pub(super) slot_budget: usize,
@@ -80,14 +80,15 @@ pub(super) fn run_spawned_worker<S: Repositories>(
                 provider,
                 ctx.profile.model.clone(),
                 ctx.profile.max_output_tokens,
-                ctx.tools,
+                ctx.tools.clone(),
             ),
             ctx.profile.clone(),
             child_workspace,
             ctx.session_id.to_owned(),
             ctx.approval_mode,
             None,
-        );
+        )
+        .with_tool_filter(Some(ctx.tools.filter()));
 
         let context_window = tokio::select! {
             window = child.effective_context() => (!*ctx.cancel_rx.borrow()).then_some(window),
@@ -284,6 +285,21 @@ async fn finish_spawned_run<S: Repositories>(
         }
     };
 
+    let _ = ctx
+        .workspace
+        .run_lifecycle_hook(
+            builder_tools::HookEvent::SubagentStop,
+            Some(ctx.description),
+            serde_json::json!({
+                "session_id": ctx.session_id,
+                "parent_session_id": ctx.parent_session,
+                "description": ctx.description,
+                "status": status.as_str(),
+                "actions": metrics.actions,
+            }),
+        )
+        .await;
+
     guard.finish(
         child_store,
         WorkerEnd {
@@ -344,7 +360,7 @@ pub(super) fn run_followup_worker<S: Repositories>(
                 ctx.provider,
                 ctx.child_profile.model.clone(),
                 ctx.child_profile.max_output_tokens,
-                &INSPECTION_TOOLS[..],
+                ToolAllowlist::Static(&INSPECTION_TOOLS[..]),
             ),
             ctx.child_profile.clone(),
             child_ws,
@@ -427,6 +443,21 @@ pub(super) fn run_followup_worker<S: Repositories>(
             Some(Err(err)) => followup_failure(err),
         };
         drop(forward);
+
+        let _ = ctx
+            .workspace
+            .run_lifecycle_hook(
+                builder_tools::HookEvent::SubagentStop,
+                Some(ctx.description),
+                serde_json::json!({
+                    "session_id": ctx.child_session,
+                    "parent_session_id": guard.parent_id,
+                    "description": ctx.description,
+                    "status": status.as_str(),
+                    "actions": progress.actions,
+                }),
+            )
+            .await;
 
         guard.finish(
             child_store,

@@ -8,15 +8,15 @@ use super::{
     driver::drive_foreground,
     handle_memory_command, handle_settings_command,
     overrides::{handle_effort_command, handle_model_command, handle_set_command},
-    permissions::prompt_subagent_approval,
+    permissions::{Refusal, prompt_subagent_approval},
     prepare_images, print_help_request, report, restored_answer, review,
     routing::handle_routing_command,
     session_commands::{
         handle_approval_command, handle_connect_command, handle_escalate_command,
-        handle_plan_command, handle_profile_command, handle_rewind_command, handle_undo_command,
-        print_status_panel,
+        handle_fork_command, handle_plan_command, handle_profile_command, handle_rewind_command,
+        handle_undo_command, print_status_panel, resolve_custom_command,
     },
-    session_routing, start_idle_work, submit_prepared,
+    session_routing, start_idle_work, submit_prepared_with_context,
     tasks::{InteractivePoll, handle_tasks_command, inspect_subagent_transcript},
 };
 use anyhow::Result;
@@ -60,6 +60,8 @@ pub(super) struct Chat<'a> {
     /// A delivery of subagent reports that failed waits for the person's next
     /// input before it is tried again, rather than failing at every prompt.
     deliveries_held: bool,
+    /// Session locks acquired for sessions created via `/fork` during this chat.
+    fork_locks: Vec<builder_store::SessionGuard>,
 }
 
 /// Whether the chat goes on after a line.
@@ -98,17 +100,31 @@ impl<'a> Chat<'a> {
         // Where the routing stood and which files the model had seen, as the
         // session was left.
         state.resume_state(store, agent)?;
-        ui::banner(
+        let existing = store.messages(&agent.session)?;
+        let effort = agent
+            .profile
+            .reasoning_effort
+            .map(|level| level.to_string());
+        let banner_meta = ui::BannerMeta {
+            effort: effort.as_deref(),
+            context_used: agent
+                .profile
+                .context_tokens
+                .map(|_| agent.context_used(store, &existing)),
+            context_limit: agent.profile.context_tokens,
+        };
+        ui::banner_with_meta(
             &state.profile_name,
             &agent.profile.model,
             agent.workspace.root(),
             &agent.session,
             approval_label(agent.approval),
+            &banner_meta,
         );
         if let Some(line) = session_routing(state.overrides()) {
-            eprintln!("  {}", style(ui::safe(&line)).dim());
+            eprintln!("  {}", ui::theme::muted(&ui::safe(&line)));
         }
-        show_restored(agent, store)?;
+        show_restored(agent, store, &existing)?;
         let subagents = SubagentManager::new(true);
         // Subagents the last process left running are interrupted, and
         // reports this session never received are queued; they are delivered
@@ -124,6 +140,11 @@ impl<'a> Chat<'a> {
         let plain = plain_requested
             || std::env::var("TERM").is_ok_and(|term| term == "dumb")
             || !io::stdout().is_terminal();
+        if io::stdin().is_terminal() {
+            agent.set_question_handler(Some(Arc::new(super::ask_user::TerminalQuestionHandler {
+                plain,
+            })));
+        }
         Ok(Self {
             agent,
             store,
@@ -134,7 +155,13 @@ impl<'a> Chat<'a> {
             editor: Composer::default(),
             plain,
             deliveries_held: false,
+            fork_locks: Vec::new(),
         })
+    }
+
+    /// Run `SessionStart` hooks when the interactive chat opens.
+    pub(super) async fn run_session_start(&self) -> builder_tools::LifecycleOutcome {
+        self.agent.run_session_start_hooks().await
     }
 
     /// Send the prompt the session was started with. It came from the command
@@ -165,12 +192,14 @@ impl<'a> Chat<'a> {
 
     /// Stop what runs in the background, and save where the session stands.
     pub(super) async fn close(mut self) {
+        self.agent.set_question_handler(None);
         self.cancel_compaction().await;
         self.subagents.stop_all();
         self.subagents
             .wait_until_idle(std::time::Duration::from_secs(5))
             .await;
         maintenance::stop(&mut self.idle_work).await;
+        let _ = self.agent.run_session_end_hooks().await;
         if let Err(error) = self.state.save_state(self.store, self.agent) {
             report(&error);
         }
@@ -437,6 +466,13 @@ impl<'a> Chat<'a> {
                 let undone = handle_undo_command(line, self.agent, self.store);
                 self.took_back(undone);
             }
+            _ if let Some(args) = arguments(line, "/fork") => {
+                self.pause_upkeep().await;
+                match handle_fork_command(args, self.agent, self.store, &mut self.state) {
+                    Ok(guard) => self.fork_locks.push(guard),
+                    Err(error) => report(&error),
+                }
+            }
             _ if let Some(path) = line.strip_prefix("/attach ")
                 && !line.contains('\n') =>
             {
@@ -458,6 +494,11 @@ impl<'a> Chat<'a> {
                 self.pause_upkeep().await;
                 self.say(args, Attach::Command).await;
             }
+            _ if let Some((name, expanded)) = resolve_custom_command(self.agent, line) => {
+                eprintln!("  {} {}", style("command").dim(), ui::safe(&name));
+                self.pause_upkeep().await;
+                self.say(&expanded, Attach::Composer).await;
+            }
             _ if let Some(problem) = unknown_command(line) => eprintln!("{problem}"),
             _ => {
                 self.pause_upkeep().await;
@@ -470,8 +511,16 @@ impl<'a> Chat<'a> {
     /// Save `text` as the person's message, with the pictures `attach` finds
     /// in it, and drive the turn it starts.
     async fn say(&mut self, text: &str, attach: Attach<'_>) {
-        let sent = prepare_images(self.agent, text, attach)
-            .and_then(|prepared| submit_prepared(self.agent, self.store, prepared));
+        let prepared = match prepare_images(self.agent, text, attach) {
+            Ok(prepared) => prepared,
+            Err(error) => return report(&error),
+        };
+        let hook_context = match self.agent.run_user_prompt_hooks(&prepared.text).await {
+            Ok(ctx) => ctx,
+            Err(error) => return report(&error),
+        };
+        let sent =
+            submit_prepared_with_context(self.agent, self.store, prepared, hook_context.as_deref());
         self.send(sent).await;
     }
 
@@ -493,6 +542,7 @@ impl<'a> Chat<'a> {
                 self.agent,
                 self.store,
                 true,
+                self.plain,
                 &mut self.state,
                 &mut self.idle_work,
                 Some(Arc::clone(&self.subagents)),
@@ -514,7 +564,7 @@ impl<'a> Chat<'a> {
             return false;
         };
         if !request.is_cancelled() {
-            let allowed = prompt_subagent_approval(&request);
+            let allowed = prompt_subagent_approval(&request, self.plain, &mut Refusal::default());
             let _ = request.respond(allowed);
         }
         true
@@ -632,12 +682,25 @@ impl<'a> Chat<'a> {
         } else {
             self.store.history_messages(&self.agent.session)?
         };
+        let width = ui::markdown_width();
         for message in history.iter().filter(|m| m.role != Role::System) {
-            println!(
-                "\n{}\n{}",
-                style(&message.role).bold(),
-                ui::safe(message.content.as_deref().unwrap_or("[tool call]"))
-            );
+            let header = match message.role {
+                Role::Assistant => ui::theme::accent("Builder"),
+                Role::User => ui::theme::title("You"),
+                _ => ui::theme::muted(&message.role.to_string()),
+            };
+            match (&message.role, message.content.as_deref()) {
+                (Role::Assistant, Some(content)) if !content.trim().is_empty() => {
+                    let rendered = ui::render_markdown(content, width);
+                    println!("\n  {header}\n{rendered}");
+                }
+                (_, Some(content)) => {
+                    println!("\n  {header}\n  {}", ui::safe(content));
+                }
+                (_, None) => {
+                    println!("\n  {header}\n  {}", ui::theme::muted("[tool call]"));
+                }
+            }
         }
         Ok(())
     }
@@ -767,15 +830,19 @@ impl<'a> Chat<'a> {
 
 /// What the session held when it was left: how many messages, the last
 /// answer, an unfinished todo list and a paused turn.
-fn show_restored(agent: &Agent<Endpoint>, store: &Store) -> Result<()> {
-    let existing = store.messages(&agent.session)?;
+fn show_restored(
+    agent: &Agent<Endpoint>,
+    store: &Store,
+    existing: &[builder_core::domain::protocol::Message],
+) -> Result<()> {
     if existing.len() > 1 {
         eprintln!(
             "  {}",
-            style(format!("Restored {} messages from disk", existing.len())).dim()
+            ui::theme::muted(&format!("Restored {} messages from disk", existing.len()))
         );
-        if let Some(answer) = restored_answer(&existing) {
-            println!("\n{}\n", ui::safe(answer));
+        if let Some(answer) = restored_answer(existing) {
+            let rendered = ui::render_markdown(answer, ui::markdown_width());
+            println!("\n{rendered}\n");
         }
         if let Some(list) = store
             .todos(&agent.session)?
@@ -784,7 +851,7 @@ fn show_restored(agent: &Agent<Endpoint>, store: &Store) -> Result<()> {
             ui::print_todos(&list);
         }
     }
-    if pending(&existing) {
+    if pending(existing) {
         eprintln!("  Paused turn restored. Send a follow-up, /retry, /cancel, or /rewind.");
     }
     Ok(())

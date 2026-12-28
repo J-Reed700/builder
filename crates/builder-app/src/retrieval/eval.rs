@@ -12,12 +12,19 @@ pub struct Region {
 
 #[derive(Debug, Serialize)]
 pub struct Metrics {
+    /// `1 / rank` of the first result whose line range overlaps an expected region (0 if none).
     pub passage_reciprocal_rank: f64,
+    /// Fraction of expected files found anywhere in the results.
     pub file_recall: f64,
+    /// `1 / rank` of the first expected file in the results (0 if none).
     pub reciprocal_rank: f64,
+    /// File ranking quality from 0.0 to 1.0 (higher when expected files appear near the top).
     pub file_ndcg: f64,
+    /// Fraction of expected source lines covered by the returned regions.
     pub line_recall: f64,
+    /// Total unique lines returned across all result regions.
     pub returned_lines: usize,
+    /// Fraction of returned lines that actually overlap expected regions.
     pub relevant_line_precision: f64,
 }
 
@@ -58,42 +65,47 @@ pub fn score(relevant: &[Region], ranked: &[Region]) -> Result<Metrics> {
         !relevant.is_empty(),
         "Positive retrieval cases require source labels"
     );
-    let gold = ranges(relevant)?;
+    let expected = ranges(relevant)?;
     let retrieved = ranges(ranked)?;
     let mut seen = BTreeSet::new();
     let mut hits = 0;
     let mut reciprocal_rank = 0.0;
-    let mut dcg = 0.0;
+    let mut ranked_gain = 0.0;
     for region in ranked {
         if !seen.insert(region.path.as_str()) {
             continue;
         }
-        if gold.contains_key(region.path.as_str()) {
+        if expected.contains_key(region.path.as_str()) {
             hits += 1;
             if reciprocal_rank == 0.0 {
                 reciprocal_rank = 1.0 / seen.len() as f64;
             }
-            dcg += 1.0 / ((seen.len() + 1) as f64).log2();
+            ranked_gain += 1.0 / ((seen.len() + 1) as f64).log2();
         }
     }
-    let ideal: f64 = (0..gold.len().min(seen.len()))
+    let ideal_gain: f64 = (0..expected.len().min(seen.len()))
         .map(|i| 1.0 / ((i + 2) as f64).log2())
         .sum();
     let count = |spans: &BTreeMap<&str, Vec<(usize, usize)>>| -> Result<usize> {
-        spans.values().flatten().try_fold(0usize, |total, (s, e)| {
-            total
-                .checked_add(e - s)
-                .ok_or_else(|| anyhow::anyhow!("Source coverage overflow"))
-        })
+        spans
+            .values()
+            .flatten()
+            .try_fold(0usize, |total, (start, end)| {
+                total
+                    .checked_add(end - start)
+                    .ok_or_else(|| anyhow::anyhow!("Source coverage overflow"))
+            })
     };
-    let total = count(&gold)?;
+    let expected_lines = count(&expected)?;
     let returned_lines = count(&retrieved)?;
     let mut overlap = 0;
-    for (path, spans) in &gold {
-        if let Some(found) = retrieved.get(path) {
-            for &(s, e) in spans {
-                for &(a, b) in found {
-                    overlap += e.min(b).saturating_sub(s.max(a));
+    for (path, expected_spans) in &expected {
+        if let Some(found_spans) = retrieved.get(path) {
+            for &(exp_start, exp_end) in expected_spans {
+                for &(got_start, got_end) in found_spans {
+                    overlap += exp_end
+                        .min(got_end)
+                        .saturating_sub(exp_start.max(got_start));
                 }
             }
         }
@@ -110,10 +122,14 @@ pub fn score(relevant: &[Region], ranked: &[Region]) -> Result<Metrics> {
         .map_or(0.0, |rank| 1.0 / (rank + 1) as f64);
     Ok(Metrics {
         passage_reciprocal_rank,
-        file_recall: hits as f64 / gold.len() as f64,
+        file_recall: hits as f64 / expected.len() as f64,
         reciprocal_rank,
-        file_ndcg: if ideal > 0.0 { dcg / ideal } else { 0.0 },
-        line_recall: overlap as f64 / total as f64,
+        file_ndcg: if ideal_gain > 0.0 {
+            ranked_gain / ideal_gain
+        } else {
+            0.0
+        },
+        line_recall: overlap as f64 / expected_lines as f64,
         returned_lines,
         relevant_line_precision: if returned_lines > 0 {
             overlap as f64 / returned_lines as f64

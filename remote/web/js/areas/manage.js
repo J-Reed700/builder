@@ -1,28 +1,36 @@
-// Chat management: rename, rewind and undo (with confirmation), clear, cancel and compact, then archive and transcript export.
+// Chat management: rename, rewind and undo (with confirmation), per-message rewind, clear, cancel and compact, archive and transcript export.
 import { api } from '../core/api.js';
-import { run } from './chat.js';
 import { drafts } from '../core/composer.js';
 import { $, copyText, el, error, guard, notice } from '../core/dom.js';
-import { openSession, sessions } from './sessions.js';
 import { app } from '../core/state.js';
+import { run } from './chat.js';
+import { onSessionAction, openSession, sessions } from './sessions.js';
+import { onRewindTurn } from './transcript.js';
 
 let exportUrl = null, dialog = {};
-export function showDialog(action, title, description, confirm) {
+
+export function showDialog(action, title, description, confirm, extra = {}) {
   // Whether files are restored is the chat's the dialog was opened on, as
   // its description says, however the open chat changes before it is sent.
-  dialog = { action, id: app.selected, tip: app.info?.tip, confirmed: false, restores: restoresFiles() };
+  dialog = {
+    action, id: extra.id ?? app.selected, tip: app.info?.tip, confirmed: false,
+    restores: restoresFiles(), turns: extra.turns ?? 1,
+  };
   $('dialog-title').textContent = title; $('dialog-description').textContent = description; $('dialog-confirm').textContent = confirm;
-  $('chat-name').hidden = $('rename-label').hidden = action !== 'rename'; $('chat-name').required = action === 'rename'; $('chat-name').value = app.info?.title || '';
+  $('chat-name').hidden = $('rename-label').hidden = action !== 'rename'; $('chat-name').required = action === 'rename';
+  $('chat-name').value = extra.title ?? app.info?.title ?? '';
   $('dialog-files').hidden = true;
   // `/rewind --keep-files`: only where files would be restored at all.
   $('keep-files-option').hidden = action !== 'rewind' || !dialog.restores; $('keep-files').checked = false;
   $('manage-dialog').showModal(); if (action === 'rename') $('chat-name').select();
 }
-$('rename').onclick = () => showDialog('rename', 'Name this chat', 'Give this chat a new name.', 'Save name');
+
 // Files are restored only where runs may write: not on a read-only host, nor
 // in a chat started read-only.
 const restoresFiles = () => !app.readOnlyHost && !app.info?.approval_locked;
 const rewound = 'Archive the last turn and put its prompt back in the composer? This replaces any unsent draft.';
+
+$('rename').onclick = () => showDialog('rename', 'Name this chat', 'Give this chat a new name.', 'Save name');
 $('rewind').onclick = () => !restoresFiles()
   ? showDialog('rewind', 'Rewind the last turn?', `${rewound} Read-only: files will not be restored.`, 'Rewind turn')
   : showDialog('rewind', 'Rewind the last turn and restore files?', `${rewound} Files it changed will be restored.`, 'Rewind turn');
@@ -33,6 +41,23 @@ $('clear-chat').onclick = () => showDialog('clear', 'Clear this conversation?', 
 $('cancel-turn').onclick = () => showDialog('cancel', 'Cancel the saved turn?', 'Stop this unfinished turn without replaying tools? Completed changes stay.', 'Cancel turn');
 $('compact').onclick = () => showDialog('compact', 'Compact context?', 'Summarize older messages to free context? Full history stays saved.', 'Compact');
 $('dialog-cancel').onclick = () => $('manage-dialog').close();
+
+onRewindTurn(turns => {
+  const label = turns === 1 ? 'the last turn' : `the last ${turns} turns`;
+  const desc = restoresFiles()
+    ? `Archive ${label} and restore the files changed?`
+    : `Archive ${label}? Read-only: files will not be restored.`;
+  showDialog('undo', `Rewind ${label}?`, desc, 'Rewind', { turns });
+});
+
+onSessionAction((action, session) => {
+  if (action === 'rename') {
+    showDialog('rename', 'Name this chat', 'Give this chat a new name.', 'Save name', { id: session.id, title: session.title });
+  } else {
+    guard(() => changeChat(session.id, { action: 'archive', archived: !session.archived }))();
+  }
+});
+
 // The host lists the files an undo or rewind would restore or delete and
 // waits. The request is sent again with `confirm: true` only when the person
 // confirms that list.
@@ -45,11 +70,11 @@ function askToConfirmRestore(files) {
   $('chat-name').hidden = $('rename-label').hidden = $('keep-files-option').hidden = true;
   $('manage-dialog').showModal();
 }
+
 async function changeChat(id, change) {
   const result = await api(`sessions/${id}`, change);
   app.states = app.states.filter(s => s.session !== id);
   if (change.action === 'rewind') {
-    // An empty draft is a valid answer; only a missing one is over the limit.
     const draft = result.draft ?? null;
     if (draft) drafts.set(id, draft); else drafts.delete(id);
     if (app.selected === id) $('prompt').value = draft || '';
@@ -59,18 +84,20 @@ async function changeChat(id, change) {
   if (change.action === 'undo') notice(`Undid ${result.undone} turn(s); ${restored}.`);
   if (change.action === 'rewind' && change.restore_files) notice(`Rewound the last turn; ${restored}.`);
   if (change.action === 'clear') notice(`Conversation cleared (${result.archived} message(s) archived); starting fresh.`);
-  if (result.uncertain) error(`${result.uncertain} uncertain tool execution(s) need inspection on the host before continuing.`);
+  const problems = [...(result.warnings || [])];
+  if (result.uncertain) problems.push(`${result.uncertain} uncertain tool execution(s) need inspection on the host before continuing.`);
+  if (problems.length) error(problems.join('\n'));
   if (app.selected === id) await openSession(id);
   await sessions();
 }
+
 $('manage-form').onsubmit = async e => {
-  e.preventDefault(); const { action, id, tip, confirmed, restores } = dialog;
-  // A confirmed list was asked for because the files were to be restored.
+  e.preventDefault(); const { action, id, tip, confirmed, restores, turns } = dialog;
   const keepFiles = action === 'rewind' && !confirmed && $('keep-files').checked;
   $('manage-dialog').close();
   const restore = { restore_files: restores && !keepFiles, ...(confirmed ? { confirm: true } : {}) };
   const extra = action === 'rename' ? { title: $('chat-name').value }
-    : action === 'undo' ? { expected_tip: tip, turns: 1, ...restore }
+    : action === 'undo' ? { expected_tip: tip, turns, ...restore }
     : action === 'rewind' ? { expected_tip: tip, ...restore }
     : { expected_tip: tip };
   try { if (action === 'compact') { if (app.selected === id) await run({ action: 'compact' }); } else await changeChat(id, { action, ...extra }); }
@@ -79,7 +106,9 @@ $('manage-form').onsubmit = async e => {
     else error(failure.message + ' · Refresh this chat before trying again.');
   }
 };
+
 $('archive-chat').onclick = guard(() => changeChat(app.selected, { action: 'archive', archived: !app.info.archived }));
+
 $('export').onclick = async () => {
   const id = app.selected, title = app.info?.title || 'Builder chat', version = app.connection, include = $('archived').checked; $('export').disabled = true;
   try {

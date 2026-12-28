@@ -95,12 +95,18 @@ pub(super) fn ensure_background_pump(shared: &Arc<Shared>) {
     let shared = Arc::clone(shared);
     let mut shutdown = shared.shutdown_tx.subscribe();
     handle.spawn(async move {
+        let mut last_version = shared.subagents.version();
         loop {
             if shared.closing.load(Ordering::Acquire) || *shutdown.borrow() {
                 break;
             }
-            drain_approvals(&shared);
+            let approvals_changed = drain_approvals(&shared);
             dispatch_completions(&shared);
+            let version = shared.subagents.version();
+            if approvals_changed || version != last_version {
+                last_version = version;
+                shared.notify_event();
+            }
             // Reports waiting for their chat need no faster turn: a run that
             // ends wakes this loop, and any other wait has its own delay.
             let active = !shared.subagents.panel_snapshots(None).is_empty()
@@ -123,14 +129,18 @@ pub(super) fn ensure_background_pump(shared: &Arc<Shared>) {
 /// Prune cancelled subagent approvals and move newly arrived requests into
 /// `shared.subagent_approvals` so live prompts stay visible across `/api/status`
 /// polls until answered or cancelled.
-pub(super) fn drain_approvals(shared: &Shared) {
+pub(super) fn drain_approvals(shared: &Shared) -> bool {
     let mut map = locked(&shared.subagent_approvals);
+    let before = map.len();
     map.retain(|_, pending| !pending.request.is_cancelled());
+    let mut changed = map.len() != before;
     while let Some(request) = shared.subagents.take_approval(None) {
         if !request.is_cancelled() {
             map.insert(request.id.clone(), SubagentApprovalPending { request });
+            changed = true;
         }
     }
+    changed
 }
 
 /// Answer a pending subagent approval if `approval_id` belongs to one.
@@ -143,6 +153,7 @@ pub(super) fn try_answer_approval(
         let mut map = locked(&shared.subagent_approvals);
         map.remove(approval_id)?
     };
+    shared.notify_event();
     Some(if pending.request.respond(allow) {
         Json(json!({"accepted": true})).into_response()
     } else {

@@ -137,7 +137,7 @@ fn a_project_adds_text_to_the_system_prompt_and_the_last_file_wins() {
     .unwrap();
     assert_eq!(stack.system_prompt(), Some("second"));
     assert_eq!(
-        resolve(&stack).provenance.get("system_prompt"),
+        resolve(&stack).sources.get("system_prompt"),
         Some(&Source::Project(PathBuf::from(".builder/config.toml")))
     );
     let one = open("system_prompt = \"  just this  \"").unwrap();
@@ -262,7 +262,7 @@ fn a_project_cannot_loosen_the_sandbox() {
     assert_eq!(stack.config().sandbox.allow_network, Some(false));
     let resolved = resolve(&stack);
     assert_eq!(
-        resolved.provenance.get("sandbox.enabled"),
+        resolved.sources.get("sandbox.enabled"),
         Some(&Source::Project(".builder.toml".into()))
     );
     // The user's own config is untouched by the view.
@@ -294,7 +294,7 @@ allow_shell_prefixes = []
         "permissions.allow_tools",
         "permissions.allow_shell_prefixes",
     ] {
-        assert!(resolved.provenance.get(key).is_some(), "{key}");
+        assert!(resolved.sources.get(key).is_some(), "{key}");
     }
 
     // A project that says nothing about allow leaves it alone.
@@ -781,7 +781,7 @@ fn the_layers_apply_user_then_preset_then_project_then_session_then_flags() {
     assert!(profile.stream, "a flag beats the preset's false");
     assert!(!profile.tools, "the session's own");
     assert!(!profile.pipeline.subagents, "the project's");
-    let from = |key: &str| resolved.provenance.get(key).cloned();
+    let from = |key: &str| resolved.sources.get(key).cloned();
     assert_eq!(from("pipeline.parallel_tools"), Some(Source::Cli));
     assert_eq!(from("max_output_tokens"), Some(Source::Session));
     assert_eq!(from("stream"), Some(Source::Cli));
@@ -816,10 +816,10 @@ fn a_preset_is_chosen_by_the_model_the_top_layer_selects() {
         .unwrap();
     assert_eq!(resolved.profile.context_tokens, Some(200_000));
     assert_eq!(
-        resolved.provenance.get("context_tokens"),
+        resolved.sources.get("context_tokens"),
         Some(&Source::Preset("other".into()))
     );
-    assert_eq!(resolved.provenance.get("model"), Some(&Source::Session));
+    assert_eq!(resolved.sources.get("model"), Some(&Source::Session));
 }
 
 #[test]

@@ -16,13 +16,18 @@ use axum::{
     Json, Router,
     extract::State,
     http::StatusCode,
-    response::{IntoResponse, Response},
+    response::{
+        IntoResponse, Response,
+        sse::{Event as SseEvent, KeepAlive, Sse},
+    },
     routing::{get, post},
 };
 use builder_app::agent::ApprovalMode;
+use futures_util::stream;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    convert::Infallible,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -34,19 +39,22 @@ use uuid::Uuid;
 
 /// The most a run's message may hold, in bytes.
 pub(crate) const MAX_PROMPT_BYTES: usize = 64 * 1024;
+/// Minimum coalescing window between rapid SSE status pushes so token bursts
+/// stay smooth without flooding the browser.
+const SSE_COALESCE: Duration = Duration::from_millis(30);
 
 pub(crate) fn router() -> Router<Arc<Shared>> {
     Router::new()
         .route("/api/status", get(status))
+        .route("/api/events", get(events))
         .route("/api/run", post(start))
         .route("/api/pause", post(pause))
         .route("/api/approval", post(approval))
 }
 
-/// Pure read-only status snapshot. Subagent approval draining and completion
-/// delivery run on the host's background subagent coordinator rather than as
-/// side effects of HTTP `GET`.
-async fn status(State(shared): State<Arc<Shared>>) -> Response {
+/// Build the pure read-only status snapshot shared by `GET /api/status` and
+/// `GET /api/events`.
+pub(super) fn status_payload(shared: &Shared) -> Value {
     let registry = locked(&shared.registry);
     let states: Vec<Value> = registry
         .order
@@ -78,7 +86,7 @@ async fn status(State(shared): State<Arc<Shared>>) -> Response {
             })
             .collect()
     };
-    Json(json!({
+    json!({
         "workspace": shared.options.workspace,
         "root": shared.options.workspace,
         "approval_mode": shared.options.approval.name(),
@@ -90,8 +98,74 @@ async fn status(State(shared): State<Arc<Shared>>) -> Response {
         "subagent_version": subagent_version,
         "subagent_approvals": subagent_approvals,
         "max_concurrent_runs": MAX_RUNS
-    }))
-    .into_response()
+    })
+}
+
+/// Pure read-only status snapshot. Subagent approval draining and completion
+/// delivery run on the host's background subagent coordinator rather than as
+/// side effects of HTTP `GET`.
+async fn status(State(shared): State<Arc<Shared>>) -> Response {
+    Json(status_payload(&shared)).into_response()
+}
+
+/// Live Server-Sent Events stream emitting `status` snapshots whenever runs,
+/// previews, thinking, approvals, or subagents change.
+async fn events(State(shared): State<Arc<Shared>>) -> Response {
+    if shared.closing.load(Ordering::Acquire) {
+        return stopping();
+    }
+    let Ok(permit) = shared.sse_clients.clone().try_acquire_owned() else {
+        return problem(StatusCode::TOO_MANY_REQUESTS, "Too many live event streams");
+    };
+    let events_rx = shared.events_tx.subscribe();
+    let shutdown_rx = shared.shutdown_tx.subscribe();
+    struct SseState {
+        shared: Arc<Shared>,
+        events_rx: watch::Receiver<u64>,
+        shutdown_rx: watch::Receiver<bool>,
+        sent_initial: bool,
+        _permit: tokio::sync::OwnedSemaphorePermit,
+    }
+    let initial = SseState {
+        shared,
+        events_rx,
+        shutdown_rx,
+        sent_initial: false,
+        _permit: permit,
+    };
+    let stream = stream::unfold(initial, |mut state| async move {
+        if !state.sent_initial {
+            state.sent_initial = true;
+            let _ = state.events_rx.borrow_and_update();
+            let data = status_payload(&state.shared).to_string();
+            return Some((
+                Ok::<SseEvent, Infallible>(SseEvent::default().event("status").data(data)),
+                state,
+            ));
+        }
+        if state.shared.closing.load(Ordering::Acquire) || *state.shutdown_rx.borrow() {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            _ = super::worker::cancelled(&mut state.shutdown_rx) => None,
+            changed = state.events_rx.changed() => {
+                if changed.is_err() || state.shared.closing.load(Ordering::Acquire) {
+                    return None;
+                }
+                tokio::time::sleep(SSE_COALESCE).await;
+                let _ = state.events_rx.borrow_and_update();
+                let data = status_payload(&state.shared).to_string();
+                Some((
+                    Ok::<SseEvent, Infallible>(SseEvent::default().event("status").data(data)),
+                    state,
+                ))
+            }
+        }
+    });
+    Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+        .into_response()
 }
 
 /// Start the run that delivers the reports of the subagent sessions in
@@ -264,11 +338,21 @@ async fn start_run(shared: Arc<Shared>, request: RunRequest) -> Result<Response,
     let run = register(&shared, &session, &input, cancel);
     drop(gate);
     let (started, ready) = tokio::sync::oneshot::channel();
-    if let Err(error) = spawn_worker(shared, run.clone(), input, receiver, started, permit) {
+    if let Err(error) = spawn_worker(
+        shared.clone(),
+        run.clone(),
+        input,
+        receiver,
+        started,
+        permit,
+    ) {
         run.done.store(true, Ordering::Release);
-        let mut state = locked(&run.snapshot);
-        state.phase = Phase::Failed;
-        state.error = Some("Could not start host worker".into());
+        {
+            let mut state = locked(&run.snapshot);
+            state.phase = Phase::Failed;
+            state.error = Some("Could not start host worker".into());
+        }
+        shared.notify_event();
         return Err(failure(error.into()));
     }
     match ready.await {
@@ -417,6 +501,8 @@ fn register(
     }
     registry.order.push_back(session.to_owned());
     registry.runs.insert(session.to_owned(), run.clone());
+    drop(registry);
+    shared.notify_event();
     run
 }
 

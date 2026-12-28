@@ -1,13 +1,17 @@
 use super::{
     TerminalSession,
-    permissions::{PermissionPolicy, TerminalPolicy, prompt_subagent_approval},
+    ask_user::QuestionInterrupted,
+    permissions::{PermissionPolicy, Refusal, TerminalPolicy, prompt_subagent_approval},
     start_idle_work,
 };
 use anyhow::{Result, ensure};
-use builder::terminal::ui;
+use builder::terminal::{input::type_ahead, ui};
 use builder_app::maintenance::{self, IdleWorker};
 use builder_app::{
-    agent::{Agent, AgentEvent, Approval, MacroPhaseRouter, RunOptions, SubagentManager, pending},
+    agent::{
+        Agent, AgentEvent, Approval, ApprovalMode, MacroPhaseRouter, RunOptions, SubagentManager,
+        UserQuestionHandler, pending, permissions::PolicyDecision,
+    },
     session,
 };
 use builder_core::domain::execution::ExecutionRepository;
@@ -15,18 +19,27 @@ use builder_core::domain::session::JournalRepository;
 use builder_provider::Endpoint;
 use builder_store::Store;
 use builder_tools::Action;
-use std::sync::Arc;
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use std::{
+    io::{self, IsTerminal},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 pub(super) async fn drive_foreground(
     agent: &mut Agent<Endpoint>,
     store: &mut Store,
     interactive: bool,
+    plain: bool,
     state: &mut session::Session,
     idle_work: &mut Option<IdleWorker>,
     subagents: Option<Arc<SubagentManager>>,
 ) -> Result<()> {
     maintenance::stop(idle_work).await;
-    let result = drive_session(agent, store, interactive, state, subagents).await;
+    let result = drive_session(agent, store, interactive, plain, state, subagents).await;
     maintenance::reap(idle_work);
     // A `/review` runs in a checkout it removes when it ends: background
     // upkeep starts again once the session is back in the user's checkout.
@@ -48,6 +61,7 @@ pub(super) async fn drive_session(
     agent: &mut Agent<Endpoint>,
     store: &mut Store,
     interactive: bool,
+    plain: bool,
     state: &mut session::Session,
     subagents: Option<Arc<SubagentManager>>,
 ) -> Result<()> {
@@ -57,6 +71,7 @@ pub(super) async fn drive_session(
         agent,
         store,
         interactive,
+        plain,
         permissions,
         Some(router),
         subagents,
@@ -79,6 +94,24 @@ impl std::fmt::Display for Paused {
 
 impl std::error::Error for Paused {}
 
+/// Set when the user presses Ctrl+C at a prompt, where no signal arrives.
+#[derive(Default)]
+struct PauseRequest {
+    asked: AtomicBool,
+    wake: tokio::sync::Notify,
+}
+
+impl PauseRequest {
+    fn ask(&self) {
+        self.asked.store(true, Ordering::Release);
+        self.wake.notify_one();
+    }
+
+    fn is_asked(&self) -> bool {
+        self.asked.load(Ordering::Acquire)
+    }
+}
+
 /// Drive an isolated child agent (such as one reviewer inside `/review --panel`)
 /// without macro-phase routing or background subagents. Ctrl+C ends it with
 /// [`Paused`].
@@ -88,13 +121,23 @@ pub(super) async fn drive_isolated(
     interactive: bool,
     permissions: &mut PermissionPolicy,
 ) -> Result<()> {
-    drive_with_options(agent, store, interactive, permissions, None, None).await
+    drive_with_options(
+        agent,
+        store,
+        interactive,
+        !interactive,
+        permissions,
+        None,
+        None,
+    )
+    .await
 }
 
 async fn drive_with_options(
     agent: &mut Agent<Endpoint>,
     store: &mut Store,
     interactive: bool,
+    plain: bool,
     permissions: &mut PermissionPolicy,
     router: Option<&mut MacroPhaseRouter>,
     subagents: Option<Arc<SubagentManager>>,
@@ -103,6 +146,28 @@ async fn drive_with_options(
     // The approval callback and the event callback both need the policy; they
     // never run inside one another.
     let permissions = std::cell::RefCell::new(permissions);
+    // Allow standalone `Esc` to pause interactive (non-plain) runs alongside
+    // Ctrl+C without disabling output post-processing (OPOST) or SIGINT
+    // delivery (ISIG), and suspend it cleanly while approval prompts or
+    // `ask_user` read stdin.
+    let esc_guard = Arc::new(std::sync::Mutex::new(EscInterruptGuard::enter(
+        interactive && !plain,
+    )));
+    let esc_owner = EscGuardOwner(Arc::clone(&esc_guard));
+    let pause = Arc::new(PauseRequest::default());
+    let saved_question_handler = if interactive && !plain {
+        let original = agent.question_handler.clone();
+        if let Some(inner) = original.clone() {
+            agent.set_question_handler(Some(Arc::new(SuspendingQuestionHandler {
+                inner,
+                esc_guard: Arc::clone(&esc_guard),
+                pause: Arc::clone(&pause),
+            })));
+        }
+        Some(original)
+    } else {
+        None
+    };
     let approval_mode = agent.approval;
     let mut interrupted = false;
     let result = {
@@ -111,17 +176,52 @@ async fn drive_with_options(
             renderer.borrow_mut().event(event)
         };
         let mut approve = |approval: &Approval<'_>| {
-            dispatch_approval(
+            // Ctrl+C at one prompt answers every other call of the round.
+            if pause.is_asked() {
+                return false;
+            }
+            let prompts = will_prompt(&permissions.borrow(), approval_mode, approval);
+            if prompts {
+                renderer.borrow_mut().suspend();
+                esc_guard
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .suspend();
+            }
+            let refusal = std::cell::RefCell::new(Refusal::default());
+            let answer = dispatch_approval(
                 &mut permissions.borrow_mut(),
                 approval,
                 |permissions, action, reason| {
                     // The prompt that follows shows the call; this says why it
                     // is being asked about.
-                    eprintln!("{}", ui::safe(&format!("Asking because {reason}.")));
-                    permissions.ask_interactive(action)
+                    eprintln!("{}", ui::reveal(&format!("Asking because {reason}.")));
+                    permissions.ask_interactive(action, plain, &mut refusal.borrow_mut())
                 },
-                |permissions, action| permissions.authorize_interactive(approval_mode, action),
-            )
+                |permissions, action| {
+                    permissions.authorize_interactive(
+                        approval_mode,
+                        action,
+                        plain,
+                        &mut refusal.borrow_mut(),
+                    )
+                },
+            );
+            let Refusal {
+                feedback,
+                pause: paused,
+            } = refusal.into_inner();
+            if let Some(feedback) = feedback {
+                approval.explain_refusal(feedback);
+            }
+            if paused {
+                pause.ask();
+            }
+            if prompts {
+                esc_guard.lock().unwrap_or_else(|e| e.into_inner()).resume();
+                renderer.borrow_mut().resume();
+            }
+            answer
         };
         let subagents_for_poll = subagents.clone();
         let parent_session = agent.session.clone();
@@ -147,26 +247,61 @@ async fn drive_with_options(
                     interrupted = true;
                     break Err(Paused.into());
                 }
+                () = pause.wake.notified() => {
+                    interrupted = true;
+                    break Err(Paused.into());
+                }
                 result = &mut task => break result,
                 _ = frames.tick(), if interactive => {
                     renderer.borrow_mut().flush();
+                    if esc_guard
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .poll_interrupt()
+                    {
+                        interrupted = true;
+                        break Err(Paused.into());
+                    }
                     if let Some(manager) = &subagents_for_poll
                         && let Some(req) = manager.take_approval(Some(&parent_session))
                         && !req.is_cancelled()
                     {
-                        renderer.borrow_mut().finish();
-                        let allowed = prompt_subagent_approval(&req);
+                        renderer.borrow_mut().suspend();
+                        esc_guard.lock().unwrap_or_else(|e| e.into_inner()).suspend();
+                        let mut refusal = Refusal::default();
+                        let allowed = prompt_subagent_approval(&req, plain, &mut refusal);
+                        esc_guard.lock().unwrap_or_else(|e| e.into_inner()).resume();
+                        renderer.borrow_mut().resume();
                         let _ = req.respond(allowed);
+                        if refusal.pause {
+                            interrupted = true;
+                            break Err(Paused.into());
+                        }
                     }
                 }
             }
         }
     };
+    if let Some(original) = saved_question_handler {
+        agent.set_question_handler(original);
+    }
+    drop(esc_owner);
     renderer.borrow_mut().finish();
     if interrupted {
         store.interrupt_attempts(&agent.session)?;
     }
     result?;
+    ensure_complete(agent, store, interactive)
+}
+
+/// An error unless the task that just ended may count as done: see
+/// [`builder_app::agent::completion::Assessment::requires_attention`]. What
+/// failed along the way without deciding it is said on stderr.
+pub(super) fn ensure_complete(
+    agent: &Agent<Endpoint>,
+    store: &Store,
+    interactive: bool,
+) -> Result<()> {
     let assessment = builder_app::agent::completion::assess_in_detail(
         store,
         &agent.session,
@@ -208,6 +343,283 @@ fn dispatch_approval(
     }
 }
 
+fn will_prompt(
+    permissions: &PermissionPolicy,
+    mode: ApprovalMode,
+    approval: &Approval<'_>,
+) -> bool {
+    approval.ask_reason.is_some()
+        || permissions.evaluate(mode, approval.action) == PolicyDecision::Prompt
+}
+
+fn should_enable_esc_interrupt(
+    interactive: bool,
+    term: Option<&str>,
+    stdin_tty: bool,
+    stdout_tty: bool,
+) -> bool {
+    interactive && term != Some("dumb") && stdin_tty && stdout_tty
+}
+
+/// Safe cbreak-mode listener for standalone `Esc` interrupts during streaming
+/// runs. Keeps `OPOST` (so `println!`/`eprintln!` never staircase) and `ISIG`
+/// (so `Ctrl+C` still delivers `SIGINT`), suspends cleanly around approval
+/// prompts, and restores the terminal on drop.
+struct EscInterruptGuard {
+    enabled: bool,
+    active: bool,
+    #[cfg(unix)]
+    saved_stty: Option<String>,
+}
+
+impl EscInterruptGuard {
+    fn disable_and_restore(&mut self) {
+        self.suspend();
+        self.enabled = false;
+    }
+
+    fn enter(interactive: bool) -> Self {
+        let enabled = should_enable_esc_interrupt(
+            interactive,
+            std::env::var("TERM").ok().as_deref(),
+            io::stdin().is_terminal(),
+            io::stdout().is_terminal(),
+        );
+        if !enabled {
+            return Self {
+                enabled: false,
+                active: false,
+                #[cfg(unix)]
+                saved_stty: None,
+            };
+        }
+        #[cfg(unix)]
+        {
+            let saved = read_stty_state();
+            let active = saved.is_some() && apply_cbreak();
+            Self {
+                enabled: active,
+                active,
+                saved_stty: saved,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                enabled: true,
+                active: true,
+            }
+        }
+    }
+
+    fn suspend(&mut self) {
+        if !self.active {
+            return;
+        }
+        // A prompt that follows ignores what was typed before it.
+        self.poll_interrupt();
+        self.active = false;
+        #[cfg(unix)]
+        if let Some(state) = &self.saved_stty {
+            restore_stty_state(state);
+        }
+    }
+
+    fn resume(&mut self) {
+        if !self.enabled || self.active {
+            return;
+        }
+        #[cfg(unix)]
+        if self.saved_stty.is_some() {
+            self.active = apply_cbreak();
+        }
+        #[cfg(not(unix))]
+        {
+            self.active = true;
+        }
+    }
+
+    /// Whether the user asked to stop. What else they typed is kept for the
+    /// next draft.
+    fn poll_interrupt(&self) -> bool {
+        self.active && read_typed(&mut TerminalKeys)
+    }
+}
+
+/// Where typed keys come from.
+trait Keys {
+    /// The next one, if it arrives within `wait`.
+    fn next(&mut self, wait: Duration) -> Option<Event>;
+}
+
+struct TerminalKeys;
+
+impl Keys for TerminalKeys {
+    fn next(&mut self, wait: Duration) -> Option<Event> {
+        event::poll(wait)
+            .unwrap_or(false)
+            .then(|| event::read().ok())
+            .flatten()
+    }
+}
+
+/// How long the rest of a key's escape sequence may take to follow its Esc.
+const ESCAPE_GAP: Duration = Duration::from_millis(50);
+
+/// Take in what was typed; `true` at Ctrl+C or a press of Esc alone.
+fn read_typed(keys: &mut impl Keys) -> bool {
+    while let Some(event) = keys.next(Duration::ZERO) {
+        if !is_interrupt_event(&event) {
+            type_ahead(&event);
+        } else if !is_escape(&event) || !skip_escape_sequence(keys) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_escape(event: &Event) -> bool {
+    matches!(event, Event::Key(key) if key.code == KeyCode::Esc)
+}
+
+/// An arrow or Alt key can arrive in two reads, its Esc first: take in the
+/// rest. `false` when nothing follows, so it was the Esc key.
+fn skip_escape_sequence(keys: &mut impl Keys) -> bool {
+    let mut next = || match keys.next(ESCAPE_GAP) {
+        Some(Event::Key(KeyEvent {
+            code: KeyCode::Char(c),
+            ..
+        })) => Some(c),
+        _ => None,
+    };
+    match next() {
+        Some('[') => while next().is_some_and(|c| !('@'..='~').contains(&c)) {},
+        Some('O') => {
+            next();
+        }
+        // Alt and a letter.
+        Some(_) => {}
+        None => return false,
+    }
+    true
+}
+
+impl Drop for EscInterruptGuard {
+    fn drop(&mut self) {
+        self.suspend();
+    }
+}
+
+/// Ensures [`EscInterruptGuard`] restores terminal settings as soon as
+/// [`drive_with_options`] exits or is cancelled, even while a wrapped
+/// [`UserQuestionHandler`] holds an `Arc` handle.
+struct EscGuardOwner(Arc<std::sync::Mutex<EscInterruptGuard>>);
+
+impl Drop for EscGuardOwner {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .disable_and_restore();
+    }
+}
+
+/// Suspends [`EscInterruptGuard`] (restoring cooked line-editing + echo) while
+/// `ask_user` reads clarification responses from stdin, and resumes it on
+/// return or panic.
+struct SuspendingQuestionHandler {
+    inner: Arc<dyn UserQuestionHandler>,
+    esc_guard: Arc<std::sync::Mutex<EscInterruptGuard>>,
+    pause: Arc<PauseRequest>,
+}
+
+impl UserQuestionHandler for SuspendingQuestionHandler {
+    fn ask_user(
+        &self,
+        questions: &[builder_tools::UserQuestion],
+    ) -> Result<Vec<builder_tools::UserQuestionAnswer>> {
+        struct ResumeGuard<'a>(&'a std::sync::Mutex<EscInterruptGuard>);
+        impl Drop for ResumeGuard<'_> {
+            fn drop(&mut self) {
+                self.0.lock().unwrap_or_else(|e| e.into_inner()).resume();
+            }
+        }
+        self.esc_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .suspend();
+        let _resume = ResumeGuard(&self.esc_guard);
+        let answers = self.inner.ask_user(questions);
+        if answers
+            .as_ref()
+            .is_err_and(|error| error.is::<QuestionInterrupted>())
+        {
+            self.pause.ask();
+        }
+        answers
+    }
+}
+
+fn is_interrupt_event(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Key(KeyEvent {
+            code: KeyCode::Esc,
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Press,
+            ..
+        })
+    ) || matches!(
+        event,
+        Event::Key(KeyEvent {
+            code: KeyCode::Char('c'),
+            modifiers,
+            kind: KeyEventKind::Press,
+            ..
+        }) if modifiers.contains(KeyModifiers::CONTROL)
+    )
+}
+
+#[cfg(unix)]
+fn read_stty_state() -> Option<String> {
+    use std::process::{Command, Stdio};
+    let out = Command::new("stty")
+        .arg("-g")
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let state = String::from_utf8(out.stdout).ok()?.trim().to_owned();
+    (!state.is_empty()).then_some(state)
+}
+
+#[cfg(unix)]
+fn apply_cbreak() -> bool {
+    use std::process::{Command, Stdio};
+    Command::new("stty")
+        .args(["-icanon", "-echo", "min", "1", "time", "0"])
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(unix)]
+fn restore_stty_state(state: &str) {
+    use std::process::{Command, Stdio};
+    let _ = Command::new("stty")
+        .arg(state)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,10 +640,7 @@ mod tests {
         for (asked, expect) in [(true, "ask"), (false, "authorize")] {
             let mut policy = PermissionPolicy::from_config(&PermissionsConfig::default());
             let called = std::cell::RefCell::new(Vec::new());
-            let approval = Approval {
-                action: &shell,
-                ask_reason: asked.then_some("a rule"),
-            };
+            let approval = Approval::new(&shell, asked.then_some("a rule"));
             let answer = dispatch_approval(
                 &mut policy,
                 &approval,
@@ -257,10 +666,10 @@ mod tests {
             timeout_secs: None,
         };
         let mut policy = PermissionPolicy::from_config(&PermissionsConfig::default());
-        let approval = Approval {
-            action: &shell,
-            ask_reason: Some("it matches ask_shell_prefixes entry `git push`"),
-        };
+        let approval = Approval::new(
+            &shell,
+            Some("it matches ask_shell_prefixes entry `git push`"),
+        );
         let mut seen = String::new();
         dispatch_approval(
             &mut policy,
@@ -289,10 +698,7 @@ mod tests {
             "granted"
         );
         let mut prompted = false;
-        let approval = Approval {
-            action: &shell,
-            ask_reason: Some("a rule"),
-        };
+        let approval = Approval::new(&shell, Some("a rule"));
         dispatch_approval(
             &mut policy,
             &approval,
@@ -305,5 +711,170 @@ mod tests {
             |_, _| panic!("an asked call reached the grants"),
         );
         assert!(prompted, "the user was not asked");
+    }
+
+    #[test]
+    fn esc_interrupt_matches_bare_esc_and_ctrl_c_presses_only() {
+        assert!(is_interrupt_event(&Event::Key(KeyEvent::new(
+            KeyCode::Esc,
+            KeyModifiers::NONE
+        ))));
+        assert!(is_interrupt_event(&Event::Key(KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL
+        ))));
+        assert!(!is_interrupt_event(&Event::Key(KeyEvent::new(
+            KeyCode::Up,
+            KeyModifiers::NONE
+        ))));
+        assert!(!is_interrupt_event(&Event::Key(KeyEvent::new(
+            KeyCode::Char('a'),
+            KeyModifiers::NONE
+        ))));
+        let mut release = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        release.kind = KeyEventKind::Release;
+        assert!(!is_interrupt_event(&Event::Key(release)));
+    }
+
+    #[test]
+    fn a_key_whose_escape_sequence_arrives_in_two_reads_does_not_stop_the_turn() {
+        struct Script(std::collections::VecDeque<Event>);
+        impl Keys for Script {
+            fn next(&mut self, _: Duration) -> Option<Event> {
+                self.0.pop_front()
+            }
+        }
+        let stops = |codes: &[KeyCode]| {
+            read_typed(&mut Script(
+                codes
+                    .iter()
+                    .map(|code| Event::Key(KeyEvent::new(*code, KeyModifiers::NONE)))
+                    .collect(),
+            ))
+        };
+        let c = KeyCode::Char;
+        assert!(!stops(&[KeyCode::Esc, c('['), c('A')]));
+        assert!(!stops(&[
+            KeyCode::Esc,
+            c('['),
+            c('1'),
+            c(';'),
+            c('5'),
+            c('C')
+        ]));
+        assert!(!stops(&[KeyCode::Esc, c('O'), c('P')]));
+        assert!(!stops(&[KeyCode::Esc, c('b')]));
+        assert!(stops(&[KeyCode::Esc]));
+        assert!(stops(&[KeyCode::Esc, c('['), c('A'), KeyCode::Esc]));
+    }
+
+    #[test]
+    fn esc_guard_checks_term_dumb_and_only_suspends_when_approval_will_prompt() {
+        assert!(should_enable_esc_interrupt(
+            true,
+            Some("xterm-256color"),
+            true,
+            true
+        ));
+        assert!(!should_enable_esc_interrupt(true, Some("dumb"), true, true));
+        assert!(!should_enable_esc_interrupt(
+            false,
+            Some("xterm-256color"),
+            true,
+            true
+        ));
+        assert!(!should_enable_esc_interrupt(
+            true,
+            Some("xterm-256color"),
+            false,
+            true
+        ));
+
+        let policy = PermissionPolicy::from_config(&PermissionsConfig::default());
+        let read = Action::ReadFile {
+            path: "src/lib.rs".into(),
+            start_line: None,
+            end_line: None,
+            hashline: false,
+        };
+        let shell = Action::Shell {
+            command: "git status".into(),
+            timeout_secs: None,
+        };
+        assert!(!will_prompt(
+            &policy,
+            ApprovalMode::Ask,
+            &Approval::new(&read, None)
+        ));
+        assert!(!will_prompt(
+            &policy,
+            ApprovalMode::Trust,
+            &Approval::new(&shell, None)
+        ));
+        assert!(will_prompt(
+            &policy,
+            ApprovalMode::Ask,
+            &Approval::new(&shell, None)
+        ));
+        assert!(will_prompt(
+            &policy,
+            ApprovalMode::Trust,
+            &Approval::new(&shell, Some("ask rule"))
+        ));
+    }
+
+    #[test]
+    fn suspending_question_handler_suspends_and_resumes_esc_guard_on_ok_and_err() {
+        struct CheckingHandler {
+            esc_guard: Arc<std::sync::Mutex<EscInterruptGuard>>,
+            fail: bool,
+        }
+        impl UserQuestionHandler for CheckingHandler {
+            fn ask_user(
+                &self,
+                _: &[builder_tools::UserQuestion],
+            ) -> Result<Vec<builder_tools::UserQuestionAnswer>> {
+                assert!(
+                    !self.esc_guard.lock().unwrap().active,
+                    "EscInterruptGuard must be suspended while ask_user reads stdin"
+                );
+                if self.fail {
+                    anyhow::bail!("cancelled");
+                }
+                Ok(Vec::new())
+            }
+        }
+
+        let guard = Arc::new(std::sync::Mutex::new(EscInterruptGuard {
+            enabled: true,
+            active: true,
+            #[cfg(unix)]
+            saved_stty: None,
+        }));
+        let ok_handler = SuspendingQuestionHandler {
+            inner: Arc::new(CheckingHandler {
+                esc_guard: Arc::clone(&guard),
+                fail: false,
+            }),
+            esc_guard: Arc::clone(&guard),
+            pause: Arc::default(),
+        };
+        assert!(ok_handler.ask_user(&[]).is_ok());
+
+        let err_handler = SuspendingQuestionHandler {
+            inner: Arc::new(CheckingHandler {
+                esc_guard: Arc::clone(&guard),
+                fail: true,
+            }),
+            esc_guard: Arc::clone(&guard),
+            pause: Arc::default(),
+        };
+        assert!(err_handler.ask_user(&[]).is_err());
+
+        // Dropping EscGuardOwner always disables the guard.
+        let owner = EscGuardOwner(Arc::clone(&guard));
+        drop(owner);
+        assert!(!guard.lock().unwrap().enabled);
+        assert!(!guard.lock().unwrap().active);
     }
 }

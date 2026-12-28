@@ -511,7 +511,7 @@ describe('settings dialog', () => {
     expect(post('/api/sessions/one')).toEqual({ action: 'escalate' });
     expect(text('toast')).toBe(`Escalated to ${fixture('escalate').profile} (${fixture('escalate').model}); this chat's overrides were cleared.`);
     route('/api/sessions/one', { ...fixture('escalate'), overrides_cleared: false }, 200, 'POST'); await app.click('escalate-btn');
-    expect(text('toast')).toBe(`Escalated to ${fixture('escalate').profile} (${fixture('escalate').model}).`);
+    expect(app.get('toast').lastElementChild.textContent).toBe(`Escalated to ${fixture('escalate').profile} (${fixture('escalate').model}).`);
     route('/api/sessions/one', { error: 'Nothing to escalate to' }, 409, 'POST'); await app.click('escalate-btn');
     expect(text('error')).toContain('Nothing to escalate to');
     route('/api/sessions/one', { error: 'Unknown profile' }, 404, 'POST'); await app.click('switch-profile');
@@ -1274,11 +1274,11 @@ describe('composer live model picker and theme toggle', () => {
   test('theme toggle switches light and dark, persists preference, and restores on boot', async () => {
     app = await boot({ theme: 'light' });
     expect(document.documentElement.dataset.theme).toBe('light');
-    expect(app.get('theme-toggle').textContent).toBe('☾');
+    expect(app.get('theme-toggle').querySelector('svg.icon')).not.toBeNull();
     expect(app.get('theme-toggle').getAttribute('aria-pressed')).toBe('true');
     await app.click('theme-toggle');
     expect(document.documentElement.dataset.theme).toBe('dark');
-    expect(app.get('theme-toggle').textContent).toBe('☀');
+    expect(app.get('theme-toggle').querySelector('svg.icon')).not.toBeNull();
     expect(localStorage.getItem('builder-remote-theme')).toBe('dark');
     await app.click('theme-toggle');
     expect(document.documentElement.dataset.theme).toBe('light');

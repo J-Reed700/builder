@@ -87,7 +87,7 @@ pub fn cells(text: &str) -> usize {
 fn cells_of(ansi: &mut Ansi, grapheme: &str) -> usize {
     match ansi.feed(grapheme) {
         Step::Cells(n) => n,
-        Step::Escape | Step::Sgr(_) => 0,
+        Step::Escape | Step::Sgr(_) | Step::Osc(_) => 0,
     }
 }
 
@@ -221,7 +221,7 @@ impl Reflow {
             let step = escape.feed(grapheme);
             let cells = match step {
                 Step::Cells(n) => n,
-                Step::Escape | Step::Sgr(_) => 0,
+                Step::Escape | Step::Sgr(_) | Step::Osc(_) => 0,
             };
             if self.column + cells > width && self.column > 0 {
                 self.end_line(out);
@@ -233,13 +233,15 @@ impl Reflow {
                         .take()
                         .unwrap_or_else(|| indent.to_owned()),
                 );
-                out.push_str(&self.style.reopen());
+                self.style.write_reopen(out);
                 self.line_start = false;
             }
             out.push_str(grapheme);
             self.column += cells;
-            if let Step::Sgr(params) = step {
-                self.style.apply(params);
+            match step {
+                Step::Sgr(params) => self.style.apply(params),
+                Step::Osc(payload) => self.style.apply_osc(payload),
+                Step::Cells(_) | Step::Escape => {}
             }
         }
     }
@@ -247,7 +249,7 @@ impl Reflow {
     /// End the line: close what it left open, which the next line opens again.
     fn end_line(&mut self, out: &mut String) {
         if !self.line_start && !self.style.is_plain() {
-            out.push_str("\x1b[0m");
+            self.style.write_close(out);
         }
         out.push('\n');
         self.column = 0;

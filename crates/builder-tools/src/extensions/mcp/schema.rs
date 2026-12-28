@@ -1,4 +1,5 @@
-//! MCP tool schemas, listing budget enforcement, and call content formatting.
+//! MCP tool, resource, prompt, and root schemas, listing budget enforcement,
+//! and call content formatting.
 
 use builder_core::text::{ELLIPSIS, clip_marked};
 use serde::{Deserialize, Serialize};
@@ -10,6 +11,10 @@ pub type ToolDefinition = Value;
 
 /// Maximum tools accepted from a single MCP server.
 pub(super) const MAX_TOOLS_PER_SERVER: usize = 512;
+/// Maximum resources accepted from a single MCP server.
+pub(super) const MAX_RESOURCES_PER_SERVER: usize = 512;
+/// Maximum prompts accepted from a single MCP server.
+pub(super) const MAX_PROMPTS_PER_SERVER: usize = 256;
 /// Maximum serialized `inputSchema` bytes for one tool. Larger schemas are
 /// dropped with a warning rather than flooding the prompt or tripping provider
 /// request limits.
@@ -19,8 +24,17 @@ pub(super) const MAX_TOOL_SCHEMA_BYTES: usize = 16 * 1024;
 pub(super) const MAX_SERVER_SCHEMA_BYTES: usize = 128 * 1024;
 /// Most per-tool drop warnings kept per server; the rest are summarized.
 pub(super) const MAX_TOOL_WARNINGS: usize = 8;
-/// Maximum tool description bytes exposed to the model.
+/// Maximum tool/resource/prompt description bytes exposed to the model.
 pub(super) const MAX_TOOL_DESCRIPTION_BYTES: usize = 2048;
+
+/// Server capability flags advertised during MCP `initialize`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpServerCapabilities {
+    pub tools: bool,
+    pub resources: bool,
+    pub prompts: bool,
+}
 
 /// Server metadata returned by an MCP `initialize` handshake.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,6 +42,8 @@ pub struct McpServerInfo {
     pub name: String,
     pub version: Option<String>,
     pub protocol_version: Option<String>,
+    #[serde(default)]
+    pub capabilities: McpServerCapabilities,
 }
 
 /// Specification of a single tool exposed by an MCP server.
@@ -80,11 +96,82 @@ pub struct McpCallOutput {
     pub spilled_path: Option<String>,
 }
 
+/// Resource descriptor returned by MCP `resources/list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpResource {
+    pub server: String,
+    pub uri: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+}
+
+/// Resource content item returned by MCP `resources/read` after secret redaction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpResourceContent {
+    pub uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob_bytes: Option<usize>,
+}
+
+/// Parameter descriptor on an MCP prompt returned by `prompts/list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpPromptArgument {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub required: bool,
+}
+
+/// Prompt descriptor returned by MCP `prompts/list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpPrompt {
+    pub server: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub arguments: Vec<McpPromptArgument>,
+}
+
+/// One rendered message returned by MCP `prompts/get`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpPromptMessage {
+    pub role: String,
+    pub content: String,
+}
+
+/// Result of MCP `prompts/get` after secret redaction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpPromptResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub messages: Vec<McpPromptMessage>,
+}
+
+/// Workspace root advertised by the MCP client in response to `roots/list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpRoot {
+    pub uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
 /// Diagnostic snapshot of a single configured MCP server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct McpServerStatus {
     pub name: String,
+    pub transport: String,
     pub command: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
     pub enabled: bool,
     pub connected: bool,
     pub timeout_secs: u64,
@@ -110,18 +197,7 @@ fn schema_bytes(spec: &McpToolSpec) -> usize {
 }
 
 /// Put one server's valid tools in their final form: sorted by name, one tool
-/// per name, and within [`MAX_SERVER_SCHEMA_BYTES`] of schema. Everything is
-/// decided on the sorted order, never the order the server listed its tools, so
-/// the surviving set and the prompt built from it are stable if the server
-/// reorders its listing.
-///
-/// - Same-named tools are ordered by schema, then description; the first
-///   survives and each other is dropped with a warning. (Servers cannot collide
-///   with each other: the function name carries the server name, which cannot
-///   contain the `__` separator.)
-/// - Tools are then admitted in name order while their schema fits the budget
-///   that remains. A tool that does not fit is dropped with a warning, and a
-///   later, smaller tool can still be admitted.
+/// per name, and within [`MAX_SERVER_SCHEMA_BYTES`] of schema.
 pub(super) fn resolve_listing(specs: &mut Vec<McpToolSpec>, warnings: &mut Vec<String>) {
     specs.sort_by_cached_key(|spec| {
         (
@@ -192,44 +268,40 @@ pub(super) fn normalize_input_schema(schema: &Value) -> Value {
     }
 }
 
+pub(super) fn extract_content_item(item: &Value) -> Option<String> {
+    let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+    match kind {
+        "text" => item.get("text").and_then(Value::as_str).map(str::to_owned),
+        "image" | "audio" => {
+            let mime = item
+                .get("mimeType")
+                .and_then(Value::as_str)
+                .unwrap_or("application/octet-stream");
+            let bytes = item.get("data").and_then(Value::as_str).map_or(0, str::len);
+            Some(format!("[{kind}: {mime}, {bytes} base64 chars]"))
+        }
+        "resource" => item.get("resource").map(|res| {
+            let uri = res.get("uri").and_then(Value::as_str).unwrap_or("");
+            if let Some(text) = res.get("text").and_then(Value::as_str) {
+                if uri.is_empty() {
+                    text.to_owned()
+                } else {
+                    format!("[resource: {uri}]\n{text}")
+                }
+            } else {
+                format!("[resource: {uri}]")
+            }
+        }),
+        _ => serde_json::to_string(item).ok(),
+    }
+}
+
 pub(super) fn extract_call_content(result: &Value) -> String {
     let mut parts = Vec::new();
     if let Some(items) = result.get("content").and_then(Value::as_array) {
         for item in items {
-            let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
-            match kind {
-                "text" => {
-                    if let Some(text) = item.get("text").and_then(Value::as_str) {
-                        parts.push(text.to_owned());
-                    }
-                }
-                "image" | "audio" => {
-                    let mime = item
-                        .get("mimeType")
-                        .and_then(Value::as_str)
-                        .unwrap_or("application/octet-stream");
-                    let bytes = item.get("data").and_then(Value::as_str).map_or(0, str::len);
-                    parts.push(format!("[{kind}: {mime}, {bytes} base64 chars]"));
-                }
-                "resource" => {
-                    if let Some(res) = item.get("resource") {
-                        let uri = res.get("uri").and_then(Value::as_str).unwrap_or("");
-                        if let Some(text) = res.get("text").and_then(Value::as_str) {
-                            if uri.is_empty() {
-                                parts.push(text.to_owned());
-                            } else {
-                                parts.push(format!("[resource: {uri}]\n{text}"));
-                            }
-                        } else {
-                            parts.push(format!("[resource: {uri}]"));
-                        }
-                    }
-                }
-                _ => {
-                    if let Ok(serialized) = serde_json::to_string(item) {
-                        parts.push(serialized);
-                    }
-                }
+            if let Some(part) = extract_content_item(item) {
+                parts.push(part);
             }
         }
     }

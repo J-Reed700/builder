@@ -203,8 +203,17 @@ impl Endpoint {
     }
 
     pub(super) fn request(&self, method: reqwest::Method, suffix: &str) -> reqwest::RequestBuilder {
-        self.transport
-            .client
+        self.request_on(&self.transport.client, method, suffix)
+    }
+
+    /// [`Self::request`] on `client`, one with other deadlines.
+    pub(super) fn request_on(
+        &self,
+        client: &reqwest::Client,
+        method: reqwest::Method,
+        suffix: &str,
+    ) -> reqwest::RequestBuilder {
+        client
             .request(method, self.effective_endpoint(suffix))
             .headers(self.effective_headers())
     }

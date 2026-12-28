@@ -1,14 +1,37 @@
-// The activity inspector: the connection facts, the todo steps and the tool calls the transcript holds.
+// The tabbed developer drawer: Activity (with context-window meter), Files, Changes, and Subagents.
 import { $, el, empty, fmtTokens, folderLabel } from './dom.js';
 import { app, folderOf, phaseLabel, state } from './state.js';
 
-export function setInspector(open) {
+const TABS = ['activity', 'files', 'changes', 'subagents'];
+const tabCallbacks = new Map();
+
+export function onInspectorTab(tab, callback) {
+  tabCallbacks.set(tab, callback);
+}
+
+export function setInspectorTab(tab) {
+  if (!TABS.includes(tab)) return;
+  app.inspectorTab = tab;
+  for (const name of TABS) {
+    const active = name === tab;
+    $(`tab-${name}`).setAttribute('aria-selected', String(active));
+    $(`panel-${name}`).hidden = !active;
+  }
+  if (app.inspectorOpen) tabCallbacks.get(tab)?.();
+}
+
+export function setInspector(open, tab) {
   app.inspectorOpen = open;
   $('app').setAttribute('data-inspector', String(open));
   $('inspector').hidden = !open;
   $('inspector-toggle').setAttribute('aria-expanded', String(open));
-  if (open) renderInspector();
+  if (tab) setInspectorTab(tab);
+  else if (open) {
+    renderInspector();
+    tabCallbacks.get(app.inspectorTab)?.();
+  }
 }
+
 export function describeToolCall(call) {
   const name = call.function.name;
   let args = {};
@@ -26,7 +49,9 @@ export function describeToolCall(call) {
   const suffix = args.start_line ? `:${args.start_line}${args.end_line ? '-' + args.end_line : ''}` : '';
   return { name, kind, verb, target: String(target) + suffix };
 }
+
 export function toolVerb(desc) { const verb = el('span', 'tool-verb', desc.verb); verb.setAttribute('data-kind', desc.kind); return verb; }
+
 function collectActivity() {
   const feed = [];
   for (const entry of app.items) {
@@ -34,6 +59,24 @@ function collectActivity() {
   }
   return feed;
 }
+
+function renderContextMeter(usage) {
+  const meter = $('context-meter');
+  const used = usage?.prompt_tokens;
+  const activeModel = app.info?.model || $('model').value;
+  const win = app.modelContextWindows.get(activeModel) || 0;
+  if (used == null || win <= 0) {
+    meter.hidden = true;
+    return;
+  }
+  const pct = Math.min(100, Math.round((used / win) * 100));
+  meter.hidden = false;
+  $('context-label').textContent = `${fmtTokens(used)} / ${fmtTokens(win)} (${pct}%)`;
+  const fill = $('context-fill');
+  if (fill.style) fill.style.width = `${pct}%`;
+  fill.setAttribute('data-level', pct >= 90 ? 'crit' : pct >= 70 ? 'warn' : 'ok');
+}
+
 const inspectorCache = new WeakMap();
 export function renderInspector() {
   const feed = collectActivity(), s = state();
@@ -50,6 +93,7 @@ export function renderInspector() {
     if (u.prompt_tokens > 0 && u.cached_tokens != null) rows.push(['Cached', `${Math.round((u.cached_tokens / u.prompt_tokens) * 100)}%`]);
     if (u.tok_per_sec > 0) rows.push(['Speed', `${Number(u.tok_per_sec).toFixed(1)} tok/s`]);
   }
+  renderContextMeter(u);
   const list = s.todos || app.info?.todos || [], recent = feed.slice(-40).reverse();
   const panel = $('inspector'), key = JSON.stringify([feed.length, rows, list, recent]);
   if (inspectorCache.get(panel) === key) return;
@@ -67,6 +111,10 @@ export function renderInspector() {
     return button;
   });
   $('inspector-activity').replaceChildren(...(buttons.length ? buttons : [empty('No tool activity in this conversation yet.')]));
+}
+
+for (const name of TABS) {
+  $(`tab-${name}`).onclick = () => setInspectorTab(name);
 }
 $('inspector-toggle').onclick = () => setInspector(!app.inspectorOpen);
 $('inspector-close').onclick = () => setInspector(false);

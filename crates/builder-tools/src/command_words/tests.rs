@@ -445,3 +445,62 @@ fn git_config_env_exec_path_and_clone_config_are_resolved_or_flagged() {
         "git clone -c user.name=alice https://example.com/repo"
     ));
 }
+
+#[test]
+fn ansi_c_escapes_decode_the_way_bash_does() {
+    for (quoted, word) in [
+        (
+            r"$'\a\b\e\E\f\n\r\t\v'",
+            "\u{7}\u{8}\u{1b}\u{1b}\u{c}\n\r\t\u{b}",
+        ),
+        (r#"$'\\\'\"\?'"#, "\\'\"?"),
+        (r"$'\162\0155'", "r\r5"),
+        (r"$'\x72\x6D'", "rm"),
+        (r"$'\xZZ'", "\\xZZ"),
+        (r"$'\u0072\U0000006d'", "rm"),
+        (r"$'\uZZ'", "\\uZZ"),
+        (r"$'\UFFFFFFFF'", "\\UFFFFFFFF"),
+        (r"$'\cA'", "\u{1}"),
+        (r"$'\c'", "\\c"),
+        (r"$'\q'", "\\q"),
+        // Bash ends the string at an escape that makes a NUL.
+        (r"$'rm\0gone'", "rm"),
+        (r"$'rm\x00gone'", "rm"),
+        (r"$'rm\u0000gone'", "rm"),
+        (r"$'rm\c@gone'", "rm"),
+    ] {
+        let resolved = resolve(&format!("echo {quoted}"));
+        assert_eq!(resolved.commands[0][1], word, "{quoted}");
+    }
+}
+
+#[test]
+fn a_command_is_found_past_quotes_and_brackets_inside_an_expansion() {
+    for line in [
+        r#"echo $(echo ')' ; rm x)"#,
+        r#"echo $(echo "a\")" ; rm x)"#,
+        r"echo $(echo \) ; rm x)",
+        r"echo $( (true) ; rm x)",
+        r#"echo "$(rm x)""#,
+        r#"echo "\"`rm x`""#,
+        r"echo `echo \`rm x\``",
+        r"echo ${a:-${b:-$(rm x)}}",
+        r"echo ${a:-\}$(rm x)}",
+    ] {
+        assert!(runs(line, "rm x"), "{line}: {:?}", commands(line));
+    }
+}
+
+#[test]
+fn an_unfinished_line_is_opaque() {
+    for line in [
+        "echo $(rm x",
+        "echo `rm x",
+        "echo ${a:-rm x",
+        r#"echo "rm x"#,
+        r#"echo $(echo "rm x"#,
+        "echo $(echo 'rm x",
+    ] {
+        assert!(is_opaque(line), "{line}");
+    }
+}

@@ -21,7 +21,7 @@ fn clip(text: &str, limit: usize) -> String {
 #[cfg(test)]
 use crate::retrieval::text::query_terms;
 #[cfg(test)]
-use query::reciprocal;
+use query::rank_score;
 #[cfg(test)]
 use watcher::should_refresh;
 #[cfg(test)]

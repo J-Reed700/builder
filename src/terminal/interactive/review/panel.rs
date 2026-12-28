@@ -5,7 +5,7 @@ use super::{DIFF_BYTES, render::print_styled_comparison, select::resolve_members
 use crate::interactive::{
     driver::{Paused, drive_isolated},
     overrides::await_gate_swap_with_label,
-    permissions::prompt_subagent_approval,
+    permissions::{Refusal, prompt_subagent_approval},
     start_idle_work,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -88,8 +88,14 @@ async fn wait_for_subagents(
         if let Some(request) = parent.subagents.take_approval(Some(parent.session))
             && !request.is_cancelled()
         {
-            let allowed = prompt_subagent_approval(&request);
+            let plain = !std::io::IsTerminal::is_terminal(&std::io::stdout())
+                || std::env::var("TERM").is_ok_and(|term| term == "dumb");
+            let mut refusal = Refusal::default();
+            let allowed = prompt_subagent_approval(&request, plain, &mut refusal);
             let _ = request.respond(allowed);
+            if refusal.pause {
+                return Ok(false);
+            }
         }
         tokio::select! {
             biased;
@@ -317,7 +323,8 @@ pub(super) async fn run_panel_review(
         let permissions = if agent.provider.can_reuse_transport(&profile) {
             &mut state.permissions
         } else {
-            isolated_permissions = PermissionPolicy::from_config(&state.stack.config().permissions);
+            isolated_permissions = PermissionPolicy::from_config(&state.stack.config().permissions)
+                .with_workspace_root(agent.workspace.root().to_path_buf());
             &mut isolated_permissions
         };
         let run = ReviewerRun {
@@ -488,6 +495,16 @@ struct ReviewerOutcome {
     parent_host_interrupted: bool,
 }
 
+/// Prepare a profile for an isolated panel reviewer.
+///
+/// Panel reviewers run inside child sessions (`store.create_subagent`), which
+/// cannot nest subagents, and must cite their own primary reads/searches in
+/// `review_report`. Keep `auto_compact` and `todos` enabled for long reviews.
+pub(super) fn reviewer_profile(mut profile: Profile) -> Profile {
+    profile.pipeline.subagents = false;
+    profile
+}
+
 /// Run one reviewer in a fresh session of its own under `agent`'s session.
 ///
 /// Switches `llama-gate` to the reviewer's model before starting, runs under
@@ -543,12 +560,12 @@ async fn run_reviewer(
             &agent.session,
             &run.call_id,
             &run.title,
-            builder_app::agent::SYSTEM,
+            builder_app::agent::SYSTEM_WITHOUT_SUBAGENTS,
         )
         .context("Could not create the review session")?;
     let mut reviewer = Agent::new(
         provider,
-        run.profile,
+        reviewer_profile(run.profile),
         workspace,
         session.clone(),
         run.approval,

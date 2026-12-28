@@ -280,13 +280,35 @@ fn load(path: &Path) -> Result<ImageRef> {
     let shown = path.display();
     let meta = std::fs::metadata(path).map_err(|e| anyhow::anyhow!("Cannot read {shown}: {e}"))?;
     ensure!(meta.is_file(), "{shown} is not a regular file");
-    let name = path
-        .file_name()
-        .map_or_else(|| shown.to_string(), |n| n.to_string_lossy().into_owned());
+    let is_clipboard_temp = is_clipboard_temp_image(path);
+    let name = if is_clipboard_temp {
+        "clipboard-image.png".to_owned()
+    } else {
+        path.file_name()
+            .map_or_else(|| shown.to_string(), |n| n.to_string_lossy().into_owned())
+    };
     check_size(&name, meta.len()).map_err(anyhow::Error::msg)?;
     let file = File::open(path).map_err(|e| anyhow::anyhow!("Cannot read {shown}: {e}"))?;
     let data = read_image(&name, &[], file).map_err(anyhow::Error::msg)?;
-    ImageRef::attach(&name, &data).map_err(anyhow::Error::msg)
+    let attached = ImageRef::attach(&name, &data).map_err(anyhow::Error::msg)?;
+    if is_clipboard_temp {
+        let _ = std::fs::remove_file(path);
+    }
+    Ok(attached)
+}
+
+fn is_clipboard_temp_image(path: &Path) -> bool {
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !file_name.starts_with(builder::terminal::input::clipboard::CLIPBOARD_IMAGE_PREFIX)
+        || !file_name.ends_with(".png")
+    {
+        return false;
+    }
+    let temp = dunce::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+    let candidate = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    candidate.starts_with(temp)
 }
 
 #[cfg(test)]
@@ -604,5 +626,41 @@ mod tests {
             format!("review\n~/pic.PNG [image attached]\n{path} [image attached]")
         );
         assert!(attach_paths("x", &["nowhere.png".into()], &origin).is_err());
+    }
+
+    #[test]
+    fn clipboard_temp_images_use_clean_name_and_clean_up_temp_file() {
+        let f = fixture();
+        let temp_img =
+            std::env::temp_dir().join(format!("builder-clipboard-{}.png", uuid::Uuid::new_v4()));
+        std::fs::write(&temp_img, png()).unwrap();
+        let origin = Origin {
+            cwd: f.workspace.path(),
+            home: Some(f.user.path()),
+        };
+        let sent = extract(&temp_img.display().to_string(), &origin);
+        assert_eq!(sent.images.len(), 1);
+        assert_eq!(sent.images[0].name, "clipboard-image.png");
+        assert!(!temp_img.exists(), "temp clipboard image was cleaned up");
+    }
+
+    #[test]
+    fn at_file_image_completion_token_attaches_through_images_extract() {
+        let f = fixture();
+        std::fs::create_dir_all(f.workspace.path().join("assets")).unwrap();
+        std::fs::write(f.workspace.path().join("assets/my logo.png"), png()).unwrap();
+        let detected = builder::terminal::input::clipboard::validate_workspace_image(
+            f.workspace.path(),
+            "assets/my logo.png",
+        )
+        .expect("workspace image validated");
+        let origin = Origin {
+            cwd: f.workspace.path(),
+            home: Some(f.user.path()),
+        };
+        let sent = extract(&format!("check {} ", detected.raw_token), &origin);
+        assert_eq!(sent.images.len(), 1);
+        assert_eq!(sent.images[0].name, "my logo.png");
+        assert!(sent.text.contains("[image attached]"), "{}", sent.text);
     }
 }

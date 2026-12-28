@@ -10,7 +10,7 @@ use builder_core::{
 use builder_tools::{Action, Workspace, security::redact};
 use std::collections::{HashMap, HashSet};
 
-/// A captured explicit user correction or persistent preference with durable provenance.
+/// A captured explicit user correction or persistent preference tied to a source message.
 #[derive(Debug, Clone)]
 pub(super) struct UserCorrectionEvidence {
     pub evidence: Evidence,
@@ -131,7 +131,7 @@ impl MemoryRuntime {
     }
 
     /// Detect explicit user corrections and persistent preferences in an active
-    /// user message so episodic memory captures durable behavioral lessons.
+    /// user message so memory extraction captures durable lessons.
     pub(super) fn user_correction_evidence(
         session: &str,
         seq: i64,

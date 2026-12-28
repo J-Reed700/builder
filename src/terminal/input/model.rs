@@ -1,10 +1,14 @@
 //! Interactive `/model` picker built on [`super::menu::Screen`], over the
-//! models of one or several profiles.
+//! models of one or several profiles, with `/` fuzzy filtering.
 //!
 //! Pure terminal UI view model: has no dependency on `builder-provider`,
 //! HTTP transport, or SQLite storage.
-use super::menu::{self, Row, Screen, Value, View};
+use super::{
+    fuzzy::fuzzy_score,
+    menu::{self, Row, Screen, Value, View},
+};
 use crate::presentation::format_model_badges;
+use crate::terminal::ui::safe;
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
@@ -131,19 +135,83 @@ fn entry_note(entry: &ModelOption, current: Current, current_note: &str) -> Stri
     }
 }
 
+fn model_match_score(entry: &ModelOption, query: &str) -> Option<i32> {
+    let combined = format!("{}/{}", entry.profile, entry.id);
+    let mut best = fuzzy_score(query, &entry.id);
+    if let Some(score) = fuzzy_score(query, &combined) {
+        best = Some(best.map_or(score, |prev| prev.max(score)));
+    }
+    if let Some(owner) = &entry.owned_by
+        && let Some(score) = fuzzy_score(query, owner)
+    {
+        let penalized = score - 20;
+        best = Some(best.map_or(penalized, |prev| prev.max(penalized)));
+    }
+    best
+}
+
 fn build_state(
     catalog: &ModelPickerCatalog,
     current: Current,
     config_model: Option<&str>,
     current_note: &str,
 ) -> PickerState {
-    let subtitle = catalog.subtitle.clone().unwrap_or_else(|| {
+    build_filtered_state(catalog, current, config_model, current_note, "")
+}
+
+fn build_filtered_state(
+    catalog: &ModelPickerCatalog,
+    current: Current,
+    config_model: Option<&str>,
+    current_note: &str,
+    query: &str,
+) -> PickerState {
+    let query_trimmed = query.trim();
+    let filtering = !query_trimmed.is_empty();
+
+    let model_indices: Vec<usize> = if filtering {
+        let mut ranked: Vec<(i32, usize)> = catalog
+            .models
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, entry)| {
+                model_match_score(entry, query_trimmed).map(|score| (score, idx))
+            })
+            .collect();
+        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        ranked.into_iter().map(|(_, idx)| idx).collect()
+    } else {
+        (0..catalog.models.len()).collect()
+    };
+
+    let unprobed_indices: Vec<usize> = if filtering {
+        catalog
+            .unprobed
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, profile)| fuzzy_score(query_trimmed, profile).map(|_| idx))
+            .collect()
+    } else {
+        (0..catalog.unprobed.len()).collect()
+    };
+
+    let base_subtitle = catalog.subtitle.clone().unwrap_or_else(|| {
         format!(
             "{} server model{}",
             catalog.models.len(),
             if catalog.models.len() == 1 { "" } else { "s" }
         )
     });
+    let subtitle = if filtering {
+        format!(
+            "/{} · {}/{} models",
+            safe(query_trimmed),
+            model_indices.len(),
+            catalog.models.len()
+        )
+    } else {
+        base_subtitle
+    };
 
     let show_profile = !catalog.unprobed.is_empty()
         || catalog
@@ -165,9 +233,23 @@ fn build_state(
         ));
         selectable.push((row_index, ChoiceTarget::EmptyNotice));
         notes.push("Server returned an empty model list. Press Esc or Enter to close.".into());
+    } else if model_indices.is_empty() && unprobed_indices.is_empty() {
+        rows.push(menu::heading("Matches"));
+        let row_index = rows.len();
+        rows.push(menu::item(
+            format!("No models match \"{}\"", safe(query_trimmed)),
+            Value::Text("esc to clear".into()),
+        ));
+        selectable.push((row_index, ChoiceTarget::EmptyNotice));
+        notes.push("Edit the filter or press Esc to clear the filter.".into());
     } else {
-        rows.push(menu::heading("Available models"));
-        for (idx, entry) in catalog.models.iter().enumerate() {
+        rows.push(menu::heading(if filtering {
+            "Matching models"
+        } else {
+            "Available models"
+        }));
+        for idx in model_indices {
+            let entry = &catalog.models[idx];
             let row_index = rows.len();
             let badge = model_badges(entry, current, show_profile);
             let value = if badge.is_empty() {
@@ -190,7 +272,8 @@ fn build_state(
             selectable.push((row_index, ChoiceTarget::Model(idx)));
             notes.push(entry_note(entry, current, current_note));
         }
-        for (idx, profile) in catalog.unprobed.iter().enumerate() {
+        for idx in unprobed_indices {
+            let profile = &catalog.unprobed[idx];
             let row_index = rows.len();
             rows.push(menu::item(format!("{profile}: load models"), Value::Action));
             selectable.push((row_index, ChoiceTarget::Probe(idx)));
@@ -200,7 +283,11 @@ fn build_state(
         }
     }
 
-    if let Some(base) = config_model {
+    if let Some(base) = config_model
+        && (!filtering
+            || fuzzy_score(query_trimmed, "reset").is_some()
+            || fuzzy_score(query_trimmed, base).is_some())
+    {
         rows.push(menu::heading("Override"));
         let row_index = rows.len();
         rows.push(menu::item(
@@ -211,7 +298,11 @@ fn build_state(
         notes.push(format!("Revert to '{base}' from config.toml"));
     }
 
-    let initial_selected = current_choice.or(active_choice).unwrap_or(0);
+    let initial_selected = if filtering {
+        0
+    } else {
+        current_choice.or(active_choice).unwrap_or(0)
+    };
     PickerState {
         subtitle,
         rows,
@@ -243,7 +334,8 @@ impl Default for Framing<'_> {
 }
 
 /// Present a full-screen picker of discovered server models (and an optional
-/// reset-to-config action when `model` is currently overridden).
+/// reset-to-config action when `model` is currently overridden), supporting
+/// interactive `/` fuzzy filtering.
 ///
 /// Choosing a profile's "list models" row leaves the picker drawn with a note
 /// saying its server is being asked; a caller that holds a [`Screen`] across
@@ -254,7 +346,9 @@ pub fn choose(
     config_model: Option<&str>,
     framing: Framing,
 ) -> Result<Chosen> {
-    let state = build_state(catalog, current, config_model, framing.current);
+    let mut query = String::new();
+    let mut filter_mode = false;
+    let mut state = build_state(catalog, current, config_model, framing.current);
     let _screen = Screen::enter()?;
     let mut selected = state.initial_selected;
     let mut scroll = 0;
@@ -262,12 +356,28 @@ pub fn choose(
 
     loop {
         let (row_index, _) = &state.selectable[selected];
-        let mut view = View {
+        let filter_note = if filter_mode {
+            Some(format!(
+                "Filter: /{}  ·  {}",
+                safe(&query),
+                state.notes[selected]
+            ))
+        } else {
+            None
+        };
+        let hint = if filter_mode {
+            "type to filter · ↑↓ choose · enter select · esc clear filter"
+        } else {
+            "↑↓ choose · / filter · 1–9 jump · enter select · esc cancel"
+        };
+        let view = View {
             title: framing.title,
             subtitle: &state.subtitle,
-            note: notice.unwrap_or(&state.notes[selected]),
+            note: notice
+                .or(filter_note.as_deref())
+                .unwrap_or(&state.notes[selected]),
             alert: notice.is_some(),
-            hint: "↑↓ choose · 1–9 jump · enter select · esc cancel",
+            hint,
             rows: &state.rows,
             selected: *row_index,
         };
@@ -279,7 +389,81 @@ pub fn choose(
         if key.kind == KeyEventKind::Release {
             continue;
         }
+        if filter_mode {
+            match filter_action(key) {
+                FilterAction::Char(c) => {
+                    query.push(c);
+                    state = build_filtered_state(
+                        catalog,
+                        current,
+                        config_model,
+                        framing.current,
+                        &query,
+                    );
+                    selected = 0;
+                    scroll = 0;
+                    notice = None;
+                }
+                FilterAction::Backspace => {
+                    query.pop();
+                    state = build_filtered_state(
+                        catalog,
+                        current,
+                        config_model,
+                        framing.current,
+                        &query,
+                    );
+                    selected = 0;
+                    scroll = 0;
+                    notice = None;
+                }
+                FilterAction::ClearQuery => {
+                    query.clear();
+                    state = build_filtered_state(
+                        catalog,
+                        current,
+                        config_model,
+                        framing.current,
+                        &query,
+                    );
+                    selected = 0;
+                    scroll = 0;
+                    notice = None;
+                }
+                FilterAction::ExitFilter => {
+                    filter_mode = false;
+                    query.clear();
+                    state = build_state(catalog, current, config_model, framing.current);
+                    selected = state.initial_selected;
+                    scroll = 0;
+                    notice = None;
+                }
+                FilterAction::Move(delta) => {
+                    let len = state.selectable.len();
+                    selected = (selected + len).saturating_add_signed(delta) % len;
+                    notice = None;
+                }
+                FilterAction::Accept => {
+                    if let Some(chosen) = accept_target(
+                        &state.selectable[selected].1,
+                        catalog,
+                        &view,
+                        &mut scroll,
+                        true,
+                    )? {
+                        return Ok(chosen);
+                    }
+                }
+                FilterAction::Cancel => return Ok(Chosen::Pick(ModelPick::Cancelled)),
+                FilterAction::None => {}
+            }
+            continue;
+        }
         match action(key, state.selectable.len()) {
+            Action::StartFilter => {
+                filter_mode = true;
+                notice = None;
+            }
             Action::Move(delta) => {
                 let len = state.selectable.len();
                 selected = (selected + len).saturating_add_signed(delta) % len;
@@ -290,22 +474,15 @@ pub fn choose(
                 notice = None;
             }
             Action::Accept => {
-                return Ok(match &state.selectable[selected].1 {
-                    ChoiceTarget::Model(idx) => Chosen::Pick(ModelPick::Selected {
-                        profile: catalog.models[*idx].profile.clone(),
-                        model: catalog.models[*idx].id.clone(),
-                    }),
-                    ChoiceTarget::Probe(idx) => {
-                        let profile = &catalog.unprobed[*idx];
-                        let asking = format!("Asking '{profile}' which models it serves…");
-                        view.note = &asking;
-                        view.alert = false;
-                        menu::draw(&view, &mut scroll)?;
-                        Chosen::Probe(profile.clone())
-                    }
-                    ChoiceTarget::Reset => Chosen::Pick(ModelPick::ResetToConfig),
-                    ChoiceTarget::EmptyNotice => Chosen::Pick(ModelPick::Cancelled),
-                });
+                if let Some(chosen) = accept_target(
+                    &state.selectable[selected].1,
+                    catalog,
+                    &view,
+                    &mut scroll,
+                    false,
+                )? {
+                    return Ok(chosen);
+                }
             }
             Action::Cancel => return Ok(Chosen::Pick(ModelPick::Cancelled)),
             Action::None => {}
@@ -313,7 +490,37 @@ pub fn choose(
     }
 }
 
+fn accept_target(
+    target: &ChoiceTarget,
+    catalog: &ModelPickerCatalog,
+    view: &View<'_>,
+    scroll: &mut usize,
+    filtering: bool,
+) -> Result<Option<Chosen>> {
+    Ok(match target {
+        ChoiceTarget::Model(idx) => Some(Chosen::Pick(ModelPick::Selected {
+            profile: catalog.models[*idx].profile.clone(),
+            model: catalog.models[*idx].id.clone(),
+        })),
+        ChoiceTarget::Probe(idx) => {
+            let profile = &catalog.unprobed[*idx];
+            let asking = format!("Asking '{profile}' which models it serves…");
+            let asking_view = View {
+                note: &asking,
+                alert: false,
+                ..*view
+            };
+            menu::draw(&asking_view, scroll)?;
+            Some(Chosen::Probe(profile.clone()))
+        }
+        ChoiceTarget::Reset => Some(Chosen::Pick(ModelPick::ResetToConfig)),
+        ChoiceTarget::EmptyNotice if filtering => None,
+        ChoiceTarget::EmptyNotice => Some(Chosen::Pick(ModelPick::Cancelled)),
+    })
+}
+
 enum Action {
+    StartFilter,
     Move(isize),
     Jump(usize),
     Accept,
@@ -327,6 +534,7 @@ fn action(key: KeyEvent, len: usize) -> Action {
         return Action::Cancel;
     }
     match key.code {
+        KeyCode::Char('/') => Action::StartFilter,
         KeyCode::Esc | KeyCode::Char('q') => Action::Cancel,
         KeyCode::Up | KeyCode::Char('k') => Action::Move(-1),
         KeyCode::Down | KeyCode::Tab | KeyCode::Char('j') => Action::Move(1),
@@ -336,6 +544,41 @@ fn action(key: KeyEvent, len: usize) -> Action {
             _ => Action::None,
         },
         _ => Action::None,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum FilterAction {
+    Char(char),
+    Backspace,
+    ClearQuery,
+    ExitFilter,
+    Move(isize),
+    Accept,
+    Cancel,
+    None,
+}
+
+fn filter_action(key: KeyEvent) -> FilterAction {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    if ctrl {
+        return match key.code {
+            KeyCode::Char('c' | 'd') => FilterAction::Cancel,
+            KeyCode::Char('u') => FilterAction::ClearQuery,
+            KeyCode::Char('p') => FilterAction::Move(-1),
+            KeyCode::Char('n') => FilterAction::Move(1),
+            _ => FilterAction::None,
+        };
+    }
+    match key.code {
+        KeyCode::Esc => FilterAction::ExitFilter,
+        KeyCode::Enter => FilterAction::Accept,
+        KeyCode::Up => FilterAction::Move(-1),
+        KeyCode::Down | KeyCode::Tab => FilterAction::Move(1),
+        KeyCode::Backspace => FilterAction::Backspace,
+        KeyCode::Char(c) if !alt => FilterAction::Char(c),
+        _ => FilterAction::None,
     }
 }
 
@@ -428,6 +671,31 @@ mod tests {
         assert_eq!(state.selectable.len(), 3);
         assert!(matches!(state.selectable[2].1, ChoiceTarget::Probe(0)));
         assert!(state.notes[2].contains("credentials"));
+    }
+
+    #[test]
+    fn fuzzy_filtering_narrows_models_and_handles_empty_matches() {
+        let catalog = ModelPickerCatalog {
+            subtitle: None,
+            models: vec![
+                option("local", "qwen3-coder-32b"),
+                option("cloud", "claude-sonnet-4"),
+                option("cloud", "gpt-5-mini"),
+            ],
+            unprobed: vec![],
+        };
+        let current = Current {
+            profile: "local",
+            model: "qwen3-coder-32b",
+        };
+        let filtered = build_filtered_state(&catalog, current, None, "Current", "cs4");
+        assert_eq!(filtered.selectable.len(), 1);
+        assert!(matches!(filtered.selectable[0].1, ChoiceTarget::Model(1)));
+        assert!(filtered.subtitle.contains("/cs4"));
+
+        let none = build_filtered_state(&catalog, current, None, "Current", "zzzz");
+        assert_eq!(none.selectable.len(), 1);
+        assert!(matches!(none.selectable[0].1, ChoiceTarget::EmptyNotice));
     }
 
     #[test]

@@ -43,6 +43,12 @@ pub(super) async fn dispatch(
                 && request.path.len() <= 2048,
             "Gateway request path is outside the remote API"
         );
+        if request.path == "/api/events" || request.path.starts_with("/api/events?") {
+            return Ok::<_, anyhow::Error>((
+                501,
+                json_error("Live event streaming is not supported over gateway relay"),
+            ));
+        }
         let method: Method = request
             .method
             .parse()
@@ -170,6 +176,18 @@ mod tests {
             unreachable!()
         };
         assert_eq!((status, body.as_str()), (200, "token"));
+    }
+
+    #[tokio::test]
+    async fn sse_events_route_returns_501_over_gateway_relay() {
+        let router = axum::Router::new();
+        let HostMessage::Response { status, body, .. } =
+            dispatch(router, &authority(), relayed("/api/events")).await
+        else {
+            unreachable!()
+        };
+        assert_eq!(status, 501);
+        assert!(body.contains("Live event streaming"), "{body}");
     }
 
     #[test]

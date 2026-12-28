@@ -46,6 +46,7 @@ pub(super) struct Turn<'t, 'a, P, S> {
     pub(super) approve: &'t mut dyn FnMut(&Approval<'_>) -> bool,
     pub(super) allowance: &'t mut OutputAllowance,
     pub(super) config: LoopConfig,
+    pub(super) allow_subagents: bool,
     pub(super) include_phase_handoff: bool,
     pub(super) setup: RunSetup,
     pub(super) state: LoopState,
@@ -125,6 +126,19 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
                         ResponseOutcome::Continue => continue,
                         ResponseOutcome::Done => {
                             if self.answered()? == Next::Done {
+                                let _ = self
+                                    .access
+                                    .agent()
+                                    .workspace
+                                    .run_lifecycle_hook(
+                                        builder_tools::HookEvent::Stop,
+                                        None,
+                                        serde_json::json!({
+                                            "session_id": self.access.agent().session,
+                                            "model": self.access.agent().profile.model,
+                                        }),
+                                    )
+                                    .await;
                                 return Ok(());
                             }
                         }

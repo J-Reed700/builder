@@ -708,6 +708,7 @@ fn parallel_safe_reads_include_code_memory_logs_and_readonly_research() {
             "research",
             json!({"request": {"operation": "history_search", "query": "foo", "include_archived": false}}),
         ),
+        ("web_search", json!({"query": "rust tokio"})),
     ] {
         assert!(
             action(name, args).is_parallel_safe_read(),
@@ -720,7 +721,16 @@ fn parallel_safe_reads_include_code_memory_logs_and_readonly_research() {
         ("shell", json!({"command": "cargo test"})),
         ("shell_bg", json!({"command": "sleep 1"})),
         ("shell_stop", json!({"id": "bg-1"})),
+        ("web_fetch", json!({"url": "https://example.com"})),
+        (
+            "lsp",
+            json!({"operation": "hover", "path": "src/lib.rs", "line": 0, "character": 0}),
+        ),
         ("memory_forget", json!({"key": "k", "expected_revision": 1})),
+        (
+            "ask_user",
+            json!({"questions": [{"question": "Pick one?", "options": ["A", "B"]}]}),
+        ),
         (
             "research",
             json!({"request": {"operation": "verify", "criterion": "c", "command": "true", "dependencies": []}}),
@@ -731,4 +741,372 @@ fn parallel_safe_reads_include_code_memory_logs_and_readonly_research() {
             "expected {name} NOT to be parallel-safe read"
         );
     }
+}
+
+#[test]
+fn web_lsp_and_ask_user_actions_decode_validate_and_summarize() {
+    let wf = action(
+        "web_fetch",
+        json!({"url": "https://example.com/docs", "max_bytes": 4096, "focus": "auth"}),
+    );
+    assert_eq!(wf.tool_name(), "web_fetch");
+    assert_eq!(wf.risk(), Risk::Execute);
+    assert!(wf.description().contains("https://example.com/docs"));
+
+    let ws = action(
+        "web_search",
+        json!({"query": "rust async", "max_results": 5, "domains": ["docs.rs"]}),
+    );
+    assert_eq!(ws.tool_name(), "web_search");
+    assert_eq!(ws.risk(), Risk::Read);
+    assert!(ws.description().contains("docs.rs"));
+
+    let lsp = action(
+        "lsp",
+        json!({"operation": "workspace_symbol", "query": "LspPool"}),
+    );
+    assert_eq!(lsp.tool_name(), "lsp");
+    assert_eq!(lsp.risk(), Risk::Execute);
+    assert_eq!(lsp.description(), "lsp · workspace_symbol · LspPool");
+
+    let ask = action(
+        "ask_user",
+        json!({"questions": [{"question": "Target runtime?", "options": ["Tokio", "Async-std"], "multi_select": false}]}),
+    );
+    assert_eq!(ask.tool_name(), "ask_user");
+    assert_eq!(ask.risk(), Risk::Read);
+    assert!(!ask.is_parallel_safe_read());
+    if let Action::AskUser { questions } = ask {
+        builder_tools::validate_user_questions(&questions).unwrap();
+        assert!(questions[0].allow_other);
+    } else {
+        panic!("expected AskUser");
+    }
+
+    // Reject 0 or >4 questions.
+    assert!(builder_tools::validate_user_questions(&[]).is_err());
+    let five: Vec<builder_tools::UserQuestion> = (0..5)
+        .map(|i| builder_tools::UserQuestion {
+            question: format!("Q{i}?"),
+            options: vec!["A".into(), "B".into()],
+            multi_select: false,
+            allow_other: true,
+        })
+        .collect();
+    assert!(builder_tools::validate_user_questions(&five).is_err());
+}
+
+/// `--allowed-tools` and `--disallowed-tools` accept exactly these names.
+#[test]
+fn every_tool_a_model_is_shown_is_a_known_tool_name() {
+    let mut tools = builder_tools::definitions();
+    tools.extend(builder_tools::memory_definitions());
+    for tool in tools {
+        let name = tool["function"]["name"].as_str().unwrap();
+        assert!(builder_tools::TOOL_NAMES.contains(&name), "{name}");
+    }
+}
+
+#[test]
+fn a_status_line_names_what_each_call_works_on() {
+    for (tool, arguments, expected) in [
+        (
+            "read_file",
+            json!({"path":"a.rs","start_line":3,"end_line":9}),
+            "a.rs:3-9",
+        ),
+        ("read_file", json!({"path":"a.rs","start_line":3}), "a.rs"),
+        ("list_files", json!({}), "**/*"),
+        ("list_files", json!({"glob":"src/**"}), "src/**"),
+        ("search", json!({"query":"needle"}), "needle"),
+        (
+            "search",
+            json!({"query":"needle","glob":"*.rs"}),
+            "needle in *.rs",
+        ),
+        ("code_search", json!({"query":"needle"}), "needle"),
+        (SUBAGENT_TOOL, json!({"description":"map DI"}), "map DI"),
+        (
+            SUBAGENT_TOOL,
+            json!({"description":"map DI","isolation":"worktree"}),
+            "map DI [worktree]",
+        ),
+        ("write_file", json!({"path":"a.rs"}), "a.rs"),
+        ("edit_file", json!({"path":"a.rs"}), "a.rs"),
+        (
+            "multi_edit",
+            json!({"path":"a.rs","edits":[{"old":"a","new":"b"},{"old":"c","new":"d"}]}),
+            "a.rs · 2 edits",
+        ),
+        // The model may put the path in the edits, send a lone edit without a
+        // list, or put its fields beside the path.
+        (
+            "apply_patch",
+            json!({"edits":[{"path":"b.rs","old":"a","new":"b"}]}),
+            "b.rs · 1 edits",
+        ),
+        (
+            "apply_patch",
+            json!({"edits":{"path":"c.rs","old":"a","new":"b"}}),
+            "c.rs · 1 edits",
+        ),
+        (
+            "apply_patch",
+            json!({"path":"d.rs","new":"b"}),
+            "d.rs · 1 edits",
+        ),
+        ("apply_patch", json!({"edits":[{},{}]}), "2 edits"),
+        (
+            "apply_patch",
+            json!({"path":"e.rs","patch":"@@ -1 +1 @@"}),
+            "e.rs",
+        ),
+        ("shell", json!({"command":"cargo\n  test"}), "cargo test"),
+        ("shell_bg", json!({"command":"npm run dev"}), "npm run dev"),
+        ("shell_logs", json!({"id":"bg-1"}), "bg-1"),
+        ("shell_stop", json!({"id":"bg-1"}), "bg-1"),
+        (
+            "web_fetch",
+            json!({"url":"https://a.example"}),
+            "https://a.example",
+        ),
+        (
+            "web_fetch",
+            json!({"url":"https://a.example","focus":"auth"}),
+            "https://a.example · auth",
+        ),
+        ("web_search", json!({"query":"rust async"}), "rust async"),
+        ("ask_user", json!({"questions":[]}), "0 questions"),
+        ("ask_user", json!({"questions":[{}]}), "1 question"),
+        (
+            "ask_user",
+            json!({"questions":[{"question":"Which runtime?"}]}),
+            "Which runtime?",
+        ),
+        (
+            "ask_user",
+            json!({"questions":[{"question":"Which runtime?"},{"question":"Why?"}]}),
+            "2 questions · Which runtime?",
+        ),
+        (
+            "lsp",
+            json!({"operation":"hover","path":"a.rs","line":1,"character":2}),
+            "hover · a.rs:1:2",
+        ),
+        (
+            "lsp",
+            json!({"operation":"document_symbol","path":"a.rs"}),
+            "document_symbol · a.rs",
+        ),
+        (
+            "lsp",
+            json!({"operation":"workspace_symbol","query":"Pool"}),
+            "workspace_symbol · Pool",
+        ),
+        (
+            "lsp",
+            json!({"operation":"workspace_symbol"}),
+            "workspace_symbol",
+        ),
+        ("read_skill", json!({"name":"release"}), "release"),
+        (
+            "read_skill",
+            json!({"name":"release","file":"steps.md"}),
+            "release · steps.md",
+        ),
+        ("phase_handoff", json!({"outcome":"complete"}), "complete"),
+        (
+            "phase_handoff",
+            json!({"outcome":"complete","summary":"parser done"}),
+            "complete · parser done",
+        ),
+        (
+            "review_report",
+            json!({"items":[{},{}],"findings":[{}]}),
+            "2 items · 1 findings",
+        ),
+        ("memory_search", json!({"query":"tabs"}), "tabs"),
+        ("memory_get", json!({"key":"style"}), "style"),
+        ("memory_upsert", json!({"key":"style"}), "style"),
+        ("memory_forget", json!({"key":"style"}), "style"),
+        ("todo_write", json!({"todos":[]}), "clear"),
+        (
+            "todo_write",
+            json!({"todos":[{"content":"one","status":"completed"},{"content":"two","status":"in_progress"}]}),
+            "1/2 · two",
+        ),
+        (
+            "todo_write",
+            json!({"todos":[{"content":"one","status":"completed"}]}),
+            "1/1 done",
+        ),
+        ("todo_write", json!({"todos":"nonsense"}), ""),
+        (
+            "research",
+            json!({"request":{"operation":"status"}}),
+            "status",
+        ),
+        (
+            "research",
+            json!({"request":{"operation":"search","query":" cache "}}),
+            "search · cache",
+        ),
+        (
+            "research",
+            json!({"operation":"status","request":{}}),
+            "status",
+        ),
+        ("mcp__docs__find", json!({}), ""),
+        ("mcp__docs__find", json!({"q":"x"}), r#"{"q":"x"}"#),
+        ("no_such_tool", json!({"path":"a"}), ""),
+    ] {
+        assert_eq!(
+            builder_tools::call_summary(tool, &arguments.to_string()),
+            expected,
+            "{tool} {arguments}"
+        );
+    }
+    // Arguments that are not JSON still give a line, and a long one is cut.
+    assert_eq!(builder_tools::call_summary("shell", "{\"command\":"), "");
+    let long =
+        builder_tools::call_summary("shell", &json!({"command":"x".repeat(500)}).to_string());
+    assert_eq!(long.chars().count(), 241);
+    assert!(long.ends_with('…'));
+}
+
+#[test]
+fn an_approval_shows_where_and_how_a_call_acts() {
+    for (tool, arguments, expected) in [
+        (
+            SUBAGENT_TOOL,
+            json!({"description":"fix it","prompt":"do","isolation":"worktree","apply_patch":true,"background":true,"model":" fast "}),
+            "subagent [worktree, apply_patch, background, model=fast] · fix it\ndo",
+        ),
+        (
+            "edit_file",
+            json!({"path":"a.rs","old":"a","new":"b","replace_all":true}),
+            "edit · a.rs (every match)\n--- old\na\n+++ new\nb",
+        ),
+        (
+            "apply_patch",
+            json!({"path":"a.rs","patch":"@@ -1 +1 @@\n-a\n+b"}),
+            "patch · a.rs\n@@ -1 +1 @@\n-a\n+b",
+        ),
+        (
+            "apply_patch",
+            json!({"path":"a.rs","edits":[{"old":"a","new":"b"}]}),
+            "patch · a.rs (1 edits)\n[1]\n--- old\na\n+++ new\nb",
+        ),
+        (
+            "shell_bg",
+            json!({"command":"npm run dev"}),
+            "shell background · npm run dev",
+        ),
+        ("shell_logs", json!({"id":"bg-1"}), "shell logs · bg-1"),
+        (
+            "shell_logs",
+            json!({"id":"bg-1","tail_lines":5}),
+            "shell logs · bg-1 (tail 5)",
+        ),
+        ("shell_stop", json!({"id":"bg-1"}), "shell stop · bg-1"),
+        ("read_skill", json!({"name":"release"}), "skill · release"),
+        (
+            "read_skill",
+            json!({"name":"release","file":"steps.md"}),
+            "skill · release · steps.md",
+        ),
+        (
+            "web_fetch",
+            json!({"url":"https://a.example"}),
+            "web fetch · https://a.example",
+        ),
+        (
+            "web_fetch",
+            json!({"url":"https://a.example","focus":"auth"}),
+            "web fetch · https://a.example (focus: auth)",
+        ),
+        ("web_search", json!({"query":"rust"}), "web search · rust"),
+        (
+            "ask_user",
+            json!({"questions":[{"question":"Which?","options":["a","b"]}]}),
+            "ask user · 1 question",
+        ),
+        (
+            "lsp",
+            json!({"operation":"hover","path":"a.rs","line":1,"character":2}),
+            "lsp · hover · a.rs:1:2",
+        ),
+        (
+            "lsp",
+            json!({"operation":"document_symbol","path":"a.rs"}),
+            "lsp · document_symbol · a.rs",
+        ),
+        (
+            "lsp",
+            json!({"operation":"workspace_symbol"}),
+            "lsp · workspace_symbol",
+        ),
+    ] {
+        assert_eq!(
+            action(tool, arguments.clone()).description(),
+            expected,
+            "{tool} {arguments}"
+        );
+    }
+    for (start, end, shown) in [
+        (Some("3:ab"), Some("5:cd"), "edit · a.rs [3:ab..=5:cd]"),
+        (Some("3:ab"), None, "edit · a.rs [3:ab]"),
+        (None, Some("5:cd"), "edit · a.rs [..=5:cd]"),
+    ] {
+        let edit = Action::EditFile {
+            path: "a.rs".into(),
+            old: String::new(),
+            new: "b".into(),
+            replace_all: None,
+            start_anchor: start.map(Into::into),
+            end_anchor: end.map(Into::into),
+        };
+        assert_eq!(edit.description().lines().next(), Some(shown));
+    }
+}
+
+#[test]
+fn questions_for_the_user_are_bounded_and_answers_are_readable() {
+    let question = |text: &str, options: &[&str], allow_other: bool| builder_tools::UserQuestion {
+        question: text.into(),
+        options: options.iter().map(|&o| o.to_owned()).collect(),
+        multi_select: false,
+        allow_other,
+    };
+    let long = "x".repeat(10_000);
+    for (bad, says) in [
+        (question("  ", &["a", "b"], true), "text must not be empty"),
+        (question(&long, &["a", "b"], true), "exceeds"),
+        (question("Q?", &[], true), "between 1 and"),
+        (question("Q?", &["only"], false), "between 2 and"),
+        (
+            question("Q?", &["a", " "], true),
+            "option 2 must not be empty",
+        ),
+        (question("Q?", &["a", &long], true), "option 2 exceeds"),
+    ] {
+        let error = builder_tools::validate_user_questions(&[bad]).unwrap_err();
+        assert!(error.to_string().contains(says), "{error}");
+    }
+    let answer = |selected: &[&str], other: Option<&str>| builder_tools::UserQuestionAnswer {
+        question: " Which? ".into(),
+        selected: selected.iter().map(|&s| s.to_owned()).collect(),
+        other: other.map(Into::into),
+    };
+    assert_eq!(
+        builder_tools::format_user_answers(&[
+            answer(&["a", "b"], None),
+            answer(&[], Some(" neither ")),
+            answer(&[], Some(" ")),
+        ]),
+        "User clarification answers:\
+         \n1. Which?\n   Selected: a, b\
+         \n2. Which?\n   Other: neither\
+         \n3. Which?\n   (no selection)"
+    );
 }

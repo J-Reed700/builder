@@ -24,7 +24,7 @@ pub use completion::{
     CompletionOptions, ReasoningEffort, ReasoningHistory, SessionRuntimeConfig, ToolChoice,
 };
 pub use layers::{
-    Admission, PROJECT_FILES, ProjectConfig, ProjectFile, Provenance, Resolved, SessionInputs,
+    Admission, PROJECT_FILES, ProjectConfig, ProjectFile, Resolved, SessionInputs, SettingSources,
     Source, Stack, Switched, TypedFlags, dropped_flags_notice, endpoint_id, load_project,
 };
 pub use local_server::{

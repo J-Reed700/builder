@@ -265,3 +265,14 @@ test('suggestions populate the composer without submitting', async () => {
   expect(app.get('prompt').value).toBe(suggestion.dataset.prompt); expect(document.activeElement).toBe(app.get('prompt'));
   expect(app.posts()).toHaveLength(0);
 });
+
+test('an undo says which other changes it saved and where', async () => {
+  app = await boot();
+  await app.login(); await app.open();
+  app.override(c => c.path === '/api/sessions/one' && c.method === 'POST', () => response({
+    undone: 1, restored: ['a.rs'], tip: 0, warnings: ['a.rs was saved as .builder/undo/a.rs'],
+  }));
+  await app.click('undo');
+  await app.submit('manage-form');
+  expect(app.get('error').textContent).toContain('a.rs was saved as .builder/undo/a.rs');
+});

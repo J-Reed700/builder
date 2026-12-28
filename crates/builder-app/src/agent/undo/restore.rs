@@ -13,12 +13,13 @@ use builder_core::domain::{
 
 impl UndoManager<'_> {
     /// Restore all files tracked by `turn_file_checkpoints` for `session_id`
-    /// starting at `min_turn_id` back to their pre-turn state.
+    /// starting at `min_turn_id` back to their pre-turn state, and those its
+    /// shell commands changed (see [`super::git_shadow`]).
     ///
     /// Plans every file (containment, symlink and backup-integrity checks, and
     /// a read of its current content) and saves externally edited content
-    /// *before* modifying anything. Any file that cannot be restored safely
-    /// fails the whole call with an error naming it.
+    /// *before* modifying anything. Any checkpointed file that cannot be
+    /// restored safely fails the whole call with an error naming it.
     pub fn restore_to_turn(
         &self,
         store: &dyn FileCheckpointRepository,
@@ -26,14 +27,12 @@ impl UndoManager<'_> {
         min_turn_id: i64,
     ) -> Result<FileRestoreReport> {
         let raw = store.turn_file_checkpoints_from(session_id, min_turn_id)?;
-        if raw.is_empty() {
-            return Ok(FileRestoreReport::default());
-        }
-        let plan = self.plan_all(raw)?;
-
         let mut report = FileRestoreReport::default();
+        let (shell, raw) = super::git_shadow::plan(self.workspace, session_id, min_turn_id, raw);
+        let plan = self.plan_all(raw)?;
         self.preserve_external_edits(&plan, &mut report)?;
         self.apply_planned_restores(plan, &mut report)?;
+        super::git_shadow::apply(self.workspace, shell, &mut report);
         Ok(report)
     }
 
@@ -67,6 +66,7 @@ impl UndoManager<'_> {
                 "Files were restored but the conversation could not be rewound; run the undo again",
             )?;
 
+        super::git_shadow::prune_from(self.workspace.root(), session_id, min_turn_id);
         self.prune_unreferenced_backups(store, session_id, &files);
 
         // What the rewind took off the end of the conversation.

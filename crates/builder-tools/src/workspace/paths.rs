@@ -60,14 +60,16 @@ impl Workspace {
     }
 
     /// Whether the workspace-relative `relative` is a secret or credential
-    /// file, a trust-gated or protected git metadata path, or inside Builder's
-    /// configuration directory, so that whole-tree walks (search, listing,
-    /// indexing, snapshots) skip it as [`Self::resolve`] refuses it.
+    /// file, a trust-gated or protected git metadata path, inside Builder's
+    /// configuration directory, or under a `Read(...)` deny of `[permissions]`,
+    /// so that whole-tree walks (search, listing, indexing, snapshots) skip it
+    /// as `read_file` refuses it.
     pub(crate) fn is_protected(&self, relative: &Path) -> bool {
         policy::is_sensitive_path(relative)
             || policy::is_user_config_path(&self.root.join(relative), &self.config_dir)
             || builder_config::trust::is_gated_path(relative)
             || builder_config::trust::is_protected_git_path(relative)
+            || self.permissions.denies_reading(relative)
     }
 
     /// Like [`Self::resolve`], but additionally permits read-only access to
@@ -87,7 +89,7 @@ impl Workspace {
 /// not exist yet is kept as written, and `..` goes to the parent of what is
 /// resolved so far, which holds no symlink. A directory that is not created
 /// yet still compares equal to the paths beneath it once it is.
-pub(super) fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
+pub(crate) fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
     let Ok(path) = std::path::absolute(path) else {
         return path.to_owned();
     };

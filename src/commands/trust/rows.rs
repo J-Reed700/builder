@@ -89,7 +89,32 @@ pub(super) fn hook_rows(source: &str) -> Result<Vec<Vec<String>>, &'static str> 
             ),
         ]
     });
-    Ok(pre.chain(post).collect())
+    let lifecycle = runner
+        .all_lifecycle_hooks()
+        .into_iter()
+        .map(|(event, hook)| {
+            let mut details = Vec::new();
+            if let Some(matcher) = hook.matcher.as_deref().filter(|m| !m.trim().is_empty()) {
+                details.push(format!("matcher: \"{}\"", escape(matcher)));
+            }
+            if let Some(seconds) = hook.timeout_secs {
+                details.push(format!("timeout {seconds}s"));
+            }
+            if hook.fail_open {
+                details.push("fail_open".to_owned());
+            }
+            let mut row = vec![format!(
+                "{} \"{}\": {}",
+                event.display_name(),
+                escape(&hook.name),
+                escape(&hook.command)
+            )];
+            if !details.is_empty() {
+                row.push(details.join("; "));
+            }
+            row
+        });
+    Ok(pre.chain(post).chain(lifecycle).collect())
 }
 
 pub(super) fn mcp_rows(

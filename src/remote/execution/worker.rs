@@ -46,6 +46,7 @@ pub(super) fn spawn_worker(
             let finish = FinishRun(run.clone());
             let _permit = permit;
             let wake = Arc::clone(&shared.subagent_wake);
+            let events_tx = shared.events_tx.clone();
             let result =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
                     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -75,6 +76,7 @@ pub(super) fn spawn_worker(
                 state.approval = None;
                 state.reply = None;
             }
+            events_tx.send_modify(|seq| *seq = seq.wrapping_add(1));
             wake.notify_one();
         })
         .map(drop)
@@ -158,6 +160,7 @@ async fn drive_run(
             return Err(error);
         }
     };
+    locked(&policy).set_workspace_root(agent.workspace.root().to_path_buf());
     {
         let mut state = locked(&run.snapshot);
         for notice in notices {
@@ -203,9 +206,12 @@ async fn drive_run(
     drop(store);
     drop(guard);
     run.done.store(true, Ordering::Release);
-    let mut state = locked(&run.snapshot);
-    state.phase = ending.phase;
-    state.error = ending.error;
+    {
+        let mut state = locked(&run.snapshot);
+        state.phase = ending.phase;
+        state.error = ending.error;
+    }
+    shared.notify_event();
     Ok(())
 }
 
@@ -256,7 +262,8 @@ async fn drive_opened(
     }
     let mut emit = |event: AgentEvent| {
         locked(policy).end_grants_on(&event);
-        event_update(run, event)
+        event_update(run, event);
+        shared.notify_event();
     };
     let approval_cancel = cancel.clone();
     let switches_before = state.router.profile_switches();
@@ -274,7 +281,13 @@ async fn drive_opened(
             Action::Shell { command, .. } | Action::ShellBg { command } => shell_grant(command),
             _ => None,
         };
-        let choice = prompt_browser(run, asked.action, grant.as_ref(), &approval_cancel);
+        let choice = prompt_browser(
+            run,
+            asked.action,
+            grant.as_ref(),
+            &approval_cancel,
+            Some(&shared.events_tx),
+        );
         let mut choice = Some(choice);
         locked(policy).ask_with(asked.action, |_, _| {
             choice.take().unwrap_or(ApprovalChoice::No)
@@ -321,6 +334,7 @@ async fn drive_opened(
     let ending = Ending::of(result, assessment.as_ref());
     let maintenance = ending.phase == Phase::Complete && agent.memory.is_some();
     ending.show(run, assessment.as_ref(), maintenance);
+    shared.notify_event();
     if maintenance {
         // A completed run stays complete when its upkeep cannot start; the
         // chat says why, as the terminal's status does.
@@ -366,6 +380,14 @@ pub(super) async fn begin(
         }
         RunAction::Retry | RunAction::Compact => None,
     };
+    // The person's own message passes the prompt hooks, as in the terminal;
+    // subagent reports are not one. A hook that blocks it refuses the request.
+    let hook_context = match &prepared_message {
+        Some((prompt, _)) if request.reports.is_empty() => {
+            agent.run_user_prompt_hooks(prompt).await?
+        }
+        _ => None,
+    };
     // The chat's routing as its last run or escalation left it, and the file
     // contents its model has seen; this run's workspace is new.
     state.resume_state(store, agent)?;
@@ -408,12 +430,12 @@ pub(super) async fn begin(
     let Some((prompt, images)) = prepared_message else {
         return Ok(None);
     };
-    let submitted = agent.submit_with_images_and_context(
-        store,
-        prompt,
-        images,
-        attachments.context().as_deref(),
-    );
+    let context: Vec<String> = hook_context
+        .into_iter()
+        .chain(attachments.context())
+        .collect();
+    let context = (!context.is_empty()).then(|| context.join("\n\n"));
+    let submitted = agent.submit_with_images_and_context(store, prompt, images, context.as_deref());
     // Saved, though the turn waits for an inspection: the message is in the
     // journal, so the caller is told it was accepted, and the run ends with
     // the reason.

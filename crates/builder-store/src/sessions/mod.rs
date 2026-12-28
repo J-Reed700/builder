@@ -4,6 +4,7 @@
 mod checkpoints;
 mod crud;
 mod execution;
+mod fork;
 mod journal;
 mod schema;
 mod subagents;

@@ -2,13 +2,17 @@
 //! the renderer holds, and only read from it: applying it is the caller's.
 use super::{BASE, Markdown, Open, sp};
 use crate::terminal::ui::stream::cells;
-use crate::terminal::ui::theme;
 
 pub(super) enum Kind {
     Wait,
     Blank,
     Rule,
-    FenceOpen(char, usize, usize),
+    FenceOpen {
+        ch: char,
+        len: usize,
+        ws: usize,
+        lang: String,
+    },
     FenceClose,
     Code,
     Table,
@@ -41,12 +45,12 @@ impl Markdown {
     }
 
     fn kind_of(&self, line: &str, complete: bool) -> Kind {
-        if let Some((ch, len, _)) = self.fence {
+        if let Some(fence) = &self.fence {
             if !complete {
                 return Kind::Wait;
             }
             let t = line.trim();
-            let close = t.chars().all(|c| c == ch) && t.chars().count() >= len;
+            let close = t.chars().all(|c| c == fence.ch) && t.chars().count() >= fence.len;
             return if close { Kind::FenceClose } else { Kind::Code };
         }
         let t = line.trim_start();
@@ -95,7 +99,10 @@ impl Markdown {
             Kind::Inline(Open {
                 quotes,
                 ..Open::new(
-                    format!("{lead}{} ", this.coloured(theme::ACCENT, marker)),
+                    format!(
+                        "{lead}{} ",
+                        this.coloured(this.theme.palette.accent, marker)
+                    ),
                     format!("{lead}{}", sp(cells(marker) + 1)),
                     start,
                 )
@@ -103,7 +110,18 @@ impl Markdown {
         };
         if quotes == 0 && (it.starts_with("```") || it.starts_with("~~~")) {
             let len = it.chars().take_while(|c| *c == first).count();
-            return wait(Kind::FenceOpen(first, len, ws.min(12)));
+            let lang = it[len..]
+                .trim()
+                .split(|c: char| c.is_whitespace() || matches!(c, ',' | '{'))
+                .next()
+                .unwrap_or("")
+                .to_owned();
+            return wait(Kind::FenceOpen {
+                ch: first,
+                len,
+                ws: ws.min(12),
+                lang,
+            });
         }
         if first == '#' {
             let n = it.chars().take_while(|c| *c == '#').count();
@@ -115,7 +133,7 @@ impl Markdown {
                 let start = at + n + after.len() - after.trim_start().len();
                 let indent = prefix.clone();
                 return Kind::Inline(Open {
-                    heading: true,
+                    heading: n as u8,
                     quotes,
                     ..Open::new(indent.clone(), indent, start.min(line.len()))
                 });
@@ -160,10 +178,11 @@ impl Markdown {
 #[cfg(test)]
 mod tests {
     use super::super::Mode;
-    use super::super::tests::{plain, render};
+    use super::super::tests::{plain, render, render_with_theme, strip};
+    use crate::terminal::ui::theme::Theme;
 
     #[test]
-    fn headings_lose_their_hashes_and_paragraphs_wrap() {
+    fn headings_lose_their_hashes_and_have_distinct_hierarchy() {
         let text = plain(
             "# Title\n\n### Sub *head*\n\none two three four five six seven\n",
             24,
@@ -172,8 +191,15 @@ mod tests {
             text,
             "    Title\n\n    Sub head\n\n    one two three four\n    five six seven\n"
         );
-        let styled = render("## Hi\n", Mode::Styled, 40, usize::MAX);
-        assert_eq!(styled, "    \x1b[1;38;5;153mHi\x1b[0m\n");
+        let dark = Theme::dark_256();
+        let h1 = render_with_theme("# One\n", Mode::Styled, dark, false, 40, usize::MAX);
+        let h2 = render_with_theme("## Two\n", Mode::Styled, dark, false, 40, usize::MAX);
+        let h3 = render_with_theme("### Three\n", Mode::Styled, dark, false, 40, usize::MAX);
+        assert_eq!(h1, "    \x1b[1;4;38;5;117mOne\x1b[0m\n");
+        assert_eq!(h2, "    \x1b[1;38;5;153mTwo\x1b[0m\n");
+        assert_eq!(h3, "    \x1b[1;38;5;183mThree\x1b[0m\n");
+        assert_ne!(h1, h2);
+        assert_ne!(h2, h3);
     }
 
     #[test]
@@ -199,14 +225,23 @@ mod tests {
     }
 
     #[test]
-    fn fenced_code_is_verbatim_and_soft_wraps_with_its_indent() {
+    fn fenced_code_preserves_language_frame_and_highlights_tokens() {
         let doc = "```rust\nlet  **x** = `a`;   // a long trailing comment here\n  indented\n```\nafter\n";
-        let text = plain(doc, 30);
-        assert_eq!(
-            text,
-            "      let  **x** = `a`;   // a\n      long trailing comment\n      here\n        indented\n    after\n"
-        );
+        let text = plain(doc, 32);
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[0].starts_with("    ╭─ rust ─"), "{lines:?}");
+        assert!(lines[1].starts_with("    │ let  **x** = `a`;"), "{lines:?}");
+        assert!(lines.contains(&"    │   indented"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("    ╰─")), "{lines:?}");
+        assert_eq!(*lines.last().unwrap(), "    after");
         assert!(!text.contains("```"));
+
+        let styled = render(doc, Mode::Styled, 80, 5);
+        assert_eq!(strip(&styled), plain(doc, 80));
+        assert!(
+            styled.contains("\x1b["),
+            "expected syntax colors: {styled:?}"
+        );
     }
 
     #[test]
@@ -214,11 +249,12 @@ mod tests {
         for wide in ['\u{3000}', '\u{a0}', '\u{e9}'] {
             let doc = format!("  ```\n{wide}x\n  {wide}y\n    z\n  ```\n");
             let text = plain(&doc, 40);
-            assert_eq!(
-                text,
-                format!("        {wide}x\n        {wide}y\n          z\n"),
-                "{wide:?}"
-            );
+            let lines: Vec<&str> = text.lines().collect();
+            assert!(lines[0].starts_with("      ╭─"), "{wide:?}: {lines:?}");
+            assert_eq!(lines[1], format!("      │ {wide}x"), "{wide:?}");
+            assert_eq!(lines[2], format!("      │ {wide}y"), "{wide:?}");
+            assert_eq!(lines[3], "      │   z", "{wide:?}");
+            assert!(lines[4].starts_with("      ╰─"), "{wide:?}: {lines:?}");
         }
     }
 }

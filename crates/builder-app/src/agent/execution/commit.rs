@@ -91,9 +91,18 @@ impl<P: Provider> Agent<P> {
             call,
             action,
             detail,
+            pre_context,
             feedback,
             ..
         } = entry;
+        let combined_feedback = match (pre_context, feedback) {
+            (Some(pre), Some(post)) => {
+                Some(format!("[hook:pre_tool_use context]\n{pre}\n\n{post}"))
+            }
+            (Some(pre), None) => Some(format!("[hook:pre_tool_use context]\n{pre}")),
+            (None, Some(post)) => Some(post),
+            (None, None) => None,
+        };
         let is_research = matches!(&action, Ok(Action::Research { .. }));
         // A research record is JSON that is read back, so its hook feedback
         // goes inside it; any other result carries the feedback after it.
@@ -101,7 +110,7 @@ impl<P: Provider> Agent<P> {
             is_research
                 .then(|| serde_json::from_str::<serde_json::Value>(&result).ok())
                 .flatten(),
-            feedback,
+            combined_feedback,
         ) {
             (Some(mut value), feedback) if value["builder_research"] == 1 => {
                 value["record_id"] = serde_json::json!(format!("{}:{}", self.session, call.id));

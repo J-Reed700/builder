@@ -19,6 +19,7 @@ use console::style;
 pub(super) async fn run_single_review(
     raw_arguments: &str,
     target: intake::Target,
+    plain: bool,
     agent: &mut Agent<Endpoint>,
     store: &mut Store,
     state: &mut session::Session,
@@ -52,7 +53,7 @@ pub(super) async fn run_single_review(
             // No subagent manager: a managed subagent may go on in the
             // background, past the checkout this review removes when it
             // ends. Without one each subagent runs inside the turn.
-            drive_foreground(agent, store, true, state, idle_work, None).await
+            drive_foreground(agent, store, true, plain, state, idle_work, None).await
         }
         Err(error) => Err(error),
     };

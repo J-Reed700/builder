@@ -1,10 +1,12 @@
 use super::{
     Renderer, SubagentStatus,
+    events::append_thinking_preview,
     format::{display_width, long_duration, short_duration, token_count},
+    format_turn_footer,
     progress::ModelActivity,
-    tool_row::tool_label,
+    tool_row::{ReadEntry, ToolRowInput, format_read_group, format_tool_result_lines, tool_label},
 };
-use crate::terminal::ui::compact_count;
+use crate::terminal::ui::{compact_count, theme::Theme};
 use builder_app::agent::{AgentEvent, SubagentActivity, SummaryStage};
 use builder_provider::{Activity, Event};
 
@@ -56,7 +58,7 @@ mod timing_tests {
 mod event_tests {
     use super::*;
     use builder_core::{
-        domain::protocol::Usage,
+        domain::protocol::{Timings, Usage},
         domain::todo::{Item, List, Status},
     };
 
@@ -103,6 +105,161 @@ mod event_tests {
     }
 
     #[test]
+    fn turn_footer_formats_tokens_cache_and_speed_telemetry() {
+        let footer = format_turn_footer(2.4, 3, 2_000, 420, 1_500, Some(64.5));
+        assert_eq!(
+            footer,
+            "2.4s · 3 actions · 2.0k in / 420 out (75% cached) · 64.5 tok/s"
+        );
+        let minimal = format_turn_footer(0.4, 0, 0, 0, 0, None);
+        assert_eq!(minimal, "<1s");
+    }
+
+    #[test]
+    fn thinking_preview_sanitizes_collapses_whitespace_and_stays_bounded() {
+        let mut buf = String::new();
+        append_thinking_preview(&mut buf, "Checking \x1b[31msrc/main.rs\x1b[0m\n  next line");
+        assert_eq!(buf, "Checking src/main.rs next line");
+        append_thinking_preview(&mut buf, &" word".repeat(100));
+        assert!(buf.len() <= 180, "len={}", buf.len());
+    }
+
+    #[test]
+    fn usage_and_reasoning_events_update_telemetry_and_collapse_cleanly() {
+        let mut renderer = Renderer::new(true);
+        renderer.event(AgentEvent::Model(Event::Attempt {
+            number: 1,
+            maximum: 2,
+        }));
+        hide(&renderer);
+        renderer.event(AgentEvent::Model(Event::Reasoning(
+            "inspecting theme palette".into(),
+        )));
+        assert!(renderer.thinking_started_at.is_some());
+        assert_eq!(renderer.thinking_preview, "inspecting theme palette");
+        let msg =
+            console::strip_ansi_codes(&renderer.spinner.as_ref().unwrap().message()).into_owned();
+        assert!(msg.contains("Thinking · inspecting theme palette"), "{msg}");
+        assert!(!msg.contains("ctrl+c cancel"), "{msg}");
+
+        renderer.event(AgentEvent::Model(Event::Usage(Usage {
+            prompt_tokens: Some(1200),
+            completion_tokens: Some(300),
+            cached_tokens: Some(600),
+            cache_creation_tokens: None,
+            timings: Some(Timings {
+                predicted_per_second: Some(52.3),
+                ..Timings::default()
+            }),
+        })));
+        assert_eq!(renderer.turn_input_tokens, 1200);
+        assert_eq!(renderer.turn_output_tokens, 300);
+        assert_eq!(renderer.turn_cached_tokens, 600);
+        assert_eq!(renderer.last_tok_per_sec, Some(52.3));
+
+        // Prose collapses thinking preview cleanly.
+        renderer.event(AgentEvent::Model(Event::Delta("Done.".into())));
+        assert!(renderer.thinking_started_at.is_none());
+        assert!(renderer.thinking_preview.is_empty());
+        renderer.finish();
+    }
+
+    #[test]
+    fn tool_row_renders_delta_badges_snippets_and_grouped_reads() {
+        let dark = Theme::dark_truecolor();
+        let edit_lines = format_tool_result_lines(
+            &ToolRowInput {
+                name: "edit_file",
+                detail: "src/lib.rs",
+                note: Some("+4 -2\n-let old = 1;\n+let new = 2;"),
+                failed: false,
+                elapsed: 0.2,
+            },
+            80,
+            dark,
+            true,
+        );
+        assert_eq!(edit_lines.len(), 3, "{edit_lines:?}");
+        assert!(
+            edit_lines[0].contains(&dark.fg_code(dark.palette.diff_add_fg))
+                && edit_lines[0].contains(&dark.fg_code(dark.palette.diff_del_fg)),
+            "{:?}",
+            edit_lines[0]
+        );
+        let plain_first = console::strip_ansi_codes(&edit_lines[0]);
+        assert!(plain_first.contains("+4 -2"), "{plain_first}");
+        let plain_snippet = console::strip_ansi_codes(&edit_lines[1]);
+        assert!(
+            plain_snippet.contains("⎿  -let old = 1;"),
+            "{plain_snippet}"
+        );
+
+        let group = format_read_group(
+            &[
+                ReadEntry {
+                    name: "read_file".into(),
+                    detail: "src/a.rs".into(),
+                    note: Some("10 lines".into()),
+                    elapsed: 0.1,
+                    batch_id: 1,
+                },
+                ReadEntry {
+                    name: "read_file".into(),
+                    detail: "src/b.rs".into(),
+                    note: Some("20 lines".into()),
+                    elapsed: 0.2,
+                    batch_id: 1,
+                },
+                ReadEntry {
+                    name: "read_file".into(),
+                    detail: "src/c.rs".into(),
+                    note: Some("30 lines".into()),
+                    elapsed: 0.3,
+                    batch_id: 1,
+                },
+                ReadEntry {
+                    name: "read_file".into(),
+                    detail: "src/d.rs".into(),
+                    note: Some("40 lines".into()),
+                    elapsed: 0.1,
+                    batch_id: 2,
+                },
+            ],
+            80,
+            dark,
+            false,
+        );
+        assert!(group.contains("Read 4 files"), "{group}");
+        assert!(group.contains("src/a.rs, src/b.rs, src/c.rs +1"), "{group}");
+        // Batch 1 wall time = max(0.1, 0.2, 0.3) = 0.3s + Batch 2 (0.1s) = 0.4s (not 0.7s).
+        assert!(group.contains("0.4s"), "{group}");
+
+        // Empty details leave no trailing whitespace.
+        let empty_targets = format_read_group(
+            &[
+                ReadEntry {
+                    name: "list_files".into(),
+                    detail: String::new(),
+                    note: None,
+                    elapsed: 0.0,
+                    batch_id: 3,
+                },
+                ReadEntry {
+                    name: "list_files".into(),
+                    detail: String::new(),
+                    note: None,
+                    elapsed: 0.0,
+                    batch_id: 3,
+                },
+            ],
+            80,
+            dark,
+            false,
+        );
+        assert_eq!(empty_targets, "    ✓ Listed 2 paths");
+    }
+
+    #[test]
     fn a_summary_fragment_request_does_not_quote_the_main_requests_size() {
         let mut renderer = Renderer::new(true);
         renderer.event(AgentEvent::PromptSize { tokens: 90_000 });
@@ -116,6 +273,7 @@ mod event_tests {
         }));
         let message = renderer.spinner.as_ref().expect("a spinner").message();
         assert!(message.starts_with("Summarizing context"), "{message}");
+        assert!(!message.contains("ctrl+c cancel"), "{message}");
         renderer.event(AgentEvent::Compacted {
             before: 70_000,
             after: 10_000,
@@ -162,7 +320,7 @@ mod event_tests {
         assert_eq!(renderer.prompt_size(), "a ~750-token prompt");
         renderer.event(AgentEvent::PromptSize { tokens: 150_000 });
         assert_eq!(renderer.prompt_size(), "a ~150k-token prompt");
-        // Raw sizes are not the calibrated one and are not shown.
+        // Raw sizes do not overwrite calibrated prompt_tokens.
         renderer.model_event(Event::Prompt { bytes: 1500 });
         renderer.model_event(Event::Usage(Usage {
             prompt_tokens: Some(10),
@@ -171,17 +329,11 @@ mod event_tests {
         assert_eq!(renderer.prompt_size(), "a ~150k-token prompt");
 
         renderer.running = vec![running("read_file", "src/main.rs")];
-        assert_eq!(
-            renderer.running_message(),
-            "Read file  src/main.rs · ctrl+c cancel"
-        );
+        assert_eq!(renderer.running_message(), "Read file  src/main.rs");
         renderer.running = vec![running("shell", "")];
-        assert_eq!(renderer.running_message(), "Run command · ctrl+c cancel");
+        assert_eq!(renderer.running_message(), "Run command");
         renderer.running = vec![running("read_file", "a"), running("search", "b")];
-        assert_eq!(
-            renderer.running_message(),
-            "Running 2 actions in parallel · ctrl+c cancel"
-        );
+        assert_eq!(renderer.running_message(), "Running 2 actions in parallel");
         renderer.running = vec![running("subagent", "map")];
         renderer.subagents.insert(
             "c1".into(),
@@ -197,7 +349,7 @@ mod event_tests {
         );
         assert_eq!(
             renderer.running_message(),
-            "Subagent  map DI · round 2 · 3 actions · thinking · ctrl+c cancel"
+            "Subagent  map DI · round 2 · 3 actions · thinking"
         );
         renderer.running.push(running("read_file", "x"));
         renderer.subagents.insert(
@@ -214,7 +366,7 @@ mod event_tests {
         );
         assert_eq!(
             renderer.running_message(),
-            "2 running (1 subagents, 8 actions) · trace: waiting for the model · ctrl+c cancel"
+            "2 running (1 subagents, 8 actions) · trace: waiting for the model"
         );
     }
 
@@ -475,6 +627,7 @@ mod event_tests {
                 maximum: 3,
             }),
             AgentEvent::Model(Event::Activity(Activity::Thinking)),
+            AgentEvent::Model(Event::Reasoning("hidden".into())),
             AgentEvent::Model(Event::Delta("streamed".into())),
             AgentEvent::Model(Event::ToolProgress {
                 name: "edit_file".into(),

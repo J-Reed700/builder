@@ -1,3 +1,4 @@
+mod ask_user;
 mod chat;
 mod compaction;
 mod cost;
@@ -12,17 +13,19 @@ mod overrides;
 mod permissions;
 mod review;
 mod routing;
+pub(crate) mod sdk;
 mod session_commands;
 mod tasks;
 
 pub(crate) use model_menu::pick as pick_model;
 pub(crate) use once::run_once;
 pub(crate) use overrides::{prewarm_gate_if_needed, served_ids};
+pub(crate) use sdk::{Failure, Reported, RunSdkOptions};
 
 use self::compaction::CompactionTask;
 use crate::commands;
 use anyhow::{Context, Result, ensure};
-use builder::terminal::ui;
+use builder::terminal::{input::file_picker::ATTACHED_FILE, ui};
 use builder_app::maintenance::{self, IdleWorker};
 use builder_app::{
     agent::{Agent, pending},
@@ -63,7 +66,15 @@ pub(crate) async fn run(
     initial_images: Vec<String>,
     options: SessionOptions,
 ) -> Result<()> {
+    let _composer_context = builder::terminal::input::enter_session_context(
+        agent.workspace.root().to_path_buf(),
+        options.home.clone(),
+    );
     let mut chat = chat::Chat::open(agent, store, options)?;
+    let start_outcome = chat.run_session_start().await;
+    if let Some(ctx) = start_outcome.joined_context() {
+        eprintln!("  {}", ui::safe(&ctx));
+    }
     if let Some(prompt) = initial_prompt {
         chat.send_initial(&prompt, &initial_images).await;
     }
@@ -396,20 +407,34 @@ pub(crate) fn prepare_images<P>(
         home: home.as_deref(),
     };
     match attach {
-        Attach::Composer => Ok(input::extract(text, &origin)),
+        Attach::Composer => {
+            // Only what the person typed: a path inside a file attached with
+            // `@` is that file's text, not a picture they chose to send.
+            let typed = text.find(ATTACHED_FILE).unwrap_or(text.len());
+            let mut prepared = input::extract(&text[..typed], &origin);
+            prepared.text.push_str(&text[typed..]);
+            Ok(prepared)
+        }
         Attach::Command => input::extract_explicit(text, &origin),
         Attach::Flags([]) => Ok(input::Prepared::plain(text)),
         Attach::Flags(paths) => input::attach_paths(text, paths, &origin),
     }
 }
 
-/// Send the message, one transcript line per attached picture.
-pub(crate) fn submit_prepared<P: builder_provider::Provider>(
+/// Send the message with optional per-turn runtime context (e.g. from
+/// `UserPromptSubmit` hooks), printing one transcript line per attached picture.
+pub(crate) fn submit_prepared_with_context<P: builder_provider::Provider>(
     agent: &Agent<P>,
     store: &mut Store,
     prepared: images::Prepared,
+    context: Option<&str>,
 ) -> Result<()> {
-    agent.submit_with_images(store, &prepared.text, prepared.images.clone())?;
+    agent.submit_with_images_and_context(
+        store,
+        &prepared.text,
+        prepared.images.clone(),
+        context,
+    )?;
     for image in &prepared.images {
         eprintln!(
             "  {} {}",
@@ -447,6 +472,33 @@ mod tests {
                 && line.contains("/routing reset"),
             "{line}"
         );
+    }
+
+    #[test]
+    fn a_picture_is_attached_only_where_the_person_named_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let png: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, b'I', b'H', b'D', b'R',
+            0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1f, 0x15, 0xc4, 0x89, 0, 0, 0, 0x0d, b'I',
+            b'D', b'A', b'T', 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0, 0x1f, 0, 5, 0, 1, 0xff,
+            0x89, 0x99, 0x3d, 0x1d, 0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82,
+        ];
+        for name in ["typed.png", "quoted.png"] {
+            std::fs::write(dir.path().join(name), png).unwrap();
+        }
+        let agent = Agent::new(
+            (),
+            Profile::default(),
+            builder_tools::Workspace::unenforced(dir.path()).unwrap(),
+            "session".to_owned(),
+            ApprovalMode::Ask,
+            None,
+        );
+        let attached = format!("{ATTACHED_FILE}\"notes.md\">\nsee ./quoted.png\n</attached_file>");
+        let text = format!("compare ./typed.png{attached}");
+        let prepared = prepare_images(&agent, &text, Attach::Composer).unwrap();
+        assert_eq!(prepared.images.len(), 1, "{}", prepared.text);
+        assert!(prepared.text.ends_with(&attached), "{}", prepared.text);
     }
 
     /// The names the REPL's dispatch `match` handles, read from its own source.

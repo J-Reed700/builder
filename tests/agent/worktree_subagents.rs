@@ -1185,16 +1185,11 @@ async fn a_subagent_that_switches_the_model_never_runs_beside_other_subagents() 
 #[tokio::test]
 async fn the_parent_model_is_restored_when_a_subagent_fails_before_it_starts() {
     let mut f = Fixture::new_git();
-    // A subagent session cannot start another subagent, so `create_subagent`
-    // fails after the model has already been switched for the child.
-    let nested = f
-        .store
-        .create_subagent(&f.session, "seed", "nested", SYSTEM)
-        .unwrap();
+    // A tool call starts one subagent, so `create_subagent` fails for a call
+    // that has one, after the model has already been switched for the child.
     f.store
-        .append(&nested, &Message::text(Role::User, "delegate"))
+        .create_subagent(&f.session, "doomed", "earlier", SYSTEM)
         .unwrap();
-    f.session = nested;
     let profile = Profile {
         model: "parent-model".into(),
         ..Profile::default()
@@ -1219,7 +1214,7 @@ async fn the_parent_model_is_restored_when_a_subagent_fails_before_it_starts() {
         .unwrap();
 
     let result = f.store.tool_result(&f.session, "doomed").unwrap().unwrap();
-    assert!(result.contains("cannot start another subagent"), "{result}");
+    assert!(result.contains("already started a subagent"), "{result}");
     assert_eq!(
         agent.provider.switches(),
         ["other-model", "parent-model"],
@@ -1598,6 +1593,7 @@ async fn cancelled_worktree_subagent_never_applies_edits_during_report_phase() {
                 profile: Profile::default(),
                 requested_model: None,
                 workspace,
+                tool_filter: None,
                 provider: Box::new(SlowReportProvider {
                     in_report: Arc::clone(&in_report),
                     step: Mutex::new(0),

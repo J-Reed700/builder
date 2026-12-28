@@ -3356,22 +3356,23 @@ async fn compaction_shortens_from_original_evidence_and_can_recover_output_limit
     );
 }
 
-/// An empty reply is asked for again unchanged. One that was only reasoning is
-/// asked for again with the same history and one trailing runtime note, which
-/// tells the model to act and carries the end of what it worked out.
+/// A reply that was empty or only reasoning is asked for again with the same
+/// history and one trailing runtime note, which tells the model to act and
+/// carries the end of what it worked out.
 fn assert_retry_of_missing_response(first: &Value, second: &Value, reasoning: Option<&str>) {
-    let Some(reasoning) = reasoning else {
-        assert_eq!(first, second);
-        return;
-    };
     let sent = first["messages"].as_array().unwrap();
     let (note, history) = second["messages"].as_array().unwrap().split_last().unwrap();
     assert_eq!(history, sent.as_slice());
     assert_eq!(note["role"], "user");
     let note = note["content"].as_str().unwrap();
     assert!(note.starts_with(builder_core::domain::markers::RUNTIME_PREFIX));
-    assert!(note.contains("was only reasoning"), "{note}");
-    assert!(note.ends_with(reasoning), "{note}");
+    match reasoning {
+        Some(reasoning) => {
+            assert!(note.contains("was only reasoning"), "{note}");
+            assert!(note.ends_with(reasoning), "{note}");
+        }
+        None => assert!(note.contains("was empty"), "{note}"),
+    }
 }
 
 #[tokio::test]
@@ -4340,17 +4341,19 @@ async fn malformed_tool_json_retries_and_succeeds_within_max_attempts() {
         .await
         .unwrap();
     assert_eq!(retries, 1);
-    assert_eq!(server.mock.requests.lock().unwrap().len(), 2);
+    let requests = server.mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let note = requests[1]["messages"].as_array().unwrap().last().unwrap();
+    assert!(
+        note["content"].as_str().unwrap().contains("read_file"),
+        "the retry names the call that did not read: {note}"
+    );
+    let messages = store.messages(&session).unwrap();
     assert_eq!(
-        store
-            .messages(&session)
-            .unwrap()
-            .last()
-            .unwrap()
-            .content
-            .as_deref(),
+        messages.last().unwrap().content.as_deref(),
         Some("Recovered.")
     );
+    assert_eq!(messages.len(), 3, "the note is never saved: {messages:?}");
 }
 
 #[tokio::test]
@@ -4826,8 +4829,10 @@ async fn compaction_notices_quote_the_calibrated_conversation_size() {
     ])
     .await;
     let mut profile = calibration_profile(&server);
-    // Tool definitions give the request an overhead worth calibrating.
+    // Tool definitions give the request an overhead worth calibrating; size
+    // the window for the full built-in tool catalog (including web/LSP tools).
     profile.tools = true;
+    profile.context_tokens = Some(24_000);
     profile.pipeline.enabled = false;
     profile.pipeline.todos = false;
     let home = tempfile::tempdir().unwrap();
@@ -5316,6 +5321,7 @@ async fn a_route_transition_starts_the_new_model_uncalibrated_with_its_own_allow
     .await;
     let mut profile = calibration_profile(&server);
     profile.tools = true;
+    profile.context_tokens = Some(24_000);
     profile.pipeline.enabled = false;
     profile.model = "planner-model".into();
     profile.routing = RoleRouting {

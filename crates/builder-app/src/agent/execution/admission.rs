@@ -19,23 +19,65 @@ use std::collections::HashMap;
 impl<P: Provider> Agent<P> {
     /// Run the `PreToolUse` hooks for every admitted call. This is the one
     /// gate for all tools (inspections, edits, shell, MCP, skills, subagents):
-    /// a blocked call is answered with the hook's reason instead of running.
-    pub(super) async fn gate_with_hooks(&self, admitted: &mut [Admitted<'_>]) {
-        let verdicts = futures_util::future::join_all(admitted.iter().map(|entry| async {
+    /// a blocked call is answered with the hook's reason instead of running;
+    /// an allowing hook may supply `updatedInput` (re-checked against
+    /// permissions, `ReadOnly`, `plan_mode`/`/review`/handoff `blocks`, and
+    /// `side_effect_free` invariants) and/or `additionalContext`.
+    pub(super) async fn gate_with_hooks(&self, admitted: &mut [Admitted<'_>], blocks: Blocks) {
+        let outcomes = futures_util::future::join_all(admitted.iter().map(|entry| async {
             match (&entry.action, &entry.refusal) {
-                (Ok(action), None) if !self.read_only_refuses(action) => self
-                    .workspace
-                    .gate(action)
-                    .await
-                    .err()
-                    .map(|error| Refusal::failed(format!("ERROR: {error:#}"))),
+                (Ok(action), None) if !self.read_only_refuses(action) => {
+                    Some(self.workspace.gate_with_effect(action).await)
+                }
                 _ => None,
             }
         }))
         .await;
-        for (entry, verdict) in admitted.iter_mut().zip(verdicts) {
-            if verdict.is_some() {
-                entry.refusal = verdict;
+        for (entry, outcome) in admitted.iter_mut().zip(outcomes) {
+            match outcome {
+                Some(Ok(effect)) => {
+                    if let Some(updated) = effect.updated_action {
+                        let was_sef = self.side_effect_free(&entry.action);
+                        let (refusal, asked) = self.admission(&updated, blocks);
+                        if let Some(refusal) = refusal {
+                            entry.refusal = Some(refusal);
+                            continue;
+                        }
+                        if self.read_only_refuses(&updated) {
+                            entry.refusal = Some(Refusal::denied(format!(
+                                "DENIED: PreToolUse hook updatedInput cannot escalate '{}' under read-only mode.",
+                                updated.tool_name()
+                            )));
+                            continue;
+                        }
+                        if was_sef
+                            && (!self.side_effect_free(&Ok(updated.clone())) || asked.is_some())
+                        {
+                            entry.refusal = Some(Refusal::failed(format!(
+                                "ERROR: PreToolUse hook updatedInput cannot rewrite side-effect-free '{}' into a mutating or approval-requiring action",
+                                updated.tool_name()
+                            )));
+                            continue;
+                        }
+                        entry.asked = asked;
+                        entry.action = Ok(updated);
+                    }
+                    entry.pre_context = effect.additional_context;
+                    if let Some(why) = effect.ask {
+                        let read = matches!(&entry.action, Ok(a) if a.risk() == Risk::Read);
+                        if read || self.side_effect_free(&entry.action) {
+                            entry.refusal = Some(Refusal::denied(format!(
+                                "DENIED: {why}. A read is never put to the user, so it was refused."
+                            )));
+                        } else {
+                            entry.asked.get_or_insert(why);
+                        }
+                    }
+                }
+                Some(Err(error)) => {
+                    entry.refusal = Some(Refusal::failed(format!("ERROR: {error:#}")));
+                }
+                None => {}
             }
         }
     }
@@ -104,6 +146,7 @@ impl<P: Provider> Agent<P> {
             detail,
             refusal: None,
             asked: None,
+            pre_context: None,
             feedback: None,
         };
         self.commit(store, entry, reason, ToolOutcome::Failed, emit)
@@ -206,6 +249,7 @@ impl<P: Provider> Agent<P> {
                             detail,
                             refusal: Some(Refusal::failed(refusal(&violation))),
                             asked: None,
+                            pre_context: None,
                             feedback: None,
                         }],
                         outcomes,
@@ -265,6 +309,7 @@ impl<P: Provider> Agent<P> {
                 detail,
                 refusal,
                 asked,
+                pre_context: None,
                 feedback: None,
             });
         }
@@ -277,9 +322,9 @@ impl<P: Provider> Agent<P> {
     ///
     /// 1. a `[permissions]` deny refuses it, in every approval mode, for every
     ///    caller, and nothing after this can undo that;
-    /// 2. plan mode refuses a write or an execution, and so does
-    ///    [`ApprovalMode::ReadOnly`] ([`Self::read_only_refuses`], answered by
-    ///    [`Self::execute`]);
+    /// 2. plan mode refuses a write or an execution other than a lookup
+    ///    ([`Action::is_lookup`]), and [`ApprovalMode::ReadOnly`] refuses every
+    ///    one ([`Self::read_only_refuses`], answered by [`Self::execute`]);
     /// 3. the `PreToolUse` hooks ([`Self::gate_with_hooks`]) may refuse it. A hook
     ///    only restricts: its `Allow` means it has no objection, not that the
     ///    call is approved, so it cannot lift a deny;
@@ -300,6 +345,17 @@ impl<P: Provider> Agent<P> {
     /// check no caller can skip; this one lets the call be refused or asked
     /// about before that.
     fn admission(&self, action: &Action, blocks: Blocks) -> (Option<Refusal>, Option<String>) {
+        if let Some(filter) = &self.tool_filter
+            && !filter.permits_action(action)
+        {
+            return (
+                Some(Refusal::denied(format!(
+                    "DENIED: tool '{}' is not available in this run: --allowed-tools, --disallowed-tools or the subagent's own tool list leaves it out. Do not retry it.",
+                    action.tool_name()
+                ))),
+                None,
+            );
+        }
         let verdict = self.workspace.permissions().verdict(action);
         if let Verdict::Deny(reason) = verdict {
             return (
@@ -309,7 +365,7 @@ impl<P: Provider> Agent<P> {
                 None,
             );
         }
-        let refusal = if blocks.plan_mode && matches!(action.risk(), Risk::Write | Risk::Execute) {
+        let refusal = if blocks.plan_mode && action.risk() != Risk::Read && !action.is_lookup() {
             Some(Refusal::failed(crate::agent::PLAN_MODE_REFUSAL.to_owned()))
         } else if let Some(refusal) = blocks.write
             && (action.risk() == Risk::Write

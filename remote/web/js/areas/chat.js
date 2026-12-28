@@ -1,12 +1,88 @@
-// The run the composer starts, and the prompt shortcuts, approvals, plan mode and queued sends around it.
+// The run the composer starts, inline `/` command & `@file` mention popovers, Stop/Send toggle, approvals, plan mode and queued sends.
 import { api } from '../core/api.js';
+import { autoGrowPrompt, controls, drafts, posting, queued, saveDraft } from '../core/composer.js';
+import { $, el, error, fmtBytes, guard, requestId } from '../core/dom.js';
+import { active, app, busy, compacting, draftKey, state, workspaceQuery } from '../core/state.js';
 import { refresh, resetIdle } from './connection.js';
-import { controls, drafts, posting, queued, saveDraft } from '../core/composer.js';
-import { $, error, guard, requestId } from '../core/dom.js';
+import { renderAttachments } from './files.js';
 import { openSession, renderSessions, sessions } from './sessions.js';
-import { app, busy, compacting, draftKey, state } from '../core/state.js';
+import { getCommands, runHostCommand } from './shell.js';
 
-$('prompt').oninput = () => { const key = draftKey(); if (queued.has(key)) { if ($('prompt').value.trim()) queued.set(key, $('prompt').value); else queued.delete(key); } saveDraft(); renderSessions(); };
+let popoverItems = [], popoverIndex = 0, fileSearchTimer = null, fileSearchVersion = 0;
+
+function closePopover() {
+  clearTimeout(fileSearchTimer); fileSearchTimer = null; fileSearchVersion++;
+  popoverItems = []; popoverIndex = 0;
+  $('composer-popover').hidden = true;
+  $('composer-popover').replaceChildren();
+}
+
+function renderPopover() {
+  const box = $('composer-popover');
+  if (!popoverItems.length) { box.hidden = true; box.replaceChildren(); return; }
+  popoverIndex = Math.min(popoverIndex, popoverItems.length - 1);
+  const frag = document.createDocumentFragment();
+  popoverItems.forEach((item, idx) => {
+    const btn = el('button', 'popover-item');
+    btn.type = 'button'; btn.setAttribute('role', 'option');
+    btn.setAttribute('aria-selected', String(idx === popoverIndex));
+    btn.append(el('span', '', item.label), el('small', '', item.detail || ''));
+    btn.onmousedown = event => { event.preventDefault(); item.pick(); };
+    frag.append(btn);
+  });
+  box.replaceChildren(frag);
+  box.hidden = false;
+}
+
+function updatePopover() {
+  const prompt = $('prompt'), value = prompt.value;
+  const slash = value.match(/^\/([^\s]*)$/);
+  if (slash) {
+    const q = slash[1].toLowerCase();
+    popoverItems = getCommands()
+      .filter(c => !q || c.name.slice(1).toLowerCase().includes(q) || c.summary.toLowerCase().includes(q))
+      .slice(0, 10)
+      .map(c => ({
+        label: c.usage, detail: c.summary,
+        pick: () => { prompt.value = ''; autoGrowPrompt(); saveDraft(); closePopover(); runHostCommand(c); },
+      }));
+    popoverIndex = 0;
+    renderPopover();
+    return;
+  }
+  const mention = value.match(/(?:^|\s)@([^\s]*)$/);
+  if (mention && app.token) {
+    const q = mention[1], matchStart = value.length - q.length - 1;
+    clearTimeout(fileSearchTimer);
+    fileSearchTimer = setTimeout(async () => {
+      const version = ++fileSearchVersion, ws = workspaceQuery();
+      try {
+        const res = await api(`files/search?q=${encodeURIComponent(q)}${ws ? '&' + ws : ''}`);
+        if (version !== fileSearchVersion) return;
+        popoverItems = (res.files || []).slice(0, 10).map(file => ({
+          label: `@${file.path}`, detail: fmtBytes(file.size || 0),
+          pick: () => {
+            prompt.value = prompt.value.slice(0, matchStart) + `@${file.path} `;
+            autoGrowPrompt(); saveDraft(); closePopover();
+            if (!app.attachments.includes(file.path)) { app.attachments = [...app.attachments, file.path]; renderAttachments(); }
+            prompt.focus();
+          },
+        }));
+        popoverIndex = 0;
+        renderPopover();
+      } catch { if (version === fileSearchVersion) closePopover(); }
+    }, 120);
+    return;
+  }
+  closePopover();
+}
+
+$('prompt').oninput = () => {
+  const key = draftKey();
+  if (queued.has(key)) { if ($('prompt').value.trim()) queued.set(key, $('prompt').value); else queued.delete(key); }
+  autoGrowPrompt(); saveDraft(); renderSessions(); updatePopover();
+};
+
 export async function run(action, options = {}) {
   const id = app.selected, key = draftKey(), version = app.connection, request_id = requestId();
   const submittedDraft = action.action === 'message' && typeof action.prompt === 'string' ? action.prompt : $('prompt').value;
@@ -24,9 +100,9 @@ export async function run(action, options = {}) {
   }
   if (busy()) return;
   const queuedSend = action.action === 'message' && queued.get(key) === submittedDraft;
-  if (!saveDraft()) return; posting.add(key); controls(); $('error').hidden = true; resetIdle();
+  if (!saveDraft()) return; closePopover(); posting.add(key); controls(); $('error').hidden = true; resetIdle();
   async function accepted(result) {
-    if (action.action === 'message' && drafts.get(key) === submittedDraft) { drafts.delete(key); if (draftKey() === key) $('prompt').value = ''; }
+    if (action.action === 'message' && drafts.get(key) === submittedDraft) { drafts.delete(key); if (draftKey() === key) { $('prompt').value = ''; autoGrowPrompt(); } }
     if (queuedSend && queued.get(key) === submittedDraft) queued.delete(key);
     // A new chat keeps the plan mode it was sent with: the host saves it when the run ends.
     if (!id) app.planFor = result.session;
@@ -51,16 +127,42 @@ export async function run(action, options = {}) {
     try { const result = await api('status'); app.states = result.states; if (app.states.find(s => s.run_id === request_id)) { await sessions(); await refresh(); } } catch { /* The original error remains visible. */ }
   } finally { if (version === app.connection) { posting.delete(key); controls(); } }
 }
+
 export function maybeSendQueued() {
   const key = draftKey(), prompt = queued.get(key), s = state();
   if (!prompt || !app.selected || posting.has(key) || app.info?.archived || s.phase !== 'complete' || s.compacting) return;
   run({ action: 'message', prompt });
 }
-$('composer').onsubmit = e => { e.preventDefault(); const prompt = $('prompt').value; if (prompt.trim()) run({ action: 'message', prompt }); };
+
+$('send').onclick = e => {
+  if ($('send').dataset.mode === 'stop') {
+    e.preventDefault();
+    $('pause').click();
+  }
+};
+$('composer').onsubmit = e => {
+  e.preventDefault();
+  if ($('send').dataset.mode === 'stop') return;
+  const prompt = $('prompt').value;
+  if (prompt.trim()) run({ action: 'message', prompt });
+};
+
 const touch = () => typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
-$('prompt').onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !touch()) { e.preventDefault(); $('composer').requestSubmit(); } };
+$('prompt').onkeydown = e => {
+  if (!$('composer-popover').hidden && popoverItems.length) {
+    if (e.key === 'ArrowDown') { e.preventDefault(); popoverIndex = (popoverIndex + 1) % popoverItems.length; renderPopover(); return; }
+    if (e.key === 'ArrowUp') { e.preventDefault(); popoverIndex = (popoverIndex - 1 + popoverItems.length) % popoverItems.length; renderPopover(); return; }
+    if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); popoverItems[popoverIndex].pick(); return; }
+    if (e.key === 'Escape') { e.preventDefault(); closePopover(); return; }
+  }
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !touch()) { e.preventDefault(); $('composer').requestSubmit(); }
+};
 $('retry').onclick = () => run({ action: 'retry' });
-$('pause').onclick = guard(async () => { await api('pause', { run_id: state().run_id }); await refresh(); });
+$('pause').onclick = guard(async () => {
+  await api('pause', { run_id: state().run_id });
+  await refresh();
+});
+
 async function approve(allow, scope) {
   const card = $('approval'), renderedId = card.dataset.approvalId, isRun = card.dataset.isRunApproval === '1';
   const s = state(), target = isRun ? s.approval : app.subagentApprovals.find(a => a.session_id === app.selected);
@@ -74,7 +176,7 @@ async function approve(allow, scope) {
 }
 $('allow').onclick = () => approve(true, 'once'); $('deny').onclick = () => approve(false);
 $('allow-grant').onclick = () => approve(true, 'grant');
-document.querySelectorAll('[data-prompt]').forEach(button => { button.onclick = () => { $('prompt').value = button.dataset.prompt; saveDraft(); $('prompt').focus(); }; });
+document.querySelectorAll('[data-prompt]').forEach(button => { button.onclick = () => { $('prompt').value = button.dataset.prompt; autoGrowPrompt(); saveDraft(); $('prompt').focus(); }; });
 // Plan mode is saved with the chat: the toggle starts from it, and each run sends it.
 $('plan-toggle').onclick = () => { app.planMode = !app.planMode; controls(); };
 $('execute-plan').onclick = () => { app.planMode = false; controls(); };

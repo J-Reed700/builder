@@ -400,3 +400,16 @@ pub trait SessionStateRepository {
     /// The file contents last saved as seen, or none.
     fn observed(&self, session: &str) -> Result<BTreeMap<PathBuf, String>>;
 }
+
+/// Branching a session into an independent copy without mutating the parent.
+pub trait SessionForkRepository {
+    /// Clone `id`'s active conversation (optionally up to `up_to_seq`
+    /// inclusive) together with its overrides, tool runs, turn context, and
+    /// session state into a new session, returning the forked session's ID.
+    fn fork_session_with_title(
+        &mut self,
+        id: &str,
+        up_to_seq: Option<i64>,
+        title: Option<&str>,
+    ) -> Result<String>;
+}

@@ -6,13 +6,15 @@
 //! prefix, inline text is cut at canonical balanced word boundaries, and
 //! tables, fences and rules are rendered from whole lines.
 mod block;
+pub mod highlight;
 mod inline;
 mod scan;
 mod table;
 
 use super::stream::{Reflow, Sanitizer, cells};
-use super::theme;
+use super::theme::{self, Color, Theme};
 use block::Kind;
+use highlight::{HighlightState, highlight_line};
 use scan::{SEGMENT_CAP, Scan};
 use std::time::{Duration, Instant};
 
@@ -44,7 +46,8 @@ struct Open {
     cont: String,
     start: usize,
     done: usize,
-    heading: bool,
+    /// Heading level (`1..=6`), or `0` for non-headings.
+    heading: u8,
     /// A plain paragraph line, which may continue the paragraph before it.
     plain: bool,
     /// How many `>` markers the line sits under.
@@ -61,7 +64,7 @@ impl Open {
             cont,
             start,
             done: start,
-            heading: false,
+            heading: 0,
             plain: false,
             quotes: 0,
             lines: 1,
@@ -77,14 +80,24 @@ struct Hold {
     text: String,
 }
 
+struct Fence {
+    ch: char,
+    len: usize,
+    ws: usize,
+    lang: String,
+    highlight: HighlightState,
+}
+
 pub struct Markdown {
     mode: Mode,
+    theme: Theme,
+    hyperlinks: bool,
     sanitizer: Sanitizer,
     reflow: Reflow,
     line: String,
     open: Option<Open>,
     hold: Option<Hold>,
-    fence: Option<(char, usize, usize)>,
+    fence: Option<Fence>,
     table: Vec<String>,
     touched: Instant,
 }
@@ -97,6 +110,8 @@ impl Markdown {
     pub fn new(mode: Mode) -> Self {
         Self {
             mode,
+            theme: theme::current(),
+            hyperlinks: false,
             sanitizer: Sanitizer::default(),
             reflow: Reflow::default(),
             line: String::new(),
@@ -108,8 +123,23 @@ impl Markdown {
         }
     }
 
+    pub fn with_theme(mut self, theme: Theme) -> Self {
+        self.theme = theme;
+        self
+    }
+
+    pub fn with_hyperlinks(mut self, enabled: bool) -> Self {
+        self.hyperlinks = enabled;
+        self
+    }
+
     pub fn reset(&mut self) {
-        *self = Self::new(self.mode);
+        let mode = self.mode;
+        let theme = self.theme;
+        let hyperlinks = self.hyperlinks;
+        *self = Self::new(mode)
+            .with_theme(theme)
+            .with_hyperlinks(hyperlinks);
     }
 
     pub fn push(&mut self, input: &str, width: usize) -> String {
@@ -167,12 +197,16 @@ impl Markdown {
         let pending = !self.line.trim().is_empty()
             || !self.table.is_empty()
             || self.open.is_some()
-            || self.hold.is_some();
+            || self.hold.is_some()
+            || self.fence.is_some();
         if !self.line.trim().is_empty() || self.open.is_some() {
             self.end_line(width, &mut out);
         }
         if let Some(held) = self.hold.take() {
             self.release(held, width, &mut out);
+        }
+        if let Some(fence) = self.fence.take() {
+            self.emit_fence_close(fence.ws, width, &mut out);
         }
         self.end_table(width, &mut out);
         let (cw, cont) = self.content(width);
@@ -201,15 +235,25 @@ impl Markdown {
             text.to_owned()
         }
     }
-    /// `text` in the foreground colour `color`.
-    fn coloured(&self, color: u8, text: &str) -> String {
-        self.paint(&theme::fg(color), "39", text)
+
+    /// `text` in the semantic foreground colour `color`.
+    fn coloured(&self, color: Color, text: &str) -> String {
+        self.paint(&self.theme.fg_code(color), "39", text)
     }
+
     fn bar(&self) -> String {
-        self.coloured(theme::BORDER, "│ ")
+        self.coloured(self.theme.palette.border, "│ ")
     }
-    fn heading(&self, text: &str) -> String {
-        self.paint(&format!("1;{}", theme::fg(theme::TITLE)), "0", text)
+
+    fn heading(&self, level: u8, text: &str) -> String {
+        let p = self.theme.palette;
+        let codes = match level {
+            1 => format!("1;4;{}", self.theme.fg_code(p.heading_h1)),
+            2 => format!("1;{}", self.theme.fg_code(p.heading_h2)),
+            3 => format!("1;{}", self.theme.fg_code(p.heading_h3)),
+            _ => format!("1;2;{}", self.theme.fg_code(p.heading_h3)),
+        };
+        self.paint(&codes, "0", text)
     }
 
     // ---- lines ---------------------------------------------------------
@@ -255,10 +299,26 @@ impl Markdown {
                 Some(Kind::Blank) => out.push('\n'),
                 Some(Kind::Rule) => {
                     let rule = "─".repeat(width.saturating_sub(4).min(72));
-                    out.push_str(&format!("{BASE}{}\n", self.coloured(theme::BORDER, &rule)));
+                    out.push_str(&format!(
+                        "{BASE}{}\n",
+                        self.coloured(self.theme.palette.border, &rule)
+                    ));
                 }
-                Some(Kind::FenceOpen(ch, len, ws)) => self.fence = Some((ch, len, ws)),
-                Some(Kind::FenceClose) => self.fence = None,
+                Some(Kind::FenceOpen { ch, len, ws, lang }) => {
+                    self.emit_fence_open(ws, &lang, width, out);
+                    self.fence = Some(Fence {
+                        ch,
+                        len,
+                        ws,
+                        lang,
+                        highlight: HighlightState::default(),
+                    });
+                }
+                Some(Kind::FenceClose) => {
+                    if let Some(fence) = self.fence.take() {
+                        self.emit_fence_close(fence.ws, width, out);
+                    }
+                }
                 Some(Kind::Code) => self.code_line(width, out),
                 Some(Kind::Table) => self.table.push(self.line.trim().to_owned()),
                 Some(Kind::Wait) | None => {}
@@ -275,6 +335,36 @@ impl Markdown {
             }
         }
         self.line.clear();
+    }
+
+    fn emit_fence_open(&self, ws: usize, lang: &str, width: usize, out: &mut String) {
+        let lead = format!("{BASE}{}", sp(ws));
+        let budget = width.saturating_sub(cells(&lead)).clamp(6, 76);
+        let border = self.theme.palette.border;
+        if lang.is_empty() {
+            let rule = format!("╭{}", "─".repeat(budget.saturating_sub(1)));
+            out.push_str(&format!("{lead}{}\n", self.coloured(border, &rule)));
+        } else {
+            let max_lang = budget.saturating_sub(6).max(1);
+            let clipped = crate::terminal::input::layout::clip(lang, max_lang);
+            let label_cells = cells(&clipped);
+            let used = 3 + label_cells + 1; // "╭─ " + lang + " "
+            let tail_len = budget.saturating_sub(used).max(2);
+            let left = self.coloured(border, "╭─ ");
+            let label = self.coloured(self.theme.palette.accent, &clipped);
+            let right = self.coloured(border, &format!(" {}", "─".repeat(tail_len)));
+            out.push_str(&format!("{lead}{left}{label}{right}\n"));
+        }
+    }
+
+    fn emit_fence_close(&self, ws: usize, width: usize, out: &mut String) {
+        let lead = format!("{BASE}{}", sp(ws));
+        let budget = width.saturating_sub(cells(&lead)).clamp(6, 76);
+        let rule = format!("╰{}", "─".repeat(budget.saturating_sub(1)));
+        out.push_str(&format!(
+            "{lead}{}\n",
+            self.coloured(self.theme.palette.border, &rule)
+        ));
     }
 
     /// End the open text: its newline, and nothing is open any more.
@@ -314,15 +404,33 @@ impl Markdown {
     }
 
     fn code_line(&mut self, width: usize, out: &mut String) {
-        let indent = format!("{BASE}{}  ", sp(self.fence.map_or(0, |f| f.2)));
+        let ws = self.fence.as_ref().map_or(0, |f| f.ws);
+        let indent = format!("{BASE}{}{}", sp(ws), self.bar());
         let text = self.line.clone();
-        let strip = self.fence.map_or(0, |f| f.2);
         // Only spaces are part of a fence's indent; other whitespace is content.
         let kept = text.bytes().take_while(|b| *b == b' ').count();
-        let text = text[kept.min(strip)..].to_owned();
-        let body = text.trim_start();
-        let lead = &text[..text.len() - body.len()];
-        let styled = format!("{lead}{}\n", self.coloured(theme::CODE, body));
+        let text = text[kept.min(ws)..].to_owned();
+        if text.is_empty() {
+            out.push_str(&format!(
+                "{BASE}{}{}\n",
+                sp(ws),
+                self.coloured(self.theme.palette.border, "│")
+            ));
+            return;
+        }
+        let styled_mode = self.mode == Mode::Styled;
+        let highlighted = if let Some(fence) = &mut self.fence {
+            highlight_line(
+                &fence.lang,
+                &text,
+                &mut fence.highlight,
+                self.theme,
+                styled_mode,
+            )
+        } else {
+            text
+        };
+        let styled = format!("{highlighted}\n");
         let cw = width.saturating_sub(cells(&indent)).max(8);
         out.push_str(&self.reflow.push(&styled, cw, &indent));
     }
@@ -344,7 +452,7 @@ impl Markdown {
                 }
                 let tail = self.line[done..].trim();
                 if may_hold
-                    && !open.heading
+                    && open.heading == 0
                     && !open.scan.balanced()
                     && !tail.is_empty()
                     && open.lines < HOLD_LINES
@@ -369,9 +477,9 @@ impl Markdown {
     fn feed(&mut self, seg: &str, width: usize, out: &mut String) {
         let body = seg.trim();
         let lead = &seg[..seg.len() - seg.trim_start().len()];
-        let heading = self.open.as_ref().is_some_and(|o| o.heading);
-        let text = if heading {
-            self.heading(&self.inline(body, true))
+        let heading = self.open.as_ref().map_or(0, |o| o.heading);
+        let text = if heading > 0 {
+            self.heading(heading, &self.inline(body, true))
         } else {
             self.inline(body, false)
         };
@@ -395,8 +503,17 @@ mod tests {
 
     const FIXTURE: &str = "## Short answer\n\nSpringBoard isn't dying because of your app — every crash today is the **XCTest automation harness inside SpringBoard** (`XCTAutomationSupport`) dereferencing a null pointer while it sets up an accessibility session for the UI test runner.\n\n| Time | Exception |\n|---|---|\n| 10:37:34, 14:03:56, 14:04:47 ×2, 21:05:11, 21:05:54, **21:21:49** | `EXC_BAD_ACCESS (SIGSEGV)` / `KERN_INVALID_ADDRESS at 0x0000000000000020` |\n| 09:12:01 | `EXC_BAD_ACCESS` |\n\n- **It's the Simulator, not an iPhone**: `parentProc: launchd_sim`, `responsibleProc: SimulatorTrampoline`, and the device is a CoreSimulator device, so nothing here touches real hardware.\n- **Identical faulting stack in all 7** (thread 10, `com.apple.root.user-initiated-qos`):\n  ```\n  XCTAutomationSupport  __66-[XCTAutomationSession initWithAccessibilityFramework:dataSource:]_block_invoke+192\n  libdispatch           _dispatch_call_block_and_release\n  ```\n1. **Cut the parallelism** — run 2 shards instead of 4, which keeps `snake_case_words` and 2 * 3 * 4 intact. Four simultaneous `XCUIApplication`/automation-session attachments race inside the harness.\n2. See [the radar](https://example.com/radar/12345) for details.\n";
 
-    pub(super) fn render(doc: &str, mode: Mode, width: usize, chunk: usize) -> String {
-        let mut md = Markdown::new(mode);
+    pub(super) fn render_with_theme(
+        doc: &str,
+        mode: Mode,
+        theme: Theme,
+        hyperlinks: bool,
+        width: usize,
+        chunk: usize,
+    ) -> String {
+        let mut md = Markdown::new(mode)
+            .with_theme(theme)
+            .with_hyperlinks(hyperlinks);
         let mut out = String::new();
         let chars: Vec<char> = doc.chars().collect();
         for piece in chars.chunks(chunk.max(1)) {
@@ -405,6 +522,11 @@ mod tests {
         out.push_str(&md.finish(width));
         out
     }
+
+    pub(super) fn render(doc: &str, mode: Mode, width: usize, chunk: usize) -> String {
+        render_with_theme(doc, mode, Theme::dark_256(), false, width, chunk)
+    }
+
     pub(super) fn plain(doc: &str, width: usize) -> String {
         render(doc, Mode::Plain, width, usize::MAX)
     }
@@ -452,14 +574,14 @@ mod tests {
 
     #[test]
     fn output_is_identical_for_any_chunk_boundaries() {
-        let extra = "# Head\n> quote **bold\n> more** x\n---\n  - nested `co de` [l\nink](http://x) tail\n\n```\ncode  line\n```\n| a | b |\n|---|---|\n| 1 | 2 |\n- **unclosed bold\n";
+        let extra = "# Head\n> quote **bold\n> more** x\n---\n  - nested `co de` [l\nink](http://x) tail\n\n```rust\nlet x = 1; // code line\n```\n| a | b |\n|---|---|\n| 1 | 2 |\n- **unclosed bold\n";
         let spans = "Some **bold that\nruns over *two\nlines* and\nmore** done\n- item with `code\n  span` and ~~gone\n  text~~ end\n\n**never\nclosed\n\n*a\nb\nc\nd\ne\nf* last\n> *quoted\n> span* ok\n**held\n# heading\nafter\n";
         for doc in [FIXTURE, extra, spans] {
             for mode in [Mode::Plain, Mode::Styled, Mode::Raw] {
                 let whole = render(doc, mode, 60, usize::MAX);
                 let mut seed = 7u64;
                 for _ in 0..40 {
-                    let mut md = Markdown::new(mode);
+                    let mut md = Markdown::new(mode).with_theme(Theme::dark_256());
                     let (mut out, mut rest) = (String::new(), doc);
                     while !rest.is_empty() {
                         seed = seed
@@ -487,7 +609,10 @@ mod tests {
             let flat = strip(&text);
             assert!(flat.lines().all(|l| cells(l) <= 100), "{flat}");
             assert!(!flat.contains("##") && !flat.contains("**"), "{flat}");
-            let rows: Vec<&str> = flat.lines().filter(|l| l.contains(" │ ")).collect();
+            let rows: Vec<&str> = flat
+                .lines()
+                .filter(|l| l.contains(" │ ") && !l.trim_start().starts_with('│'))
+                .collect();
             assert!(rows.len() >= 4);
             let bars: Vec<usize> = rows
                 .iter()
@@ -499,14 +624,9 @@ mod tests {
                 .skip_while(|l| !l.contains("XCTAutomationSupport  "))
                 .take(3)
                 .collect();
-            assert!(
-                code.iter()
-                    .all(|l| l.starts_with("        ") && !l.starts_with("         ")),
-                "{code:?}"
-            );
-            assert!(flat.lines().any(
-                |l| l.trim() == "initWithAccessibilityFramework:dataSource:]_block_invoke+192"
-            ));
+            assert!(code.iter().all(|l| l.starts_with("      │ ")), "{code:?}");
+            assert!(flat.lines().any(|l| l.trim_start_matches([' ', '│'])
+                == "initWithAccessibilityFramework:dataSource:]_block_invoke+192"));
         }
     }
 

@@ -29,6 +29,7 @@ def main():
     run("cargo", "test", "--workspace", "--locked")
     run(npm, "test")
     run(sys.executable, "tests/coverage/test_coverage_gate.py")
+    run(sys.executable, "tests/ci/test_changed_parts.py")
     run("node", "tests/web/remote_web.cjs")
     run("cargo", "build", "--locked", "--bin", "builder")
     run("cargo", "run", "--locked", "--example", "retrieval_eval", "--", "eval/retrieval/cases.json")

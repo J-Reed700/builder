@@ -103,11 +103,13 @@ test('an old disconnected POST cannot unlock a newer in-flight submission', asyn
   current.resolve(response({ session: 'one' }, 202)); await app.flush();
 });
 
-test.each(['running', 'awaiting_approval'])('%s chat refuses another run', async current => {
+test.each(['running', 'awaiting_approval'])('%s chat refuses another run and shows Stop button', async current => {
   await ready(); await app.open(); await phase(current);
   await app.type('prompt', 'must not send'); await app.submit('composer');
   expect(app.posts()).toHaveLength(0);
-  expect(app.get('send').disabled).toBe(true);
+  expect(app.get('send').dataset.mode).toBe('stop');
+  expect(app.get('send-label').textContent).toBe('Stop');
+  expect(app.get('send').disabled).toBe(false);
 });
 
 test.each(['running', 'maintaining'])('messages queue during %s compaction and send once only after completion', async current => {
@@ -239,4 +241,23 @@ test('approval buttons refuse to post if the rendered approval ID or run ID no l
     expect.objectContaining({ body: { run_id: 'run-one', approval_id: 'approval-one', allow: true, scope: 'grant' } }),
   ]);
   expect(app.get('approval').dataset.approvalId).toBeUndefined();
+});
+
+test('the next message can be sent while memory is updated, and Escape in a popover never pauses', async () => {
+  app = await boot({ status: { states: [{ session: 'one', run_id: 'r1', phase: 'maintaining', notices: [], transcript_version: 1 }] } });
+  await app.login(); await app.open();
+  expect(app.get('send').dataset.mode).toBe('send');
+  expect(app.get('send').disabled).toBe(false);
+
+  const pauses = () => app.calls.filter(c => c.method === 'POST' && c.path.includes('pause')).length;
+  const press = prevented => {
+    const event = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+    if (prevented) event.preventDefault();
+    app.get('pause').onclick = jest.fn();
+    app.get('prompt').dispatchEvent(event);
+    return app.get('pause').onclick.mock.calls.length;
+  };
+  expect(press(true)).toBe(0);
+  expect(press(false)).toBe(1);
+  expect(pauses()).toBe(0);
 });
