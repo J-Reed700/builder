@@ -15,7 +15,12 @@ use builder_core::domain::session::JournalRepository;
 use builder_provider::Endpoint;
 use builder_store::Store;
 use builder_tools::Action;
-use std::sync::Arc;
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use std::{
+    io::{self, IsTerminal},
+    sync::Arc,
+    time::Duration,
+};
 
 pub(super) async fn drive_foreground(
     agent: &mut Agent<Endpoint>,
@@ -103,6 +108,10 @@ async fn drive_with_options(
     // The approval callback and the event callback both need the policy; they
     // never run inside one another.
     let permissions = std::cell::RefCell::new(permissions);
+    // Allow standalone `Esc` to pause interactive runs alongside Ctrl+C without
+    // disabling output post-processing (OPOST) or SIGINT delivery (ISIG), and
+    // suspend it cleanly while any approval prompt reads stdin.
+    let esc_guard = std::cell::RefCell::new(EscInterruptGuard::enter(interactive));
     let approval_mode = agent.approval;
     let mut interrupted = false;
     let result = {
@@ -111,7 +120,8 @@ async fn drive_with_options(
             renderer.borrow_mut().event(event)
         };
         let mut approve = |approval: &Approval<'_>| {
-            dispatch_approval(
+            esc_guard.borrow_mut().suspend();
+            let answer = dispatch_approval(
                 &mut permissions.borrow_mut(),
                 approval,
                 |permissions, action, reason| {
@@ -121,7 +131,9 @@ async fn drive_with_options(
                     permissions.ask_interactive(action)
                 },
                 |permissions, action| permissions.authorize_interactive(approval_mode, action),
-            )
+            );
+            esc_guard.borrow_mut().resume();
+            answer
         };
         let subagents_for_poll = subagents.clone();
         let parent_session = agent.session.clone();
@@ -150,18 +162,25 @@ async fn drive_with_options(
                 result = &mut task => break result,
                 _ = frames.tick(), if interactive => {
                     renderer.borrow_mut().flush();
+                    if esc_guard.borrow().poll_interrupt() {
+                        interrupted = true;
+                        break Err(Paused.into());
+                    }
                     if let Some(manager) = &subagents_for_poll
                         && let Some(req) = manager.take_approval(Some(&parent_session))
                         && !req.is_cancelled()
                     {
                         renderer.borrow_mut().finish();
+                        esc_guard.borrow_mut().suspend();
                         let allowed = prompt_subagent_approval(&req);
+                        esc_guard.borrow_mut().resume();
                         let _ = req.respond(allowed);
                     }
                 }
             }
         }
     };
+    drop(esc_guard);
     renderer.borrow_mut().finish();
     if interrupted {
         store.interrupt_attempts(&agent.session)?;
@@ -206,6 +225,154 @@ fn dispatch_approval(
     } else {
         authorize(permissions, approval.action)
     }
+}
+
+/// Safe cbreak-mode listener for standalone `Esc` interrupts during streaming
+/// runs. Keeps `OPOST` (so `println!`/`eprintln!` never staircase) and `ISIG`
+/// (so `Ctrl+C` still delivers `SIGINT`), suspends cleanly around approval
+/// prompts, and restores the terminal on drop.
+struct EscInterruptGuard {
+    enabled: bool,
+    active: bool,
+    #[cfg(unix)]
+    saved_stty: Option<String>,
+}
+
+impl EscInterruptGuard {
+    fn enter(interactive: bool) -> Self {
+        let enabled = interactive && io::stdin().is_terminal() && io::stdout().is_terminal();
+        if !enabled {
+            return Self {
+                enabled: false,
+                active: false,
+                #[cfg(unix)]
+                saved_stty: None,
+            };
+        }
+        #[cfg(unix)]
+        {
+            let saved = read_stty_state();
+            let active = saved.is_some() && apply_cbreak();
+            Self {
+                enabled: active,
+                active,
+                saved_stty: saved,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                enabled: true,
+                active: true,
+            }
+        }
+    }
+
+    fn suspend(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        #[cfg(unix)]
+        if let Some(state) = &self.saved_stty {
+            restore_stty_state(state);
+        }
+    }
+
+    fn resume(&mut self) {
+        if !self.enabled || self.active {
+            return;
+        }
+        #[cfg(unix)]
+        if self.saved_stty.is_some() {
+            self.active = apply_cbreak();
+        }
+        #[cfg(not(unix))]
+        {
+            self.active = true;
+        }
+    }
+
+    fn poll_interrupt(&self) -> bool {
+        if !self.active {
+            return false;
+        }
+        while event::poll(Duration::ZERO).unwrap_or(false) {
+            let Ok(ev) = event::read() else {
+                break;
+            };
+            if is_interrupt_event(&ev) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+impl Drop for EscInterruptGuard {
+    fn drop(&mut self) {
+        self.suspend();
+    }
+}
+
+fn is_interrupt_event(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Key(KeyEvent {
+            code: KeyCode::Esc,
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Press,
+            ..
+        })
+    ) || matches!(
+        event,
+        Event::Key(KeyEvent {
+            code: KeyCode::Char('c'),
+            modifiers,
+            kind: KeyEventKind::Press,
+            ..
+        }) if modifiers.contains(KeyModifiers::CONTROL)
+    )
+}
+
+#[cfg(unix)]
+fn read_stty_state() -> Option<String> {
+    use std::process::{Command, Stdio};
+    let out = Command::new("stty")
+        .arg("-g")
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let state = String::from_utf8(out.stdout).ok()?.trim().to_owned();
+    (!state.is_empty()).then_some(state)
+}
+
+#[cfg(unix)]
+fn apply_cbreak() -> bool {
+    use std::process::{Command, Stdio};
+    Command::new("stty")
+        .args(["-icanon", "-echo", "min", "1", "time", "0"])
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(unix)]
+fn restore_stty_state(state: &str) {
+    use std::process::{Command, Stdio};
+    let _ = Command::new("stty")
+        .arg(state)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 #[cfg(test)]
@@ -305,5 +472,28 @@ mod tests {
             |_, _| panic!("an asked call reached the grants"),
         );
         assert!(prompted, "the user was not asked");
+    }
+
+    #[test]
+    fn esc_interrupt_matches_bare_esc_and_ctrl_c_presses_only() {
+        assert!(is_interrupt_event(&Event::Key(KeyEvent::new(
+            KeyCode::Esc,
+            KeyModifiers::NONE
+        ))));
+        assert!(is_interrupt_event(&Event::Key(KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL
+        ))));
+        assert!(!is_interrupt_event(&Event::Key(KeyEvent::new(
+            KeyCode::Up,
+            KeyModifiers::NONE
+        ))));
+        assert!(!is_interrupt_event(&Event::Key(KeyEvent::new(
+            KeyCode::Char('a'),
+            KeyModifiers::NONE
+        ))));
+        let mut release = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        release.kind = KeyEventKind::Release;
+        assert!(!is_interrupt_event(&Event::Key(release)));
     }
 }

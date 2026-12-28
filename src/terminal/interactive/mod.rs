@@ -63,6 +63,10 @@ pub(crate) async fn run(
     initial_images: Vec<String>,
     options: SessionOptions,
 ) -> Result<()> {
+    let _composer_context = builder::terminal::input::enter_session_context(
+        agent.workspace.root().to_path_buf(),
+        options.home.clone(),
+    );
     let mut chat = chat::Chat::open(agent, store, options)?;
     if let Some(prompt) = initial_prompt {
         chat.send_initial(&prompt, &initial_images).await;

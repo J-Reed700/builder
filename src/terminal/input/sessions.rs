@@ -1,6 +1,9 @@
-//! The `builder resume` chooser: which saved chat to reopen, in a menu or,
-//! for `--plain` terminals, a numbered prompt.
-use super::menu::{self, Screen, Value, View};
+//! The `builder resume` chooser: which saved chat to reopen, in a menu with
+//! `/` fuzzy filtering or, for `--plain` terminals, a numbered prompt.
+use super::{
+    fuzzy::fuzzy_score,
+    menu::{self, Row, Screen, Value, View},
+};
 use crate::terminal::ui::safe;
 use builder_core::domain::session::Session;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -20,28 +23,53 @@ pub fn choose(sessions: &[Session], plain: bool) -> io::Result<Option<usize>> {
     if plain {
         return plain_menu(sessions);
     }
-    let rows: Vec<_> = sessions
-        .iter()
-        .map(|session| menu::item(title(session), Value::Text(updated(session))))
-        .collect();
-    let subtitle = format!(
-        "{} saved chat{}",
-        sessions.len(),
-        if sessions.len() == 1 { "" } else { "s" }
-    );
     let _screen = Screen::enter()?;
-    let mut selected = 0;
-    let mut scroll = 0;
+    let mut query = String::new();
+    let mut filter_mode = false;
+    let mut filtered = filter_sessions(sessions, "");
+    let mut selected = 0usize;
+    let mut scroll = 0usize;
+
     loop {
+        let rows = build_rows(sessions, &filtered, &query);
+        let subtitle = if !query.trim().is_empty() {
+            format!(
+                "/{} · {}/{} saved chats",
+                safe(query.trim()),
+                filtered.len(),
+                sessions.len()
+            )
+        } else {
+            format!(
+                "{} saved chat{}",
+                sessions.len(),
+                if sessions.len() == 1 { "" } else { "s" }
+            )
+        };
+        let note = match filtered.get(selected) {
+            Some(&idx) if filter_mode => {
+                format!("Filter: /{}  ·  {}", safe(&query), detail(&sessions[idx]))
+            }
+            Some(&idx) => detail(&sessions[idx]),
+            None => format!(
+                "Filter: /{}  ·  No matching chats (Esc clears filter)",
+                safe(&query)
+            ),
+        };
+        let hint = if filter_mode {
+            "type to filter · ↑↓ choose · enter resume · esc clear filter"
+        } else {
+            "↑↓ choose · / filter · pgup/pgdn page · enter resume · esc cancel"
+        };
         menu::draw(
             &View {
                 title: "Resume a chat",
                 subtitle: &subtitle,
-                note: &detail(&sessions[selected]),
+                note: &note,
                 alert: false,
-                hint: "↑↓ choose · pgup/pgdn page · enter resume · esc cancel",
+                hint,
                 rows: &rows,
-                selected,
+                selected: selected.min(rows.len().saturating_sub(1)),
             },
             &mut scroll,
         )?;
@@ -51,13 +79,114 @@ pub fn choose(sessions: &[Session], plain: bool) -> io::Result<Option<usize>> {
         if key.kind == KeyEventKind::Release {
             continue;
         }
+        if filter_mode {
+            match filter_action(key) {
+                FilterAction::Char(c) => {
+                    query.push(c);
+                    filtered = filter_sessions(sessions, &query);
+                    selected = 0;
+                    scroll = 0;
+                }
+                FilterAction::Backspace => {
+                    query.pop();
+                    filtered = filter_sessions(sessions, &query);
+                    selected = 0;
+                    scroll = 0;
+                }
+                FilterAction::ClearQuery => {
+                    query.clear();
+                    filtered = filter_sessions(sessions, &query);
+                    selected = 0;
+                    scroll = 0;
+                }
+                FilterAction::ExitFilter => {
+                    filter_mode = false;
+                    query.clear();
+                    filtered = filter_sessions(sessions, "");
+                    selected = 0;
+                    scroll = 0;
+                }
+                FilterAction::Move(delta) if !filtered.is_empty() => {
+                    selected = step(selected, delta, filtered.len());
+                }
+                FilterAction::Accept => {
+                    if let Some(&idx) = filtered.get(selected) {
+                        return Ok(Some(idx));
+                    }
+                }
+                FilterAction::Cancel => return Ok(None),
+                FilterAction::Move(_) | FilterAction::None => {}
+            }
+            continue;
+        }
         match action(key) {
-            Action::Move(delta) => selected = step(selected, delta, sessions.len()),
-            Action::Accept => return Ok(Some(selected)),
+            Action::StartFilter => {
+                filter_mode = true;
+            }
+            Action::Move(delta) if !filtered.is_empty() => {
+                selected = step(selected, delta, filtered.len());
+            }
+            Action::Accept => {
+                if let Some(&idx) = filtered.get(selected) {
+                    return Ok(Some(idx));
+                }
+            }
             Action::Cancel => return Ok(None),
-            Action::None => {}
+            Action::Move(_) | Action::None => {}
         }
     }
+}
+
+fn build_rows(sessions: &[Session], filtered: &[usize], query: &str) -> Vec<Row> {
+    if filtered.is_empty() {
+        return vec![menu::item(
+            format!("No saved chats match \"{}\"", safe(query.trim())),
+            Value::Text("esc to clear".into()),
+        )];
+    }
+    filtered
+        .iter()
+        .map(|&idx| {
+            let session = &sessions[idx];
+            menu::item(title(session), Value::Text(updated(session)))
+        })
+        .collect()
+}
+
+/// Fuzzy-filter `sessions` against `query`, matching title, short ID, profile,
+/// and workspace path. Preserves recency order when `query` is blank.
+fn filter_sessions(sessions: &[Session], query: &str) -> Vec<usize> {
+    let q = query.trim();
+    if q.is_empty() {
+        return (0..sessions.len()).collect();
+    }
+    let mut ranked: Vec<(i32, usize)> = sessions
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, session)| {
+            let title_text = title(session);
+            let ws = session.workspace.display().to_string();
+            let combined = format!(
+                "{title_text} {} {} {ws}",
+                session.id.chars().take(8).collect::<String>(),
+                session.profile
+            );
+            let mut best = fuzzy_score(q, &title_text).map(|s| s + 25);
+            for field in [
+                session.id.as_str(),
+                session.profile.as_str(),
+                ws.as_str(),
+                combined.as_str(),
+            ] {
+                if let Some(score) = fuzzy_score(q, field) {
+                    best = Some(best.map_or(score, |prev| prev.max(score)));
+                }
+            }
+            best.map(|score| (score, idx))
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    ranked.into_iter().map(|(_, idx)| idx).collect()
 }
 
 fn title(session: &Session) -> String {
@@ -85,6 +214,7 @@ fn detail(session: &Session) -> String {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Action {
+    StartFilter,
     Move(isize),
     Accept,
     Cancel,
@@ -97,6 +227,7 @@ fn action(key: KeyEvent) -> Action {
         return Action::Cancel;
     }
     match key.code {
+        KeyCode::Char('/') => Action::StartFilter,
         KeyCode::Esc | KeyCode::Char('q') => Action::Cancel,
         KeyCode::Up | KeyCode::Char('k') => Action::Move(-1),
         KeyCode::Down | KeyCode::Tab | KeyCode::Char('j') => Action::Move(1),
@@ -106,6 +237,43 @@ fn action(key: KeyEvent) -> Action {
         KeyCode::End => Action::Move(isize::MAX),
         KeyCode::Enter => Action::Accept,
         _ => Action::None,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum FilterAction {
+    Char(char),
+    Backspace,
+    ClearQuery,
+    ExitFilter,
+    Move(isize),
+    Accept,
+    Cancel,
+    None,
+}
+
+fn filter_action(key: KeyEvent) -> FilterAction {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    if ctrl {
+        return match key.code {
+            KeyCode::Char('c' | 'd') => FilterAction::Cancel,
+            KeyCode::Char('u') => FilterAction::ClearQuery,
+            KeyCode::Char('p') => FilterAction::Move(-1),
+            KeyCode::Char('n') => FilterAction::Move(1),
+            _ => FilterAction::None,
+        };
+    }
+    match key.code {
+        KeyCode::Esc => FilterAction::ExitFilter,
+        KeyCode::Enter => FilterAction::Accept,
+        KeyCode::Up => FilterAction::Move(-1),
+        KeyCode::Down | KeyCode::Tab => FilterAction::Move(1),
+        KeyCode::PageUp => FilterAction::Move(-(PAGE as isize)),
+        KeyCode::PageDown => FilterAction::Move(PAGE as isize),
+        KeyCode::Backspace => FilterAction::Backspace,
+        KeyCode::Char(c) if !alt => FilterAction::Char(c),
+        _ => FilterAction::None,
     }
 }
 
@@ -164,6 +332,7 @@ mod tests {
 
     #[test]
     fn keys_move_wrap_and_page_within_the_list() {
+        assert_eq!(action(key(KeyCode::Char('/'))), Action::StartFilter);
         assert_eq!(action(key(KeyCode::Down)), Action::Move(1));
         assert_eq!(action(key(KeyCode::Enter)), Action::Accept);
         assert_eq!(action(key(KeyCode::Esc)), Action::Cancel);
@@ -177,6 +346,31 @@ mod tests {
         assert_eq!(step(2, -(PAGE as isize), 5), 0);
         assert_eq!(step(3, isize::MIN, 5), 0);
         assert_eq!(step(1, isize::MAX, 5), 4);
+    }
+
+    #[test]
+    fn fuzzy_filtering_matches_title_id_profile_and_workspace() {
+        let sessions = vec![
+            Session {
+                id: "aaaa1111-0000".into(),
+                title: "Refactor terminal composer".into(),
+                profile: "local".into(),
+                workspace: "/work/builder".into(),
+                updated_at: "2026-12-11 05:31:05".into(),
+            },
+            Session {
+                id: "bbbb2222-0000".into(),
+                title: "Debug auth middleware".into(),
+                profile: "cloud".into(),
+                workspace: "/work/api".into(),
+                updated_at: "2026-12-11 04:00:00".into(),
+            },
+        ];
+        assert_eq!(filter_sessions(&sessions, ""), vec![0, 1]);
+        assert_eq!(filter_sessions(&sessions, "tcomp"), vec![0]);
+        assert_eq!(filter_sessions(&sessions, "bbbb"), vec![1]);
+        assert_eq!(filter_sessions(&sessions, "cloud").first(), Some(&1));
+        assert!(filter_sessions(&sessions, "nonexistent").is_empty());
     }
 
     #[test]

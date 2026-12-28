@@ -1,18 +1,25 @@
 //! Interactive `/tasks` subagent list and scrollable subagent transcript viewer
-//! (with inline follow-up messaging and stop controls). Pure terminal UI with no
-//! dependency on providers, HTTP, or SQLite (`tests/architecture/main.rs`).
+//! (with full cursor/editing/paste follow-up messaging and stop controls). Pure
+//! terminal UI with no dependency on providers, HTTP, or SQLite
+//! (`tests/architecture/main.rs`).
 use crate::terminal::input::{
+    buffer::Buffer,
+    layout::Layout,
     menu::{self, Row, Screen, Value, View},
     subagents::{compact_tokens, format_context, format_elapsed},
 };
 use crate::terminal::ui::{safe, short_id, theme};
 use crossterm::{
     cursor,
-    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
-    queue,
+    event::{
+        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind,
+        KeyModifiers,
+    },
+    execute, queue,
     terminal::{self, Clear, ClearType},
 };
 use std::io::{self, Write};
+use unicode_width::UnicodeWidthStr;
 
 #[derive(Debug, Clone)]
 pub struct TaskEntry {
@@ -184,6 +191,141 @@ pub fn browse_tasks(entries: &[TaskEntry], plain: bool) -> io::Result<TasksOutco
     }
 }
 
+struct PasteModeGuard;
+
+impl PasteModeGuard {
+    fn enter() -> io::Result<Self> {
+        execute!(io::stdout(), EnableBracketedPaste)?;
+        Ok(Self)
+    }
+}
+
+impl Drop for PasteModeGuard {
+    fn drop(&mut self) {
+        let _ = execute!(io::stdout(), DisableBracketedPaste, cursor::Hide);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ComposeAction {
+    Continue,
+    Cancel,
+    Submit(String),
+}
+
+fn handle_compose_event(draft: &mut Buffer, event: Event) -> ComposeAction {
+    match event {
+        Event::Paste(text) => {
+            let _ = draft.insert(&text, true);
+            ComposeAction::Continue
+        }
+        Event::Key(key) if key.kind != KeyEventKind::Release => {
+            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+            let alt = key.modifiers.contains(KeyModifiers::ALT);
+            match key.code {
+                KeyCode::Esc => {
+                    draft.clear();
+                    ComposeAction::Cancel
+                }
+                KeyCode::Char('c') if ctrl => {
+                    draft.clear();
+                    ComposeAction::Cancel
+                }
+                KeyCode::Enter => {
+                    let msg = draft.content().trim().to_owned();
+                    if msg.is_empty() {
+                        ComposeAction::Cancel
+                    } else {
+                        ComposeAction::Submit(msg)
+                    }
+                }
+                KeyCode::Left if alt || ctrl => {
+                    draft.word_left();
+                    ComposeAction::Continue
+                }
+                KeyCode::Right if alt || ctrl => {
+                    draft.word_right();
+                    ComposeAction::Continue
+                }
+                KeyCode::Left => {
+                    draft.left();
+                    ComposeAction::Continue
+                }
+                KeyCode::Right => {
+                    draft.right();
+                    ComposeAction::Continue
+                }
+                KeyCode::Home => {
+                    draft.home();
+                    ComposeAction::Continue
+                }
+                KeyCode::End => {
+                    draft.end();
+                    ComposeAction::Continue
+                }
+                KeyCode::Backspace if alt => {
+                    draft.delete_word();
+                    ComposeAction::Continue
+                }
+                KeyCode::Backspace => {
+                    draft.backspace();
+                    ComposeAction::Continue
+                }
+                KeyCode::Delete => {
+                    draft.delete();
+                    ComposeAction::Continue
+                }
+                KeyCode::Char('a') if ctrl => {
+                    draft.home();
+                    ComposeAction::Continue
+                }
+                KeyCode::Char('e') if ctrl => {
+                    draft.end();
+                    ComposeAction::Continue
+                }
+                KeyCode::Char('u') if ctrl => {
+                    draft.clear();
+                    ComposeAction::Continue
+                }
+                KeyCode::Char('w') if ctrl => {
+                    draft.delete_word();
+                    ComposeAction::Continue
+                }
+                KeyCode::Char('k') if ctrl => {
+                    draft.kill_to_eol();
+                    ComposeAction::Continue
+                }
+                KeyCode::Char('z') if ctrl => {
+                    draft.undo();
+                    ComposeAction::Continue
+                }
+                KeyCode::Char('y') if ctrl => {
+                    draft.redo();
+                    ComposeAction::Continue
+                }
+                KeyCode::Char('b' | 'B') if alt => {
+                    draft.word_left();
+                    ComposeAction::Continue
+                }
+                KeyCode::Char('f' | 'F') if alt => {
+                    draft.word_right();
+                    ComposeAction::Continue
+                }
+                KeyCode::Char('d' | 'D') if alt => {
+                    draft.delete_word_forward();
+                    ComposeAction::Continue
+                }
+                KeyCode::Char(c) if !ctrl && !alt => {
+                    let _ = draft.insert(&c.to_string(), false);
+                    ComposeAction::Continue
+                }
+                _ => ComposeAction::Continue,
+            }
+        }
+        _ => ComposeAction::Continue,
+    }
+}
+
 /// Interactive scrollable transcript viewer for a single subagent child session.
 pub fn view_transcript(view: &TranscriptView, plain: bool) -> io::Result<TranscriptOutcome> {
     if plain {
@@ -199,13 +341,14 @@ pub fn view_transcript(view: &TranscriptView, plain: bool) -> io::Result<Transcr
     }
 
     let _screen = Screen::enter()?;
+    let _paste = PasteModeGuard::enter()?;
     let mut scroll = 0usize;
     let mut composing = false;
-    let mut draft = String::new();
+    let mut draft = Buffer::default();
 
     loop {
         let (cols, rows) = terminal::size()?;
-        let width = (cols as usize).clamp(24, 120);
+        let width = (cols as usize).clamp(24, 140);
         let body_lines = build_transcript_lines(&view.messages, width.saturating_sub(4));
         let header_rows = 3usize;
         let footer_rows = if composing { 3usize } else { 2usize };
@@ -227,44 +370,28 @@ pub fn view_transcript(view: &TranscriptView, plain: bool) -> io::Result<Transcr
             &draft,
         )?;
 
-        let Event::Key(key) = event::read()? else {
+        let event = event::read()?;
+        if composing {
+            match handle_compose_event(&mut draft, event) {
+                ComposeAction::Continue => {}
+                ComposeAction::Cancel => composing = false,
+                ComposeAction::Submit(message) => {
+                    return Ok(TranscriptOutcome::SendMessage {
+                        session_id: view.session_id.clone(),
+                        message,
+                    });
+                }
+            }
+            continue;
+        }
+
+        let Event::Key(key) = event else {
             continue;
         };
         if key.kind == KeyEventKind::Release {
             continue;
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if composing {
-            match key.code {
-                KeyCode::Esc => {
-                    composing = false;
-                    draft.clear();
-                }
-                KeyCode::Char('c') if ctrl => {
-                    composing = false;
-                    draft.clear();
-                }
-                KeyCode::Enter => {
-                    let msg = draft.trim().to_owned();
-                    if !msg.is_empty() {
-                        return Ok(TranscriptOutcome::SendMessage {
-                            session_id: view.session_id.clone(),
-                            message: msg,
-                        });
-                    }
-                    composing = false;
-                }
-                KeyCode::Backspace => {
-                    draft.pop();
-                }
-                KeyCode::Char(c) if !ctrl => {
-                    draft.push(c);
-                }
-                _ => {}
-            }
-            continue;
-        }
-
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => return Ok(TranscriptOutcome::Close),
             KeyCode::Char('c') | KeyCode::Char('d') if ctrl => return Ok(TranscriptOutcome::Close),
@@ -276,7 +403,7 @@ pub fn view_transcript(view: &TranscriptView, plain: bool) -> io::Result<Transcr
             KeyCode::End | KeyCode::Char('G') => scroll = max_scroll,
             KeyCode::Char('m') => {
                 composing = true;
-                draft.clear();
+                draft = Buffer::default();
             }
             KeyCode::Char('x') if view.is_active => {
                 return Ok(TranscriptOutcome::Stop(view.call_id.clone()));
@@ -318,7 +445,7 @@ fn draw_transcript(
     viewport: usize,
     width: usize,
     composing: bool,
-    draft: &str,
+    draft: &Buffer,
 ) -> io::Result<()> {
     let mut out = io::stdout().lock();
     queue!(
@@ -346,8 +473,10 @@ fn draw_transcript(
         theme::muted(&safe(&meta)),
         theme::border(&"─".repeat(width.saturating_sub(4)))
     )?;
+    let mut printed_body = 0usize;
     for line in body_lines.iter().skip(scroll).take(viewport) {
         write!(out, "{line}\r\n")?;
+        printed_body += 1;
     }
     write!(
         out,
@@ -355,12 +484,25 @@ fn draw_transcript(
         theme::border(&"─".repeat(width.saturating_sub(4)))
     )?;
     if composing {
+        let prompt_label = "Message agent ›";
+        let prefix_cells = 2 + prompt_label.width() + 1;
+        let input_width = width.saturating_sub(prefix_cells + 1).max(8);
+        let layout = Layout::new(draft, input_width);
+        let cursor_row = layout.cursor.0;
+        let visible_line = layout.lines.get(cursor_row).map_or("", String::as_str);
+        let prompt_screen_row = (3 + printed_body + 1) as u16;
+        let cursor_col = (prefix_cells + layout.cursor.1).min(width.saturating_sub(1)) as u16;
         write!(
             out,
             "  {} {}\r\n  {}",
-            theme::accent("Message agent ›"),
-            safe(draft),
-            theme::muted("enter send follow-up · esc cancel")
+            theme::accent(prompt_label),
+            safe(visible_line),
+            theme::muted("enter send · ←/→ edit · ctrl+z undo · esc cancel")
+        )?;
+        queue!(
+            out,
+            cursor::MoveTo(cursor_col, prompt_screen_row),
+            cursor::Show
         )?;
     } else {
         let stop_hint = if view.is_active { " · x stop" } else { "" };
@@ -379,6 +521,11 @@ fn draw_transcript(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::KeyEvent;
+
+    fn key(code: KeyCode, modifiers: KeyModifiers) -> Event {
+        Event::Key(KeyEvent::new(code, modifiers))
+    }
 
     #[test]
     fn format_task_meta_shows_model_actions_context_and_time() {
@@ -419,5 +566,32 @@ mod tests {
         assert!(!joined.contains('\u{1b}'), "{joined:?}");
         assert!(joined.contains("call_1"), "{joined:?}");
         assert!(joined.contains("world"), "{joined:?}");
+    }
+
+    #[test]
+    fn tasks_message_box_supports_cursor_editing_readline_and_paste() {
+        let mut draft = Buffer::default();
+        assert_eq!(
+            handle_compose_event(&mut draft, Event::Paste("check file now".into())),
+            ComposeAction::Continue
+        );
+        // Move cursor before "now" and insert "the "
+        handle_compose_event(&mut draft, key(KeyCode::Left, KeyModifiers::ALT));
+        for c in "the ".chars() {
+            handle_compose_event(&mut draft, key(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        assert_eq!(draft.content(), "check file the now");
+
+        // Kill to EOL removes "now", then Ctrl+Z restores it.
+        handle_compose_event(&mut draft, key(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert_eq!(draft.content(), "check file the ");
+        handle_compose_event(&mut draft, key(KeyCode::Char('z'), KeyModifiers::CONTROL));
+        assert_eq!(draft.content(), "check file the now");
+
+        // Enter submits trimmed text.
+        assert_eq!(
+            handle_compose_event(&mut draft, key(KeyCode::Enter, KeyModifiers::NONE)),
+            ComposeAction::Submit("check file the now".into())
+        );
     }
 }
