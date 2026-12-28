@@ -1,152 +1,69 @@
-# Local automations
+# Scheduling and local automations
 
-Builder can run saved instructions once, at exact intervals, or on a calendar
-schedule. Schedules and execution history live in the same SQLite journal as
-conversations. Each execution gets a new conversation you can inspect, export,
-or resume.
+Builder can run saved prompts once, on exact intervals, or on a cron schedule. Schedules and run history live in the same SQLite journal as conversations; every execution creates a normal session you can inspect, export, or resume.
 
-## Start here
+## Creating and managing schedules
 
-Inside an interactive Builder session:
+Inside chat (`/schedule`):
 
 ```text
-/schedule every 30m Inspect recent changes and summarize anything that needs attention
-/schedule in 20m Check the project status
-/schedule list
-```
-
-These shortcuts treat everything after the duration as the instruction, preserving
-quotes and punctuation. They create read-only tasks. For options, use the full
-command grammar, shared with the shell:
-
-```text
+/schedule every 30m Inspect recent changes and summarize anything needing attention
+/schedule in 20m Check project status
 /schedule add --cron "0 9 * * MON-FRI" --timezone America/Chicago --name "Morning review" "Review recent commits"
-/schedule show ID
-/schedule history ID
-/schedule pause ID
-/schedule resume ID
-/schedule run ID
-/schedule delete ID
+/schedule list | show ID | history ID | pause ID | resume ID | run ID | delete ID
 ```
 
-From your shell:
+From the shell (`builder schedule`):
 
 ```sh
 builder -C /path/to/project schedule add --every 90m \
   --name "Repository review" "Inspect recent commits and report concerns"
 builder -C /path/to/project schedule add \
   --cron '0 9 * * MON-FRI' --timezone America/Chicago \
-  'Review the changes since the last working day'
+  'Review changes since the last working day'
 builder schedule list
 builder schedule show ID --json
 builder schedule history ID --json
 ```
 
-IDs accept an unambiguous prefix. `--profile` selects the saved model profile.
-Profile settings are loaded at execution time, so endpoint or model changes take
-effect on the next run. Each job retains its own workspace, prompt, permission
-mode, and deadline.
+Shortcuts (`every`, `in`, `at`) create read-only tasks. IDs accept unique prefixes. Pass `--profile NAME` to bind a profile (profile config reloads at execution time).
 
-Creating a schedule does **not** start a background process. Every list/create/show
-view reports whether a runner is connected to the same Builder home. Start it in
-another terminal, or install an OS service below:
+### Cadence formats
 
-```sh
-builder daemon
-```
+| Flag | Example | Behavior |
+| --- | --- | --- |
+| `--every` | `90m`, `2h`, `1d` | Exact interval (`1m` to `1y`), preserving original phase |
+| `--in` | `20m` | One-time run after delay |
+| `--at` | `2026-10-01T09:00:00-05:00` | One-time run at RFC3339 timestamp |
+| `--cron` | `'0 9 * * MON-FRI'` | 5-field cron (0/7 = Sun, 1 = Mon) in `--timezone` (IANA, default `UTC`). Spring DST gaps run at the first valid instant after; fall repeats run once. |
 
-The runner executes tasks across all workspaces in that Builder home. Only one
-runner may own a home at a time. It checks for work once per second and runs one
-job at a time. `builder daemon --once` executes at most one queued or due job and
-exits, which also supports an external service timer. A job failure is recorded
-in history and pauses that schedule; the daemon remains available for other jobs.
+## Running the daemon
 
-History distinguishes a **succeeded** task with a fresh verified research finish
-from an **unverified** response that ended without objective completion evidence.
-Ordinary status reports can remain unverified and recur normally. Assistant prose
-alone never upgrades a run to succeeded. Nobody watches a scheduled run, so any
-unresolved tool failure marks it failed, and the failed calls are named in its
-history; denied or uncertain execution marks it blocked. A successful retry of
-the same operation, or a later edit of the same file after a failed edit,
-resolves its failure, but a different successful read does not. Failures and
-blocked runs pause the schedule for inspection.
-
-## Time and permissions
-
-- `--every 90m`: exactly 90 minutes, preserving its original phase. Intervals
-  range from one minute to one year; they are never rounded to cron steps.
-- `--in 20m`: one run after a delay.
-- `--at 2026-10-01T09:00:00-05:00`: one run at an explicit RFC3339 timestamp.
-- `--cron '0 9 * * MON-FRI' --timezone America/Chicago`: a five-field calendar
-  schedule in an IANA timezone. The default is explicitly UTC. Weekdays use
-  conventional cron numbering: 0/7 are Sunday, 1 is Monday. Restricted day-of-month
-  and day-of-week fields match either condition. During daylight-saving changes,
-  fixed clock-time jobs in a spring gap run at the first valid instant afterward;
-  a repeated fall clock time runs once, at its first occurrence. Wildcard calendar
-  jobs follow the available local clock times. The UI displays the next execution
-  in UTC alongside the saved calendar timezone.
-
-A machine that is asleep or off cannot execute local tasks. When the runner
-returns, missed recurring occurrences coalesce into one run; a late one-time task
-runs once. Scheduled time is an earliest start time, not a real-time guarantee.
-Work waits behind an active execution. Ticks missed during that execution are
-skipped on completion rather than queued as a backlog.
-
-Jobs default to **read-only**, independently of the creating session's `--auto`.
-Read-only jobs cannot execute shell commands, including test commands. To authorize
-ordinary agent tools, including edits and shell commands, create a job explicitly:
+Creating a schedule does not start a runner. Run one daemon per Builder home:
 
 ```sh
-builder -C /path/to/dedicated-checkout schedule add --every 2h \
-  --allow-writes --timeout 900 \
-  'Run the test suite and investigate failures within this checkout'
+builder daemon          # polls every second, runs one job at a time across all workspaces
+builder daemon --once   # runs at most one due/queued job and exits
 ```
 
-This stores trust for that job; it is not an OS sandbox. Write-enabled jobs use
-the saved checkout directly. Use a dedicated checkout if interactive work could
-conflict with scheduled edits. Scheduled jobs are serialized with each other,
-but do not lock other terminal or browser conversations out of the checkout.
+### OS background services
 
-Scheduled runs have no extensions: they do not start MCP servers or load skills, and do not use the `[permissions]` allowlists. Their tools are the built-in ones, authorized only by `--allow-writes`.
+`builder daemon --service` prints a service definition using the current executable's absolute path (never embeds secrets or auto-installs). Use the same `--home` / `BUILDER_HOME` when adding tasks and generating the service.
 
-A scheduled run has no round budget; its deadline defaults to 30 minutes. An unauthorized tool request
-marks the run **blocked** and pauses its schedule. Failures, deadlines, and
-interruptions also pause it. Inspect the saved conversation before using
-`schedule resume ID` to resume future recurring occurrences or `schedule run ID`
-to queue one explicit execution. A completed or overdue one-time schedule can be
-run manually; resuming it does not invent a new deadline.
-
-`pause` and `delete` cancel queued work and future occurrences. An execution
-already running finishes normally. Stop the daemon to interrupt its active run.
-Deleted schedules retain their execution history, available by ID.
-
-## Run after closing the terminal
-
-Service generation prints a definition for review. It does not install anything,
-copy credentials, or start a runner implicitly. The definition uses the current
-Builder executable's absolute path; generate it from your installed binary.
-Use the same `--home` or `BUILDER_HOME` setting when creating tasks and generating
-the service. Default platform configuration/data locations remain separate.
-
-### macOS: LaunchAgent
+#### macOS (LaunchAgent)
 
 ```sh
 mkdir -p "$HOME/Library/LaunchAgents"
 builder daemon --service launchd > "$HOME/Library/LaunchAgents/ai.builder.scheduler.plist"
 plutil -lint "$HOME/Library/LaunchAgents/ai.builder.scheduler.plist"
 launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/ai.builder.scheduler.plist"
-```
 
-The agent starts at login and restarts if the runner exits. Its execution messages
-are appended to `scheduler.log` in Builder's data directory; conversation output
-stays in the journal. Rotate this log with your normal log-management tooling.
-To stop the service:
-
-```sh
+# Logs: <data-dir>/scheduler.log
+# Stop:
 launchctl bootout "gui/$(id -u)" "$HOME/Library/LaunchAgents/ai.builder.scheduler.plist"
 ```
 
-### Linux: systemd user service
+#### Linux (systemd user service)
 
 ```sh
 mkdir -p "$HOME/.config/systemd/user"
@@ -154,35 +71,26 @@ builder daemon --service systemd > "$HOME/.config/systemd/user/builder-scheduler
 systemctl --user daemon-reload
 systemctl --user enable --now builder-scheduler.service
 journalctl --user -u builder-scheduler.service -f
-```
 
-User services normally follow the user's login lifecycle; configure lingering on
-the host if execution must continue after logout. To stop it:
-
-```sh
+# Stop:
 systemctl --user disable --now builder-scheduler.service
 ```
 
-Service managers do not inherit an interactive shell's complete environment.
-Configure any environment-backed model credentials, tool PATH, or model server
-startup dependencies in the service manager. Builder does not embed secrets in
-generated service definitions. The configured model endpoint must be reachable.
+Enable lingering (`loginctl enable-linger $USER`) if jobs must run after logout. Configure any environment-backed API keys or tool `PATH` entries in your service manager.
 
-## Execution and recovery guarantees
+## Permissions, status, and recovery
 
-The daemon owns an OS file lock for its process lifetime. Claiming an occurrence
-and advancing its cadence happen in one SQLite transaction; unique indexes prevent
-duplicate scheduled occurrences and overlapping pending executions of one job.
-A session is linked durably before its first model request or tool execution.
-
-On restart, an unfinished claim becomes **interrupted**, and its schedule pauses.
-Builder does not replay it or infer success from a partial response. Existing
-agent tool journals preserve ambiguous outcomes for inspection. This is not
-exactly-once execution of external effects: a shell command can take effect before
-its completion is committed.
-
-Execution results are visible through schedule history, ordinary saved sessions,
-and service logs. This release does not send desktop or external notifications,
-attach scheduled turns to existing conversations, or expose scheduling in the
-browser. Persistent scheduling is available through the CLI and terminal slash
-commands.
+- **Read-only by default:** Jobs cannot edit files or run shell commands unless created with `--allow-writes`:
+  ```sh
+  builder -C /path/to/dedicated-checkout schedule add --every 2h \
+    --allow-writes --timeout 900 'Run the test suite and investigate failures'
+  ```
+  Use a dedicated checkout for write-enabled jobs so they don't collide with interactive edits.
+- **No extensions:** Scheduled runs never load MCP servers, skills, or `[permissions]` `allow_*` lists (`deny_*`, `ask_*`, and `[sandbox]` still apply; `ask_*` refuses because nobody can answer).
+- **Deadlines & outcomes:** Default timeout is 30 minutes (`--timeout 1..=86400`), no round cap. History distinguishes:
+  - `succeeded` — finished with a verified `research` finish.
+  - `unverified` — completed cleanly without objective verification (normal for status reports; recurs normally).
+  - `failed` / `blocked` / `interrupted` — unresolved tool failure, denied/uncertain action, timeout, or daemon crash. Automatically **pauses** the schedule until you inspect the saved session and run `schedule resume ID` or `schedule run ID`.
+- **Missed ticks:** When the machine wakes from sleep or a job runs long, missed recurring ticks coalesce into a single run rather than queuing a backlog.
+- **Pause / delete:** Cancels queued/future runs without killing an active run (stop the daemon to interrupt an active run). Deleted schedules keep their execution history by ID.
+- **Locking:** One daemon holds an exclusive OS lock per Builder home; claiming an occurrence and advancing its next timestamp commit in one SQLite transaction. Interrupted claims are never replayed automatically.

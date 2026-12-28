@@ -1,12 +1,9 @@
 # Releases
 
-Pushing a `v*` tag runs the release workflow. Formatting, workspace Clippy and
-tests, retrieval checks, browser recovery, terminal regressions, and the Docker
-gateway round trip must pass before target builds start. The Linux, macOS, and
-Windows archives and SHA-256 files are then attached to the GitHub Release.
+Pushing a `v*` tag triggers `.github/workflows/release.yml`:
 
-Running the workflow manually performs the same quality gates and target builds,
-and leaves the archives as workflow artifacts. It does not create a GitHub
-Release because there is no release tag. The gateway image job retains its
-existing behavior and publishes its metadata tags to GHCR after the quality
-gates pass.
+1. **Quality gates:** `cargo fmt`, `clippy`, workspace tests, offline retrieval gates, browser recovery (`remote_web.cjs`), Unix PTY regressions (`smoke`, `interrupt`, `compact`), and Docker gateway end-to-end tests must all pass.
+2. **Artifacts:** Builds Linux (`x86_64`), macOS (`aarch64`), and Windows (`x86_64`) archives with SHA-256 checksums and publishes them to the GitHub Release.
+3. **Gateway image:** Builds and pushes `ghcr.io/j-reed700/builder-gateway` (`latest` and semver tags).
+
+Manual `workflow_dispatch` runs execute the same quality gates, target builds (uploaded as workflow artifacts, without creating a GitHub Release), and gateway image publish.

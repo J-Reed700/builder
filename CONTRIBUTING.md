@@ -1,34 +1,19 @@
 # Contributing
 
-Issues and small, focused pull requests are welcome. Before making a larger
-change, open an issue so the design and compatibility impact can be discussed.
+Issues and focused pull requests are welcome. Open an issue before larger design or compatibility changes.
 
-## Engineering guidelines
+## Engineering rules
 
-- Keep the crate dependency graph acyclic: application → provider/tools → core.
-- Preserve the persistence and recovery invariants in
-  [ARCHITECTURE.md](ARCHITECTURE.md).
-- Keep provider details out of the agent and terminal details out of library
-  crates.
-- Use enums for closed domain states and RAII for resource lifetimes.
-- Bound output, file reads, retries, and subprocess lifetimes.
-- Never dispatch provisional tool calls, replay uncertain execution, or silently
-  truncate conversation history.
-- Add a behavioral failure test when changing reliability or permission
-  semantics.
-- Prefer small concrete types and do not introduce unsafe code.
-- Keep domain values free of SQL and place repository implementations under
-  `builder-store/src/`. Database connections remain private there.
-- Give consumers the capability they need: code-index operations take the shared
-  embedding service, not the entire memory runtime. Keep runtime policy free of
-  terminal and HTTP adapters.
-- Inherit package version, edition, license, and Rust version from the workspace.
-  Architecture boundary tests run with the normal workspace test suite; update
-  the documented dependency rule deliberately when introducing a new crate.
+- Keep crate dependencies acyclic (`builder` → `builder-app` → infrastructure crates → `builder-config` → `builder-core`), enforced by `tests/architecture/main.rs`.
+- Preserve all persistence and recovery invariants in [ARCHITECTURE.md](ARCHITECTURE.md).
+- Keep provider details out of `builder-app`, terminal/HTTP details out of library crates, and SQL private to `builder-store`.
+- Use closed enums for domain states, RAII guards for lifetimes, and bounded I/O/retries/subprocesses. `unsafe` code is forbidden workspace-wide.
+- Never dispatch provisional tool calls, automatically replay uncertain tool execution, or silently truncate conversation history.
+- Pass narrow capabilities (`&EmbeddingRuntime`, individual repository ports) instead of broad service contexts.
+- Add a behavioral regression test for any reliability, recovery, or permission change.
+- Inherit package version, edition, license, and MSRV from the workspace manifest.
 
-## Checks
-
-Run these before opening a pull request:
+## Pre-PR checks
 
 ```sh
 cargo fmt --all --check
@@ -39,12 +24,9 @@ npm test
 npm run test:browser
 ```
 
-Install browser engines once with `npx playwright install chromium firefox webkit`.
-`npm run test:all` also runs retrieval and real-terminal scenarios. See
-[Testing](docs/TESTING.md) for coverage gates, failure artifacts, optional live
-evaluations, and commands for each test layer.
+Install Playwright browsers once with `npx playwright install chromium firefox webkit`. Run `npm run test:all` to include retrieval and Unix PTY suites (see [docs/TESTING.md](docs/TESTING.md)).
 
-Changes to repository retrieval should also run:
+For retrieval changes, also run:
 
 ```sh
 cargo run --locked --example retrieval_eval -- eval/retrieval/cases.json
