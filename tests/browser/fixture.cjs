@@ -124,7 +124,7 @@ async function finished(page) { await expect(page.locator('#phase')).toHaveText(
 // phone layouts the page still scrolls as one column, so wait for the pending
 // call to render before clicking and confirm the host accepted the decision.
 async function decide(page, name) {
-  await expect(page.locator('#messages')).toContainText('write_file');
+  await expect(page.locator('#messages .tool-step').first()).toBeVisible();
   await Promise.all([
     page.waitForResponse(
       res => res.url().endsWith('/api/approval') && res.request().method() === 'POST' && res.ok(),
@@ -133,11 +133,11 @@ async function decide(page, name) {
   ]);
 }
 async function drawer(page) {
-  const menu = page.getByRole('button', { name: '☰ Chats' });
+  const menu = page.getByRole('button', { name: 'Chats', exact: true });
   if (await menu.isVisible()) await menu.click();
 }
 async function option(page, name) {
   await page.getByText('Conversation options', { exact: true }).click();
-  await page.getByRole('button', { name, exact: true }).click();
+  await page.locator('#chat-tools').getByRole('button', { name, exact: true }).click();
 }
 module.exports = { test, expect, answer, write, login, send, finished, decide, drawer, option };

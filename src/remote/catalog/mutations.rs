@@ -441,6 +441,10 @@ fn undo(
         .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
     let mut restored = outcome.files.restored;
     restored.extend(outcome.files.deleted);
+    // Where changes that were not Builder's went, and what it left alone.
+    let mut warnings = outcome.files.warnings;
+    let saved = outcome.files.external_backups.into_iter();
+    warnings.extend(saved.map(|(path, backup)| format!("{path} was saved as {backup}")));
     let tip = store.chat_tip(id)?;
     Ok(if rewind {
         // The browser takes back a draft of up to 64 KiB; a longer one stays
@@ -451,12 +455,14 @@ fn undo(
             "draft": draft,
             "uncertain": outcome.uncertain,
             "restored": restored,
+            "warnings": warnings,
             "tip": tip,
         })
     } else {
         json!({
             "undone": outcome.turns_undone,
             "restored": restored,
+            "warnings": warnings,
             "tip": tip,
         })
     })

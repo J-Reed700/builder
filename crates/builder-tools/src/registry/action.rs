@@ -1,8 +1,94 @@
-use crate::workspace::FileEdit;
-use anyhow::Result;
+use crate::{code::semantic::LspOperation, security::redact, workspace::FileEdit};
+use anyhow::{Result, ensure};
 use builder_core::domain::protocol::ToolCall;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+fn default_allow_other() -> bool {
+    true
+}
+
+/// One structured clarification question posed to the user by `ask_user`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UserQuestion {
+    pub question: String,
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub multi_select: bool,
+    #[serde(default = "default_allow_other")]
+    pub allow_other: bool,
+}
+
+/// The user's structured answer to one [`UserQuestion`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct UserQuestionAnswer {
+    pub question: String,
+    pub selected: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other: Option<String>,
+}
+
+/// Validate a batch of `ask_user` questions (1–4 questions, bounded non-empty
+/// prompt text and options).
+pub fn validate_user_questions(questions: &[UserQuestion]) -> Result<()> {
+    ensure!(
+        !questions.is_empty() && questions.len() <= MAX_USER_QUESTIONS,
+        "ask_user accepts between 1 and {MAX_USER_QUESTIONS} questions (got {})",
+        questions.len()
+    );
+    for (idx, q) in questions.iter().enumerate() {
+        let num = idx + 1;
+        let text = q.question.trim();
+        ensure!(!text.is_empty(), "Question {num} text must not be empty");
+        ensure!(
+            text.chars().count() <= MAX_USER_QUESTION_CHARS,
+            "Question {num} exceeds {MAX_USER_QUESTION_CHARS} characters"
+        );
+        let min_opts = if q.allow_other { 1 } else { 2 };
+        ensure!(
+            q.options.len() >= min_opts && q.options.len() <= MAX_USER_QUESTION_OPTIONS,
+            "Question {num} must provide between {min_opts} and {MAX_USER_QUESTION_OPTIONS} options"
+        );
+        for (opt_idx, opt) in q.options.iter().enumerate() {
+            let trimmed = opt.trim();
+            ensure!(
+                !trimmed.is_empty(),
+                "Question {num} option {} must not be empty",
+                opt_idx + 1
+            );
+            ensure!(
+                trimmed.chars().count() <= MAX_USER_OPTION_CHARS,
+                "Question {num} option {} exceeds {MAX_USER_OPTION_CHARS} characters",
+                opt_idx + 1
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Format structured user answers for the model, with mechanical secret redaction.
+pub fn format_user_answers(answers: &[UserQuestionAnswer]) -> String {
+    let mut out = String::from("User clarification answers:");
+    for (idx, ans) in answers.iter().enumerate() {
+        out.push_str(&format!("\n{}. {}", idx + 1, ans.question.trim()));
+        if !ans.selected.is_empty() {
+            out.push_str(&format!("\n   Selected: {}", ans.selected.join(", ")));
+        }
+        if let Some(other) = ans
+            .other
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.push_str(&format!("\n   Other: {other}"));
+        }
+        if ans.selected.is_empty() && ans.other.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            out.push_str("\n   (no selection)");
+        }
+    }
+    redact::redact_secrets(&out).into_owned()
+}
 
 /// A tool call as the runtime carries it out. Every tool's schema says
 /// `additionalProperties: false`, and so does parsing: an argument the tool
@@ -152,6 +238,34 @@ pub enum Action {
         outcome: PhaseHandoffOutcome,
         summary: String,
     },
+    WebFetch {
+        url: String,
+        #[serde(default)]
+        max_bytes: Option<usize>,
+        #[serde(default)]
+        focus: Option<String>,
+    },
+    WebSearch {
+        query: String,
+        #[serde(default)]
+        max_results: Option<usize>,
+        #[serde(default)]
+        domains: Option<Vec<String>>,
+    },
+    AskUser {
+        questions: Vec<UserQuestion>,
+    },
+    Lsp {
+        operation: LspOperation,
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        line: Option<usize>,
+        #[serde(default)]
+        character: Option<usize>,
+        #[serde(default)]
+        query: Option<String>,
+    },
     McpTool {
         name: String,
         arguments: Value,
@@ -209,6 +323,42 @@ pub const SUBAGENT_TOOL: &str = "subagent";
 /// The tool a `/review` ends with, offered only during one.
 pub const REVIEW_TOOL: &str = "review_report";
 pub const PHASE_HANDOFF_TOOL: &str = "phase_handoff";
+pub const ASK_USER_TOOL: &str = "ask_user";
+
+/// Every built-in tool, whether or not a session offers it. An MCP server's
+/// tools are named `mcp__<server>__<tool>`.
+pub const TOOL_NAMES: [&str; 26] = [
+    "research",
+    "list_files",
+    "read_file",
+    "search",
+    "code_search",
+    "write_file",
+    "edit_file",
+    "multi_edit",
+    "apply_patch",
+    "memory_search",
+    "memory_get",
+    "memory_upsert",
+    "memory_forget",
+    builder_core::domain::todo::TOOL,
+    SUBAGENT_TOOL,
+    "shell",
+    "shell_bg",
+    "shell_logs",
+    "shell_stop",
+    "read_skill",
+    REVIEW_TOOL,
+    PHASE_HANDOFF_TOOL,
+    "web_fetch",
+    "web_search",
+    ASK_USER_TOOL,
+    "lsp",
+];
+pub const MAX_USER_QUESTIONS: usize = 4;
+pub const MAX_USER_QUESTION_OPTIONS: usize = 10;
+const MAX_USER_QUESTION_CHARS: usize = 500;
+const MAX_USER_OPTION_CHARS: usize = 200;
 /// First header field of a subagent result that carries its gathered
 /// evidence because the model did not write a report.
 pub const SUBAGENT_EVIDENCE: &str = "Subagent evidence";
@@ -402,6 +552,10 @@ impl Action {
             Self::ReadSkill { .. } => "read_skill",
             Self::ReviewReport { .. } => REVIEW_TOOL,
             Self::PhaseHandoff { .. } => PHASE_HANDOFF_TOOL,
+            Self::WebFetch { .. } => "web_fetch",
+            Self::WebSearch { .. } => "web_search",
+            Self::AskUser { .. } => ASK_USER_TOOL,
+            Self::Lsp { .. } => "lsp",
             Self::McpTool { name, .. } => name.as_str(),
         }
     }
@@ -414,6 +568,7 @@ impl Action {
             | Self::EditFile { path, .. }
             | Self::MultiEdit { path, .. }
             | Self::ApplyPatch { path, .. } => Some(path.as_str()),
+            Self::Lsp { path, .. } => path.as_deref(),
             _ => None,
         }
     }
@@ -442,6 +597,7 @@ impl Action {
                     | Self::MemorySearch { .. }
                     | Self::MemoryGet { .. }
                     | Self::ShellLogs { .. }
+                    | Self::WebSearch { .. }
             )
             || matches!(
                 self,
@@ -475,6 +631,13 @@ impl Action {
                 | Self::MultiEdit { .. }
                 | Self::ApplyPatch { .. }
         )
+    }
+
+    /// Whether this action only looks something up, though it needs approval for
+    /// how it does so: `web_fetch` tells a server what is asked of it, and `lsp`
+    /// starts a language server. Plan mode lets both through to be approved.
+    pub fn is_lookup(&self) -> bool {
+        matches!(self, Self::WebFetch { .. } | Self::Lsp { .. })
     }
 
     /// Whether this action is a `subagent` call requesting git worktree isolation.
@@ -520,6 +683,12 @@ impl Action {
             | Self::ShellBg { .. }
             | Self::ShellStop { .. }
             | Self::McpTool { .. } => Risk::Execute,
+            // The model picks the address, so a fetch can send what it has
+            // read to any server.
+            Self::WebFetch { .. } => Risk::Execute,
+            // Starts a language server, which may run the project's own code
+            // (build scripts, plugins).
+            Self::Lsp { .. } => Risk::Execute,
             Self::ReadSkill { .. } => Risk::Read,
             _ => Risk::Read,
         }
@@ -633,6 +802,38 @@ impl Action {
             ),
             Self::PhaseHandoff { outcome, summary } => {
                 format!("phase handoff · {} · {summary}", outcome.as_str())
+            }
+            Self::WebFetch { url, focus, .. } => match focus.as_deref().map(str::trim) {
+                Some(focus) if !focus.is_empty() => format!("web fetch · {url} (focus: {focus})"),
+                _ => format!("web fetch · {url}"),
+            },
+            Self::WebSearch { query, domains, .. } => match domains.as_deref() {
+                Some(domains) if !domains.is_empty() => {
+                    format!("web search · {query} [{}]", domains.join(", "))
+                }
+                _ => format!("web search · {query}"),
+            },
+            Self::AskUser { questions } => {
+                format!(
+                    "ask user · {} question{}",
+                    questions.len(),
+                    if questions.len() == 1 { "" } else { "s" }
+                )
+            }
+            Self::Lsp {
+                operation,
+                path,
+                line,
+                character,
+                query,
+            } => {
+                let op = operation.as_str();
+                match (path.as_deref(), line, character, query.as_deref()) {
+                    (Some(p), Some(l), Some(c), _) => format!("lsp · {op} · {p}:{l}:{c}"),
+                    (Some(p), _, _, _) => format!("lsp · {op} · {p}"),
+                    (_, _, _, Some(q)) => format!("lsp · {op} · {q}"),
+                    _ => format!("lsp · {op}"),
+                }
             }
             Self::McpTool { name, arguments } => format!("mcp · {name}\n{arguments}"),
         }

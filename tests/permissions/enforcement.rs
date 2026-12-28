@@ -488,3 +488,61 @@ async fn read_only_refuses_an_asked_command_without_asking() {
     assert_eq!(outcome.approvals, 0, "read-only never asks");
     assert!(outcome.result.starts_with("DENIED:"), "{}", outcome.result);
 }
+
+/// A PreToolUse hook that answers `ask`.
+#[cfg(unix)]
+fn asking_hook() -> HookRunner {
+    HookRunner::from_toml(
+        r#"
+        [[pre_tool_use]]
+        name = "careful"
+        command = """echo '{"hookSpecificOutput":{"permissionDecision":"ask","permissionDecisionReason":"look first"}}'"""
+        "#,
+    )
+    .unwrap()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_hook_that_asks_puts_the_command_to_the_user_even_under_trust() {
+    for answer in [true, false] {
+        let outcome = run(
+            ApprovalMode::Trust,
+            PermissionsConfig::default(),
+            Some(asking_hook()),
+            "touch {marker}",
+            answer,
+        )
+        .await;
+        assert_eq!(outcome.approvals, 1);
+        assert_eq!(outcome.ran, answer, "{}", outcome.result);
+        assert!(
+            answer || outcome.result.contains("look first"),
+            "{}",
+            outcome.result
+        );
+    }
+}
+
+/// Reads are never put to the user, so a hook that wants one asked about gets
+/// it refused instead of run.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_hook_that_asks_about_a_read_refuses_it() {
+    let outcome = run_call(
+        ApprovalMode::Trust,
+        PermissionsConfig::default(),
+        Some(asking_hook()),
+        |_| tool_call("read_file", json!({ "path": "dep.txt" })),
+        "",
+        true,
+    )
+    .await;
+    assert_eq!(outcome.approvals, 0);
+    assert!(
+        !outcome.result.contains("a file research can depend on"),
+        "{}",
+        outcome.result
+    );
+    assert!(outcome.result.contains("look first"), "{}", outcome.result);
+}

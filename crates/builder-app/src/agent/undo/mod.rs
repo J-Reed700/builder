@@ -5,13 +5,15 @@
 //! collapses multi-turn edits per file to the earliest pre-turn state, and
 //! validates strict workspace path containment and backup integrity for every
 //! file before touching disk. A missing or pruned backup aborts the whole undo
-//! unless the file is provably unchanged since before the turn. Content that
+//! unless the file is provably unchanged since before the turn. What shell
+//! commands changed is put back too when the workspace is a git repository
+//! ([`git_shadow`]); there, what cannot be put back is a warning. Content that
 //! was edited outside Builder since the undone turn is copied to a fresh backup
 //! before it is overwritten or deleted, and each copy is reported. A file that
 //! already holds its pre-turn state (an undo being retried) is left alone and
 //! never reported as an external edit.
 //!
-//! Undo restores file *content*, not mode: checkpoints do not record
+//! Undoing an edit restores file *content*, not mode: checkpoints do not record
 //! permissions, so a restored or recreated file keeps the mode it has now (or
 //! the default for a recreated one).
 //!
@@ -24,6 +26,7 @@
 //! would leave the workspace in a mix of pre- and post-turn states that no
 //! checkpoint describes, so the error names the offending file instead.
 
+pub(crate) mod git_shadow;
 mod plan;
 mod report;
 mod restore;
@@ -33,7 +36,26 @@ mod tests;
 
 pub use report::{FileRestoreReport, UndoOutcome};
 
+use anyhow::Result;
+use builder_core::domain::session::TurnRepository;
 use builder_tools::Workspace;
+use std::path::Path;
+
+/// Let a forked session undo what `parent` did in the turns it copied. The
+/// store copies the file checkpoints; this copies the shell records.
+pub fn copy_to_fork(
+    store: &(impl TurnRepository + ?Sized),
+    workspace_root: &Path,
+    parent: &str,
+    child: &str,
+) -> Result<()> {
+    let turns = store
+        .active_user_turn_seqs(parent)?
+        .into_iter()
+        .zip(store.active_user_turn_seqs(child)?)
+        .collect();
+    git_shadow::copy_to_fork(workspace_root, parent, child, &turns)
+}
 
 /// Coordinates turn-linked file checkpoints between [`Workspace`] and the
 /// session repositories.

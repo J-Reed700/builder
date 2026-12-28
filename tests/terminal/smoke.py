@@ -200,8 +200,8 @@ max_output_tokens = 1024
             terminal.expect("Waiting on a ~", mark)
             terminal.expect("Thinking", mark)
             terminal.expect("receiving now", mark)
+            terminal.expect("Thought for", mark)
             after = terminal.expect("Terminal paste verified.", mark)
-            assert b"internal test reasoning" not in terminal.output
             terminal.expect("Ask Builder", after)
             assert Endpoint.requests[0]["messages"][-1]["content"] == paste + " explain", "Paste bytes or whitespace changed"
 

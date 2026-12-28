@@ -7,7 +7,20 @@ use unicode_width::UnicodeWidthStr;
 
 pub enum Row {
     Section(&'static str),
-    Field { label: String, value: String },
+    Field {
+        label: String,
+        value: String,
+    },
+    /// A field combining sanitized plain prefix/suffix text with a theme-colored
+    /// proportion meter. The meter is painted after sanitization so untrusted
+    /// values can never inject terminal escapes while the bar keeps its color.
+    MeterField {
+        label: String,
+        prefix: String,
+        percent: usize,
+        cells: usize,
+        suffix: String,
+    },
     Note(String),
 }
 
@@ -18,6 +31,21 @@ pub fn field(label: impl Into<String>, value: impl Into<String>) -> Row {
     Row::Field {
         label: label.into(),
         value: value.into(),
+    }
+}
+pub fn meter_field(
+    label: impl Into<String>,
+    prefix: impl Into<String>,
+    percent: usize,
+    cells: usize,
+    suffix: impl Into<String>,
+) -> Row {
+    Row::MeterField {
+        label: label.into(),
+        prefix: prefix.into(),
+        percent,
+        cells,
+        suffix: suffix.into(),
     }
 }
 pub fn note(text: impl Into<String>) -> Row {
@@ -49,28 +77,54 @@ pub fn count(value: usize) -> String {
 
 /// A proportion bar for a bounded resource, colored by how close it is to full.
 pub fn meter(percent: usize, cells: usize) -> String {
+    meter_with_theme(percent, cells, theme::current(), console::colors_enabled())
+}
+
+/// Proportion bar rendered with an explicit theme and color toggle.
+pub fn meter_with_theme(
+    percent: usize,
+    cells: usize,
+    active_theme: theme::Theme,
+    styled: bool,
+) -> String {
     let filled = (percent.min(100) * cells).div_ceil(100).min(cells);
     let bar = "█".repeat(filled);
     let rest = "░".repeat(cells - filled);
-    format!(
-        "{}{}",
-        match percent {
-            0..=59 => theme::success(&bar),
-            60..=84 => theme::warning(&bar),
-            _ => theme::danger(&bar),
-        },
-        theme::border(&rest)
-    )
+    let painted_bar = match percent {
+        0..=59 => active_theme.success_styled(&bar, styled),
+        60..=84 => active_theme.warning_styled(&bar, styled),
+        _ => active_theme.danger_styled(&bar, styled),
+    };
+    format!("{painted_bar}{}", active_theme.border_styled(&rest, styled))
 }
 
 /// Render a titled panel. The label column is sized from the longest label so
 /// values line up, and long values wrap underneath their own column.
 pub fn render(title: &str, subtitle: &str, rows: &[Row], width: usize) -> String {
+    render_with_theme(
+        title,
+        subtitle,
+        rows,
+        width,
+        theme::current(),
+        console::colors_enabled(),
+    )
+}
+
+/// Render a titled panel using an explicit theme and color toggle.
+pub fn render_with_theme(
+    title: &str,
+    subtitle: &str,
+    rows: &[Row],
+    width: usize,
+    active_theme: theme::Theme,
+    styled: bool,
+) -> String {
     let inner = width.saturating_sub(MARGIN.len() * 2).max(16);
     let labels = rows
         .iter()
         .filter_map(|row| match row {
-            Row::Field { label, .. } => Some(label.width()),
+            Row::Field { label, .. } | Row::MeterField { label, .. } => Some(safe(label).width()),
             _ => None,
         })
         .max()
@@ -87,14 +141,14 @@ pub fn render(title: &str, subtitle: &str, rows: &[Row], width: usize) -> String
         .saturating_sub(heading.width() + trailing.width())
         .max(1);
     out.push_str(MARGIN);
-    out.push_str(&theme::accent(&heading));
+    out.push_str(&active_theme.accent_styled(&heading, styled));
     if !trailing.is_empty() {
         out.push_str(&" ".repeat(spacing));
-        out.push_str(&theme::muted(&trailing));
+        out.push_str(&active_theme.muted_styled(&trailing, styled));
     }
     out.push('\n');
     out.push_str(MARGIN);
-    out.push_str(&theme::border(&"─".repeat(inner)));
+    out.push_str(&active_theme.border_styled(&"─".repeat(inner), styled));
     out.push('\n');
 
     for row in rows {
@@ -102,7 +156,7 @@ pub fn render(title: &str, subtitle: &str, rows: &[Row], width: usize) -> String
             Row::Section(title) => {
                 out.push('\n');
                 out.push_str(MARGIN);
-                out.push_str(&theme::title(&safe(title)));
+                out.push_str(&active_theme.title_styled(&safe(title), styled));
                 out.push('\n');
             }
             Row::Field { label, value } => {
@@ -111,16 +165,70 @@ pub fn render(title: &str, subtitle: &str, rows: &[Row], width: usize) -> String
                 for (index, line) in lines.iter().enumerate() {
                     let label = if index == 0 { label.as_str() } else { "" };
                     out.push_str(INDENT);
-                    out.push_str(&theme::muted(label));
+                    out.push_str(&active_theme.muted_styled(label, styled));
                     out.push_str(&" ".repeat(column - label.width() + GAP));
                     out.push_str(line);
+                    out.push('\n');
+                }
+            }
+            Row::MeterField {
+                label,
+                prefix,
+                percent,
+                cells,
+                suffix,
+            } => {
+                let label = ellipsize(&safe(label), column);
+                let prefix = safe(prefix);
+                let suffix = safe(suffix);
+                let bar = meter_with_theme(*percent, *cells, active_theme, styled);
+                let meter_part = if suffix.is_empty() {
+                    bar
+                } else {
+                    format!("{bar}  {suffix}")
+                };
+                let meter_width = cells
+                    + if suffix.is_empty() {
+                        0
+                    } else {
+                        2 + suffix.width()
+                    };
+                let combined_width = if prefix.is_empty() {
+                    meter_width
+                } else {
+                    prefix.width() + 2 + meter_width
+                };
+
+                if combined_width <= value_width || prefix.is_empty() {
+                    out.push_str(INDENT);
+                    out.push_str(&active_theme.muted_styled(&label, styled));
+                    out.push_str(&" ".repeat(column - label.width() + GAP));
+                    if !prefix.is_empty() {
+                        out.push_str(&prefix);
+                        out.push_str("  ");
+                    }
+                    out.push_str(&meter_part);
+                    out.push('\n');
+                } else {
+                    let prefix_lines = wrap(&prefix, value_width);
+                    for (index, line) in prefix_lines.iter().enumerate() {
+                        let row_label = if index == 0 { label.as_str() } else { "" };
+                        out.push_str(INDENT);
+                        out.push_str(&active_theme.muted_styled(row_label, styled));
+                        out.push_str(&" ".repeat(column - row_label.width() + GAP));
+                        out.push_str(line);
+                        out.push('\n');
+                    }
+                    out.push_str(INDENT);
+                    out.push_str(&" ".repeat(column + GAP));
+                    out.push_str(&meter_part);
                     out.push('\n');
                 }
             }
             Row::Note(text) => {
                 for line in wrap(&safe(text), inner.saturating_sub(INDENT.len())) {
                     out.push_str(INDENT);
-                    out.push_str(&theme::muted(&line));
+                    out.push_str(&active_theme.muted_styled(&line, styled));
                     out.push('\n');
                 }
             }
@@ -168,6 +276,55 @@ mod tests {
             "{lines:?}"
         );
         assert_eq!(lines[3], "                files and chunks", "{lines:?}");
+    }
+
+    #[test]
+    fn meter_field_preserves_theme_colors_while_sanitizing_untrusted_text() {
+        let rows = [meter_field(
+            "History\x1b[31m",
+            "42,000 of 200,000 tokens\x1b]0;evil\x07",
+            72,
+            12,
+            "72%\x1b[2J",
+        )];
+        let dark = theme::Theme::dark_truecolor();
+        let styled = render_with_theme("Status", "", &rows, 80, dark, true);
+        let row = styled.lines().nth(2).expect("meter row");
+        // The meter bar retains its warning color escape sequence.
+        assert!(
+            row.contains(&dark.fg_code(dark.palette.warning)),
+            "meter lost its color: {row:?}"
+        );
+        // Untrusted escapes injected into label/prefix/suffix were stripped.
+        assert!(!row.contains("[31m"), "{row:?}");
+        assert!(!row.contains("[2J"), "{row:?}");
+        assert!(!row.contains('\x07'), "{row:?}");
+        let stripped = console::strip_ansi_codes(row);
+        assert_eq!(
+            stripped,
+            format!(
+                "    History  42,000 of 200,000 tokens  {}{}  72%",
+                "█".repeat(9),
+                "░".repeat(3)
+            )
+        );
+    }
+
+    #[test]
+    fn meter_field_wraps_cleanly_on_narrow_widths() {
+        let rows = [meter_field(
+            "History",
+            "42,000 of 200,000 tokens",
+            45,
+            12,
+            "45%",
+        )];
+        let lines = plain(&render("Status", "", &rows, 44));
+        assert_eq!(lines[2], "    History  42,000 of 200,000 tokens");
+        assert_eq!(
+            lines[3],
+            format!("             {}{}  45%", "█".repeat(6), "░".repeat(6))
+        );
     }
 
     #[test]

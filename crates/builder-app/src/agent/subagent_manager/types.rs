@@ -1,7 +1,7 @@
 //! Public DTOs and internal lifecycle types for [`super::SubagentManager`].
 
 use super::{SubagentManager, endpoint::EndpointRunGuard};
-use crate::agent::Repositories;
+use crate::agent::{Repositories, ToolFilter};
 use builder_config::Profile;
 use builder_core::domain::{
     execution::ToolOutcome,
@@ -82,6 +82,8 @@ pub struct SpawnSubagentRequest {
     pub profile: Profile,
     pub requested_model: Option<String>,
     pub workspace: Workspace,
+    /// The parent's own tool filter, which the subagent stays within.
+    pub tool_filter: Option<ToolFilter>,
     pub provider: Box<dyn DynProvider + Send + Sync>,
     pub parallel_capacity: Option<usize>,
     pub gate_active: bool,

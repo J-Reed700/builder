@@ -32,6 +32,11 @@ pub const WEB_CLIENT: &[(&str, &str, &str)] = &[
         include_str!("../../../remote/web/js/app.js"),
     ),
     (
+        "/js/areas/changes.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../../../remote/web/js/areas/changes.js"),
+    ),
+    (
         "/js/areas/chat.js",
         "text/javascript; charset=utf-8",
         include_str!("../../../remote/web/js/areas/chat.js"),
@@ -107,6 +112,11 @@ pub const WEB_CLIENT: &[(&str, &str, &str)] = &[
         include_str!("../../../remote/web/js/core/composer.js"),
     ),
     (
+        "/js/core/diff.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../../../remote/web/js/core/diff.js"),
+    ),
+    (
         "/js/core/dom.js",
         "text/javascript; charset=utf-8",
         include_str!("../../../remote/web/js/core/dom.js"),
@@ -117,6 +127,16 @@ pub const WEB_CLIENT: &[(&str, &str, &str)] = &[
         include_str!("../../../remote/web/js/core/drawer.js"),
     ),
     (
+        "/js/core/highlight.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../../../remote/web/js/core/highlight.js"),
+    ),
+    (
+        "/js/core/icons.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../../../remote/web/js/core/icons.js"),
+    ),
+    (
         "/js/core/inspector.js",
         "text/javascript; charset=utf-8",
         include_str!("../../../remote/web/js/core/inspector.js"),
@@ -125,6 +145,11 @@ pub const WEB_CLIENT: &[(&str, &str, &str)] = &[
         "/js/core/markdown.js",
         "text/javascript; charset=utf-8",
         include_str!("../../../remote/web/js/core/markdown.js"),
+    ),
+    (
+        "/js/core/messages.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../../../remote/web/js/core/messages.js"),
     ),
     (
         "/js/core/state.js",

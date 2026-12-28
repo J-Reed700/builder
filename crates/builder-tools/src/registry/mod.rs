@@ -5,8 +5,9 @@ pub(crate) mod display;
 pub(crate) mod memory;
 
 use crate::{
-    MAX_EDITS, MAX_PATCH_EDITS, PHASE_HANDOFF_TOOL, REVIEW_TOOL, SUBAGENT_DESCRIPTION_BYTES,
-    SUBAGENT_PROMPT_BYTES, SUBAGENT_TOOL,
+    ASK_USER_TOOL, MAX_EDITS, MAX_PATCH_EDITS, MAX_USER_QUESTION_OPTIONS, MAX_USER_QUESTIONS,
+    PHASE_HANDOFF_TOOL, REVIEW_TOOL, SUBAGENT_DESCRIPTION_BYTES, SUBAGENT_PROMPT_BYTES,
+    SUBAGENT_TOOL,
 };
 use builder_config::PipelineSettings;
 use serde_json::{Value, json};
@@ -111,6 +112,39 @@ pub fn definitions_with_pipeline_and_phase(
             json!({"id":{"type":"string","minLength":1}}),
             &["id"],
         ),
+        schema(
+            "web_fetch",
+            "Fetch a public HTTP/HTTPS web page safely with strict SSRF protection (blocks loopback, private, link-local, and metadata addresses across all redirects), bounded response size, HTML-to-Markdown extraction, secret redaction, and spill-to-disk for large pages. Optional `max_bytes` caps downloaded bytes; optional `focus` extracts sections matching a topic on long pages. Requires approval.",
+            json!({
+                "url":{"type":"string","minLength":1,"maxLength":crate::web::MAX_URL_BYTES},
+                "max_bytes":{"type":"integer","minimum":crate::web::MIN_FETCH_BYTES,"maximum":crate::web::MAX_FETCH_BYTES},
+                "focus":{"type":"string","minLength":1,"maxLength":256}
+            }),
+            &["url"],
+        ),
+        schema(
+            "web_search",
+            "Search the web and return structured titles, URLs, and snippets. Uses a zero-API-key default provider (or configured Tavily/Brave/Bing/SearXNG backend). Optional `max_results` (1–20, default 8) and `domains` list to restrict results to specific domains.",
+            json!({
+                "query":{"type":"string","minLength":1,"maxLength":crate::web::MAX_QUERY_BYTES},
+                "max_results":{"type":"integer","minimum":1,"maximum":crate::web::MAX_SEARCH_RESULTS},
+                "domains":{"type":"array","maxItems":crate::web::MAX_DOMAINS,"items":{"type":"string","minLength":1,"maxLength":253}}
+            }),
+            &["query"],
+        ),
+        schema(
+            "lsp",
+            "Query an auto-detected installed language server (rust-analyzer, basedpyright/pyright/ruff, vtsls/typescript-language-server, gopls, clangd, jdtls, ruby-lsp, csharp-ls) for read-only semantic code intelligence. Positions use 0-based UTF-16 `line` and `character`. Operations: `definition`, `references`, `hover`, `implementation` (require `path`, `line`, `character`); `document_symbol`, `diagnostics` (require `path`); `workspace_symbol` (requires `query`, optional `path` language hint). Requires approval.",
+            json!({
+                "operation":{"type":"string","enum":["definition","references","hover","document_symbol","workspace_symbol","implementation","diagnostics"]},
+                "path":{"type":"string","minLength":1},
+                "line":{"type":"integer","minimum":0},
+                "character":{"type":"integer","minimum":0},
+                "query":{"type":"string","minLength":1,"maxLength":256}
+            }),
+            &["operation"],
+        ),
+        ask_user_definition(),
     ];
     if settings.enabled {
         tools.push(match phase {
@@ -246,6 +280,39 @@ pub fn phase_handoff_definition() -> Value {
             }
         }),
         &["outcome", "summary"],
+    )
+}
+
+/// Tool definition for `ask_user`, offered in interactive sessions where a
+/// user can answer structured clarification questions.
+pub fn ask_user_definition() -> Value {
+    schema(
+        ASK_USER_TOOL,
+        "Ask the user 1–4 structured clarification questions with selectable options (and optional custom 'other' input) when requirements are genuinely ambiguous and cannot be resolved from the workspace. Do not use for routine confirmations.",
+        json!({
+            "questions": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": MAX_USER_QUESTIONS,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "question": {"type": "string", "minLength": 1, "maxLength": 500},
+                        "options": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": MAX_USER_QUESTION_OPTIONS,
+                            "items": {"type": "string", "minLength": 1, "maxLength": 200}
+                        },
+                        "multi_select": {"type": "boolean"},
+                        "allow_other": {"type": "boolean"}
+                    },
+                    "required": ["question", "options"],
+                    "additionalProperties": false
+                }
+            }
+        }),
+        &["questions"],
     )
 }
 

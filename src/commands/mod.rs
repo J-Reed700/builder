@@ -1,5 +1,6 @@
 //! Top-level CLI command handlers. The binary entrypoint remains composition only.
 
+pub(super) mod acp;
 pub(super) mod config;
 pub(super) mod diagnostics;
 pub(super) mod local;

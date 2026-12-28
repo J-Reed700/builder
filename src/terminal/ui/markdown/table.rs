@@ -2,7 +2,6 @@
 //! table ends, as columns if they fit and as one record per row if not.
 use super::{BASE, Markdown, sp};
 use crate::terminal::ui::stream::{Reflow, cells};
-use crate::terminal::ui::theme;
 
 impl Markdown {
     pub(super) fn end_table(&mut self, width: usize, out: &mut String) {
@@ -73,7 +72,7 @@ impl Markdown {
         if w.iter().sum::<usize>() + separators > avail {
             return Some(self.record_lines(&table, width));
         }
-        let border = self.coloured(theme::BORDER, " │ ");
+        let border = self.coloured(self.theme.palette.border, " │ ");
         let mut lines = Vec::new();
         for (r, row) in styled.iter().enumerate() {
             let wrapped: Vec<Vec<String>> = (0..n)
@@ -112,9 +111,9 @@ impl Markdown {
                 // Each piece is painted on its own, so none inherits another's end.
                 let rule: Vec<String> = w
                     .iter()
-                    .map(|&n| self.coloured(theme::BORDER, &"─".repeat(n)))
+                    .map(|&n| self.coloured(self.theme.palette.border, &"─".repeat(n)))
                     .collect();
-                let joint = self.coloured(theme::BORDER, "─┼─");
+                let joint = self.coloured(self.theme.palette.border, "─┼─");
                 lines.push(format!("{BASE}{}", rule.join(&joint)));
             }
         }
@@ -164,9 +163,10 @@ fn split_row(row: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::super::Mode;
-    use super::super::tests::{plain, render, strip};
+    use super::super::tests::{plain, render, render_with_theme, strip};
     use crate::terminal::ui::ansi::Sgr;
     use crate::terminal::ui::stream::cells;
+    use crate::terminal::ui::theme::Theme;
 
     #[test]
     fn tables_align_wrap_cells_and_fall_back_to_records() {
@@ -190,8 +190,9 @@ mod tests {
     #[test]
     fn styles_close_before_cell_padding_and_borders() {
         let doc = "| head | note |\n|--|--|\n| ~~aaa bbb ccc ddd~~ | **one two three four five** x |\n| [link text here](http://u) | `code here and there` |\n";
+        let dark = Theme::dark_256();
         for width in [24, 30, 40] {
-            let out = render(doc, Mode::Styled, width, usize::MAX);
+            let out = render_with_theme(doc, Mode::Styled, dark, false, width, usize::MAX);
             let border = "\x1b[38;5;240m \u{2502} \x1b[39m";
             let mut wrapped = false;
             for line in out.lines() {
@@ -223,9 +224,11 @@ mod tests {
 
     #[test]
     fn the_table_rule_keeps_its_colour_after_every_joint() {
-        let out = render(
+        let out = render_with_theme(
             "| a | b |\n|--|--|\n| 1 | 2 |\n",
             Mode::Styled,
+            Theme::dark_256(),
+            false,
             40,
             usize::MAX,
         );

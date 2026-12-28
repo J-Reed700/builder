@@ -104,6 +104,23 @@ impl ToolRunPolicy<'_> {
 pub struct Approval<'a> {
     pub action: &'a Action,
     pub ask_reason: Option<&'a str>,
+    /// What the user said while refusing, for the model.
+    feedback: std::cell::OnceCell<String>,
+}
+
+impl<'a> Approval<'a> {
+    pub fn new(action: &'a Action, ask_reason: Option<&'a str>) -> Self {
+        Self {
+            action,
+            ask_reason,
+            feedback: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// Pass on why the user is about to refuse, in their words.
+    pub fn explain_refusal(&self, feedback: String) {
+        let _ = self.feedback.set(feedback);
+    }
 }
 
 impl std::ops::Deref for Approval<'_> {
@@ -147,6 +164,8 @@ struct Admitted<'a> {
     refusal: Option<Refusal>,
     /// Why a `[permissions]` ask applies: the user answers before it runs.
     asked: Option<String>,
+    /// Optional `additionalContext` injected by an allowing `PreToolUse` hook.
+    pre_context: Option<String>,
     /// What the `PostToolUse` hooks said about the result, for the model.
     feedback: Option<String>,
 }

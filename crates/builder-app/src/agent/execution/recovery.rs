@@ -195,16 +195,12 @@ impl<P: Provider> Agent<P> {
         let mut handoff_signal: Option<WorkflowHandoffSignal> = None;
         let mut next = 0;
         while next < unresolved.len() {
-            let (mut admitted, outcomes) = self.admit(
-                store,
-                &unresolved[next..],
-                // A `/review` judges the change and never edits it, here or
-                // in the checkout it reads, whatever the approval mode.
-                policy.blocks(self.review.is_some()),
-                emit,
-            )?;
+            // A `/review` judges the change and never edits it, here or
+            // in the checkout it reads, whatever the approval mode.
+            let blocks = policy.blocks(self.review.is_some());
+            let (mut admitted, outcomes) = self.admit(store, &unresolved[next..], blocks, emit)?;
             next += admitted.len();
-            self.gate_with_hooks(&mut admitted).await;
+            self.gate_with_hooks(&mut admitted, blocks).await;
             let mut results = if admitted
                 .first()
                 .is_some_and(|entry| self.side_effect_free(&entry.action))

@@ -10,9 +10,11 @@ workspace = true
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
 builder-config = { path = "../builder-config" }
 builder-core = { path = "../builder-core" }
 dunce = "1"
+futures-util = "0.3"
 url = "2"
 tempfile = "3"
 fs2 = "0.4"
@@ -21,11 +23,13 @@ proc-macro2 = { version = "1", features = ["span-locations"] }
 globset = "0.4"
 ignore = "0.4"
 regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 # Grammar-constrained tool calling needs the operation discriminator before its
 # variant's arguments; alphabetical map serialization makes branches unreachable.
 serde_json = { version = "1", features = ["preserve_order"] }
-tokio = { version = "1", features = ["process", "io-util", "time", "macros", "sync", "rt", "rt-multi-thread"] }
+subtle = "2"
+tokio = { version = "1", features = ["process", "io-util", "time", "macros", "sync", "rt", "rt-multi-thread", "net"] }
 toml = "0.9"
 uuid = { version = "1", features = ["v4"] }
 tree-sitter = "0.25"

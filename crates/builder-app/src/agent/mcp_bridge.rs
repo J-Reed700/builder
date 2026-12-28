@@ -6,25 +6,41 @@
 
 use anyhow::Result;
 use builder_tools::{
-    extensions::mcp::{McpManager, McpServerStatus, ToolDefinition, is_mcp_tool_name},
+    extensions::agents::{AgentRegistry, AgentWarning, CustomAgent},
+    extensions::commands::{CommandRegistry, CommandWarning, CustomCommand},
+    extensions::mcp::{
+        McpManager, McpPrompt, McpPromptResult, McpResource, McpResourceContent, McpRoot,
+        McpServerStatus, ToolDefinition, is_mcp_tool_name,
+    },
     extensions::skills::{SkillMetadata, SkillRegistry, SkillWarning, read_skill_tool_definition},
 };
 use serde::Serialize;
 use serde_json::Value;
-use std::{fmt, path::Path};
+use std::{collections::BTreeMap, fmt, path::Path};
 
-/// Diagnostic status snapshot for all configured MCP servers and discovered skills.
+/// Diagnostic status snapshot for all configured MCP servers, skills, custom
+/// commands, and custom subagent personas.
 #[derive(Debug, Clone, Serialize)]
 pub struct ExtensionStatus {
     pub mcp_servers: Vec<McpServerStatus>,
     pub skills: Vec<SkillMetadata>,
     pub skill_warnings: Vec<SkillWarning>,
+    pub commands: Vec<CustomCommand>,
+    pub command_warnings: Vec<CommandWarning>,
+    pub agents: Vec<CustomAgent>,
+    pub agent_warnings: Vec<AgentWarning>,
 }
 
 impl ExtensionStatus {
-    /// Returns true when neither MCP servers nor skills are configured/discovered.
+    /// Returns true when no extensions or warnings are present.
     pub fn is_empty(&self) -> bool {
-        self.mcp_servers.is_empty() && self.skills.is_empty() && self.skill_warnings.is_empty()
+        self.mcp_servers.is_empty()
+            && self.skills.is_empty()
+            && self.skill_warnings.is_empty()
+            && self.commands.is_empty()
+            && self.command_warnings.is_empty()
+            && self.agents.is_empty()
+            && self.agent_warnings.is_empty()
     }
 
     /// Format a compact human-readable report suitable for `builder doctor` or CLI status.
@@ -43,9 +59,14 @@ impl ExtensionStatus {
                 } else {
                     "idle"
                 };
+                let endpoint = if let Some(url) = &s.url {
+                    format!("transport={} url={url}", s.transport)
+                } else {
+                    format!("cmd={}", s.command)
+                };
                 let mut detail = format!(
-                    "  - {} [{}] cmd={} timeout={}s tools={}",
-                    s.name, state, s.command, s.timeout_secs, s.tool_count
+                    "  - {} [{}] {} timeout={}s tools={}",
+                    s.name, state, endpoint, s.timeout_secs, s.tool_count
                 );
                 if let Some(err) = &s.last_error {
                     detail.push_str(&format!(" error={err}"));
@@ -76,6 +97,41 @@ impl ExtensionStatus {
             }
         }
 
+        if !self.commands.is_empty() {
+            lines.push(format!("Custom commands ({}):", self.commands.len()));
+            for cmd in &self.commands {
+                lines.push(format!(
+                    "  - /{} [{}] ({}): {}",
+                    cmd.name, cmd.scope, cmd.display_path, cmd.description
+                ));
+            }
+        }
+        if !self.command_warnings.is_empty() {
+            lines.push(format!(
+                "Command warnings ({}):",
+                self.command_warnings.len()
+            ));
+            for w in &self.command_warnings {
+                lines.push(format!("  - {}: {}", w.path.display(), w.reason));
+            }
+        }
+
+        if !self.agents.is_empty() {
+            lines.push(format!("Custom subagents ({}):", self.agents.len()));
+            for ag in &self.agents {
+                lines.push(format!(
+                    "  - @{} [{}] ({}): {}",
+                    ag.name, ag.scope, ag.display_path, ag.description
+                ));
+            }
+        }
+        if !self.agent_warnings.is_empty() {
+            lines.push(format!("Agent warnings ({}):", self.agent_warnings.len()));
+            for w in &self.agent_warnings {
+                lines.push(format!("  - {}: {}", w.path.display(), w.reason));
+            }
+        }
+
         lines.join("\n")
     }
 }
@@ -86,21 +142,17 @@ impl fmt::Display for ExtensionStatus {
     }
 }
 
-/// Self-contained runtime combining [`McpManager`] and [`SkillRegistry`] for a
-/// `(builder_home, workspace_root)` pair.
+/// Self-contained runtime combining [`McpManager`], [`SkillRegistry`],
+/// [`CommandRegistry`], and [`AgentRegistry`] for a `(builder_home, workspace_root)` pair.
 pub struct ExtensionRuntime {
     mcp: McpManager,
     skills: SkillRegistry,
+    commands: CommandRegistry,
+    agents: AgentRegistry,
 }
 
 impl ExtensionRuntime {
-    /// Discover both MCP servers and `SKILL.md` skills from explicit
-    /// `(builder_home, workspace_root)` directories. The workspace's
-    /// `.builder/mcp.json` launches commands, so `workspace_mcp` is what the
-    /// trust gate honored of it (`Workspace::honored_mcp`): an untrusted
-    /// workspace passes nothing, and never has a server configured, spawned,
-    /// or listed. Call [`Self::load_with_trust`] when the workspace trust
-    /// state is known so untrusted workspaces cannot inject or shadow skills.
+    /// Discover extensions from explicit `(builder_home, workspace_root)` directories.
     pub fn load(
         builder_home: Option<&Path>,
         workspace_root: &Path,
@@ -109,11 +161,9 @@ impl ExtensionRuntime {
         Self::load_with_trust(builder_home, workspace_root, workspace_mcp, true)
     }
 
-    /// Discover MCP servers and `SKILL.md` skills while gating workspace skill
-    /// discovery on `workspace_trusted` (`gate.is_trusted()`). When
-    /// `workspace_trusted` is `false`, only user-global skills from
-    /// `builder_home` are loaded so untrusted repositories cannot inject or
-    /// shadow skills.
+    /// Discover MCP servers, `SKILL.md` skills, `.builder/commands/*.md` custom
+    /// commands, and `.builder/agents/*.md` custom subagents while gating all
+    /// workspace discovery on `workspace_trusted` (`gate.is_trusted()`).
     pub fn load_with_trust(
         builder_home: Option<&Path>,
         workspace_root: &Path,
@@ -123,12 +173,41 @@ impl ExtensionRuntime {
         let mcp = McpManager::from_paths(builder_home, workspace_root, workspace_mcp)?;
         let skills_root = workspace_trusted.then_some(workspace_root);
         let skills = SkillRegistry::discover_from_paths(builder_home, skills_root)?;
-        Ok(Self { mcp, skills })
+        let commands = CommandRegistry::discover_trusted(
+            builder_home,
+            Some(workspace_root),
+            workspace_trusted,
+        )?;
+        let agents =
+            AgentRegistry::discover_trusted(builder_home, Some(workspace_root), workspace_trusted)?;
+        Ok(Self {
+            mcp,
+            skills,
+            commands,
+            agents,
+        })
     }
 
     /// Construct directly from pre-built [`McpManager`] and [`SkillRegistry`].
     pub fn from_parts(mcp: McpManager, skills: SkillRegistry) -> Self {
-        Self { mcp, skills }
+        Self {
+            mcp,
+            skills,
+            commands: CommandRegistry::empty(),
+            agents: AgentRegistry::empty(),
+        }
+    }
+
+    /// Attach a pre-built [`CommandRegistry`].
+    pub fn with_commands(mut self, commands: CommandRegistry) -> Self {
+        self.commands = commands;
+        self
+    }
+
+    /// Attach a pre-built [`AgentRegistry`].
+    pub fn with_agents(mut self, agents: AgentRegistry) -> Self {
+        self.agents = agents;
+        self
     }
 
     /// Access the underlying [`McpManager`].
@@ -141,15 +220,42 @@ impl ExtensionRuntime {
         &self.skills
     }
 
-    /// Returns true when neither MCP servers nor skills are configured/discovered.
-    pub fn is_empty(&self) -> bool {
-        self.mcp.is_empty() && self.skills.is_empty()
+    /// Access the underlying [`CommandRegistry`].
+    pub fn commands(&self) -> &CommandRegistry {
+        &self.commands
     }
 
-    /// Compact skill catalog suitable for trailing `runtime_context`, or `None`
-    /// when no skills are discovered.
+    /// Access the underlying [`AgentRegistry`].
+    pub fn agents(&self) -> &AgentRegistry {
+        &self.agents
+    }
+
+    /// Returns true when no MCP servers, skills, custom commands, or custom
+    /// subagents are configured/discovered.
+    pub fn is_empty(&self) -> bool {
+        self.mcp.is_empty()
+            && self.skills.is_empty()
+            && self.commands.is_empty()
+            && self.agents.is_empty()
+    }
+
+    /// Compact skill and custom-subagent catalog suitable for trailing
+    /// `runtime_context`, or `None` when neither is discovered.
     pub fn skill_catalog_context(&self) -> Option<String> {
-        self.skills.render_catalog()
+        let mut parts = Vec::new();
+        if let Some(skills) = self.skills.render_catalog() {
+            parts.push(skills);
+        }
+        if let Some(agents) = self.agents.render_catalog() {
+            parts.push(agents);
+        }
+        (!parts.is_empty()).then(|| parts.join("\n\n"))
+    }
+
+    /// Resolve a declarative custom subagent persona from a `subagent` call's
+    /// description or prompt.
+    pub fn resolve_custom_agent(&self, description: &str, prompt: &str) -> Option<&CustomAgent> {
+        self.agents.resolve_for_call(description, prompt)
     }
 
     /// Load and render a skill's full `SKILL.md` body and companion file list on
@@ -193,6 +299,40 @@ impl ExtensionRuntime {
         self.mcp.call_namespaced_tool(name, args).await
     }
 
+    /// Discover MCP resources across all enabled servers.
+    pub async fn mcp_resources(&self) -> (Vec<McpResource>, Vec<(String, String)>) {
+        self.mcp.discover_all_resources().await
+    }
+
+    /// Read a specific MCP resource URI from a named server.
+    pub async fn read_mcp_resource(
+        &self,
+        server: &str,
+        uri: &str,
+    ) -> Result<Vec<McpResourceContent>> {
+        self.mcp.read_resource(server, uri).await
+    }
+
+    /// Discover MCP prompts across all enabled servers.
+    pub async fn mcp_prompts(&self) -> (Vec<McpPrompt>, Vec<(String, String)>) {
+        self.mcp.discover_all_prompts().await
+    }
+
+    /// Render a named MCP prompt with optional arguments.
+    pub async fn get_mcp_prompt(
+        &self,
+        server: &str,
+        prompt_name: &str,
+        arguments: BTreeMap<String, String>,
+    ) -> Result<McpPromptResult> {
+        self.mcp.get_prompt(server, prompt_name, arguments).await
+    }
+
+    /// Workspace roots advertised to connected MCP servers via `roots/list`.
+    pub fn mcp_roots(&self) -> Vec<McpRoot> {
+        self.mcp.roots()
+    }
+
     /// Snapshot status of all configured MCP servers and discovered skills for
     /// diagnostics, `doctor`, or CLI inspection.
     pub async fn list_status(&self) -> ExtensionStatus {
@@ -200,6 +340,10 @@ impl ExtensionRuntime {
             mcp_servers: self.mcp.server_statuses().await,
             skills: self.skills.list().into_iter().cloned().collect(),
             skill_warnings: self.skills.warnings().to_vec(),
+            commands: self.commands.list().into_iter().cloned().collect(),
+            command_warnings: self.commands.warnings().to_vec(),
+            agents: self.agents.list().into_iter().cloned().collect(),
+            agent_warnings: self.agents.warnings().to_vec(),
         }
     }
 

@@ -89,7 +89,16 @@ pub(super) async fn handle_review_command(
             Ok(())
         }
         ReviewInvocation::Current { target } => {
-            run_single_review(arguments.trim(), target, agent, store, state, idle_work).await
+            run_single_review(
+                arguments.trim(),
+                target,
+                plain,
+                agent,
+                store,
+                state,
+                idle_work,
+            )
+            .await
         }
         ReviewInvocation::Auto { target } => {
             state.refresh_config_from_disk();
@@ -101,7 +110,16 @@ pub(super) async fn handle_review_command(
                 return run_panel_review(target, members, plain, agent, store, state, background)
                     .await;
             }
-            run_single_review(arguments.trim(), target, agent, store, state, idle_work).await
+            run_single_review(
+                arguments.trim(),
+                target,
+                plain,
+                agent,
+                store,
+                state,
+                idle_work,
+            )
+            .await
         }
         ReviewInvocation::PanelPicker { target } => {
             state.refresh_config_from_disk();

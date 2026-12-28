@@ -1,11 +1,20 @@
-//! Live stdio JSON-RPC 2.0 client for a single MCP server process.
+//! Live MCP JSON-RPC 2.0 client supporting stdio, Streamable HTTP (`2025-03-26`),
+//! and legacy HTTP+SSE (`2024-11-05`) transports, plus protocol negotiation,
+//! Resources, Prompts, and client Roots (`roots/list`).
 
 use super::{
-    config::{MCP_PROTOCOL_VERSION, McpServerConfig, validate_server_name},
+    config::{
+        MCP_FALLBACK_PROTOCOL_VERSION, MCP_PROTOCOL_VERSION, McpServerConfig, McpTransportKind,
+        validate_server_name,
+    },
+    http_transport::{LegacySseTransport, StreamableHttpTransport},
     schema::{
-        MAX_TOOL_DESCRIPTION_BYTES, MAX_TOOL_WARNINGS, MAX_TOOLS_PER_SERVER, McpCallOutput,
-        McpServerInfo, McpToolList, McpToolSpec, check_tool_spec, extract_call_content,
-        json_type_name, normalize_input_schema, resolve_listing,
+        MAX_PROMPTS_PER_SERVER, MAX_RESOURCES_PER_SERVER, MAX_TOOL_DESCRIPTION_BYTES,
+        MAX_TOOL_WARNINGS, MAX_TOOLS_PER_SERVER, McpCallOutput, McpPrompt, McpPromptArgument,
+        McpPromptMessage, McpPromptResult, McpResource, McpResourceContent, McpRoot,
+        McpServerCapabilities, McpServerInfo, McpToolList, McpToolSpec, check_tool_spec,
+        extract_call_content, extract_content_item, json_type_name, normalize_input_schema,
+        resolve_listing,
     },
     transport::{read_json_frame, write_json_line},
 };
@@ -17,6 +26,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use builder_core::text::{ELLIPSIS, clip_marked, excerpt};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -25,30 +35,59 @@ use tokio::{
     io::{AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout},
 };
+use url::Url;
 
 /// Maximum interleaved notifications/requests before a response is required.
 const MAX_INTERLEAVED_MESSAGES: usize = 256;
-/// Maximum `tools/list` pages followed per server.
-const MAX_TOOL_LIST_PAGES: usize = 16;
-/// Graceful wait before force-killing on explicit shutdown.
+/// Maximum paginated pages followed per `*/list` call.
+const MAX_LIST_PAGES: usize = 16;
+/// Graceful wait before force-killing a stdio subprocess on explicit shutdown.
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
+/// Maximum inline resource text bytes returned from `resources/read`.
+const MAX_RESOURCE_TEXT_BYTES: usize = 64 * 1024;
 
-/// Live stdio JSON-RPC 2.0 client for a single MCP server process.
-pub struct McpClient {
-    server_name: String,
+struct StdioTransport {
     child: Child,
     #[cfg(unix)]
     group: crate::workspace::ProcessGroup,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+}
+
+enum ClientTransport {
+    Stdio(StdioTransport),
+    StreamableHttp(StreamableHttpTransport),
+    LegacySse(LegacySseTransport),
+}
+
+/// Live JSON-RPC 2.0 client for a single MCP server (stdio, Streamable HTTP, or legacy SSE).
+pub struct McpClient {
+    server_name: String,
+    transport: ClientTransport,
     next_id: u64,
     timeout: Duration,
     workspace_root: PathBuf,
+    roots: Vec<McpRoot>,
     server_info: Option<McpServerInfo>,
 }
 
+/// Build the client's MCP `roots/list` entry for `workspace_root`.
+pub fn workspace_roots(workspace_root: &Path) -> Vec<McpRoot> {
+    let canonical =
+        dunce::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let uri = Url::from_directory_path(&canonical)
+        .or_else(|()| Url::from_file_path(&canonical))
+        .map(String::from)
+        .unwrap_or_else(|()| format!("file://{}", canonical.display()));
+    let name = canonical
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned());
+    vec![McpRoot { uri, name }]
+}
+
 impl McpClient {
-    /// Spawn the configured MCP server subprocess and complete the
+    /// Connect to the configured MCP server (spawning a stdio subprocess or
+    /// opening a Streamable HTTP / legacy SSE transport) and complete the
     /// `initialize` -> `notifications/initialized` handshake.
     pub async fn connect(
         server_name: &str,
@@ -56,57 +95,25 @@ impl McpClient {
         workspace_root: &Path,
     ) -> Result<Self> {
         validate_server_name(server_name)?;
-        ensure!(
-            !config.command.trim().is_empty(),
-            "MCP server '{server_name}' has an empty command"
-        );
-
-        let mut command = tokio::process::Command::new(&config.command);
-        // Scrub host environment first so unrelated credentials never leak, then
-        // apply only the explicit per-server overrides from mcp.json.
-        env::apply_scrubbed_env(&mut command);
-        command.envs(&config.env);
-        command
-            .args(&config.args)
-            .current_dir(workspace_root)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        #[cfg(unix)]
-        command.process_group(0);
-
-        let mut child = command.spawn().with_context(|| {
-            format!(
-                "Failed to spawn MCP server '{}' (command '{}')",
-                server_name, config.command
-            )
-        })?;
-        #[cfg(unix)]
-        let group = crate::workspace::ProcessGroup::new(
-            child
-                .id()
-                .with_context(|| format!("Missing PID for MCP server '{server_name}'"))?,
-        );
-        let stdin = child
-            .stdin
-            .take()
-            .with_context(|| format!("Missing stdin for MCP server '{server_name}'"))?;
-        let stdout = child
-            .stdout
-            .take()
-            .with_context(|| format!("Missing stdout for MCP server '{server_name}'"))?;
+        let transport = match config.effective_transport() {
+            McpTransportKind::Stdio => {
+                ClientTransport::Stdio(spawn_stdio(server_name, config, workspace_root)?)
+            }
+            McpTransportKind::StreamableHttp => {
+                ClientTransport::StreamableHttp(StreamableHttpTransport::new(server_name, config)?)
+            }
+            McpTransportKind::Sse => {
+                ClientTransport::LegacySse(LegacySseTransport::connect(server_name, config).await?)
+            }
+        };
 
         let mut client = Self {
             server_name: server_name.to_owned(),
-            child,
-            #[cfg(unix)]
-            group,
-            stdin,
-            stdout: BufReader::new(stdout),
+            transport,
             next_id: 1,
             timeout: config.timeout(),
             workspace_root: workspace_root.to_path_buf(),
+            roots: workspace_roots(workspace_root),
             server_info: None,
         };
 
@@ -115,18 +122,61 @@ impl McpClient {
     }
 
     async fn handshake(&mut self) -> Result<()> {
-        let init_params = json!({
-            "protocolVersion": MCP_PROTOCOL_VERSION,
-            "capabilities": {},
-            "clientInfo": {
-                "name": "builder",
-                "version": env!("CARGO_PKG_VERSION"),
-            }
-        });
-        let result = self
-            .request("initialize", init_params)
+        let init_for = |protocol_version: &str| {
+            json!({
+                "protocolVersion": protocol_version,
+                "capabilities": {
+                    "roots": {
+                        "listChanged": false,
+                    }
+                },
+                "clientInfo": {
+                    "name": "builder",
+                    "version": env!("CARGO_PKG_VERSION"),
+                }
+            })
+        };
+
+        // Negotiate `2025-03-26` first, falling back gracefully to `2024-11-05`
+        // if an older server rejects the newer protocol version.
+        let result = match self
+            .request("initialize", init_for(MCP_PROTOCOL_VERSION))
             .await
-            .with_context(|| format!("MCP server '{}' failed initialize", self.server_name))?;
+        {
+            Ok(res) => res,
+            Err(primary_err) => {
+                if !self.is_alive() {
+                    return Err(primary_err).with_context(|| {
+                        format!("MCP server '{}' failed initialize", self.server_name)
+                    });
+                }
+                self.request("initialize", init_for(MCP_FALLBACK_PROTOCOL_VERSION))
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "MCP server '{}' failed initialize (2025-03-26 error: {}; 2024-11-05 fallback also failed)",
+                            self.server_name, primary_err
+                        )
+                    })?
+            }
+        };
+
+        let negotiated_version = result
+            .get("protocolVersion")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if let (ClientTransport::StreamableHttp(http), Some(version)) =
+            (&mut self.transport, negotiated_version.as_ref())
+        {
+            http.set_protocol_version(version.clone());
+        }
+
+        let caps = result.get("capabilities");
+        let capabilities = McpServerCapabilities {
+            tools: caps.and_then(|c| c.get("tools")).is_some(),
+            resources: caps.and_then(|c| c.get("resources")).is_some(),
+            prompts: caps.and_then(|c| c.get("prompts")).is_some(),
+        };
 
         let info = McpServerInfo {
             name: result
@@ -138,10 +188,8 @@ impl McpClient {
                 .pointer("/serverInfo/version")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
-            protocol_version: result
-                .get("protocolVersion")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
+            protocol_version: negotiated_version,
+            capabilities,
         };
         self.server_info = Some(info);
 
@@ -150,32 +198,68 @@ impl McpClient {
             "jsonrpc": "2.0",
             "method": "notifications/initialized",
         });
-        tokio::time::timeout(self.timeout, write_json_line(&mut self.stdin, &notif))
-            .await
-            .with_context(|| {
-                format!(
-                    "MCP server '{}' timed out sending notifications/initialized",
-                    self.server_name
-                )
-            })??;
+        self.send_notification(&notif).await.with_context(|| {
+            format!(
+                "MCP server '{}' failed sending notifications/initialized",
+                self.server_name
+            )
+        })?;
         Ok(())
     }
 
-    /// Child process OS identifier, if still known.
-    pub fn pid(&self) -> Option<u32> {
-        self.child.id()
+    async fn send_notification(&mut self, notif: &Value) -> Result<()> {
+        match &mut self.transport {
+            ClientTransport::Stdio(stdio) => {
+                tokio::time::timeout(self.timeout, write_json_line(&mut stdio.stdin, notif))
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "MCP server '{}' timed out sending notification",
+                            self.server_name
+                        )
+                    })??;
+                Ok(())
+            }
+            ClientTransport::StreamableHttp(http) => http.notify(notif).await,
+            ClientTransport::LegacySse(sse) => sse.notify(notif).await,
+        }
     }
 
-    /// Returns true if the child server process has not exited yet.
+    /// Child process OS identifier for stdio servers, or `None` for remote servers.
+    pub fn pid(&self) -> Option<u32> {
+        match &self.transport {
+            ClientTransport::Stdio(stdio) => stdio.child.id(),
+            ClientTransport::StreamableHttp(_) | ClientTransport::LegacySse(_) => None,
+        }
+    }
+
+    /// Active Streamable HTTP session ID (`Mcp-Session-Id`), if assigned by the server.
+    pub fn session_id(&self) -> Option<&str> {
+        match &self.transport {
+            ClientTransport::StreamableHttp(http) => http.session_id(),
+            ClientTransport::Stdio(_) | ClientTransport::LegacySse(_) => None,
+        }
+    }
+
+    /// Workspace roots advertised to the server when it calls `roots/list`.
+    pub fn roots(&self) -> &[McpRoot] {
+        &self.roots
+    }
+
+    /// Returns true if the transport is still alive and usable.
     pub fn is_alive(&mut self) -> bool {
-        match self.child.try_wait() {
-            Ok(None) => true,
-            Ok(Some(_)) => {
-                #[cfg(unix)]
-                self.group.release();
-                false
-            }
-            Err(_) => false,
+        match &mut self.transport {
+            ClientTransport::Stdio(stdio) => match stdio.child.try_wait() {
+                Ok(None) => true,
+                Ok(Some(_)) => {
+                    #[cfg(unix)]
+                    stdio.group.release();
+                    false
+                }
+                Err(_) => false,
+            },
+            ClientTransport::StreamableHttp(http) => !http.session_ended(),
+            ClientTransport::LegacySse(sse) => sse.is_alive(),
         }
     }
 
@@ -185,19 +269,12 @@ impl McpClient {
     }
 
     /// List tools exposed by this server (following optional `nextCursor` pagination).
-    ///
-    /// A tool is dropped, with a warning, when its provider-facing function name
-    /// (`mcp__<server>__<tool>`) is not `^[A-Za-z0-9_-]{1,64}$`, repeats another
-    /// tool's name, or carries an `inputSchema` over `MAX_TOOL_SCHEMA_BYTES`
-    /// or beyond the server's `MAX_SERVER_SCHEMA_BYTES` budget. Which of
-    /// several same-named tools survives, and which tools fit the budget, does
-    /// not depend on the order the server listed them.
     pub async fn list_tools(&mut self) -> Result<McpToolList> {
         let mut specs: Vec<McpToolSpec> = Vec::new();
         let mut warnings: Vec<String> = Vec::new();
         let mut cursor: Option<String> = None;
 
-        for _ in 0..MAX_TOOL_LIST_PAGES {
+        for _ in 0..MAX_LIST_PAGES {
             let params = match &cursor {
                 Some(c) => json!({ "cursor": c }),
                 None => json!({}),
@@ -276,6 +353,274 @@ impl McpClient {
         })
     }
 
+    /// List resources exposed by this server via `resources/list` (with pagination).
+    pub async fn list_resources(&mut self) -> Result<Vec<McpResource>> {
+        let mut resources = Vec::new();
+        let mut cursor: Option<String> = None;
+
+        for _ in 0..MAX_LIST_PAGES {
+            let params = match &cursor {
+                Some(c) => json!({ "cursor": c }),
+                None => json!({}),
+            };
+            let result = self.request("resources/list", params).await?;
+            let items = result
+                .get("resources")
+                .and_then(Value::as_array)
+                .with_context(|| {
+                    format!(
+                        "MCP server '{}' returned invalid resources/list result (missing 'resources' array)",
+                        self.server_name
+                    )
+                })?;
+
+            for item in items {
+                if resources.len() >= MAX_RESOURCES_PER_SERVER {
+                    break;
+                }
+                let Some(uri) = item.get("uri").and_then(Value::as_str) else {
+                    continue;
+                };
+                if uri.trim().is_empty() {
+                    continue;
+                }
+                let name = item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(uri)
+                    .to_owned();
+                let description = item
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|raw| {
+                        clip_marked(
+                            &redact::redact_secrets(raw),
+                            MAX_TOOL_DESCRIPTION_BYTES,
+                            ELLIPSIS,
+                        )
+                        .into_owned()
+                    });
+                let mime_type = item
+                    .get("mimeType")
+                    .or_else(|| item.get("mime_type"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                resources.push(McpResource {
+                    server: self.server_name.clone(),
+                    uri: uri.to_owned(),
+                    name,
+                    description,
+                    mime_type,
+                });
+            }
+
+            cursor = result
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .filter(|c| !c.is_empty())
+                .map(str::to_owned);
+            if cursor.is_none() || resources.len() >= MAX_RESOURCES_PER_SERVER {
+                break;
+            }
+        }
+
+        resources.sort_by(|a, b| a.uri.cmp(&b.uri).then_with(|| a.name.cmp(&b.name)));
+        Ok(resources)
+    }
+
+    /// Read one resource URI via `resources/read`, applying secret redaction and bounding.
+    pub async fn read_resource(&mut self, uri: &str) -> Result<Vec<McpResourceContent>> {
+        ensure!(!uri.trim().is_empty(), "MCP resource URI cannot be empty");
+        let result = self
+            .request("resources/read", json!({ "uri": uri }))
+            .await?;
+        let contents = result
+            .get("contents")
+            .and_then(Value::as_array)
+            .with_context(|| {
+                format!(
+                    "MCP server '{}' returned invalid resources/read result (missing 'contents' array)",
+                    self.server_name
+                )
+            })?;
+
+        let mut out = Vec::with_capacity(contents.len());
+        for item in contents {
+            let item_uri = item
+                .get("uri")
+                .and_then(Value::as_str)
+                .unwrap_or(uri)
+                .to_owned();
+            let mime_type = item
+                .get("mimeType")
+                .or_else(|| item.get("mime_type"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let text = item.get("text").and_then(Value::as_str).map(|raw| {
+                let redacted = redact::redact_secrets(raw);
+                excerpt(
+                    &redacted,
+                    MAX_RESOURCE_TEXT_BYTES,
+                    "\n[... resource truncated ...]\n",
+                )
+                .into_owned()
+            });
+            let blob_bytes = item.get("blob").and_then(Value::as_str).map(str::len);
+            out.push(McpResourceContent {
+                uri: item_uri,
+                mime_type,
+                text,
+                blob_bytes,
+            });
+        }
+        Ok(out)
+    }
+
+    /// List prompts exposed by this server via `prompts/list` (with pagination).
+    pub async fn list_prompts(&mut self) -> Result<Vec<McpPrompt>> {
+        let mut prompts = Vec::new();
+        let mut cursor: Option<String> = None;
+
+        for _ in 0..MAX_LIST_PAGES {
+            let params = match &cursor {
+                Some(c) => json!({ "cursor": c }),
+                None => json!({}),
+            };
+            let result = self.request("prompts/list", params).await?;
+            let items = result
+                .get("prompts")
+                .and_then(Value::as_array)
+                .with_context(|| {
+                    format!(
+                        "MCP server '{}' returned invalid prompts/list result (missing 'prompts' array)",
+                        self.server_name
+                    )
+                })?;
+
+            for item in items {
+                if prompts.len() >= MAX_PROMPTS_PER_SERVER {
+                    break;
+                }
+                let Some(name) = item.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                if name.trim().is_empty() {
+                    continue;
+                }
+                let description = item
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|raw| {
+                        clip_marked(
+                            &redact::redact_secrets(raw),
+                            MAX_TOOL_DESCRIPTION_BYTES,
+                            ELLIPSIS,
+                        )
+                        .into_owned()
+                    });
+                let arguments = item
+                    .get("arguments")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|arg| {
+                                let arg_name = arg.get("name").and_then(Value::as_str)?;
+                                Some(McpPromptArgument {
+                                    name: arg_name.to_owned(),
+                                    description: arg
+                                        .get("description")
+                                        .and_then(Value::as_str)
+                                        .map(|d| redact::redact_secrets(d).into_owned()),
+                                    required: arg
+                                        .get("required")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false),
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                prompts.push(McpPrompt {
+                    server: self.server_name.clone(),
+                    name: name.to_owned(),
+                    description,
+                    arguments,
+                });
+            }
+
+            cursor = result
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .filter(|c| !c.is_empty())
+                .map(str::to_owned);
+            if cursor.is_none() || prompts.len() >= MAX_PROMPTS_PER_SERVER {
+                break;
+            }
+        }
+
+        prompts.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(prompts)
+    }
+
+    /// Resolve a prompt via `prompts/get`, redacting secrets in returned messages.
+    pub async fn get_prompt(
+        &mut self,
+        name: &str,
+        arguments: BTreeMap<String, String>,
+    ) -> Result<McpPromptResult> {
+        ensure!(!name.trim().is_empty(), "MCP prompt name cannot be empty");
+        let params = if arguments.is_empty() {
+            json!({ "name": name })
+        } else {
+            json!({ "name": name, "arguments": arguments })
+        };
+        let result = self.request("prompts/get", params).await?;
+        let description = result
+            .get("description")
+            .and_then(Value::as_str)
+            .map(|d| redact::redact_secrets(d).into_owned());
+        let raw_messages = result
+            .get("messages")
+            .and_then(Value::as_array)
+            .with_context(|| {
+                format!(
+                    "MCP server '{}' returned invalid prompts/get result (missing 'messages' array)",
+                    self.server_name
+                )
+            })?;
+        let mut messages = Vec::with_capacity(raw_messages.len());
+        for msg in raw_messages {
+            let role = msg
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or("user")
+                .to_owned();
+            let raw_content = match msg.get("content") {
+                Some(Value::String(s)) => s.clone(),
+                Some(Value::Object(_)) => {
+                    extract_content_item(msg.get("content").unwrap()).unwrap_or_default()
+                }
+                Some(Value::Array(items)) => items
+                    .iter()
+                    .filter_map(extract_content_item)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                _ => String::new(),
+            };
+            messages.push(McpPromptMessage {
+                role,
+                content: redact::redact_secrets(&raw_content).into_owned(),
+            });
+        }
+        Ok(McpPromptResult {
+            description,
+            messages,
+        })
+    }
+
     /// Invoke a tool on this server with JSON arguments, applying secret
     /// redaction and spill-to-disk output bounding.
     pub async fn call_tool(&mut self, tool_name: &str, arguments: Value) -> Result<McpCallOutput> {
@@ -285,8 +630,8 @@ impl McpClient {
     }
 
     /// Invoke a tool and also report whether the request was already dispatched
-    /// to the server's stdin (`true`) or failed before delivery on a dead pipe
-    /// (`false`, safe to respawn and send once).
+    /// to the server (`true`) or was never taken by it (`false`, safe to
+    /// reconnect and send once): the pipe was dead, or the session had ended.
     pub(super) async fn call_tool_tracked(
         &mut self,
         tool_name: &str,
@@ -326,8 +671,6 @@ impl McpClient {
             .unwrap_or(false);
         // Redacted once, here; every bounding path below works on this text.
         let redacted = redact::redact_secrets(&extract_call_content(&result)).into_owned();
-        // Oversized output spills to `.builder/tool-outputs/`; if the spill cannot
-        // be written the model still gets a bounded inline head and tail.
         let prefix = format!("mcp-{}-{}", self.server_name, tool_name);
         let (bounded_text, spilled_path) = match maybe_spill(
             &self.workspace_root,
@@ -363,9 +706,28 @@ impl McpClient {
             .map_err(|(err, _)| err)
     }
 
-    /// Send a JSON-RPC 2.0 request, returning `Err((error, dispatched))` where
-    /// `dispatched` is `false` only when the connection was already closed
-    /// before the request could be written (`BrokenPipe` on stdin).
+    /// Build a JSON-RPC 2.0 reply to a server-initiated request (`ping` and `roots/list`).
+    fn build_server_request_reply(roots: &[McpRoot], req_method: &str, req_id: &Value) -> Value {
+        match req_method {
+            "ping" => json!({"jsonrpc": "2.0", "id": req_id, "result": {}}),
+            "roots/list" => json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "roots": roots,
+                }
+            }),
+            _ => json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32601,
+                    "message": "Client does not handle server-initiated request"
+                }
+            }),
+        }
+    }
+
     async fn request_tracked(
         &mut self,
         method: &str,
@@ -380,103 +742,173 @@ impl McpClient {
             "params": params,
         });
 
-        let server_name = self.server_name.clone();
-        let timeout = self.timeout;
-        let work = async {
-            if let Err(err) = write_json_line(&mut self.stdin, &payload).await {
-                let is_broken_pipe = err
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe);
-                return Err((err, !is_broken_pipe));
-            }
-            for _ in 0..MAX_INTERLEAVED_MESSAGES {
-                let message = read_json_frame(&mut self.stdout)
-                    .await
-                    .map_err(|err| (err, true))?;
-                if message.get("method").is_none() && message.get("id") == Some(&json!(id)) {
-                    if let Some(error) = message.get("error").filter(|v| !v.is_null()) {
-                        let code = error.get("code").and_then(Value::as_i64).unwrap_or(-32000);
-                        let msg = error
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("unknown MCP error");
-                        let safe_msg = redact::redact_secrets(msg);
-                        return Err((
-                            anyhow!(
-                                "MCP server '{server_name}' error on '{method}' (code {code}): {safe_msg}"
-                            ),
-                            true,
-                        ));
+        let roots = self.roots.clone();
+        match &mut self.transport {
+            ClientTransport::Stdio(stdio) => {
+                let server_name = self.server_name.clone();
+                let timeout = self.timeout;
+                let work = async {
+                    if let Err(err) = write_json_line(&mut stdio.stdin, &payload).await {
+                        let is_broken_pipe = err
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe);
+                        return Err((err, !is_broken_pipe));
                     }
-                    return Ok(message.get("result").cloned().unwrap_or(Value::Null));
-                }
-
-                // Respond politely to server-initiated requests (e.g. ping) so
-                // servers do not stall waiting for our reply.
-                if let Some(req_method) = message.get("method").and_then(Value::as_str)
-                    && let Some(req_id) = message.get("id")
-                {
-                    let reply = if req_method == "ping" {
-                        json!({"jsonrpc": "2.0", "id": req_id, "result": {}})
-                    } else {
-                        json!({
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "error": {
-                                "code": -32601,
-                                "message": "Client does not handle server-initiated requests"
+                    for _ in 0..MAX_INTERLEAVED_MESSAGES {
+                        let message = read_json_frame(&mut stdio.stdout)
+                            .await
+                            .map_err(|err| (err, true))?;
+                        if message.get("method").is_none() && message.get("id") == Some(&json!(id))
+                        {
+                            if let Some(error) = message.get("error").filter(|v| !v.is_null()) {
+                                let code =
+                                    error.get("code").and_then(Value::as_i64).unwrap_or(-32000);
+                                let msg = error
+                                    .get("message")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("unknown MCP error");
+                                let safe_msg = redact::redact_secrets(msg);
+                                return Err((
+                                    anyhow!(
+                                        "MCP server '{server_name}' error on '{method}' (code {code}): {safe_msg}"
+                                    ),
+                                    true,
+                                ));
                             }
-                        })
-                    };
-                    write_json_line(&mut self.stdin, &reply)
-                        .await
-                        .map_err(|err| (err, true))?;
+                            return Ok(message.get("result").cloned().unwrap_or(Value::Null));
+                        }
+
+                        if let Some(req_method) = message.get("method").and_then(Value::as_str)
+                            && let Some(req_id) = message.get("id")
+                        {
+                            let reply =
+                                Self::build_server_request_reply(&roots, req_method, req_id);
+                            write_json_line(&mut stdio.stdin, &reply)
+                                .await
+                                .map_err(|err| (err, true))?;
+                        }
+                    }
+                    Err((
+                        anyhow!(
+                            "MCP server '{server_name}' exceeded {MAX_INTERLEAVED_MESSAGES} messages without replying to '{method}'"
+                        ),
+                        true,
+                    ))
+                };
+
+                match tokio::time::timeout(timeout, work).await {
+                    Ok(result) => result,
+                    Err(_) => Err((
+                        anyhow!(
+                            "MCP server '{}' timed out after {}s on '{}'",
+                            self.server_name,
+                            timeout.as_secs(),
+                            method
+                        ),
+                        true,
+                    )),
                 }
             }
-            Err((
-                anyhow!(
-                    "MCP server '{server_name}' exceeded {MAX_INTERLEAVED_MESSAGES} messages without replying to '{method}'"
-                ),
-                true,
-            ))
-        };
-
-        match tokio::time::timeout(timeout, work).await {
-            Ok(result) => result,
-            Err(_) => Err((
-                anyhow!(
-                    "MCP server '{}' timed out after {}s on '{}'",
-                    self.server_name,
-                    timeout.as_secs(),
-                    method
-                ),
-                true,
-            )),
-        }
-    }
-
-    /// Gracefully close stdin and wait briefly before forcing process-group teardown.
-    pub async fn shutdown(mut self) {
-        let _ = self.stdin.shutdown().await;
-        drop(self.stdin);
-        let reaped = matches!(
-            tokio::time::timeout(SHUTDOWN_GRACE, self.child.wait()).await,
-            Ok(Ok(_))
-        );
-        if reaped {
-            #[cfg(unix)]
-            self.group.release();
-        } else {
-            let _ = self.child.start_kill();
-            #[cfg(unix)]
-            self.group.kill_now();
-            if matches!(
-                tokio::time::timeout(SHUTDOWN_GRACE, self.child.wait()).await,
-                Ok(Ok(_))
-            ) {
-                #[cfg(unix)]
-                self.group.release();
+            ClientTransport::StreamableHttp(http) => {
+                let result = http
+                    .request(id, method, &payload, |req_method, req_id| {
+                        Self::build_server_request_reply(&roots, req_method, req_id)
+                    })
+                    .await;
+                result.map_err(|err| (err, !http.session_ended()))
             }
+            ClientTransport::LegacySse(sse) => sse
+                .request(id, method, &payload, |req_method, req_id| {
+                    Self::build_server_request_reply(&roots, req_method, req_id)
+                })
+                .await
+                .map_err(|err| (err, true)),
         }
     }
+
+    /// Gracefully shut down the underlying transport (closing stdin & reaping
+    /// process groups for stdio, sending DELETE for Streamable HTTP sessions,
+    /// or aborting the SSE stream reader).
+    pub async fn shutdown(self) {
+        match self.transport {
+            ClientTransport::Stdio(mut stdio) => {
+                let _ = stdio.stdin.shutdown().await;
+                drop(stdio.stdin);
+                let reaped = matches!(
+                    tokio::time::timeout(SHUTDOWN_GRACE, stdio.child.wait()).await,
+                    Ok(Ok(_))
+                );
+                if reaped {
+                    #[cfg(unix)]
+                    stdio.group.release();
+                } else {
+                    let _ = stdio.child.start_kill();
+                    #[cfg(unix)]
+                    stdio.group.kill_now();
+                    if matches!(
+                        tokio::time::timeout(SHUTDOWN_GRACE, stdio.child.wait()).await,
+                        Ok(Ok(_))
+                    ) {
+                        #[cfg(unix)]
+                        stdio.group.release();
+                    }
+                }
+            }
+            ClientTransport::StreamableHttp(http) => http.shutdown().await,
+            ClientTransport::LegacySse(sse) => sse.shutdown().await,
+        }
+    }
+}
+
+fn spawn_stdio(
+    server_name: &str,
+    config: &McpServerConfig,
+    workspace_root: &Path,
+) -> Result<StdioTransport> {
+    ensure!(
+        !config.command.trim().is_empty(),
+        "MCP server '{server_name}' has an empty command"
+    );
+
+    let mut command = tokio::process::Command::new(&config.command);
+    env::apply_scrubbed_env(&mut command);
+    command.envs(&config.env);
+    command
+        .args(&config.args)
+        .current_dir(workspace_root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
+
+    let mut child = command.spawn().with_context(|| {
+        format!(
+            "Failed to spawn MCP server '{}' (command '{}')",
+            server_name, config.command
+        )
+    })?;
+    #[cfg(unix)]
+    let group = crate::workspace::ProcessGroup::new(
+        child
+            .id()
+            .with_context(|| format!("Missing PID for MCP server '{server_name}'"))?,
+    );
+    let stdin = child
+        .stdin
+        .take()
+        .with_context(|| format!("Missing stdin for MCP server '{server_name}'"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .with_context(|| format!("Missing stdout for MCP server '{server_name}'"))?;
+
+    Ok(StdioTransport {
+        child,
+        #[cfg(unix)]
+        group,
+        stdin,
+        stdout: BufReader::new(stdout),
+    })
 }
