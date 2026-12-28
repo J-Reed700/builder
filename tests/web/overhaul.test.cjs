@@ -148,6 +148,55 @@ describe('SSE live streaming and polling fallback', () => {
     expect(count('/api/status')).toBe(polls);
   });
 
+  test('an answer older than a pushed update does not replace it', async () => {
+    const live = stream(), late = deferred();
+    let hold = false;
+    app = await boot({
+      overrides: [{ match: c => c.path === '/api/events', handle: call => live.open(call) }],
+    });
+    app.override(c => hold && c.path === '/api/status', () => late.promise);
+    app.override(c => c.path === '/api/approval', () => response({ accepted: true }));
+    await app.login();
+    await app.open();
+    const run = { session: 'one', run_id: 'r1', notices: [], transcript_version: 3, approval: null, error: null };
+    const push = async state => { live.push(`event: status\ndata: ${JSON.stringify({ ...app.state, states: [state] })}\n\n`); await app.flush(); };
+    await push({ ...run, phase: 'awaiting_approval', approval: { id: 'a1', tool: 'write_file', description: 'Write result.txt', arguments: '{}' } });
+    hold = true;
+    await app.click('deny');
+    expect(app.posts('/api/approval')).toHaveLength(1);
+    await push({ ...run, phase: 'failed', error: 'Blocked' });
+    expect(app.get('phase').textContent).toBe('Stopped · inspect history');
+    late.resolve(response({ ...app.state, states: [{ ...run, phase: 'running' }] }));
+    await app.flush();
+    expect(app.get('phase').textContent).toBe('Stopped · inspect history');
+    expect(app.get('deny').disabled).toBe(false);
+  });
+
+  test('messages that load late do not replace newer ones', async () => {
+    const live = stream(), late = deferred();
+    let hold = false;
+    app = await boot({
+      overrides: [{ match: c => c.path === '/api/events', handle: call => live.open(call) }],
+    });
+    const url = '/api/sessions/one/messages';
+    app.override(c => hold && c.path === url, () => { hold = false; return late.promise; });
+    await app.login();
+    await app.open();
+    const before = [...app.messages.get('one')];
+    app.state.states = [{ session: 'one', run_id: 'r1', phase: 'running', notices: [], transcript_version: 3 }];
+    hold = true;
+    document.dispatchEvent(new Event('visibilitychange'));
+    await app.flush();
+    app.messages.get('one').push(entry(3, 'assistant', 'The final answer'));
+    app.state.states = [{ ...app.state.states[0], phase: 'complete', transcript_version: 4 }];
+    live.push(`event: status\ndata: ${JSON.stringify(app.state)}\n\n`);
+    await app.flush();
+    expect(app.get('messages').textContent).toContain('The final answer');
+    late.resolve(response({ entries: before, next_before: null }));
+    await app.flush();
+    expect(app.get('messages').textContent).toContain('The final answer');
+  });
+
   test('SSE reader abort during disconnect exits quietly without errors', async () => {
     const stuck = deferred();
     app = await boot({

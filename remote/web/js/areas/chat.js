@@ -124,7 +124,7 @@ export async function run(action, options = {}) {
     if (queuedSend) queued.delete(key);
     error(e.message + ' · Check this chat before sending again.');
     // A lost acknowledgement is recovered only by its exact request ID. Never replay a write.
-    try { const result = await api('status'); app.states = result.states; if (app.states.find(s => s.run_id === request_id)) { await sessions(); await refresh(); } } catch { /* The original error remains visible. */ }
+    try { const { states } = await api('status'); if (states.find(s => s.run_id === request_id)) { await sessions(); await refresh(); } } catch { /* The original error remains visible. */ }
   } finally { if (version === app.connection) { posting.delete(key); controls(); } }
 }
 

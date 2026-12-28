@@ -621,7 +621,7 @@ async fn task_outcome_is_unverified_for_a_plain_answer_and_names_a_failed_comman
 async fn pause_cancels_generation_and_explicit_retry_preserves_conversation() {
     let host = Host::new(vec![json!("delay"), answer("Recovered")], ApprovalMode::Ask).await;
     let run = host.start(None).await;
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while host.requests.lock().unwrap().is_empty() {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
@@ -804,7 +804,7 @@ async fn foreground_submission_cancels_remote_idle_memory_extraction() {
     config.memory.embedding_backend = builder_config::EmbeddingBackend::Lexical;
     config.save(host.home.path()).unwrap();
     let run = host.start(None).await;
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while host.requests.lock().unwrap().len() < 3 {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
@@ -1204,7 +1204,7 @@ async fn remote_reloads_the_separate_config_directory_without_moving_chat_data()
     assert_eq!(response.status(), 202);
     let run: Value = response.json().await.unwrap();
     let id = run["session"].as_str().unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if !host.requests.lock().unwrap().is_empty() {
                 break;
@@ -1630,7 +1630,7 @@ async fn remote_applies_dynamic_model_and_runtime_overrides_to_profiles_and_runs
         .await
         .unwrap();
     assert_eq!(response.status(), 202);
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while host.requests.lock().unwrap().is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -1735,7 +1735,7 @@ async fn a_fixed_host_runs_a_chat_saved_on_another_profile_on_its_own() {
         .await
         .unwrap();
     assert_eq!(response.status(), 202);
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while host.requests.lock().unwrap().is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

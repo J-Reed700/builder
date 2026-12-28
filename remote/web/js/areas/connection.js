@@ -20,6 +20,8 @@ let sseAbort = null, sseActive = false, sseRetryTimer = null, sseWatchdog = null
 // a dead connection that no error will ever report.
 const SSE_SILENCE_MS = 40000, SSE_RETRY_MS = 3000, SSE_RETRY_MAX_MS = 60000;
 let sseWorked = false, sseRetryDelay = SSE_RETRY_MS;
+// How many statuses the host has pushed. See `refresh`.
+let pushes = 0;
 // A pushed status is not pushed again, so one that could not be shown (its
 // history request failed) is asked for until it is.
 const CATCH_UP_MS = 2000, CATCH_UP_MAX_MS = 30000;
@@ -126,7 +128,10 @@ export async function refresh() {
   if (polling || !app.token || $('app').hidden) return;
   polling = true;
   try {
-    const result = await api('status');
+    const before = pushes, result = await api('status');
+    // A status pushed since the request can be newer than its answer, and is not
+    // pushed again. Any later change is.
+    if (pushes !== before) return;
     await applyStatus(result);
     shown();
   } catch (e) {
@@ -178,7 +183,11 @@ async function startEvents() {
         buffer = buffer.slice(boundary + 2);
         const dataLines = frame.split('\n').filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart());
         if (!dataLines.length) continue;
-        try { await applyStatus(JSON.parse(dataLines.join('\n'))); shown(); } catch { catchUp(); }
+        try {
+          const pushed = JSON.parse(dataLines.join('\n'));
+          pushes++;
+          await applyStatus(pushed); shown();
+        } catch { catchUp(); }
       }
     }
   } catch { /* Stream closed or aborted; fallback below handles reconnection. */ }
