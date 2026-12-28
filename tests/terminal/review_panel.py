@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Ctrl+C in a `/review --models` panel ends the panel, not just one reviewer,
-and a reviewer runs no command while the session is in plan mode.
+a reviewer runs no command while the session is in plan mode, and it is neither
+offered subagents nor told to use them.
 
 Run after cargo build: python3 tests/terminal/review_panel.py [path/to/builder]
 """
@@ -67,6 +68,14 @@ class Endpoint(http.server.BaseHTTPRequestHandler):
         self.wfile.write(f"data: {json.dumps(value)}\n\n".encode())
 
 
+def offers_subagents(request):
+    """Whether the request has the `subagent` tool, and whether its system
+    messages speak of one."""
+    system = " ".join(m.get("content") or "" for m in request["messages"] if m["role"] == "system")
+    return ("subagent" in [tool["function"]["name"] for tool in request["tools"]],
+            "subagent" in system.lower())
+
+
 def git(root, *arguments):
     subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
                     "-C", str(root), *arguments], check=True, capture_output=True)
@@ -117,6 +126,13 @@ max_output_tokens = 1024
             context = Endpoint.requests[-1]["messages"]
             assert any("Nothing wrong here." in (m.get("content") or "") for m in context), \
                 "The comparison is not part of the conversation"
+            # The session itself may delegate; a reviewer, a child session, cannot.
+            assert offers_subagents(Endpoint.requests[-1]) == (True, True)
+            reviewers = [request for request in Endpoint.requests[:-1] if request.get("tools")]
+            assert {request["model"] for request in reviewers} == {"first", "second"}
+            for request in reviewers:
+                assert offers_subagents(request) == (False, False), \
+                    f"Reviewer {request['model']} (tool offered, prompt mentions it): {offers_subagents(request)}"
 
             # Stopped before anyone finished: nothing to compare or to add.
             mark = len(terminal.output)
@@ -140,7 +156,7 @@ max_output_tokens = 1024
             mark = len(terminal.output)
             terminal.send("/exit\r")
             terminal.expect("Saved. Continue with", mark)
-            print("PASS: Ctrl+C ends the whole review panel, finished reviews are compared and kept in the conversation, and plan mode holds for reviewers")
+            print("PASS: Ctrl+C ends the whole review panel, finished reviews are compared and kept in the conversation, plan mode holds for reviewers, and reviewers have no subagents")
         finally:
             terminal.close()
             Endpoint.release.set()

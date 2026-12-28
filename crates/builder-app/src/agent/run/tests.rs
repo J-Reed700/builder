@@ -1,11 +1,24 @@
 mod definition_tests {
     use super::super::setup::build_static_tool_definitions;
+    use crate::agent::{
+        Agent, AgentEvent, Approval, ApprovalMode, RunOptions, SYSTEM, SYSTEM_WITHOUT_SUBAGENTS,
+    };
+    use anyhow::Result;
     use builder_config::Profile;
+    use builder_core::domain::{
+        protocol::{Message, Role},
+        session::{JournalRepository, SessionRepository},
+    };
+    use builder_provider::{Event, Provider};
+    use builder_store::Store;
+    use builder_tools::Workspace;
+    use serde_json::Value;
+    use std::sync::{Arc, Mutex};
 
     #[test]
     fn a_read_only_run_is_not_offered_the_tools_that_write_memory() {
         let offered = |read_only| {
-            build_static_tool_definitions(&Profile::default(), true, read_only)
+            build_static_tool_definitions(&Profile::default(), true, read_only, true)
                 .iter()
                 .filter_map(|tool| tool["function"]["name"].as_str())
                 .filter(|name| name.starts_with("memory_"))
@@ -22,6 +35,107 @@ mod definition_tests {
                 "memory_forget"
             ]
         );
+    }
+
+    #[test]
+    fn subagent_tool_is_omitted_when_subagents_are_disallowed() {
+        let mut profile = Profile::default();
+        profile.pipeline.subagents = true;
+        let has_subagent = |allow_subagents| {
+            build_static_tool_definitions(&profile, false, false, allow_subagents)
+                .iter()
+                .filter_map(|tool| tool["function"]["name"].as_str())
+                .any(|name| name == builder_tools::SUBAGENT_TOOL)
+        };
+        assert!(has_subagent(true));
+        assert!(!has_subagent(false));
+    }
+
+    struct CaptureRequest {
+        tools: Arc<Mutex<Vec<String>>>,
+        system_messages: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Provider for CaptureRequest {
+        async fn complete(
+            &self,
+            messages: &[Message],
+            tools: &[Value],
+            _: &mut dyn FnMut(Event),
+        ) -> Result<Message> {
+            *self.tools.lock().unwrap() = tools
+                .iter()
+                .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_owned))
+                .collect();
+            *self.system_messages.lock().unwrap() = messages
+                .iter()
+                .filter(|m| m.role == Role::System)
+                .filter_map(|m| m.content.clone())
+                .collect();
+            Ok(Message::text(Role::Assistant, "done"))
+        }
+    }
+
+    #[tokio::test]
+    async fn subagent_session_never_offers_subagent_tool_or_delegation_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let mut store = Store::open(home.path()).unwrap();
+        let parent = store
+            .create("parent", "local", dir.path(), "system")
+            .unwrap();
+        let child = store
+            .create_subagent(&parent, "review_1", "Review panel (1/3)", "system")
+            .unwrap();
+
+        // The same profile in both sessions: only the kind of session differs.
+        for (session, delegates) in [(parent, true), (child, false)] {
+            store
+                .append(&session, &Message::text(Role::User, "Review this diff"))
+                .unwrap();
+            let mut profile = Profile::default();
+            profile.pipeline.subagents = true;
+            let tools = Arc::new(Mutex::new(Vec::new()));
+            let system_messages = Arc::new(Mutex::new(Vec::new()));
+            let mut agent = Agent::new(
+                CaptureRequest {
+                    tools: Arc::clone(&tools),
+                    system_messages: Arc::clone(&system_messages),
+                },
+                profile,
+                Workspace::unenforced(dir.path()).unwrap(),
+                session,
+                ApprovalMode::Trust,
+                None,
+            );
+            let mut emit = |_: AgentEvent| {};
+            let mut approve = |_: &Approval<'_>| true;
+            agent
+                .run_with_options(&mut store, &mut emit, &mut approve, RunOptions::default())
+                .await
+                .unwrap();
+
+            let tools = tools.lock().unwrap();
+            assert!(tools.iter().any(|name| name == "read_file"), "{tools:?}");
+            assert_eq!(
+                tools
+                    .iter()
+                    .any(|name| name == builder_tools::SUBAGENT_TOOL),
+                delegates,
+                "{tools:?}"
+            );
+            let system = system_messages.lock().unwrap().join("\n");
+            assert!(system.contains("Tool batches:"), "{system}");
+            assert_eq!(system.contains("Subagent capacity:"), delegates, "{system}");
+        }
+    }
+
+    #[test]
+    fn a_session_without_subagents_is_not_told_to_delegate() {
+        assert!(SYSTEM.contains("Delegate broad or multi-file investigations to subagents"));
+        let without = SYSTEM_WITHOUT_SUBAGENTS.to_lowercase();
+        assert!(!without.contains("subagent") && !without.contains("delegat"));
+        assert!(without.contains("batch independent ones. use multi_edit"));
     }
 }
 
@@ -201,6 +315,7 @@ mod future_size_tests {
                     mode: Mode::default(),
                     subagents: None,
                 },
+                allow_subagents: true,
                 include_phase_handoff: false,
                 setup: RunSetup {
                     runtime: builder_config::SessionRuntimeConfig::from_profile(&agent.profile),

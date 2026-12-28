@@ -78,7 +78,7 @@ If you pause the review with Ctrl+C, or it stops before an accepted report, Buil
 While a review runs:
 
 - **File writes are refused** in every approval mode, `--auto` and trusted included. That covers `write_file`, `edit_file`, `delete_file`, patches and write-capable subagents. A review reports what should change; it changes nothing. Shell commands still go through your normal approvals, since reviews need `git` and `rg`. In plan mode they are refused too, for every reviewer.
-- **Subagents run inside the turn.** A subagent cannot be sent to the background, where it could outlive the checkout the review removes.
+- **Subagents run inside the turn.** In a review on the active session model, a subagent cannot be sent to the background, where it could outlive the checkout the review removes. A reviewer in a session of its own has no subagents: it reads the change itself.
 - **Background upkeep pauses.** Memory and code-index upkeep don't run in the review's checkout, and start again in yours when the review ends. Memory is set aside, so nothing learned in a disposable checkout is saved as project memory.
 - **Model selection.** Plain `/review` runs your configured `review_panel` (sequentially, switching `llama-gate` models automatically) or your `routing.reviewer` in a fresh isolated session. Pass `--current` when you explicitly want an in-place review on the active session model.
 

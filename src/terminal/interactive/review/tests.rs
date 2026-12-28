@@ -1,6 +1,9 @@
 use super::{
     ReviewInvocation, lesson,
-    panel::{GatePreparation, Parent, prepare_reviewer_gate, record_panel, reviewer_approval},
+    panel::{
+        GatePreparation, Parent, prepare_reviewer_gate, record_panel, reviewer_approval,
+        reviewer_profile,
+    },
     parse_invocation,
     select::{parse_member_specs, resolve_default_members, resolve_members},
 };
@@ -636,4 +639,17 @@ async fn a_switch_on_the_sessions_server_waits_for_its_subagents() {
     assert!(matches!(ready, GatePreparation::Ready { .. }));
     assert_eq!(*gate.switches.lock().unwrap(), ["nemotron"]);
     gate.handle.abort();
+}
+
+#[test]
+fn reviewer_profile_disables_nested_subagents_while_keeping_compaction_and_todos() {
+    let mut base = Profile::default();
+    base.pipeline.subagents = true;
+    base.pipeline.todos = true;
+    base.auto_compact = true;
+
+    let prepared = reviewer_profile(base);
+    assert!(!prepared.pipeline.subagents);
+    assert!(prepared.pipeline.todos);
+    assert!(prepared.auto_compact);
 }

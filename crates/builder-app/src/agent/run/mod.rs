@@ -249,8 +249,14 @@ async fn run_loop<P: Provider, S: Repositories>(
     if let Some(memory) = &access.agent().memory {
         memory.reset_network();
     }
+    let allow_subagents = !store.is_subagent(&access.agent().session)?;
     let include_phase_handoff = access.workflow().is_some();
-    let setup = Box::pin(RunSetup::build(access.agent(), include_phase_handoff)).await;
+    let setup = Box::pin(RunSetup::build(
+        access.agent(),
+        allow_subagents,
+        include_phase_handoff,
+    ))
+    .await;
     let window = access.agent().effective_context().await;
     super::request_notes::announce(
         &access.agent().notes_shown,
@@ -266,6 +272,7 @@ async fn run_loop<P: Provider, S: Repositories>(
             approve,
             allowance,
             config,
+            allow_subagents,
             include_phase_handoff,
             setup,
             state: LoopState::default(),

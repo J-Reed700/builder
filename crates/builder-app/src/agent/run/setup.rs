@@ -36,8 +36,13 @@ pub(super) struct RunSetup {
 }
 
 impl RunSetup {
-    pub(super) async fn build<P: Provider>(agent: &Agent<P>, include_phase_handoff: bool) -> Self {
-        let capacity = if agent.profile.tools && agent.profile.pipeline.subagents {
+    pub(super) async fn build<P: Provider>(
+        agent: &Agent<P>,
+        allow_subagents: bool,
+        include_phase_handoff: bool,
+    ) -> Self {
+        let subagents = allow_subagents && agent.profile.pipeline.subagents;
+        let capacity = if agent.profile.tools && subagents {
             agent.provider.parallel_capacity().await
         } else {
             None
@@ -46,6 +51,7 @@ impl RunSetup {
             &agent.profile,
             agent.memory.is_some(),
             agent.approval == ApprovalMode::ReadOnly,
+            allow_subagents,
         );
         if agent.profile.tools && agent.review.is_some() {
             definitions.push(builder_tools::review_definition());
@@ -65,7 +71,7 @@ impl RunSetup {
         Self {
             runtime,
             definitions,
-            parallel_notice: build_parallel_notice(&agent.profile, capacity),
+            parallel_notice: build_parallel_notice(&agent.profile, subagents, capacity),
         }
     }
 }
@@ -74,13 +80,17 @@ impl RunSetup {
 /// largest batch one response may request (a larger one is rejected whole,
 /// so the model must know the number) and, with subagents, how many run at
 /// once.
-fn build_parallel_notice(profile: &Profile, capacity: Option<usize>) -> Option<Message> {
+fn build_parallel_notice(
+    profile: &Profile,
+    subagents: bool,
+    capacity: Option<usize>,
+) -> Option<Message> {
     profile.tools.then(|| {
         let limit = profile.pipeline.tool_calls_per_response;
         let mut text = format!(
             "Tool batches: one response may request at most {limit} tool calls; a larger batch is rejected before any of it runs."
         );
-        if profile.pipeline.subagents {
+        if subagents {
             let slots = subagent_slots(profile, capacity);
             let source = capacity.map_or_else(
                 || "The server does not report its parallel capacity".to_owned(),
@@ -98,6 +108,7 @@ pub(super) fn build_static_tool_definitions(
     profile: &Profile,
     has_memory: bool,
     read_only: bool,
+    allow_subagents: bool,
 ) -> Vec<Value> {
     if !profile.tools {
         return vec![];
@@ -105,6 +116,9 @@ pub(super) fn build_static_tool_definitions(
     let mut tool_pipeline = profile.pipeline.clone();
     if !has_memory {
         tool_pipeline.procedures = false;
+    }
+    if !allow_subagents {
+        tool_pipeline.subagents = false;
     }
     let mut tools = builder_tools::definitions_with_pipeline_and_phase(&tool_pipeline, None);
     if has_memory {
