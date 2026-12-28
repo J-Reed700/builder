@@ -553,7 +553,7 @@ async fn run_reviewer(
             &agent.session,
             &run.call_id,
             &run.title,
-            builder_app::agent::SYSTEM,
+            builder_app::agent::SYSTEM_WITHOUT_SUBAGENTS,
         )
         .context("Could not create the review session")?;
     let mut reviewer = Agent::new(

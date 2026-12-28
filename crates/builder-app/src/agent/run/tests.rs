@@ -1,6 +1,8 @@
 mod definition_tests {
     use super::super::setup::build_static_tool_definitions;
-    use crate::agent::{Agent, AgentEvent, Approval, ApprovalMode, RunOptions};
+    use crate::agent::{
+        Agent, AgentEvent, Approval, ApprovalMode, RunOptions, SYSTEM, SYSTEM_WITHOUT_SUBAGENTS,
+    };
     use anyhow::Result;
     use builder_config::Profile;
     use builder_core::domain::{
@@ -85,48 +87,55 @@ mod definition_tests {
         let child = store
             .create_subagent(&parent, "review_1", "Review panel (1/3)", "system")
             .unwrap();
-        store
-            .append(&child, &Message::text(Role::User, "Review this diff"))
-            .unwrap();
 
-        let mut profile = Profile::default();
-        profile.pipeline.subagents = true;
-        let tools = Arc::new(Mutex::new(Vec::new()));
-        let system_messages = Arc::new(Mutex::new(Vec::new()));
-        let mut agent = Agent::new(
-            CaptureRequest {
-                tools: Arc::clone(&tools),
-                system_messages: Arc::clone(&system_messages),
-            },
-            profile,
-            Workspace::unenforced(dir.path()).unwrap(),
-            child,
-            ApprovalMode::Trust,
-            None,
-        );
-        let mut emit = |_: AgentEvent| {};
-        let mut approve = |_: &Approval<'_>| true;
-        agent
-            .run_with_options(&mut store, &mut emit, &mut approve, RunOptions::default())
-            .await
-            .unwrap();
+        // The same profile in both sessions: only the kind of session differs.
+        for (session, delegates) in [(parent, true), (child, false)] {
+            store
+                .append(&session, &Message::text(Role::User, "Review this diff"))
+                .unwrap();
+            let mut profile = Profile::default();
+            profile.pipeline.subagents = true;
+            let tools = Arc::new(Mutex::new(Vec::new()));
+            let system_messages = Arc::new(Mutex::new(Vec::new()));
+            let mut agent = Agent::new(
+                CaptureRequest {
+                    tools: Arc::clone(&tools),
+                    system_messages: Arc::clone(&system_messages),
+                },
+                profile,
+                Workspace::unenforced(dir.path()).unwrap(),
+                session,
+                ApprovalMode::Trust,
+                None,
+            );
+            let mut emit = |_: AgentEvent| {};
+            let mut approve = |_: &Approval<'_>| true;
+            agent
+                .run_with_options(&mut store, &mut emit, &mut approve, RunOptions::default())
+                .await
+                .unwrap();
 
-        assert!(
-            !tools
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|name| name == builder_tools::SUBAGENT_TOOL),
-            "subagent session must not advertise the subagent tool"
-        );
-        assert!(
-            !system_messages
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|text| text.contains("Subagent capacity:")),
-            "subagent session must not inject the subagent delegation prompt"
-        );
+            let tools = tools.lock().unwrap();
+            assert!(tools.iter().any(|name| name == "read_file"), "{tools:?}");
+            assert_eq!(
+                tools
+                    .iter()
+                    .any(|name| name == builder_tools::SUBAGENT_TOOL),
+                delegates,
+                "{tools:?}"
+            );
+            let system = system_messages.lock().unwrap().join("\n");
+            assert!(system.contains("Tool batches:"), "{system}");
+            assert_eq!(system.contains("Subagent capacity:"), delegates, "{system}");
+        }
+    }
+
+    #[test]
+    fn a_session_without_subagents_is_not_told_to_delegate() {
+        assert!(SYSTEM.contains("Delegate broad or multi-file investigations to subagents"));
+        let without = SYSTEM_WITHOUT_SUBAGENTS.to_lowercase();
+        assert!(!without.contains("subagent") && !without.contains("delegat"));
+        assert!(without.contains("batch independent ones. use multi_edit"));
     }
 }
 
