@@ -62,7 +62,7 @@ test('chat pagination, archive filter and empty search states are visible', asyn
   await ready();
   app.override(c => c.path === '/api/sessions', c => response({ sessions: c.query.get('archived') === 'true' ? [] : [chat(c.query.get('offset') === '0' ? 'one' : 'two')], next_offset: c.query.get('offset') === '0' ? 1 : null }));
   await app.change('chat-filter', 'false'); expect(app.get('more-sessions').hidden).toBe(false);
-  await app.click('more-sessions'); expect(app.get('sessions').querySelectorAll('button')).toHaveLength(2);
+  await app.click('more-sessions'); expect(app.get('sessions').querySelectorAll('button.session-btn')).toHaveLength(2);
   expect(app.get('more-sessions').hidden).toBe(true);
   await app.change('chat-filter', 'true'); expect(app.get('sessions').textContent).toContain('No matching chats');
   app.override(c => c.path === '/api/sessions', () => { throw new Error('list offline'); });
@@ -112,10 +112,12 @@ test('model and user HTML are text, code fences are copyable, and clipboard fail
   await app.open();
   expect(app.get('messages').querySelector('img, script, b')).toBeNull();
   expect(app.get('messages').textContent).toContain('<script>attack()</script>');
-  const buttons = app.get('messages').querySelectorAll('button');
+  const buttons = app.get('messages').querySelectorAll('.code-block button');
   buttons[0].click(); await app.flush();
   expect(navigator.clipboard.writeText).toHaveBeenCalledWith('const x = "<b>";');
   expect(buttons[0].textContent).toBe('Copied');
+  await jest.advanceTimersByTimeAsync(1500);
+  expect(buttons[0].textContent).toBe('Copy');
   navigator.clipboard.writeText.mockRejectedValue(new Error('denied'));
   buttons[1].click(); await app.flush(); expect(app.get('error').textContent).toContain('Select the code');
 });

@@ -82,7 +82,8 @@ test('rapid Enter presses during a running request cannot duplicate a turn', asy
   await expect.poll(() => host.requests.length).toBe(1);
   const prompt = page.getByRole('textbox', { name: 'Message Builder' }); await prompt.fill('wait for the first');
   await prompt.press('Enter'); await prompt.press('Enter');
-  await expect(page.getByRole('button', { name: 'Send', exact: true })).toBeDisabled();
+  await expect(page.locator('#send')).toHaveAttribute('data-mode', 'stop');
+  await expect(page.locator('#send-label')).toHaveText('Stop');
   host.release(); await finished(page); expect(host.requests).toHaveLength(1);
 });
 
@@ -141,10 +142,12 @@ test('selected subfolder scopes a real tool write and existing chats keep that f
   await send(page, 'write in src'); await decide(page, 'Allow once'); await finished(page);
   expect(await readFile(join(host.workspace, 'src', 'scoped.txt'), 'utf8')).toBe('inside src');
   await expect(readFile(join(host.workspace, 'scoped.txt'))).rejects.toMatchObject({ code: 'ENOENT' });
-  await expect(page.locator('#folder')).toBeDisabled(); await expect(page.locator('#folder')).toHaveText('src');
+  await expect(page.locator('#composer-folder-wrap')).toBeHidden();
+  await expect(page.locator('#chat-context')).toContainText('src');
 });
 
 test('a click still lands when the page refreshes between the press and the release', async ({ page, host }) => {
+  await page.route('**/api/events', route => route.fulfill({ status: 501, json: { error: 'polling test' } }));
   await login(page, host); await send(page, 'press and hold'); await finished(page);
   // Answers the host's status with another phase, and waits until the page shows it.
   let phase = null;
@@ -225,11 +228,11 @@ test('long unbroken output fits the viewport and drawer keyboard focus stays con
   host.replies.push({ message: answer('x'.repeat(500) + '\n```text\n' + 'y'.repeat(500) + '\n```') });
   await login(page, host); await send(page, 'long output'); await finished(page);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
-  const menu = page.getByRole('button', { name: '☰ Chats' });
+  const menu = page.getByRole('button', { name: 'Chats', exact: true });
   if (await menu.isVisible()) {
     await menu.click(); await expect(page.getByLabel('Search chats')).toBeFocused();
     await page.getByRole('button', { name: 'Disconnect', exact: true }).focus(); await page.keyboard.press('Tab');
-    await expect(page.getByRole('button', { name: '✕ Close', exact: true })).toBeFocused();
+    await expect(page.getByRole('button', { name: 'Close', exact: true })).toBeFocused();
     await page.keyboard.press('Shift+Tab'); await expect(page.getByRole('button', { name: 'Disconnect', exact: true })).toBeFocused();
     await page.keyboard.press('Escape'); await expect(menu).toBeFocused();
     await expect(menu).toHaveAttribute('aria-expanded', 'false');
@@ -321,4 +324,25 @@ test('the model dialog lists the profile catalog for the open chat', async ({ pa
   await tool(page, 'Model');
   await expect(page.locator('#models-list .card').first()).toBeVisible();
   await expect(page.locator('#models-meta')).toContainText('active model');
+});
+
+test('developer drawer opens syntax-highlighted files, shows changes, and inline @file popover attaches', async ({ page, host }) => {
+  await login(page, host);
+  // Inline @file fuzzy mention popover backed by GET /api/files/search
+  const prompt = page.getByRole('textbox', { name: 'Message Builder' });
+  await prompt.fill('Inspect @example');
+  await expect(page.locator('#composer-popover')).toBeVisible();
+  await expect(page.locator('#composer-popover')).toContainText('@src/example.txt');
+  await page.locator('#composer-popover button').first().dispatchEvent('mousedown');
+  await expect(page.locator('#attachments')).toContainText('src/example.txt');
+
+  // Tabbed developer drawer: Files tab reads via GET /api/file, Changes tab reads via GET /api/changes
+  await page.getByRole('button', { name: /^Activity/ }).click();
+  await page.getByRole('tab', { name: 'Files' }).click();
+  await page.locator('#drawer-file-list').getByRole('button', { name: 'src/' }).click();
+  await page.locator('#drawer-file-list').getByRole('button', { name: /example\.txt/ }).click();
+  await expect(page.locator('#drawer-file-viewer')).toBeVisible();
+  await expect(page.locator('#drawer-file-code')).toContainText('fixture source');
+  await page.getByRole('tab', { name: /^Changes/ }).click();
+  await expect(page.locator('#changes-list')).toContainText('not a git repository');
 });

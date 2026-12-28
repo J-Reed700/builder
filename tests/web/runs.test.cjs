@@ -103,11 +103,13 @@ test('an old disconnected POST cannot unlock a newer in-flight submission', asyn
   current.resolve(response({ session: 'one' }, 202)); await app.flush();
 });
 
-test.each(['running', 'awaiting_approval'])('%s chat refuses another run', async current => {
+test.each(['running', 'awaiting_approval'])('%s chat refuses another run and shows Stop button', async current => {
   await ready(); await app.open(); await phase(current);
   await app.type('prompt', 'must not send'); await app.submit('composer');
   expect(app.posts()).toHaveLength(0);
-  expect(app.get('send').disabled).toBe(true);
+  expect(app.get('send').dataset.mode).toBe('stop');
+  expect(app.get('send-label').textContent).toBe('Stop');
+  expect(app.get('send').disabled).toBe(false);
 });
 
 test.each(['running', 'maintaining'])('messages queue during %s compaction and send once only after completion', async current => {

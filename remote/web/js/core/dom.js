@@ -1,4 +1,4 @@
-// Helpers every part of the page shares: element lookup and building, the error and notice bars, and the plain formatters.
+// Helpers every part of the page shares: element lookup and building, the error and stacked notice bars, and plain formatters.
 export const $ = id => document.getElementById(id);
 export const folderLabel = folder => folder || 'workspace root';
 export const fmtTokens = n => n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);
@@ -33,8 +33,33 @@ export function requestId() {
 }
 export function error(message) { $('error').textContent = message; $('error').hidden = false; }
 $('error').onclick = () => { $('error').hidden = true; };
-export function notice(message) { $('toast').textContent = message; $('toast').hidden = false; }
-$('toast').onclick = () => { $('toast').hidden = true; };
+
+const toastTimers = new Map();
+function removeToast(item) {
+  clearTimeout(toastTimers.get(item));
+  toastTimers.delete(item);
+  item.remove();
+  const host = $('toast');
+  if (!host.childElementCount) host.hidden = true;
+}
+export function clearNotices() {
+  for (const timer of toastTimers.values()) clearTimeout(timer);
+  toastTimers.clear();
+  const host = $('toast');
+  host.replaceChildren();
+  host.hidden = true;
+}
+export function notice(message) {
+  const host = $('toast');
+  const item = el('div', 'toast-item', message);
+  item.onclick = event => { event.stopPropagation(); removeToast(item); };
+  while (host.childElementCount >= 4) removeToast(host.firstElementChild);
+  host.append(item);
+  host.hidden = false;
+  toastTimers.set(item, setTimeout(() => removeToast(item), 4000));
+}
+$('toast').onclick = () => clearNotices();
+
 export const status = (id, message) => { $(id).textContent = message; $(id).hidden = false; };
 export function card(title, tags, actions, text) {
   const node = el('div', 'card'), row = el('div', 'card-row'), head = el('div', 'card-title');
@@ -44,7 +69,15 @@ export function card(title, tags, actions, text) {
   return node;
 }
 export function button(label, onclick, extra = '') { const b = el('button', extra, label); b.type = 'button'; b.onclick = onclick; return b; }
+
+const copyTimers = new WeakMap();
 export async function copyText(text, trigger, fallback, onFailure) {
-  try { await navigator.clipboard.writeText(text); trigger.textContent = 'Copied'; }
-  catch { onFailure?.(); error(fallback); }
+  try {
+    await navigator.clipboard.writeText(text);
+    const original = trigger.dataset.copyLabel || trigger.textContent;
+    trigger.dataset.copyLabel = original;
+    trigger.textContent = 'Copied';
+    clearTimeout(copyTimers.get(trigger));
+    copyTimers.set(trigger, setTimeout(() => { trigger.textContent = original; }, 1500));
+  } catch { onFailure?.(); error(fallback); }
 }
