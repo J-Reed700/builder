@@ -47,6 +47,11 @@ impl RunSetup {
             agent.memory.is_some(),
             agent.approval == ApprovalMode::ReadOnly,
         );
+        if agent.question_handler.is_none() {
+            definitions.retain(|tool| {
+                tool["function"]["name"].as_str() != Some(builder_tools::ASK_USER_TOOL)
+            });
+        }
         if agent.profile.tools && agent.review.is_some() {
             definitions.push(builder_tools::review_definition());
         }
@@ -115,4 +120,73 @@ pub(super) fn build_static_tool_definitions(
         });
     }
     tools
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::UserQuestionHandler;
+    use anyhow::Result;
+    use builder_provider::Event;
+    use builder_tools::{ASK_USER_TOOL, UserQuestion, UserQuestionAnswer, Workspace};
+    use std::sync::Arc;
+
+    struct DummyProvider;
+    impl Provider for DummyProvider {
+        async fn complete(
+            &self,
+            _: &[Message],
+            _: &[Value],
+            _: &mut dyn FnMut(Event),
+        ) -> Result<Message> {
+            unreachable!()
+        }
+    }
+
+    struct DummyQuestions;
+    impl UserQuestionHandler for DummyQuestions {
+        fn ask_user(&self, _: &[UserQuestion]) -> Result<Vec<UserQuestionAnswer>> {
+            Ok(vec![])
+        }
+    }
+
+    #[tokio::test]
+    async fn run_setup_exposes_ask_user_only_when_question_handler_is_attached() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::unenforced(dir.path()).unwrap();
+        let headless = Agent::new(
+            DummyProvider,
+            Profile::default(),
+            workspace,
+            "s-ask-setup".into(),
+            ApprovalMode::ReadOnly,
+            None,
+        );
+        let without = RunSetup::build(&headless, false).await;
+        assert!(
+            !without
+                .definitions
+                .iter()
+                .any(|t| t["function"]["name"] == ASK_USER_TOOL),
+            "headless/subagent setup must not expose ask_user"
+        );
+        for expected in ["web_fetch", "web_search", "lsp"] {
+            assert!(
+                without
+                    .definitions
+                    .iter()
+                    .any(|t| t["function"]["name"] == expected),
+                "setup must expose {expected}"
+            );
+        }
+
+        let interactive = headless.with_question_handler(Arc::new(DummyQuestions));
+        let with = RunSetup::build(&interactive, false).await;
+        assert!(
+            with.definitions
+                .iter()
+                .any(|t| t["function"]["name"] == ASK_USER_TOOL),
+            "interactive setup must expose ask_user"
+        );
+    }
 }

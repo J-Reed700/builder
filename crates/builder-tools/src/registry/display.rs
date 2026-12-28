@@ -1,4 +1,4 @@
-use crate::{PHASE_HANDOFF_TOOL, SUBAGENT_EVIDENCE, SUBAGENT_TOOL};
+use crate::{ASK_USER_TOOL, PHASE_HANDOFF_TOOL, SUBAGENT_EVIDENCE, SUBAGENT_TOOL};
 use serde_json::Value;
 
 /// One bounded, single-line description of a requested call, for status display.
@@ -66,6 +66,41 @@ pub fn call_summary(name: &str, arguments: &str) -> String {
         }
         "shell" | "shell_bg" => field("command").to_owned(),
         "shell_logs" | "shell_stop" => field("id").to_owned(),
+        "web_fetch" => match (field("url"), field("focus")) {
+            (url, "") => url.to_owned(),
+            (url, focus) => format!("{url} · {focus}"),
+        },
+        "web_search" => field("query").to_owned(),
+        ASK_USER_TOOL => {
+            let count = args["questions"].as_array().map_or(0, Vec::len);
+            let first = args["questions"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(|q| q["question"].as_str())
+                .unwrap_or_default()
+                .trim();
+            if first.is_empty() {
+                format!("{count} question{}", if count == 1 { "" } else { "s" })
+            } else if count <= 1 {
+                first.to_owned()
+            } else {
+                format!("{count} questions · {first}")
+            }
+        }
+        "lsp" => match (
+            field("operation"),
+            field("path"),
+            args["line"].as_u64(),
+            args["character"].as_u64(),
+            field("query"),
+        ) {
+            (op, path, Some(line), Some(ch), _) if !path.is_empty() => {
+                format!("{op} · {path}:{line}:{ch}")
+            }
+            (op, path, _, _, _) if !path.is_empty() => format!("{op} · {path}"),
+            (op, _, _, _, query) if !query.is_empty() => format!("{op} · {query}"),
+            (op, ..) => op.to_owned(),
+        },
         "read_skill" => match field("file") {
             "" => field("name").to_owned(),
             file => format!("{} · {file}", field("name")),

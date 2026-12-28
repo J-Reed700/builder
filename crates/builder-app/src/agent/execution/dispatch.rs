@@ -56,6 +56,27 @@ impl<P: Provider> Agent<P> {
         }
     }
 
+    fn execute_ask_user(&self, questions: &[builder_tools::UserQuestion]) -> Result<String> {
+        builder_tools::validate_user_questions(questions)?;
+        let Some(handler) = &self.question_handler else {
+            bail!(
+                "ask_user is unavailable in non-interactive, headless, or subagent runs; proceed with reasonable defaults or ask the user in your final response"
+            );
+        };
+        let answers = handler.ask_user(questions)?;
+        Ok(builder_tools::format_user_answers(&answers))
+    }
+
+    async fn execute_lsp(&self, query: builder_tools::LspQuery) -> Result<String> {
+        let val = Box::pin(builder_tools::code::semantic::query_lsp(
+            &self.workspace,
+            &query,
+            &self.profile.pipeline,
+        ))
+        .await?;
+        Ok(serde_json::to_string_pretty(&val)?)
+    }
+
     /// Run claimed side-effect-free calls together. Inspections use blocking
     /// threads; subagents share the model through a bounded number of slots.
     pub(super) async fn execute_side_effect_free(
@@ -148,6 +169,51 @@ impl<P: Provider> Agent<P> {
             Ok(Action::ReadSkill { name, file }) => self.read_skill(name, file.as_deref()),
             Ok(Action::ShellLogs { id, tail_lines }) => {
                 self.workspace.bg_shells().logs(id, *tail_lines)
+            }
+            Ok(Action::WebFetch {
+                url,
+                max_bytes,
+                focus,
+            }) => {
+                Box::pin(builder_tools::web::web_fetch(
+                    self.workspace.root(),
+                    &builder_tools::web::WebFetchRequest {
+                        url: url.clone(),
+                        max_bytes: *max_bytes,
+                        focus: focus.clone(),
+                    },
+                ))
+                .await
+            }
+            Ok(Action::WebSearch {
+                query,
+                max_results,
+                domains,
+            }) => {
+                Box::pin(builder_tools::web::web_search(
+                    &builder_tools::web::WebSearchRequest {
+                        query: query.clone(),
+                        max_results: *max_results,
+                        domains: domains.clone(),
+                    },
+                ))
+                .await
+            }
+            Ok(Action::Lsp {
+                operation,
+                path,
+                line,
+                character,
+                query,
+            }) => {
+                Box::pin(self.execute_lsp(builder_tools::LspQuery {
+                    operation: *operation,
+                    path: path.clone(),
+                    line: *line,
+                    character: *character,
+                    query: query.clone(),
+                }))
+                .await
             }
             Ok(Action::CodeSearch { query, limit }) => match store.reopen() {
                 Ok(mut reopened) => {
@@ -431,6 +497,23 @@ impl<P: Provider> Agent<P> {
                     "phase_handoff is only available during an automated /plan execute --auto run."
                 )),
             },
+            Action::AskUser { questions } => self.execute_ask_user(questions),
+            Action::Lsp {
+                operation,
+                path,
+                line,
+                character,
+                query,
+            } => {
+                Box::pin(self.execute_lsp(builder_tools::LspQuery {
+                    operation: *operation,
+                    path: path.clone(),
+                    line: *line,
+                    character: *character,
+                    query: query.clone(),
+                }))
+                .await
+            }
             Action::McpTool { name, arguments } => match &self.extensions {
                 Some(extensions) => {
                     Box::pin(extensions.dispatch_mcp_tool(name, arguments.clone())).await

@@ -138,6 +138,9 @@ impl<'a> Chat<'a> {
         let plain = plain_requested
             || std::env::var("TERM").is_ok_and(|term| term == "dumb")
             || !io::stdout().is_terminal();
+        if io::stdin().is_terminal() {
+            agent.set_question_handler(Some(Arc::new(super::ask_user::TerminalQuestionHandler)));
+        }
         Ok(Self {
             agent,
             store,
@@ -179,6 +182,7 @@ impl<'a> Chat<'a> {
 
     /// Stop what runs in the background, and save where the session stands.
     pub(super) async fn close(mut self) {
+        self.agent.set_question_handler(None);
         self.cancel_compaction().await;
         self.subagents.stop_all();
         self.subagents

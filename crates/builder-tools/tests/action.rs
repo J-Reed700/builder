@@ -708,6 +708,12 @@ fn parallel_safe_reads_include_code_memory_logs_and_readonly_research() {
             "research",
             json!({"request": {"operation": "history_search", "query": "foo", "include_archived": false}}),
         ),
+        ("web_fetch", json!({"url": "https://example.com"})),
+        ("web_search", json!({"query": "rust tokio"})),
+        (
+            "lsp",
+            json!({"operation": "hover", "path": "src/lib.rs", "line": 0, "character": 0}),
+        ),
     ] {
         assert!(
             action(name, args).is_parallel_safe_read(),
@@ -722,6 +728,10 @@ fn parallel_safe_reads_include_code_memory_logs_and_readonly_research() {
         ("shell_stop", json!({"id": "bg-1"})),
         ("memory_forget", json!({"key": "k", "expected_revision": 1})),
         (
+            "ask_user",
+            json!({"questions": [{"question": "Pick one?", "options": ["A", "B"]}]}),
+        ),
+        (
             "research",
             json!({"request": {"operation": "verify", "criterion": "c", "command": "true", "dependencies": []}}),
         ),
@@ -731,4 +741,57 @@ fn parallel_safe_reads_include_code_memory_logs_and_readonly_research() {
             "expected {name} NOT to be parallel-safe read"
         );
     }
+}
+
+#[test]
+fn web_lsp_and_ask_user_actions_decode_validate_and_summarize() {
+    let wf = action(
+        "web_fetch",
+        json!({"url": "https://example.com/docs", "max_bytes": 4096, "focus": "auth"}),
+    );
+    assert_eq!(wf.tool_name(), "web_fetch");
+    assert_eq!(wf.risk(), Risk::Read);
+    assert!(wf.description().contains("https://example.com/docs"));
+
+    let ws = action(
+        "web_search",
+        json!({"query": "rust async", "max_results": 5, "domains": ["docs.rs"]}),
+    );
+    assert_eq!(ws.tool_name(), "web_search");
+    assert_eq!(ws.risk(), Risk::Read);
+    assert!(ws.description().contains("docs.rs"));
+
+    let lsp = action(
+        "lsp",
+        json!({"operation": "workspace_symbol", "query": "LspPool"}),
+    );
+    assert_eq!(lsp.tool_name(), "lsp");
+    assert_eq!(lsp.risk(), Risk::Read);
+    assert_eq!(lsp.description(), "lsp · workspace_symbol · LspPool");
+
+    let ask = action(
+        "ask_user",
+        json!({"questions": [{"question": "Target runtime?", "options": ["Tokio", "Async-std"], "multi_select": false}]}),
+    );
+    assert_eq!(ask.tool_name(), "ask_user");
+    assert_eq!(ask.risk(), Risk::Read);
+    assert!(!ask.is_parallel_safe_read());
+    if let Action::AskUser { questions } = ask {
+        builder_tools::validate_user_questions(&questions).unwrap();
+        assert!(questions[0].allow_other);
+    } else {
+        panic!("expected AskUser");
+    }
+
+    // Reject 0 or >4 questions.
+    assert!(builder_tools::validate_user_questions(&[]).is_err());
+    let five: Vec<builder_tools::UserQuestion> = (0..5)
+        .map(|i| builder_tools::UserQuestion {
+            question: format!("Q{i}?"),
+            options: vec!["A".into(), "B".into()],
+            multi_select: false,
+            allow_other: true,
+        })
+        .collect();
+    assert!(builder_tools::validate_user_questions(&five).is_err());
 }

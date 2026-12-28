@@ -448,6 +448,7 @@ dependencies = [
  "nix",
  "proc-macro2",
  "regex",
+ "reqwest",
  "serde",
  "serde_json",
  "syn 2.0.119",

@@ -742,6 +742,57 @@ impl Workspace {
             Action::PhaseHandoff { .. } => {
                 bail!("Phase handoff tools require the agent runtime")
             }
+            Action::AskUser { .. } => {
+                bail!("ask_user requires an interactive session with a user question handler")
+            }
+            Action::WebFetch {
+                url,
+                max_bytes,
+                focus,
+            } => {
+                crate::web::web_fetch(
+                    &self.root,
+                    &crate::web::WebFetchRequest {
+                        url: url.clone(),
+                        max_bytes: *max_bytes,
+                        focus: focus.clone(),
+                    },
+                )
+                .await?
+            }
+            Action::WebSearch {
+                query,
+                max_results,
+                domains,
+            } => {
+                crate::web::web_search(&crate::web::WebSearchRequest {
+                    query: query.clone(),
+                    max_results: *max_results,
+                    domains: domains.clone(),
+                })
+                .await?
+            }
+            Action::Lsp {
+                operation,
+                path,
+                line,
+                character,
+                query,
+            } => {
+                let value = crate::code::semantic::query_lsp(
+                    self,
+                    &crate::code::semantic::LspQuery {
+                        operation: *operation,
+                        path: path.clone(),
+                        line: *line,
+                        character: *character,
+                        query: query.clone(),
+                    },
+                    &builder_config::PipelineSettings::default(),
+                )
+                .await?;
+                serde_json::to_string_pretty(&value)?
+            }
         };
         Ok(truncate(output, MAX_OUTPUT))
     }
@@ -800,7 +851,9 @@ impl Workspace {
         if !changed {
             return receipt;
         }
-        match diagnostics::collect_post_edit_diagnostics(&self.root, resolved, content).await {
+        match diagnostics::collect_post_edit_diagnostics_for_workspace(self, resolved, content)
+            .await
+        {
             Some(diag) => format!("{receipt}\n\n{diag}"),
             None => receipt,
         }

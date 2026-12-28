@@ -10,11 +10,15 @@ pub mod code;
 pub mod command_words;
 pub mod extensions;
 pub mod security;
+pub mod web;
 
+pub use code::semantic::{LspOperation, LspQuery};
 pub use extensions::hooks::{HookConfig, HookContext, HookRunner, PostToolOutput, PreToolDecision};
 pub use registry::action::{
-    Action, MAX_EDITS, PHASE_HANDOFF_TOOL, PhaseHandoffOutcome, REVIEW_TOOL, Risk,
-    SUBAGENT_DESCRIPTION_BYTES, SUBAGENT_EVIDENCE, SUBAGENT_PROMPT_BYTES, SUBAGENT_TOOL,
+    ASK_USER_TOOL, Action, MAX_EDITS, MAX_USER_QUESTION_OPTIONS, MAX_USER_QUESTIONS,
+    PHASE_HANDOFF_TOOL, PhaseHandoffOutcome, REVIEW_TOOL, Risk, SUBAGENT_DESCRIPTION_BYTES,
+    SUBAGENT_EVIDENCE, SUBAGENT_PROMPT_BYTES, SUBAGENT_TOOL, UserQuestion, UserQuestionAnswer,
+    format_user_answers, validate_user_questions,
 };
 pub use registry::display::{call_summary, result_note};
 pub use registry::memory::{
@@ -22,8 +26,8 @@ pub use registry::memory::{
 };
 pub(crate) use registry::schema;
 pub use registry::{
-    definitions, definitions_with_pipeline, definitions_with_pipeline_and_phase,
-    phase_handoff_definition, review_definition,
+    ask_user_definition, definitions, definitions_with_pipeline,
+    definitions_with_pipeline_and_phase, phase_handoff_definition, review_definition,
 };
 pub use security::sandbox::SandboxPolicy;
 pub use text::nearest;

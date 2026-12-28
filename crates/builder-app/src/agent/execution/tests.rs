@@ -576,3 +576,82 @@ fn execution_futures_stay_compact_on_the_stack() {
         "Agent::execute_worktree_subagent future grew to {sz_worktree} bytes"
     );
 }
+
+#[tokio::test]
+async fn ask_user_dispatches_via_port_and_fails_gracefully_when_headless() {
+    use crate::agent::UserQuestionHandler;
+    use builder_tools::{ASK_USER_TOOL, UserQuestion, UserQuestionAnswer};
+
+    struct StubHandler;
+    impl UserQuestionHandler for StubHandler {
+        fn ask_user(&self, questions: &[UserQuestion]) -> Result<Vec<UserQuestionAnswer>> {
+            Ok(questions
+                .iter()
+                .map(|q| UserQuestionAnswer {
+                    question: q.question.clone(),
+                    selected: vec![q.options[0].clone()],
+                    other: None,
+                })
+                .collect())
+        }
+    }
+
+    let ws_dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let workspace = Workspace::unenforced(ws_dir.path()).unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let session = store
+        .create("ask-test", "local", ws_dir.path(), SYSTEM)
+        .unwrap();
+
+    let tc = call(
+        "ask-1",
+        ASK_USER_TOOL,
+        json!({"questions": [{"question": "Choose style?", "options": ["Minimal", "Verbose"]}]}),
+    );
+    let entry = Admitted {
+        call: &tc,
+        action: Action::from_call(&tc),
+        detail: String::new(),
+        refusal: None,
+        asked: None,
+        feedback: None,
+    };
+
+    // 1. Headless / no handler: `ask_user` fails gracefully with a clear message.
+    let headless = Agent::new(
+        NoModel,
+        Profile::default(),
+        workspace.clone(),
+        session.clone(),
+        ApprovalMode::ReadOnly,
+        None,
+    );
+    let mut emit = |_: crate::agent::AgentEvent| {};
+    let mut approve = |_: &Approval<'_>| false;
+    let (msg, outcome, _) = headless
+        .execute(
+            &mut store,
+            &entry,
+            &mut emit,
+            &mut approve,
+            ToolRunPolicy::default(),
+        )
+        .await;
+    assert_eq!(outcome, ToolOutcome::Failed);
+    assert!(msg.contains("unavailable in non-interactive"), "{msg}");
+
+    // 2. Interactive handler attached: `ask_user` works even in ReadOnly/plan mode.
+    let interactive = headless.with_question_handler(Arc::new(StubHandler));
+    let (ok_msg, ok_outcome, _) = interactive
+        .execute(
+            &mut store,
+            &entry,
+            &mut emit,
+            &mut approve,
+            ToolRunPolicy::default(),
+        )
+        .await;
+    assert_eq!(ok_outcome, ToolOutcome::Succeeded);
+    assert!(ok_msg.contains("Selected: Minimal"), "{ok_msg}");
+}
