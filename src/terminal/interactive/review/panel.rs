@@ -88,7 +88,9 @@ async fn wait_for_subagents(
         if let Some(request) = parent.subagents.take_approval(Some(parent.session))
             && !request.is_cancelled()
         {
-            let allowed = prompt_subagent_approval(&request);
+            let plain = !std::io::IsTerminal::is_terminal(&std::io::stdout())
+                || std::env::var("TERM").is_ok_and(|term| term == "dumb");
+            let allowed = prompt_subagent_approval(&request, plain);
             let _ = request.respond(allowed);
         }
         tokio::select! {
@@ -317,7 +319,8 @@ pub(super) async fn run_panel_review(
         let permissions = if agent.provider.can_reuse_transport(&profile) {
             &mut state.permissions
         } else {
-            isolated_permissions = PermissionPolicy::from_config(&state.stack.config().permissions);
+            isolated_permissions = PermissionPolicy::from_config(&state.stack.config().permissions)
+                .with_workspace_root(agent.workspace.root().to_path_buf());
             &mut isolated_permissions
         };
         let run = ReviewerRun {

@@ -540,6 +540,7 @@ impl<'a> Chat<'a> {
                 self.agent,
                 self.store,
                 true,
+                self.plain,
                 &mut self.state,
                 &mut self.idle_work,
                 Some(Arc::clone(&self.subagents)),
@@ -561,7 +562,7 @@ impl<'a> Chat<'a> {
             return false;
         };
         if !request.is_cancelled() {
-            let allowed = prompt_subagent_approval(&request);
+            let allowed = prompt_subagent_approval(&request, self.plain);
             let _ = request.respond(allowed);
         }
         true

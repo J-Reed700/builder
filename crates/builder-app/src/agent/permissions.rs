@@ -154,8 +154,13 @@ impl PermissionPolicy {
     /// Bind a canonical workspace root so path-scoped `allow_tools` rules
     /// canonicalize paths against the real workspace.
     pub fn with_workspace_root(mut self, root: PathBuf) -> Self {
-        self.workspace_root = Some(dunce::canonicalize(&root).unwrap_or(root));
+        self.set_workspace_root(root);
         self
+    }
+
+    /// Update the canonical workspace root used for path-scoped `allow_tools` rules.
+    pub fn set_workspace_root(&mut self, root: PathBuf) {
+        self.workspace_root = Some(dunce::canonicalize(&root).unwrap_or(root));
     }
 
     /// Take the allow lists from `config` as it is now, keeping what was

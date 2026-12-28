@@ -159,7 +159,7 @@ async fn run_once_inner(
 
         run = match sdk.output_format {
             OutputFormat::Text if sdk.max_budget_usd.is_none() => {
-                drive_session(agent, store, false, &mut state, None).await
+                drive_session(agent, store, false, true, &mut state, None).await
             }
             _ => {
                 drive_headless_turn(

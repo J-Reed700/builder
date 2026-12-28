@@ -9,7 +9,7 @@ use builder_app::maintenance::{self, IdleWorker};
 use builder_app::{
     agent::{
         Agent, AgentEvent, Approval, ApprovalMode, MacroPhaseRouter, RunOptions, SubagentManager,
-        pending, permissions::PolicyDecision,
+        UserQuestionHandler, pending, permissions::PolicyDecision,
     },
     session,
 };
@@ -29,12 +29,13 @@ pub(super) async fn drive_foreground(
     agent: &mut Agent<Endpoint>,
     store: &mut Store,
     interactive: bool,
+    plain: bool,
     state: &mut session::Session,
     idle_work: &mut Option<IdleWorker>,
     subagents: Option<Arc<SubagentManager>>,
 ) -> Result<()> {
     maintenance::stop(idle_work).await;
-    let result = drive_session(agent, store, interactive, state, subagents).await;
+    let result = drive_session(agent, store, interactive, plain, state, subagents).await;
     maintenance::reap(idle_work);
     // A `/review` runs in a checkout it removes when it ends: background
     // upkeep starts again once the session is back in the user's checkout.
@@ -56,6 +57,7 @@ pub(super) async fn drive_session(
     agent: &mut Agent<Endpoint>,
     store: &mut Store,
     interactive: bool,
+    plain: bool,
     state: &mut session::Session,
     subagents: Option<Arc<SubagentManager>>,
 ) -> Result<()> {
@@ -65,6 +67,7 @@ pub(super) async fn drive_session(
         agent,
         store,
         interactive,
+        plain,
         permissions,
         Some(router),
         subagents,
@@ -96,13 +99,23 @@ pub(super) async fn drive_isolated(
     interactive: bool,
     permissions: &mut PermissionPolicy,
 ) -> Result<()> {
-    drive_with_options(agent, store, interactive, permissions, None, None).await
+    drive_with_options(
+        agent,
+        store,
+        interactive,
+        !interactive,
+        permissions,
+        None,
+        None,
+    )
+    .await
 }
 
 async fn drive_with_options(
     agent: &mut Agent<Endpoint>,
     store: &mut Store,
     interactive: bool,
+    plain: bool,
     permissions: &mut PermissionPolicy,
     router: Option<&mut MacroPhaseRouter>,
     subagents: Option<Arc<SubagentManager>>,
@@ -111,10 +124,26 @@ async fn drive_with_options(
     // The approval callback and the event callback both need the policy; they
     // never run inside one another.
     let permissions = std::cell::RefCell::new(permissions);
-    // Allow standalone `Esc` to pause interactive runs alongside Ctrl+C without
-    // disabling output post-processing (OPOST) or SIGINT delivery (ISIG), and
-    // suspend it cleanly while any approval prompt reads stdin.
-    let esc_guard = std::cell::RefCell::new(EscInterruptGuard::enter(interactive));
+    // Allow standalone `Esc` to pause interactive (non-plain) runs alongside
+    // Ctrl+C without disabling output post-processing (OPOST) or SIGINT
+    // delivery (ISIG), and suspend it cleanly while approval prompts or
+    // `ask_user` read stdin.
+    let esc_guard = Arc::new(std::sync::Mutex::new(EscInterruptGuard::enter(
+        interactive && !plain,
+    )));
+    let esc_owner = EscGuardOwner(Arc::clone(&esc_guard));
+    let saved_question_handler = if interactive && !plain {
+        let original = agent.question_handler.clone();
+        if let Some(inner) = original.clone() {
+            agent.set_question_handler(Some(Arc::new(SuspendingQuestionHandler {
+                inner,
+                esc_guard: Arc::clone(&esc_guard),
+            })));
+        }
+        Some(original)
+    } else {
+        None
+    };
     let approval_mode = agent.approval;
     let mut interrupted = false;
     let result = {
@@ -125,7 +154,10 @@ async fn drive_with_options(
         let mut approve = |approval: &Approval<'_>| {
             let prompts = will_prompt(&permissions.borrow(), approval_mode, approval);
             if prompts {
-                esc_guard.borrow_mut().suspend();
+                esc_guard
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .suspend();
             }
             let answer = dispatch_approval(
                 &mut permissions.borrow_mut(),
@@ -134,12 +166,14 @@ async fn drive_with_options(
                     // The prompt that follows shows the call; this says why it
                     // is being asked about.
                     eprintln!("{}", ui::safe(&format!("Asking because {reason}.")));
-                    permissions.ask_interactive(action)
+                    permissions.ask_interactive(action, plain)
                 },
-                |permissions, action| permissions.authorize_interactive(approval_mode, action),
+                |permissions, action| {
+                    permissions.authorize_interactive(approval_mode, action, plain)
+                },
             );
             if prompts {
-                esc_guard.borrow_mut().resume();
+                esc_guard.lock().unwrap_or_else(|e| e.into_inner()).resume();
             }
             answer
         };
@@ -170,7 +204,11 @@ async fn drive_with_options(
                 result = &mut task => break result,
                 _ = frames.tick(), if interactive => {
                     renderer.borrow_mut().flush();
-                    if esc_guard.borrow().poll_interrupt() {
+                    if esc_guard
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .poll_interrupt()
+                    {
                         interrupted = true;
                         break Err(Paused.into());
                     }
@@ -179,16 +217,19 @@ async fn drive_with_options(
                         && !req.is_cancelled()
                     {
                         renderer.borrow_mut().finish();
-                        esc_guard.borrow_mut().suspend();
-                        let allowed = prompt_subagent_approval(&req);
-                        esc_guard.borrow_mut().resume();
+                        esc_guard.lock().unwrap_or_else(|e| e.into_inner()).suspend();
+                        let allowed = prompt_subagent_approval(&req, plain);
+                        esc_guard.lock().unwrap_or_else(|e| e.into_inner()).resume();
                         let _ = req.respond(allowed);
                     }
                 }
             }
         }
     };
-    drop(esc_guard);
+    if let Some(original) = saved_question_handler {
+        agent.set_question_handler(original);
+    }
+    drop(esc_owner);
     renderer.borrow_mut().finish();
     if interrupted {
         store.interrupt_attempts(&agent.session)?;
@@ -265,6 +306,11 @@ struct EscInterruptGuard {
 }
 
 impl EscInterruptGuard {
+    fn disable_and_restore(&mut self) {
+        self.suspend();
+        self.enabled = false;
+    }
+
     fn enter(interactive: bool) -> Self {
         let enabled = should_enable_esc_interrupt(
             interactive,
@@ -343,6 +389,48 @@ impl EscInterruptGuard {
 impl Drop for EscInterruptGuard {
     fn drop(&mut self) {
         self.suspend();
+    }
+}
+
+/// Ensures [`EscInterruptGuard`] restores terminal settings as soon as
+/// [`drive_with_options`] exits or is cancelled, even while a wrapped
+/// [`UserQuestionHandler`] holds an `Arc` handle.
+struct EscGuardOwner(Arc<std::sync::Mutex<EscInterruptGuard>>);
+
+impl Drop for EscGuardOwner {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .disable_and_restore();
+    }
+}
+
+/// Suspends [`EscInterruptGuard`] (restoring cooked line-editing + echo) while
+/// `ask_user` reads clarification responses from stdin, and resumes it on
+/// return or panic.
+struct SuspendingQuestionHandler {
+    inner: Arc<dyn UserQuestionHandler>,
+    esc_guard: Arc<std::sync::Mutex<EscInterruptGuard>>,
+}
+
+impl UserQuestionHandler for SuspendingQuestionHandler {
+    fn ask_user(
+        &self,
+        questions: &[builder_tools::UserQuestion],
+    ) -> Result<Vec<builder_tools::UserQuestionAnswer>> {
+        struct ResumeGuard<'a>(&'a std::sync::Mutex<EscInterruptGuard>);
+        impl Drop for ResumeGuard<'_> {
+            fn drop(&mut self) {
+                self.0.lock().unwrap_or_else(|e| e.into_inner()).resume();
+            }
+        }
+        self.esc_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .suspend();
+        let _resume = ResumeGuard(&self.esc_guard);
+        self.inner.ask_user(questions)
     }
 }
 
@@ -593,5 +681,58 @@ mod tests {
                 ask_reason: Some("ask rule")
             }
         ));
+    }
+
+    #[test]
+    fn suspending_question_handler_suspends_and_resumes_esc_guard_on_ok_and_err() {
+        struct CheckingHandler {
+            esc_guard: Arc<std::sync::Mutex<EscInterruptGuard>>,
+            fail: bool,
+        }
+        impl UserQuestionHandler for CheckingHandler {
+            fn ask_user(
+                &self,
+                _: &[builder_tools::UserQuestion],
+            ) -> Result<Vec<builder_tools::UserQuestionAnswer>> {
+                assert!(
+                    !self.esc_guard.lock().unwrap().active,
+                    "EscInterruptGuard must be suspended while ask_user reads stdin"
+                );
+                if self.fail {
+                    anyhow::bail!("cancelled");
+                }
+                Ok(Vec::new())
+            }
+        }
+
+        let guard = Arc::new(std::sync::Mutex::new(EscInterruptGuard {
+            enabled: true,
+            active: true,
+            #[cfg(unix)]
+            saved_stty: None,
+        }));
+        let ok_handler = SuspendingQuestionHandler {
+            inner: Arc::new(CheckingHandler {
+                esc_guard: Arc::clone(&guard),
+                fail: false,
+            }),
+            esc_guard: Arc::clone(&guard),
+        };
+        assert!(ok_handler.ask_user(&[]).is_ok());
+
+        let err_handler = SuspendingQuestionHandler {
+            inner: Arc::new(CheckingHandler {
+                esc_guard: Arc::clone(&guard),
+                fail: true,
+            }),
+            esc_guard: Arc::clone(&guard),
+        };
+        assert!(err_handler.ask_user(&[]).is_err());
+
+        // Dropping EscGuardOwner always disables the guard.
+        let owner = EscGuardOwner(Arc::clone(&guard));
+        drop(owner);
+        assert!(!guard.lock().unwrap().enabled);
+        assert!(!guard.lock().unwrap().active);
     }
 }

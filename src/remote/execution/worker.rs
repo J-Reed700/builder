@@ -160,6 +160,7 @@ async fn drive_run(
             return Err(error);
         }
     };
+    locked(&policy).set_workspace_root(agent.workspace.root().to_path_buf());
     {
         let mut state = locked(&run.snapshot);
         for notice in notices {

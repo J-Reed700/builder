@@ -249,6 +249,8 @@ impl Session {
          ),
         agent: &Agent<P>,
     ) -> Result<()> {
+        self.permissions
+            .set_workspace_root(agent.workspace.root().to_path_buf());
         self.saved =
             SavedState::restore(store, &agent.session, &mut self.router, &agent.workspace)?;
         Ok(())

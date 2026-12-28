@@ -1386,15 +1386,15 @@ sys.exit(proc.wait())
     let output = reader.await.unwrap();
     assert!(status.success(), "PTY exit failed:\n{output}");
     assert!(
-        output.contains("[p]refix (`printf` with any arguments)"),
+        output.contains("[p] Prefix (`printf` with any arguments)"),
         "expected granular prefix prompt:\n{output}"
     );
     assert!(
-        !output.contains("[a]lways"),
-        "a shell command never offers [a]lways:\n{output}"
+        !output.contains("[a] Always"),
+        "a shell command never offers [a] Always:\n{output}"
     );
     assert_eq!(
-        output.matches("approval required").count(),
+        output.matches("Approval required").count(),
         1,
         "second printf must be auto-approved by session prefix:\n{output}"
     );

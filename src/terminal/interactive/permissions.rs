@@ -16,18 +16,18 @@ use builder_app::agent::permissions::{ApprovalChoice, ShellGrant, parse_approval
 /// Ask on the terminal.
 pub(crate) trait TerminalPolicy {
     /// [`PermissionPolicy::ask_with`] on the terminal.
-    fn ask_interactive(&mut self, action: &Action) -> bool;
+    fn ask_interactive(&mut self, action: &Action, plain: bool) -> bool;
     /// Authorize an action interactively on the terminal. Returns `false` when
     /// stdin is not a TTY and the action is not covered by an allowlist.
-    fn authorize_interactive(&mut self, mode: ApprovalMode, action: &Action) -> bool;
+    fn authorize_interactive(&mut self, mode: ApprovalMode, action: &Action, plain: bool) -> bool;
 }
 
 impl TerminalPolicy for PermissionPolicy {
-    fn ask_interactive(&mut self, action: &Action) -> bool {
-        self.ask_with(action, prompt_terminal)
+    fn ask_interactive(&mut self, action: &Action, plain: bool) -> bool {
+        self.ask_with(action, |a, g| prompt_terminal(a, g, plain))
     }
-    fn authorize_interactive(&mut self, mode: ApprovalMode, action: &Action) -> bool {
-        self.authorize_with(mode, action, prompt_terminal)
+    fn authorize_interactive(&mut self, mode: ApprovalMode, action: &Action, plain: bool) -> bool {
+        self.authorize_with(mode, action, |a, g| prompt_terminal(a, g, plain))
     }
 }
 
@@ -62,7 +62,7 @@ fn card_width() -> usize {
     (console::Term::stderr().size().1 as usize).clamp(40, 96)
 }
 
-fn prompt_terminal(action: &Action, grant: Option<&ShellGrant>) -> ApprovalChoice {
+fn prompt_terminal(action: &Action, grant: Option<&ShellGrant>, plain: bool) -> ApprovalChoice {
     if !io::stdin().is_terminal() {
         return ApprovalChoice::No;
     }
@@ -78,13 +78,16 @@ fn prompt_terminal(action: &Action, grant: Option<&ShellGrant>) -> ApprovalChoic
     eprint!("\n{card}");
     let _ = io::stderr().flush();
 
-    let key_action = read_decision(allow_always, grant.is_some());
+    let key_action = read_decision(allow_always, grant.is_some(), plain);
     finish_decision(key_action, grant)
 }
 
 /// Prompt the user for a permission request raised by a running subagent,
 /// naming the subagent clearly in the main session.
-pub(crate) fn prompt_subagent_approval(req: &builder_app::agent::SubagentApprovalRequest) -> bool {
+pub(crate) fn prompt_subagent_approval(
+    req: &builder_app::agent::SubagentApprovalRequest,
+    plain: bool,
+) -> bool {
     if !io::stdin().is_terminal() {
         return false;
     }
@@ -93,12 +96,15 @@ pub(crate) fn prompt_subagent_approval(req: &builder_app::agent::SubagentApprova
     eprint!("\n{card}");
     let _ = io::stderr().flush();
 
-    let key_action = read_decision(false, false);
+    let key_action = read_decision(false, false, plain);
     matches!(finish_decision(key_action, None), ApprovalChoice::Yes)
 }
 
-fn read_decision(allow_always: bool, allow_prefix: bool) -> KeyAction {
-    if let Ok(guard) = RawModeGuard::enter() {
+fn read_decision(allow_always: bool, allow_prefix: bool, plain: bool) -> KeyAction {
+    // In `--plain` (or `TERM=dumb`) mode the REPL reads lines via buffered
+    // `io::stdin()`, so stay in cooked mode rather than switching to raw fd 0
+    // (which would bypass bytes already buffered by `StdinLock`).
+    if !plain && let Ok(guard) = RawModeGuard::enter() {
         let action = loop {
             match event::read() {
                 Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => {
@@ -115,7 +121,7 @@ fn read_decision(allow_always: bool, allow_prefix: bool) -> KeyAction {
         eprintln!();
         return action;
     }
-    // Clean cooked-mode fallback when raw mode is unavailable (e.g. dumb PTY).
+    // Clean cooked-mode fallback when plain mode is active or raw mode is unavailable.
     read_decision_cooked(allow_always, allow_prefix)
 }
 
