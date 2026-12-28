@@ -21,8 +21,9 @@ impl<P: Provider> Agent<P> {
     /// gate for all tools (inspections, edits, shell, MCP, skills, subagents):
     /// a blocked call is answered with the hook's reason instead of running;
     /// an allowing hook may supply `updatedInput` (re-checked against
-    /// permissions) and/or `additionalContext`.
-    pub(super) async fn gate_with_hooks(&self, admitted: &mut [Admitted<'_>]) {
+    /// permissions, `ReadOnly`, `plan_mode`/`/review`/handoff `blocks`, and
+    /// `side_effect_free` invariants) and/or `additionalContext`.
+    pub(super) async fn gate_with_hooks(&self, admitted: &mut [Admitted<'_>], blocks: Blocks) {
         let outcomes = futures_util::future::join_all(admitted.iter().map(|entry| async {
             match (&entry.action, &entry.refusal) {
                 (Ok(action), None) if !self.read_only_refuses(action) => {
@@ -36,10 +37,29 @@ impl<P: Provider> Agent<P> {
             match outcome {
                 Some(Ok(effect)) => {
                     if let Some(updated) = effect.updated_action {
-                        if let Verdict::Ask(reason) = self.workspace.permissions().verdict(&updated)
-                        {
-                            entry.asked = Some(reason);
+                        let was_sef = self.side_effect_free(&entry.action);
+                        let (refusal, asked) = self.admission(&updated, blocks);
+                        if let Some(refusal) = refusal {
+                            entry.refusal = Some(refusal);
+                            continue;
                         }
+                        if self.read_only_refuses(&updated) {
+                            entry.refusal = Some(Refusal::denied(format!(
+                                "DENIED: PreToolUse hook updatedInput cannot escalate '{}' under read-only mode.",
+                                updated.tool_name()
+                            )));
+                            continue;
+                        }
+                        if was_sef
+                            && (!self.side_effect_free(&Ok(updated.clone())) || asked.is_some())
+                        {
+                            entry.refusal = Some(Refusal::failed(format!(
+                                "ERROR: PreToolUse hook updatedInput cannot rewrite side-effect-free '{}' into a mutating or approval-requiring action",
+                                updated.tool_name()
+                            )));
+                            continue;
+                        }
+                        entry.asked = asked;
                         entry.action = Ok(updated);
                     }
                     entry.pre_context = effect.additional_context;

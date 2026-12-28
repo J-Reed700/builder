@@ -16,11 +16,13 @@ use crate::cli::{InputFormat, OutputFormat};
 use anyhow::{Result, ensure};
 use builder::terminal::ui;
 use builder_app::{
-    agent::{Agent, AgentEvent, Approval, ApprovalMode, RunOptions},
+    agent::{Agent, AgentEvent, Approval, RunOptions, permissions::PolicyDecision},
     session,
 };
 use builder_core::domain::{
-    session::JournalRepository, subagent::SubagentRepository, usage::UsageRepository,
+    session::{JournalRepository, TurnRepository},
+    subagent::SubagentRepository,
+    usage::UsageRepository,
 };
 use builder_provider::{Endpoint, Event};
 use builder_store::Store;
@@ -144,7 +146,8 @@ async fn run_once_inner(
             }
         };
         let turn_ctx = combine_turn_context(
-            hook_ctx.as_deref(),
+            combine_turn_context(hook_ctx.as_deref(), sdk.append_system_prompt.as_deref())
+                .as_deref(),
             schema.as_ref().map(schema_prompt_instruction).as_deref(),
         );
         let sent = super::submit_prepared_with_context(agent, store, prepared, turn_ctx.as_deref());
@@ -240,11 +243,14 @@ async fn drive_headless_turn(
     let approval_mode = agent.approval;
     let mut cumulative_cost = baseline_cost;
     let mut budget_exceeded: Option<f64> = None;
+    let mut budget_cancelled = false;
 
     let (budget_tx, mut budget_rx) = tokio::sync::watch::channel(false);
+    let permissions = std::cell::RefCell::new(&mut state.permissions);
 
     let run_result = {
         let mut emit = |event: AgentEvent| {
+            permissions.borrow_mut().end_grants_on(&event);
             if let AgentEvent::Model(Event::Usage(ref u)) = event {
                 let delta = estimate_usage_cost_usd(
                     &active_model,
@@ -265,7 +271,11 @@ async fn drive_headless_turn(
             }
         };
         let mut approve = |approval: &Approval<'_>| {
-            approval.ask_reason.is_none() && approval_mode == ApprovalMode::Trust
+            approval.ask_reason.is_none()
+                && permissions
+                    .borrow()
+                    .evaluate(approval_mode, approval.action)
+                    == PolicyDecision::Allow
         };
         let task = agent.run_with_options(
             store,
@@ -291,10 +301,16 @@ async fn drive_headless_turn(
         tokio::select! {
             biased;
             res = &mut task => res,
-            () = budget_hit => Err(anyhow::anyhow!("Budget limit exceeded")),
+            () = budget_hit => {
+                budget_cancelled = true;
+                Err(anyhow::anyhow!("Budget limit exceeded"))
+            }
         }
     };
 
+    if budget_cancelled {
+        let _ = store.interrupt_turn(&agent.session, None);
+    }
     state.sync_after_run(agent, store, switches_before).await;
 
     if let (Some(spent), Some(cap)) = (budget_exceeded, max_budget_usd) {

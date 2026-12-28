@@ -288,6 +288,10 @@ async fn open_workspace_and_session(
                 input_format: *input_format,
                 json_schema: json_schema.clone(),
                 max_budget_usd: *max_budget_usd,
+                append_system_prompt: resume
+                    .as_ref()
+                    .and_then(|_| append_system_prompt.clone())
+                    .filter(|s| !s.trim().is_empty()),
             },
             builder_app::agent::ToolFilter::from_lists(allowed_tools, disallowed_tools),
             append_system_prompt.as_deref(),

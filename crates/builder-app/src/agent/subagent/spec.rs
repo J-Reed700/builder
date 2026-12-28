@@ -143,11 +143,9 @@ pub(crate) fn isolation_spec_with_custom(
                 .filter(|name| allowed_pool.contains(&name.as_str()))
                 .cloned()
                 .collect();
-            if narrowed.is_empty() {
-                ToolAllowlist::Static(allowed_pool)
-            } else {
-                ToolAllowlist::Owned(narrowed)
-            }
+            // Fail closed: an explicit allowlist whose intersection with the
+            // permitted tool pool is empty stays empty rather than widening.
+            ToolAllowlist::Owned(narrowed)
         }
         None => ToolAllowlist::Static(allowed_pool),
     };
@@ -348,5 +346,35 @@ impl<M: DynProviderRef> Provider for Delegated<'_, M> {
         emit: &mut dyn FnMut(Event),
     ) -> impl Future<Output = Result<Message>> {
         self.complete_with_budget(messages, tools, self.max_output_tokens, emit)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use builder_tools::extensions::agents::{AgentScope, CustomAgent};
+    use std::path::PathBuf;
+
+    #[test]
+    fn custom_persona_empty_tool_intersection_fails_closed() {
+        let persona = CustomAgent {
+            name: "restricted".into(),
+            description: "only asks for write tool".into(),
+            model: None,
+            tools: Some(vec!["edit_file".into()]),
+            read_only: true,
+            system_prompt: "Inspect carefully.".into(),
+            scope: AgentScope::WorkspaceBuilder,
+            source_path: PathBuf::from("restricted.md"),
+            display_path: ".builder/agents/restricted.md".into(),
+        };
+        let spec = isolation_spec_with_custom(SubagentIsolation::Worktree, "audit", Some(&persona));
+        assert_eq!(spec.approval_mode, ApprovalMode::ReadOnly);
+        for tool in INSPECTION_TOOLS.iter().chain(WORKTREE_TOOLS.iter()) {
+            assert!(
+                !spec.tools.contains(tool),
+                "empty intersection must fail closed and not expose {tool}"
+            );
+        }
     }
 }

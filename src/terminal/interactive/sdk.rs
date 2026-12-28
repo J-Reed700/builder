@@ -19,6 +19,10 @@ pub(crate) struct RunSdkOptions {
     pub(crate) input_format: InputFormat,
     pub(crate) json_schema: Option<String>,
     pub(crate) max_budget_usd: Option<f64>,
+    /// Extra system instructions applied as turn context when resuming an
+    /// existing `--session` (for new sessions they are appended directly to
+    /// the stored system prompt).
+    pub(crate) append_system_prompt: Option<String>,
 }
 
 /// Per-million-token pricing in USD for `(input, cached_input, output)`.

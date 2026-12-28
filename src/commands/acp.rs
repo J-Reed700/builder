@@ -14,9 +14,9 @@
 //! - `session/cancel` (cancels an in-flight `session/prompt` turn)
 
 use crate::cli::Cli;
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail};
 use builder_app::{
-    agent::{Agent, AgentEvent, Approval, ApprovalMode, RunOptions},
+    agent::{Agent, AgentEvent, Approval, ApprovalMode, RunOptions, permissions::PolicyDecision},
     session,
 };
 use builder_config::{Config, Gate, Profile, ProfileOverrides, TypedFlags};
@@ -342,21 +342,21 @@ async fn handle_session_load<W: AsyncWrite + Unpin, F: ProviderFactory>(
         .ok_or_else(|| anyhow!(InvalidParams("Missing required param 'sessionId'".into())))?;
     let cwd_override = params.get("cwd").and_then(Value::as_str).map(PathBuf::from);
 
-    if !sessions.contains_key(session_id) {
+    let resolved_id = if sessions.contains_key(session_id) {
+        session_id.to_owned()
+    } else {
         let store = Store::open(&cfg.home)?;
         let saved = store.resolve(session_id)?;
-        let workspace_dir = cwd_override.unwrap_or_else(|| saved.workspace.clone());
-        let (loaded_id, active) =
-            open_active_session(cfg, factory, &workspace_dir, Some(saved.id)).await?;
-        let _ = active.agent.run_session_start_hooks().await;
-        sessions.insert(loaded_id, active);
-    }
-
-    let resolved_id = sessions
-        .keys()
-        .find(|k| k.starts_with(session_id))
-        .cloned()
-        .context("Loaded session not found")?;
+        let full_id = saved.id.clone();
+        if !sessions.contains_key(&full_id) {
+            let workspace_dir = cwd_override.unwrap_or_else(|| saved.workspace.clone());
+            let (loaded_id, active) =
+                open_active_session(cfg, factory, &workspace_dir, Some(saved.id)).await?;
+            let _ = active.agent.run_session_start_hooks().await;
+            sessions.insert(loaded_id, active);
+        }
+        full_id
+    };
 
     // Replay durable conversation history as ACP `session/update` chunks.
     if let Some(active) = sessions.get(&resolved_id) {
@@ -525,11 +525,13 @@ where
     let mut cancelled = false;
     let mut tool_seq: u64 = 0;
     let mut active_tools: VecDeque<(String, String)> = VecDeque::new();
+    let permissions = std::cell::RefCell::new(&mut active.state.permissions);
 
     let run_result = {
         let sid_for_emit = session_id.clone();
         let tx_for_emit = notif_tx.clone();
-        let mut emit = move |event: AgentEvent| {
+        let mut emit = |event: AgentEvent| {
+            permissions.borrow_mut().end_grants_on(&event);
             if let Some(update) =
                 agent_event_to_acp_update(&event, &mut tool_seq, &mut active_tools)
             {
@@ -540,7 +542,11 @@ where
             }
         };
         let mut approve = |approval: &Approval<'_>| {
-            approval.ask_reason.is_none() && approval_mode == ApprovalMode::Trust
+            approval.ask_reason.is_none()
+                && permissions
+                    .borrow()
+                    .evaluate(approval_mode, approval.action)
+                    == PolicyDecision::Allow
         };
         let task = active.agent.run_with_options(
             &mut active.store,
