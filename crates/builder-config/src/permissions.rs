@@ -568,11 +568,17 @@ mod tests {
 
     #[test]
     fn validates_sandbox_binds_and_allowed_domains() {
+        // What counts as absolute depends on the system.
+        let (tools, cache) = if cfg!(windows) {
+            (r"C:\toolchain", r"C:\cache\cargo")
+        } else {
+            ("/opt/toolchain", "/var/cache/cargo")
+        };
         let valid = SandboxConfig {
             enabled: Some(true),
             allow_network: Some(false),
-            extra_ro_binds: vec!["/opt/toolchain".into()],
-            extra_rw_binds: vec!["/var/cache/cargo".into()],
+            extra_ro_binds: vec![tools.into()],
+            extra_rw_binds: vec![cache.into()],
             allowed_domains: vec!["api.github.com".into(), "*.crates.io".into()],
         };
         valid.validate().unwrap();

@@ -677,9 +677,11 @@ fn bwrap_args_canonicalizes_symlinked_workspace_and_program_args_work() {
 }
 
 // ---------------------------------------------------------------------------
-// macOS Seatbelt SBPL generation unit tests (run on all OSes)
+// macOS Seatbelt SBPL generation unit tests (run on every OS where they can)
 // ---------------------------------------------------------------------------
 
+/// Compares whole paths, which a profile escapes on Windows.
+#[cfg(unix)]
 #[test]
 fn seatbelt_profile_is_fail_closed_and_orders_denies_after_allows() {
     let home = tempfile::tempdir().unwrap();
