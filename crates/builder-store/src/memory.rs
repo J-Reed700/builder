@@ -1,11 +1,12 @@
 //! Versioned memory persistence and durable evidence queries.
-use super::Store;
+use super::{Store, now};
 use anyhow::{Result, ensure};
 use builder_core::domain::{
     memory::{Memory, MemoryKind, MemoryRepository, RevisionConflict, TaskState, validate_vector},
     protocol::{Message, ToolCall},
 };
 use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::HashSet;
 
 fn event_active_on(conn: &Connection, session: &str, seq: i64) -> Result<bool> {
     Ok(conn.query_row(
@@ -72,26 +73,24 @@ impl Store {
                 AND (?4 IS NULL OR q.call_id=?4)
              ORDER BY r.seq DESC LIMIT ?5",
         )?;
-        let rows = stmt.query_map(
-            params![session, tool, after, call_id, limit.min(MEMORY_QUERY_ROWS)],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            },
-        )?;
-        let mut exchanges = rows
-            .map(|row| {
-                let (seq, result, call) = row?;
-                Ok((
-                    seq,
-                    serde_json::from_str(&result)?,
-                    serde_json::from_str(&call)?,
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let mut rows = stmt.query(params![
+            session,
+            tool,
+            after,
+            call_id,
+            limit.min(MEMORY_QUERY_ROWS)
+        ])?;
+        let mut exchanges = Vec::new();
+        while let Some(row) = rows.next()? {
+            let seq: i64 = row.get(0)?;
+            let result = row.get_ref(1)?.as_str()?;
+            let call = row.get_ref(2)?.as_str()?;
+            exchanges.push((
+                seq,
+                serde_json::from_str(result)?,
+                serde_json::from_str(call)?,
+            ));
+        }
         exchanges.reverse();
         Ok(exchanges)
     }
@@ -130,21 +129,28 @@ impl MemoryRepository for Store {
                AND json_extract(body,'$.role')='user'
              ORDER BY seq DESC LIMIT ?3",
         )?;
-        let rows = stmt.query_map(params![session, after, limit.min(MEMORY_QUERY_ROWS)], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-        })?;
-        let mut messages = rows
-            .map(|row| {
-                let (seq, body) = row?;
-                Ok((seq, serde_json::from_str(&body)?))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let mut rows = stmt.query(params![session, after, limit.min(MEMORY_QUERY_ROWS)])?;
+        let mut messages = Vec::new();
+        while let Some(row) = rows.next()? {
+            let seq: i64 = row.get(0)?;
+            let body = row.get_ref(1)?.as_str()?;
+            messages.push((seq, serde_json::from_str(body)?));
+        }
         messages.reverse();
         Ok(messages)
     }
 
     fn memory_latest_user(&self, session: &str) -> Result<Option<(i64, Message)>> {
-        let row: Option<(i64, String)> = self.conn.query_row("SELECT seq,body FROM messages WHERE session_id=?1 AND active=1 AND json_extract(body,'$.role')='user' ORDER BY seq DESC LIMIT 1", [session], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+        let row: Option<(i64, String)> = self
+            .conn
+            .query_row(
+                "SELECT seq,body FROM messages
+                 WHERE session_id=?1 AND active=1 AND json_extract(body,'$.role')='user'
+                 ORDER BY seq DESC LIMIT 1",
+                [session],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
         row.map(|(seq, body)| Ok((seq, serde_json::from_str(&body)?)))
             .transpose()
     }
@@ -155,16 +161,18 @@ impl MemoryRepository for Store {
         after: i64,
         limit: usize,
     ) -> Result<Vec<(i64, Message)>> {
-        let mut stmt=self.conn.prepare("SELECT seq,body FROM messages WHERE session_id=?1 AND active=1 AND seq>?2 ORDER BY seq DESC LIMIT ?3")?;
-        let rows = stmt.query_map(params![session, after, limit.min(MEMORY_QUERY_ROWS)], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-        })?;
-        let mut result = rows
-            .map(|r| {
-                let (seq, body) = r?;
-                Ok((seq, serde_json::from_str(&body)?))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT seq,body FROM messages
+             WHERE session_id=?1 AND active=1 AND seq>?2
+             ORDER BY seq DESC LIMIT ?3",
+        )?;
+        let mut rows = stmt.query(params![session, after, limit.min(MEMORY_QUERY_ROWS)])?;
+        let mut result = Vec::new();
+        while let Some(row) = rows.next()? {
+            let seq: i64 = row.get(0)?;
+            let body = row.get_ref(1)?.as_str()?;
+            result.push((seq, serde_json::from_str(body)?));
+        }
         result.reverse();
         Ok(result)
     }
@@ -182,14 +190,33 @@ impl MemoryRepository for Store {
     }
 
     fn memory_get(&self, scope: &str, key: &str, revision: Option<i64>) -> Result<Option<Memory>> {
-        let body:Option<String>=self.conn.query_row("SELECT r.body FROM memory_revisions r JOIN memories m ON r.scope=m.scope AND r.key=m.key WHERE m.scope=?1 AND m.key=?2 AND m.forgotten=0 AND r.revision=COALESCE(?3,m.revision)",params![scope,key,revision],|r|r.get(0)).optional()?;
+        let body: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT r.body FROM memory_revisions r
+                 JOIN memories m ON r.scope=m.scope AND r.key=m.key
+                 WHERE m.scope=?1 AND m.key=?2 AND m.forgotten=0 AND r.revision=COALESCE(?3,m.revision)",
+                params![scope, key, revision],
+                |r| r.get(0),
+            )
+            .optional()?;
         body.map(|s| Ok(serde_json::from_str(&s)?)).transpose()
     }
 
     fn memory_list(&self, scope: &str) -> Result<Vec<Memory>> {
-        let mut stmt=self.conn.prepare("SELECT r.body FROM memories m JOIN memory_revisions r ON r.scope=m.scope AND r.key=m.key AND r.revision=m.revision WHERE m.scope=?1 AND m.forgotten=0 ORDER BY m.rowid DESC LIMIT 10000")?;
-        let rows = stmt.query_map([scope], |r| r.get::<_, String>(0))?;
-        rows.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
+        let mut stmt = self.conn.prepare(
+            "SELECT r.body FROM memories m
+             JOIN memory_revisions r ON r.scope=m.scope AND r.key=m.key AND r.revision=m.revision
+             WHERE m.scope=?1 AND m.forgotten=0
+             ORDER BY m.rowid DESC LIMIT 10000",
+        )?;
+        let mut rows = stmt.query([scope])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let body = row.get_ref(0)?.as_str()?;
+            out.push(serde_json::from_str(body)?);
+        }
+        Ok(out)
     }
 
     fn memory_put(&mut self, scope: &str, expected: i64, mut memory: Memory) -> Result<Memory> {
@@ -206,18 +233,30 @@ impl MemoryRepository for Store {
         );
         ensure!(expected < 1000, "Memory revision limit reached");
         let tx = self.journal_transaction()?;
-        ensure!(
-            (scope == "@user"
+        let mut verified_events = HashSet::new();
+        {
+            let mut active_stmt = tx.prepare(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE session_id=?1 AND seq=?2 AND active=1)",
+            )?;
+            let skip_origin = scope == "@user"
                 && memory.kind == MemoryKind::Preference
-                && memory.origin_session.is_empty())
-                || event_active_on(&tx, &memory.origin_session, memory.origin_seq)?,
-            "Memory origin is missing or rewound"
-        );
-        for evidence in &memory.evidence {
-            ensure!(
-                event_active_on(&tx, &evidence.session, evidence.seq)?,
-                "Memory evidence is missing or rewound"
-            );
+                && memory.origin_session.is_empty();
+            if !skip_origin {
+                let active: bool = active_stmt
+                    .query_row(params![&memory.origin_session, memory.origin_seq], |r| {
+                        r.get(0)
+                    })?;
+                ensure!(active, "Memory origin is missing or rewound");
+                verified_events.insert((memory.origin_session.as_str(), memory.origin_seq));
+            }
+            for evidence in &memory.evidence {
+                if !verified_events.insert((evidence.session.as_str(), evidence.seq)) {
+                    continue;
+                }
+                let active: bool = active_stmt
+                    .query_row(params![&evidence.session, evidence.seq], |r| r.get(0))?;
+                ensure!(active, "Memory evidence is missing or rewound");
+            }
         }
         let existing: Option<(i64, bool)> = tx
             .query_row(
@@ -246,7 +285,7 @@ impl MemoryRepository for Store {
             );
         }
         memory.revision = expected + 1;
-        memory.created_at = chrono::Utc::now().to_rfc3339();
+        memory.created_at = now();
         tx.execute(
             "INSERT INTO memory_revisions VALUES(?1,?2,?3,?4)",
             params![
@@ -256,7 +295,11 @@ impl MemoryRepository for Store {
                 serde_json::to_string(&memory)?
             ],
         )?;
-        tx.execute("INSERT INTO memories(scope,key,revision) VALUES(?1,?2,?3) ON CONFLICT(scope,key) DO UPDATE SET revision=excluded.revision",params![scope,memory.key,memory.revision])?;
+        tx.execute(
+            "INSERT INTO memories(scope,key,revision) VALUES(?1,?2,?3)
+             ON CONFLICT(scope,key) DO UPDATE SET revision=excluded.revision",
+            params![scope, memory.key, memory.revision],
+        )?;
         tx.execute(
             "DELETE FROM memory_fts WHERE scope=?1 AND key=?2",
             params![scope, memory.key],
@@ -271,7 +314,13 @@ impl MemoryRepository for Store {
 
     fn memory_forget(&mut self, scope: &str, key: &str, expected: i64) -> Result<()> {
         let tx = self.journal_transaction()?;
-        ensure!(tx.execute("UPDATE memories SET forgotten=1 WHERE scope=?1 AND key=?2 AND revision=?3 AND forgotten=0",params![scope,key,expected])?==1,RevisionConflict::Forget);
+        ensure!(
+            tx.execute(
+                "UPDATE memories SET forgotten=1 WHERE scope=?1 AND key=?2 AND revision=?3 AND forgotten=0",
+                params![scope, key, expected],
+            )? == 1,
+            RevisionConflict::Forget
+        );
         tx.execute(
             "DELETE FROM memory_fts WHERE scope=?1 AND key=?2",
             params![scope, key],
@@ -295,7 +344,10 @@ impl MemoryRepository for Store {
         if words.is_empty() {
             return Ok(vec![]);
         }
-        let mut stmt=self.conn.prepare("SELECT key FROM memory_fts WHERE scope=?1 AND memory_fts MATCH ?2 ORDER BY bm25(memory_fts) LIMIT 40")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT key FROM memory_fts WHERE scope=?1 AND memory_fts MATCH ?2
+             ORDER BY bm25(memory_fts) LIMIT 40",
+        )?;
         Ok(stmt
             .query_map(params![scope, words], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?)
@@ -308,10 +360,19 @@ impl MemoryRepository for Store {
         revision: i64,
         fingerprint: &str,
     ) -> Result<Option<Vec<f32>>> {
-        let bytes:Option<Vec<u8>>=self.conn.query_row("SELECT vector FROM memory_vectors WHERE scope=?1 AND key=?2 AND revision=?3 AND fingerprint=?4",params![scope,key,revision,fingerprint],|r|r.get(0)).optional()?;
-        bytes
-            .map(|b| super::decode_vector(&b, "Invalid stored vector"))
-            .transpose()
+        let decoded: Option<Result<Vec<f32>>> = self
+            .conn
+            .query_row(
+                "SELECT vector FROM memory_vectors
+                 WHERE scope=?1 AND key=?2 AND revision=?3 AND fingerprint=?4",
+                params![scope, key, revision, fingerprint],
+                |r| {
+                    let bytes = r.get_ref(0)?.as_blob()?;
+                    Ok(super::decode_vector(bytes, "Invalid stored vector"))
+                },
+            )
+            .optional()?;
+        decoded.transpose()
     }
 
     fn memory_set_vector(
@@ -325,7 +386,15 @@ impl MemoryRepository for Store {
         validate_vector(vector)?;
         let mut bytes = Vec::new();
         super::encode_vector_into(vector, &mut bytes);
-        ensure!(self.conn.execute("INSERT OR REPLACE INTO memory_vectors SELECT scope,key,revision,?4,?5 FROM memories WHERE scope=?1 AND key=?2 AND revision=?3 AND forgotten=0",params![scope,key,revision,fingerprint,bytes])?==1,"Embedding target revision changed or was forgotten");
+        ensure!(
+            self.conn.execute(
+                "INSERT OR REPLACE INTO memory_vectors
+                 SELECT scope,key,revision,?4,?5 FROM memories
+                 WHERE scope=?1 AND key=?2 AND revision=?3 AND forgotten=0",
+                params![scope, key, revision, fingerprint, bytes],
+            )? == 1,
+            "Embedding target revision changed or was forgotten"
+        );
         Ok(())
     }
 
@@ -342,7 +411,8 @@ impl MemoryRepository for Store {
             "Task origin no longer active"
         );
         tx.execute(
-            "INSERT INTO memory_tasks VALUES(?1,?2,?3) ON CONFLICT(session) DO UPDATE SET through_seq=excluded.through_seq,body=excluded.body",
+            "INSERT INTO memory_tasks VALUES(?1,?2,?3)
+             ON CONFLICT(session) DO UPDATE SET through_seq=excluded.through_seq,body=excluded.body",
             params![session, state.source_seq, serde_json::to_string(state)?],
         )?;
         tx.commit()?;
@@ -350,7 +420,16 @@ impl MemoryRepository for Store {
     }
 
     fn memory_task(&self, session: &str) -> Result<Option<TaskState>> {
-        let body:Option<String>=self.conn.query_row("SELECT t.body FROM memory_tasks t JOIN messages m ON m.session_id=t.session AND m.seq=t.through_seq WHERE t.session=?1 AND m.active=1",[session],|r|r.get(0)).optional()?;
+        let body: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT t.body FROM memory_tasks t
+                 JOIN messages m ON m.session_id=t.session AND m.seq=t.through_seq
+                 WHERE t.session=?1 AND m.active=1",
+                [session],
+                |r| r.get(0),
+            )
+            .optional()?;
         body.map(|s| Ok(serde_json::from_str(&s)?)).transpose()
     }
 
@@ -369,7 +448,11 @@ impl MemoryRepository for Store {
     }
 
     fn memory_extraction_done(&mut self, session: &str, seq: i64) -> Result<()> {
-        self.conn.execute("INSERT INTO memory_extraction VALUES(?1,?2,'done') ON CONFLICT(session) DO UPDATE SET through_seq=excluded.through_seq,status='done'",params![session,seq])?;
+        self.conn.execute(
+            "INSERT INTO memory_extraction VALUES(?1,?2,'done')
+             ON CONFLICT(session) DO UPDATE SET through_seq=excluded.through_seq,status='done'",
+            params![session, seq],
+        )?;
         Ok(())
     }
 }
