@@ -24,6 +24,7 @@
 //! would leave the workspace in a mix of pre- and post-turn states that no
 //! checkpoint describes, so the error names the offending file instead.
 
+pub(crate) mod git_shadow;
 mod plan;
 mod report;
 mod restore;

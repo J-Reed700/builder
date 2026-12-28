@@ -54,6 +54,21 @@ pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Command>,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum OutputFormat {
+    #[default]
+    Text,
+    Json,
+    StreamJson,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum InputFormat {
+    #[default]
+    Text,
+    StreamJson,
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 pub enum Approval {
     Ask,
@@ -125,9 +140,37 @@ pub enum Command {
         /// Attach an image file (repeatable).
         #[arg(long = "image", value_name = "PATH")]
         images: Vec<String>,
+        /// Output format for headless CI/SDK execution.
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        output_format: OutputFormat,
+        /// Input format for stdin prompts ('text' or 'stream-json').
+        #[arg(long, value_enum, default_value_t = InputFormat::Text)]
+        input_format: InputFormat,
+        /// Path to a JSON Schema file or inline JSON Schema string for structured output.
+        #[arg(long, value_name = "PATH_OR_JSON")]
+        json_schema: Option<String>,
+        /// Allow only these tools (comma-separated or repeatable).
+        #[arg(long, value_delimiter = ',', value_name = "TOOL")]
+        allowed_tools: Vec<String>,
+        /// Disallow these tools (comma-separated or repeatable).
+        #[arg(long, value_delimiter = ',', value_name = "TOOL")]
+        disallowed_tools: Vec<String>,
+        /// Extra instructions appended to the session system prompt.
+        #[arg(long, value_name = "TEXT")]
+        append_system_prompt: Option<String>,
+        /// Stop the run if estimated model spend exceeds this USD budget.
+        #[arg(long, value_name = "AMOUNT")]
+        max_budget_usd: Option<f64>,
     },
+    /// Start an Agent Client Protocol (ACP) JSON-RPC 2.0 stdio server for IDEs.
+    Acp,
     /// Reopen a saved session (opens a picker if SESSION is omitted).
-    Resume { session: Option<String> },
+    Resume {
+        session: Option<String>,
+        /// Fork the session into a brand-new session without mutating the original.
+        #[arg(long)]
+        fork: bool,
+    },
     /// List saved sessions.
     Sessions,
     /// Export a session as JSON or Markdown.
@@ -570,6 +613,65 @@ mod tests {
         assert_eq!(cli.base_url.as_deref(), Some("http://127.0.0.1:11435/v1"));
         assert_eq!(cli.set, vec!["completion=auto", "reasoning_effort=none"]);
         assert!(cli.pick_model);
+    }
+
+    #[test]
+    fn headless_sdk_flags_fork_and_acp_parse_cleanly() {
+        let sdk = Cli::try_parse_from([
+            "builder",
+            "run",
+            "summarize",
+            "--output-format",
+            "stream-json",
+            "--input-format",
+            "stream-json",
+            "--json-schema",
+            r#"{"type":"object"}"#,
+            "--allowed-tools",
+            "read_file,search",
+            "--disallowed-tools",
+            "shell",
+            "--append-system-prompt",
+            "Be brief.",
+            "--max-budget-usd",
+            "1.5",
+        ])
+        .unwrap();
+        assert!(!sdk.is_interactive());
+        let Some(Command::Run {
+            output_format,
+            input_format,
+            json_schema,
+            allowed_tools,
+            disallowed_tools,
+            append_system_prompt,
+            max_budget_usd,
+            ..
+        }) = sdk.command
+        else {
+            panic!("expected run");
+        };
+        assert_eq!(output_format, OutputFormat::StreamJson);
+        assert_eq!(input_format, InputFormat::StreamJson);
+        assert_eq!(json_schema.as_deref(), Some(r#"{"type":"object"}"#));
+        assert_eq!(allowed_tools, vec!["read_file", "search"]);
+        assert_eq!(disallowed_tools, vec!["shell"]);
+        assert_eq!(append_system_prompt.as_deref(), Some("Be brief."));
+        assert_eq!(max_budget_usd, Some(1.5));
+
+        let fork = Cli::try_parse_from(["builder", "resume", "--fork", "abc123"]).unwrap();
+        assert!(fork.is_interactive());
+        assert!(matches!(
+            fork.command,
+            Some(Command::Resume {
+                session: Some(_),
+                fork: true
+            })
+        ));
+
+        let acp = Cli::try_parse_from(["builder", "acp"]).unwrap();
+        assert!(!acp.is_interactive());
+        assert!(matches!(acp.command, Some(Command::Acp)));
     }
 }
 

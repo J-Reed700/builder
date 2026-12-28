@@ -13,12 +13,14 @@ mod overrides;
 mod permissions;
 mod review;
 mod routing;
+pub(crate) mod sdk;
 mod session_commands;
 mod tasks;
 
 pub(crate) use model_menu::pick as pick_model;
 pub(crate) use once::run_once;
 pub(crate) use overrides::{prewarm_gate_if_needed, served_ids};
+pub(crate) use sdk::RunSdkOptions;
 
 use self::compaction::CompactionTask;
 use crate::commands;
@@ -69,6 +71,10 @@ pub(crate) async fn run(
         options.home.clone(),
     );
     let mut chat = chat::Chat::open(agent, store, options)?;
+    let start_outcome = chat.run_session_start().await;
+    if let Some(ctx) = start_outcome.joined_context() {
+        eprintln!("  {}", ui::safe(&ctx));
+    }
     if let Some(prompt) = initial_prompt {
         chat.send_initial(&prompt, &initial_images).await;
     }
@@ -408,13 +414,20 @@ pub(crate) fn prepare_images<P>(
     }
 }
 
-/// Send the message, one transcript line per attached picture.
-pub(crate) fn submit_prepared<P: builder_provider::Provider>(
+/// Send the message with optional per-turn runtime context (e.g. from
+/// `UserPromptSubmit` hooks), printing one transcript line per attached picture.
+pub(crate) fn submit_prepared_with_context<P: builder_provider::Provider>(
     agent: &Agent<P>,
     store: &mut Store,
     prepared: images::Prepared,
+    context: Option<&str>,
 ) -> Result<()> {
-    agent.submit_with_images(store, &prepared.text, prepared.images.clone())?;
+    agent.submit_with_images_and_context(
+        store,
+        &prepared.text,
+        prepared.images.clone(),
+        context,
+    )?;
     for image in &prepared.images {
         eprintln!(
             "  {} {}",

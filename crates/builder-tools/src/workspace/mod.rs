@@ -1,6 +1,6 @@
 use crate::{
     Action, Risk,
-    extensions::hooks::{HookContext, HookRunner, PreToolDecision},
+    extensions::hooks::{HookContext, HookEvent, HookRunner, LifecycleOutcome, PreToolDecision},
     security::permission_rules::{PermissionRules, UserApproval, Verdict},
     security::redact,
     security::sandbox::SandboxPolicy,
@@ -80,6 +80,42 @@ pub struct Workspace {
 pub struct Recorded {
     pub result: Result<String>,
     pub mutations: Vec<FileMutationRecord>,
+}
+
+/// Optional modifications returned by an allowing `PreToolUse` hook.
+#[derive(Debug, Default)]
+pub struct PreToolEffect {
+    /// Rewritten action parsed from a hook's `updatedInput` JSON object.
+    pub updated_action: Option<Action>,
+    /// Additional redacted context injected by `PreToolUse` hook(s).
+    pub additional_context: Option<String>,
+}
+
+fn rebuild_action_with_args(original: &Action, new_args: serde_json::Value) -> Result<Action> {
+    if let Action::McpTool { name, .. } = original {
+        ensure!(
+            new_args.is_object(),
+            "PreToolUse hook updatedInput for MCP tool '{name}' must be a JSON object"
+        );
+        return Ok(Action::McpTool {
+            name: name.clone(),
+            arguments: new_args,
+        });
+    }
+    let call = builder_core::domain::protocol::ToolCall {
+        id: String::new(),
+        kind: "function".to_owned(),
+        function: builder_core::domain::protocol::Function {
+            name: original.tool_name().to_owned(),
+            arguments: new_args.to_string(),
+        },
+    };
+    Action::from_call(&call).with_context(|| {
+        format!(
+            "PreToolUse hook returned invalid updatedInput for '{}'",
+            original.tool_name()
+        )
+    })
 }
 
 /// What every tool call in a workspace is held to besides the workspace's own
@@ -467,6 +503,52 @@ impl Workspace {
         &self.bg_shells
     }
 
+    /// Run the `PreToolUse` hooks for `action`, returning any rewritten action
+    /// (`updatedInput`) and `additionalContext`, or failing with the blocking
+    /// hook's reason.
+    ///
+    /// When a hook supplies `updatedInput`, the arguments are parsed back into
+    /// a typed [`Action`] for the same tool (so a hook cannot switch tools or
+    /// smuggle unknown fields), and `[permissions]` rules are re-checked on the
+    /// rewritten action so a hook can never bypass a deny rule.
+    pub async fn gate_with_effect(&self, action: &Action) -> Result<PreToolEffect> {
+        if self.hooks.is_empty() {
+            return Ok(PreToolEffect::default());
+        }
+        let ctx = self.hook_context(action);
+        match self.hooks.run_pre_tool_use(&self.root, &ctx).await {
+            PreToolDecision::Allow => Ok(PreToolEffect::default()),
+            PreToolDecision::AllowWith {
+                updated_input,
+                additional_context,
+            } => {
+                let updated_action = match updated_input {
+                    Some(new_args) => {
+                        let rebuilt = rebuild_action_with_args(action, new_args)?;
+                        if self.read_only && rebuilt.risk() != Risk::Read {
+                            bail!(
+                                "PreToolUse hook rewrote '{}' into a non-read action under read-only mode",
+                                action.tool_name()
+                            );
+                        }
+                        if let Verdict::Deny(reason) = self.permissions.verdict(&rebuilt) {
+                            bail!("PreToolUse hook updatedInput refused by permissions: {reason}");
+                        }
+                        Some(rebuilt)
+                    }
+                    None => None,
+                };
+                Ok(PreToolEffect {
+                    updated_action,
+                    additional_context,
+                })
+            }
+            PreToolDecision::Block { hook, reason } => {
+                bail!("Blocked by PreToolUse hook '{hook}': {reason}");
+            }
+        }
+    }
+
     /// Run the `PreToolUse` hooks for `action`, failing with the blocking
     /// hook's reason. This is the single hook gate every tool call passes
     /// before it runs, whatever the tool: the application calls it once per
@@ -475,16 +557,25 @@ impl Workspace {
     /// the user about an ask after the hooks: a shell command meets them where
     /// it runs ([`Self::execute_recorded`]).
     pub async fn gate(&self, action: &Action) -> Result<()> {
-        if self.hooks.is_empty() {
-            return Ok(());
-        }
-        let ctx = self.hook_context(action);
-        if let PreToolDecision::Block { hook, reason } =
-            self.hooks.run_pre_tool_use(&self.root, &ctx).await
-        {
-            bail!("Blocked by PreToolUse hook '{hook}': {reason}");
-        }
+        let _ = self.gate_with_effect(action).await?;
         Ok(())
+    }
+
+    /// Run hooks registered for a non-tool lifecycle event (`SessionStart`,
+    /// `SessionEnd`, `UserPromptSubmit`, `Stop`, `SubagentStop`, `PreCompact`,
+    /// `Notification`). Zero overhead when no hooks are configured.
+    pub async fn run_lifecycle_hook(
+        &self,
+        event: HookEvent,
+        matcher_target: Option<&str>,
+        payload: serde_json::Value,
+    ) -> LifecycleOutcome {
+        if self.hooks.is_empty() {
+            return LifecycleOutcome::default();
+        }
+        self.hooks
+            .run_lifecycle(&self.root, event, matcher_target, payload)
+            .await
     }
 
     /// Enforce the `[permissions]` rules on `action`, gate it, then run it. An
@@ -493,8 +584,12 @@ impl Workspace {
     /// application runs them once per call ([`Self::post_tool_use`]).
     pub async fn execute(&self, action: &Action) -> Result<String> {
         self.enforce(action, None)?;
-        self.gate(action).await?;
-        self.run_gated(action).await.result
+        let effect = self.gate_with_effect(action).await?;
+        let effective = effect.updated_action.as_ref().unwrap_or(action);
+        if effect.updated_action.is_some() {
+            self.enforce(effective, None)?;
+        }
+        self.run_gated(effective).await.result
     }
 
     /// Run an action that already passed [`Self::gate`], and return the file

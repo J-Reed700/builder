@@ -125,6 +125,19 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
                         ResponseOutcome::Continue => continue,
                         ResponseOutcome::Done => {
                             if self.answered()? == Next::Done {
+                                let _ = self
+                                    .access
+                                    .agent()
+                                    .workspace
+                                    .run_lifecycle_hook(
+                                        builder_tools::HookEvent::Stop,
+                                        None,
+                                        serde_json::json!({
+                                            "session_id": self.access.agent().session,
+                                            "model": self.access.agent().profile.model,
+                                        }),
+                                    )
+                                    .await;
                                 return Ok(());
                             }
                         }

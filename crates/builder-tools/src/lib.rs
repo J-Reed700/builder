@@ -13,7 +13,10 @@ pub mod security;
 pub mod web;
 
 pub use code::semantic::{LspOperation, LspQuery};
-pub use extensions::hooks::{HookConfig, HookContext, HookRunner, PostToolOutput, PreToolDecision};
+pub use extensions::hooks::{
+    HookConfig, HookContext, HookEvent, HookRunner, LifecycleHook, LifecycleHookOutput,
+    LifecycleOutcome, PostToolOutput, PreToolDecision,
+};
 pub use registry::action::{
     ASK_USER_TOOL, Action, MAX_EDITS, MAX_USER_QUESTION_OPTIONS, MAX_USER_QUESTIONS,
     PHASE_HANDOFF_TOOL, PhaseHandoffOutcome, REVIEW_TOOL, Risk, SUBAGENT_DESCRIPTION_BYTES,
@@ -34,7 +37,7 @@ pub use text::nearest;
 pub use workspace::{
     BACKUPS_REL_DIR, BackupPruneStats, BackupRetentionPolicy, BgJobInfo, BgJobStatus,
     BgShellManager, DEFAULT_MAX_BACKUP_BYTES, DEFAULT_MAX_BACKUP_COUNT, FileEdit,
-    FileMutationRecord, MAX_FILE, MAX_PATCH_EDITS, Recorded, SPILL_THRESHOLD_BYTES, ShellFailure,
-    ShellFailureKind, SpilledOutput, Workspace, WorkspacePolicy, diagnostics, hashline,
-    is_sensitive_path, validate_backup_path,
+    FileMutationRecord, MAX_FILE, MAX_PATCH_EDITS, PreToolEffect, Recorded, SPILL_THRESHOLD_BYTES,
+    ShellFailure, ShellFailureKind, SpilledOutput, Workspace, WorkspacePolicy, diagnostics,
+    hashline, is_sensitive_path, validate_backup_path,
 };

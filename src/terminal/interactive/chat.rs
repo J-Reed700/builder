@@ -13,10 +13,10 @@ use super::{
     routing::handle_routing_command,
     session_commands::{
         handle_approval_command, handle_connect_command, handle_escalate_command,
-        handle_plan_command, handle_profile_command, handle_rewind_command, handle_undo_command,
-        print_status_panel,
+        handle_fork_command, handle_plan_command, handle_profile_command, handle_rewind_command,
+        handle_undo_command, print_status_panel, resolve_custom_command,
     },
-    session_routing, start_idle_work, submit_prepared,
+    session_routing, start_idle_work, submit_prepared_with_context,
     tasks::{InteractivePoll, handle_tasks_command, inspect_subagent_transcript},
 };
 use anyhow::Result;
@@ -60,6 +60,8 @@ pub(super) struct Chat<'a> {
     /// A delivery of subagent reports that failed waits for the person's next
     /// input before it is tried again, rather than failing at every prompt.
     deliveries_held: bool,
+    /// Session locks acquired for sessions created via `/fork` during this chat.
+    fork_locks: Vec<builder_store::SessionGuard>,
 }
 
 /// Whether the chat goes on after a line.
@@ -151,7 +153,13 @@ impl<'a> Chat<'a> {
             editor: Composer::default(),
             plain,
             deliveries_held: false,
+            fork_locks: Vec::new(),
         })
+    }
+
+    /// Run `SessionStart` hooks when the interactive chat opens.
+    pub(super) async fn run_session_start(&self) -> builder_tools::LifecycleOutcome {
+        self.agent.run_session_start_hooks().await
     }
 
     /// Send the prompt the session was started with. It came from the command
@@ -189,6 +197,7 @@ impl<'a> Chat<'a> {
             .wait_until_idle(std::time::Duration::from_secs(5))
             .await;
         maintenance::stop(&mut self.idle_work).await;
+        let _ = self.agent.run_session_end_hooks().await;
         if let Err(error) = self.state.save_state(self.store, self.agent) {
             report(&error);
         }
@@ -455,6 +464,13 @@ impl<'a> Chat<'a> {
                 let undone = handle_undo_command(line, self.agent, self.store);
                 self.took_back(undone);
             }
+            _ if let Some(args) = arguments(line, "/fork") => {
+                self.pause_upkeep().await;
+                match handle_fork_command(args, self.agent, self.store, &mut self.state) {
+                    Ok(guard) => self.fork_locks.push(guard),
+                    Err(error) => report(&error),
+                }
+            }
             _ if let Some(path) = line.strip_prefix("/attach ")
                 && !line.contains('\n') =>
             {
@@ -476,6 +492,11 @@ impl<'a> Chat<'a> {
                 self.pause_upkeep().await;
                 self.say(args, Attach::Command).await;
             }
+            _ if let Some((name, expanded)) = resolve_custom_command(self.agent, line) => {
+                eprintln!("  {} {}", style("command").dim(), ui::safe(&name));
+                self.pause_upkeep().await;
+                self.say(&expanded, Attach::Composer).await;
+            }
             _ if let Some(problem) = unknown_command(line) => eprintln!("{problem}"),
             _ => {
                 self.pause_upkeep().await;
@@ -488,8 +509,16 @@ impl<'a> Chat<'a> {
     /// Save `text` as the person's message, with the pictures `attach` finds
     /// in it, and drive the turn it starts.
     async fn say(&mut self, text: &str, attach: Attach<'_>) {
-        let sent = prepare_images(self.agent, text, attach)
-            .and_then(|prepared| submit_prepared(self.agent, self.store, prepared));
+        let prepared = match prepare_images(self.agent, text, attach) {
+            Ok(prepared) => prepared,
+            Err(error) => return report(&error),
+        };
+        let hook_context = match self.agent.run_user_prompt_hooks(&prepared.text).await {
+            Ok(ctx) => ctx,
+            Err(error) => return report(&error),
+        };
+        let sent =
+            submit_prepared_with_context(self.agent, self.store, prepared, hook_context.as_deref());
         self.send(sent).await;
     }
 

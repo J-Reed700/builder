@@ -63,6 +63,13 @@ impl RunSetup {
         {
             definitions.extend(extensions.all_extension_tool_definitions().await);
         }
+        if let Some(filter) = &agent.tool_filter {
+            definitions.retain(|def| {
+                def["function"]["name"]
+                    .as_str()
+                    .is_some_and(|name| filter.permits(name))
+            });
+        }
         let mut runtime = SessionRuntimeConfig::from_profile(&agent.profile);
         if !agent.session.is_empty() {
             runtime.prompt_cache_key = Some(prompt_cache_key_for_session(&agent.session));

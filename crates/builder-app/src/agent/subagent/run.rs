@@ -8,8 +8,9 @@ use super::{
     progress::Progress,
     report::final_answer,
     spec::{
-        CONCLUDE, Delegated, WorktreeSubagentRequest, WorktreeSubagentResult, isolation_spec,
-        prepare_child_profile, validate_requested_model, validate_subagent_inputs,
+        CONCLUDE, Delegated, ToolAllowlist, WorktreeSubagentRequest, WorktreeSubagentResult,
+        isolation_spec_with_custom, prepare_child_profile, validate_requested_model,
+        validate_subagent_inputs,
     },
 };
 use crate::agent::{
@@ -40,11 +41,11 @@ type Emit<'a, 'b> = RefCell<&'a mut (dyn FnMut(AgentEvent) + 'b)>;
 /// What differs between the children `delegate` and `delegate_worktree` run.
 struct ChildSetup<'a> {
     title: String,
-    system: &'static str,
+    system: std::borrow::Cow<'static, str>,
     /// What the parent's progress line calls the subagent.
     progress_label: String,
     prompt: &'a str,
-    tools: &'static [&'static str],
+    tools: ToolAllowlist,
     workspace: builder_tools::Workspace,
     approval: ApprovalMode,
 }
@@ -136,7 +137,8 @@ impl<P: Provider> Agent<P> {
         } = setup;
         self.with_child_model(requested_model, async |profile| {
             let mut child_store = store.reopen()?;
-            let session = child_store.create_subagent(&self.session, &call.id, &title, system)?;
+            let session =
+                child_store.create_subagent(&self.session, &call.id, &title, system.as_ref())?;
             let isolation = if approval == ApprovalMode::Trust {
                 SubagentIsolation::Worktree
             } else {
@@ -249,6 +251,21 @@ impl<P: Provider> Agent<P> {
                     report: None,
                 },
             );
+            let _ = self
+                .workspace
+                .run_lifecycle_hook(
+                    builder_tools::HookEvent::SubagentStop,
+                    Some(progress_label.as_str()),
+                    serde_json::json!({
+                        "session_id": session,
+                        "parent_session_id": self.session,
+                        "description": progress_label,
+                        "status": status.as_str(),
+                        "actions": progress.actions,
+                        "elapsed_ms": started_at.elapsed().as_millis() as u64,
+                    }),
+                )
+                .await;
             Ok(ChildRun {
                 written,
                 calls: progress.actions,
@@ -272,7 +289,12 @@ impl<P: Provider> Agent<P> {
         emit: &Emit<'_, '_>,
     ) -> Result<String> {
         validate_subagent_inputs(description, prompt)?;
-        let spec = isolation_spec(SubagentIsolation::ReadOnly, description);
+        let custom = self
+            .extensions
+            .as_ref()
+            .and_then(|ext| ext.resolve_custom_agent(description, prompt));
+        let effective_model = model.or_else(|| custom.and_then(|c| c.model.as_deref()));
+        let spec = isolation_spec_with_custom(SubagentIsolation::ReadOnly, description, custom);
         let ChildRun {
             written,
             calls,
@@ -282,7 +304,7 @@ impl<P: Provider> Agent<P> {
             .run_child(
                 store,
                 call,
-                model,
+                effective_model,
                 ChildSetup {
                     title: spec.title,
                     system: spec.system,
@@ -332,8 +354,15 @@ impl<P: Provider> Agent<P> {
     ) -> Result<WorktreeSubagentResult> {
         validate_subagent_inputs(req.description, req.prompt)?;
 
+        let custom = self
+            .extensions
+            .as_ref()
+            .and_then(|ext| ext.resolve_custom_agent(req.description, req.prompt));
+        let effective_model = req
+            .model
+            .or_else(|| custom.and_then(|c| c.model.as_deref()));
         let mut worktree = IsolatedWorktree::create(self.workspace.root())?;
-        let spec = isolation_spec(SubagentIsolation::Worktree, req.description);
+        let spec = isolation_spec_with_custom(SubagentIsolation::Worktree, req.description, custom);
         let ChildRun {
             written,
             calls,
@@ -343,7 +372,7 @@ impl<P: Provider> Agent<P> {
             .run_child(
                 store,
                 call,
-                req.model,
+                effective_model,
                 ChildSetup {
                     title: spec.title,
                     system: spec.system,
