@@ -94,6 +94,49 @@ fn auto_detects_servers_from_workspace_markers() {
     std::fs::write(go_dir.path().join("go.mod"), "module example").unwrap();
     let go = detect_server_with(go_dir.path(), None, |bin| bin == "gopls").unwrap();
     assert_eq!(go.server, "gopls");
+
+    // Expanded language server auto-detection: vtsls, ruff, clangd, jdtls, ruby-lsp, csharp-ls.
+    let vtsls = detect_server_with(ts_dir.path(), Some(Path::new("app.ts")), |bin| {
+        bin == "vtsls"
+    })
+    .unwrap();
+    assert_eq!(vtsls.server, "vtsls");
+    assert_eq!(vtsls.args, vec!["--stdio"]);
+
+    let ruff = detect_server_with(py_dir.path(), Some(Path::new("mod.py")), |bin| {
+        bin == "ruff"
+    })
+    .unwrap();
+    assert_eq!(ruff.server, "ruff");
+    assert_eq!(ruff.args, vec!["server"]);
+
+    let cpp_dir = tempfile::tempdir().unwrap();
+    std::fs::write(cpp_dir.path().join("compile_commands.json"), "[]").unwrap();
+    let clangd = detect_server_with(cpp_dir.path(), None, |bin| bin == "clangd").unwrap();
+    assert_eq!(clangd.server, "clangd");
+    assert_eq!(clangd.language, "c");
+
+    let java_dir = tempfile::tempdir().unwrap();
+    std::fs::write(java_dir.path().join("pom.xml"), "<project/>").unwrap();
+    let jdtls = detect_server_with(java_dir.path(), None, |bin| bin == "jdtls").unwrap();
+    assert_eq!(jdtls.server, "jdtls");
+    assert_eq!(jdtls.language, "java");
+
+    let rb_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        rb_dir.path().join("Gemfile"),
+        "source 'https://rubygems.org'",
+    )
+    .unwrap();
+    let ruby = detect_server_with(rb_dir.path(), None, |bin| bin == "ruby-lsp").unwrap();
+    assert_eq!(ruby.server, "ruby-lsp");
+    assert_eq!(ruby.language, "ruby");
+
+    let cs_dir = tempfile::tempdir().unwrap();
+    std::fs::write(cs_dir.path().join("App.csproj"), "<Project/>").unwrap();
+    let csharp = detect_server_with(cs_dir.path(), None, |bin| bin == "csharp-ls").unwrap();
+    assert_eq!(csharp.server, "csharp-ls");
+    assert_eq!(csharp.language, "csharp");
 }
 
 /// A scripted stdio language server plus the logs it writes.
@@ -156,6 +199,33 @@ while True:
             os.remove({crash_flag:?})
             sys.exit(1)
         send_msg({{"jsonrpc": "2.0", "id": msg["id"], "result": [{{"range": {{"start": {{"line": 0, "character": 0}}}}}}]}})
+    elif method == "textDocument/hover":
+        send_msg({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"contents": {{"kind": "markdown", "value": "fn alpha()"}}}}}})
+    elif method == "textDocument/documentSymbol":
+        send_msg({{"jsonrpc": "2.0", "id": msg["id"], "result": [{{"name": "alpha", "kind": 12}}]}})
+    elif method == "workspace/symbol":
+        q = msg.get("params", {{}}).get("query", "")
+        send_msg({{"jsonrpc": "2.0", "id": msg["id"], "result": [{{"name": f"matched_{{q}}", "kind": 12}}]}})
+    elif method == "textDocument/implementation":
+        send_msg({{"jsonrpc": "2.0", "id": msg["id"], "result": [{{"uri": "file:///impl.rs", "range": {{"start": {{"line": 2, "character": 0}}}}}}]}})
+    elif method in ("textDocument/didOpen", "textDocument/didChange"):
+        doc = msg.get("params", {{}}).get("textDocument", {{}})
+        uri = doc.get("uri")
+        ver = doc.get("version")
+        text = doc.get("text")
+        if text is None:
+            changes = msg.get("params", {{}}).get("contentChanges", [])
+            text = changes[0].get("text", "") if changes else ""
+        if "TYPE_ERROR" in text:
+            send_msg({{
+                "jsonrpc": "2.0",
+                "method": "textDocument/publishDiagnostics",
+                "params": {{
+                    "uri": uri,
+                    "version": ver,
+                    "diagnostics": [{{"severity": 1, "range": {{"start": {{"line": 0, "character": 4}}}}, "message": "mismatched types"}}]
+                }}
+            }})
     elif method == "shutdown":
         if os.path.exists({stall_shutdown:?}):
             time.sleep(30)
@@ -743,4 +813,127 @@ async fn lsp_session_enforces_sandbox_policy_permission_deny_and_bounds_document
     assert!(session.documents.contains_key("file:///b.rs"));
     assert!(session.documents.contains_key("file:///c.rs"));
     session.graceful_shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn lsp_session_supports_hover_document_symbol_workspace_symbol_and_implementation() {
+    use super::{LspOperation, session::QueryParams};
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("lib.rs");
+    std::fs::write(&file, "fn alpha() {}\n").unwrap();
+    let uri = url::Url::from_file_path(&file).unwrap().to_string();
+    let mock = write_mock_lsp();
+
+    let mut session = LspSession::spawn(
+        dir.path(),
+        "python3",
+        &[mock.script.to_string_lossy().into_owned()],
+        &SandboxPolicy::default(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let hover = session
+        .run_operation(QueryParams {
+            uri: Some(&uri),
+            language: Some("rust"),
+            source: Some("fn alpha() {}\n"),
+            line: 0,
+            character: 3,
+            query: None,
+            operation: LspOperation::Hover,
+            diagnostic_wait_secs: 2,
+        })
+        .await
+        .unwrap();
+    assert_eq!(hover["result"]["contents"]["value"], "fn alpha()");
+
+    let doc_sym = session
+        .run_operation(QueryParams {
+            uri: Some(&uri),
+            language: Some("rust"),
+            source: Some("fn alpha() {}\n"),
+            line: 0,
+            character: 0,
+            query: None,
+            operation: LspOperation::DocumentSymbol,
+            diagnostic_wait_secs: 2,
+        })
+        .await
+        .unwrap();
+    assert_eq!(doc_sym["result"][0]["name"], "alpha");
+
+    let ws_sym = session
+        .run_operation(QueryParams {
+            uri: None,
+            language: None,
+            source: None,
+            line: 0,
+            character: 0,
+            query: Some("alpha"),
+            operation: LspOperation::WorkspaceSymbol,
+            diagnostic_wait_secs: 2,
+        })
+        .await
+        .unwrap();
+    assert_eq!(ws_sym["result"][0]["name"], "matched_alpha");
+
+    let impls = session
+        .run_operation(QueryParams {
+            uri: Some(&uri),
+            language: Some("rust"),
+            source: Some("fn alpha() {}\n"),
+            line: 0,
+            character: 3,
+            query: None,
+            operation: LspOperation::Implementation,
+            diagnostic_wait_secs: 2,
+        })
+        .await
+        .unwrap();
+    assert_eq!(impls["result"][0]["uri"], "file:///impl.rs");
+
+    session.graceful_shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn lazy_warmup_starts_lsp_on_edit_and_fires_typechecker_diagnostics() {
+    use super::detect::DetectedServer;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("lib.rs");
+    let broken = "fn alpha() { TYPE_ERROR }\n";
+    std::fs::write(&file, broken).unwrap();
+    let mock = write_mock_lsp();
+    let pool = LspPool::new(Duration::from_secs(60), 4);
+    let detected = DetectedServer {
+        server: "python3".into(),
+        args: vec![mock.script.to_string_lossy().into_owned()],
+        language: "rust",
+    };
+
+    // Cold pool lazily warms up and returns LSP error diagnostics cleanly.
+    let diags = pool
+        .warm_or_lazy_error_diagnostics_with_server(super::pool::WarmupTarget {
+            workspace_root: dir.path(),
+            resolved_path: &file,
+            source: broken,
+            sandbox: &SandboxPolicy::default(),
+            detected,
+            warm_timeout: Duration::from_secs(2),
+            lazy_wait: Duration::from_secs(2),
+        })
+        .await
+        .expect("lazy warm-up should yield LSP diagnostics");
+    assert_eq!(diags.len(), 1);
+    assert_eq!(diags[0].message, "mismatched types");
+    assert_eq!(diags[0].line, 1);
+    assert_eq!(diags[0].col, 5);
+    assert_eq!(pool.active_count().await, 1);
+
+    pool.shutdown_all().await;
 }

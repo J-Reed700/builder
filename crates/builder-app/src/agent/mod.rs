@@ -48,7 +48,7 @@ use builder_core::domain::{
 };
 use builder_provider::{Endpoint, Provider};
 use builder_tools::Workspace;
-pub use events::{AgentEvent, SubagentActivity, SummaryStage};
+pub use events::{AgentEvent, SubagentActivity, SummaryStage, UserQuestionHandler};
 pub use micro_compact::{
     ActiveTurnProtection, CompactionBudget, MICRO_COMPACT_BULKY_BYTES, MICRO_COMPACT_RECENT_ROUNDS,
     MaskWatermark, MicroCompactPolicy, MicroCompactStats, OUTBOUND_MASK_TARGET_PERCENT,
@@ -250,6 +250,9 @@ pub struct Agent<P> {
     pub trim_reported: std::sync::atomic::AtomicBool,
     /// KV-cache-safe discrete watermark of pinned outbound observation masks.
     pub mask_watermark: std::sync::Mutex<micro_compact::MaskWatermark>,
+    /// Optional interactive handler for `ask_user` structured clarification
+    /// prompts. `None` in headless, non-interactive, and subagent runs.
+    pub question_handler: Option<Arc<dyn UserQuestionHandler>>,
 }
 
 impl<P> Agent<P> {
@@ -284,7 +287,20 @@ impl<P> Agent<P> {
             review_report: Default::default(),
             trim_reported: Default::default(),
             mask_watermark: Default::default(),
+            question_handler: None,
         }
+    }
+
+    /// Attach a [`UserQuestionHandler`] so interactive sessions can answer
+    /// structured `ask_user` clarification calls.
+    pub fn with_question_handler(mut self, handler: Arc<dyn UserQuestionHandler>) -> Self {
+        self.question_handler = Some(handler);
+        self
+    }
+
+    /// Replace or clear the [`UserQuestionHandler`] attached to this agent.
+    pub fn set_question_handler(&mut self, handler: Option<Arc<dyn UserQuestionHandler>>) {
+        self.question_handler = handler;
     }
 
     /// Give the agent a memory runtime (or none).

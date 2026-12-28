@@ -1,3 +1,4 @@
+mod ask_user;
 mod chat;
 mod compaction;
 mod cost;

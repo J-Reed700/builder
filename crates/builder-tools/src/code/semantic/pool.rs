@@ -1,7 +1,11 @@
-//! Bounded warm LSP session pool, idle eviction, and public query entrypoints.
+//! Bounded warm LSP session pool, idle eviction, lazy background warm-up,
+//! and public query entrypoints.
 
 use super::{
-    detect::{detect_server, server_matches_language},
+    LspOperation,
+    detect::{
+        DetectedServer, detect_server, detect_server_for_auto_warmup, server_matches_language,
+    },
     protocol::{WarmDiagnostic, extract_warm_error_diagnostics, response},
     result::fit_result,
     session::{LspKey, LspSession, QueryParams},
@@ -9,13 +13,13 @@ use super::{
 use crate::{
     Action, Workspace,
     code::{lang, research::Snapshot},
-    security::{permission_rules::Verdict, redact},
+    security::{permission_rules::Verdict, redact, sandbox::SandboxPolicy},
 };
 use anyhow::{Context, Result, bail, ensure};
 use builder_core::domain::research::SymbolFeature;
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::Path,
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
@@ -24,8 +28,31 @@ use tokio::{sync::Mutex, task::JoinSet};
 
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const DEFAULT_MAX_SESSIONS: usize = 8;
+/// Cooldown after a failed background warm-up so broken servers are not
+/// repeatedly respawned on every file edit.
+const WARMUP_FAILURE_COOLDOWN: Duration = Duration::from_secs(60);
+/// Upper bound for background LSP initialization during lazy warm-up.
+const BACKGROUND_WARMUP_DEADLINE: Duration = Duration::from_secs(20);
 
 pub(super) type SessionSlot = Arc<Mutex<Option<LspSession>>>;
+
+/// Direct read-safe `lsp` tool query parameters.
+#[derive(Debug, Clone)]
+pub struct LspQuery {
+    pub operation: LspOperation,
+    pub path: Option<String>,
+    pub line: Option<usize>,
+    pub character: Option<usize>,
+    pub query: Option<String>,
+}
+
+/// Result of checking whether a warm session is already present for diagnostics.
+enum WarmLookup {
+    /// A warm session existed (and returned `Some(diags)` or timed out `None`).
+    Warm(Option<Vec<WarmDiagnostic>>),
+    /// No warm session exists for this workspace/language.
+    Cold,
+}
 
 /// Pool of warm, initialized LSP sessions keyed by `(workspace_root, server, args)`.
 pub struct LspPool {
@@ -33,6 +60,11 @@ pub struct LspPool {
     /// Graceful shutdowns of evicted sessions, running detached from the
     /// request that evicted them. [`LspPool::shutdown_all`] awaits them.
     pub(super) shutdowns: std::sync::Mutex<JoinSet<()>>,
+    /// Keys currently being warmed in the background (prevents duplicate spawns
+    /// across rapid consecutive edits).
+    warming: Arc<std::sync::Mutex<HashSet<LspKey>>>,
+    /// Recent background warm-up failures with timestamp for cooldown backoff.
+    failed_warmups: Arc<std::sync::Mutex<HashMap<LspKey, Instant>>>,
     idle_timeout: Duration,
     max_sessions: usize,
     /// The runtime every session's process and pipes belong to, so a warm
@@ -61,13 +93,24 @@ impl Default for LspPool {
 
 struct PreparedQuery {
     key: LspKey,
-    uri: String,
-    language: &'static str,
-    source: String,
+    uri: Option<String>,
+    language: Option<&'static str>,
+    source: Option<String>,
     baseline: Snapshot,
     line: usize,
     character: usize,
-    feature: SymbolFeature,
+    query: Option<String>,
+    operation: LspOperation,
+}
+
+pub(super) struct WarmupTarget<'a> {
+    pub(super) workspace_root: &'a Path,
+    pub(super) resolved_path: &'a Path,
+    pub(super) source: &'a str,
+    pub(super) sandbox: &'a SandboxPolicy,
+    pub(super) detected: DetectedServer,
+    pub(super) warm_timeout: Duration,
+    pub(super) lazy_wait: Duration,
 }
 
 impl LspPool {
@@ -76,6 +119,8 @@ impl LspPool {
         Self {
             slots: Mutex::new(HashMap::new()),
             shutdowns: std::sync::Mutex::new(JoinSet::new()),
+            warming: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            failed_warmups: Arc::new(std::sync::Mutex::new(HashMap::new())),
             idle_timeout,
             max_sessions: max_sessions.max(1),
             runtime: tokio::runtime::Builder::new_multi_thread()
@@ -209,9 +254,25 @@ impl LspPool {
         source: &str,
         timeout: Duration,
     ) -> Option<Vec<WarmDiagnostic>> {
+        match self
+            .query_warm_diagnostics(workspace_root, resolved_path, source, timeout)
+            .await
+        {
+            WarmLookup::Warm(diags) => diags,
+            WarmLookup::Cold => None,
+        }
+    }
+
+    async fn query_warm_diagnostics(
+        &self,
+        workspace_root: &Path,
+        resolved_path: &Path,
+        source: &str,
+        timeout: Duration,
+    ) -> WarmLookup {
         let language = lang::lsp_language_id(resolved_path);
         if language == "plaintext" {
-            return None;
+            return WarmLookup::Warm(None);
         }
         let candidates: Vec<(String, SessionSlot)> = {
             let map = self.slots.lock().await;
@@ -235,9 +296,18 @@ impl LspPool {
                 break;
             }
         }
-        let uri = url::Url::from_file_path(resolved_path).ok()?.to_string();
-        let mut guard = chosen?;
-        let mut session = guard.take()?;
+        let Some(mut guard) = chosen else {
+            return WarmLookup::Cold;
+        };
+        let Some(uri) = url::Url::from_file_path(resolved_path)
+            .ok()
+            .map(|u| u.to_string())
+        else {
+            return WarmLookup::Warm(None);
+        };
+        let Some(mut session) = guard.take() else {
+            return WarmLookup::Cold;
+        };
         let id = session.next_id;
         session.next_id += 1;
         let started = Instant::now();
@@ -250,7 +320,7 @@ impl LspPool {
         .await
         {
             Ok(Ok(version)) => version,
-            Ok(Err(_)) | Err(_) => return None,
+            Ok(Err(_)) | Err(_) => return WarmLookup::Warm(None),
         };
         // Fast path: if the server already published diagnostics for this exact
         // document version, return them immediately without blocking.
@@ -260,7 +330,7 @@ impl LspPool {
             let payload = cached_payload.clone();
             session.last_used = Instant::now();
             *guard = Some(session);
-            return extract_warm_error_diagnostics(&payload);
+            return WarmLookup::Warm(extract_warm_error_diagnostics(&payload));
         }
         let remaining = timeout.saturating_sub(started.elapsed());
         let read_result = tokio::time::timeout(
@@ -288,12 +358,205 @@ impl LspPool {
                     session.last_used = Instant::now();
                     *guard = Some(session);
                 }
-                return None;
+                return WarmLookup::Warm(None);
             }
             // Protocol/EOF error: drop the broken session.
-            Ok(Err(_)) => return None,
+            Ok(Err(_)) => return WarmLookup::Warm(None),
         };
-        extract_warm_error_diagnostics(&payload)
+        WarmLookup::Warm(extract_warm_error_diagnostics(&payload))
+    }
+
+    /// Query error diagnostics from a warm LSP session for `(workspace_root, resolved_path)`,
+    /// or lazily kick off a non-blocking background warm-up for an installed language
+    /// server if none is running yet.
+    ///
+    /// Waits at most `lazy_wait` for a newly-launched server to initialize and
+    /// publish diagnostics so fast servers fire on the first edit while slower
+    /// servers (such as `rust-analyzer`) finish warming in the background
+    /// without stalling the edit.
+    pub async fn warm_or_lazy_error_diagnostics(
+        &self,
+        workspace_root: &Path,
+        resolved_path: &Path,
+        source: &str,
+        sandbox: &SandboxPolicy,
+        warm_timeout: Duration,
+        lazy_wait: Duration,
+    ) -> Option<Vec<WarmDiagnostic>> {
+        match self
+            .query_warm_diagnostics(workspace_root, resolved_path, source, warm_timeout)
+            .await
+        {
+            WarmLookup::Warm(diags) => return diags,
+            WarmLookup::Cold => {}
+        }
+        let detected = detect_server_for_auto_warmup(workspace_root, resolved_path)?;
+        self.lazy_warmup_and_query(WarmupTarget {
+            workspace_root,
+            resolved_path,
+            source,
+            sandbox,
+            detected,
+            warm_timeout,
+            lazy_wait,
+        })
+        .await
+    }
+
+    #[cfg(test)]
+    pub(super) async fn warm_or_lazy_error_diagnostics_with_server(
+        &self,
+        target: WarmupTarget<'_>,
+    ) -> Option<Vec<WarmDiagnostic>> {
+        match self
+            .query_warm_diagnostics(
+                target.workspace_root,
+                target.resolved_path,
+                target.source,
+                target.warm_timeout,
+            )
+            .await
+        {
+            WarmLookup::Warm(diags) => return diags,
+            WarmLookup::Cold => {}
+        }
+        self.lazy_warmup_and_query(target).await
+    }
+
+    async fn lazy_warmup_and_query(&self, target: WarmupTarget<'_>) -> Option<Vec<WarmDiagnostic>> {
+        let language = lang::lsp_language_id(target.resolved_path);
+        if language == "plaintext" {
+            return None;
+        }
+        let uri = url::Url::from_file_path(target.resolved_path)
+            .ok()?
+            .to_string();
+        let key = LspKey {
+            workspace_root: target.workspace_root.to_path_buf(),
+            server: target.detected.server,
+            args: target.detected.args,
+            sandbox: target.sandbox.clone(),
+        };
+
+        // Respect failure cooldown so a broken server isn't respawned on every edit.
+        {
+            let failures = self
+                .failed_warmups
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(failed_at) = failures.get(&key)
+                && failed_at.elapsed() < WARMUP_FAILURE_COOLDOWN
+            {
+                return None;
+            }
+        }
+
+        // Deduplicate concurrent warm-ups for the same key.
+        {
+            let mut warming = self.warming.lock().unwrap_or_else(|e| e.into_inner());
+            if !warming.insert(key.clone()) {
+                return None;
+            }
+        }
+
+        let slot = match self.get_or_create_slot(&key).await {
+            Ok(slot) => slot,
+            Err(_) => {
+                self.warming
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&key);
+                return None;
+            }
+        };
+
+        let key_task = key.clone();
+        let source_owned = target.source.to_owned();
+        let runtime_handle = self.runtime().cloned();
+        let warming_ref = Arc::clone(&self.warming);
+        let failures_ref = Arc::clone(&self.failed_warmups);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<bool>();
+
+        let driver = async move {
+            let mut guard = slot.lock().await;
+            let already_alive = guard.as_mut().is_some_and(LspSession::is_alive);
+            let succeeded = if already_alive {
+                true
+            } else {
+                let spawn_res = tokio::time::timeout(
+                    BACKGROUND_WARMUP_DEADLINE,
+                    LspSession::spawn(
+                        &key_task.workspace_root,
+                        &key_task.server,
+                        &key_task.args,
+                        &key_task.sandbox,
+                        runtime_handle.as_ref(),
+                    ),
+                )
+                .await;
+                match spawn_res {
+                    Ok(Ok(mut session)) => {
+                        let _ = session.sync_document(&uri, language, &source_owned).await;
+                        *guard = Some(session);
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            drop(guard);
+            warming_ref
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key_task);
+            if !succeeded {
+                failures_ref
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key_task, Instant::now());
+            }
+            let _ = done_tx.send(succeeded);
+        };
+
+        let started = Instant::now();
+        match self.runtime() {
+            Some(rt) => {
+                rt.spawn(driver);
+            }
+            None => {
+                tokio::spawn(driver);
+            }
+        }
+
+        // Wait boundedly (`lazy_wait`) to see if initialization finishes quickly.
+        match tokio::time::timeout(target.lazy_wait, done_rx).await {
+            Ok(Ok(true)) => {
+                let remaining = target.warm_timeout.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    return None;
+                }
+                self.warm_error_diagnostics(
+                    target.workspace_root,
+                    target.resolved_path,
+                    target.source,
+                    remaining,
+                )
+                .await
+            }
+            _ => None,
+        }
+    }
+
+    /// Execute a direct read-safe `lsp` tool query using an auto-detected
+    /// curated language server (never arbitrary model-supplied commands).
+    pub async fn query_lsp(
+        &self,
+        workspace: &Workspace,
+        query: &LspQuery,
+        settings: &builder_config::PipelineSettings,
+    ) -> Result<Value> {
+        settings.validate()?;
+        let prepared = prepare_direct_lsp_query(workspace, query)?;
+        self.execute_prepared(workspace, prepared, settings).await
     }
 
     /// Execute a semantic query using a warm pooled server (spawning or
@@ -305,8 +568,16 @@ impl LspPool {
         settings: &builder_config::PipelineSettings,
     ) -> Result<Value> {
         settings.validate()?;
-        let prepared = prepare_query(workspace, request)?;
+        let prepared = prepare_research_query(workspace, request)?;
+        self.execute_prepared(workspace, prepared, settings).await
+    }
 
+    async fn execute_prepared(
+        &self,
+        workspace: &Workspace,
+        prepared: PreparedQuery,
+        settings: &builder_config::PipelineSettings,
+    ) -> Result<Value> {
         let slot = self.get_or_create_slot(&prepared.key).await?;
         let deadline = Duration::from_secs(settings.semantic_timeout_secs);
         let diag_wait = settings
@@ -314,12 +585,13 @@ impl LspPool {
             .min(settings.semantic_timeout_secs);
 
         let params = QueryParams {
-            uri: &prepared.uri,
+            uri: prepared.uri.as_deref(),
             language: prepared.language,
-            source: &prepared.source,
+            source: prepared.source.as_deref(),
             line: prepared.line,
             character: prepared.character,
-            feature: &prepared.feature,
+            query: prepared.query.as_deref(),
+            operation: prepared.operation,
             diagnostic_wait_secs: diag_wait,
         };
 
@@ -334,7 +606,7 @@ impl LspPool {
             Some(mut warm) => {
                 // Try the warm session first; if it crashed mid-request,
                 // transparently restart once and retry.
-                let attempt = tokio::time::timeout(deadline, warm.run_feature(params)).await;
+                let attempt = tokio::time::timeout(deadline, warm.run_operation(params)).await;
                 match attempt {
                     Ok(Ok(val)) => {
                         *guard = Some(warm);
@@ -361,8 +633,14 @@ impl LspPool {
         let (mut safe_result, omitted) = fit_result(result)?;
         redact::redact_json_value(&mut safe_result);
         let fresh = Snapshot::capture(workspace).is_ok_and(|s| s.hash == prepared.baseline.hash);
+        let source_hash = prepared
+            .source
+            .as_deref()
+            .map(|s| builder_core::domain::memory::digest(s.as_bytes()));
         Ok(json!({
-            "source_hash": builder_core::domain::memory::digest(prepared.source.as_bytes()),
+            "server": prepared.key.server,
+            "operation": prepared.operation.as_str(),
+            "source_hash": source_hash,
             "snapshot": prepared.baseline.summary(),
             "fresh": fresh,
             "result": if fresh { Some(safe_result) } else { None },
@@ -387,7 +665,7 @@ impl LspPool {
                 self.runtime(),
             )
             .await?;
-            let val = session.run_feature(params).await?;
+            let val = session.run_operation(params).await?;
             Ok::<_, anyhow::Error>((session, val))
         };
         let (session, val) = tokio::time::timeout(deadline, run)
@@ -431,7 +709,111 @@ impl LspPool {
     }
 }
 
-fn prepare_query(
+fn prepare_direct_lsp_query(workspace: &Workspace, query: &LspQuery) -> Result<PreparedQuery> {
+    // Enforce `[permissions]` deny rules on the `lsp` tool itself.
+    let action = Action::Lsp {
+        operation: query.operation,
+        path: query.path.clone(),
+        line: query.line,
+        character: query.character,
+        query: query.query.clone(),
+    };
+    if let Verdict::Deny(reason) = workspace.permissions().verdict(&action) {
+        bail!(
+            "DENIED: {reason}. The user's configuration refuses this in every approval mode. Do not retry it or work around it."
+        );
+    }
+
+    let path_str = query
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if query.operation.requires_path() {
+        ensure!(
+            path_str.is_some(),
+            "lsp `{}` requires a workspace-relative `path`",
+            query.operation.as_str()
+        );
+    }
+
+    let (line, character) = if query.operation.requires_position() {
+        let line = query.line.with_context(|| {
+            format!(
+                "lsp `{}` requires 0-based `line` and `character`",
+                query.operation.as_str()
+            )
+        })?;
+        let character = query.character.with_context(|| {
+            format!(
+                "lsp `{}` requires 0-based `line` and `character`",
+                query.operation.as_str()
+            )
+        })?;
+        (line, character)
+    } else {
+        (query.line.unwrap_or(0), query.character.unwrap_or(0))
+    };
+
+    let symbol_query = if query.operation == LspOperation::WorkspaceSymbol {
+        let q = query
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .context("lsp `workspace_symbol` requires a non-empty `query`")?;
+        ensure!(q.len() <= 256, "lsp `query` exceeds 256 bytes");
+        Some(q.to_owned())
+    } else {
+        None
+    };
+
+    let detected = detect_server(workspace.root(), path_str.map(Path::new))
+        .context("No supported language server detected on PATH for this workspace/file")?;
+
+    let (uri, language, source) = if let Some(path) = path_str {
+        let resolved_path = workspace.resolve(path)?;
+        let source = workspace.read(&resolved_path)?;
+        if query.operation.requires_position() {
+            ensure!(
+                source
+                    .lines()
+                    .nth(line)
+                    .is_some_and(|l| character <= l.encode_utf16().count()),
+                "Position ({line}:{character}) must be a valid zero-based UTF-16 source position"
+            );
+        }
+        let uri = url::Url::from_file_path(&resolved_path)
+            .map_err(|_| anyhow::anyhow!("Invalid source URI"))?
+            .to_string();
+        let language = lang::lsp_language_id(Path::new(path));
+        (Some(uri), Some(language), Some(source))
+    } else {
+        (None, None, None)
+    };
+
+    let baseline = Snapshot::capture(workspace)?;
+    let key = LspKey {
+        workspace_root: workspace.root().to_path_buf(),
+        server: detected.server,
+        args: detected.args,
+        sandbox: workspace.sandbox().clone(),
+    };
+
+    Ok(PreparedQuery {
+        key,
+        uri,
+        language,
+        source,
+        baseline,
+        line,
+        character,
+        query: symbol_query,
+        operation: query.operation,
+    })
+}
+
+fn prepare_research_query(
     workspace: &Workspace,
     request: &builder_core::domain::research::Request,
 ) -> Result<PreparedQuery> {
@@ -506,13 +888,14 @@ fn prepare_query(
 
     Ok(PreparedQuery {
         key,
-        uri,
-        language,
-        source,
+        uri: Some(uri),
+        language: Some(language),
+        source: Some(source),
         baseline,
         line,
         character,
-        feature: feature.clone(),
+        query: None,
+        operation: LspOperation::from(feature),
     })
 }
 
@@ -531,8 +914,8 @@ fn take_least_recently_used(map: &mut HashMap<LspKey, SessionSlot>) -> Option<Ls
     map.remove(&oldest)?.try_lock().ok()?.take()
 }
 
-/// Process-wide persistent workspace LSP pool used by [`query`] and
-/// [`query_with_settings`], which retires its idle sessions on a timer.
+/// Process-wide persistent workspace LSP pool used by [`query`], [`query_lsp`],
+/// and [`query_with_settings`], which retires its idle sessions on a timer.
 pub fn global_pool() -> &'static LspPool {
     static POOL: OnceLock<LspPool> = OnceLock::new();
     static REAPING: std::sync::Once = std::sync::Once::new();
@@ -581,4 +964,12 @@ pub async fn query_with_settings(
     global_pool()
         .query_with_settings(workspace, request, settings)
         .await
+}
+
+pub async fn query_lsp(
+    workspace: &Workspace,
+    query: &LspQuery,
+    settings: &builder_config::PipelineSettings,
+) -> Result<Value> {
+    global_pool().query_lsp(workspace, query, settings).await
 }
