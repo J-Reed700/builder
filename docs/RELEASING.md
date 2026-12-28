@@ -1,12 +1,9 @@
 # Releases
 
-Pushing a `v*` tag runs the release workflow. Formatting, workspace Clippy and
-tests, retrieval checks, browser recovery, terminal regressions, and the Docker
-gateway round trip must pass before target builds start. The Linux, macOS, and
-Windows archives and SHA-256 files are then attached to the GitHub Release.
+Push a tag starting with `v`. `.github/workflows/release.yml` then runs the tests,
+builds Builder for Linux (x86-64), macOS (Apple silicon) and Windows (x86-64),
+publishes the archives with checksums as a GitHub release, and pushes the gateway
+image to `ghcr.io/j-reed700/builder-gateway`.
 
-Running the workflow manually performs the same quality gates and target builds,
-and leaves the archives as workflow artifacts. It does not create a GitHub
-Release because there is no release tag. The gateway image job retains its
-existing behavior and publishes its metadata tags to GHCR after the quality
-gates pass.
+Starting the workflow by hand does the same, except that the archives are attached to
+the run and no release is created.

@@ -1,57 +1,34 @@
 <p align="center"><img src="../docs/assets/builder-mark.svg" width="72" alt="Builder logo"></p>
 <h1 align="center">Builder Remote</h1>
-<p align="center"><strong>Your coding agent, from any browser.</strong></p>
-<p align="center">The gateway relays the interface. Your code, model credentials, conversations, and tools stay on your computer.</p>
+<p align="center">Use Builder on your computer from any browser.</p>
 
-![Builder remote interface](../docs/design/refinement/browser.png)
+![Builder in a browser](../docs/design/refinement/browser.png)
 
-## Pick your setup
-
-| I want to… | Use |
-| :--- | :--- |
-| Open Builder in a browser on the same computer | [Local mode](#local-mode-no-docker) |
-| Reach Builder through a reverse proxy or tunnel | [Gateway quick start](#gateway-quick-start) |
-| Use Pangolin/Newt container discovery | [Pangolin recipe](#pangolinnewt-recipe) |
-| Keep the host connected after logout on Linux | [Install the host service](#keep-the-host-online-on-linux) |
-| Customize networking or security | [Advanced setup](../docs/REMOTE_CONTROL.md) |
-
-## Local mode—no Docker
-
-If the browser and Builder are on the same computer, this is all you need:
+## On the same computer
 
 ```sh
-builder -C /path/to/project remote
+cd /path/to/project
+builder remote
 ```
 
-Open `http://127.0.0.1:7432` and paste the token from the file path printed in
-the terminal. The server binds to loopback by default.
+Open `http://127.0.0.1:7432` and paste the token from the file it names.
 
-## Gateway quick start
+## From anywhere
 
-Builder Gateway works behind any HTTPS reverse proxy or authenticated tunnel
-that can forward WebSockets and an identity header. That includes setups built
-with Caddy, Nginx, Traefik, HAProxy, Pangolin/Newt, or a tunnel provider.
+Builder Gateway runs next to your HTTPS proxy or tunnel. Your computer connects out to
+it, so your files, model keys and sessions stay where they are.
 
-```text
-browser ──HTTPS──▶ your proxy / tunnel ──▶ Builder Gateway
-                                              ▲
-                                              │ outbound WSS
-                                              │
-                                      Builder on your computer
-```
-
-You need [Builder installed](../README.md#1-install) on the computer that owns
-the workspace, Docker Compose on the gateway host, and an HTTPS URL your browser
-can reach.
+You need Docker Compose where the gateway runs, and a proxy that signs users in, such as
+Caddy, Nginx, Traefik or Pangolin.
 
 ### 1. Start the gateway
 
-From this directory, create `.env` and set the public URL plus the header your
-proxy uses for the signed-in user:
-
 ```sh
+cd remote
 cp .env.example .env
 ```
+
+Edit `.env`:
 
 ```dotenv
 BUILDER_GATEWAY_ORIGIN=https://builder.example.com
@@ -61,45 +38,35 @@ COMPOSE_FILE=compose.yaml
 
 ```sh
 docker compose up -d
-docker compose ps builder-gateway
 ```
 
-Point the proxy at `http://127.0.0.1:8080`, or attach the gateway to the proxy's
-Docker network with `proxy-network.yaml`. Keep port 8080 private.
+### 2. Set up your proxy
 
-Your proxy configuration must:
+Point it at `http://127.0.0.1:8080`, or join its Docker network with
+`proxy-network.yaml` and `BUILDER_PROXY_NETWORK=NAME`. It must:
 
-- terminate HTTPS and forward WebSocket upgrades;
-- authenticate browser routes and pass a stable user value in the configured
-  identity header, replacing any client-supplied value; and
-- allow `/api/gateway/connect` through without an interactive login. Builder
-  authenticates that connector with its pairing code or saved device key.
+- forward WebSockets
+- set the header above to the signed-in user, replacing any value the client sent
+- let `/api/gateway/connect` through without a login
 
-### 2. Pair your computer
+Keep port `8080` private. If other containers share the network, also set
+[a proxy secret or trusted proxies](../docs/REMOTE_CONTROL.md#proxy-requirements).
 
-Open `https://builder.example.com`, sign in through your proxy, and click
-**Generate connect command**. Run the displayed command in the workspace you
-want Builder to control:
+### 3. Connect your computer
+
+Open your gateway's address, sign in and click **Generate connect command**. Run the
+command in your project's directory:
 
 ```sh
-cd /path/to/project
-builder remote connect https://builder.example.com --code CODE_FROM_DASHBOARD
+builder remote connect https://builder.example.com --code CODE
 ```
 
-The invitation expires after ten minutes. After pairing, Builder stores a
-private device credential, so future connections do not need another code:
+The code works for 10 minutes. After that, leave out `--code`.
 
-```sh
-builder -C /path/to/project remote connect https://builder.example.com
-```
+## Pangolin
 
-Return to the browser and start a conversation.
-
-## Pangolin/Newt recipe
-
-Pangolin users can add the supplied labels to an existing Compose stack with
-container discovery enabled. Put `BUILDER_GATEWAY_ORIGIN` and `BUILDER_DOMAIN`
-in that stack's `.env`, then run:
+In your Newt stack's `.env`, set `BUILDER_GATEWAY_ORIGIN=https://builder.example.com` and
+`BUILDER_DOMAIN=builder.example.com`. Then run:
 
 ```sh
 docker compose \
@@ -109,89 +76,38 @@ docker compose \
   up -d builder-gateway
 ```
 
-Newt can then reach `builder-gateway:8080` on the shared Compose network. The
-labels enable SSO and exempt only the authenticated Builder connector route.
+This turns on Pangolin's login and exempts `/api/gateway/connect`. If Newt is on another
+network, add `-f /path/to/builder/remote/proxy-network.yaml` and set
+`BUILDER_PROXY_NETWORK`.
 
-To build the image from this checkout instead of pulling it:
+## Stay connected on Linux
 
-```sh
-docker compose \
-  -f compose.yaml \
-  -f compose.build.yaml \
-  build builder-gateway
-```
-
-## Keep the host online on Linux
-
-The included installer pairs the computer and creates a systemd user service.
-It does not need sudo:
+This pairs the computer and installs a systemd user service:
 
 ```sh
 remote/install-host-service.sh \
   --gateway https://builder.example.com \
-  --code CODE_FROM_DASHBOARD \
+  --code CODE \
   --workspace /path/to/project
+loginctl enable-linger "$USER"    # stay connected after logout
 ```
 
-Useful service commands:
+Put model keys in `~/.config/builder/remote.env`. To check on it:
 
 ```sh
 systemctl --user status builder-remote
 journalctl --user -u builder-remote -f
-systemctl --user restart builder-remote
 ```
 
-If your model profile reads credentials from environment variables, add them to
-`~/.config/builder/remote.env` and restart the service. The installer will tell
-you if systemd lingering must be enabled to stay connected after logout.
-
-The service rides out proxy restarts and tunnel outages by itself, and its
-`Status:` line in `systemctl --user status` says what it is doing. Every
-connection step has a deadline and systemd's watchdog restarts anything that
-hangs past one. It stops only when the gateway refuses this computer's
-credential (exit status 78); generate a new connect command to re-pair. See
-[Connection lifecycle](../docs/REMOTE_CONTROL.md#connection-lifecycle).
+To remove it, run `systemctl --user disable --now builder-remote`.
 
 ## Update
 
-Update the gateway container:
+- Gateway: `docker compose pull builder-gateway && docker compose up -d builder-gateway`
+- Computer: `git pull && ./install.sh`
 
-```sh
-docker compose pull builder-gateway
-docker compose up -d builder-gateway
-```
+To build the gateway yourself, run
+`docker compose -f compose.yaml -f compose.build.yaml build builder-gateway`.
 
-Update the host by pulling the repository and running `./install.sh` again.
-Pairing credentials and conversations are preserved.
-
-## Security in one minute
-
-- Keep the gateway behind an identity-aware reverse proxy or authenticated
-  tunnel.
-- Do not publish port 8080 directly to the internet. The supplied Compose file
-  binds it to `127.0.0.1` by default.
-- On a shared Docker proxy network, set `BUILDER_GATEWAY_PROXY_SECRET` (at least 16 bytes, with no leading
-  or trailing whitespace, or the gateway refuses to start; sent by
-  your proxy in `X-Builder-Proxy-Secret` or `BUILDER_GATEWAY_PROXY_SECRET_HEADER`)
-  and/or `BUILDER_GATEWAY_TRUSTED_PROXIES` (comma-separated IPs, CIDRs, or
-  `loopback`) so peer containers cannot spoof `Remote-User`. The gateway logs a
-  startup warning when header auth runs without either restriction.
-- Only the single-use connector path bypasses browser SSO; it still requires a
-  pairing code or saved device credential.
-- The gateway stores pairing state in `builder-gateway-data`. It does not mount
-  the host filesystem, Docker socket, Builder data, or model credentials.
-- Browser permissions do not sandbox approved shell commands. Those run as the
-  account that started Builder.
-
-Read the full [deployment, threat model, recovery, and troubleshooting guide](../docs/REMOTE_CONTROL.md).
-
-## Quick troubleshooting
-
-| Problem | Fix |
-| :--- | :--- |
-| Gateway page does not open | Confirm DNS/TLS, the proxy target, and `docker compose ps builder-gateway`. |
-| Dashboard says the host is offline | Start `builder remote connect` or inspect `journalctl --user -u builder-remote`. |
-| Pairing code is rejected | Generate a new code; invitations expire after ten minutes. |
-| Connector gets HTTP 302, 401, or 403 | Ensure only `/api/gateway/connect` bypasses interactive SSO. |
-| Browser gets HTTP 401 | Confirm the proxy forwards the header named by `BUILDER_GATEWAY_AUTH_HEADER`. |
-| Model credentials are missing | Add the required variables to `~/.config/builder/remote.env` and restart the service. |
+If something doesn't work, see
+[Troubleshooting](../docs/REMOTE_CONTROL.md#troubleshooting).
