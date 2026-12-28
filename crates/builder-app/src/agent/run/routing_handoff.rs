@@ -66,7 +66,12 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
         if let Some(fit) = agent.context_fit().await {
             (self.emit)(AgentEvent::MemoryNotice(fit.notice()));
         }
-        self.setup = Box::pin(RunSetup::build(agent, self.include_phase_handoff)).await;
+        self.setup = Box::pin(RunSetup::build(
+            agent,
+            self.allow_subagents,
+            self.include_phase_handoff,
+        ))
+        .await;
         *self.allowance = OutputAllowance::new(agent.profile.max_output_tokens);
         let window = agent.effective_context().await;
         crate::agent::request_notes::announce(
