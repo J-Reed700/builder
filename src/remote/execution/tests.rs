@@ -6,7 +6,7 @@ use super::{
     prepare::{RunInput, open_agent},
     worker::{begin, drive},
 };
-use crate::remote::{RemoteOptions, Run, Snapshot, locked};
+use crate::remote::{Phase, RemoteOptions, Run, Snapshot, locked};
 use axum::{http::StatusCode, response::Response};
 use builder_app::agent::{
     AgentEvent, ApprovalMode,
@@ -20,7 +20,10 @@ use builder_tools::{Action, Workspace};
 use serde_json::json;
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex, atomic::AtomicBool},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::sync::watch;
@@ -132,6 +135,52 @@ async fn a_run_that_fails_to_start_leaves_no_policy_behind() {
     let start_error = ready.await.unwrap().unwrap_err();
     assert!(start_error.contains("trust gate"), "{start_error}");
     assert!(shared.policies.lock().unwrap().is_empty());
+}
+
+/// Memory work that takes longer than a moment to stop delays its own chat's
+/// follow-up, never refuses it, and leaves other chats free to start.
+#[tokio::test]
+async fn a_follow_up_waits_for_memory_work_that_is_slow_to_stop() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    Config::default().save(home.path()).unwrap();
+    let control = crate::remote::RemoteControl::new(RemoteOptions {
+        home: home.path().into(),
+        config_home: home.path().into(),
+        workspace: workspace.path().into(),
+        ..options_with_approval(ApprovalMode::Ask)
+    })
+    .unwrap();
+    let shared = control.shared.clone();
+    let chat = Store::open(home.path())
+        .unwrap()
+        .create("hi", "local", workspace.path(), "system")
+        .unwrap();
+    let (cancel, mut cancelled) = watch::channel(false);
+    let run = Arc::new(Run {
+        snapshot: Mutex::new(Snapshot {
+            phase: Phase::Maintaining,
+            session: Some(chat.clone()),
+            cancel: Some(cancel),
+            ..Default::default()
+        }),
+        done: AtomicBool::new(false),
+    });
+    locked(&shared.registry)
+        .runs
+        .insert(chat.clone(), run.clone());
+    let starts = shared.starts.clone();
+    let slow_stop = tokio::spawn(async move {
+        cancelled.changed().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        let free = starts.available_permits();
+        run.done.store(true, Ordering::Release);
+        free
+    });
+    let answer = trigger_background_followup(shared.clone(), chat, "Next".into(), Vec::new()).await;
+    assert_eq!(answer.status(), StatusCode::ACCEPTED);
+    assert_eq!(slow_stop.await.unwrap(), 1, "other chats could start");
+    control.shutdown().await;
 }
 
 #[tokio::test]

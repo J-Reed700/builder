@@ -206,6 +206,13 @@ async fn start_run(shared: Arc<Shared>, request: RunRequest) -> Result<Response,
     )
     .await
     .map_err(IntoResponse::into_response)?;
+    // Before the gate, so memory work that is slow to stop holds up only its own
+    // chat. A request already accepted is refused below and stops nothing.
+    if let Some(id) = &request.session
+        && !accepted(&shared, &request)
+    {
+        stop_maintenance(&shared, id).await;
+    }
     // Serialize only admission/storage preparation. Model runs remain independent.
     let gate = shared
         .starts
@@ -216,10 +223,7 @@ async fn start_run(shared: Arc<Shared>, request: RunRequest) -> Result<Response,
     if shared.closing.load(Ordering::Acquire) {
         return Err(stopping());
     }
-    if locked(&shared.registry)
-        .requests
-        .contains(&request.request_id)
-    {
+    if accepted(&shared, &request) {
         return Err(problem(
             StatusCode::CONFLICT,
             "Request already accepted; inspect status",
@@ -308,27 +312,63 @@ fn check_request(request: &RunRequest) -> Result<(), ApiError> {
     session::check_edit(&request.edit())
 }
 
-/// Let the chat's last run end before another starts: idle maintenance is
-/// cancelled and given a moment to stop; a run still going refuses the new
-/// one.
+/// Whether this request already started a run.
+fn accepted(shared: &Shared, request: &RunRequest) -> bool {
+    locked(&shared.registry)
+        .requests
+        .contains(&request.request_id)
+}
+
+/// How long the memory work after an answer may take to stop for a follow-up:
+/// a busy machine needs seconds, and the request itself is given ten.
+const MAINTENANCE_STOP: Duration = Duration::from_secs(5);
+
+/// Cancel the memory work that follows the chat's last answer, if any is
+/// going, and wait for it to stop.
+async fn stop_maintenance(shared: &Shared, id: &str) {
+    let Some(run) = locked(&shared.registry).runs.get(id).cloned() else {
+        return;
+    };
+    if cancel_maintenance(&run) {
+        finished(&run, MAINTENANCE_STOP).await;
+    }
+}
+
+/// Cancel the run's memory work; false when it is not at that stage.
+fn cancel_maintenance(run: &Run) -> bool {
+    let snapshot = locked(&run.snapshot);
+    if snapshot.phase != Phase::Maintaining {
+        return false;
+    }
+    if let Some(cancel) = &snapshot.cancel {
+        let _ = cancel.send(true);
+    }
+    true
+}
+
+/// Wait for the run's worker to finish, at most `within`.
+async fn finished(run: &Run, within: Duration) {
+    let _ = tokio::time::timeout(within, async {
+        while !run.done.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
+/// Let the chat's last run end before another starts: a run that is over is
+/// given a moment to release the chat; one still going refuses the new one.
 async fn settle_last_run(shared: &Shared, id: &str) -> Result<(), Response> {
     let Some(run) = locked(&shared.registry).runs.get(id).cloned() else {
         return Ok(());
     };
-    let maintaining = locked(&run.snapshot).phase == Phase::Maintaining;
-    if maintaining && let Some(cancel) = &locked(&run.snapshot).cancel {
-        let _ = cancel.send(true);
-    }
-    if !matches!(
+    cancel_maintenance(&run);
+    let going = matches!(
         locked(&run.snapshot).phase,
         Phase::Running | Phase::AwaitingApproval
-    ) {
-        let _ = tokio::time::timeout(Duration::from_millis(500), async {
-            while !run.done.load(Ordering::Acquire) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await;
+    );
+    if !going {
+        finished(&run, Duration::from_millis(500)).await;
     }
     if !run.done.load(Ordering::Acquire) {
         return Err(ApiError::transient(
