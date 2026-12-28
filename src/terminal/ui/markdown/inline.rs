@@ -3,7 +3,6 @@
 //! because entities can decode to escapes.
 use super::{Markdown, Mode};
 use crate::terminal::ui::stream::Sanitizer;
-use crate::terminal::ui::theme;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
 impl Markdown {
@@ -29,24 +28,27 @@ impl Markdown {
             }
         };
         let mut out = String::new();
-        let mut links: Vec<(String, String)> = Vec::new();
+        let mut links: Vec<(String, String, bool)> = Vec::new();
         let mut clean = Sanitizer::default();
         for event in Parser::new_ext(&source, Options::ENABLE_STRIKETHROUGH) {
             match event {
                 Event::Text(t) | Event::Html(t) | Event::InlineHtml(t) => {
-                    if let Some((_, plain)) = links.last_mut() {
+                    if let Some((_, plain, _)) = links.last_mut() {
                         plain.push_str(&crate::terminal::ui::safe(&t));
                     }
                     // Entities can decode to escapes, so filter after parsing.
                     clean.push(&t, &mut out);
                 }
                 Event::Code(c) => {
-                    if let Some((_, plain)) = links.last_mut() {
+                    if let Some((_, plain, _)) = links.last_mut() {
                         plain.push_str(&crate::terminal::ui::safe(&c));
                     }
                     let mark = |out: &mut String, s: &str| out.push_str(s);
                     if styled {
-                        mark(&mut out, &format!("\x1b[{}m", theme::fg(theme::CODE)));
+                        mark(
+                            &mut out,
+                            &format!("\x1b[{}m", self.theme.fg_code(self.theme.palette.code)),
+                        );
                     } else if !flat {
                         mark(&mut out, "`");
                     }
@@ -65,12 +67,20 @@ impl Markdown {
                 Event::Start(Tag::Strikethrough) => out.push_str(&on("9")),
                 Event::End(TagEnd::Strikethrough) => out.push_str(&on("29")),
                 Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => {
-                    links.push((crate::terminal::ui::safe(&dest_url), String::new()));
-                    out.push_str(&on(&theme::fg(theme::LINK)));
+                    let url = crate::terminal::ui::safe(&dest_url);
+                    let osc8 = styled && self.hyperlinks && is_safe_osc8_url(&url);
+                    if osc8 {
+                        out.push_str(&format!("\x1b]8;;{url}\x1b\\"));
+                    }
+                    links.push((url, String::new(), osc8));
+                    out.push_str(&on(&self.theme.fg_code(self.theme.palette.link)));
                 }
                 Event::End(TagEnd::Link | TagEnd::Image) => {
                     out.push_str(&on("39"));
-                    if let Some((url, plain)) = links.pop() {
+                    if let Some((url, plain, osc8)) = links.pop() {
+                        if osc8 {
+                            out.push_str("\x1b]8;;\x1b\\");
+                        }
                         let bare = url.strip_prefix("mailto:").unwrap_or(&url);
                         if !url.is_empty() && plain != url && plain != bare {
                             let url = if styled {
@@ -87,6 +97,16 @@ impl Markdown {
         }
         out
     }
+}
+
+/// Only allow well-formed standard schemes without whitespace or control chars
+/// in OSC-8 hyperlink escapes so untrusted markdown can never break framing.
+fn is_safe_osc8_url(url: &str) -> bool {
+    let allowed = url.starts_with("https://")
+        || url.starts_with("http://")
+        || url.starts_with("mailto:")
+        || url.starts_with("file://");
+    allowed && !url.is_empty() && url.chars().all(|c| !c.is_control() && !c.is_whitespace())
 }
 
 /// Whether `c` can change how a segment reads: markup, an escape, an entity,
@@ -131,8 +151,10 @@ fn neutralize(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::super::Mode;
-    use super::super::tests::{render, strip};
+    use super::super::tests::{render, render_with_theme, strip};
     use super::{Markdown, is_syntax};
+    use crate::terminal::ui::ansi::Sgr;
+    use crate::terminal::ui::theme::Theme;
 
     /// Every text of up to three characters, drawn from all of printable
     /// ASCII and the characters a model can send that a parser treats
@@ -211,9 +233,12 @@ mod tests {
 
     #[test]
     fn inline_elements_and_emphasis_edge_cases() {
-        let text = render(
+        let dark = Theme::dark_256();
+        let text = render_with_theme(
             "**b** *i* `c *x*` snake_case_words 2 * 3 * 4 \\*lit\\* [t](http://u) <http://a.b> ~~s~~\n",
             Mode::Styled,
+            dark,
+            false,
             200,
             usize::MAX,
         );
@@ -224,6 +249,41 @@ mod tests {
         assert!(
             flat.contains("snake_case_words 2 * 3 * 4 *lit* t (http://u) http://a.b s"),
             "{flat}"
+        );
+    }
+
+    #[test]
+    fn osc8_clickable_links_wrap_cleanly_and_block_unsafe_schemes() {
+        let dark = Theme::dark_256();
+        let out = render_with_theme(
+            "See [very long clickable link text here](https://example.com/docs) and [bad](javascript:alert(1))\n",
+            Mode::Styled,
+            dark,
+            true,
+            28,
+            3,
+        );
+        assert!(
+            out.contains("\x1b]8;;https://example.com/docs\x1b\\"),
+            "{out:?}"
+        );
+        assert!(!out.contains("\x1b]8;;javascript:"), "{out:?}");
+        for line in out.lines() {
+            assert!(
+                Sgr::of(line).is_plain(),
+                "unclosed style/link on line: {line:?}"
+            );
+        }
+        assert_eq!(
+            out,
+            render_with_theme(
+                "See [very long clickable link text here](https://example.com/docs) and [bad](javascript:alert(1))\n",
+                Mode::Styled,
+                dark,
+                true,
+                28,
+                usize::MAX,
+            )
         );
     }
 

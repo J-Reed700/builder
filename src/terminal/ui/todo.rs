@@ -1,7 +1,6 @@
 //! The todo board: the agent's ordered plan, redrawn whenever it changes.
 use super::{safe, theme};
 use builder_core::domain::todo::{Item, List, Status};
-use console::style;
 
 const INDENT: &str = "    ";
 /// Marker column plus a space, after `INDENT`.
@@ -80,10 +79,10 @@ fn item_lines(item: &Item, width: usize) -> Vec<String> {
 }
 
 fn done(text: &str) -> String {
-    style(text).dim().strikethrough().to_string()
+    theme::dim_strike(text)
 }
 fn active(text: &str) -> String {
-    style(text).bold().to_string()
+    theme::bold(text)
 }
 fn plain(text: &str) -> String {
     text.to_owned()

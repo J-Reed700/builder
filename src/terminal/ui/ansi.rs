@@ -11,8 +11,12 @@ enum State {
     Text,
     /// After `ESC`.
     Start,
-    /// After `ESC [`, reading parameters.
+    /// After `ESC [`, reading CSI parameters.
     Csi,
+    /// After `ESC ]`, reading OSC payload until BEL (`\x07`) or ST (`ESC \`).
+    Osc,
+    /// Saw `ESC` inside an OSC sequence; `\` terminates it.
+    OscEsc,
 }
 
 /// What one grapheme of text is.
@@ -23,6 +27,8 @@ pub enum Step<'a> {
     Escape,
     /// The last of a styling sequence, with its parameters (`1;38;5;153`).
     Sgr(&'a str),
+    /// The end of an OSC sequence, with its payload (`8;;https://example.com`).
+    Osc(&'a str),
 }
 
 /// Reads text one grapheme at a time and tells escapes from visible text.
@@ -44,6 +50,11 @@ impl Ansi {
                 self.params.clear();
                 Step::Escape
             }
+            (State::Start, "]") => {
+                self.state = State::Osc;
+                self.params.clear();
+                Step::Escape
+            }
             (State::Csi, g) => {
                 if g.chars().next().is_some_and(|c| ('@'..='~').contains(&c)) {
                     self.state = State::Text;
@@ -53,6 +64,27 @@ impl Ansi {
                 } else {
                     self.params.push_str(g);
                 }
+                Step::Escape
+            }
+            (State::Osc, "\x07") => {
+                self.state = State::Text;
+                Step::Osc(&self.params)
+            }
+            (State::Osc, "\x1b") => {
+                self.state = State::OscEsc;
+                Step::Escape
+            }
+            (State::Osc, g) => {
+                self.params.push_str(g);
+                Step::Escape
+            }
+            (State::OscEsc, "\\") => {
+                self.state = State::Text;
+                Step::Osc(&self.params)
+            }
+            (State::OscEsc, g) => {
+                self.state = State::Osc;
+                self.params.push_str(g);
                 Step::Escape
             }
             _ => {
@@ -77,7 +109,8 @@ pub fn pieces(text: &str) -> impl Iterator<Item = &str> {
         .chain(rest.graphemes(true))
 }
 
-/// The text attributes in force at some point of styled text.
+/// The text attributes and active OSC-8 hyperlink in force at some point of
+/// styled text.
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct Sgr {
     bold: bool,
@@ -89,6 +122,8 @@ pub struct Sgr {
     /// (`38;5;75`, `38;2;1;2;3`, `31`).
     foreground: Option<String>,
     background: Option<String>,
+    /// Active OSC-8 hyperlink destination URL, if any.
+    hyperlink: Option<String>,
 }
 
 impl Sgr {
@@ -98,8 +133,10 @@ impl Sgr {
         let mut state = Self::default();
         let mut ansi = Ansi::default();
         for grapheme in pieces(text) {
-            if let Step::Sgr(params) = ansi.feed(grapheme) {
-                state.apply(params);
+            match ansi.feed(grapheme) {
+                Step::Sgr(params) => state.apply(params),
+                Step::Osc(payload) => state.apply_osc(payload),
+                Step::Cells(_) | Step::Escape => {}
             }
         }
         state
@@ -110,7 +147,11 @@ impl Sgr {
         let mut codes = params.split(';');
         while let Some(code) = codes.next() {
             match code {
-                "" | "0" => *self = Self::default(),
+                "" | "0" => {
+                    let link = self.hyperlink.take();
+                    *self = Self::default();
+                    self.hyperlink = link;
+                }
                 "1" => self.bold = true,
                 "2" => self.dim = true,
                 "3" => self.italic = true,
@@ -133,6 +174,15 @@ impl Sgr {
         }
     }
 
+    /// Track OSC-8 hyperlink open/close state (`8;<params>;<uri>`).
+    pub fn apply_osc(&mut self, payload: &str) {
+        if let Some(rest) = payload.strip_prefix("8;")
+            && let Some((_, uri)) = rest.split_once(';')
+        {
+            self.hyperlink = (!uri.is_empty()).then(|| uri.to_owned());
+        }
+    }
+
     /// An extended colour: `5;N` (palette) or `2;R;G;B`, after `38` or `48`.
     /// Its parameters are not attributes, so they are read here and not as
     /// codes of their own.
@@ -148,26 +198,70 @@ impl Sgr {
     }
 
     pub fn is_plain(&self) -> bool {
-        *self == Self::default()
+        !self.has_sgr() && self.hyperlink.is_none()
     }
 
-    /// The escapes that put these attributes back.
-    pub fn reopen(&self) -> String {
-        let mut out = String::new();
+    fn has_sgr(&self) -> bool {
+        self.bold
+            || self.dim
+            || self.italic
+            || self.underline
+            || self.strike
+            || self.foreground.is_some()
+            || self.background.is_some()
+    }
+
+    /// Write the escapes that close whatever attributes and hyperlink are open.
+    pub fn write_close(&self, out: &mut String) {
+        if self.hyperlink.is_some() {
+            out.push_str("\x1b]8;;\x1b\\");
+        }
+        if self.has_sgr() {
+            out.push_str("\x1b[0m");
+        }
+    }
+
+    /// Write the escapes that put these attributes and hyperlink back.
+    pub fn write_reopen(&self, out: &mut String) {
+        if self.is_plain() {
+            return;
+        }
+        if let Some(url) = &self.hyperlink {
+            out.push_str("\x1b]8;;");
+            out.push_str(url);
+            out.push_str("\x1b\\");
+        }
         for (on, code) in [
-            (self.bold, "1"),
-            (self.dim, "2"),
-            (self.italic, "3"),
-            (self.underline, "4"),
-            (self.strike, "9"),
+            (self.bold, "\x1b[1m"),
+            (self.dim, "\x1b[2m"),
+            (self.italic, "\x1b[3m"),
+            (self.underline, "\x1b[4m"),
+            (self.strike, "\x1b[9m"),
         ] {
             if on {
-                out.push_str(&format!("\x1b[{code}m"));
+                out.push_str(code);
             }
         }
         for colour in [&self.foreground, &self.background].into_iter().flatten() {
-            out.push_str(&format!("\x1b[{colour}m"));
+            out.push_str("\x1b[");
+            out.push_str(colour);
+            out.push('m');
         }
+    }
+
+    /// The escapes that close whatever attributes and hyperlink are open.
+    #[cfg(test)]
+    pub fn close(&self) -> String {
+        let mut out = String::new();
+        self.write_close(&mut out);
+        out
+    }
+
+    /// The escapes that put these attributes and hyperlink back.
+    #[cfg(test)]
+    pub fn reopen(&self) -> String {
+        let mut out = String::new();
+        self.write_reopen(&mut out);
         out
     }
 }
@@ -209,6 +303,22 @@ mod tests {
         assert_eq!(widths("a\u{4e2d}"), [1, 2]);
         // An escape that is not a sequence is not swallowed.
         assert_eq!(widths("\x1bx"), [0, 1]);
+    }
+
+    #[test]
+    fn osc8_hyperlinks_take_zero_cells_and_roundtrip_state() {
+        let link = "\x1b]8;;https://example.com\x1b\\hi\x1b]8;;\x1b\\";
+        let total: usize = widths(link).into_iter().sum();
+        assert_eq!(total, 2);
+        assert!(Sgr::of(link).is_plain());
+
+        let open = Sgr::of("\x1b]8;;https://example.com\x1b\\\x1b[38;5;75mhi");
+        assert!(!open.is_plain());
+        assert_eq!(open.close(), "\x1b]8;;\x1b\\\x1b[0m");
+        assert_eq!(
+            open.reopen(),
+            "\x1b]8;;https://example.com\x1b\\\x1b[38;5;75m"
+        );
     }
 
     #[test]

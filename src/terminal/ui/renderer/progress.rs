@@ -1,7 +1,7 @@
 //! Spinner, summary progress bar, and live model-activity tracking.
 use super::{Renderer, format::short_duration, tool_row::tool_label};
 use crate::presentation::{subagent_activity, subagent_round};
-use crate::terminal::ui::safe;
+use crate::terminal::ui::{safe, theme};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -17,7 +17,7 @@ const SPINNER_CHROME: usize = 14;
 /// of " · ", then the label.
 const ACTIVITY_CHROME: usize = 3 + WAITING.len();
 /// The status while compacting, when a request's size would be stale or absent.
-pub(super) const SUMMARIZING: &str = "Summarizing context · ctrl+c cancel";
+pub(super) const SUMMARIZING: &str = "Summarizing context";
 
 #[derive(Clone)]
 pub(super) struct ModelActivity(Arc<AtomicU64>);
@@ -83,9 +83,9 @@ impl Renderer {
         match (self.running.as_slice(), latest) {
             ([(name, detail)], None) => {
                 let label = tool_label(name);
-                match self.fit(detail, label.len() + 36) {
-                    detail if detail.is_empty() => format!("{label} · ctrl+c cancel"),
-                    detail => format!("{label}  {detail} · ctrl+c cancel"),
+                match self.fit(detail, label.len() + 22) {
+                    detail if detail.is_empty() => label,
+                    detail => format!("{label}  {detail}"),
                 }
             }
             ([_], Some(status)) => {
@@ -96,7 +96,7 @@ impl Renderer {
                 .map(|c| format!(" · {c}"))
                 .unwrap_or_default();
                 format!(
-                    "Subagent  {} · {} · {} actions{ctx} · {} · ctrl+c cancel",
+                    "Subagent  {} · {} · {} actions{ctx} · {}",
                     status.description,
                     subagent_round(status.round, status.reporting),
                     status.actions,
@@ -111,17 +111,14 @@ impl Renderer {
                 .map(|c| format!(" · {c}"))
                 .unwrap_or_default();
                 format!(
-                    "{} running ({subagents} subagents, {} actions) · {}: {}{ctx} · ctrl+c cancel",
+                    "{} running ({subagents} subagents, {} actions) · {}: {}{ctx}",
                     running.len(),
                     self.subagents.values().map(|s| s.actions).sum::<usize>(),
                     status.description,
                     subagent_activity(&status.activity)
                 )
             }
-            (running, None) => format!(
-                "Running {} actions in parallel · ctrl+c cancel",
-                running.len()
-            ),
+            (running, None) => format!("Running {} actions in parallel", running.len()),
         }
     }
 
@@ -161,14 +158,18 @@ impl Renderer {
     }
 
     pub(super) fn start_summary_bar(&mut self) {
+        let palette = theme::current().palette;
+        let fill = palette.accent.ansi256;
+        let track = palette.border.ansi256;
+        let template = format!(
+            "  {{spinner:.{fill}}} Summarizing {{bar:28.{fill}/{track}}} {{percent:>3}}%  {{msg:.dim}} · {{elapsed:.dim}}"
+        );
         let bar = indicatif::ProgressBar::new(1000);
         bar.set_style(
-            indicatif::ProgressStyle::with_template(
-                "  {spinner:.cyan} Summarizing {bar:28.117/238} {percent:>3}%  {msg:.dim} · {elapsed:.dim} · ctrl+c cancel",
-            )
-            .expect("static progress template")
-            .progress_chars("━╸─")
-            .tick_strings(&["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]),
+            indicatif::ProgressStyle::with_template(&template)
+                .expect("static progress template")
+                .progress_chars("━╸─")
+                .tick_strings(&["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]),
         );
         bar.enable_steady_tick(std::time::Duration::from_millis(120));
         self.spinner = Some(bar);
@@ -176,25 +177,26 @@ impl Renderer {
     }
 
     pub(super) fn start_spinner(&mut self, message: String, tracks_activity: bool) {
+        let accent = theme::current().palette.accent.ansi256;
         let spinner = indicatif::ProgressBar::new_spinner();
         let style = if tracks_activity {
             let activity = ModelActivity::new();
             let display = activity.clone();
             self.model_activity = Some(activity);
-            indicatif::ProgressStyle::with_template(
-                "  {spinner:.cyan} {msg}  {elapsed:.dim} · {activity:.dim}",
-            )
-            .expect("static progress template")
-            .with_key(
-                "activity",
-                move |state: &indicatif::ProgressState, writer: &mut dyn std::fmt::Write| {
-                    let _ = writer.write_str(&display.label(state.elapsed()));
-                },
-            )
+            let template =
+                format!("  {{spinner:.{accent}}} {{msg}}  {{elapsed:.dim}} · {{activity:.dim}}");
+            indicatif::ProgressStyle::with_template(&template)
+                .expect("static progress template")
+                .with_key(
+                    "activity",
+                    move |state: &indicatif::ProgressState, writer: &mut dyn std::fmt::Write| {
+                        let _ = writer.write_str(&display.label(state.elapsed()));
+                    },
+                )
         } else {
             self.model_activity = None;
-            indicatif::ProgressStyle::with_template("  {spinner:.cyan} {msg}  {elapsed:.dim}")
-                .expect("static progress template")
+            let template = format!("  {{spinner:.{accent}}} {{msg}}  {{elapsed:.dim}}");
+            indicatif::ProgressStyle::with_template(&template).expect("static progress template")
         };
         spinner.set_style(style.tick_strings(&["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]));
         spinner.set_message(self.spinner_fit(&message));
