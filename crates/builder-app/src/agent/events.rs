@@ -1,5 +1,20 @@
-//! Transport-neutral runtime events consumed by application adapters.
+//! Transport-neutral runtime events and interactive ports consumed by application adapters.
 use builder_provider::Event;
+
+/// Transport-neutral port through which the `ask_user` tool collects
+/// structured clarification answers from an interactive user.
+///
+/// Interactive frontends (such as the terminal REPL) attach an implementation
+/// on [`super::Agent`] via [`super::Agent::with_question_handler`] or
+/// [`super::Agent::set_question_handler`]. Headless, non-interactive, and
+/// subagent runs leave it unset, omitting `ask_user` from their tool schema
+/// and failing gracefully if invoked.
+pub trait UserQuestionHandler: Send + Sync {
+    fn ask_user(
+        &self,
+        questions: &[builder_tools::UserQuestion],
+    ) -> anyhow::Result<Vec<builder_tools::UserQuestionAnswer>>;
+}
 
 #[derive(Debug)]
 pub enum AgentEvent {

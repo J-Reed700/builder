@@ -1,7 +1,8 @@
-// Live subagent panel below the composer, /tasks modal, and child transcript viewer.
+// Live Subagents tab in the developer drawer, /tasks modal, and styled child transcript viewer.
 import { api } from '../core/api.js';
 import { $, button, card, el, empty, error, fmtTokens, notice, setChildren, setText, tag } from '../core/dom.js';
-import { prose } from '../core/markdown.js';
+import { onInspectorTab } from '../core/inspector.js';
+import { patchMessages } from '../core/messages.js';
 import { app } from '../core/state.js';
 
 let currentChild = null, tasksVersion = 0, transcriptVersion = 0;
@@ -34,7 +35,9 @@ function rowMeta(item) {
 export function renderSubagents() {
   const panel = $('subagents-panel'), list = $('subagents-list');
   const rows = app.subagents.filter(s => !app.selected || s.parent_id === app.selected);
-  panel.hidden = !rows.length;
+  $('subagents-count').textContent = String(rows.length);
+  $('subagents-count').hidden = !rows.length;
+  panel.hidden = false;
   const key = JSON.stringify(rows.map(item => [
     item.session_id, item.parent_id, item.call_id, item.description,
     item.status, item.activity, item.actions, item.context_used, item.context_window, item.elapsed_ms,
@@ -42,8 +45,9 @@ export function renderSubagents() {
   if (subagentsCache.get(list) === key) return;
   subagentsCache.set(list, key);
   for (const id of rowNodes.keys()) if (!rows.some(item => item.session_id === id)) rowNodes.delete(id);
-  setChildren(list, rows.map(subagentRow));
+  setChildren(list, rows.length ? rows.map(subagentRow) : [empty('No subagents running for this chat.')]);
 }
+
 // A running subagent's times change on every refresh, so its row is updated in
 // place and its buttons stay put under a click (see `setChildren`).
 const rowNodes = new Map();
@@ -66,8 +70,6 @@ function subagentRow(item) {
 async function stopSubagent(parentId, subagentId) {
   try {
     const result = await api(`sessions/${encodeURIComponent(parentId)}/subagents/${encodeURIComponent(subagentId)}/stop`, {});
-    // The host answers 200 either way; `stopped: false` means nothing matched.
-    // Each caller shows the change its own way: the list reloads it.
     notice(result?.stopped === false ? 'That subagent is no longer running; nothing was stopped.' : 'Stop requested for subagent.');
   } catch (e) { error(e.message); }
 }
@@ -85,8 +87,6 @@ async function loadTasks() {
   const list = $('tasks-list');
   list.replaceChildren(empty('Loading subagent tasks…'));
   try {
-    // Tasks a host restart cut short are still saved as running until the host
-    // looks for them. It cannot while the chat is busy; the list is right then.
     await api(`sessions/${encodeURIComponent(chatId)}/subagents/recover`, {}).catch(() => {});
     const { subagents } = await api(`sessions/${encodeURIComponent(chatId)}/subagents`);
     if (version !== tasksVersion || epoch !== app.epoch || !$('tasks-dialog').open) return;
@@ -125,16 +125,8 @@ async function loadTranscript() {
     if (version !== transcriptVersion || epoch !== app.epoch || currentChild?.sessionId !== child.sessionId) return;
     const items = page.entries.filter(e => e.message.role !== 'system');
     if (!items.length) { body.replaceChildren(empty('No messages recorded yet.')); return; }
-    body.replaceChildren(...items.map(entry => {
-      const msg = entry.message;
-      const block = el('article', `message ${msg.role}`);
-      block.append(el('div', 'role', msg.role));
-      if (msg.content) block.append(prose(msg.content));
-      if (msg.tool_calls?.length) {
-        block.append(el('pre', 'tool-calls', msg.tool_calls.map(c => `${c.function.name}(${c.function.arguments})`).join('\n')));
-      }
-      return block;
-    }));
+    body.replaceChildren();
+    patchMessages(body, items, { actions: false });
   } catch (e) {
     if (version !== transcriptVersion || epoch !== app.epoch) return;
     error(e.message); body.replaceChildren(empty('Could not load transcript.'));
@@ -146,10 +138,11 @@ export function resetSubagents() {
   transcriptVersion++;
   currentChild = null;
   subagentsCache.delete($('subagents-list'));
-  $('subagents-panel').hidden = true;
+  $('subagents-count').hidden = true;
   $('subagents-list').replaceChildren(); rowNodes.clear();
 }
 
+onInspectorTab('subagents', () => renderSubagents());
 $('tasks-close').onclick = () => { tasksVersion++; $('tasks-dialog').close(); };
 $('tasks-refresh').onclick = () => loadTasks();
 $('subagent-close').onclick = () => { transcriptVersion++; currentChild = null; $('subagent-dialog').close(); };

@@ -7,7 +7,8 @@ use super::{
     subagent_dispatch::{ManagedSubagentCall, WorktreeDispatch},
 };
 use crate::agent::{
-    Agent, AgentEvent, ApprovalMode, Repositories, SubagentManager, subagent_slots, usage,
+    Agent, AgentEvent, ApprovalMode, Repositories, SubagentManager, subagent_slots,
+    undo::git_shadow, usage,
 };
 use anyhow::{Result, bail};
 use builder_core::domain::{
@@ -54,6 +55,27 @@ impl<P: Provider> Agent<P> {
             Some(extensions) => extensions.read_skill(name, file),
             None => Err(anyhow::anyhow!("No skills are configured")),
         }
+    }
+
+    fn execute_ask_user(&self, questions: &[builder_tools::UserQuestion]) -> Result<String> {
+        builder_tools::validate_user_questions(questions)?;
+        let Some(handler) = &self.question_handler else {
+            bail!(
+                "ask_user is unavailable in non-interactive, headless, or subagent runs; proceed with reasonable defaults or ask the user in your final response"
+            );
+        };
+        let answers = handler.ask_user(questions)?;
+        Ok(builder_tools::format_user_answers(&answers))
+    }
+
+    async fn execute_lsp(&self, query: builder_tools::LspQuery) -> Result<String> {
+        let val = Box::pin(builder_tools::code::semantic::query_lsp(
+            &self.workspace,
+            &query,
+            &self.profile.pipeline,
+        ))
+        .await?;
+        Ok(serde_json::to_string_pretty(&val)?)
     }
 
     /// Run claimed side-effect-free calls together. Inspections use blocking
@@ -148,6 +170,20 @@ impl<P: Provider> Agent<P> {
             Ok(Action::ReadSkill { name, file }) => self.read_skill(name, file.as_deref()),
             Ok(Action::ShellLogs { id, tail_lines }) => {
                 self.workspace.bg_shells().logs(id, *tail_lines)
+            }
+            Ok(Action::WebSearch {
+                query,
+                max_results,
+                domains,
+            }) => {
+                Box::pin(builder_tools::web::web_search(
+                    &builder_tools::web::WebSearchRequest {
+                        query: query.clone(),
+                        max_results: *max_results,
+                        domains: domains.clone(),
+                    },
+                ))
+                .await
             }
             Ok(Action::CodeSearch { query, limit }) => match store.reopen() {
                 Ok(mut reopened) => {
@@ -287,7 +323,7 @@ impl<P: Provider> Agent<P> {
         ask_reason: Option<&str>,
         approve: &mut dyn FnMut(&Approval<'_>) -> bool,
     ) -> std::result::Result<Option<UserApproval>, String> {
-        let approval = Approval { action, ask_reason };
+        let approval = Approval::new(action, ask_reason);
         let allowed = match (action.risk(), self.approval) {
             (Risk::Read, _) => true,
             (_, ApprovalMode::ReadOnly) => false,
@@ -300,8 +336,13 @@ impl<P: Provider> Agent<P> {
             let why = ask_reason
                 .map(|reason| format!(" ({reason})"))
                 .unwrap_or_default();
+            let said = approval
+                .feedback
+                .get()
+                .map(|feedback| format!(" The user said: {feedback}"))
+                .unwrap_or_default();
             return Err(format!(
-                "DENIED: The user did not authorize this tool{why}. Do not repeat it."
+                "DENIED: The user did not authorize this tool{why}. Do not repeat it.{said}"
             ));
         }
         // A configured ask that was answered yes is what the workspace checks
@@ -410,7 +451,11 @@ impl<P: Provider> Agent<P> {
                     command: command.clone(),
                     timeout_secs: self.profile.pipeline.command_timeout(*timeout_secs),
                 };
-                Box::pin(self.run_allowed(&shell, user_approval, mutations)).await
+                let turn_id = store.latest_user_seq(&self.session).unwrap_or(0);
+                self.snapshot_before_shell(store, turn_id).await;
+                let res = Box::pin(self.run_allowed(&shell, user_approval, mutations)).await;
+                self.snapshot_after_shell().await;
+                res
             }
             Action::ReadSkill { name, file } => self.read_skill(name, file.as_deref()),
             Action::PhaseHandoff { outcome, summary } => match policy.workflow {
@@ -431,6 +476,23 @@ impl<P: Provider> Agent<P> {
                     "phase_handoff is only available during an automated /plan execute --auto run."
                 )),
             },
+            Action::AskUser { questions } => self.execute_ask_user(questions),
+            Action::Lsp {
+                operation,
+                path,
+                line,
+                character,
+                query,
+            } => {
+                Box::pin(self.execute_lsp(builder_tools::LspQuery {
+                    operation: *operation,
+                    path: path.clone(),
+                    line: *line,
+                    character: *character,
+                    query: query.clone(),
+                }))
+                .await
+            }
             Action::McpTool { name, arguments } => match &self.extensions {
                 Some(extensions) => {
                     Box::pin(extensions.dispatch_mcp_tool(name, arguments.clone())).await
@@ -444,6 +506,26 @@ impl<P: Provider> Agent<P> {
             worktree_outcome,
             handoff_signal,
         }
+    }
+
+    /// Snapshot the workspace for `/undo`, off the async thread: the first one
+    /// reads every file. A failure is kept with the records, so undo reports it.
+    async fn snapshot_before_shell(&self, store: &impl Repositories, turn_id: i64) {
+        let edited_first = store
+            .turn_file_checkpoints_from(&self.session, turn_id)
+            .map(|edits| edits.into_iter().map(|edit| edit.path).collect())
+            .unwrap_or_default();
+        let (root, session) = (self.workspace.root().to_owned(), self.session.clone());
+        let _ = tokio::task::spawn_blocking(move || {
+            git_shadow::record_before(&root, &session, turn_id, edited_first)
+        })
+        .await;
+    }
+
+    async fn snapshot_after_shell(&self) {
+        let (root, session) = (self.workspace.root().to_owned(), self.session.clone());
+        let _ =
+            tokio::task::spawn_blocking(move || git_shadow::record_after(&root, &session)).await;
     }
 
     fn classify_execution_outcome(

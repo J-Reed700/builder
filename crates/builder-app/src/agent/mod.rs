@@ -48,7 +48,7 @@ use builder_core::domain::{
 };
 use builder_provider::{Endpoint, Provider};
 use builder_tools::Workspace;
-pub use events::{AgentEvent, SubagentActivity, SummaryStage};
+pub use events::{AgentEvent, SubagentActivity, SummaryStage, UserQuestionHandler};
 pub use micro_compact::{
     ActiveTurnProtection, CompactionBudget, MICRO_COMPACT_BULKY_BYTES, MICRO_COMPACT_RECENT_ROUNDS,
     MaskWatermark, MicroCompactPolicy, MicroCompactStats, OUTBOUND_MASK_TARGET_PERCENT,
@@ -194,7 +194,7 @@ pub(crate) fn handed_off(result: &str) -> bool {
 pub const REASONING_DROPPED_NOTICE: &str = "Your reasoning is discarded after each response; you will not see it again. Beside your next tool calls, write down in plain text what you have established and would otherwise have to work out again: findings with file and line, what you checked and found sound, and decisions. A few lines are enough. Do not repeat what you already wrote.";
 /// Trailing runtime instruction injected while interactive `/plan` mode is active.
 /// Keeps system prompt and tool JSON schemas 100% static for KV prefix caching.
-pub const PLAN_MODE_NOTICE: &str = "Plan mode is active. Inspect the workspace, analyze requirements, design the approach, and present a clear, concrete plan (files to change, design decisions, and verification steps). Do NOT modify files or run mutating/executing shell commands; all write and execute tools are mechanically blocked until the user runs /plan off.";
+pub const PLAN_MODE_NOTICE: &str = "Plan mode is active. Inspect the workspace, analyze requirements, design the approach, and present a clear, concrete plan (files to change, design decisions, and verification steps). Do NOT modify files or run mutating/executing shell commands; all write and execute tools are mechanically blocked until the user runs /plan off, except web_fetch and lsp, which only look things up.";
 
 /// Per-run execution options passed to [`Agent::run_with_options`].
 #[derive(Default)]
@@ -202,7 +202,7 @@ pub struct RunOptions<'a> {
     /// Swap-minimizing macro-phase router (`planner` → single swap →
     /// `implementer`, plus optional cloud `reviewer` escalation). It also owns
     /// plan mode, `/plan`'s mechanical blocking of every `Risk::Write` and
-    /// `Risk::Execute` tool call: a run has plan mode exactly when its router
+    /// `Risk::Execute` tool call but a lookup: a run has plan mode exactly when its router
     /// does, so the flag that pins the phase and the one that refuses tools
     /// cannot disagree. A run without a router has no plan mode.
     pub router: Option<&'a mut MacroPhaseRouter>,
@@ -229,6 +229,90 @@ fn subagent_slots(profile: &Profile, capacity: Option<usize>) -> usize {
 
 pub use builder_core::domain::session::ApprovalMode;
 
+/// Optional per-run tool allowlist/denylist filter (e.g. CLI `--allowed-tools`
+/// / `--disallowed-tools`). Applied statically at run setup and enforced at
+/// call admission so disallowed tools are neither advertised nor executable.
+#[derive(Debug, Clone, Default)]
+pub struct ToolFilter {
+    pub allowed: Option<std::collections::HashSet<String>>,
+    pub disallowed: std::collections::HashSet<String>,
+}
+
+impl ToolFilter {
+    /// Construct a filter from raw tool name lists, returning `None` when both
+    /// lists are empty.
+    pub fn from_lists(allowed: &[String], disallowed: &[String]) -> Option<Self> {
+        let allowed_set: std::collections::HashSet<String> = allowed
+            .iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let disallowed_set: std::collections::HashSet<String> = disallowed
+            .iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .flat_map(|name| {
+                // Without this, a command refused by `shell` runs in the background.
+                let background = (name == "shell").then(|| "shell_bg".to_owned());
+                std::iter::once(name).chain(background)
+            })
+            .collect();
+        if allowed_set.is_empty() && disallowed_set.is_empty() {
+            return None;
+        }
+        Some(Self {
+            allowed: (!allowed_set.is_empty()).then_some(allowed_set),
+            disallowed: disallowed_set,
+        })
+    }
+
+    /// Returns `true` when `tool_name` is permitted by this filter.
+    pub fn permits(&self, tool_name: &str) -> bool {
+        if self.disallowed.contains(tool_name) {
+            return false;
+        }
+        match &self.allowed {
+            Some(allowed) => allowed.contains(tool_name),
+            None => true,
+        }
+    }
+
+    /// Whether this filter permits `action`: its tool, and for a research step
+    /// that runs a command, the shell too.
+    pub fn permits_action(&self, action: &builder_tools::Action) -> bool {
+        use builder_core::domain::research::Request;
+        let runs_command = matches!(
+            action,
+            builder_tools::Action::Research {
+                request: Request::Verify { .. }
+                    | Request::Recheck { .. }
+                    | Request::CandidateTest { .. }
+            }
+        );
+        self.permits(action.tool_name()) && !(runs_command && self.disallowed.contains("shell"))
+    }
+
+    /// The names in either list that no tool has, each with the tool it was
+    /// probably meant to be. A misspelled entry would otherwise restrict nothing.
+    pub fn unknown_names(&self) -> Vec<(String, Option<&'static str>)> {
+        let named = self.allowed.iter().flatten().chain(&self.disallowed);
+        let mut unknown: Vec<_> = named
+            .filter(|name| !name.starts_with("mcp__"))
+            .filter(|name| !builder_tools::TOOL_NAMES.contains(&name.as_str()))
+            .map(|name| {
+                let plain = |s: &str| s.replace(['_', '-'], "").to_lowercase();
+                let close = |tool: &&&str| plain(tool) == plain(name);
+                (
+                    name.clone(),
+                    builder_tools::TOOL_NAMES.iter().find(close).copied(),
+                )
+            })
+            .collect();
+        unknown.sort();
+        unknown
+    }
+}
+
 pub struct Agent<P> {
     pub provider: P,
     pub memory: Option<crate::memory::MemoryRuntime>,
@@ -246,6 +330,11 @@ pub struct Agent<P> {
     /// An explicit cap on model rounds for one run, such as `--max-rounds`.
     /// `None` runs until the work is done or the user stops it.
     pub max_rounds: Option<usize>,
+    /// Optional per-run tool allow/disallow filter.
+    pub tool_filter: Option<ToolFilter>,
+    /// What the `SessionStart` hooks want the model told, until a message
+    /// carries it.
+    start_context: std::sync::Mutex<Option<String>>,
     /// Where utility calls go (compaction and the user-memory handoff that
     /// comes with it): the `routing.small` target, which routing never moves
     /// the session to. It is an agent of its own on the same session and
@@ -273,6 +362,9 @@ pub struct Agent<P> {
     pub trim_reported: std::sync::atomic::AtomicBool,
     /// KV-cache-safe discrete watermark of pinned outbound observation masks.
     pub mask_watermark: std::sync::Mutex<micro_compact::MaskWatermark>,
+    /// Optional interactive handler for `ask_user` structured clarification
+    /// prompts. `None` in headless, non-interactive, and subagent runs.
+    pub question_handler: Option<Arc<dyn UserQuestionHandler>>,
 }
 
 impl<P> Agent<P> {
@@ -299,6 +391,8 @@ impl<P> Agent<P> {
             session,
             approval,
             max_rounds,
+            tool_filter: None,
+            start_context: std::sync::Mutex::new(None),
             utility: None,
             notes_shown: Default::default(),
             image_refusals: Default::default(),
@@ -307,7 +401,20 @@ impl<P> Agent<P> {
             review_report: Default::default(),
             trim_reported: Default::default(),
             mask_watermark: Default::default(),
+            question_handler: None,
         }
+    }
+
+    /// Attach a [`UserQuestionHandler`] so interactive sessions can answer
+    /// structured `ask_user` clarification calls.
+    pub fn with_question_handler(mut self, handler: Arc<dyn UserQuestionHandler>) -> Self {
+        self.question_handler = Some(handler);
+        self
+    }
+
+    /// Replace or clear the [`UserQuestionHandler`] attached to this agent.
+    pub fn set_question_handler(&mut self, handler: Option<Arc<dyn UserQuestionHandler>>) {
+        self.question_handler = handler;
     }
 
     /// Give the agent a memory runtime (or none).
@@ -327,6 +434,12 @@ impl<P> Agent<P> {
         } else {
             Some(extensions)
         };
+        self
+    }
+
+    /// Restrict advertised and executable tools for this agent run.
+    pub fn with_tool_filter(mut self, filter: Option<ToolFilter>) -> Self {
+        self.tool_filter = filter;
         self
     }
 }
@@ -598,6 +711,89 @@ impl<P> Agent<P> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+    }
+
+    /// Run `SessionStart` lifecycle hooks for this agent's workspace.
+    ///
+    /// The context they return goes to the model with the next message
+    /// ([`Self::run_user_prompt_hooks`]).
+    pub async fn run_session_start_hooks(&self) -> builder_tools::LifecycleOutcome {
+        let outcome = self
+            .workspace
+            .run_lifecycle_hook(
+                builder_tools::HookEvent::SessionStart,
+                None,
+                serde_json::json!({
+                    "session_id": self.session,
+                    "model": self.profile.model,
+                }),
+            )
+            .await;
+        *self.start_context.lock().unwrap_or_else(|e| e.into_inner()) = outcome.joined_context();
+        outcome
+    }
+
+    /// Run `SessionEnd` lifecycle hooks for this agent's workspace.
+    pub async fn run_session_end_hooks(&self) -> builder_tools::LifecycleOutcome {
+        self.workspace
+            .run_lifecycle_hook(
+                builder_tools::HookEvent::SessionEnd,
+                None,
+                serde_json::json!({
+                    "session_id": self.session,
+                    "model": self.profile.model,
+                }),
+            )
+            .await
+    }
+
+    /// Run `UserPromptSubmit` lifecycle hooks before saving a user prompt.
+    /// Returns an error if a hook blocks submission, or optional redacted
+    /// `additionalContext` to attach to the turn.
+    pub async fn run_user_prompt_hooks(&self, prompt: &str) -> Result<Option<String>> {
+        let outcome = self
+            .workspace
+            .run_lifecycle_hook(
+                builder_tools::HookEvent::UserPromptSubmit,
+                None,
+                serde_json::json!({
+                    "session_id": self.session,
+                    "prompt": prompt,
+                }),
+            )
+            .await;
+        if let Some((hook, reason)) = outcome.blocked {
+            anyhow::bail!("Blocked by UserPromptSubmit hook '{hook}': {reason}");
+        }
+        let started = self
+            .start_context
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let parts: Vec<String> = started
+            .into_iter()
+            .chain(outcome.joined_context())
+            .collect();
+        Ok((!parts.is_empty()).then(|| parts.join("\n\n")))
+    }
+
+    /// Run `Notification` lifecycle hooks for an agent notification event.
+    pub async fn run_notification_hooks(
+        &self,
+        kind: &str,
+        message: &str,
+    ) -> builder_tools::LifecycleOutcome {
+        self.workspace
+            .run_lifecycle_hook(
+                builder_tools::HookEvent::Notification,
+                Some(kind),
+                serde_json::json!({
+                    "session_id": self.session,
+                    "kind": kind,
+                    "message": message,
+                }),
+            )
+            .await
     }
 }
 

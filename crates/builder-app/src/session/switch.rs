@@ -353,6 +353,13 @@ impl Session {
         store: &mut dyn SessionProfileRepository,
         switches_before: usize,
     ) {
+        // An interrupted run leaves its last shell command without the snapshot
+        // `/undo` compares with; take it before the user changes anything.
+        let (root, session) = (agent.workspace.root().to_owned(), agent.session.clone());
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::agent::undo::git_shadow::record_after(&root, &session)
+        })
+        .await;
         // What the session runs, flags included: that is the endpoint the
         // router was built on, not the config's copy of the profile.
         let running = self.running();

@@ -13,8 +13,11 @@
 
 use super::{AgentEvent, ApprovalMode, changes_trust_boundary};
 use builder_config::PermissionsConfig;
-use builder_tools::{Action, Risk, command_words, security::permission_rules::starts_with_words};
-use std::collections::BTreeSet;
+use builder_tools::{
+    Action, Risk, command_words,
+    security::permission_rules::{ToolRuleMatcher, starts_with_words},
+};
+use std::{collections::BTreeSet, path::PathBuf};
 
 /// Subcommands of the subcommand CLIs (`builder_tools::command_words::is_subcommand_cli`) that run whatever they are handed,
 /// so `<bin> <subcmd>` would approve arbitrary code. (`bun` is not listed:
@@ -132,7 +135,8 @@ pub enum PolicyDecision {
 #[derive(Debug, Clone, Default)]
 pub struct PermissionPolicy {
     config_shell_prefixes: Vec<String>,
-    config_tools: BTreeSet<String>,
+    config_tools: ToolRuleMatcher,
+    workspace_root: Option<PathBuf>,
     session_shell_prefixes: Vec<String>,
     session_exact_commands: BTreeSet<String>,
     /// `[a]lways` grants. The risk level is part of the key because one tool can
@@ -147,6 +151,18 @@ impl PermissionPolicy {
         policy
     }
 
+    /// Bind a canonical workspace root so path-scoped `allow_tools` rules
+    /// canonicalize paths against the real workspace.
+    pub fn with_workspace_root(mut self, root: PathBuf) -> Self {
+        self.set_workspace_root(root);
+        self
+    }
+
+    /// Update the canonical workspace root used for path-scoped `allow_tools` rules.
+    pub fn set_workspace_root(&mut self, root: PathBuf) {
+        self.workspace_root = Some(dunce::canonicalize(&root).unwrap_or(root));
+    }
+
     /// Take the allow lists from `config` as it is now, keeping what was
     /// granted in the session: an entry removed from the config stops
     /// applying, and one added starts to.
@@ -157,12 +173,7 @@ impl PermissionPolicy {
             .map(|p| normalize_prefix(p))
             .filter(|p| !p.is_empty())
             .collect();
-        self.config_tools = config
-            .allow_tools
-            .iter()
-            .map(|t| t.trim().to_ascii_lowercase())
-            .filter(|t| !t.is_empty())
-            .collect();
+        self.config_tools = ToolRuleMatcher::from_entries(&config.allow_tools);
     }
 
     /// Forget every `[a]lways` and `[p]refix` grant. Approvals were given for a
@@ -203,7 +214,10 @@ impl PermissionPolicy {
         }
 
         let tool_name = action.tool_name().to_ascii_lowercase();
-        if self.config_tools.contains(&tool_name)
+        if self
+            .config_tools
+            .matches(action, self.workspace_root.as_deref())
+            .is_some()
             || self
                 .session_tools
                 .iter()
@@ -1000,5 +1014,59 @@ mod tests {
             policy.authorize_with(ApprovalMode::Ask, &edit, |_, _| ApprovalChoice::Always);
             assert!(policy.session_summary().is_some());
         }
+    }
+
+    #[test]
+    fn allow_tools_supports_path_scoped_and_mcp_wildcard_rules() {
+        let policy = PermissionPolicy::from_config(&PermissionsConfig {
+            allow_tools: vec!["Edit(src/**)".into(), "mcp__github__*".into()],
+            ..Default::default()
+        });
+        let edit_src = Action::EditFile {
+            path: "src/lib.rs".into(),
+            old: "a".into(),
+            new: "b".into(),
+            replace_all: None,
+            start_anchor: None,
+            end_anchor: None,
+        };
+        let edit_other = Action::EditFile {
+            path: "Cargo.toml".into(),
+            old: "a".into(),
+            new: "b".into(),
+            replace_all: None,
+            start_anchor: None,
+            end_anchor: None,
+        };
+        let mcp_github = Action::McpTool {
+            name: "mcp__github__list_issues".into(),
+            arguments: serde_json::json!({}),
+        };
+        let mcp_other = Action::McpTool {
+            name: "mcp__slack__post".into(),
+            arguments: serde_json::json!({}),
+        };
+
+        assert_eq!(
+            policy.evaluate(ApprovalMode::Ask, &edit_src),
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            policy.evaluate(ApprovalMode::Ask, &edit_other),
+            PolicyDecision::Prompt
+        );
+        assert_eq!(
+            policy.evaluate(ApprovalMode::Ask, &mcp_github),
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            policy.evaluate(ApprovalMode::Ask, &mcp_other),
+            PolicyDecision::Prompt
+        );
+        // ReadOnly ceiling still outranks allow_tools.
+        assert_eq!(
+            policy.evaluate(ApprovalMode::ReadOnly, &edit_src),
+            PolicyDecision::Deny
+        );
     }
 }

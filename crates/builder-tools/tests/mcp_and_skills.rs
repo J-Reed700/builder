@@ -422,6 +422,7 @@ async fn mcp_round_trip_handshake_pagination_redaction_spill_and_content_length(
             env: env_overrides,
             timeout_secs: Some(10),
             enabled: true,
+            ..Default::default()
         },
     );
     servers.insert(
@@ -435,6 +436,7 @@ async fn mcp_round_trip_handshake_pagination_redaction_spill_and_content_length(
             env: BTreeMap::new(),
             timeout_secs: Some(10),
             enabled: true,
+            ..Default::default()
         },
     );
 
@@ -586,6 +588,7 @@ async fn mcp_timeout_and_process_group_cleanup_on_drop() {
         env: BTreeMap::new(),
         timeout_secs: Some(1),
         enabled: true,
+        ..Default::default()
     };
     let mut client = McpClient::connect("slow", &cfg, ws_dir.path())
         .await
@@ -608,6 +611,7 @@ async fn mcp_timeout_and_process_group_cleanup_on_drop() {
         env: BTreeMap::new(),
         timeout_secs: Some(10),
         enabled: true,
+        ..Default::default()
     };
     let mut client = McpClient::connect("cleanup", &cfg_cleanup, ws_dir.path())
         .await
@@ -661,6 +665,7 @@ async fn mcp_drops_invalid_duplicate_and_oversized_tools_with_warnings() {
             env: BTreeMap::new(),
             timeout_secs: Some(10),
             enabled: true,
+            ..Default::default()
         },
     );
     let manager = McpManager::new(
@@ -1041,6 +1046,7 @@ for line in sys.stdin:
             env: BTreeMap::new(),
             timeout_secs: Some(10),
             enabled: true,
+            ..Default::default()
         },
     );
     let manager = McpManager::new(
@@ -1120,6 +1126,7 @@ for line in sys.stdin:
             env: BTreeMap::new(),
             timeout_secs: Some(10),
             enabled: true,
+            ..Default::default()
         },
     );
     let warm_mgr = McpManager::new(

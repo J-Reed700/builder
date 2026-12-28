@@ -1,9 +1,11 @@
 //! Single warm stdio LSP server session: spawn, document sync, query, shutdown.
 
-use super::protocol::{BoundedDiagnostics, MAX_CACHED_DIAGNOSTICS, read_leftovers, response, send};
+use super::{
+    LspOperation,
+    protocol::{BoundedDiagnostics, MAX_CACHED_DIAGNOSTICS, read_leftovers, response, send},
+};
 use crate::security::sandbox::{self, SandboxPolicy};
 use anyhow::{Context, Result, ensure};
-use builder_core::domain::research::SymbolFeature;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -33,12 +35,13 @@ pub(super) struct DocumentState {
 
 #[derive(Clone, Copy)]
 pub(super) struct QueryParams<'a> {
-    pub(super) uri: &'a str,
-    pub(super) language: &'a str,
-    pub(super) source: &'a str,
+    pub(super) uri: Option<&'a str>,
+    pub(super) language: Option<&'a str>,
+    pub(super) source: Option<&'a str>,
     pub(super) line: usize,
     pub(super) character: usize,
-    pub(super) feature: &'a SymbolFeature,
+    pub(super) query: Option<&'a str>,
+    pub(super) operation: LspOperation,
     pub(super) diagnostic_wait_secs: u64,
 }
 
@@ -113,7 +116,15 @@ impl LspSession {
                     "workspaceFolders": [{"uri": root_uri, "name": "workspace"}],
                     "capabilities": {
                         "general": {"positionEncodings": ["utf-16"]},
+                        "workspace": {
+                            "symbol": {}
+                        },
                         "textDocument": {
+                            "definition": {"linkSupport": false},
+                            "references": {},
+                            "implementation": {"linkSupport": false},
+                            "hover": {"contentFormat": ["markdown", "plaintext"]},
+                            "documentSymbol": {"hierarchicalDocumentSymbolSupport": true},
                             "publishDiagnostics": {"versionSupport": true},
                             "synchronization": {"didSave": false}
                         }
@@ -274,39 +285,85 @@ impl LspSession {
         Ok(version)
     }
 
-    pub(super) async fn run_feature(&mut self, params: QueryParams<'_>) -> Result<Value> {
-        let doc_version = self
-            .sync_document(params.uri, params.language, params.source)
-            .await?;
+    pub(super) async fn run_operation(&mut self, params: QueryParams<'_>) -> Result<Value> {
+        let doc_version = match (params.uri, params.language, params.source) {
+            (Some(uri), Some(language), Some(source)) => {
+                Some(self.sync_document(uri, language, source).await?)
+            }
+            _ => None,
+        };
         let id = self.next_id;
         self.next_id += 1;
 
-        let result = match params.feature {
-            SymbolFeature::Diagnostics => {
-                match tokio::time::timeout(
-                    Duration::from_secs(params.diagnostic_wait_secs),
-                    response(
-                        &mut self.stdin,
-                        &mut self.stdout,
-                        &mut self.read_buf,
-                        &mut self.published_diagnostics,
-                        id,
-                        Some((params.uri, Some(doc_version))),
-                    ),
-                )
-                .await
+        let result = match params.operation {
+            LspOperation::Diagnostics => {
+                let uri = params.uri.context("`diagnostics` requires a file path")?;
+                let expected_version = doc_version;
+                if let Some((Some(cached_ver), cached_payload)) =
+                    self.published_diagnostics.get(uri)
+                    && Some(cached_ver) == expected_version
                 {
-                    Ok(result) => json!({"received": true, "payload": result?}),
-                    Err(_) => {
-                        json!({"received": false, "reason": "No diagnostics published within deadline; this does not mean the file is clean"})
+                    json!({"received": true, "payload": cached_payload.clone()})
+                } else {
+                    match tokio::time::timeout(
+                        Duration::from_secs(params.diagnostic_wait_secs),
+                        response(
+                            &mut self.stdin,
+                            &mut self.stdout,
+                            &mut self.read_buf,
+                            &mut self.published_diagnostics,
+                            id,
+                            Some((uri, expected_version)),
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(result) => json!({"received": true, "payload": result?}),
+                        Err(_) => {
+                            json!({"received": false, "reason": "No diagnostics published within deadline; this does not mean the file is clean"})
+                        }
                     }
                 }
             }
-            SymbolFeature::Definition | SymbolFeature::References => {
-                let method = if matches!(params.feature, SymbolFeature::Definition) {
-                    "textDocument/definition"
-                } else {
-                    "textDocument/references"
+            LspOperation::Definition
+            | LspOperation::References
+            | LspOperation::Hover
+            | LspOperation::Implementation => {
+                let uri = params.uri.with_context(|| {
+                    format!("`{}` requires a file path", params.operation.as_str())
+                })?;
+                let (method, req_params) = match params.operation {
+                    LspOperation::Definition => (
+                        "textDocument/definition",
+                        json!({
+                            "textDocument": {"uri": uri},
+                            "position": {"line": params.line, "character": params.character},
+                            "context": {"includeDeclaration": true}
+                        }),
+                    ),
+                    LspOperation::References => (
+                        "textDocument/references",
+                        json!({
+                            "textDocument": {"uri": uri},
+                            "position": {"line": params.line, "character": params.character},
+                            "context": {"includeDeclaration": true}
+                        }),
+                    ),
+                    LspOperation::Hover => (
+                        "textDocument/hover",
+                        json!({
+                            "textDocument": {"uri": uri},
+                            "position": {"line": params.line, "character": params.character}
+                        }),
+                    ),
+                    LspOperation::Implementation => (
+                        "textDocument/implementation",
+                        json!({
+                            "textDocument": {"uri": uri},
+                            "position": {"line": params.line, "character": params.character}
+                        }),
+                    ),
+                    _ => unreachable!(),
                 };
                 send(
                     &mut self.stdin,
@@ -314,10 +371,56 @@ impl LspSession {
                         "jsonrpc": "2.0",
                         "id": id,
                         "method": method,
+                        "params": req_params
+                    }),
+                )
+                .await?;
+                response(
+                    &mut self.stdin,
+                    &mut self.stdout,
+                    &mut self.read_buf,
+                    &mut self.published_diagnostics,
+                    id,
+                    None,
+                )
+                .await?
+            }
+            LspOperation::DocumentSymbol => {
+                let uri = params
+                    .uri
+                    .context("`document_symbol` requires a file path")?;
+                send(
+                    &mut self.stdin,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "method": "textDocument/documentSymbol",
                         "params": {
-                            "textDocument": {"uri": params.uri},
-                            "position": {"line": params.line, "character": params.character},
-                            "context": {"includeDeclaration": true}
+                            "textDocument": {"uri": uri}
+                        }
+                    }),
+                )
+                .await?;
+                response(
+                    &mut self.stdin,
+                    &mut self.stdout,
+                    &mut self.read_buf,
+                    &mut self.published_diagnostics,
+                    id,
+                    None,
+                )
+                .await?
+            }
+            LspOperation::WorkspaceSymbol => {
+                let query = params.query.unwrap_or_default();
+                send(
+                    &mut self.stdin,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "method": "workspace/symbol",
+                        "params": {
+                            "query": query
                         }
                     }),
                 )

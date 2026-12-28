@@ -2,6 +2,7 @@
 // so loading them all and then starting the connection is the whole program.
 import { maybeSendQueued } from './areas/chat.js';
 import { initialize } from './areas/connection.js';
+import './areas/changes.js';
 import './areas/doctor.js';
 import './areas/files.js';
 import './areas/manage.js';

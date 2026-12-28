@@ -1,10 +1,14 @@
 //! Fast, automatic post-edit diagnostics using bundled `tree-sitter` grammars
-//! (<5ms synchronous syntax validation) plus any ALREADY-WARM running LSP
-//! server in `LspPool` (never cold-starts a server on an edit).
+//! (<5ms synchronous syntax validation) plus warm/lazily-warmed LSP server
+//! diagnostics in `LspPool` (strictly bounded timeout so edits never stall).
 
 use crate::{
-    code::{lang, semantic},
-    security::redact,
+    Action, Workspace,
+    code::{
+        lang,
+        semantic::{self, LspOperation},
+    },
+    security::{permission_rules::Verdict, redact, sandbox::SandboxPolicy},
 };
 use std::{path::Path, time::Duration};
 
@@ -12,8 +16,12 @@ use std::{path::Path, time::Duration};
 pub const MAX_SYNTAX_ERRORS: usize = 5;
 /// Maximum warm LSP error diagnostics reported per edit receipt.
 pub const MAX_LSP_ERRORS: usize = 10;
-/// Tight bounded wait when querying an already-warm LSP session after an edit.
+/// Tight bounded wait when querying a warm LSP session after an edit.
 pub const WARM_LSP_DIAGNOSTICS_TIMEOUT: Duration = Duration::from_millis(500);
+/// Tight bounded wait when lazily warming a cold LSP server on edit; if
+/// initialization exceeds this budget, it finishes in the background so the
+/// edit never stalls.
+pub const LAZY_LSP_WARMUP_WAIT: Duration = Duration::from_millis(150);
 
 /// One syntax error located by `tree-sitter`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,13 +147,57 @@ pub const SYNTAX_CHECK_TIMEOUT: Duration = Duration::from_millis(500);
 /// Run automatic post-edit diagnostics for a freshly written file:
 /// 1. Bounded `tree-sitter` syntax validation for bundled grammars, offloaded
 ///    via `tokio::task::spawn_blocking` so parsing never blocks the async executor.
-/// 2. Optional version-matched error diagnostics from an already-warm running
-///    LSP session in `LspPool` (bounded to [`WARM_LSP_DIAGNOSTICS_TIMEOUT`];
-///    never cold-starts and never kills warm sessions on timeout).
+/// 2. Version-matched error diagnostics from an LSP session in `LspPool`,
+///    restarting one that an approved call already used in the background
+///    within a tight bounded wait so edits never stall.
 pub async fn collect_post_edit_diagnostics(
     workspace_root: &Path,
     resolved_path: &Path,
     source: &str,
+) -> Option<String> {
+    collect_with_policy(
+        workspace_root,
+        resolved_path,
+        source,
+        &SandboxPolicy::default(),
+        true,
+    )
+    .await
+}
+
+/// Workspace-aware post-edit diagnostics respecting `[permissions]` (`deny_tools = ["lsp"]`)
+/// and the workspace's [`SandboxPolicy`].
+pub async fn collect_post_edit_diagnostics_for_workspace(
+    workspace: &Workspace,
+    resolved_path: &Path,
+    source: &str,
+) -> Option<String> {
+    let lsp_allowed = !matches!(
+        workspace.permissions().verdict(&Action::Lsp {
+            operation: LspOperation::Diagnostics,
+            path: None,
+            line: None,
+            character: None,
+            query: None,
+        }),
+        Verdict::Deny(_)
+    );
+    collect_with_policy(
+        workspace.root(),
+        resolved_path,
+        source,
+        workspace.sandbox(),
+        lsp_allowed,
+    )
+    .await
+}
+
+async fn collect_with_policy(
+    workspace_root: &Path,
+    resolved_path: &Path,
+    source: &str,
+    sandbox: &SandboxPolicy,
+    lsp_allowed: bool,
 ) -> Option<String> {
     let syntax = if grammar_for_path(resolved_path).is_some() {
         let path_owned = resolved_path.to_path_buf();
@@ -161,15 +213,21 @@ pub async fn collect_post_edit_diagnostics(
     } else {
         Vec::new()
     };
-    let lsp = semantic::global_pool()
-        .warm_error_diagnostics(
-            workspace_root,
-            resolved_path,
-            source,
-            WARM_LSP_DIAGNOSTICS_TIMEOUT,
-        )
-        .await
-        .unwrap_or_default();
+    let lsp = if lsp_allowed {
+        semantic::global_pool()
+            .warm_or_lazy_error_diagnostics(
+                workspace_root,
+                resolved_path,
+                source,
+                sandbox,
+                WARM_LSP_DIAGNOSTICS_TIMEOUT,
+                LAZY_LSP_WARMUP_WAIT,
+            )
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     format_diagnostics(&syntax, &lsp)
 }
 

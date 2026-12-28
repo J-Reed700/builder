@@ -10,9 +10,9 @@ pub struct FileRestoreReport {
     /// Workspace-relative paths that already held their pre-turn state, so
     /// nothing was written (an undo that is being retried).
     pub unchanged: Vec<String>,
-    /// `(path, backup)` pairs: content found on disk that Builder did not write
-    /// was copied to the workspace-relative `backup` before being overwritten
-    /// or deleted.
+    /// `(path, backup)` pairs: content found on disk that Builder did not write,
+    /// or that a shell command may not have, was copied to the
+    /// workspace-relative `backup` before being overwritten or deleted.
     pub external_backups: Vec<(String, String)>,
     /// Human-readable warnings (external edits detected, already removed files).
     pub warnings: Vec<String>,
@@ -30,7 +30,7 @@ impl FileRestoreReport {
     }
 
     /// Format a concise summary of restored and deleted files and any backups
-    /// of externally edited content. Warnings are listed separately by callers.
+    /// of content that was there. Warnings are listed separately by callers.
     pub fn format_summary(&self) -> String {
         let mut parts = Vec::new();
         if !self.restored.is_empty() {
@@ -54,7 +54,7 @@ impl FileRestoreReport {
                 .map(|(path, backup)| format!("{path} -> {backup}"))
                 .collect();
             parts.push(format!(
-                "Saved {} externally edited version(s) first ({})",
+                "Saved the current content of {} file(s) first ({})",
                 saved.len(),
                 format_path_list(&saved)
             ));
@@ -87,7 +87,7 @@ pub struct UndoOutcome {
     pub pictures: Vec<String>,
 }
 
-fn format_path_list(paths: &[String]) -> String {
+pub(super) fn format_path_list(paths: &[String]) -> String {
     const LIMIT: usize = 6;
     if paths.len() <= LIMIT {
         paths.join(", ")

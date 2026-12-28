@@ -13,7 +13,7 @@ use super::{
 use crate::agent::{
     Repositories,
     subagent::{
-        IsolationSpec, isolation_spec, prepare_child_profile, resolve_child_profile,
+        IsolationSpec, isolation_spec_with_custom, prepare_child_profile, resolve_child_profile,
         validate_requested_model, validate_subagent_inputs,
     },
 };
@@ -48,9 +48,24 @@ impl SubagentManager {
         Option<oneshot::Receiver<ForegroundWaitOutcome>>,
         watch::Receiver<bool>,
     )> {
+        self.spawn_custom_subagent(child_store, req, None)
+    }
+
+    /// Launch a subagent, optionally applying a declarative custom subagent
+    /// persona (`.builder/agents/*.md`).
+    pub fn spawn_custom_subagent<S: Repositories + Send + 'static>(
+        self: &Arc<Self>,
+        child_store: S,
+        req: SpawnSubagentRequest,
+        custom: Option<builder_tools::extensions::agents::CustomAgent>,
+    ) -> Result<(
+        String,
+        Option<oneshot::Receiver<ForegroundWaitOutcome>>,
+        watch::Receiver<bool>,
+    )> {
         validate_subagent_inputs(&req.description, &req.prompt)?;
         validate_requested_model(req.requested_model.as_deref())?;
-        self.spawn_subagent_with(child_store, req, |name, task| {
+        self.spawn_subagent_with_custom(child_store, req, custom, |name, task| {
             std::thread::Builder::new()
                 .name(name.into())
                 .spawn(task)
@@ -58,10 +73,29 @@ impl SubagentManager {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn spawn_subagent_with<S, F>(
+        self: &Arc<Self>,
+        child_store: S,
+        req: SpawnSubagentRequest,
+        spawn_thread: F,
+    ) -> Result<(
+        String,
+        Option<oneshot::Receiver<ForegroundWaitOutcome>>,
+        watch::Receiver<bool>,
+    )>
+    where
+        S: Repositories + Send + 'static,
+        F: FnOnce(&str, Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+    {
+        self.spawn_subagent_with_custom(child_store, req, None, spawn_thread)
+    }
+
+    pub(super) fn spawn_subagent_with_custom<S, F>(
         self: &Arc<Self>,
         mut child_store: S,
         req: SpawnSubagentRequest,
+        custom: Option<builder_tools::extensions::agents::CustomAgent>,
         spawn_thread: F,
     ) -> Result<(
         String,
@@ -78,15 +112,25 @@ impl SubagentManager {
             self.endpoints
                 .register_run(&endpoint_key, &profile.model, req.gate_active)?;
 
+        let effective_isolation = if custom.as_ref().is_some_and(|c| c.read_only) {
+            SubagentIsolation::ReadOnly
+        } else {
+            req.isolation
+        };
         let IsolationSpec {
             title,
             system,
             tools,
             approval_mode,
-        } = isolation_spec(req.isolation, &req.description);
+        } = isolation_spec_with_custom(effective_isolation, &req.description, custom.as_ref());
+        let tools = tools.narrowed(req.tool_filter.as_ref());
 
-        let session_id =
-            child_store.create_subagent(&req.parent_session, &req.call_id, &title, system)?;
+        let session_id = child_store.create_subagent(
+            &req.parent_session,
+            &req.call_id,
+            &title,
+            system.as_ref(),
+        )?;
         // Held while the worker runs: another process finding the subagent
         // recorded as running leaves it alone while this lock stands.
         let held = child_store.lock(&session_id)?;

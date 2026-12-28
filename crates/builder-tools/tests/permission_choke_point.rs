@@ -358,3 +358,48 @@ async fn an_entry_for_shell_covers_shell_bg_at_the_choke_point() {
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert!(!marker.exists(), "a covered background command ran");
 }
+
+/// A `Read(...)` deny covers the tools that would show the file without opening
+/// it by name, and a path that goes through a link and back out.
+#[tokio::test]
+async fn a_path_that_may_not_be_read_is_not_searched_listed_or_reached_through_a_link() {
+    let dir = tempfile::tempdir().unwrap();
+    for (path, text) in [
+        ("private/deep/note.txt", "marker"),
+        ("private/plan.txt", "marker"),
+        ("plan.txt", "marker"),
+    ] {
+        let path = dir.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let workspace = workspace(
+        dir.path(),
+        PermissionsConfig {
+            deny_tools: vec!["Read(private/**)".into()],
+            ..Default::default()
+        },
+    );
+    let run = async |tool: &str, arguments: serde_json::Value| {
+        let action = serde_json::json!({"name": tool, "arguments": arguments});
+        workspace
+            .execute(&serde_json::from_value::<Action>(action).unwrap())
+            .await
+    };
+    let found = run("search", serde_json::json!({"query": "marker"}))
+        .await
+        .unwrap();
+    assert!(found.contains("plan.txt:1: marker"), "{found}");
+    assert!(!found.contains("private"), "{found}");
+    let listed = run("list_files", serde_json::json!({})).await.unwrap();
+    assert_eq!(listed, "plan.txt");
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(dir.path().join("private/deep"), dir.path().join("link"))
+            .unwrap();
+        // The system opens this as private/plan.txt, not as plan.txt.
+        let read = run("read_file", serde_json::json!({"path": "link/../plan.txt"})).await;
+        assert!(format!("{:#}", read.unwrap_err()).contains("Read(private/**)"));
+    }
+}

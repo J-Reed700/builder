@@ -326,6 +326,9 @@ impl Config {
         if let Err(problem) = self.permissions.validate() {
             report(error, "permissions".into(), format!("{problem:#}"));
         }
+        if let Err(problem) = self.sandbox.validate() {
+            report(error, "sandbox".into(), format!("{problem:#}"));
+        }
         issues
     }
 }

@@ -156,6 +156,25 @@ impl<P: Provider> Agent<P> {
         );
         let tail_users = collect_tail_users(&original, latest_user, boundary);
 
+        let pre_compact = self
+            .workspace
+            .run_lifecycle_hook(
+                builder_tools::HookEvent::PreCompact,
+                None,
+                serde_json::json!({
+                    "session_id": self.session,
+                    "before_tokens": before,
+                    "context_tokens": context_tokens,
+                }),
+            )
+            .await;
+        if let Some((hook, reason)) = pre_compact.blocked {
+            emit(AgentEvent::MemoryNotice(format!(
+                "Compaction blocked by PreCompact hook '{hook}': {reason}"
+            )));
+            return Ok(false);
+        }
+
         emit(AgentEvent::Compacting {
             before: calibration.conversation(before),
             context_tokens,

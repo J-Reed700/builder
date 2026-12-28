@@ -30,9 +30,13 @@
 //! Tool rules (`deny_tools`, `ask_tools`) name tools as the model calls them,
 //! with one family: `shell_bg` is covered by an entry for `shell`.
 
-use crate::{Action, command_words};
+use crate::{Action, command_words, extensions::mcp::parse_namespaced_tool};
 use builder_config::PermissionsConfig;
-use std::{borrow::Cow, collections::BTreeSet};
+use globset::{GlobBuilder, GlobMatcher};
+use std::{
+    borrow::Cow,
+    path::{Component, Path, PathBuf},
+};
 
 /// What the rules say about one action.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,13 +89,292 @@ fn covering_names<'a>(action: &Action, tool: &'a str) -> Vec<&'a str> {
     }
 }
 
+/// File tool scope for path-scoped permission rules (`Edit(src/**)`, `Write(docs/**)`, `Read(.env*)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum FileScope {
+    Read,
+    Write,
+    Edit,
+    EditFile,
+    MultiEdit,
+    ApplyPatch,
+}
+
+impl FileScope {
+    pub(crate) fn parse(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "read" | "read_file" => Some(Self::Read),
+            "write" | "write_file" => Some(Self::Write),
+            "edit" => Some(Self::Edit),
+            "edit_file" => Some(Self::EditFile),
+            "multi_edit" => Some(Self::MultiEdit),
+            "apply_patch" | "patch" => Some(Self::ApplyPatch),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn covers_tool(self, tool: &str) -> bool {
+        match self {
+            Self::Read => tool == "read_file",
+            Self::Write => tool == "write_file",
+            Self::Edit => matches!(tool, "edit_file" | "multi_edit" | "apply_patch"),
+            Self::EditFile => tool == "edit_file",
+            Self::MultiEdit => tool == "multi_edit",
+            Self::ApplyPatch => tool == "apply_patch",
+        }
+    }
+
+    pub(crate) fn is_read_only(self) -> bool {
+        matches!(self, Self::Read)
+    }
+}
+
+#[derive(Debug, Clone)]
+enum CompiledToolRule {
+    Exact(String),
+    McpWildcard {
+        entry: String,
+        server: Option<String>,
+        tool_glob: GlobMatcher,
+    },
+    ScopedFile {
+        entry: String,
+        scope: FileScope,
+        glob: GlobMatcher,
+    },
+}
+
+/// Parsed and compiled tool rules from `permissions.{allow,deny,ask}_tools`.
+///
+/// Supports:
+/// - Exact canonical tool names (`edit_file`, `shell`, `mcp__github__create_issue`)
+/// - MCP server/tool wildcards (`mcp__*`, `mcp__github__*`, `mcp__github__issue_*`)
+/// - Path-scoped file tool rules (`Edit(src/**)`, `Write(docs/**)`, `Read(.env*)`,
+///   `edit_file(src/**)`, `write_file(docs/**)`, `read_file(.env*)`, `multi_edit(...)`,
+///   `apply_patch(...)`) matched against canonicalized workspace-relative paths.
+#[derive(Debug, Clone, Default)]
+pub struct ToolRuleMatcher {
+    rules: Vec<CompiledToolRule>,
+}
+
+/// Result of matching an action against a [`ToolRuleMatcher`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolRuleMatch<'a> {
+    /// Matched an exact tool name rule (optionally via a covering family name like `shell`).
+    Exact { covering: &'a str },
+    /// Matched a path-scoped file rule or an MCP wildcard rule.
+    Pattern { entry: &'a str },
+}
+
+impl ToolRuleMatcher {
+    /// Compile valid tool rule entries from configuration. Invalid entries are
+    /// skipped defensively (configuration validation rejects them at load time).
+    pub fn from_entries(entries: &[String]) -> Self {
+        let rules = entries
+            .iter()
+            .filter_map(|entry| compile_tool_rule(entry))
+            .collect();
+        Self { rules }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    /// Returns the original configured rule entry if `action` matches any rule.
+    pub fn matches(&self, action: &Action, workspace_root: Option<&Path>) -> Option<&str> {
+        let tool = action.tool_name().to_ascii_lowercase();
+        let covering = covering_names(action, &tool);
+        self.first_match(&covering, action, workspace_root)
+            .map(|matched| match matched {
+                ToolRuleMatch::Exact { covering } => covering,
+                ToolRuleMatch::Pattern { entry } => entry,
+            })
+    }
+
+    fn first_match<'a>(
+        &'a self,
+        covering: &[&str],
+        action: &Action,
+        workspace_root: Option<&Path>,
+    ) -> Option<ToolRuleMatch<'a>> {
+        let tool = action.tool_name().to_ascii_lowercase();
+        let normalized_path = action
+            .target_path()
+            .and_then(|raw| normalize_action_path(raw, workspace_root));
+
+        for rule in &self.rules {
+            match rule {
+                CompiledToolRule::Exact(rule_tool) => {
+                    if covering.contains(&rule_tool.as_str()) {
+                        return Some(ToolRuleMatch::Exact {
+                            covering: rule_tool.as_str(),
+                        });
+                    }
+                }
+                CompiledToolRule::McpWildcard {
+                    entry,
+                    server,
+                    tool_glob,
+                } => {
+                    if let Some((act_server, act_tool)) = parse_namespaced_tool(&tool) {
+                        let server_ok = server
+                            .as_deref()
+                            .is_none_or(|expected| expected == act_server);
+                        if server_ok && tool_glob.is_match(act_tool) {
+                            return Some(ToolRuleMatch::Pattern {
+                                entry: entry.as_str(),
+                            });
+                        }
+                    }
+                }
+                CompiledToolRule::ScopedFile { entry, scope, glob } => {
+                    if scope.covers_tool(&tool)
+                        && let Some(rel) = normalized_path.as_deref()
+                        && glob.is_match(rel)
+                    {
+                        return Some(ToolRuleMatch::Pattern {
+                            entry: entry.as_str(),
+                        });
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Inspect a raw tool rule entry and classify its scope/pattern kind for
+/// validation warnings without duplicating parsing logic.
+pub(crate) enum ParsedRuleKind {
+    Exact(String),
+    McpWildcard,
+    ScopedFile(FileScope),
+}
+
+pub(crate) fn classify_tool_rule(entry: &str) -> Option<ParsedRuleKind> {
+    if PermissionsConfig::validate_tool_entry(entry).is_err() {
+        return None;
+    }
+    let trimmed = entry.trim();
+    if let Some((head, _)) = trimmed.split_once('(') {
+        let scope = FileScope::parse(head)?;
+        return Some(ParsedRuleKind::ScopedFile(scope));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("mcp__") && lower.contains('*') {
+        return Some(ParsedRuleKind::McpWildcard);
+    }
+    Some(ParsedRuleKind::Exact(lower))
+}
+
+fn compile_tool_rule(entry: &str) -> Option<CompiledToolRule> {
+    if PermissionsConfig::validate_tool_entry(entry).is_err() {
+        return None;
+    }
+    let trimmed = entry.trim();
+    if let Some((head, rest)) = trimmed.split_once('(') {
+        let glob_raw = rest.strip_suffix(')')?;
+        let scope = FileScope::parse(head)?;
+        let glob = GlobBuilder::new(glob_raw)
+            .literal_separator(true)
+            .build()
+            .ok()?
+            .compile_matcher();
+        return Some(CompiledToolRule::ScopedFile {
+            entry: trimmed.to_owned(),
+            scope,
+            glob,
+        });
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("mcp__") && lower.contains('*') {
+        let rest = lower.strip_prefix("mcp__")?;
+        let (server, tool_pattern) = if rest == "*" {
+            (None, "*")
+        } else {
+            let (srv, pat) = rest.split_once("__")?;
+            (Some(srv.to_owned()), pat)
+        };
+        let tool_glob = GlobBuilder::new(tool_pattern)
+            .build()
+            .ok()?
+            .compile_matcher();
+        return Some(CompiledToolRule::McpWildcard {
+            entry: trimmed.to_owned(),
+            server,
+            tool_glob,
+        });
+    }
+
+    Some(CompiledToolRule::Exact(lower))
+}
+
+/// Normalize a tool's target path into a forward-slash workspace-relative path
+/// for safe glob matching.
+///
+/// When `workspace_root` is supplied, the path is resolved against it and
+/// followed one component at a time, as the file tools open it, so symlinks (e.g. `safe.txt -> .env`), `.`, `..`, and absolute paths inside
+/// the workspace cannot bypass path-scoped rules. Paths outside `workspace_root`
+/// return `None`.
+pub(crate) fn normalize_action_path(raw: &str, workspace_root: Option<&Path>) -> Option<String> {
+    if raw.is_empty() || raw.contains('\0') {
+        return None;
+    }
+    let normalized_input = raw.replace('\\', "/");
+    if let Some(root) = workspace_root {
+        let canonical_root = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let candidate = Path::new(&normalized_input);
+        let joined = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            canonical_root.join(candidate)
+        };
+        let resolved = crate::workspace::canonicalize_existing_prefix(&joined);
+        let rel = resolved.strip_prefix(&canonical_root).ok()?;
+        return path_to_forward_slashes(rel);
+    }
+
+    let candidate = Path::new(&normalized_input);
+    if candidate.is_absolute() {
+        return None;
+    }
+    let mut parts: Vec<&std::ffi::OsStr> = Vec::new();
+    for component in candidate.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(part) => parts.push(part),
+            Component::ParentDir => {
+                parts.pop()?;
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let mut rel = PathBuf::new();
+    for part in parts {
+        rel.push(part);
+    }
+    path_to_forward_slashes(&rel)
+}
+
+fn path_to_forward_slashes(rel: &Path) -> Option<String> {
+    let text = rel.to_string_lossy().replace('\\', "/");
+    let trimmed = text.trim_start_matches("./").trim_start_matches('/');
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 /// The deny and ask lists of `[permissions]`, ready to match.
 #[derive(Debug, Clone, Default)]
 pub struct PermissionRules {
-    deny_tools: BTreeSet<String>,
-    ask_tools: BTreeSet<String>,
+    deny_tools: ToolRuleMatcher,
+    ask_tools: ToolRuleMatcher,
     deny_shell: Vec<ShellRule>,
     ask_shell: Vec<ShellRule>,
+    workspace_root: Option<PathBuf>,
 }
 
 impl PermissionRules {
@@ -100,12 +383,6 @@ impl PermissionRules {
     /// folding it where it does not only widens a rule. (It folds the other
     /// words of a rule too, so `kubectl delete ns Prod` also matches `prod`.)
     pub fn new(config: &PermissionsConfig) -> Self {
-        let tools = |names: &[String]| {
-            names
-                .iter()
-                .map(|name| name.trim().to_ascii_lowercase())
-                .collect()
-        };
         let shell = |prefixes: &[String]| {
             prefixes
                 .iter()
@@ -117,25 +394,57 @@ impl PermissionRules {
                 .collect()
         };
         Self {
-            deny_tools: tools(&config.deny_tools),
-            ask_tools: tools(&config.ask_tools),
+            deny_tools: ToolRuleMatcher::from_entries(&config.deny_tools),
+            ask_tools: ToolRuleMatcher::from_entries(&config.ask_tools),
             deny_shell: shell(&config.deny_shell_prefixes),
             ask_shell: shell(&config.ask_shell_prefixes),
+            workspace_root: None,
         }
     }
 
-    /// Judge one action. Deny outranks ask.
+    /// Bind a canonical workspace root so path-scoped file rules resolve
+    /// symlinks and relative segments against the real workspace.
+    pub fn with_workspace_root(mut self, root: PathBuf) -> Self {
+        self.workspace_root = Some(dunce::canonicalize(&root).unwrap_or(root));
+        self
+    }
+
+    /// Judge one action using the configured workspace root (if any). Deny outranks ask.
     pub fn verdict(&self, action: &Action) -> Verdict {
+        self.verdict_with_root(action, self.workspace_root.as_deref())
+    }
+
+    /// Judge one action against an explicit workspace root. Deny outranks ask.
+    pub fn verdict_in_workspace(&self, action: &Action, workspace_root: &Path) -> Verdict {
+        self.verdict_with_root(action, Some(workspace_root))
+    }
+
+    /// Whether a `Read(...)` deny covers the file at `relative`, a path inside
+    /// the workspace that goes through no symlink. Searches, listings and
+    /// indexes leave such a file out, since they would show what is in it.
+    pub(crate) fn denies_reading(&self, relative: &Path) -> bool {
+        self.deny_tools.rules.iter().any(|rule| {
+            matches!(rule, CompiledToolRule::ScopedFile { scope: FileScope::Read, glob, .. }
+                if path_to_forward_slashes(relative).is_some_and(|path| glob.is_match(path)))
+        })
+    }
+
+    fn verdict_with_root(&self, action: &Action, workspace_root: Option<&Path>) -> Verdict {
         let tool = action.tool_name().to_ascii_lowercase();
         let covering = covering_names(action, &tool);
-        if let Some(entry) = covering
-            .iter()
-            .find(|name| self.deny_tools.contains(**name))
+        if let Some(matched) = self
+            .deny_tools
+            .first_match(&covering, action, workspace_root)
         {
-            return Verdict::Deny(format!(
-                "the tool `{tool}` is in [permissions] deny_tools{}",
-                via(&tool, entry)
-            ));
+            return match matched {
+                ToolRuleMatch::Exact { covering: entry } => Verdict::Deny(format!(
+                    "the tool `{tool}` is in [permissions] deny_tools{}",
+                    via(&tool, entry)
+                )),
+                ToolRuleMatch::Pattern { entry } => Verdict::Deny(format!(
+                    "the tool `{tool}` matches [permissions] deny_tools rule `{entry}`"
+                )),
+            };
         }
         let line = shell_command(action)
             .filter(|_| !self.deny_shell.is_empty() || !self.ask_shell.is_empty());
@@ -148,11 +457,19 @@ impl PermissionRules {
                 rule.entry
             ));
         }
-        if let Some(entry) = covering.iter().find(|name| self.ask_tools.contains(**name)) {
-            return Verdict::Ask(format!(
-                "the tool `{tool}` is in [permissions] ask_tools{}",
-                via(&tool, entry)
-            ));
+        if let Some(matched) = self
+            .ask_tools
+            .first_match(&covering, action, workspace_root)
+        {
+            return match matched {
+                ToolRuleMatch::Exact { covering: entry } => Verdict::Ask(format!(
+                    "the tool `{tool}` is in [permissions] ask_tools{}",
+                    via(&tool, entry)
+                )),
+                ToolRuleMatch::Pattern { entry } => Verdict::Ask(format!(
+                    "the tool `{tool}` matches [permissions] ask_tools rule `{entry}`"
+                )),
+            };
         }
         if let (Some(resolved), Some(line)) = (&resolved, line.as_deref()) {
             if let Some(rule) = self.first_match(&self.ask_shell, resolved) {
@@ -1193,5 +1510,153 @@ mod tests {
             "git clone --config=core.fsmonitor='rm x' https://example.com/repo"
         ));
         assert!(denied(&rules, r#""C:\bin\rm.exe" x"#));
+    }
+
+    #[test]
+    fn path_scoped_file_rules_match_globs_and_respect_tool_families() {
+        let rules = rules(PermissionsConfig {
+            deny_tools: vec!["Read(.env*)".into(), "Write(secrets/**)".into()],
+            ask_tools: vec!["Edit(src/**)".into(), "Write(docs/*.md)".into()],
+            ..Default::default()
+        });
+
+        let read = |path: &str| Action::ReadFile {
+            path: path.into(),
+            start_line: None,
+            end_line: None,
+            hashline: false,
+        };
+        let write = |path: &str| Action::WriteFile {
+            path: path.into(),
+            content: String::new(),
+        };
+        let edit = |path: &str| Action::EditFile {
+            path: path.into(),
+            old: "a".into(),
+            new: "b".into(),
+            replace_all: None,
+            start_anchor: None,
+            end_anchor: None,
+        };
+        let multi = |path: &str| Action::MultiEdit {
+            path: path.into(),
+            edits: Vec::new(),
+        };
+        let patch = |path: &str| Action::ApplyPatch {
+            path: path.into(),
+            patch: None,
+            edits: None,
+        };
+
+        assert!(matches!(rules.verdict(&read(".env")), Verdict::Deny(_)));
+        assert!(matches!(
+            rules.verdict(&read("./.env.local")),
+            Verdict::Deny(_)
+        ));
+        assert_eq!(rules.verdict(&read("src/lib.rs")), Verdict::Pass);
+
+        assert!(matches!(
+            rules.verdict(&write("secrets/prod/key.pem")),
+            Verdict::Deny(_)
+        ));
+        assert!(matches!(
+            rules.verdict(&write("docs/guide.md")),
+            Verdict::Ask(_)
+        ));
+        // `*` does not cross `/` with literal_separator(true).
+        assert_eq!(rules.verdict(&write("docs/nested/guide.md")), Verdict::Pass);
+
+        // `Edit(src/**)` covers edit_file, multi_edit, and apply_patch, but not write_file.
+        assert!(matches!(
+            rules.verdict(&edit("src/lib.rs")),
+            Verdict::Ask(_)
+        ));
+        assert!(matches!(
+            rules.verdict(&multi("src/a/b.rs")),
+            Verdict::Ask(_)
+        ));
+        assert!(matches!(
+            rules.verdict(&patch("src/main.rs")),
+            Verdict::Ask(_)
+        ));
+        assert_eq!(rules.verdict(&write("src/lib.rs")), Verdict::Pass);
+        assert_eq!(rules.verdict(&edit("tests/lib.rs")), Verdict::Pass);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_scoped_file_rules_canonicalize_symlinks_against_workspace_root() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(ws.path().join(".env.production"), "SECRET=1").unwrap();
+        std::fs::create_dir_all(ws.path().join("src")).unwrap();
+        std::os::unix::fs::symlink(
+            ws.path().join(".env.production"),
+            ws.path().join("innocent.txt"),
+        )
+        .unwrap();
+
+        let rules = PermissionRules::new(&PermissionsConfig {
+            deny_tools: vec!["Read(.env*)".into()],
+            ..Default::default()
+        })
+        .with_workspace_root(ws.path().to_path_buf());
+
+        let symlink_read = Action::ReadFile {
+            path: "innocent.txt".into(),
+            start_line: None,
+            end_line: None,
+            hashline: false,
+        };
+        assert!(
+            matches!(rules.verdict(&symlink_read), Verdict::Deny(reason) if reason.contains("Read(.env*)")),
+            "symlink to .env.production must still be denied by Read(.env*)"
+        );
+
+        let traversal_read = Action::ReadFile {
+            path: "src/../.env.production".into(),
+            start_line: None,
+            end_line: None,
+            hashline: false,
+        };
+        assert!(matches!(rules.verdict(&traversal_read), Verdict::Deny(_)));
+    }
+
+    #[test]
+    fn mcp_wildcard_rules_match_servers_and_tool_prefixes() {
+        let rules = rules(PermissionsConfig {
+            deny_tools: vec!["mcp__github__delete_*".into(), "mcp__prod__*".into()],
+            ask_tools: vec!["mcp__github__*".into()],
+            ..Default::default()
+        });
+        let mcp = |name: &str| Action::McpTool {
+            name: name.into(),
+            arguments: serde_json::json!({}),
+        };
+
+        // Deny outranks ask on overlapping github patterns.
+        assert!(matches!(
+            rules.verdict(&mcp("mcp__github__delete_repo")),
+            Verdict::Deny(r) if r.contains("mcp__github__delete_*")
+        ));
+        assert!(matches!(
+            rules.verdict(&mcp("mcp__github__create_issue")),
+            Verdict::Ask(r) if r.contains("mcp__github__*")
+        ));
+        assert!(matches!(
+            rules.verdict(&mcp("mcp__prod__restart")),
+            Verdict::Deny(r) if r.contains("mcp__prod__*")
+        ));
+        assert_eq!(rules.verdict(&mcp("mcp__docs__search")), Verdict::Pass);
+
+        // `mcp__*` matches any MCP server/tool.
+        let deny_all_mcp = PermissionRules::new(&PermissionsConfig {
+            deny_tools: vec!["mcp__*".into()],
+            ..Default::default()
+        });
+        assert!(matches!(
+            deny_all_mcp.verdict(&mcp("mcp__docs__search")),
+            Verdict::Deny(_)
+        ));
+        assert_eq!(deny_all_mcp.verdict(&shell("echo hi")), Verdict::Pass);
     }
 }

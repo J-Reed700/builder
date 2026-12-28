@@ -433,7 +433,10 @@ async fn a_subagent_cannot_change_the_workspace_even_when_it_asks() {
     let report = f.store.tool_result(&f.session, "sub").unwrap().unwrap();
     assert!(report.contains("I could only read."), "{report}");
     let child_context = serde_json::to_string(&agent.provider.child_requests()[1].0).unwrap();
-    assert!(child_context.contains("DENIED"), "{child_context}");
+    for tool in ["write_file", "shell"] {
+        let refusal = format!("NOT RUN: {tool} is not available here");
+        assert!(child_context.contains(&refusal), "{child_context}");
+    }
 }
 
 #[tokio::test]

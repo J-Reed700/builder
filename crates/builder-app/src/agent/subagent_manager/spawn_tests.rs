@@ -59,6 +59,7 @@ fn spawn_thread_failure_leaves_no_fake_crash_or_orphaned_running_row() {
                 profile: profile.clone(),
                 requested_model: None,
                 workspace: workspace.clone(),
+                tool_filter: None,
                 provider: Box::new(DummyProvider),
                 parallel_capacity: None,
                 gate_active: false,

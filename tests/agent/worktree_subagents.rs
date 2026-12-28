@@ -1593,6 +1593,7 @@ async fn cancelled_worktree_subagent_never_applies_edits_during_report_phase() {
                 profile: Profile::default(),
                 requested_model: None,
                 workspace,
+                tool_filter: None,
                 provider: Box::new(SlowReportProvider {
                     in_report: Arc::clone(&in_report),
                     step: Mutex::new(0),

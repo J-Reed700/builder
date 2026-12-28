@@ -4826,8 +4826,10 @@ async fn compaction_notices_quote_the_calibrated_conversation_size() {
     ])
     .await;
     let mut profile = calibration_profile(&server);
-    // Tool definitions give the request an overhead worth calibrating.
+    // Tool definitions give the request an overhead worth calibrating; size
+    // the window for the full built-in tool catalog (including web/LSP tools).
     profile.tools = true;
+    profile.context_tokens = Some(24_000);
     profile.pipeline.enabled = false;
     profile.pipeline.todos = false;
     let home = tempfile::tempdir().unwrap();
@@ -5316,6 +5318,7 @@ async fn a_route_transition_starts_the_new_model_uncalibrated_with_its_own_allow
     .await;
     let mut profile = calibration_profile(&server);
     profile.tools = true;
+    profile.context_tokens = Some(24_000);
     profile.pipeline.enabled = false;
     profile.model = "planner-model".into();
     profile.routing = RoleRouting {

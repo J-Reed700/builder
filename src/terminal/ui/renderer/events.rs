@@ -1,15 +1,21 @@
 //! Agent and model event dispatch for [`Renderer`].
 use super::{
     Renderer, SubagentStatus,
-    format::{compacted_line, output_limit_line, over_target_line, summary_stage, token_count},
+    format::{
+        compacted_line, output_limit_line, over_target_line, short_duration, summary_stage,
+        token_count,
+    },
     progress::SUMMARIZING,
-    tool_row::tool_label,
+    tool_row::{ReadEntry, is_read_only_tool, tool_label},
 };
 use crate::presentation::context_trimmed_line;
 use crate::terminal::ui::{compact_count, print_todo_changes, safe, theme};
 use builder_app::agent::{AgentEvent, SummaryStage, switch_kind};
+use builder_core::domain::protocol::Usage;
 use builder_provider::{Activity, Event};
-use console::style;
+
+/// Maximum tail length kept for the live thinking preview buffer.
+const THINKING_PREVIEW_CAP: usize = 180;
 
 impl Renderer {
     pub fn event(&mut self, event: AgentEvent) {
@@ -55,16 +61,22 @@ impl Renderer {
                 stage,
             } => self.handle_compaction_progress(fraction, fragment, stage),
             AgentEvent::SummaryRecovery { size, limit } => {
+                self.collapse_thinking();
+                self.flush_read_group();
                 self.finish_stream();
                 self.clear_spinner();
                 eprintln!("\n  {}", theme::warning(&over_target_line(size, limit)));
             }
             AgentEvent::MemoryNotice(note) => {
+                self.collapse_thinking();
+                self.flush_read_group();
                 self.finish_stream();
                 self.clear_spinner();
                 eprintln!("\n  {}", safe(&note));
             }
             AgentEvent::ExplorationRecovery { calls } => {
+                self.collapse_thinking();
+                self.flush_read_group();
                 self.finish_stream();
                 self.clear_spinner();
                 eprintln!(
@@ -74,6 +86,8 @@ impl Renderer {
             }
             AgentEvent::OutputRecovery { budget } => self.handle_output_recovery(budget),
             AgentEvent::RepetitionNotice { name, count, limit } => {
+                self.collapse_thinking();
+                self.flush_read_group();
                 self.finish_stream();
                 self.clear_spinner();
                 eprintln!(
@@ -114,6 +128,8 @@ impl Renderer {
                 },
             ),
             AgentEvent::SubagentNotice(message) => {
+                self.collapse_thinking();
+                self.flush_read_group();
                 self.finish_stream();
                 self.clear_spinner();
                 eprintln!("\n  {}", theme::accent(&format!("◐ {}", safe(&message))));
@@ -126,6 +142,8 @@ impl Renderer {
                 same_endpoint,
                 reason,
             } => {
+                self.collapse_thinking();
+                self.flush_read_group();
                 self.finish_stream();
                 self.clear_spinner();
                 let swap_note = switch_kind(same_endpoint);
@@ -145,6 +163,8 @@ impl Renderer {
                 max_cycles,
                 detail,
             } => {
+                self.collapse_thinking();
+                self.flush_read_group();
                 self.finish_stream();
                 self.clear_spinner();
                 eprintln!(
@@ -158,6 +178,47 @@ impl Renderer {
         }
     }
 
+    pub(super) fn collapse_thinking(&mut self) {
+        let Some(started) = self.thinking_started_at.take() else {
+            return;
+        };
+        self.thinking_preview.clear();
+        if !self.interactive || self.compacting || self.summary_bar {
+            return;
+        }
+        let elapsed = started.elapsed().as_secs_f64();
+        let line = format!(
+            "    {}",
+            theme::muted(&format!("▸ Thought for {}", short_duration(elapsed)))
+        );
+        if let Some(spinner) = &self.spinner {
+            spinner.println(line);
+        } else {
+            eprintln!("{line}");
+        }
+        self.after_tool = true;
+    }
+
+    pub(super) fn flush_read_group(&mut self) {
+        if self.read_group.is_empty() {
+            return;
+        }
+        let entries = std::mem::take(&mut self.read_group);
+        if entries.len() == 1 {
+            let entry = &entries[0];
+            self.print_tool_result(
+                &entry.name,
+                &entry.detail,
+                entry.note.as_deref(),
+                false,
+                entry.elapsed,
+            );
+        } else {
+            self.print_read_group(&entries);
+        }
+        self.after_tool = true;
+    }
+
     fn handle_auto_compact(
         &mut self,
         conversation: usize,
@@ -166,6 +227,8 @@ impl Renderer {
         threshold: usize,
         context_tokens: usize,
     ) {
+        self.collapse_thinking();
+        self.flush_read_group();
         self.finish_stream();
         self.clear_spinner();
         let total = conversation + overhead + reserved;
@@ -189,6 +252,8 @@ impl Renderer {
         superseded_reads: usize,
         folded_outputs: usize,
     ) {
+        self.collapse_thinking();
+        self.flush_read_group();
         self.finish_stream();
         self.clear_spinner();
         eprintln!(
@@ -203,15 +268,14 @@ impl Renderer {
     }
 
     fn handle_compacting(&mut self, before: usize, context_tokens: usize) {
+        self.collapse_thinking();
+        self.flush_read_group();
         self.finish_stream();
         self.clear_spinner();
         self.compacting = true;
         eprintln!(
             "\n  {}",
-            theme::muted(&format!(
-                "Summarizing {} · ctrl+c cancel",
-                token_count(before)
-            ))
+            theme::muted(&format!("Summarizing {}", token_count(before)))
         );
         let _ = context_tokens;
     }
@@ -238,6 +302,8 @@ impl Renderer {
     }
 
     fn handle_output_recovery(&mut self, budget: usize) {
+        self.collapse_thinking();
+        self.flush_read_group();
         self.finish_stream();
         self.clear_spinner();
         let operation = if self.compacting {
@@ -252,6 +318,7 @@ impl Renderer {
     }
 
     fn handle_tool_started(&mut self, name: String, detail: String) {
+        self.collapse_thinking();
         self.finish_stream();
         self.clear_spinner();
         if self.interactive {
@@ -260,11 +327,20 @@ impl Renderer {
                 self.started = false;
                 self.markdown.reset();
             }
+            if !is_read_only_tool(&name) {
+                self.flush_read_group();
+            }
             if self.running.is_empty() {
                 self.tool_started_at = Some(std::time::Instant::now());
+                self.tool_batch_id = self.tool_batch_id.wrapping_add(1);
             }
+            // A question is about to wait on this terminal; a spinner would
+            // draw over it.
+            let asks = name == "ask_user";
             self.running.push((name, detail));
-            self.start_running_spinner();
+            if !asks {
+                self.start_running_spinner();
+            }
         }
     }
 
@@ -293,8 +369,19 @@ impl Renderer {
         }
         // A recorded todo list is shown as its board instead.
         if failed || name != builder_core::domain::todo::TOOL {
-            self.print_tool_result(&name, &detail, note.as_deref(), failed, elapsed);
-            self.after_tool = true;
+            if !failed && is_read_only_tool(&name) {
+                self.read_group.push(ReadEntry {
+                    name,
+                    detail,
+                    note,
+                    elapsed,
+                    batch_id: self.tool_batch_id,
+                });
+            } else {
+                self.flush_read_group();
+                self.print_tool_result(&name, &detail, note.as_deref(), failed, elapsed);
+                self.after_tool = true;
+            }
         }
         // The rest of a parallel group, often slow subagents, keeps
         // a live status line.
@@ -317,6 +404,8 @@ impl Renderer {
 
     fn handle_todos_updated(&mut self, list: builder_core::domain::todo::List) {
         if self.interactive {
+            self.collapse_thinking();
+            self.flush_read_group();
             self.finish_stream();
             self.clear_spinner();
             print_todo_changes(self.todos.as_ref(), &list);
@@ -326,22 +415,69 @@ impl Renderer {
 
     pub(super) fn model_event(&mut self, event: Event) {
         match event {
-            // Raw sizes: the agent's `PromptSize` event carries the
-            // calibrated one.
-            Event::Prompt { .. } | Event::Usage(_) => {}
+            // Raw prompt bytes are superseded by the agent's calibrated `PromptSize`.
+            Event::Prompt { .. } => {}
+            Event::Usage(usage) => self.handle_usage(usage),
             Event::PromptProgress { processed, total } => {
                 self.handle_prompt_progress(processed, total);
             }
             Event::Activity(activity) => self.handle_model_activity(activity),
             Event::Attempt { number, maximum } => self.handle_model_attempt(number, maximum),
             Event::Delta(text) => self.handle_model_delta(&text),
-            // Reasoning stays out of the terminal; the spinner already says the
-            // model is thinking, and the transcript keeps it for remote viewers.
-            Event::Reasoning(_) => self.record_model_activity(),
+            Event::Reasoning(chunk) => self.handle_reasoning(&chunk),
             Event::ToolProgress { name, calls, bytes } => {
                 self.handle_tool_progress(&name, calls, bytes);
             }
             Event::Retry { delay_ms, reason } => self.handle_model_retry(delay_ms, &reason),
+        }
+    }
+
+    fn handle_usage(&mut self, usage: Usage) {
+        if let Some(prompt) = usage.prompt_tokens {
+            self.turn_input_tokens = self.turn_input_tokens.saturating_add(prompt);
+        }
+        if let Some(completion) = usage.completion_tokens {
+            self.turn_output_tokens = self.turn_output_tokens.saturating_add(completion);
+        }
+        if let Some(cached) = usage.cached_tokens {
+            self.turn_cached_tokens = self.turn_cached_tokens.saturating_add(cached);
+        }
+        if let Some(tps) = usage.timings.and_then(|t| t.predicted_per_second)
+            && tps.is_finite()
+            && tps > 0.0
+        {
+            self.last_tok_per_sec = Some(tps);
+        } else if let (Some(completion), Some(started)) =
+            (usage.completion_tokens, self.stream_started_at)
+        {
+            let secs = started.elapsed().as_secs_f64();
+            if completion > 0 && secs >= 0.05 {
+                self.last_tok_per_sec = Some(completion as f64 / secs);
+            }
+        }
+    }
+
+    fn handle_reasoning(&mut self, chunk: &str) {
+        self.record_model_activity();
+        if !self.interactive || self.compacting || self.summary_bar {
+            return;
+        }
+        if self.thinking_started_at.is_none() {
+            self.thinking_started_at = Some(std::time::Instant::now());
+        }
+        append_thinking_preview(&mut self.thinking_preview, chunk);
+        if let Some(spinner) = &self.spinner {
+            let plain_msg = if self.thinking_preview.is_empty() {
+                "Thinking".to_owned()
+            } else {
+                format!("Thinking · {}", self.thinking_preview)
+            };
+            let fitted = self.spinner_fit(&plain_msg);
+            if let Some(preview) = fitted.strip_prefix("Thinking · ") {
+                spinner.set_message(format!("Thinking · {}", theme::italic_dim(preview)));
+            } else {
+                spinner.set_message(fitted);
+            }
         }
     }
 
@@ -352,7 +488,7 @@ impl Renderer {
         {
             spinner.set_message(self.fit(
                 &format!(
-                    "Reading {} of {} prompt tokens · ctrl+c cancel",
+                    "Reading {} of {} prompt tokens",
                     compact_count(processed),
                     compact_count(total)
                 ),
@@ -368,15 +504,18 @@ impl Renderer {
         if self.summary_bar {
             return;
         }
+        if matches!(activity, Activity::PreparingTools) {
+            self.collapse_thinking();
+        }
         let size = self.prompt_size();
         if let Some(spinner) = &self.spinner {
             let message = if self.compacting {
                 SUMMARIZING.to_owned()
             } else {
                 match activity {
-                    Activity::Connected => format!("Waiting on {size} · ctrl+c cancel"),
-                    Activity::Thinking => "Thinking · ctrl+c cancel".to_owned(),
-                    Activity::PreparingTools => "Preparing actions · ctrl+c cancel".to_owned(),
+                    Activity::Connected => format!("Waiting on {size}"),
+                    Activity::Thinking => "Thinking".to_owned(),
+                    Activity::PreparingTools => "Preparing actions".to_owned(),
                 }
             };
             spinner.set_message(self.spinner_fit(&message));
@@ -384,8 +523,10 @@ impl Renderer {
     }
 
     fn handle_model_attempt(&mut self, number: u32, maximum: u32) {
+        self.collapse_thinking();
         self.finish_stream();
         self.started = false;
+        self.stream_started_at = Some(std::time::Instant::now());
         self.markdown.reset();
         self.pending.reset();
         // The summarization bar stays in place across fragment requests.
@@ -395,6 +536,7 @@ impl Renderer {
         if self.interactive {
             self.clear_spinner();
             if !self.heading_printed || number > 1 {
+                self.flush_read_group();
                 // The heading begins with a blank line of its own.
                 self.after_tool = false;
                 eprintln!(
@@ -412,7 +554,7 @@ impl Renderer {
             let message = if self.compacting {
                 SUMMARIZING.to_owned()
             } else {
-                format!("Sending {} · ctrl+c cancel", self.prompt_size())
+                format!("Sending {}", self.prompt_size())
             };
             self.start_spinner(message, true);
         }
@@ -421,7 +563,12 @@ impl Renderer {
     fn handle_model_delta(&mut self, text: &str) {
         // Headless stdout receives only the final committed response.
         if self.interactive {
+            self.collapse_thinking();
+            self.flush_read_group();
             self.clear_spinner();
+            if self.stream_started_at.is_none() {
+                self.stream_started_at = Some(std::time::Instant::now());
+            }
             self.bytes += text.len();
             self.pending.push(text);
             if self.pending.len() >= 8192 {
@@ -434,6 +581,7 @@ impl Renderer {
         if !self.interactive || self.compacting || self.summary_bar {
             return;
         }
+        self.collapse_thinking();
         let action = if name.is_empty() {
             "an action".to_owned()
         } else {
@@ -445,7 +593,7 @@ impl Renderer {
             String::new()
         };
         let message = format!(
-            "Preparing {action}{batch} · {} chars written · ctrl+c cancel",
+            "Preparing {action}{batch} · {} chars",
             compact_count(bytes as u64)
         );
         if self.spinner.is_none() {
@@ -465,16 +613,44 @@ impl Renderer {
     }
 
     fn handle_model_retry(&mut self, delay_ms: u64, reason: &str) {
+        self.collapse_thinking();
+        self.flush_read_group();
         self.finish_stream();
         self.clear_spinner();
-        eprintln!("\n  {} {}", style("↻ retrying").yellow(), safe(reason));
+        eprintln!("\n  {} {}", theme::warning("↻ retrying"), safe(reason));
         eprintln!(
             "  {}",
-            style(format!(
+            theme::muted(&format!(
                 "Retry in {:.1}s · partial output discarded · conversation preserved",
                 delay_ms as f64 / 1000.0
             ))
-            .dim()
         );
+    }
+}
+
+/// Append a sanitized single-line reasoning fragment while keeping the preview
+/// buffer bounded to its trailing [`THINKING_PREVIEW_CAP`] bytes on a char boundary.
+pub(super) fn append_thinking_preview(buf: &mut String, chunk: &str) {
+    let clean = safe(chunk);
+    let mut prev_space = buf.ends_with(' ') || buf.is_empty();
+    for ch in clean.chars() {
+        if ch.is_whitespace() {
+            if !prev_space {
+                buf.push(' ');
+                prev_space = true;
+            }
+        } else {
+            buf.push(ch);
+            prev_space = false;
+        }
+    }
+    if buf.len() > THINKING_PREVIEW_CAP {
+        let mut cut = buf.len() - THINKING_PREVIEW_CAP;
+        while cut < buf.len() && !buf.is_char_boundary(cut) {
+            cut += 1;
+        }
+        buf.drain(..cut);
+        let trimmed = buf.trim_start().to_owned();
+        *buf = trimmed;
     }
 }

@@ -16,7 +16,7 @@ async function load() {
   globalThis.setInterval = () => {};
   globalThis.setTimeout = () => {};
   globalThis.clearTimeout = () => {};
-  globalThis.document = { getElementById: element, createElement: element, createDocumentFragment: element, querySelector: element, querySelectorAll: () => [], addEventListener() {} };
+  globalThis.document = { documentElement: { dataset: {} }, getElementById: element, createElement: element, createDocumentFragment: element, querySelector: element, querySelectorAll: () => [], addEventListener() {} };
   Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem: () => null, setItem() {}, removeItem() {} } });
   globalThis.fetch = async () => ({ ok: false, status: 404, json: async () => ({}) });
   await web('js/app.js');

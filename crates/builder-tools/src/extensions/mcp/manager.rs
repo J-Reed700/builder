@@ -1,10 +1,12 @@
-//! Lazy MCP server connection pool and namespaced tool dispatcher.
+//! Lazy MCP server connection pool and namespaced tool/resource/prompt dispatcher.
 
 use super::{
-    client::McpClient,
+    client::{McpClient, workspace_roots},
+    config::url_without_secrets,
     config::{McpConfig, McpServerConfig, parse_namespaced_tool},
     schema::{
-        McpCallOutput, McpServerInfo, McpServerStatus, McpToolList, McpToolSpec, ToolDefinition,
+        McpCallOutput, McpPrompt, McpPromptResult, McpResource, McpResourceContent, McpRoot,
+        McpServerInfo, McpServerStatus, McpToolList, McpToolSpec, ToolDefinition,
     },
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -19,7 +21,7 @@ use tokio::sync::Mutex;
 
 type ClientSlot = Arc<Mutex<Option<McpClient>>>;
 
-/// Lazy connection pool and namespaced tool dispatcher across configured MCP servers.
+/// Lazy connection pool and namespaced dispatcher across configured MCP servers.
 pub struct McpManager {
     workspace_root: PathBuf,
     config: McpConfig,
@@ -47,7 +49,7 @@ impl McpManager {
     /// Discover MCP servers from explicit `user_config_dir` plus the
     /// workspace's own `.builder/mcp.json` as `workspace_mcp` (what the trust
     /// gate honored, so nothing for an untrusted workspace). `workspace_root`
-    /// is the servers' working directory either way.
+    /// is the servers' working directory and advertised root either way.
     pub fn from_paths(
         user_config_dir: Option<&Path>,
         workspace_root: &Path,
@@ -60,6 +62,11 @@ impl McpManager {
     /// Access the merged [`McpConfig`].
     pub fn config(&self) -> &McpConfig {
         &self.config
+    }
+
+    /// Workspace roots advertised to connected MCP servers via `roots/list`.
+    pub fn roots(&self) -> Vec<McpRoot> {
+        workspace_roots(&self.workspace_root)
     }
 
     /// Returns true when no enabled MCP servers are configured.
@@ -85,28 +92,36 @@ impl McpManager {
         Ok(cfg)
     }
 
-    /// List tools for one configured server (lazily connecting it if needed).
-    pub async fn list_tools(&self, server_name: &str) -> Result<Vec<McpToolSpec>> {
+    /// Execute a read-only/idempotent operation on a lazily-connected server,
+    /// transparently reconnecting once if a warm connection dropped.
+    async fn with_connected_client<T, F>(&self, server_name: &str, op: F) -> Result<T>
+    where
+        F: for<'a> Fn(
+            &'a mut McpClient,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<T>> + Send + 'a>,
+        >,
+    {
         let cfg = self.server_config(server_name)?.clone();
         let slot = self.get_or_create_slot(server_name).await;
         let mut guard = slot.lock().await;
 
         let existing = guard.take().and_then(|mut c| c.is_alive().then_some(c));
-        let (mut client, listing) = match existing {
-            Some(mut warm) => match warm.list_tools().await {
-                Ok(listing) => (warm, listing),
+        let (mut client, result) = match existing {
+            Some(mut warm) => match op(&mut warm).await {
+                Ok(val) => (warm, val),
                 Err(_) => {
                     drop(warm);
                     let mut fresh =
                         McpClient::connect(server_name, &cfg, &self.workspace_root).await?;
-                    let listing = fresh.list_tools().await?;
-                    (fresh, listing)
+                    let val = op(&mut fresh).await?;
+                    (fresh, val)
                 }
             },
             None => {
                 let mut fresh = McpClient::connect(server_name, &cfg, &self.workspace_root).await?;
-                let listing = fresh.list_tools().await?;
-                (fresh, listing)
+                let val = op(&mut fresh).await?;
+                (fresh, val)
             }
         };
 
@@ -116,12 +131,19 @@ impl McpManager {
                 .await
                 .insert(server_name.to_owned(), info);
         }
-        // Keep client alive only if it is still healthy.
         if client.is_alive() {
             *guard = Some(client);
         }
         drop(guard);
+        self.last_errors.lock().await.remove(server_name);
+        Ok(result)
+    }
 
+    /// List tools for one configured server (lazily connecting it if needed).
+    pub async fn list_tools(&self, server_name: &str) -> Result<Vec<McpToolSpec>> {
+        let listing: McpToolList = self
+            .with_connected_client(server_name, |client| Box::pin(client.list_tools()))
+            .await?;
         let McpToolList { tools, warnings } = listing;
         self.tool_warnings
             .lock()
@@ -131,7 +153,6 @@ impl McpManager {
             .lock()
             .await
             .insert(server_name.to_owned(), tools.clone());
-        self.last_errors.lock().await.remove(server_name);
         Ok(tools)
     }
 
@@ -163,10 +184,89 @@ impl McpManager {
         (all_tools, errors)
     }
 
+    /// List resources exposed by one configured server via `resources/list`.
+    pub async fn list_resources(&self, server_name: &str) -> Result<Vec<McpResource>> {
+        self.with_connected_client(server_name, |client| Box::pin(client.list_resources()))
+            .await
+    }
+
+    /// Discover resources across all enabled servers.
+    pub async fn discover_all_resources(&self) -> (Vec<McpResource>, Vec<(String, String)>) {
+        let mut all = Vec::new();
+        let mut errors = Vec::new();
+        let server_names: Vec<String> = self
+            .config
+            .enabled_servers()
+            .map(|(name, _)| name.to_owned())
+            .collect();
+
+        for name in server_names {
+            match self.list_resources(&name).await {
+                Ok(items) => all.extend(items),
+                Err(err) => errors.push((name, format!("{err:#}"))),
+            }
+        }
+        all.sort_by(|a, b| a.server.cmp(&b.server).then_with(|| a.uri.cmp(&b.uri)));
+        (all, errors)
+    }
+
+    /// Read one resource URI from a named MCP server via `resources/read`.
+    pub async fn read_resource(
+        &self,
+        server_name: &str,
+        uri: &str,
+    ) -> Result<Vec<McpResourceContent>> {
+        let uri_owned = uri.to_owned();
+        self.with_connected_client(server_name, move |client| {
+            let u = uri_owned.clone();
+            Box::pin(async move { client.read_resource(&u).await })
+        })
+        .await
+    }
+
+    /// List prompts exposed by one configured server via `prompts/list`.
+    pub async fn list_prompts(&self, server_name: &str) -> Result<Vec<McpPrompt>> {
+        self.with_connected_client(server_name, |client| Box::pin(client.list_prompts()))
+            .await
+    }
+
+    /// Discover prompts across all enabled servers.
+    pub async fn discover_all_prompts(&self) -> (Vec<McpPrompt>, Vec<(String, String)>) {
+        let mut all = Vec::new();
+        let mut errors = Vec::new();
+        let server_names: Vec<String> = self
+            .config
+            .enabled_servers()
+            .map(|(name, _)| name.to_owned())
+            .collect();
+
+        for name in server_names {
+            match self.list_prompts(&name).await {
+                Ok(items) => all.extend(items),
+                Err(err) => errors.push((name, format!("{err:#}"))),
+            }
+        }
+        all.sort_by(|a, b| a.server.cmp(&b.server).then_with(|| a.name.cmp(&b.name)));
+        (all, errors)
+    }
+
+    /// Render a prompt from a named MCP server via `prompts/get`.
+    pub async fn get_prompt(
+        &self,
+        server_name: &str,
+        prompt_name: &str,
+        arguments: BTreeMap<String, String>,
+    ) -> Result<McpPromptResult> {
+        let prompt_owned = prompt_name.to_owned();
+        self.with_connected_client(server_name, move |client| {
+            let name = prompt_owned.clone();
+            let args = arguments.clone();
+            Box::pin(async move { client.get_prompt(&name, args).await })
+        })
+        .await
+    }
+
     /// Return OpenAI/Builder [`ToolDefinition`] schemas for all enabled servers.
-    ///
-    /// Lazily connects any enabled server not yet in the tool cache and returns
-    /// definitions in deterministic sorted order for KV-cache stability.
     pub async fn tool_definitions(&self) -> Vec<ToolDefinition> {
         let enabled: Vec<String> = self
             .config
@@ -215,10 +315,11 @@ impl McpManager {
                 Ok(out) => (warm, out),
                 Err((first_err, dispatched)) => {
                     // Never automatically retry a `tools/call` after the request
-                    // was written to stdin: the server may have already performed
+                    // was delivered: the server may have already performed
                     // non-idempotent side effects before crashing or timing out.
-                    // Only respawn when the idle connection was already dead before
-                    // the request could be written (`!dispatched && !warm.is_alive()`).
+                    // Only reconnect when the server never took the request: the
+                    // idle connection was already dead before it was written, or
+                    // a remote server had ended the session and refused it.
                     let dead_before_write = !dispatched && !warm.is_alive();
                     drop(warm);
                     if dead_before_write {
@@ -258,8 +359,7 @@ impl McpManager {
     }
 
     /// Dispatch a namespaced `mcp__<server>__<tool>` invocation and return its
-    /// redacted, bounded text output. Returns `Err` if the MCP server reports
-    /// `isError: true` or transport/protocol errors occur.
+    /// redacted, bounded text output.
     pub async fn call_namespaced_tool(
         &self,
         namespaced_name: &str,
@@ -293,7 +393,6 @@ impl McpManager {
                 if let Ok(mut guard) = slot.try_lock() {
                     guard.as_mut().is_some_and(McpClient::is_alive)
                 } else {
-                    // Currently locked inside an active request => connected.
                     true
                 }
             } else {
@@ -301,7 +400,9 @@ impl McpManager {
             };
             statuses.push(McpServerStatus {
                 name: name.clone(),
+                transport: cfg.effective_transport().as_str().to_owned(),
                 command: cfg.command.clone(),
+                url: cfg.url.as_deref().map(url_without_secrets),
                 enabled: cfg.enabled,
                 connected,
                 timeout_secs: cfg.timeout().as_secs(),

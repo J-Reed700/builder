@@ -537,6 +537,14 @@ pub const COMMANDS: &[Command] = &[
         true,
         &[],
     ),
+    row(
+        "/fork",
+        Session,
+        "Fork this conversation into a new session",
+        "/fork [title]",
+        false,
+        &[opt("title", "Optional title for the forked session")],
+    ),
     row("/exit", Session, "Save and exit", "/exit", false, &[]),
 ];
 
