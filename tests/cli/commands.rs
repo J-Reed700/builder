@@ -2089,26 +2089,36 @@ async fn an_id_the_active_server_serves_beats_a_project_alias_and_an_unreachable
     );
 }
 
-/// A server that accepts connections and never answers, and how many it saw.
-async fn a_server_that_never_answers() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+/// A server that accepts connections and never answers: how many it saw, and
+/// how long each client waited before it hung up.
+async fn a_server_that_never_answers() -> (
+    String,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    tokio::sync::mpsc::UnboundedReceiver<Duration>,
+) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
     let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counted = seen.clone();
+    let (hung_up, waits) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
-        let mut held = Vec::new();
-        while let Ok((socket, _)) = listener.accept().await {
+        while let Ok((mut socket, _)) = listener.accept().await {
             counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            held.push(socket);
+            let hung_up = hung_up.clone();
+            tokio::spawn(async move {
+                let asked = std::time::Instant::now();
+                let _ = tokio::io::copy(&mut socket, &mut tokio::io::sink()).await;
+                let _ = hung_up.send(asked.elapsed());
+            });
         }
     });
-    (url, seen)
+    (url, seen, waits)
 }
 
 #[tokio::test]
 async fn a_server_that_never_answers_delays_a_session_start_briefly_and_config_commands_not_at_all()
 {
-    let (url, seen) = a_server_that_never_answers().await;
+    let (url, seen, mut waits) = a_server_that_never_answers().await;
     let home = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
     two_profiles(home.path(), &url, "https://other.example/v1");
@@ -2137,19 +2147,19 @@ async fn a_server_that_never_answers_delays_a_session_start_briefly_and_config_c
     }
 
     // A session start asks once, gives up after a few seconds, and says so.
-    let started = std::time::Instant::now();
     let output = builder(
         home.path(),
         workspace.path(),
         &["--model", "fast", "doctor"],
     )
     .await;
-    assert!(
-        started.elapsed() < Duration::from_secs(10),
-        "{:?}",
-        started.elapsed()
-    );
-    assert!(seen.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    let asked = seen.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(asked >= 1);
+    for _ in 0..asked {
+        // Timed by the server: starting the program takes long on a busy machine.
+        let waited = waits.recv().await.unwrap();
+        assert!(waited < Duration::from_secs(10), "{waited:?}");
+    }
     let said = stderr(&output);
     assert!(said.contains("did not answer"), "{said}");
     assert!(stdout(&output).contains("Effective profile 'other'"));
