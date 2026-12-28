@@ -724,11 +724,19 @@ async fn ask(endpoint: &Endpoint) -> (anyhow::Result<Message>, Vec<String>) {
 }
 
 /// A server that needs longer than the deadline needs it every time: asked
-/// again with the same one, it is cut off at the same place.
+/// again with the same one, it is cut off at the same place. The second reply
+/// comes at once, so a slow test machine cannot use up the longer deadline.
 #[tokio::test]
 async fn a_reply_that_timed_out_is_given_longer_the_next_time() {
-    let server =
-        Server::start_slow(|_| (std::time::Duration::from_millis(1500), answer("done"))).await;
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let server = Server::start_slow(move |_| {
+        let delay = match calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
+            0 => std::time::Duration::from_secs(60),
+            _ => std::time::Duration::ZERO,
+        };
+        (delay, answer("done"))
+    })
+    .await;
     let mut profile = profile(Api::OpenAi, &server, "/v1", "m", "sk-test");
     profile.stream = false;
     profile.idle_timeout_secs = 1;
