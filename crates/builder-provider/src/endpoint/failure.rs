@@ -18,14 +18,66 @@ pub(crate) struct Failure {
     /// Set when the reply arrived whole but does nothing for the task. The same
     /// request tends to end the same way, so the next attempt is changed.
     pub(crate) unusable: Option<Unusable>,
+    /// Set when a deadline ran out. The same deadline tends to run out again,
+    /// so the next attempt gets a longer one.
+    pub(crate) timed_out: Option<TimedOut>,
 }
 /// A whole reply that neither answers nor acts.
 #[derive(Debug)]
-pub(crate) struct Unusable {
+pub(crate) enum Unusable {
+    /// No answer, no tool call and no reasoning.
+    Empty,
+    /// Reasoning and nothing else: the end of it, which no later request
+    /// carries.
+    OnlyReasoning(String),
+    /// An error message written as if it were the answer, and the end of the
+    /// reasoning before it.
+    ErrorText { detail: String, reasoning: String },
+    /// A tool call whose arguments do not read, and what is wrong with them.
+    MalformedCall(String),
+}
+impl Unusable {
     /// What the reply was, to complete "Your last reply was ...".
-    pub(crate) was: String,
-    /// The end of its reasoning, which no later request carries.
-    pub(crate) reasoning: String,
+    pub(crate) fn was(&self) -> String {
+        match self {
+            Self::Empty => "empty, with no answer and no tool call".into(),
+            Self::OnlyReasoning(_) => "only reasoning, with no answer and no tool call".into(),
+            Self::ErrorText { detail, .. } => format!(
+                "only an error message ({detail}) even though the request succeeded, with no tool call"
+            ),
+            Self::MalformedCall(detail) => {
+                format!("a tool call that could not run ({detail})")
+            }
+        }
+    }
+    /// The end of the reasoning the reply stopped after, `None` when thinking
+    /// is not what went wrong.
+    pub(crate) fn reasoning(&self) -> Option<&str> {
+        match self {
+            Self::OnlyReasoning(tail) => Some(tail),
+            Self::ErrorText { reasoning, .. } => Some(reasoning),
+            Self::Empty | Self::MalformedCall(_) => None,
+        }
+    }
+}
+/// Which part of an attempt a deadline cut off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TimedOut {
+    /// No connection was made: the request never reached the server.
+    Connecting,
+    /// The reply stalled, or was not complete in time.
+    Replying,
+}
+impl TimedOut {
+    pub(crate) fn of(error: &reqwest::Error) -> Option<Self> {
+        error.is_timeout().then(|| {
+            if error.is_connect() {
+                Self::Connecting
+            } else {
+                Self::Replying
+            }
+        })
+    }
 }
 /// Whether an HTTP status, or the same number inside a streamed error, is
 /// worth another attempt: timeouts, rate limits, and server-side failures.
@@ -79,16 +131,29 @@ impl Failure {
     pub(crate) fn validation(error: anyhow::Error) -> Self {
         let reason = error.to_string();
         match error.downcast::<MissingResponse>() {
-            Ok(MissingResponse::ReasoningOnly(tail)) => Self {
-                unusable: Some(Unusable {
-                    was: "only reasoning, with no answer and no tool call".into(),
-                    reasoning: tail,
-                }),
-                ..Self::transient(reason)
+            Ok(MissingResponse::ReasoningOnly(tail)) => {
+                Self::unusable(reason, Unusable::OnlyReasoning(tail))
+            }
+            Ok(MissingResponse::Empty) => Self::unusable(reason, Unusable::Empty),
+            Err(error) => match error.downcast::<MalformedToolCall>() {
+                Ok(MalformedToolCall(detail)) => {
+                    Self::unusable(reason, Unusable::MalformedCall(detail))
+                }
+                Err(_) => Self::permanent(reason),
             },
-            Ok(MissingResponse::Empty) => Self::transient(reason),
-            Err(error) if error.is::<MalformedToolCall>() => Self::transient(reason),
-            Err(_) => Self::permanent(reason),
+        }
+    }
+    fn unusable(reason: String, reply: Unusable) -> Self {
+        Self {
+            unusable: Some(reply),
+            ..Self::transient(reason)
+        }
+    }
+    /// A reply the network cut off or a deadline ended. Never names the URL.
+    pub(crate) fn interrupted(error: reqwest::Error) -> Self {
+        Self {
+            timed_out: TimedOut::of(&error),
+            ..Self::transient(error.without_url().to_string())
         }
     }
     /// A reply whose whole text is an error message, `None` for any other. A
@@ -97,17 +162,13 @@ impl Failure {
     /// done.
     pub(crate) fn error_as_answer(message: &Message) -> Option<Self> {
         let detail = error_body(message)?;
-        Some(Self {
-            unusable: Some(Unusable {
-                was: format!(
-                    "only an error message ({detail}) even though the request succeeded, with no tool call"
-                ),
+        Some(Self::unusable(
+            format!("Model replied with an error message instead of an answer: {detail}"),
+            Unusable::ErrorText {
+                detail,
                 reasoning: reasoning_tail(message.reasoning.as_deref().unwrap_or_default()),
-            }),
-            ..Self::transient(format!(
-                "Model replied with an error message instead of an answer: {detail}"
-            ))
-        })
+            },
+        ))
     }
     /// A response whose finish/stop reason rules out using it.
     pub(crate) fn finish(error: anyhow::Error) -> Self {
@@ -134,6 +195,7 @@ impl Failure {
             output_limit: false,
             status: Some(status.as_u16()),
             unusable: None,
+            timed_out: None,
         }
     }
     /// A definitive rejection of the request itself (400 Bad Request, 422
@@ -193,6 +255,7 @@ impl Failure {
             output_limit: false,
             status: None,
             unusable: None,
+            timed_out: None,
         }
     }
     pub(crate) fn permanent(reason: impl Into<String>) -> Self {
@@ -203,6 +266,7 @@ impl Failure {
             output_limit: false,
             status: None,
             unusable: None,
+            timed_out: None,
         }
     }
 }
@@ -853,8 +917,22 @@ mod tests {
     }
 
     #[test]
-    fn malformed_tool_call_is_retryable() {
-        let err: anyhow::Error = MalformedToolCall("bad json".into()).into();
-        assert!(Failure::validation(err).retry);
+    fn malformed_and_empty_replies_are_retried_with_what_was_wrong() {
+        for (error, was) in [
+            (
+                anyhow::Error::from(MalformedToolCall("bad json".into())),
+                "a tool call that could not run (bad json)",
+            ),
+            (
+                MissingResponse::Empty.into(),
+                "empty, with no answer and no tool call",
+            ),
+        ] {
+            let failure = Failure::validation(error);
+            assert!(failure.retry, "{failure:?}");
+            let reply = failure.unusable.unwrap();
+            assert_eq!(reply.was(), was);
+            assert_eq!(reply.reasoning(), None, "thinking is not at fault");
+        }
     }
 }

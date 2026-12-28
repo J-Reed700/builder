@@ -195,7 +195,7 @@ The `attempts` table is an audit of logical generations, each of which may conta
 ## Persistence invariants
 
 1. Commit the user message before building its model request.
-2. Build retry bodies once from committed state. Never append a partial response to retry input.
+2. Build retry bodies from committed state. Never append a partial response to retry input; what a retry adds is an ephemeral note, never saved.
 3. A provider's successful return must be a complete, validated assistant message.
 4. Commit the entire assistant tool-call batch before dispatching any tool.
 5. Claim each call ID durably before running it. Reject call ID reuse across generations.
@@ -218,11 +218,13 @@ SQLite WAL and full synchronization protect committed writes within the guarante
 | Failure | Behavior |
 | --- | --- |
 | Disconnect before completion | Discard partial assembly; retry identical committed input |
+| Connect timeout | Retry with twice the connect deadline (capped at 60s) within `max_attempts`, then the `fallback` chain |
+| Idle or total timeout | Discard partial assembly; retry with both deadlines doubled until the total would pass one hour (or twice the configured total), then the `fallback` chain |
 | HTTP 408, 429, 500, 502, 503, 504, 529 | Bounded exponential backoff with jitter / delta-seconds or HTTP-date `Retry-After` |
 | HTTP 400, 401, 403, other nonretryable status | Stop immediately; keep pending turn (preserving sanitized JSON error details) |
 | Invalid SSE framing | Stop without dispatching the response |
-| Malformed tool-call JSON (`MalformedToolCall`) | Discard attempt output; retry identical committed input within configured `max_attempts`; pause on exhaustion |
-| Successful finish with empty, whitespace-only, or reasoning-only output (`MissingResponse`) | Discard attempt output; retry identical committed input within configured `max_attempts`; pause on exhaustion |
+| Malformed tool-call JSON (`MalformedToolCall`) | Discard attempt output; retry within configured `max_attempts` with a note naming the call and what was wrong; pause on exhaustion |
+| Successful finish with empty, whitespace-only, or reasoning-only output (`MissingResponse`) | Discard attempt output; retry within configured `max_attempts` with a note saying what was wrong (after reasoning only, also its end, with thinking off where supported); pause on exhaustion |
 | `length` (`OutputLimit`) finish reason | Discard provisional output; retry up to once per round with doubled output allowance (bounded by 65,536 and available context) |
 | Other unsupported finish reason | Stop; do not commit incomplete output |
 | Normal finish reason then EOF | Accept for compatible servers that omit `[DONE]` (flushing final SSE frames lacking trailing blank lines) |
@@ -335,15 +337,18 @@ Each compaction rebuilds a deterministic inventory from successful read_file cal
 Empty/whitespace-only or reasoning-only successful finishes (`MissingResponse`) and
 malformed tool-call JSON (`MalformedToolCall`) are classified as retryable transient
 validation failures in `builder-provider::endpoint::failure`: the adapter discards the attempt
-output (never substituting hidden reasoning for an assistant answer) and retries the
-identical committed input within the configured `max_attempts`, pausing with the turn
-pending if retries are exhausted. Provider-specific thinking controls remain explicit
-profile `extra_body` settings.
+output (never substituting hidden reasoning for an assistant answer) and retries within
+the configured `max_attempts`, pausing with the turn pending if retries are exhausted.
+The same request tends to end the same way, so the retry ends with an ephemeral note
+that says what was wrong with the discarded reply. Provider-specific thinking controls
+remain explicit profile `extra_body` settings.
 
 The transport combines consecutive leading system messages into one outbound
 system message for Jinja templates that require exactly one. Their text and order
 are preserved; durable history, non-leading messages, and tool/result ordering
-are unchanged. Retries still send an identical body.
+are unchanged. A retry sends an identical body only when the request was not at fault
+(a busy or failing server, a dropped connection, a deadline); `respond_once` in
+`endpoint/execute.rs` decides what each failure changes.
 
 No call count pauses a tool, nudges the model or ends its run. Some tasks need a long
 investigation before the first edit, and only the model can judge when it knows enough,

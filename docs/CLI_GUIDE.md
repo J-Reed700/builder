@@ -128,6 +128,7 @@ Each file may be at most 64 KiB; static instructions together at most 128 KiB, d
 
 - **Write before send.** The user message is durable before any model request starts. Every request contains the complete committed conversation and tool results.
 - **Restartable generations.** Connection errors, timeouts, HTTP 408/429, and selected 5xx errors retry with bounded exponential backoff and jitter. `Retry-After` is honored, capped at five minutes, plus one second for the fraction the header leaves out. Authentication and invalid requests fail immediately.
+- **Retries change what failed.** The same request goes out again only when it was not at fault: the server was busy or failing, or the connection dropped. After a connection timeout, the next attempt waits twice as long to connect, up to 60 seconds (or `connect_timeout_secs` if longer). After a reply timeout, `idle_timeout_secs` and `request_timeout_secs` double for the next attempt, until the total would pass an hour (or twice `request_timeout_secs` if longer); Builder then stops, or fails over, without using the attempts left. The next response starts from the profile's values again.
 - **Partial output is provisional.** It can appear in the interactive terminal, but isn't committed and cannot trigger tools. On retry, the UI marks it discarded. Headless stdout contains only the final committed answer.
 - **Crash recovery.** The authoritative conversation journal uses SQLite WAL, `synchronous=FULL`, `IMMEDIATE` multi-statement writes, and a versioned schema. Current-schema opens do not request its writer lock. Rebuildable code indexes use a failure-isolated WAL sidecar and a checkout-scoped maintenance lock, so bulk or duplicate background indexing cannot lock conversation persistence. An exclusive session lock prevents two processes from driving the same session.
 - **No blind tool replay.** Tool calls are durable before execution. Results and tool messages commit in one transaction. An interrupted tool with no durable result is marked uncertain and recovery stops for inspection.
@@ -342,12 +343,14 @@ thinking with `reasoning_budget_tokens`. With `strip`, Builder tells the model
 that its reasoning is discarded, so that it writes its findings and decisions
 beside its tool calls.
 
-A reply that is only reasoning, with no answer and no tool call, is discarded
-and asked for again within `max_attempts`. The retry ends with a short note that
+A reply that is empty, or whose tool call has arguments that are not valid JSON,
+is discarded and asked for again within `max_attempts`, with a note that says
+what was wrong. So is a reply that is only reasoning, with no answer and no tool
+call. That retry ends with a short note that
 tells the model to act and quotes the end of the discarded reasoning (whatever
 `reasoning_history` says), and turns thinking off for that response where the
 server has a switch for it (llama.cpp, or a `chat_template_kwargs` entry in
-`extra_body`). The note is never saved. While tools are offered, a reply whose
+`extra_body`). These notes are never saved. While tools are offered, a reply whose
 whole text is an API error body, such as `{"message":"Too many tokens"}`, is
 asked about once in the same way: a model cut off in the middle of its reasoning
 can write one, and it would otherwise end the turn as the answer. If the model
@@ -442,7 +445,7 @@ profile = "cloud"
 model = "big"                     # optional; the target profile's own model otherwise
 ```
 
-When the profile in use keeps failing in a way another attempt could have cured (a timeout, a rate limit, a server error, a dropped stream) and its own `max_attempts` retries have run out, the run continues on the first fallback target that has not failed. A rejection (a bad request, a refused key, an unknown model) never fails over, since every endpoint would repeat it. Only targets listed in your own config can be chosen; a project cannot add one. The move is a profile switch like `/profile`: session approvals end, the output allowance starts over for the new profile, and a notice names the failure and the target. The chain is the session's: a target that failed is not returned to (not by the chain and not by a routing role) until you pick a profile with `/profile`, and a chain with nothing left ends the run with the original error. A resumed session starts on its saved profile again.
+When the profile in use keeps failing in a way another attempt could have cured (a timeout, a rate limit, a server error, a dropped stream) and its own `max_attempts` retries have run out (or a reply has timed out with the longest wait it gets), the run continues on the first fallback target that has not failed. A rejection (a bad request, a refused key, an unknown model) never fails over, since every endpoint would repeat it. Only targets listed in your own config can be chosen; a project cannot add one. The move is a profile switch like `/profile`: session approvals end, the output allowance starts over for the new profile, and a notice names the failure and the target. The chain is the session's: a target that failed is not returned to (not by the chain and not by a routing role) until you pick a profile with `/profile`, and a chain with nothing left ends the run with the original error. A resumed session starts on its saved profile again.
 
 ### `/routing`
 

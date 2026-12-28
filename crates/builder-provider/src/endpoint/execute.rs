@@ -3,9 +3,10 @@
 
 use super::Endpoint;
 use crate::endpoint::failure::{
-    Failure, describe_transport_error, extract_http_error_detail, parse_retry_after,
-    retry_after_delay_ms,
+    Failure, TimedOut, Unusable, describe_transport_error, extract_http_error_detail,
+    parse_retry_after, retry_after_delay_ms,
 };
+use crate::endpoint::transport::Deadlines;
 use crate::protocol::Options;
 use crate::protocol::reply::Reply;
 use crate::{Event, OutputLimit, Provider, TransientFailure};
@@ -17,7 +18,7 @@ use builder_core::domain::{
 };
 use serde_json::{Value, json};
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const ERROR_BODY_LIMIT: usize = 64 * 1024;
 
@@ -64,23 +65,31 @@ enum StateReplay {
 }
 
 /// The note a retry ends with after a whole reply that neither answered nor
-/// acted. `was` says what the reply was, and `reasoning` is the end of the
-/// discarded reasoning, which no other request carries. The note is for this
-/// response only and is never saved.
-fn carry_on(was: &str, reasoning: &str, tools: bool) -> Message {
-    let act = if tools {
-        "make the next tool call, or give your answer if the work is done. A tool call written inside the reasoning does not run"
+/// acted: `reply`, the last of the `discarded` ones. `reasoning` is the end of
+/// the discarded reasoning, which no other request carries. The note is for
+/// this response only and is never saved.
+fn carry_on(reply: &Unusable, discarded: usize, reasoning: &str, tools: bool) -> Message {
+    let act = match reply {
+        _ if !tools => "give your answer",
+        Unusable::MalformedCall(_) => {
+            "make the call again, with its arguments as one complete JSON object"
+        }
+        _ => {
+            "make the next tool call, or give your answer if the work is done. A tool call written inside the reasoning does not run"
+        }
+    };
+    let was = reply.was();
+    let what = if discarded > 1 {
+        format!("Your last {discarded} replies were discarded. The latest was {was}.")
     } else {
-        "give your answer"
+        format!("Your last reply was {was}, so it was discarded.")
     };
     let next = if reasoning.is_empty() {
         "Continue now"
     } else {
         "Do not work it out again. Act on what you worked out now"
     };
-    let mut text = format!(
-        "{RUNTIME_PREFIX}, not a new request] Your last reply was {was}, so it was discarded. {next}: {act}."
-    );
+    let mut text = format!("{RUNTIME_PREFIX}, not a new request] {what} {next}: {act}.");
     if !reasoning.is_empty() {
         text.push_str("\n\nThe discarded reasoning ended with:\n");
         text.push_str(reasoning);
@@ -159,23 +168,45 @@ impl Endpoint {
         Ok(vector)
     }
 
+    /// Send `body` once on `client`, which was built with `deadlines`.
     async fn attempt(
         &self,
+        client: &reqwest::Client,
+        deadlines: Deadlines,
         path: &str,
         body: &Value,
-        stream: bool,
         runtime: &SessionRuntimeConfig,
         emit: &mut dyn FnMut(Event),
     ) -> std::result::Result<Reply, Failure> {
         if let Err(error) = self.ensure_local_ready().await {
             return Err(Failure::permanent(format!("{error:#}")));
         }
+        let started = Instant::now();
+        let mut outcome = self.exchange(client, path, body, runtime, emit).await;
+        if let Err(failure) = &mut outcome
+            && let Some(timed_out) = failure.timed_out
+            && let Some(reason) = deadlines.ran_out(timed_out, started.elapsed())
+        {
+            failure.reason = reason;
+        }
+        outcome
+    }
+
+    async fn exchange(
+        &self,
+        client: &reqwest::Client,
+        path: &str,
+        body: &Value,
+        runtime: &SessionRuntimeConfig,
+        emit: &mut dyn FnMut(Event),
+    ) -> std::result::Result<Reply, Failure> {
         let response = self
-            .request(reqwest::Method::POST, path)
+            .request_on(client, reqwest::Method::POST, path)
             .json(body)
             .send()
             .await
             .map_err(|e| {
+                let timed_out = TimedOut::of(&e);
                 let reason = describe_transport_error(
                     e,
                     &self.effective_base_url_str(),
@@ -184,7 +215,10 @@ impl Endpoint {
                 if self.is_managed_local() {
                     self.invalidate_local_live();
                 }
-                Failure::transient(reason)
+                Failure {
+                    timed_out,
+                    ..Failure::transient(reason)
+                }
             })?;
         let status = response.status();
         if !status.is_success() {
@@ -203,7 +237,7 @@ impl Endpoint {
         emit(Event::Activity(crate::Activity::Connected));
         self.transport
             .protocol
-            .decode(response, stream, runtime, emit)
+            .decode(response, runtime.stream, runtime, emit)
             .await
     }
 
@@ -324,12 +358,19 @@ impl Endpoint {
         emit(Event::Prompt {
             bytes: request.prompt_bytes,
         });
-        // Every attempt sends the same body, except after a whole reply that
-        // neither answered nor acted. Partial output never enters the durable
-        // conversation and can never dispatch a tool.
+        // What failed decides what the next attempt changes. A whole reply that
+        // neither answered nor acted is asked for again with a note saying so,
+        // and an attempt that ran out of time gets longer. The same request
+        // goes out again only when it was not at fault: the server was busy,
+        // failing or gone. Partial output never enters the durable conversation
+        // and can never dispatch a tool.
+        let profile_deadlines = self.transport.deadlines;
+        let mut deadlines = profile_deadlines;
+        let mut client = self.transport.client.clone();
         let can_call_tools =
             runtime.tools && !tools.is_empty() && runtime.tool_choice != ToolChoice::None;
         let mut last_reasoning = String::new();
+        let mut discarded = 0;
         let mut questioned = false;
         let max_attempts = runtime.max_attempts.clamp(1, 20);
         for number in 1..=max_attempts {
@@ -338,7 +379,7 @@ impl Endpoint {
                 maximum: max_attempts,
             });
             let mut outcome = self
-                .attempt(&path, &request.body, runtime.stream, runtime, emit)
+                .attempt(&client, deadlines, &path, &request.body, runtime, emit)
                 .await;
             // Asked about once: a model that says the same again means it, as
             // when the user wants exactly that JSON.
@@ -358,7 +399,12 @@ impl Endpoint {
                     // A refusal of images does not wait out a backoff: the
                     // agent drops the images and asks again.
                     let images = messages.iter().any(|m| !m.images.is_empty());
-                    if !failure.retries(images) || number == max_attempts {
+                    let next_deadlines = match failure.timed_out {
+                        Some(timed_out) => deadlines.after(timed_out, profile_deadlines),
+                        None => Some(deadlines),
+                    };
+                    let last = !failure.retries(images) || number == max_attempts;
+                    let Some(next_deadlines) = next_deadlines.filter(|_| !last) else {
                         if failure.output_limit {
                             return Err(OutputLimit.into());
                         }
@@ -376,8 +422,13 @@ impl Endpoint {
                         {
                             return Err(StateRejected(failure.reason).into());
                         }
+                        let enough = if last {
+                            ""
+                        } else {
+                            ", and waiting as long again is unlikely to help"
+                        };
                         let message = format!(
-                            "{} (attempt {number}/{max_attempts}). Conversation saved; resume to retry.",
+                            "{}{enough} (attempt {number}/{max_attempts}). Conversation saved; resume to retry.",
                             failure.reason
                         );
                         return Err(if failure.retry {
@@ -385,7 +436,7 @@ impl Endpoint {
                         } else {
                             anyhow::anyhow!(message)
                         });
-                    }
+                    };
                     let ceiling = 500u64.saturating_mul(1u64 << (number - 1)).min(30_000);
                     let jitter = rand::random_range(ceiling / 2..=ceiling);
                     let delay_ms = failure
@@ -393,22 +444,45 @@ impl Endpoint {
                         .map(|seconds| retry_after_delay_ms(seconds, 300))
                         .unwrap_or(jitter);
                     let mut reason = failure.reason;
+                    if next_deadlines != deadlines {
+                        client = self.transport.client_with(next_deadlines)?;
+                        reason.push_str(&if next_deadlines.connect == deadlines.connect {
+                            format!(
+                                ". Allowing {}s of silence and {}s in all this time",
+                                next_deadlines.idle, next_deadlines.total
+                            )
+                        } else {
+                            format!(". Allowing {}s this time", next_deadlines.connect)
+                        });
+                        deadlines = next_deadlines;
+                    }
                     if let Some(reply) = failure.unusable {
+                        discarded += 1;
+                        reason.truncate(reason.trim_end_matches('.').len());
+                        reason.push_str(match &reply {
+                            Unusable::MalformedCall(_) if can_call_tools => {
+                                ". Asking it to make the call again"
+                            }
+                            Unusable::MalformedCall(_) | Unusable::Empty => ". Asking it to answer",
+                            Unusable::OnlyReasoning(_) | Unusable::ErrorText { .. } => {
+                                ". Asking it to carry on from there"
+                            }
+                        });
                         // Asked again unchanged, a local model thinks for
                         // minutes and stops the same way. Tell it to act on
                         // what it worked out, and turn thinking off for the
                         // rest of this response where the server has a switch.
-                        if !reply.reasoning.is_empty() {
-                            last_reasoning = reply.reasoning;
+                        if let Some(reasoning) = reply.reasoning() {
+                            if !reasoning.is_empty() {
+                                last_reasoning = reasoning.to_owned();
+                            }
+                            options.suppress_thinking = true;
+                            options.llama_cpp = options.llama_cpp
+                                || self.is_managed_local()
+                                || self.props_for_model(&runtime.model).await.is_some();
                         }
-                        reason.truncate(reason.trim_end_matches('.').len());
-                        reason.push_str(". Asking it to carry on from there");
-                        options.suppress_thinking = true;
-                        options.llama_cpp = options.llama_cpp
-                            || self.is_managed_local()
-                            || self.props_for_model(&runtime.model).await.is_some();
                         let mut nudged = messages.to_vec();
-                        nudged.push(carry_on(&reply.was, &last_reasoning, can_call_tools));
+                        nudged.push(carry_on(&reply, discarded, &last_reasoning, can_call_tools));
                         request = self
                             .transport
                             .protocol

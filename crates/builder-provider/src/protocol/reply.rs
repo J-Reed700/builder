@@ -85,10 +85,14 @@ pub(crate) fn validate(message: &Message, thinking: bool) -> Result<()> {
             call.kind == "function" && !call.function.name.is_empty(),
             "Invalid tool call"
         );
+        // Names the tool: the retry says what was wrong, and the discarded call
+        // is not in its history.
+        let malformed =
+            |problem: String| MalformedToolCall(format!("{}: {problem}", call.function.name));
         let args: Value = serde_json::from_str(&call.function.arguments)
-            .map_err(|err| MalformedToolCall(format!("incomplete or invalid JSON: {err}")))?;
+            .map_err(|err| malformed(format!("incomplete or invalid JSON: {err}")))?;
         if !args.is_object() {
-            return Err(MalformedToolCall("tool arguments must be a JSON object".into()).into());
+            return Err(malformed("the arguments must be a JSON object".into()).into());
         }
     }
     Ok(())

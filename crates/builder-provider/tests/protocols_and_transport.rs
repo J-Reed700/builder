@@ -705,6 +705,193 @@ async fn only_a_failure_another_attempt_could_cure_is_transient_once_attempts_ru
     }
 }
 
+fn answer(text: &str) -> Reply {
+    Reply::json(&json!({"choices": [{"index": 0, "finish_reason": "stop",
+        "message": {"role": "assistant", "content": text}}]}))
+}
+
+/// The outcome of asking `endpoint`, and why each retry was made.
+async fn ask(endpoint: &Endpoint) -> (anyhow::Result<Message>, Vec<String>) {
+    let mut retries = Vec::new();
+    let outcome = endpoint
+        .complete(&[user("hi")], &tools(), &mut |event| {
+            if let Event::Retry { reason, .. } = event {
+                retries.push(reason);
+            }
+        })
+        .await;
+    (outcome, retries)
+}
+
+/// A server that needs longer than the deadline needs it every time: asked
+/// again with the same one, it is cut off at the same place. The second reply
+/// comes at once, so a slow test machine cannot use up the longer deadline.
+#[tokio::test]
+async fn a_reply_that_timed_out_is_given_longer_the_next_time() {
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let server = Server::start_slow(move |_| {
+        let delay = match calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
+            0 => std::time::Duration::from_secs(60),
+            _ => std::time::Duration::ZERO,
+        };
+        (delay, answer("done"))
+    })
+    .await;
+    let mut profile = profile(Api::OpenAi, &server, "/v1", "m", "sk-test");
+    profile.stream = false;
+    profile.idle_timeout_secs = 1;
+    profile.request_timeout_secs = 60;
+    profile.max_attempts = 2;
+    let (outcome, retries) = ask(&Endpoint::new(profile).unwrap()).await;
+    assert_eq!(outcome.unwrap().content.as_deref(), Some("done"));
+    assert_eq!(
+        retries,
+        [
+            "Timed out: the server sent nothing for 1s. Allowing 2s of silence and 120s in all this time"
+        ]
+    );
+}
+
+/// Once the deadline has grown as far as it goes, the same wait is not repeated
+/// for the attempts left. The failure stays one a fallback can take over from.
+#[tokio::test]
+async fn a_reply_that_cannot_be_given_longer_is_not_waited_for_again() {
+    let server =
+        Server::start_slow(|_| (std::time::Duration::from_secs(60), answer("too late"))).await;
+    let mut profile = profile(Api::OpenAi, &server, "/v1", "m", "sk-test");
+    profile.stream = false;
+    profile.idle_timeout_secs = 1;
+    profile.request_timeout_secs = 3600;
+    profile.max_attempts = 5;
+    let (outcome, retries) = ask(&Endpoint::new(profile).unwrap()).await;
+    let error = outcome.unwrap_err();
+    assert!(error.is::<TransientFailure>(), "{error:#}");
+    let error = error.to_string();
+    assert!(error.contains("sent nothing for 2s"), "{error}");
+    assert!(error.contains("attempt 2/5"), "{error}");
+    assert_eq!(retries.len(), 1, "{retries:?}");
+    assert_eq!(server.requests().len(), 2);
+}
+
+/// Five tries at a server that was away for a minute each gave up after the
+/// same ten seconds, and the turn was lost. Each now waits longer than the
+/// last. The listener takes the connection and never finishes the TLS
+/// handshake, which is part of connecting.
+#[tokio::test]
+async fn a_connection_that_timed_out_is_given_longer_the_next_time() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let held = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+    });
+    let endpoint = Endpoint::new(Profile {
+        base_url: format!("https://{addr}/v1"),
+        model: "m".into(),
+        stream: false,
+        connect_timeout_secs: 1,
+        max_attempts: 2,
+        ..Profile::default()
+    })
+    .unwrap();
+    let (outcome, retries) = ask(&endpoint).await;
+    held.abort();
+    let error = outcome.unwrap_err();
+    assert!(error.is::<TransientFailure>(), "{error:#}");
+    assert!(error.to_string().contains("within 2s"), "{error:#}");
+    assert!(!error.to_string().contains("127.0.0.1"), "{error:#}");
+    assert_eq!(
+        retries,
+        ["Connection timed out: the server did not answer within 1s. Allowing 2s this time"]
+    );
+}
+
+/// A server that is busy or failing is not cured by another request: the same
+/// one goes out again after the wait.
+#[tokio::test]
+async fn a_busy_server_is_sent_the_same_request_again() {
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let server =
+        Server::start(
+            move |_| match calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
+                0 => Reply {
+                    status: 429,
+                    content_type: "application/json",
+                    body: r#"{"error":{"message":"model switch is on cooldown"}}"#.into(),
+                },
+                _ => answer("done"),
+            },
+        )
+        .await;
+    let mut profile = profile(Api::OpenAi, &server, "/v1", "m", "sk-test");
+    profile.stream = false;
+    profile.max_attempts = 2;
+    let (outcome, retries) = ask(&Endpoint::new(profile).unwrap()).await;
+    outcome.unwrap();
+    assert_eq!(retries.len(), 1, "{retries:?}");
+    let requests = server.requests();
+    assert_eq!(requests[0].body, requests[1].body);
+}
+
+/// Every retry of a reply that could not be used differs from the request
+/// before it, and says what was wrong. Thinking stays on: it was not at fault.
+#[tokio::test]
+async fn empty_and_malformed_replies_are_asked_for_again_with_what_was_wrong() {
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let server = Server::start(move |_| {
+        let message = match calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
+            0 | 1 => json!({"role": "assistant", "content": null}),
+            2 => json!({"role": "assistant", "content": null, "tool_calls": [{
+                "id": "c1", "type": "function",
+                "function": {"name": "read_file", "arguments": "{\"path\": \"a"}}]}),
+            _ => return answer("done"),
+        };
+        Reply::json(&json!({"choices": [
+            {"index": 0, "finish_reason": "stop", "message": message}]}))
+    })
+    .await;
+    let mut profile = profile(Api::OpenAi, &server, "/v1", "m", "sk-test");
+    profile.stream = false;
+    profile.max_attempts = 4;
+    let (outcome, retries) = ask(&Endpoint::new(profile).unwrap()).await;
+    assert_eq!(outcome.unwrap().content.as_deref(), Some("done"));
+    for (retry, ending) in retries.iter().zip([
+        "Asking it to answer",
+        "Asking it to answer",
+        "Asking it to make the call again",
+    ]) {
+        assert!(retry.ends_with(ending), "{retries:?}");
+    }
+
+    let bodies: Vec<Value> = server.requests().iter().map(|r| r.json()).collect();
+    assert_eq!(bodies.len(), 4);
+    let notes: Vec<&str> = bodies[1..]
+        .iter()
+        .map(|body| {
+            let messages = body["messages"].as_array().unwrap();
+            assert_eq!(messages.len(), 2, "one note, never a pile of them");
+            assert_eq!(messages[0], bodies[0]["messages"][0]);
+            assert_eq!(
+                body["chat_template_kwargs"],
+                bodies[0]["chat_template_kwargs"]
+            );
+            messages[1]["content"].as_str().unwrap()
+        })
+        .collect();
+    assert!(notes[0].contains("Your last reply was empty"), "{notes:?}");
+    assert!(
+        notes[1].contains("Your last 2 replies were discarded"),
+        "{notes:?}"
+    );
+    assert!(
+        notes[2].contains("(read_file: incomplete or invalid JSON"),
+        "{notes:?}"
+    );
+    assert!(notes[2].contains("make the call again"), "{notes:?}");
+}
+
 /// A local reasoning model that thinks and stops, with no answer and no tool
 /// call, does the same again when asked the same way: a session lost its turn
 /// to five such replies in a row. The retry tells it to act on what it worked

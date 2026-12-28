@@ -1,6 +1,7 @@
 //! HTTP transport configuration: resolved credentials, proxy/CA TLS settings,
 //! client builders, and bounded response readers.
 
+use crate::endpoint::failure::TimedOut;
 use crate::endpoint::gate::{SWITCH_READ_TIMEOUT_SECS, SWITCH_REQUEST_TIMEOUT_SECS};
 use crate::protocol::Protocol;
 use anyhow::{Context, Result, ensure};
@@ -11,6 +12,78 @@ use serde_json::Value;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
+/// The longest a retry waits to connect, unless the profile waits longer.
+const LONGEST_CONNECT_SECS: u64 = 60;
+/// The longest a retry waits for a whole reply, unless twice the profile's own
+/// limit is longer.
+const LONGEST_REPLY_SECS: u64 = 3600;
+
+/// How long one attempt may take, in seconds. A client is built with them, so
+/// an attempt with others needs a client of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Deadlines {
+    pub(super) connect: u64,
+    /// The longest silence, before the reply and within it.
+    pub(super) idle: u64,
+    /// The whole attempt.
+    pub(super) total: u64,
+}
+
+impl Deadlines {
+    fn of(profile: &Profile) -> Self {
+        Self {
+            connect: profile.connect_timeout_secs,
+            idle: profile.idle_timeout_secs,
+            total: profile.request_timeout_secs,
+        }
+    }
+
+    /// The deadlines for the attempt after one that ran out of these, twice as
+    /// long, where `profile` holds the first attempt's. Connecting stops
+    /// growing at a cap and is still worth another try: the request never
+    /// reached the server, which may come back. `None` when a reply has been
+    /// given all the time it gets, since the same wait would end the same way.
+    pub(super) fn after(self, timed_out: TimedOut, profile: Self) -> Option<Self> {
+        match timed_out {
+            TimedOut::Connecting => Some(Self {
+                connect: self
+                    .connect
+                    .saturating_mul(2)
+                    .min(LONGEST_CONNECT_SECS.max(profile.connect)),
+                ..self
+            }),
+            TimedOut::Replying => {
+                let total = self.total.saturating_mul(2);
+                (total <= LONGEST_REPLY_SECS.max(profile.total.saturating_mul(2))).then(|| Self {
+                    idle: self.idle.saturating_mul(2),
+                    total,
+                    ..self
+                })
+            }
+        }
+    }
+
+    /// What ran out in an attempt that took `elapsed`. `None` when that is less
+    /// than the deadline: the system's own network timeout ended it.
+    pub(super) fn ran_out(self, timed_out: TimedOut, elapsed: Duration) -> Option<String> {
+        let reached = |secs| elapsed >= Duration::from_secs(secs);
+        match timed_out {
+            TimedOut::Connecting => reached(self.connect).then(|| {
+                format!(
+                    "Connection timed out: the server did not answer within {}s",
+                    self.connect
+                )
+            }),
+            TimedOut::Replying if reached(self.total) => Some(format!(
+                "Timed out: the reply was not complete after {}s",
+                self.total
+            )),
+            TimedOut::Replying => reached(self.idle)
+                .then(|| format!("Timed out: the server sent nothing for {}s", self.idle)),
+        }
+    }
+}
+
 /// A profile's proxy and extra root certificate, as the client was built from
 /// them: the certificate's bytes, not just its path, so a replaced file forces
 /// a rebuild.
@@ -18,6 +91,25 @@ use std::time::Duration;
 struct Network {
     options: TransportOptions,
     ca_pem: Option<Vec<u8>>,
+}
+
+/// An HTTP client for `profile`'s server, reached over `network`, or directly
+/// when `direct`: a managed server is on this machine, so no proxy, the
+/// system's included, stands between.
+fn build_client(network: &Network, direct: bool, deadlines: Deadlines) -> Result<reqwest::Client> {
+    let builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(deadlines.connect))
+        .read_timeout(Duration::from_secs(deadlines.idle))
+        .timeout(Duration::from_secs(deadlines.total))
+        .redirect(reqwest::redirect::Policy::none());
+    let builder = if direct {
+        builder.no_proxy()
+    } else {
+        network.apply(builder)?
+    };
+    builder
+        .build()
+        .map_err(|e| anyhow::anyhow!("Could not build the HTTP client: {}", e.without_url()))
 }
 
 /// `path` with a leading `~/` taken as the home directory `home`. Anything
@@ -83,9 +175,9 @@ pub(super) struct TransportConfig {
     pub(super) headers: HeaderMap,
     pub(super) protocol: Protocol,
     network: Network,
-    connect_timeout_secs: u64,
-    idle_timeout_secs: u64,
-    request_timeout_secs: u64,
+    direct: bool,
+    /// The profile's, which `client` was built with.
+    pub(super) deadlines: Deadlines,
     /// A `llama-gate` has answered `/gate/status` on this transport. Until it
     /// has, a probe that fails transiently does not show a gate exists.
     pub(super) gate_seen: AtomicBool,
@@ -129,34 +221,16 @@ impl TransportConfig {
     pub(super) fn from_profile(profile: &Profile) -> Result<Self> {
         let (headers, protocol) = Self::resolve_auth(profile)?;
         let network = Network::load(&profile.transport)?;
-        let client_with = |idle_timeout_secs: u64, request_timeout_secs: u64| {
-            let builder = reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(profile.connect_timeout_secs))
-                .read_timeout(Duration::from_secs(idle_timeout_secs))
-                .timeout(Duration::from_secs(request_timeout_secs))
-                .redirect(reqwest::redirect::Policy::none());
-            // A managed server is on this machine: no proxy, the system's
-            // included, stands between.
-            let builder = if profile.local_server.is_some() {
-                builder.no_proxy()
-            } else {
-                network.apply(builder)?
-            };
-            builder.build().map_err(|e| {
-                anyhow::anyhow!("Could not build the HTTP client: {}", e.without_url())
-            })
+        let direct = profile.local_server.is_some();
+        let deadlines = Deadlines::of(profile);
+        let client = build_client(&network, direct, deadlines)?;
+        let swap = Deadlines {
+            idle: deadlines.idle.max(SWITCH_READ_TIMEOUT_SECS),
+            total: deadlines.total.max(SWITCH_REQUEST_TIMEOUT_SECS),
+            ..deadlines
         };
-        let client = client_with(profile.idle_timeout_secs, profile.request_timeout_secs)?;
-        let swap_client = (profile.idle_timeout_secs < SWITCH_READ_TIMEOUT_SECS
-            || profile.request_timeout_secs < SWITCH_REQUEST_TIMEOUT_SECS)
-            .then(|| {
-                client_with(
-                    profile.idle_timeout_secs.max(SWITCH_READ_TIMEOUT_SECS),
-                    profile
-                        .request_timeout_secs
-                        .max(SWITCH_REQUEST_TIMEOUT_SECS),
-                )
-            })
+        let swap_client = (swap != deadlines)
+            .then(|| build_client(&network, direct, swap))
             .transpose()?;
         Ok(Self {
             client,
@@ -166,11 +240,15 @@ impl TransportConfig {
             headers,
             protocol,
             network,
-            connect_timeout_secs: profile.connect_timeout_secs,
-            idle_timeout_secs: profile.idle_timeout_secs,
-            request_timeout_secs: profile.request_timeout_secs,
+            direct,
+            deadlines,
             gate_seen: AtomicBool::new(false),
         })
+    }
+
+    /// A client like [`Self::client`] with other deadlines, for a retry.
+    pub(super) fn client_with(&self, deadlines: Deadlines) -> Result<reqwest::Client> {
+        build_client(&self.network, self.direct, deadlines)
     }
 
     /// Whether `profile` yields the same transport. Credentials are compared
@@ -184,9 +262,7 @@ impl TransportConfig {
         };
         self.api == profile.api
             && self.base_url == profile.base_url
-            && self.connect_timeout_secs == profile.connect_timeout_secs
-            && self.idle_timeout_secs == profile.idle_timeout_secs
-            && self.request_timeout_secs == profile.request_timeout_secs
+            && self.deadlines == Deadlines::of(profile)
             && self.protocol == protocol
             && self.headers == headers
             && Network::load(&profile.transport).is_ok_and(|network| network == self.network)
@@ -244,5 +320,60 @@ mod tests {
         }
         // No home to expand to: the path stays as written and fails to open.
         assert_eq!(expand_home("~/a.pem", None), Path::new("~/a.pem"));
+    }
+
+    fn deadlines(connect: u64, idle: u64, total: u64) -> Deadlines {
+        Deadlines {
+            connect,
+            idle,
+            total,
+        }
+    }
+
+    #[test]
+    fn each_connection_that_timed_out_is_given_longer_up_to_a_minute() {
+        for (first, expected) in [(10, [20, 40, 60, 60]), (90, [90, 90, 90, 90])] {
+            let profile = deadlines(first, 300, 900);
+            let mut now = profile;
+            for connect in expected {
+                now = now.after(TimedOut::Connecting, profile).unwrap();
+                assert_eq!(now, deadlines(connect, 300, 900));
+            }
+        }
+    }
+
+    #[test]
+    fn a_reply_that_timed_out_is_given_longer_until_it_has_had_enough() {
+        for (profile, expected) in [
+            (
+                deadlines(10, 300, 900),
+                vec![deadlines(10, 600, 1800), deadlines(10, 1200, 3600)],
+            ),
+            // Already long: twice as long, once.
+            (deadlines(10, 1800, 7200), vec![deadlines(10, 3600, 14_400)]),
+        ] {
+            let grown: Vec<_> =
+                std::iter::successors(Some(profile), |now| now.after(TimedOut::Replying, profile))
+                    .skip(1)
+                    .collect();
+            assert_eq!(grown, expected);
+        }
+    }
+
+    #[test]
+    fn the_deadline_that_ran_out_is_named() {
+        let limits = deadlines(10, 300, 900);
+        let after = |timed_out, secs| limits.ran_out(timed_out, Duration::from_secs(secs));
+        for (timed_out, secs, expected) in [
+            (TimedOut::Connecting, 10, "did not answer within 10s"),
+            (TimedOut::Replying, 420, "sent nothing for 300s"),
+            (TimedOut::Replying, 900, "not complete after 900s"),
+        ] {
+            let reason = after(timed_out, secs).unwrap();
+            assert!(reason.contains(expected), "{reason}");
+        }
+        // The system gave up first: none of these limits is to blame.
+        assert_eq!(after(TimedOut::Connecting, 3), None);
+        assert_eq!(after(TimedOut::Replying, 75), None);
     }
 }

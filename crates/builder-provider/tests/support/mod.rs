@@ -4,6 +4,7 @@
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -140,6 +141,13 @@ pub struct Server {
 
 impl Server {
     pub async fn start(handler: impl Fn(&Recorded) -> Reply + Send + Sync + 'static) -> Self {
+        Self::start_slow(move |request| (Duration::ZERO, handler(request))).await
+    }
+
+    /// [`Self::start`], where `handler` also says how long each reply takes.
+    pub async fn start_slow(
+        handler: impl Fn(&Recorded) -> (Duration, Reply) + Send + Sync + 'static,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -151,8 +159,9 @@ impl Server {
                     let Some(request) = read_request(&mut stream).await else {
                         return;
                     };
-                    let reply = handler(&request);
+                    let (delay, reply) = handler(&request);
                     log.lock().unwrap().push(request);
+                    tokio::time::sleep(delay).await;
                     let raw = format!(
                         "HTTP/1.1 {} X\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         reply.status,
