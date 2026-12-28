@@ -643,4 +643,24 @@ mod tests {
         assert_eq!(sent.images[0].name, "clipboard-image.png");
         assert!(!temp_img.exists(), "temp clipboard image was cleaned up");
     }
+
+    #[test]
+    fn at_file_image_completion_token_attaches_through_images_extract() {
+        let f = fixture();
+        std::fs::create_dir_all(f.workspace.path().join("assets")).unwrap();
+        std::fs::write(f.workspace.path().join("assets/my logo.png"), png()).unwrap();
+        let detected = builder::terminal::input::clipboard::validate_workspace_image(
+            f.workspace.path(),
+            "assets/my logo.png",
+        )
+        .expect("workspace image validated");
+        let origin = Origin {
+            cwd: f.workspace.path(),
+            home: Some(f.user.path()),
+        };
+        let sent = extract(&format!("check {} ", detected.raw_token), &origin);
+        assert_eq!(sent.images.len(), 1);
+        assert_eq!(sent.images[0].name, "my logo.png");
+        assert!(sent.text.contains("[image attached]"), "{}", sent.text);
+    }
 }

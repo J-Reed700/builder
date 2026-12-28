@@ -15,11 +15,14 @@ use tokio::{io::AsyncReadExt, process::Command};
 /// the image attachment pipeline can give them a clean name and clean them up.
 pub const CLIPBOARD_IMAGE_PREFIX: &str = "builder-clipboard-";
 
-/// A validated image discovered from pasted/dropped paths or the clipboard.
+/// A validated image discovered from pasted/dropped paths, `@file` completion,
+/// or the clipboard.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetectedImage {
     /// Token inserted into the prompt so `interactive::images::extract` attaches it.
     pub raw_token: String,
+    /// Resolved filesystem path of the image (for cleanup of clipboard temps).
+    pub path: PathBuf,
     pub width: Option<u32>,
     pub height: Option<u32>,
 }
@@ -102,7 +105,9 @@ async fn read_macos_clipboard_image(timeout: Duration) -> io::Result<Option<Dete
     }
 
     // JXA script using AppKit's NSPasteboard to extract PNG directly or convert
-    // TIFF/NSImage screenshots into PNG bytes at argv[0].
+    // TIFF/NSImage screenshots into PNG bytes at argv[0]. Uses non-atomic write
+    // so it writes directly into the pre-created 0600 file without replacing it
+    // with a default-umask sibling.
     const JXA_SCRIPT: &str = r#"
 ObjC.import('AppKit');
 ObjC.import('Foundation');
@@ -111,7 +116,9 @@ function run(argv) {
   var pb = $.NSPasteboard.generalPasteboard;
   var png = pb.dataForType('public.png');
   if (png && png.length > 0) {
-    png.writeToFileAtomically(dest, true);
+    if (!png.writeToFileAtomically(dest, false)) {
+      return 'none';
+    }
     return 'ok';
   }
   var img = $.NSImage.alloc.initWithPasteboard(pb);
@@ -130,7 +137,9 @@ function run(argv) {
   if (!data || data.isNil()) {
     return 'none';
   }
-  data.writeToFileAtomically(dest, true);
+  if (!data.writeToFileAtomically(dest, false)) {
+    return 'none';
+  }
   return 'ok';
 }
 "#;
@@ -149,12 +158,18 @@ function run(argv) {
         let _ = std::fs::remove_file(&dest);
         return Ok(None);
     }
+    // Enforce 0600 explicitly after writing.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600));
+    }
 
     match validate_image_file(&dest) {
         Some((width, height)) => {
             let raw_token = quote_if_needed(&dest.to_string_lossy());
             Ok(Some(DetectedImage {
                 raw_token,
+                path: dest,
                 width,
                 height,
             }))
@@ -164,6 +179,25 @@ function run(argv) {
             Ok(None)
         }
     }
+}
+
+/// Validate a workspace-relative path chosen from `@file` autocomplete as an
+/// image attachment. Returns `Some` only when the path has an image extension
+/// and valid image bytes so it can be inserted as a live `Atom::Image` chip
+/// carrying a plain (non-`@`) path token that `interactive::images::extract`
+/// attaches cleanly.
+pub fn validate_workspace_image(cwd: &Path, rel_path: &str) -> Option<DetectedImage> {
+    let path = cwd.join(rel_path);
+    if !has_image_extension(&path) {
+        return None;
+    }
+    let (width, height) = validate_image_file(&path)?;
+    Some(DetectedImage {
+        raw_token: quote_if_needed(rel_path),
+        path,
+        width,
+        height,
+    })
 }
 
 /// If `text` consists exclusively of one or more valid image file paths (such
@@ -191,6 +225,7 @@ pub fn detect_pasted_images(
         let (width, height) = validate_image_file(&path)?;
         detected.push(DetectedImage {
             raw_token,
+            path,
             width,
             height,
         });
@@ -304,7 +339,6 @@ fn resolve_candidate_path(candidate: &str, cwd: &Path, home: Option<&Path>) -> O
     }
 }
 
-#[cfg(target_os = "macos")]
 fn quote_if_needed(path: &str) -> String {
     if path.chars().any(char::is_whitespace) {
         format!("\"{path}\"")

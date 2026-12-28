@@ -245,6 +245,15 @@ pub struct Composer {
     search: Option<ReverseSearch>,
     file_index: FileIndex,
     history_store: Option<HistoryStore>,
+    pending_clipboard_images: Vec<PathBuf>,
+}
+
+impl Drop for Composer {
+    fn drop(&mut self) {
+        for path in self.pending_clipboard_images.drain(..) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 impl Default for Composer {
@@ -277,6 +286,7 @@ impl Composer {
             search: None,
             file_index,
             history_store,
+            pending_clipboard_images: Vec::new(),
         };
         composer.load_persisted_history();
         composer
@@ -562,15 +572,20 @@ impl Composer {
                 Ok(Some(img)) => {
                     self.completion = 0;
                     self.menu_dismissed = false;
+                    let temp_path = img.path;
                     self.note =
                         match self
                             .buffer
                             .insert_image(img.raw_token, img.width, img.height, true)
                         {
                             Ok(label) => {
+                                self.pending_clipboard_images.push(temp_path);
                                 format!("{label} pasted · enter to send · ctrl+z undo")
                             }
-                            Err(error) => error.into(),
+                            Err(error) => {
+                                let _ = std::fs::remove_file(temp_path);
+                                error.into()
+                            }
                         };
                 }
                 Ok(None) => {
@@ -619,6 +634,7 @@ impl Composer {
 
     fn finalize_submission(&mut self, mut screen: Screen) -> io::Result<String> {
         let text = self.buffer.content();
+        self.cleanup_unsubmitted_clipboard_images(&text);
         let attached_files = self.buffer.attached_files();
         let workspace = self.workspace_dir();
         let expanded = file_picker::expand_attached_files(&workspace, &attached_files);
@@ -632,6 +648,18 @@ impl Composer {
             Ok(text)
         } else {
             Ok(format!("{text}{}", expanded.appendix))
+        }
+    }
+
+    /// Delete any clipboard temp PNGs that were removed from the draft before
+    /// submission; submitted ones are handed off to `interactive::images::load`,
+    /// which reads and deletes them.
+    fn cleanup_unsubmitted_clipboard_images(&mut self, submitted_text: &str) {
+        for path in self.pending_clipboard_images.drain(..) {
+            let needle = path.to_string_lossy();
+            if !submitted_text.contains(needle.as_ref()) {
+                let _ = std::fs::remove_file(path);
+            }
         }
     }
 
@@ -912,7 +940,21 @@ impl Composer {
                 let path = paths[self.completion % paths.len()].clone();
                 self.completion = 0;
                 self.menu_dismissed = false;
-                if let Err(error) = self.buffer.insert_file_replacing(start, path) {
+                let cwd = self.workspace_dir();
+                if let Some(img) = clipboard::validate_workspace_image(&cwd, &path) {
+                    match self.buffer.insert_image_replacing(
+                        start,
+                        img.raw_token,
+                        img.width,
+                        img.height,
+                        true,
+                    ) {
+                        Ok(label) => {
+                            self.note = format!("{label} attached · enter to send · ctrl+z undo");
+                        }
+                        Err(error) => self.note = error.into(),
+                    }
+                } else if let Err(error) = self.buffer.insert_file_replacing(start, path) {
                     self.note = error.into();
                 }
                 true
@@ -1577,6 +1619,65 @@ mod tests {
             file_picker::expand_attached_files(ws.path(), &editor.buffer.attached_files());
         assert_eq!(expanded.attached, vec!["src/widget.rs"]);
         assert!(expanded.appendix.contains("pub fn draw() {}"));
+    }
+
+    #[test]
+    fn inline_at_file_picker_converts_image_files_into_live_image_chips() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join("assets")).unwrap();
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend(320u32.to_be_bytes());
+        png.extend(240u32.to_be_bytes());
+        png.extend([8, 6, 0, 0, 0]);
+        std::fs::write(ws.path().join("assets/my logo.png"), &png).unwrap();
+
+        let mut editor = Composer::with_context(Some(ws.path().to_path_buf()), None);
+        editor.insert("check @logo");
+        assert!(
+            editor
+                .menu()
+                .iter()
+                .any(|line| line.contains("@assets/my logo.png"))
+        );
+        editor.handle(key(KeyCode::Tab, KeyModifiers::NONE), 80);
+        assert_eq!(editor.buffer.images(), 1);
+        assert_eq!(editor.buffer.files(), 0);
+        // Emits plain quoted path (no leading `@`) so `interactive::images::extract` attaches it.
+        assert_eq!(editor.buffer.content(), "check \"assets/my logo.png\" ");
+        let display: String = editor
+            .buffer
+            .draft
+            .atoms
+            .iter()
+            .map(|a| a.display())
+            .collect();
+        assert!(display.contains("[image 1 · 320×240]"), "{display}");
+    }
+
+    #[test]
+    fn unsubmitted_clipboard_temp_images_are_cleaned_up_on_submit_and_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = dir.path().join("builder-clipboard-kept.png");
+        let discarded = dir.path().join("builder-clipboard-discarded.png");
+        let on_drop = dir.path().join("builder-clipboard-drop.png");
+        std::fs::write(&kept, b"png").unwrap();
+        std::fs::write(&discarded, b"png").unwrap();
+        std::fs::write(&on_drop, b"png").unwrap();
+
+        {
+            let mut editor = Composer::default();
+            editor.pending_clipboard_images.push(kept.clone());
+            editor.pending_clipboard_images.push(discarded.clone());
+            editor.cleanup_unsubmitted_clipboard_images(&format!("look at {}", kept.display()));
+            assert!(kept.exists(), "submitted temp file stays for images::load");
+            assert!(!discarded.exists(), "discarded temp file was removed");
+
+            editor.pending_clipboard_images.push(on_drop.clone());
+        }
+        assert!(
+            !on_drop.exists(),
+            "temp file left in dropped composer was removed"
+        );
     }
 
     #[test]

@@ -7,7 +7,10 @@ use anyhow::{Result, ensure};
 use builder::terminal::ui;
 use builder_app::maintenance::{self, IdleWorker};
 use builder_app::{
-    agent::{Agent, AgentEvent, Approval, MacroPhaseRouter, RunOptions, SubagentManager, pending},
+    agent::{
+        Agent, AgentEvent, Approval, ApprovalMode, MacroPhaseRouter, RunOptions, SubagentManager,
+        pending, permissions::PolicyDecision,
+    },
     session,
 };
 use builder_core::domain::execution::ExecutionRepository;
@@ -120,7 +123,10 @@ async fn drive_with_options(
             renderer.borrow_mut().event(event)
         };
         let mut approve = |approval: &Approval<'_>| {
-            esc_guard.borrow_mut().suspend();
+            let prompts = will_prompt(&permissions.borrow(), approval_mode, approval);
+            if prompts {
+                esc_guard.borrow_mut().suspend();
+            }
             let answer = dispatch_approval(
                 &mut permissions.borrow_mut(),
                 approval,
@@ -132,7 +138,9 @@ async fn drive_with_options(
                 },
                 |permissions, action| permissions.authorize_interactive(approval_mode, action),
             );
-            esc_guard.borrow_mut().resume();
+            if prompts {
+                esc_guard.borrow_mut().resume();
+            }
             answer
         };
         let subagents_for_poll = subagents.clone();
@@ -227,6 +235,24 @@ fn dispatch_approval(
     }
 }
 
+fn will_prompt(
+    permissions: &PermissionPolicy,
+    mode: ApprovalMode,
+    approval: &Approval<'_>,
+) -> bool {
+    approval.ask_reason.is_some()
+        || permissions.evaluate(mode, approval.action) == PolicyDecision::Prompt
+}
+
+fn should_enable_esc_interrupt(
+    interactive: bool,
+    term: Option<&str>,
+    stdin_tty: bool,
+    stdout_tty: bool,
+) -> bool {
+    interactive && term != Some("dumb") && stdin_tty && stdout_tty
+}
+
 /// Safe cbreak-mode listener for standalone `Esc` interrupts during streaming
 /// runs. Keeps `OPOST` (so `println!`/`eprintln!` never staircase) and `ISIG`
 /// (so `Ctrl+C` still delivers `SIGINT`), suspends cleanly around approval
@@ -240,7 +266,12 @@ struct EscInterruptGuard {
 
 impl EscInterruptGuard {
     fn enter(interactive: bool) -> Self {
-        let enabled = interactive && io::stdin().is_terminal() && io::stdout().is_terminal();
+        let enabled = should_enable_esc_interrupt(
+            interactive,
+            std::env::var("TERM").ok().as_deref(),
+            io::stdin().is_terminal(),
+            io::stdout().is_terminal(),
+        );
         if !enabled {
             return Self {
                 enabled: false,
@@ -495,5 +526,72 @@ mod tests {
         let mut release = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
         release.kind = KeyEventKind::Release;
         assert!(!is_interrupt_event(&Event::Key(release)));
+    }
+
+    #[test]
+    fn esc_guard_checks_term_dumb_and_only_suspends_when_approval_will_prompt() {
+        assert!(should_enable_esc_interrupt(
+            true,
+            Some("xterm-256color"),
+            true,
+            true
+        ));
+        assert!(!should_enable_esc_interrupt(true, Some("dumb"), true, true));
+        assert!(!should_enable_esc_interrupt(
+            false,
+            Some("xterm-256color"),
+            true,
+            true
+        ));
+        assert!(!should_enable_esc_interrupt(
+            true,
+            Some("xterm-256color"),
+            false,
+            true
+        ));
+
+        let policy = PermissionPolicy::from_config(&PermissionsConfig::default());
+        let read = Action::ReadFile {
+            path: "src/lib.rs".into(),
+            start_line: None,
+            end_line: None,
+            hashline: false,
+        };
+        let shell = Action::Shell {
+            command: "git status".into(),
+            timeout_secs: None,
+        };
+        assert!(!will_prompt(
+            &policy,
+            ApprovalMode::Ask,
+            &Approval {
+                action: &read,
+                ask_reason: None
+            }
+        ));
+        assert!(!will_prompt(
+            &policy,
+            ApprovalMode::Trust,
+            &Approval {
+                action: &shell,
+                ask_reason: None
+            }
+        ));
+        assert!(will_prompt(
+            &policy,
+            ApprovalMode::Ask,
+            &Approval {
+                action: &shell,
+                ask_reason: None
+            }
+        ));
+        assert!(will_prompt(
+            &policy,
+            ApprovalMode::Trust,
+            &Approval {
+                action: &shell,
+                ask_reason: Some("ask rule")
+            }
+        ));
     }
 }

@@ -166,8 +166,11 @@ pub fn expand_attached_files(root: &Path, paths: &[String]) -> ExpandedFiles {
         if !seen.insert(rel.clone()) {
             continue;
         }
-        // Images are handled by the image attachment pipeline rather than as text.
+        // Valid workspace images are inserted as `Atom::Image` chips at pick
+        // time; anything left here with an image extension is invalid/unreadable.
         if builder_core::domain::image::has_image_extension(Path::new(rel)) {
+            out.warnings
+                .push(format!("@{rel} is not a valid image and was skipped"));
             continue;
         }
         let candidate = canonical_root.join(rel);

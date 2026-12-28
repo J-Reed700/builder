@@ -171,8 +171,32 @@ impl Buffer {
         height: Option<u32>,
         trailing_space: bool,
     ) -> Result<String, &'static str> {
-        let added = raw_token.len() + usize::from(trailing_space);
-        if self.draft.bytes.saturating_add(added) > MAX_INPUT_BYTES {
+        let at = self.draft.cursor;
+        self.insert_image_replacing(at, raw_token, width, height, trailing_space)
+    }
+
+    /// Replace atoms `start..self.draft.cursor` (or insert at `start == cursor`)
+    /// with a validated `[image N · W×H]` chip plus an optional trailing space.
+    pub fn insert_image_replacing(
+        &mut self,
+        start: usize,
+        raw_token: String,
+        width: Option<u32>,
+        height: Option<u32>,
+        trailing_space: bool,
+    ) -> Result<String, &'static str> {
+        let remove_count = self.draft.cursor.saturating_sub(start);
+        let removed_bytes: usize = self.draft.atoms[start..start + remove_count]
+            .iter()
+            .map(|a| a.content().len())
+            .sum();
+        let needs_space = trailing_space && !self.next_atom_is_whitespace();
+        let next_bytes = self
+            .draft
+            .bytes
+            .saturating_sub(removed_bytes)
+            .saturating_add(raw_token.len() + usize::from(needs_space));
+        if next_bytes > MAX_INPUT_BYTES {
             return Err("Draft limit is 4 MiB. Image was not inserted.");
         }
         self.next_image += 1;
@@ -186,11 +210,10 @@ impl Buffer {
             width,
             height,
         }];
-        if trailing_space && !self.next_atom_is_whitespace() {
+        if needs_space {
             inserted.push(Atom::Text(" ".into()));
         }
-        let at = self.draft.cursor;
-        self.change(at, 0, inserted);
+        self.change(start, remove_count, inserted);
         Ok(label)
     }
 
