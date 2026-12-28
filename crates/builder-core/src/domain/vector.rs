@@ -74,7 +74,8 @@ pub fn validate_vector(vector: &[f32]) -> Result<()> {
     Ok(())
 }
 
-/// Measure how similar two embedding vectors are, from `-1.0` (opposite) to `1.0` (identical).
+/// Measure how similar two embedding vectors are, from `-1.0` (opposite directions) to
+/// `1.0` (the same direction, whatever their lengths).
 pub fn vector_similarity(a: &[f32], b: &[f32]) -> Result<f64> {
     validate_vector(a)?;
     validate_vector(b)?;
