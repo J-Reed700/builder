@@ -201,24 +201,28 @@ mod event_tests {
                     detail: "src/a.rs".into(),
                     note: Some("10 lines".into()),
                     elapsed: 0.1,
+                    batch_id: 1,
                 },
                 ReadEntry {
                     name: "read_file".into(),
                     detail: "src/b.rs".into(),
                     note: Some("20 lines".into()),
-                    elapsed: 0.1,
+                    elapsed: 0.2,
+                    batch_id: 1,
                 },
                 ReadEntry {
                     name: "read_file".into(),
                     detail: "src/c.rs".into(),
                     note: Some("30 lines".into()),
-                    elapsed: 0.1,
+                    elapsed: 0.3,
+                    batch_id: 1,
                 },
                 ReadEntry {
                     name: "read_file".into(),
                     detail: "src/d.rs".into(),
                     note: Some("40 lines".into()),
                     elapsed: 0.1,
+                    batch_id: 2,
                 },
             ],
             80,
@@ -227,7 +231,32 @@ mod event_tests {
         );
         assert!(group.contains("Read 4 files"), "{group}");
         assert!(group.contains("src/a.rs, src/b.rs, src/c.rs +1"), "{group}");
+        // Batch 1 wall time = max(0.1, 0.2, 0.3) = 0.3s + Batch 2 (0.1s) = 0.4s (not 0.7s).
         assert!(group.contains("0.4s"), "{group}");
+
+        // Empty details leave no trailing whitespace.
+        let empty_targets = format_read_group(
+            &[
+                ReadEntry {
+                    name: "list_files".into(),
+                    detail: String::new(),
+                    note: None,
+                    elapsed: 0.0,
+                    batch_id: 3,
+                },
+                ReadEntry {
+                    name: "list_files".into(),
+                    detail: String::new(),
+                    note: None,
+                    elapsed: 0.0,
+                    batch_id: 3,
+                },
+            ],
+            80,
+            dark,
+            false,
+        );
+        assert_eq!(empty_targets, "    ✓ Listed 2 paths");
     }
 
     #[test]

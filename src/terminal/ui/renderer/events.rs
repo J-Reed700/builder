@@ -332,6 +332,7 @@ impl Renderer {
             }
             if self.running.is_empty() {
                 self.tool_started_at = Some(std::time::Instant::now());
+                self.tool_batch_id = self.tool_batch_id.wrapping_add(1);
             }
             self.running.push((name, detail));
             self.start_running_spinner();
@@ -369,6 +370,7 @@ impl Renderer {
                     detail,
                     note,
                     elapsed,
+                    batch_id: self.tool_batch_id,
                 });
             } else {
                 self.flush_read_group();

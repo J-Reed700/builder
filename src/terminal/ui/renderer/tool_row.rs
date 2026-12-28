@@ -19,6 +19,9 @@ pub(super) struct ReadEntry {
     pub(super) detail: String,
     pub(super) note: Option<String>,
     pub(super) elapsed: f64,
+    /// Identifies the parallel batch so concurrent calls share one wall-clock
+    /// duration rather than multiplying elapsed time by the batch size.
+    pub(super) batch_id: u64,
 }
 
 /// Whether `name` is a pure read-only inspection tool eligible for grouped
@@ -199,44 +202,77 @@ pub(super) fn format_read_group(
     };
 
     let targets = summarize_targets(entries, 3);
-    let total_elapsed: f64 = entries.iter().map(|e| e.elapsed).sum();
+    let total_elapsed = read_group_wall_elapsed(entries);
     let timing = if total_elapsed >= 0.1 {
         short_duration(total_elapsed)
     } else {
         String::new()
     };
 
-    let fixed = 6 + display_width(&summary) + 2;
+    let has_targets = !targets.is_empty();
+    let fixed = 6 + display_width(&summary) + if has_targets { 2 } else { 0 };
     let timing_space = if timing.is_empty() {
         0
     } else {
         timing.len() + 2
     };
     let target_budget = width.saturating_sub(fixed + timing_space).max(8);
-    let fitted_targets = crate::terminal::input::layout::ellipsize(&safe(&targets), target_budget);
+    let fitted_targets = if has_targets {
+        crate::terminal::input::layout::ellipsize(&safe(&targets), target_budget)
+    } else {
+        String::new()
+    };
 
-    if width >= 52 && !timing.is_empty() {
-        let gap = width
-            .saturating_sub(fixed + display_width(&fitted_targets) + timing.len())
-            .max(2);
-        format!(
-            "    {icon} {summary}  {}{}{}",
-            active_theme.muted_styled(&fitted_targets, styled),
-            " ".repeat(gap),
-            active_theme.muted_styled(&timing, styled),
-        )
-    } else if timing.is_empty() {
-        format!(
+    match (fitted_targets.is_empty(), timing.is_empty()) {
+        (true, true) => format!("    {icon} {summary}"),
+        (true, false) if width >= 52 => {
+            let gap = width
+                .saturating_sub(6 + display_width(&summary) + timing.len())
+                .max(2);
+            format!(
+                "    {icon} {summary}{}{}",
+                " ".repeat(gap),
+                active_theme.muted_styled(&timing, styled),
+            )
+        }
+        (true, false) => format!(
+            "    {icon} {summary}  {}",
+            active_theme.muted_styled(&timing, styled)
+        ),
+        (false, true) => format!(
             "    {icon} {summary}  {}",
             active_theme.muted_styled(&fitted_targets, styled)
-        )
-    } else {
-        format!(
+        ),
+        (false, false) if width >= 52 => {
+            let gap = width
+                .saturating_sub(fixed + display_width(&fitted_targets) + timing.len())
+                .max(2);
+            format!(
+                "    {icon} {summary}  {}{}{}",
+                active_theme.muted_styled(&fitted_targets, styled),
+                " ".repeat(gap),
+                active_theme.muted_styled(&timing, styled),
+            )
+        }
+        (false, false) => format!(
             "    {icon} {summary}  {}  {}",
             active_theme.muted_styled(&fitted_targets, styled),
             active_theme.muted_styled(&timing, styled)
-        )
+        ),
     }
+}
+
+/// Sum wall-clock elapsed duration across distinct batches, taking the max
+/// elapsed within each parallel batch so concurrent reads are not N×-counted.
+fn read_group_wall_elapsed(entries: &[ReadEntry]) -> f64 {
+    let mut batches: std::collections::BTreeMap<u64, f64> = std::collections::BTreeMap::new();
+    for entry in entries {
+        batches
+            .entry(entry.batch_id)
+            .and_modify(|max| *max = max.max(entry.elapsed))
+            .or_insert(entry.elapsed);
+    }
+    batches.values().sum()
 }
 
 fn summarize_targets(entries: &[ReadEntry], limit: usize) -> String {

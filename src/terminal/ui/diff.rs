@@ -564,8 +564,8 @@ fn compute_intraline_spans(slice: &[DiffOp<'_>]) -> Vec<Option<(usize, usize)>> 
         let count = del_end - del_start;
         if count == ins_end - ins_start && count <= 8 {
             for k in 0..count {
-                let a = safe(slice[del_start + k].text);
-                let b = safe(slice[ins_start + k].text);
+                let a = sanitize_diff_line(slice[del_start + k].text);
+                let b = sanitize_diff_line(slice[ins_start + k].text);
                 if let Some((sa, sb)) = intraline_change_bounds(&a, &b) {
                     spans[del_start + k] = Some(sa);
                     spans[ins_start + k] = Some(sb);
@@ -636,8 +636,16 @@ fn format_diff_line(
         .theme
         .paint_fg(opts.theme.palette.diff_gutter, &gutter_raw, opts.styled);
 
-    let sanitized = safe(op.text).replace('\t', "    ");
-    let clipped = clip_to_width(&sanitized, body_width);
+    let sanitized = sanitize_diff_line(op.text);
+    let (clipped, visible_prefix_bytes) = clip_to_width(&sanitized, body_width);
+    let clamped_emph = emph.and_then(|(start, end)| {
+        if start >= visible_prefix_bytes {
+            return None;
+        }
+        let end = end.min(visible_prefix_bytes);
+        (start < end && clipped.is_char_boundary(start) && clipped.is_char_boundary(end))
+            .then_some((start, end))
+    });
     let p = opts.theme.palette;
 
     match op.kind {
@@ -651,7 +659,7 @@ fn format_diff_line(
                 bg: p.diff_add_bg,
                 emph_bg: p.diff_add_emph_bg,
             };
-            let body = paint_diff_body("+ ", &clipped, emph, tone, opts);
+            let body = paint_diff_body("+ ", &clipped, clamped_emph, tone, opts);
             format!("{gutter} {body}")
         }
         OpKind::Delete => {
@@ -660,10 +668,14 @@ fn format_diff_line(
                 bg: p.diff_del_bg,
                 emph_bg: p.diff_del_emph_bg,
             };
-            let body = paint_diff_body("- ", &clipped, emph, tone, opts);
+            let body = paint_diff_body("- ", &clipped, clamped_emph, tone, opts);
             format!("{gutter} {body}")
         }
     }
+}
+
+fn sanitize_diff_line(text: &str) -> String {
+    safe(text).replace('\t', "    ")
 }
 
 #[derive(Clone, Copy)]
@@ -703,11 +715,14 @@ fn paint_diff_body(
     format!("\x1b[{fg_sgr};{bg_sgr}m{sign}{text}\x1b[0m")
 }
 
-fn clip_to_width(text: &str, max_cells: usize) -> String {
+fn clip_to_width(text: &str, max_cells: usize) -> (String, usize) {
     if text.width() <= max_cells {
-        return text.to_owned();
+        let len = text.len();
+        return (text.to_owned(), len);
     }
-    crate::terminal::input::layout::ellipsize(text, max_cells)
+    let clipped = crate::terminal::input::layout::ellipsize(text, max_cells);
+    let prefix_len = clipped.strip_suffix('…').map_or(clipped.len(), str::len);
+    (clipped, prefix_len)
 }
 
 #[cfg(test)]
@@ -820,5 +835,48 @@ mod tests {
             timeout_secs: None,
         };
         assert!(render_action(&shell, &opts).is_none());
+    }
+
+    #[test]
+    fn intraline_highlights_align_after_tab_expansion_and_clip_without_bleeding_into_ellipsis() {
+        let theme = Theme::dark_truecolor();
+        let opts = DiffOptions::with_theme(80, theme, true);
+        let rendered = render_pair(
+            "\t\tlet value = old_name;",
+            "\t\tlet value = new_name;",
+            1,
+            &opts,
+        );
+        let del_emph = format!("\x1b[1;{}m", theme.bg_code(theme.palette.diff_del_emph_bg));
+        let add_emph = format!("\x1b[1;{}m", theme.bg_code(theme.palette.diff_add_emph_bg));
+        assert!(
+            rendered.lines[0].contains(&format!("{del_emph}old\x1b[22;")),
+            "tab-expanded delete highlight misaligned: {:?}",
+            rendered.lines[0]
+        );
+        assert!(
+            rendered.lines[1].contains(&format!("{add_emph}new\x1b[22;")),
+            "tab-expanded insert highlight misaligned: {:?}",
+            rendered.lines[1]
+        );
+
+        // Clip inside the changed span: highlight must stop before the trailing `…`.
+        let narrow = DiffOptions::with_theme(28, theme, true);
+        let clipped = render_pair(
+            "prefix_alpha_beta_gamma_delta",
+            "prefix_OMEGA_SIGMA_THETA_ZETA",
+            1,
+            &narrow,
+        );
+        for line in &clipped.lines {
+            assert!(Sgr::of(line).is_plain(), "unclosed SGR: {line:?}");
+            let plain = console::strip_ansi_codes(line);
+            assert!(plain.ends_with('…'), "expected clipped line: {plain:?}");
+            // Ensure the ellipsis itself is outside the bold intraline emphasis span.
+            assert!(
+                !line.contains("…\x1b[22;"),
+                "intraline highlight bled into ellipsis: {line:?}"
+            );
+        }
     }
 }

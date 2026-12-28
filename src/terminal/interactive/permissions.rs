@@ -98,18 +98,22 @@ pub(crate) fn prompt_subagent_approval(req: &builder_app::agent::SubagentApprova
 }
 
 fn read_decision(allow_always: bool, allow_prefix: bool) -> KeyAction {
-    if let Ok(_guard) = RawModeGuard::enter() {
-        loop {
+    if let Ok(guard) = RawModeGuard::enter() {
+        let action = loop {
             match event::read() {
                 Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => {
                     if let Some(action) = interpret_key(key, allow_always, allow_prefix) {
-                        return action;
+                        break action;
                     }
                 }
                 Ok(_) => continue,
-                Err(_) => return KeyAction::Deny,
+                Err(_) => break KeyAction::Deny,
             }
-        }
+        };
+        drop(guard);
+        // Move off the prompt line so the decision / feedback prompt starts cleanly.
+        eprintln!();
+        return action;
     }
     // Clean cooked-mode fallback when raw mode is unavailable (e.g. dumb PTY).
     read_decision_cooked(allow_always, allow_prefix)
@@ -241,19 +245,19 @@ fn render_approval_card(
         }
     }
 
-    // Bottom border + action key hints
+    // Bottom border + wrapped action key hints
     let allow_always = !matches!(action, Action::Shell { .. } | Action::ShellBg { .. });
-    let hints = format_key_hints(
-        allow_always,
-        action.tool_name(),
-        grant,
-        active_theme,
-        styled,
+    append_hint_footer(
+        &mut out,
+        &HintOptions {
+            allow_always,
+            tool_name: action.tool_name(),
+            grant,
+            inner,
+            active_theme,
+            styled,
+        },
     );
-    out.push_str(&format!(
-        "  {} {hints}\n",
-        active_theme.border_styled("╰─", styled)
-    ));
     out.push_str(&format!(
         "  {} ",
         active_theme.muted_styled("Press key [y/n]:", styled)
@@ -295,11 +299,17 @@ fn render_subagent_card(
             out.push_str(&format!("  {gutter}  {wrapped}\n"));
         }
     }
-    let hints = format_key_hints(false, "", None, active_theme, styled);
-    out.push_str(&format!(
-        "  {} {hints}\n",
-        active_theme.border_styled("╰─", styled)
-    ));
+    append_hint_footer(
+        &mut out,
+        &HintOptions {
+            allow_always: false,
+            tool_name: "",
+            grant: None,
+            inner,
+            active_theme,
+            styled,
+        },
+    );
     out.push_str(&format!(
         "  {} ",
         active_theme.muted_styled("Press key [y/n]:", styled)
@@ -307,41 +317,84 @@ fn render_subagent_card(
     out
 }
 
-fn format_key_hints(
+struct HintOptions<'a> {
     allow_always: bool,
-    tool_name: &str,
-    grant: Option<&ShellGrant>,
+    tool_name: &'a str,
+    grant: Option<&'a ShellGrant>,
+    inner: usize,
     active_theme: theme::Theme,
     styled: bool,
-) -> String {
-    let mut parts = vec![format!(
+}
+
+fn append_hint_footer(out: &mut String, opts: &HintOptions<'_>) {
+    let hint_budget = opts.inner.saturating_sub(3).max(16);
+    let mut items: Vec<String> = vec![format!(
         "{} Allow",
-        active_theme.success_styled("[y]", styled)
+        opts.active_theme.success_styled("[y]", opts.styled)
     )];
-    if allow_always {
-        parts.push(format!(
-            "{} Always ({})",
-            active_theme.accent_styled("[a]", styled),
-            ui::safe(tool_name)
+    if opts.allow_always {
+        let label = format!("Always ({})", ui::safe(opts.tool_name));
+        let clipped = builder::terminal::input::layout::ellipsize(
+            &label,
+            hint_budget.saturating_sub(4).max(8),
+        );
+        items.push(format!(
+            "{} {clipped}",
+            opts.active_theme.accent_styled("[a]", opts.styled)
         ));
     }
-    if let Some(grant) = grant {
-        parts.push(format!(
-            "{} Prefix ({})",
-            active_theme.accent_styled("[p]", styled),
-            ui::safe(&grant.label())
+    if let Some(grant) = opts.grant {
+        let label = format!("Prefix ({})", ui::safe(&grant.label()));
+        let clipped = builder::terminal::input::layout::ellipsize(
+            &label,
+            hint_budget.saturating_sub(4).max(8),
+        );
+        items.push(format!(
+            "{} {clipped}",
+            opts.active_theme.accent_styled("[p]", opts.styled)
         ));
     }
-    parts.push(format!(
+    items.push(format!(
         "{} Deny",
-        active_theme.danger_styled("[n]", styled)
+        opts.active_theme.danger_styled("[n]", opts.styled)
     ));
-    parts.push(format!(
+    items.push(format!(
         "{} Deny w/ feedback",
-        active_theme.warning_styled("[r]", styled)
+        opts.active_theme.warning_styled("[r]", opts.styled)
     ));
-    let sep = active_theme.muted_styled(" · ", styled);
-    parts.join(&sep)
+
+    let sep = opts.active_theme.muted_styled(" · ", opts.styled);
+    let sep_cells = 3;
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut current_cells = 0usize;
+
+    for item in items {
+        let item_cells = ui::stream::cells(&item);
+        if !current.is_empty() && current_cells + sep_cells + item_cells > hint_budget {
+            lines.push(std::mem::take(&mut current));
+            current_cells = 0;
+        }
+        if !current.is_empty() {
+            current.push_str(&sep);
+            current_cells += sep_cells;
+        }
+        current.push_str(&item);
+        current_cells += item_cells;
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+
+    let last = lines.len().saturating_sub(1);
+    for (idx, line) in lines.into_iter().enumerate() {
+        let lead = if idx == last {
+            opts.active_theme.border_styled("╰─", opts.styled)
+        } else {
+            opts.active_theme.border_styled("│ ", opts.styled)
+        };
+        out.push_str(&format!("  {lead} {line}\n"));
+    }
 }
 
 fn action_verb(action: &Action) -> &'static str {
@@ -443,5 +496,16 @@ mod tests {
             shell_card.contains("[p] Prefix (`cargo test` with any arguments)"),
             "{shell_card}"
         );
+
+        // Narrow terminal wraps key hints across footer lines without overflowing.
+        let narrow = render_approval_card(&shell, Some(&grant), 44, Theme::dark_256(), false);
+        for line in narrow.lines() {
+            assert!(
+                ui::stream::cells(line) <= 44,
+                "hint line overflowed 44 cols ({} cells): {line:?}",
+                ui::stream::cells(line)
+            );
+        }
+        assert!(narrow.contains("[r] Deny w/ feedback"), "{narrow}");
     }
 }

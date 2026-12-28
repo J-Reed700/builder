@@ -28,6 +28,7 @@ pub struct Renderer {
     summary_bar: bool,
     heading_printed: bool,
     tool_started_at: Option<std::time::Instant>,
+    tool_batch_id: u64,
     tools: usize,
     markdown: super::markdown::Markdown,
     /// A tool row was the last thing printed, so the answer needs a gap.
@@ -78,6 +79,7 @@ impl Renderer {
             summary_bar: false,
             heading_printed: false,
             tool_started_at: None,
+            tool_batch_id: 0,
             tools: 0,
             markdown: super::markdown::Markdown::new(super::markdown::Mode::detect(
                 std::io::IsTerminal::is_terminal(&io::stdout()),

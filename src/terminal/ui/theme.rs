@@ -281,7 +281,7 @@ impl Theme {
     }
 
     pub fn muted_styled(&self, text: &str, styled: bool) -> String {
-        self.paint("2", text, styled)
+        self.paint_fg(self.palette.muted, text, styled)
     }
 
     pub fn bold_styled(&self, text: &str, styled: bool) -> String {
