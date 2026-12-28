@@ -1,26 +1,44 @@
-use super::buffer::Buffer;
+use super::buffer::{AtomKind, Buffer};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
+
+/// A contiguous run of text on one visual composer line derived directly from
+/// a [`super::buffer::Atom`], so styling never confuses literal user text with
+/// structured paste/file/image chips.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StyledSpan {
+    pub kind: AtomKind,
+    pub text: String,
+}
 
 /// Visual cursor positions for every atom boundary; pasted contents are never
 /// expanded here. Layout depends on visible draft size, not clipboard size.
 pub struct Layout {
     pub lines: Vec<String>,
+    pub styled_lines: Vec<Vec<StyledSpan>>,
+    pub line_widths: Vec<usize>,
     pub positions: Vec<(usize, usize)>,
     pub cursor: (usize, usize),
 }
+
 impl Layout {
     pub fn new(buffer: &Buffer, width: usize) -> Self {
         let width = width.max(1);
         let mut lines = vec![String::new()];
-        let mut positions = vec![];
+        let mut styled_lines: Vec<Vec<StyledSpan>> = vec![Vec::new()];
+        let mut line_widths = vec![0usize];
+        let mut positions = Vec::with_capacity(buffer.draft.atoms.len() + 1);
         let mut row = 0;
         let mut col = 0;
+
         for atom in &buffer.draft.atoms {
+            let kind = atom.kind();
             positions.push((row, col));
             for grapheme in atom.display().graphemes(true) {
                 if matches!(grapheme, "\n" | "\r\n" | "\r") {
                     lines.push(String::new());
+                    styled_lines.push(Vec::new());
+                    line_widths.push(0);
                     row += 1;
                     col = 0;
                     continue;
@@ -30,13 +48,19 @@ impl Layout {
                 let cells = clean.width();
                 if col + cells > width && col > 0 {
                     lines.push(String::new());
+                    styled_lines.push(Vec::new());
+                    line_widths.push(0);
                     row += 1;
                     col = 0;
                 }
                 lines[row].push_str(&clean);
+                push_span(&mut styled_lines[row], kind, &clean);
                 col += cells;
+                line_widths[row] = col;
                 if col >= width {
                     lines.push(String::new());
+                    styled_lines.push(Vec::new());
+                    line_widths.push(0);
                     row += 1;
                     col = 0;
                 }
@@ -46,10 +70,13 @@ impl Layout {
         let cursor = positions[buffer.draft.cursor];
         Self {
             lines,
+            styled_lines,
+            line_widths,
             positions,
             cursor,
         }
     }
+
     pub fn vertical(&self, cursor: usize, down: bool) -> usize {
         let (row, col) = self.positions[cursor];
         let target = if down { row + 1 } else { row.saturating_sub(1) };
@@ -59,6 +86,22 @@ impl Layout {
             .filter(|(_, p)| p.0 == target)
             .min_by_key(|(_, p)| p.1.abs_diff(col))
             .map_or(cursor, |(index, _)| index)
+    }
+}
+
+fn push_span(spans: &mut Vec<StyledSpan>, kind: AtomKind, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(last) = spans.last_mut()
+        && last.kind == kind
+    {
+        last.text.push_str(text);
+    } else {
+        spans.push(StyledSpan {
+            kind,
+            text: text.to_owned(),
+        });
     }
 }
 
@@ -177,5 +220,17 @@ mod tests {
         assert_eq!(wrap("ab 🦀 cd", 5), ["ab 🦀", "cd"]);
         assert_eq!(ellipsize("Cargo.toml", 7), "Cargo.…");
         assert_eq!(ellipsize("ok", 7), "ok");
+    }
+
+    #[test]
+    fn layout_preserves_atom_span_kinds_separately_from_literal_text() {
+        let mut buf = Buffer::default();
+        buf.insert("literal [paste 1 · fake] ", false).unwrap();
+        buf.insert(&"a\nb\nc\n".repeat(10), true).unwrap();
+        let layout = Layout::new(&buf, 120);
+        assert_eq!(layout.styled_lines[0].len(), 2);
+        assert_eq!(layout.styled_lines[0][0].kind, AtomKind::Text);
+        assert_eq!(layout.styled_lines[0][0].text, "literal [paste 1 · fake] ");
+        assert_eq!(layout.styled_lines[0][1].kind, AtomKind::Paste);
     }
 }

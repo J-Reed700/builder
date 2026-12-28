@@ -1,7 +1,14 @@
-//! Inline terminal composer: bracketed paste, bounded viewport, and event bursts.
+//! Inline terminal composer: Kitty keyboard protocol, bracketed paste,
+//! responsive framed viewport, persistent history, reverse history search,
+//! `$EDITOR` drafting, inline `@file` fuzzy autocomplete, upgraded `/` command
+//! palette, and live image chips.
 //! No alternate screen: normal terminal scrollback and text selection remain.
 pub mod buffer;
-mod clipboard;
+pub mod clipboard;
+pub mod commands;
+pub mod file_picker;
+pub mod fuzzy;
+pub mod history;
 pub mod layout;
 pub mod memory;
 pub mod menu;
@@ -17,15 +24,70 @@ pub mod tasks;
 
 use crate::terminal::ui::{safe, theme};
 use buffer::{Buffer, Draft};
+use commands::{MAX_VISIBLE_ROWS, Suggestion, command_suggestions, format_menu};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use file_picker::FileIndex;
+use fuzzy::fuzzy_score;
+use history::HistoryStore;
 use layout::Layout;
 use screen::Screen;
 use std::{
     collections::VecDeque,
-    io::{self, IsTerminal, Write},
+    fs::OpenOptions,
+    io::{self, IsTerminal, Read, Write},
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
 use subagents::{AgentPanel, AgentRow, PanelAction};
+
+/// Process-scoped workspace and data directory handed in by interactive mode so
+/// [`Composer::default`] automatically loads persistent history and indexes the
+/// active workspace without changing callers outside `terminal/interactive/mod.rs`.
+#[derive(Clone, Debug)]
+pub struct SessionContext {
+    pub workspace: PathBuf,
+    pub data_dir: PathBuf,
+}
+
+static SESSION_CONTEXT: OnceLock<Mutex<Option<SessionContext>>> = OnceLock::new();
+
+fn session_context_slot() -> &'static Mutex<Option<SessionContext>> {
+    SESSION_CONTEXT.get_or_init(|| Mutex::new(None))
+}
+
+/// RAII guard restoring the previous [`SessionContext`] when dropped.
+pub struct SessionContextGuard {
+    previous: Option<SessionContext>,
+}
+
+impl Drop for SessionContextGuard {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = session_context_slot().lock() {
+            *slot = self.previous.take();
+        }
+    }
+}
+
+/// Bind the workspace root and Builder data directory for interactive composers
+/// constructed within the returned guard's lifetime.
+pub fn enter_session_context(workspace: PathBuf, data_dir: PathBuf) -> SessionContextGuard {
+    let previous = session_context_slot().lock().ok().and_then(|mut slot| {
+        slot.replace(SessionContext {
+            workspace,
+            data_dir,
+        })
+    });
+    SessionContextGuard { previous }
+}
+
+fn current_session_context() -> Option<SessionContext> {
+    session_context_slot()
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone())
+}
 
 /// Whether interactive terminal widgets should fall back to plain line I/O:
 /// explicitly requested via `--plain`, running under `TERM=dumb`, or when
@@ -147,6 +209,7 @@ impl<F: FnMut() -> Option<String>> ComposerPoll for StatusOnlyPoll<F> {
 enum Outcome {
     Continue,
     Clipboard,
+    ExternalEditor,
     Submit,
     Exit,
     Interrupt,
@@ -155,7 +218,20 @@ enum Outcome {
     BackgroundForeground,
 }
 
-#[derive(Default)]
+#[derive(Clone)]
+struct ReverseSearch {
+    query: String,
+    match_offset: usize,
+    saved_draft: Draft,
+}
+
+enum ActivePopup {
+    None,
+    Commands(Vec<Suggestion>),
+    Files { start: usize, paths: Vec<String> },
+    ReverseSearch(Vec<usize>),
+}
+
 pub struct Composer {
     buffer: Buffer,
     history: VecDeque<Draft>,
@@ -166,9 +242,83 @@ pub struct Composer {
     menu_dismissed: bool,
     history_bytes: usize,
     panel: AgentPanel,
+    search: Option<ReverseSearch>,
+    file_index: FileIndex,
+    history_store: Option<HistoryStore>,
+    pending_clipboard_images: Vec<PathBuf>,
+}
+
+impl Drop for Composer {
+    fn drop(&mut self) {
+        for path in self.pending_clipboard_images.drain(..) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+impl Default for Composer {
+    fn default() -> Self {
+        if let Some(ctx) = current_session_context() {
+            Self::with_context(Some(ctx.workspace), Some(ctx.data_dir))
+        } else {
+            Self::with_context(None, None)
+        }
+    }
 }
 
 impl Composer {
+    /// Construct a composer wired to an optional workspace root (for `@file`
+    /// completion and relative image path detection) and Builder data dir (for
+    /// persistent prompt history).
+    pub fn with_context(workspace: Option<PathBuf>, data_dir: Option<PathBuf>) -> Self {
+        let file_index = workspace.map(FileIndex::new).unwrap_or_default();
+        let history_store = data_dir.map(|dir| HistoryStore::in_dir(&dir));
+        let mut composer = Self {
+            buffer: Buffer::default(),
+            history: VecDeque::new(),
+            history_index: None,
+            saved_draft: Draft::default(),
+            note: String::new(),
+            completion: 0,
+            menu_dismissed: false,
+            history_bytes: 0,
+            panel: AgentPanel::default(),
+            search: None,
+            file_index,
+            history_store,
+            pending_clipboard_images: Vec::new(),
+        };
+        composer.load_persisted_history();
+        composer
+    }
+
+    fn load_persisted_history(&mut self) {
+        let Some(store) = &self.history_store else {
+            return;
+        };
+        for text in store.load() {
+            let mut buf = Buffer::default();
+            if buf.insert(&text, text.len() > 16 * 1024).is_ok() {
+                self.push_memory_history(buf.draft);
+            }
+        }
+    }
+
+    fn push_memory_history(&mut self, draft: Draft) {
+        if let Some(last) = self.history.back()
+            && last.atoms == draft.atoms
+        {
+            return;
+        }
+        self.history_bytes += draft.bytes;
+        self.history.push_back(draft);
+        while self.history.len() > history::MAX_ENTRIES || self.history_bytes > 16 * 1024 * 1024 {
+            if let Some(old) = self.history.pop_front() {
+                self.history_bytes = self.history_bytes.saturating_sub(old.bytes);
+            }
+        }
+    }
+
     /// Restore a saved prompt without submitting it. Keep ordinary prompts
     /// editable, and fold very large transcripts using the normal paste path.
     pub fn set_draft(&mut self, text: &str) -> io::Result<()> {
@@ -180,6 +330,7 @@ impl Composer {
         self.history_index = None;
         Ok(())
     }
+
     pub fn read_plain(&mut self) -> io::Result<Input> {
         if !self.buffer.is_empty() {
             println!(
@@ -205,9 +356,11 @@ impl Composer {
         self.buffer.restore(Draft::default());
         Ok(Input::Submit(text))
     }
+
     pub fn read(&mut self, status: &str) -> io::Result<Input> {
         self.read_with_status(status, || None)
     }
+
     /// Read a draft while allowing the caller to update the status line from
     /// background work. This is used by long-running context compaction so a
     /// user can keep composing the next message instead of waiting at a
@@ -261,6 +414,9 @@ impl Composer {
                 Outcome::Clipboard => {
                     self.read_clipboard_into_draft(&mut screen, &current_status, poll)?;
                 }
+                Outcome::ExternalEditor => {
+                    screen = self.open_external_editor(screen, &current_status, poll)?;
+                }
                 Outcome::BackgroundForeground => {
                     let moved = poll.background_foreground();
                     if moved > 0 {
@@ -303,9 +459,10 @@ impl Composer {
         self.menu_dismissed = false;
         self.completion = 0;
         self.panel.focused = false;
+        self.search = None;
     }
 
-    fn interactive_hint(&self, pending_reports: bool) -> String {
+    fn interactive_hint(&mut self, pending_reports: bool) -> String {
         if self.panel.focused {
             "↑/↓ select agent · enter open transcript · x stop · esc back to prompt".to_owned()
         } else if pending_reports && !self.buffer.is_empty() {
@@ -318,7 +475,7 @@ impl Composer {
     }
 
     fn draw_frame(
-        &self,
+        &mut self,
         screen: &mut Screen,
         status: &str,
         pending_reports: bool,
@@ -326,11 +483,12 @@ impl Composer {
         let panel_width = screen.width.saturating_sub(4) as usize;
         let panel_lines = self.panel.render_lines(panel_width, 6);
         let hint = self.interactive_hint(pending_reports);
+        let menu = self.menu();
         screen.draw(
             &self.buffer,
             status,
             &hint,
-            &self.menu(),
+            &menu,
             &panel_lines,
             self.panel.focused,
         )
@@ -410,9 +568,31 @@ impl Composer {
         self.note = "Reading clipboard directly…".into();
         self.draw_frame(screen, status, poll.has_pending_completion())?;
         match clipboard::read(buffer::MAX_INPUT_BYTES - self.buffer.draft.bytes) {
-            Ok(text) if text.is_empty() => {
-                self.note = "Clipboard is empty or contains no text".into();
-            }
+            Ok(text) if text.is_empty() => match clipboard::read_image_clipboard() {
+                Ok(Some(img)) => {
+                    self.completion = 0;
+                    self.menu_dismissed = false;
+                    let temp_path = img.path;
+                    self.note =
+                        match self
+                            .buffer
+                            .insert_image(img.raw_token, img.width, img.height, true)
+                        {
+                            Ok(label) => {
+                                self.pending_clipboard_images.push(temp_path);
+                                format!("{label} pasted · enter to send · ctrl+z undo")
+                            }
+                            Err(error) => {
+                                let _ = std::fs::remove_file(temp_path);
+                                error.into()
+                            }
+                        };
+                }
+                Ok(None) => {
+                    self.note = "Clipboard is empty or contains no text".into();
+                }
+                Err(error) => self.note = error.to_string(),
+            },
             Ok(text) => {
                 self.handle_with(Event::Paste(text), screen.content_width, poll);
             }
@@ -421,27 +601,110 @@ impl Composer {
         self.draw_frame(screen, status, poll.has_pending_completion())
     }
 
+    fn open_external_editor(
+        &mut self,
+        mut screen: Screen,
+        status: &str,
+        poll: &mut dyn ComposerPoll,
+    ) -> io::Result<Screen> {
+        let original = self.buffer.content();
+        screen.clear()?;
+        drop(screen);
+        let edited = run_external_editor(&original);
+        let mut screen = Screen::enter()?;
+        match edited {
+            Ok(Some(updated)) => {
+                if let Err(err) = self.buffer.replace_all(&updated, updated.len() > 16 * 1024) {
+                    self.note = err.into();
+                } else {
+                    self.history_index = None;
+                    self.note = "Draft updated from external editor · ctrl+z undo".into();
+                }
+            }
+            Ok(None) => {
+                self.note = "Draft unchanged".into();
+            }
+            Err(err) => {
+                self.note = format!("External editor failed: {err}");
+            }
+        }
+        self.draw_frame(&mut screen, status, poll.has_pending_completion())?;
+        Ok(screen)
+    }
+
     fn finalize_submission(&mut self, mut screen: Screen) -> io::Result<String> {
         let text = self.buffer.content();
+        self.cleanup_unsubmitted_clipboard_images(&text);
+        let attached_files = self.buffer.attached_files();
+        let workspace = self.workspace_dir();
+        let expanded = file_picker::expand_attached_files(&workspace, &attached_files);
         screen.clear()?;
         let preview_width = screen.content_width;
         drop(screen);
-        self.print_submitted_preview(&text, preview_width);
+        self.print_submitted_preview(&text, &expanded, preview_width);
         self.remember();
         self.buffer.restore(Draft::default());
-        Ok(text)
+        if expanded.appendix.is_empty() {
+            Ok(text)
+        } else {
+            Ok(format!("{text}{}", expanded.appendix))
+        }
     }
 
-    fn print_submitted_preview(&self, text: &str, preview_width: usize) {
-        let label = if self.buffer.pastes() > 0 {
-            format!(
-                "{} · {} paste blocks",
+    /// Delete any clipboard temp PNGs that were removed from the draft before
+    /// submission; submitted ones are handed off to `interactive::images::load`,
+    /// which reads and deletes them.
+    fn cleanup_unsubmitted_clipboard_images(&mut self, submitted_text: &str) {
+        for path in self.pending_clipboard_images.drain(..) {
+            let needle = path.to_string_lossy();
+            if !submitted_text.contains(needle.as_ref()) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    fn print_submitted_preview(
+        &self,
+        text: &str,
+        expanded: &file_picker::ExpandedFiles,
+        preview_width: usize,
+    ) {
+        let mut meta = Vec::new();
+        if self.buffer.pastes() > 0 {
+            meta.push(format!(
+                "{} · {} paste {}",
                 buffer::size(text.len()),
-                self.buffer.pastes()
-            )
-        } else {
-            String::new()
-        };
+                self.buffer.pastes(),
+                if self.buffer.pastes() == 1 {
+                    "block"
+                } else {
+                    "blocks"
+                }
+            ));
+        }
+        if !expanded.attached.is_empty() {
+            meta.push(format!(
+                "{} {} attached",
+                expanded.attached.len(),
+                if expanded.attached.len() == 1 {
+                    "file"
+                } else {
+                    "files"
+                }
+            ));
+        }
+        if self.buffer.images() > 0 {
+            meta.push(format!(
+                "{} {}",
+                self.buffer.images(),
+                if self.buffer.images() == 1 {
+                    "image"
+                } else {
+                    "images"
+                }
+            ));
+        }
+        let label = meta.join(" · ");
         let visible = self
             .buffer
             .draft
@@ -471,18 +734,28 @@ impl Composer {
                 ))
             );
         }
+        for warning in &expanded.warnings {
+            eprintln!("    {}", theme::warning(&safe(warning)));
+        }
+    }
+
+    fn workspace_dir(&self) -> PathBuf {
+        self.file_index
+            .root()
+            .map(Path::to_path_buf)
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."))
     }
 
     fn remember(&mut self) {
         let draft = self.buffer.draft.clone();
-        self.history_bytes += draft.bytes;
-        self.history.push_back(draft);
-        while self.history.len() > 100 || self.history_bytes > 16 * 1024 * 1024 {
-            if let Some(old) = self.history.pop_front() {
-                self.history_bytes -= old.bytes;
-            }
+        let text = self.buffer.content();
+        self.push_memory_history(draft);
+        if let Some(store) = &self.history_store {
+            let _ = store.append(&text);
         }
     }
+
     fn history(&mut self, previous: bool) {
         if previous {
             let index = match self.history_index {
@@ -506,87 +779,195 @@ impl Composer {
             }
         }
     }
-    fn suggestions(&self) -> Vec<(String, &'static str)> {
-        if self.menu_dismissed || self.buffer.draft.bytes > 32 || self.buffer.pastes() > 0 {
-            return vec![];
+
+    fn reverse_search_matches(&self, query: &str) -> Vec<usize> {
+        let q = query.trim();
+        let q_lower = q.to_lowercase();
+        let mut substring = Vec::new();
+        let mut fuzzy_only = Vec::new();
+        for (idx, draft) in self.history.iter().enumerate().rev() {
+            let text = draft_text(draft);
+            if q.is_empty() || text.to_lowercase().contains(&q_lower) {
+                substring.push(idx);
+            } else if let Some(score) = fuzzy_score(q, &text) {
+                fuzzy_only.push((score, idx));
+            }
         }
-        let input = self.buffer.content();
-        if !input.starts_with('/') {
-            return vec![];
-        }
-        crate::presentation::command_table::COMMANDS
-            .iter()
-            .map(|command| (command.completion(), command.summary))
-            .filter(|(completion, _)| completion.starts_with(input.as_str()))
-            .collect()
+        fuzzy_only.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        substring.extend(fuzzy_only.into_iter().map(|(_, idx)| idx));
+        substring
     }
-    fn menu(&self) -> Vec<String> {
-        let options = self.suggestions();
-        if options.is_empty() {
-            return vec![];
+
+    fn active_popup(&mut self) -> ActivePopup {
+        if let Some(search) = &self.search {
+            return ActivePopup::ReverseSearch(self.reverse_search_matches(&search.query));
         }
-        let selected = self.completion % options.len();
-        let start = selected
-            .saturating_sub(1)
-            .min(options.len().saturating_sub(3));
-        options
-            .iter()
-            .enumerate()
-            .skip(start)
-            .take(3)
-            .map(|(index, (command, description))| {
+        if self.menu_dismissed {
+            return ActivePopup::None;
+        }
+        if let Some((start, query)) = self.buffer.active_file_query() {
+            let paths = self.file_index.search(&query, 50);
+            if !paths.is_empty() {
+                return ActivePopup::Files { start, paths };
+            }
+        }
+        if self.buffer.pastes() == 0 && self.buffer.files() == 0 && self.buffer.images() == 0 {
+            let items = command_suggestions(&self.buffer.content());
+            if !items.is_empty() {
+                return ActivePopup::Commands(items);
+            }
+        }
+        ActivePopup::None
+    }
+
+    fn menu(&mut self) -> Vec<String> {
+        match self.active_popup() {
+            ActivePopup::None => Vec::new(),
+            ActivePopup::Commands(options) => {
+                format_menu(&options, self.completion, MAX_VISIBLE_ROWS)
+            }
+            ActivePopup::Files { paths, .. } => {
+                let items: Vec<Suggestion> = paths
+                    .into_iter()
+                    .map(|path| Suggestion {
+                        label: format!("@{path}"),
+                        insert: path,
+                        description: "",
+                    })
+                    .collect();
+                format_menu(&items, self.completion, MAX_VISIBLE_ROWS)
+            }
+            ActivePopup::ReverseSearch(matches) => {
+                let Some(search) = &self.search else {
+                    return Vec::new();
+                };
+                if matches.is_empty() {
+                    return vec![format!(
+                        "  (no history matches for {:?})",
+                        safe(&search.query)
+                    )];
+                }
+                let selected = search.match_offset % matches.len();
+                let items: Vec<Suggestion> = matches
+                    .iter()
+                    .map(|&idx| {
+                        let single = single_line_preview(&draft_text(&self.history[idx]));
+                        Suggestion {
+                            insert: String::new(),
+                            label: single,
+                            description: "",
+                        }
+                    })
+                    .collect();
+                format_menu(&items, selected, MAX_VISIBLE_ROWS)
+            }
+        }
+    }
+
+    fn hint(&mut self) -> String {
+        if let Some(search) = &self.search {
+            let matches = self.reverse_search_matches(&search.query);
+            let status = if matches.is_empty() {
+                "0 matches".to_owned()
+            } else {
                 format!(
-                    "{} {command:<10} {description}",
-                    if index == selected { "›" } else { " " }
+                    "{}/{}",
+                    (search.match_offset % matches.len()) + 1,
+                    matches.len()
                 )
-            })
-            .collect()
-    }
-    fn hint(&self) -> String {
+            };
+            return format!(
+                "search \"{}\" ({status})  ·  ctrl+r older  ·  enter accept  ·  esc cancel",
+                safe(&search.query)
+            );
+        }
         if !self.note.is_empty() {
             return self.note.clone();
         }
-        let suggestions = self.suggestions();
-        if !suggestions.is_empty() {
-            let selected = self.completion % suggestions.len();
-            let command = &suggestions[selected].0;
-            let action = if self.buffer.content() == *command {
-                "run"
-            } else {
-                "choose"
-            };
-            return format!(
-                "{command}  ·  ↑↓ {}/{}  ·  enter {action}  ·  tab complete  ·  esc close",
-                selected + 1,
-                suggestions.len()
-            );
-        }
-        if let Some(index) = self.history_index {
-            return format!(
-                "History {}/{}  ·  ↓ newer / restore draft  ·  enter send",
-                index + 1,
-                self.history.len()
-            );
-        }
-        if self.buffer.is_empty() {
-            "/ commands  ·  ↑ history".into()
-        } else {
-            "enter send  ·  alt+enter newline".into()
+        match self.active_popup() {
+            ActivePopup::Commands(suggestions) => {
+                let selected = self.completion % suggestions.len();
+                let command = &suggestions[selected].insert;
+                let action = if self.buffer.content() == *command {
+                    "run"
+                } else {
+                    "choose"
+                };
+                format!(
+                    "{}  ·  ↑↓ {}/{}  ·  enter {action}  ·  tab complete  ·  esc close",
+                    suggestions[selected].label,
+                    selected + 1,
+                    suggestions.len()
+                )
+            }
+            ActivePopup::Files { paths, .. } => {
+                let selected = self.completion % paths.len();
+                format!(
+                    "@{}  ·  ↑↓ {}/{}  ·  enter/tab attach  ·  esc close",
+                    paths[selected],
+                    selected + 1,
+                    paths.len()
+                )
+            }
+            ActivePopup::ReverseSearch(_) => String::new(),
+            ActivePopup::None => {
+                if let Some(index) = self.history_index {
+                    return format!(
+                        "History {}/{}  ·  ↓ newer / restore draft  ·  enter send",
+                        index + 1,
+                        self.history.len()
+                    );
+                }
+                if self.buffer.is_empty() {
+                    "/ commands  ·  @ files  ·  ↑ history  ·  ctrl+r search".into()
+                } else {
+                    "enter send  ·  shift+enter newline  ·  ctrl+g editor".into()
+                }
+            }
         }
     }
-    fn complete(&mut self) {
-        let options = self.suggestions();
-        if !options.is_empty() {
-            let command = options[self.completion % options.len()].0.clone();
-            self.buffer.clear();
-            self.insert(&command);
-            self.completion = 0;
+
+    fn complete(&mut self) -> bool {
+        match self.active_popup() {
+            ActivePopup::Commands(options) => {
+                let command = options[self.completion % options.len()].insert.clone();
+                self.buffer.clear();
+                self.insert(&command);
+                self.completion = 0;
+                true
+            }
+            ActivePopup::Files { start, paths } => {
+                let path = paths[self.completion % paths.len()].clone();
+                self.completion = 0;
+                self.menu_dismissed = false;
+                let cwd = self.workspace_dir();
+                if let Some(img) = clipboard::validate_workspace_image(&cwd, &path) {
+                    match self.buffer.insert_image_replacing(
+                        start,
+                        img.raw_token,
+                        img.width,
+                        img.height,
+                        true,
+                    ) {
+                        Ok(label) => {
+                            self.note = format!("{label} attached · enter to send · ctrl+z undo");
+                        }
+                        Err(error) => self.note = error.into(),
+                    }
+                } else if let Err(error) = self.buffer.insert_file_replacing(start, path) {
+                    self.note = error.into();
+                }
+                true
+            }
+            ActivePopup::ReverseSearch(_) | ActivePopup::None => false,
         }
     }
+
     #[cfg(test)]
     fn handle(&mut self, event: Event, width: usize) -> Outcome {
         self.handle_with(event, width, &mut NoopPoll)
     }
+
     fn handle_with(&mut self, event: Event, width: usize, poll: &mut dyn ComposerPoll) -> Outcome {
         match event {
             Event::Paste(text) => {
@@ -601,8 +982,34 @@ impl Composer {
     }
 
     fn handle_paste(&mut self, text: &str) {
+        if let Some(search) = &mut self.search {
+            let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+            search.query.push_str(&clean);
+            search.match_offset = 0;
+            self.preview_reverse_search();
+            return;
+        }
         self.completion = 0;
         self.menu_dismissed = false;
+        let cwd = self.workspace_dir();
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        if let Some(images) = clipboard::detect_pasted_images(text, &cwd, home.as_deref()) {
+            let mut labels = Vec::with_capacity(images.len());
+            for image in images {
+                match self
+                    .buffer
+                    .insert_image(image.raw_token, image.width, image.height, true)
+                {
+                    Ok(label) => labels.push(label),
+                    Err(error) => {
+                        self.note = error.into();
+                        return;
+                    }
+                }
+            }
+            self.note = format!("{} pasted · enter to send · ctrl+z undo", labels.join(" "));
+            return;
+        }
         self.note = match self.buffer.insert(text, true) {
             Ok(()) => format!(
                 "{} pasted · full text retained · enter to send · ctrl+z undo",
@@ -624,17 +1031,37 @@ impl Composer {
         if self.panel.focused {
             return self.handle_panel_key(key, ctrl);
         }
+        if self.search.is_some() {
+            return self.handle_reverse_search_key(key, ctrl);
+        }
         match key.code {
             KeyCode::Enter => return self.handle_enter(key.modifiers, alt),
             KeyCode::Char(c) if ctrl => return self.handle_ctrl_key(c, poll),
+            KeyCode::Char('b' | 'B') if alt => self.buffer.word_left(),
+            KeyCode::Char('f' | 'F') if alt => self.buffer.word_right(),
+            KeyCode::Char('d' | 'D') if alt => self.buffer.delete_word_forward(),
             KeyCode::Char(c) if !alt => self.insert(&c.to_string()),
+            KeyCode::Left if alt || ctrl => self.buffer.word_left(),
+            KeyCode::Right if alt || ctrl => self.buffer.word_right(),
             KeyCode::Left => self.buffer.left(),
             KeyCode::Right => self.buffer.right(),
             KeyCode::Home => self.buffer.home(),
             KeyCode::End => self.buffer.end(),
-            KeyCode::Backspace => self.buffer.backspace(),
-            KeyCode::Delete => self.buffer.delete(),
-            KeyCode::Up | KeyCode::Down if !self.suggestions().is_empty() => {
+            KeyCode::Backspace if alt => {
+                self.completion = 0;
+                self.menu_dismissed = false;
+                self.buffer.delete_word();
+            }
+            KeyCode::Backspace => {
+                self.completion = 0;
+                self.menu_dismissed = false;
+                self.buffer.backspace();
+            }
+            KeyCode::Delete => {
+                self.completion = 0;
+                self.buffer.delete();
+            }
+            KeyCode::Up | KeyCode::Down if self.has_completion_popup() => {
                 self.step_completion(key.code == KeyCode::Down);
             }
             KeyCode::Down if alt && self.panel.is_visible() => {
@@ -643,15 +1070,112 @@ impl Composer {
             KeyCode::Up | KeyCode::Down => {
                 self.handle_vertical_navigation(key.code == KeyCode::Down, width);
             }
-            KeyCode::Tab => self.complete(),
+            KeyCode::Tab => {
+                self.complete();
+            }
             KeyCode::BackTab => self.step_completion(true),
             KeyCode::Esc => {
                 self.menu_dismissed = true;
-                self.note = "ctrl+u clear · ctrl+z undo · ctrl+p / ctrl+n history".into();
+                self.note = "ctrl+u clear · ctrl+z undo · ctrl+r search · ctrl+g editor".into();
             }
             _ => {}
         }
         Outcome::Continue
+    }
+
+    fn handle_reverse_search_key(&mut self, key: KeyEvent, ctrl: bool) -> Outcome {
+        match key.code {
+            KeyCode::Esc => self.cancel_reverse_search(),
+            KeyCode::Char('c' | 'g') if ctrl => self.cancel_reverse_search(),
+            KeyCode::Char('r') if ctrl => self.step_reverse_search(true),
+            KeyCode::Char('s') if ctrl => self.step_reverse_search(false),
+            KeyCode::Up => self.step_reverse_search(true),
+            KeyCode::Down => self.step_reverse_search(false),
+            KeyCode::Enter | KeyCode::Tab => self.accept_reverse_search(),
+            KeyCode::Backspace => {
+                if let Some(search) = &mut self.search {
+                    search.query.pop();
+                    search.match_offset = 0;
+                }
+                self.preview_reverse_search();
+            }
+            KeyCode::Char('u') if ctrl => {
+                if let Some(search) = &mut self.search {
+                    search.query.clear();
+                    search.match_offset = 0;
+                }
+                self.preview_reverse_search();
+            }
+            KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+                if let Some(search) = &mut self.search {
+                    search.query.push(c);
+                    search.match_offset = 0;
+                }
+                self.preview_reverse_search();
+            }
+            _ => {}
+        }
+        Outcome::Continue
+    }
+
+    fn start_reverse_search(&mut self) {
+        if self.history.is_empty() {
+            self.note = "No prompt history yet".into();
+            return;
+        }
+        let saved = self.buffer.draft.clone();
+        self.search = Some(ReverseSearch {
+            query: String::new(),
+            match_offset: 0,
+            saved_draft: saved,
+        });
+        self.preview_reverse_search();
+    }
+
+    fn step_reverse_search(&mut self, older: bool) {
+        let Some(query) = self.search.as_ref().map(|s| s.query.clone()) else {
+            return;
+        };
+        let count = self.reverse_search_matches(&query).len();
+        if count == 0 {
+            return;
+        }
+        if let Some(search) = &mut self.search {
+            search.match_offset = if older {
+                (search.match_offset + 1) % count
+            } else {
+                (search.match_offset + count - 1) % count
+            };
+        }
+        self.preview_reverse_search();
+    }
+
+    fn preview_reverse_search(&mut self) {
+        let Some((query, offset, saved)) = self
+            .search
+            .as_ref()
+            .map(|s| (s.query.clone(), s.match_offset, s.saved_draft.clone()))
+        else {
+            return;
+        };
+        let matches = self.reverse_search_matches(&query);
+        if let Some(&idx) = matches.get(offset % matches.len().max(1)) {
+            self.buffer.restore(self.history[idx].clone());
+        } else {
+            self.buffer.restore(saved);
+        }
+    }
+
+    fn accept_reverse_search(&mut self) {
+        self.preview_reverse_search();
+        self.search = None;
+        self.history_index = None;
+    }
+
+    fn cancel_reverse_search(&mut self) {
+        if let Some(search) = self.search.take() {
+            self.buffer.restore(search.saved_draft);
+        }
     }
 
     fn handle_panel_key(&mut self, key: KeyEvent, ctrl: bool) -> Outcome {
@@ -671,21 +1195,30 @@ impl Composer {
             self.insert("\n");
             return Outcome::Continue;
         }
-        let options = self.suggestions();
-        if !options.is_empty()
-            && self.buffer.content() != options[self.completion % options.len()].0
-        {
-            self.complete();
-            Outcome::Continue
-        } else {
-            Outcome::Submit
+        match self.active_popup() {
+            ActivePopup::Files { .. } => {
+                self.complete();
+                Outcome::Continue
+            }
+            ActivePopup::Commands(options) => {
+                if self.buffer.content() != options[self.completion % options.len()].insert {
+                    self.complete();
+                    Outcome::Continue
+                } else {
+                    Outcome::Submit
+                }
+            }
+            ActivePopup::ReverseSearch(_) | ActivePopup::None => Outcome::Submit,
         }
     }
 
     fn handle_ctrl_key(&mut self, key: char, poll: &mut dyn ComposerPoll) -> Outcome {
         match key {
             'b' => return Outcome::BackgroundForeground,
+            'g' => return Outcome::ExternalEditor,
             'j' => self.insert("\n"),
+            'k' => self.buffer.kill_to_eol(),
+            'r' => self.start_reverse_search(),
             'v' => return Outcome::Clipboard,
             'c' => {
                 if poll.cancel_background() {
@@ -712,8 +1245,19 @@ impl Composer {
         Outcome::Continue
     }
 
+    fn has_completion_popup(&mut self) -> bool {
+        matches!(
+            self.active_popup(),
+            ActivePopup::Commands(_) | ActivePopup::Files { .. }
+        )
+    }
+
     fn step_completion(&mut self, forward: bool) {
-        let count = self.suggestions().len();
+        let count = match self.active_popup() {
+            ActivePopup::Commands(items) => items.len(),
+            ActivePopup::Files { paths, .. } => paths.len(),
+            ActivePopup::ReverseSearch(_) | ActivePopup::None => 0,
+        };
         if count == 0 {
             return;
         }
@@ -745,6 +1289,95 @@ impl Composer {
         if let Err(error) = self.buffer.insert(text, false) {
             self.note = error.into();
         }
+    }
+}
+
+fn draft_text(draft: &Draft) -> String {
+    let mut out = String::with_capacity(draft.bytes);
+    for atom in &draft.atoms {
+        out.push_str(atom.content());
+    }
+    out
+}
+
+fn single_line_preview(text: &str) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    layout::ellipsize(&safe(&collapsed), 72)
+}
+
+struct TempDraftFile {
+    path: PathBuf,
+}
+
+impl Drop for TempDraftFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn resolve_editor_command() -> Vec<String> {
+    let raw = std::env::var("VISUAL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            std::env::var("EDITOR")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .unwrap_or_else(|| {
+            if cfg!(windows) {
+                "notepad".to_owned()
+            } else {
+                "vi".to_owned()
+            }
+        });
+    shell_words::split(&raw).unwrap_or_else(|_| vec![raw])
+}
+
+fn run_external_editor(initial: &str) -> io::Result<Option<String>> {
+    let parts = resolve_editor_command();
+    let Some((program, args)) = parts.split_first() else {
+        return Err(io::Error::other("No external editor configured"));
+    };
+    let path = std::env::temp_dir().join(format!("builder-draft-{}.md", uuid::Uuid::new_v4()));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    {
+        let mut file = options.open(&path)?;
+        file.write_all(initial.as_bytes())?;
+        file.flush()?;
+    }
+    let _guard = TempDraftFile { path: path.clone() };
+
+    let status = Command::new(program).args(args).arg(&path).status()?;
+    if !status.success() {
+        return Err(io::Error::other(format!(
+            "editor exited with status {status}"
+        )));
+    }
+    let mut edited = String::new();
+    std::fs::File::open(&path)?
+        .take(buffer::MAX_INPUT_BYTES as u64 + 1)
+        .read_to_string(&mut edited)?;
+    if edited.len() > buffer::MAX_INPUT_BYTES {
+        return Err(io::Error::other("Edited draft exceeds the 4 MiB limit"));
+    }
+    // Strip a single trailing newline editors append when the original lacked one.
+    if !initial.ends_with('\n') && edited.ends_with('\n') {
+        edited.pop();
+        if edited.ends_with('\r') {
+            edited.pop();
+        }
+    }
+    if edited == initial {
+        Ok(None)
+    } else {
+        Ok(Some(edited))
     }
 }
 
@@ -791,7 +1424,7 @@ mod tests {
     fn command_menu_browses_completes_then_submits() {
         let mut editor = Composer::default();
         editor.insert("/");
-        assert_eq!(editor.menu().len(), 3);
+        assert_eq!(editor.menu().len(), MAX_VISIBLE_ROWS);
         editor.handle(key(KeyCode::Down, KeyModifiers::NONE), 80);
         assert!(
             editor
@@ -811,7 +1444,7 @@ mod tests {
     }
 
     #[test]
-    fn command_menu_wraps_and_escape_preserves_draft() {
+    fn command_menu_wraps_fuzzy_matches_and_completes_subcommands() {
         let mut editor = Composer::default();
         editor.insert("/");
         editor.handle(key(KeyCode::Up, KeyModifiers::NONE), 80);
@@ -819,8 +1452,20 @@ mod tests {
         editor.handle(key(KeyCode::Esc, KeyModifiers::NONE), 80);
         assert!(editor.menu().is_empty());
         assert_eq!(editor.buffer.content(), "/");
-        editor.insert("sta");
+        editor.insert("STA");
         assert!(editor.menu()[0].starts_with("› /status"));
+
+        // Subcommand completion for /plan
+        editor.buffer.clear();
+        editor.insert("/plan ex");
+        assert!(
+            editor
+                .menu()
+                .iter()
+                .any(|line| line.contains("/plan execute"))
+        );
+        editor.handle(key(KeyCode::Tab, KeyModifiers::NONE), 80);
+        assert_eq!(editor.buffer.content(), "/plan execute");
     }
 
     #[test]
@@ -892,6 +1537,147 @@ mod tests {
         assert_eq!(editor.buffer.content(), "previous task");
         editor.history(false);
         assert_eq!(editor.buffer.content(), "unsent draft");
+    }
+
+    #[test]
+    fn persistent_history_and_reverse_search_work_across_instances() {
+        let data = tempfile::tempdir().unwrap();
+        {
+            let mut first = Composer::with_context(None, Some(data.path().to_path_buf()));
+            first.insert("refactor parser module");
+            first.remember();
+            first.buffer.restore(Draft::default());
+            first.insert("fix terminal composer wrap");
+            first.remember();
+        }
+        let mut second = Composer::with_context(None, Some(data.path().to_path_buf()));
+        second.insert("current draft");
+        second.handle(key(KeyCode::Char('r'), KeyModifiers::CONTROL), 80);
+        for c in "parser".chars() {
+            second.handle(key(KeyCode::Char(c), KeyModifiers::NONE), 80);
+        }
+        assert_eq!(second.buffer.content(), "refactor parser module");
+        second.handle(key(KeyCode::Enter, KeyModifiers::NONE), 80);
+        assert!(second.search.is_none());
+        assert_eq!(second.buffer.content(), "refactor parser module");
+
+        // Esc cancels reverse search and restores unsent draft.
+        second.set_draft("keep draft").unwrap();
+        second.handle(key(KeyCode::Char('r'), KeyModifiers::CONTROL), 80);
+        second.handle(key(KeyCode::Char('w'), KeyModifiers::NONE), 80);
+        second.handle(key(KeyCode::Esc, KeyModifiers::NONE), 80);
+        assert_eq!(second.buffer.content(), "keep draft");
+    }
+
+    #[test]
+    fn readline_bindings_and_shift_enter_and_external_editor_work() {
+        let mut editor = Composer::default();
+        editor.insert("alpha beta gamma");
+        editor.handle(key(KeyCode::Left, KeyModifiers::ALT), 80);
+        editor.handle(key(KeyCode::Char('k'), KeyModifiers::CONTROL), 80);
+        assert_eq!(editor.buffer.content(), "alpha beta ");
+
+        editor.handle(key(KeyCode::Backspace, KeyModifiers::ALT), 80);
+        assert_eq!(editor.buffer.content(), "alpha ");
+
+        editor.handle(key(KeyCode::Enter, KeyModifiers::SHIFT), 80);
+        editor.insert("line two");
+        assert_eq!(editor.buffer.content(), "alpha \nline two");
+
+        editor.handle(key(KeyCode::Char('b'), KeyModifiers::ALT), 80);
+        editor.handle(key(KeyCode::Char('f'), KeyModifiers::ALT), 80);
+        assert_eq!(editor.buffer.draft.cursor, editor.buffer.draft.atoms.len());
+
+        assert!(matches!(
+            editor.handle(key(KeyCode::Char('g'), KeyModifiers::CONTROL), 80),
+            Outcome::ExternalEditor
+        ));
+    }
+
+    #[test]
+    fn inline_at_file_picker_inserts_file_chip_and_expands_content() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join("src")).unwrap();
+        std::fs::write(ws.path().join("src/widget.rs"), "pub fn draw() {}\n").unwrap();
+
+        let mut editor = Composer::with_context(Some(ws.path().to_path_buf()), None);
+        editor.insert("inspect @wid");
+        assert!(
+            editor
+                .menu()
+                .iter()
+                .any(|line| line.contains("@src/widget.rs"))
+        );
+        assert!(matches!(
+            editor.handle(key(KeyCode::Enter, KeyModifiers::NONE), 80),
+            Outcome::Continue
+        ));
+        assert_eq!(editor.buffer.content(), "inspect @src/widget.rs ");
+        assert_eq!(editor.buffer.files(), 1);
+
+        let expanded =
+            file_picker::expand_attached_files(ws.path(), &editor.buffer.attached_files());
+        assert_eq!(expanded.attached, vec!["src/widget.rs"]);
+        assert!(expanded.appendix.contains("pub fn draw() {}"));
+    }
+
+    #[test]
+    fn inline_at_file_picker_converts_image_files_into_live_image_chips() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join("assets")).unwrap();
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend(320u32.to_be_bytes());
+        png.extend(240u32.to_be_bytes());
+        png.extend([8, 6, 0, 0, 0]);
+        std::fs::write(ws.path().join("assets/my logo.png"), &png).unwrap();
+
+        let mut editor = Composer::with_context(Some(ws.path().to_path_buf()), None);
+        editor.insert("check @logo");
+        assert!(
+            editor
+                .menu()
+                .iter()
+                .any(|line| line.contains("@assets/my logo.png"))
+        );
+        editor.handle(key(KeyCode::Tab, KeyModifiers::NONE), 80);
+        assert_eq!(editor.buffer.images(), 1);
+        assert_eq!(editor.buffer.files(), 0);
+        // Emits plain quoted path (no leading `@`) so `interactive::images::extract` attaches it.
+        assert_eq!(editor.buffer.content(), "check \"assets/my logo.png\" ");
+        let display: String = editor
+            .buffer
+            .draft
+            .atoms
+            .iter()
+            .map(|a| a.display())
+            .collect();
+        assert!(display.contains("[image 1 · 320×240]"), "{display}");
+    }
+
+    #[test]
+    fn unsubmitted_clipboard_temp_images_are_cleaned_up_on_submit_and_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = dir.path().join("builder-clipboard-kept.png");
+        let discarded = dir.path().join("builder-clipboard-discarded.png");
+        let on_drop = dir.path().join("builder-clipboard-drop.png");
+        std::fs::write(&kept, b"png").unwrap();
+        std::fs::write(&discarded, b"png").unwrap();
+        std::fs::write(&on_drop, b"png").unwrap();
+
+        {
+            let mut editor = Composer::default();
+            editor.pending_clipboard_images.push(kept.clone());
+            editor.pending_clipboard_images.push(discarded.clone());
+            editor.cleanup_unsubmitted_clipboard_images(&format!("look at {}", kept.display()));
+            assert!(kept.exists(), "submitted temp file stays for images::load");
+            assert!(!discarded.exists(), "discarded temp file was removed");
+
+            editor.pending_clipboard_images.push(on_drop.clone());
+        }
+        assert!(
+            !on_drop.exists(),
+            "temp file left in dropped composer was removed"
+        );
     }
 
     #[test]
