@@ -119,9 +119,16 @@ $('drawer-file-attach').onclick = () => {
 };
 onInspectorTab('files', () => loadDrawerFiles(drawerDir));
 
-export function resetFiles() {
-  browseVersion++; fileVersion++; drawerVersion++; drawerDir = ''; viewedFile = null;
+export function resetDrawerFiles() {
+  drawerVersion++; drawerDir = ''; viewedFile = null;
+  $('drawer-file-path').textContent = 'workspace root';
+  $('drawer-file-up').disabled = true;
   $('drawer-file-list').replaceChildren();
   $('drawer-file-viewer').hidden = true;
   $('drawer-file-list').hidden = false;
+}
+
+export function resetFiles() {
+  browseVersion++; fileVersion++;
+  resetDrawerFiles();
 }

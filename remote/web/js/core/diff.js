@@ -39,9 +39,25 @@ export function buildLineDiff(path, oldText, newText) {
   return [...head, ...ops.map(([sig, text]) => sig + text)].join('\n');
 }
 
+function diffEdits(defaultPath, edits) {
+  const chunks = edits
+    .map(e => {
+      const oldText = e.old ?? e.old_text ?? e.old_string;
+      const newText = e.new ?? e.new_text ?? e.new_string;
+      return typeof oldText === 'string' && typeof newText === 'string'
+        ? buildLineDiff(e.path || defaultPath || 'file', oldText, newText)
+        : null;
+    })
+    .filter(Boolean);
+  if (!chunks.length) return null;
+  const diff = chunks.join('\n');
+  return { path: defaultPath || 'file', diff, ...countDiffStats(diff) };
+}
+
 export function diffFromToolCall(name, args) {
   const path = args.path || args.file_path || '';
   if (name === 'apply_patch') {
+    if (Array.isArray(args.edits) && args.edits.length) return diffEdits(path || 'patch', args.edits);
     const patch = String(args.patch || args.diff || '');
     return patch ? { path: path || 'patch', diff: patch, ...countDiffStats(patch) } : null;
   }
@@ -51,21 +67,15 @@ export function diffFromToolCall(name, args) {
     return { path: path || 'file', diff, added: lines.length, removed: 0 };
   }
   if (name === 'edit_file') {
-    const oldText = args.old_text ?? args.old_string ?? args.search;
-    const newText = args.new_text ?? args.new_string ?? args.replace;
+    const oldText = args.old ?? args.old_text ?? args.old_string ?? args.search;
+    const newText = args.new ?? args.new_text ?? args.new_string ?? args.replace;
     if (typeof oldText === 'string' && typeof newText === 'string') {
       const diff = buildLineDiff(path || 'file', oldText, newText);
       return { path: path || 'file', diff, ...countDiffStats(diff) };
     }
   }
   if (name === 'multi_edit' && Array.isArray(args.edits) && args.edits.length) {
-    const chunks = args.edits
-      .filter(e => typeof (e.old_text ?? e.old_string) === 'string' && typeof (e.new_text ?? e.new_string) === 'string')
-      .map(e => buildLineDiff(path || 'file', e.old_text ?? e.old_string, e.new_text ?? e.new_string));
-    if (chunks.length) {
-      const diff = chunks.join('\n');
-      return { path: path || 'file', diff, ...countDiffStats(diff) };
-    }
+    return diffEdits(path, args.edits);
   }
   return null;
 }

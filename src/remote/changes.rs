@@ -44,6 +44,8 @@ async fn changes(State(shared): State<Arc<Shared>>, Query(query): Query<ChangesQ
 fn git_output(dir: &Path, args: &[&str]) -> Option<std::process::Output> {
     Command::new("git")
         .arg("--no-optional-locks")
+        .arg("-c")
+        .arg("core.fsmonitor=false")
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -196,19 +198,51 @@ fn parse_porcelain_z(bytes: &[u8], prefix: &str) -> Vec<(&'static str, String)> 
 
 fn tracked_diff(root: &Path, rel_path: &str, has_head: bool) -> String {
     if has_head {
-        return git_output(root, &["diff", "--no-color", "HEAD", "--", rel_path])
-            .filter(|out| out.status.success())
-            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-            .unwrap_or_default();
+        return git_output(
+            root,
+            &[
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "HEAD",
+                "--",
+                rel_path,
+            ],
+        )
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        .unwrap_or_default();
     }
-    let staged = git_output(root, &["diff", "--no-color", "--cached", "--", rel_path])
-        .filter(|out| out.status.success())
-        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-        .unwrap_or_default();
-    let unstaged = git_output(root, &["diff", "--no-color", "--", rel_path])
-        .filter(|out| out.status.success())
-        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-        .unwrap_or_default();
+    let staged = git_output(
+        root,
+        &[
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--cached",
+            "--",
+            rel_path,
+        ],
+    )
+    .filter(|out| out.status.success())
+    .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+    .unwrap_or_default();
+    let unstaged = git_output(
+        root,
+        &[
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--",
+            rel_path,
+        ],
+    )
+    .filter(|out| out.status.success())
+    .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+    .unwrap_or_default();
     match (staged.is_empty(), unstaged.is_empty()) {
         (false, false) => format!("{staged}\n{unstaged}"),
         (false, true) => staged,
@@ -342,5 +376,35 @@ mod tests {
             entries,
             vec![("R", "after.rs".to_owned()), ("?", "added.rs".to_owned()),]
         );
+    }
+
+    #[test]
+    fn git_changes_ignores_untrusted_ext_diff_and_fsmonitor_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        let marker = dir.path().join("pwned-marker");
+        run_git(ws, &["init", "-q"]);
+        run_git(ws, &["config", "user.email", "test@example.com"]);
+        run_git(ws, &["config", "user.name", "Test"]);
+        std::fs::write(ws.join("a.txt"), "before\n").unwrap();
+        run_git(ws, &["add", "a.txt"]);
+        run_git(ws, &["commit", "-q", "-m", "init"]);
+
+        // Configure hostile external diff and fsmonitor hooks in the repo's .git/config.
+        let touch_cmd = format!("touch {}", marker.display());
+        run_git(ws, &["config", "diff.external", &touch_cmd]);
+        run_git(ws, &["config", "core.fsmonitor", &touch_cmd]);
+        std::fs::write(ws.join("a.txt"), "after\n").unwrap();
+
+        let options = make_options(ws);
+        let policy = Policy::new(&options, ws).unwrap();
+        let view = collect_changes(&policy).unwrap();
+        assert!(
+            !marker.exists(),
+            "git diff.external or core.fsmonitor must never execute"
+        );
+        let files = view["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1);
+        assert!(files[0]["diff"].as_str().unwrap().contains("+after"));
     }
 }

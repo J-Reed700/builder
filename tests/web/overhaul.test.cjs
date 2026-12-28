@@ -108,10 +108,10 @@ describe('syntax highlighting, unified diffs, paired tool steps, and incremental
       '```sh\n# sh\nif [ "$HOME" ]; then echo 1; fi\n```',
       '```json\n{"key": "val", "n": 3, "ok": true}\n```',
       '```toml\n# toml\n[pkg]\nname = "a"\nok = true\n```',
-      '```yaml\n# yml\nkey: "val"\nnum: 5\n```',
+      '```yaml\n# yml\nkey: "val"\nenabled: True\nnum: 5\n```',
       '```html\n<!-- c --><div id="x">hi</div>\n```',
       '```css\n/* c */.a { --v: #fff; color: 12px; }\n```',
-      '```sql\n-- q\nSELECT * FROM users WHERE id = 1\n```',
+      '```sql\n-- q\nselect id from users where id = 1\n```',
       '```diff\ndiff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1,2 +1,2 @@\n-old\n+new\n ctx\n```',
     ].join('\n\n');
 
@@ -122,14 +122,15 @@ describe('syntax highlighting, unified diffs, paired tool steps, and incremental
       entry(2, 'assistant', langs, true, {
         reasoning: 'One',
         tool_calls: [
-          { id: 'c1', function: { name: 'edit_file', arguments: JSON.stringify({ path: 'src/a.rs', old_text: 'a\nb', new_text: 'a\ninserted\nb\nd' }) } },
-          { id: 'c2', function: { name: 'multi_edit', arguments: JSON.stringify({ path: 'src/b.rs', edits: [{ old_string: 'x', new_string: 'y' }] }) } },
-          { id: 'c3', function: { name: 'write_file', arguments: JSON.stringify({ path: 'src/new.rs', content: 'line1\nline2' }) } },
+          { id: 'c1', function: { name: 'edit_file', arguments: JSON.stringify({ path: 'src/a.rs', old: 'a\nb', new: 'a\ninserted\nb\nd' }) } },
+          { id: 'c2', function: { name: 'multi_edit', arguments: JSON.stringify({ path: 'src/b.rs', edits: [{ old: 'x', new: 'y' }, { bad: true }] }) } },
+          { id: 'c3', function: { name: 'write_file', arguments: JSON.stringify({ path: 'src/new.rs', content: 'line1\nline2\n' }) } },
           { id: 'c4', function: { name: 'apply_patch', arguments: JSON.stringify({ patch: '--- a/p.rs\n+++ b/p.rs\n@@ -1 +1 @@\n-old\n+new' }) } },
+          { id: 'c4b', function: { name: 'apply_patch', arguments: JSON.stringify({ path: 'src/p2.rs', edits: [{ old: 'before', new: 'after' }] }) } },
           { id: 'c5', function: { name: 'edit_file', arguments: JSON.stringify({ path: 'big.txt', old_text: bigOld, new_text: bigNew }) } },
           { id: 'c6', function: { name: 'shell', arguments: JSON.stringify({ command: 'cargo test' }) } },
           { id: 'c7', function: { name: 'read_file', arguments: JSON.stringify({ path: 'empty.rs' }) } },
-          { id: 'c8', function: { name: 'apply_patch', arguments: JSON.stringify({}) } },
+          { id: 'c8', function: { name: 'apply_patch', arguments: JSON.stringify({ edits: [{ invalid: 1 }] }) } },
         ],
       }),
       entry(3, 'tool', 'Edited src/a.rs', true, { tool_call_id: 'c1' }),
@@ -145,7 +146,11 @@ describe('syntax highlighting, unified diffs, paired tool steps, and incremental
     // Paired tool entries (3, 4, 5) are folded into assistant step cards rather than standalone articles.
     expect([...msgs.querySelectorAll('article')].map(a => a.dataset.seq)).toEqual(['1', '2', '6', '7']);
     expect(msgs.querySelectorAll('.tok-kw').length).toBeGreaterThan(5);
-    expect(msgs.querySelectorAll('.diff-view').length).toBeGreaterThanOrEqual(5);
+    const sqlKeywords = [...msgs.querySelectorAll('.tok-kw')].map(n => n.textContent);
+    expect(sqlKeywords).toContain('select');
+    expect(sqlKeywords).toContain('from');
+    expect(sqlKeywords).toContain('True');
+    expect(msgs.querySelectorAll('.diff-view').length).toBeGreaterThanOrEqual(6);
     expect(msgs.querySelector('.step-status.ok')).not.toBeNull();
     expect(msgs.querySelector('.step-status.err')).not.toBeNull();
     expect(msgs.querySelector('.step-status.pending')).not.toBeNull();
@@ -371,6 +376,30 @@ describe('tabbed developer drawer: Context Meter, Files viewer, Changes git diff
     expect(app.get('subagents-list').textContent).toContain('No subagents running');
     const { setInspectorTab } = await import('../../remote/web/js/core/inspector.js');
     setInspectorTab('unknown-tab');
+  });
+
+  test('switching chats resets open Files/Changes drawer state and reloads for the new chat folder', async () => {
+    app = await boot({ chats: [chat('one', 'Pkg chat', { folder: 'pkg' }), chat('two', 'Lib chat', { folder: 'lib' })] });
+    await app.login();
+    await app.open('one');
+    route('/api/files', { path: '', entries: [{ name: 'pkg.rs', kind: 'file', size: 42 }], truncated: false });
+    route('/api/file', { path: 'pkg.rs', content: 'fn pkg() {}\n', truncated: false });
+    await app.click('inspector-toggle');
+    await app.click('tab-files');
+    app.get('drawer-file-list').querySelector('button').click(); await app.flush();
+    expect(app.get('drawer-file-viewer').hidden).toBe(false);
+
+    // Switch to chat two (in folder `lib`) while Files tab is open: viewer resets and /api/files reloads for `lib`.
+    route('/api/files', { path: '', entries: [{ name: 'lib.rs', kind: 'file', size: 64 }], truncated: false });
+    await app.open('two');
+    expect(app.get('drawer-file-viewer').hidden).toBe(true);
+    expect(app.get('drawer-file-list').textContent).toContain('lib.rs');
+    expect(app.calls.findLast(c => c.path === '/api/files').query.get('workspace')).toBe('lib');
+
+    // Switch back to chat one while Changes tab is open: reloads /api/changes for `pkg`.
+    await app.click('tab-changes');
+    await app.open('one');
+    expect(app.calls.findLast(c => c.path === '/api/changes').query.get('workspace')).toBe('pkg');
   });
 });
 

@@ -4,7 +4,9 @@ import { autoGrowPrompt, controls, drafts, saveDraft } from '../core/composer.js
 import { $, el, error, guard, notice, setChildren, setText } from '../core/dom.js';
 import { setDrawer } from '../core/drawer.js';
 import { icon } from '../core/icons.js';
-import { renderAttachments } from './files.js';
+import { setInspectorTab } from '../core/inspector.js';
+import { resetChanges } from './changes.js';
+import { renderAttachments, resetDrawerFiles } from './files.js';
 import { syncComposerModels } from './models.js';
 import { active, app, draftKey, phaseLabel } from '../core/state.js';
 import { history, renderMessages, scrollToEnd } from './transcript.js';
@@ -128,6 +130,7 @@ export async function openSession(id, title) {
   $('chat-tools').open = false;
   if (!id) { app.planMode = false; app.planFor = ''; }
   app.selected = id; app.epoch++; app.info = null; app.newModel = ''; app.viewLimited = false; app.items = []; app.nextBefore = null; app.historyKey = ''; app.metaKey = ''; app.attachments = []; renderAttachments();
+  resetDrawerFiles(); resetChanges();
   $('prompt').value = drafts.get(draftKey()) || ''; autoGrowPrompt(); $('title').textContent = title || 'New conversation';
   renderMessages(); renderSessions();
   try {
@@ -137,6 +140,7 @@ export async function openSession(id, title) {
       if (app.info?.draft_too_large) error('The saved composer draft exceeds the browser limit. Recover it on the host CLI.');
       scrollToEnd();
     }
+    if (app.inspectorOpen && (app.inspectorTab === 'files' || app.inspectorTab === 'changes')) setInspectorTab(app.inspectorTab);
     syncComposerModels();
   } catch (e) { error(e.message); }
   if (!id) $('prompt').focus();

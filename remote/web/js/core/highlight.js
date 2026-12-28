@@ -122,8 +122,10 @@ const GRAMMAR = {
   ],
 };
 
-function compileRules(rules) {
-  const combined = new RegExp(rules.map(([, rx]) => `(${rx.source})`).join('|'), 'gm');
+const CASE_INSENSITIVE = new Set(['sql', 'yaml']);
+
+function compileRules(rules, flags) {
+  const combined = new RegExp(rules.map(([, rx]) => `(${rx.source})`).join('|'), flags);
   return { rules, combined };
 }
 
@@ -131,7 +133,9 @@ const COMPILED = new Map();
 function getGrammar(lang) {
   const canonical = ALIASES[String(lang || '').toLowerCase()];
   if (!canonical) return null;
-  if (!COMPILED.has(canonical)) COMPILED.set(canonical, compileRules(GRAMMAR[canonical]));
+  if (!COMPILED.has(canonical)) {
+    COMPILED.set(canonical, compileRules(GRAMMAR[canonical], CASE_INSENSITIVE.has(canonical) ? 'gmi' : 'gm'));
+  }
   return COMPILED.get(canonical);
 }
 
