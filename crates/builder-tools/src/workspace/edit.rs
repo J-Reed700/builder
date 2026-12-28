@@ -9,10 +9,11 @@ use super::{
     paths::verify_no_symlink_ancestors,
     truncate,
 };
+use crate::safe_io;
 use anyhow::{Result, ensure};
 use fs2::FileExt;
 use std::{
-    io::{Read, Write},
+    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -25,25 +26,14 @@ pub(super) fn read_regular_file_bounded(
     symlink_err: &str,
     size_err: &str,
 ) -> Result<Option<Vec<u8>>> {
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    ensure!(!meta.file_type().is_symlink(), "{symlink_err}");
-    ensure!(meta.is_file(), "Not a regular file");
-    ensure!(meta.len() <= max_bytes, "{size_err}");
-
-    let file = std::fs::File::open(path)?;
-    let opened_meta = file.metadata()?;
-    ensure!(opened_meta.is_file(), "Not a regular file");
-    ensure!(opened_meta.len() <= max_bytes, "{size_err}");
-
-    let cap = usize::try_from(opened_meta.len()).unwrap_or(0);
-    let mut buf = Vec::with_capacity(cap);
-    file.take(max_bytes + 1).read_to_end(&mut buf)?;
-    ensure!(buf.len() as u64 <= max_bytes, "{size_err}");
-    Ok(Some(buf))
+    safe_io::read_optional_regular_bytes(
+        path,
+        max_bytes,
+        symlink_err,
+        "Not a regular file",
+        "File changed after verification",
+        size_err,
+    )
 }
 
 impl Workspace {

@@ -7,8 +7,9 @@
 //! (`{"text": signature, "calls": {call id: signature}}`) and put back on the
 //! same parts when the history is sent again.
 use super::{
-    Descriptor, Options, Progress, Request, in_stream_error, normalize_tool_calls, read_events,
-    resolve_credential, sensitive, split_system, tool_parts,
+    Descriptor, Options, Progress, Request, check_error_field, has_explicit_auth,
+    insert_sensitive_header, merge_extra_body, normalize_tool_calls, orphan_tool_result_text,
+    read_events, resolve_credential, split_system, tool_parts,
 };
 use crate::{
     Activity, Event, OutputLimit,
@@ -22,7 +23,7 @@ use builder_config::{
     default_api_key_envs_for_profile,
 };
 use builder_core::domain::protocol::{Function, Message, ProviderState, Role, ToolCall, Usage};
-use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName};
+use reqwest::header::{HeaderMap, HeaderName};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 
@@ -52,11 +53,11 @@ pub(super) fn generate_path(model: &str, stream: bool) -> Result<String> {
 
 pub(super) fn authorize(profile: &Profile, headers: &mut HeaderMap) -> Result<()> {
     let key_header = HeaderName::from_static("x-goog-api-key");
-    if headers.contains_key(&key_header) || headers.contains_key(AUTHORIZATION) {
+    if has_explicit_auth(headers, Some(&key_header)) {
         return Ok(());
     }
     if let Some(key) = resolve_credential(profile)? {
-        headers.insert(key_header, sensitive(key.trim(), "Gemini API key")?);
+        insert_sensitive_header(headers, key_header, key.trim(), "Gemini API key")?;
     } else if !default_api_key_envs_for_profile(profile).is_empty() {
         bail!(
             "No Gemini credential. Set GEMINI_API_KEY or GOOGLE_API_KEY, or configure api_key / api_key_env"
@@ -267,9 +268,7 @@ pub(super) fn encode(
                     // Rewind or compaction can leave a result without its
                     // call. The API would refuse it for the rest of the
                     // session, so it travels as text instead.
-                    None => json!({"text": format!(
-                        "<tool-result note=\"its call is no longer in the conversation\">\n{output}\n</tool-result>"
-                    )}),
+                    None => json!({"text": orphan_tool_result_text(output)}),
                 };
                 push_turn(&mut contents, "user", vec![part]);
             }
@@ -331,9 +330,7 @@ pub(super) fn encode(
             body["toolConfig"] = json!({"functionCallingConfig": {"mode": "NONE"}});
         }
     }
-    for (key, value) in &runtime.extra_body {
-        body[key] = value.clone();
-    }
+    merge_extra_body(&mut body, &runtime.extra_body);
     Ok(Request { body, prompt_bytes })
 }
 
@@ -405,9 +402,7 @@ impl Accumulator {
         payload: &Value,
         emit: &mut dyn FnMut(Event),
     ) -> std::result::Result<Progress, Failure> {
-        if let Some(error) = payload.get("error").filter(|error| !error.is_null()) {
-            return Err(in_stream_error("Gemini", error));
-        }
+        check_error_field("Gemini", payload)?;
         if let Some(usage) = payload.get("usageMetadata").and_then(parse_usage) {
             self.usage = Some(usage);
         }

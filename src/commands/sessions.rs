@@ -95,13 +95,13 @@ mod tests {
             )
             .unwrap();
 
-        let md = render_export(&store, &id[..8], false).unwrap();
+        let md = render_export(&store, ui::short_id(&id), false).unwrap();
         assert!(md.starts_with("# Audit Title\n\n"));
         assert!(!md.contains('\x1b'));
         assert!(md.contains("## user\n\nCheck status"));
         assert!(md.contains("Tool: list_files\n\n```json\n{}\n```"));
 
-        let json_text = render_export(&store, &id[..8], true).unwrap();
+        let json_text = render_export(&store, ui::short_id(&id), true).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&json_text).unwrap();
         assert_eq!(parsed["session"]["id"], id);
         assert_eq!(parsed["messages"].as_array().unwrap().len(), 3);

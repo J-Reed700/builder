@@ -310,3 +310,113 @@ fn record_failure_clips_multibyte_utf8_without_panicking() {
     let state = store.code_index_status("repo").unwrap().unwrap();
     assert_eq!(state.status, format!("refresh_failed: {}", "a".repeat(499)));
 }
+
+#[test]
+fn chunks_for_paths_and_symbol_chunks_preserve_ordering_and_deduplicate() {
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let writer = store.try_code_index_lock("repo").unwrap().unwrap();
+    let snapshot = CodeIndexSnapshot {
+        snapshot_hash: "multi".into(),
+        files: vec![
+            CodeIndexFile {
+                path: "a.rs".into(),
+                hash: "ha".into(),
+                source_bytes: 20,
+                language: "rust".into(),
+            },
+            CodeIndexFile {
+                path: "b.rs".into(),
+                hash: "hb".into(),
+                source_bytes: 20,
+                language: "rust".into(),
+            },
+        ],
+        chunks: vec![
+            CodeChunk {
+                id: "a2".into(),
+                path: "a.rs".into(),
+                file_hash: "ha".into(),
+                content_hash: "ca2".into(),
+                language: "rust".into(),
+                kind: "declaration".into(),
+                start_line: 20,
+                end_line: 25,
+                symbols: vec!["Alpha".into()],
+                references: vec![],
+                content: "fn alpha_late() {}".into(),
+            },
+            CodeChunk {
+                id: "a1".into(),
+                path: "a.rs".into(),
+                file_hash: "ha".into(),
+                content_hash: "ca1".into(),
+                language: "rust".into(),
+                kind: "declaration".into(),
+                start_line: 1,
+                end_line: 5,
+                symbols: vec!["Alpha".into()],
+                references: vec![],
+                content: "fn alpha_early() {}".into(),
+            },
+            CodeChunk {
+                id: "b1".into(),
+                path: "b.rs".into(),
+                file_hash: "hb".into(),
+                content_hash: "cb1".into(),
+                language: "rust".into(),
+                kind: "declaration".into(),
+                start_line: 1,
+                end_line: 5,
+                symbols: vec!["Beta".into()],
+                references: vec!["alpha".into()],
+                content: "fn beta() { alpha(); }".into(),
+            },
+        ],
+        source_bytes: 40,
+        skipped: 0,
+    };
+    assert!(store.code_index_replace(&writer, &snapshot).unwrap());
+
+    // Empty inputs return empty results without error.
+    assert!(
+        store
+            .code_index_chunks_for_paths("repo", &[], 2)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .code_index_symbol_chunks("repo", &[], 10)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Caller path ordering and per-path start_line cap are preserved.
+    let ordered = store
+        .code_index_chunks_for_paths(
+            "repo",
+            &["b.rs".into(), "missing.rs".into(), "a.rs".into()],
+            1,
+        )
+        .unwrap();
+    let ids: Vec<&str> = ordered.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(ids, vec!["b1", "a1"]);
+
+    // Case-variant duplicate symbols are deduplicated and declarations rank first.
+    let hits = store
+        .code_index_symbol_chunks("repo", &["ALPHA".into(), "alpha".into()], 10)
+        .unwrap();
+    let hit_ids: Vec<(&str, &str)> = hits
+        .iter()
+        .map(|(chunk, _, role)| (chunk.id.as_str(), role.as_str()))
+        .collect();
+    assert_eq!(
+        hit_ids,
+        vec![
+            ("a1", "declaration"),
+            ("a2", "declaration"),
+            ("b1", "reference")
+        ]
+    );
+}

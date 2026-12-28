@@ -2,12 +2,13 @@
 //! reference; the journal never holds the bytes. The bytes travel with the
 //! reference from attaching to the append of the message that carries them,
 //! and are stored in the same transaction as that message.
-use super::Store;
+use super::{SQLITE_IN_BATCH_SIZE, Store, sql_placeholders};
 use anyhow::{Result, ensure};
 use builder_core::domain::image::{ImageRef, ImageRepository};
 use builder_core::domain::protocol::Message;
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{OptionalExtension, Transaction, params, params_from_iter};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 
 pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS image_blobs (
@@ -70,8 +71,27 @@ pub(super) fn store_blobs(tx: &Transaction<'_>, message: &Message) -> Result<()>
 }
 
 impl Store {
+    /// Return the subset of `hashes` whose blobs are currently stored (without
+    /// reading blob bytes).
+    pub(crate) fn stored_image_hashes(&self, hashes: &[&str]) -> Result<HashSet<String>> {
+        let mut stored = HashSet::new();
+        for chunk in hashes.chunks(SQLITE_IN_BATCH_SIZE) {
+            let placeholders = sql_placeholders(1, chunk.len());
+            let sql = format!("SELECT hash FROM image_blobs WHERE hash IN ({placeholders})");
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(chunk.iter().copied()), |r| {
+                r.get::<_, String>(0)
+            })?;
+            for hash in rows {
+                stored.insert(hash?);
+            }
+        }
+        Ok(stored)
+    }
+
     /// Whether the blob for `hash` is still stored (its bytes are not read).
-    pub(super) fn image_stored(&self, hash: &str) -> Result<bool> {
+    #[cfg(test)]
+    fn image_stored(&self, hash: &str) -> Result<bool> {
         Ok(self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM image_blobs WHERE hash=?1)",
             [hash],

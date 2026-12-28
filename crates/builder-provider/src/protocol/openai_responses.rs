@@ -5,8 +5,9 @@
 //! (`include: ["reasoning.encrypted_content"]`) that this protocol stores as
 //! the turn's [`ProviderState`] and sends again with the history.
 use super::{
-    Descriptor, Options, Progress, Request, in_stream_error, normalize_tool_calls, read_events,
-    split_system, tool_parts,
+    Descriptor, Options, Progress, Request, check_error_field, emit_tool_progress, in_stream_error,
+    merge_extra_body, normalize_tool_calls, orphan_tool_result_text, read_events, split_system,
+    tool_parts,
 };
 use crate::{
     Activity, Event, OutputLimit,
@@ -67,6 +68,7 @@ pub(super) fn encode(
     let instructions = (!system.is_empty()).then(|| system.join("\n\n"));
 
     let mut input = Vec::with_capacity(conversation.len());
+    let mut seen_call_ids: HashSet<&str> = HashSet::new();
     for message in conversation {
         match message.role {
             Role::System => {
@@ -85,6 +87,9 @@ pub(super) fn encode(
                 input.push(item);
             }
             Role::Assistant => {
+                for call in &message.tool_calls {
+                    seen_call_ids.insert(call.id.as_str());
+                }
                 let reasoning = reasoning_items(message, runtime);
                 if let Some(sequence) = replay_sequence(message, runtime) {
                     for entry in sequence {
@@ -125,11 +130,16 @@ pub(super) fn encode(
             Role::Tool => {
                 let id = message.tool_call_id.as_deref().unwrap_or_default();
                 ensure!(!id.is_empty(), "A tool result has no tool_call_id");
-                input.push(json!({
-                    "type": "function_call_output",
-                    "call_id": id,
-                    "output": message.content.as_deref().unwrap_or(""),
-                }));
+                let output = message.content.as_deref().unwrap_or("");
+                if seen_call_ids.contains(id) {
+                    input.push(json!({
+                        "type": "function_call_output",
+                        "call_id": id,
+                        "output": output,
+                    }));
+                } else {
+                    input.push(user_text(&orphan_tool_result_text(output)));
+                }
             }
         }
     }
@@ -188,17 +198,28 @@ pub(super) fn encode(
         runtime.reasoning_effort,
         options.suppress_thinking,
     );
-    if reasoning.sends_reasoning() {
+    let reasoning_field = reasoning.sends_reasoning().then(|| match reasoning {
+        effort::Responses::Effort("none") => json!({"effort": "none"}),
+        effort::Responses::Effort(level) => json!({"effort": level, "summary": "auto"}),
+        _ => json!({"summary": "auto"}),
+    });
+    if let Some(field) = &reasoning_field {
         // The items come back whatever the level, so the history can replay them.
         body["include"] = json!(["reasoning.encrypted_content"]);
-        body["reasoning"] = match reasoning {
-            effort::Responses::Effort("none") => json!({"effort": "none"}),
-            effort::Responses::Effort(level) => json!({"effort": level, "summary": "auto"}),
-            _ => json!({"summary": "auto"}),
-        };
+        body["reasoning"] = field.clone();
     }
-    for (key, value) in &runtime.extra_body {
-        body[key] = value.clone();
+    merge_extra_body(&mut body, &runtime.extra_body);
+    // A derived request that suppresses thinking must not let `extra_body.reasoning`
+    // re-enable hidden reasoning.
+    if options.suppress_thinking {
+        match reasoning_field {
+            Some(field) => body["reasoning"] = field,
+            None => {
+                if let Some(object) = body.as_object_mut() {
+                    object.remove("reasoning");
+                }
+            }
+        }
     }
     // Judged on the final body: reasoning is off only by an explicit `none`.
     let reasoning_on = effort::openai_reasoning_on(
@@ -374,9 +395,7 @@ pub(super) fn parse(
     value: &Value,
     emit: &mut dyn FnMut(Event),
 ) -> std::result::Result<Reply, Failure> {
-    if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
-        return Err(in_stream_error("OpenAI", error));
-    }
+    check_error_field("OpenAI", value)?;
     let mut parts = Parts {
         usage: value.get("usage").and_then(parse_usage),
         ..Parts::default()
@@ -433,6 +452,15 @@ pub(super) fn parse(
     parts.finish(emit)
 }
 
+/// Stack-only index key for deduplicating streamed `.delta` / `.done` parts
+/// without formatting strings on every token delta.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct PartIndices {
+    output_index: Option<u64>,
+    content_index: Option<u64>,
+    summary_index: Option<u64>,
+}
+
 /// Accumulates a streamed response. Deltas are what the user sees; the final
 /// `output_item.done` events carry the whole reasoning items and call arguments.
 #[derive(Default)]
@@ -441,7 +469,7 @@ struct StreamState {
     /// Output index of each item id, for events that name only the id.
     index_of: HashMap<String, u64>,
     /// Items/parts whose text arrived in deltas, so their `.done` repeats nothing.
-    streamed: HashSet<String>,
+    streamed: HashMap<PartIndices, Vec<Option<String>>>,
     /// Output indices of reasoning items whose readable text was already emitted.
     streamed_reasoning: HashSet<u64>,
     preparing_tools: bool,
@@ -451,7 +479,9 @@ impl StreamState {
     fn index(&mut self, event: &Value) -> std::result::Result<u64, Failure> {
         let id = event["item_id"].as_str();
         if let Some(index) = event["output_index"].as_u64() {
-            if let Some(id) = id {
+            if let Some(id) = id
+                && self.index_of.get(id) != Some(&index)
+            {
                 self.index_of.insert(id.to_owned(), index);
             }
             return Ok(index);
@@ -460,11 +490,30 @@ impl StreamState {
             .ok_or_else(|| Failure::permanent("Response event names no output item"))
     }
 
-    fn key(event: &Value) -> String {
-        format!(
-            "{}:{}:{}:{}",
-            event["item_id"], event["output_index"], event["content_index"], event["summary_index"]
+    fn part_key(event: &Value) -> (PartIndices, Option<&str>) {
+        (
+            PartIndices {
+                output_index: event["output_index"].as_u64(),
+                content_index: event["content_index"].as_u64(),
+                summary_index: event["summary_index"].as_u64(),
+            },
+            event["item_id"].as_str(),
         )
+    }
+
+    fn mark_streamed(&mut self, event: &Value) {
+        let (indices, item_id) = Self::part_key(event);
+        let ids = self.streamed.entry(indices).or_default();
+        if !ids.iter().any(|existing| existing.as_deref() == item_id) {
+            ids.push(item_id.map(str::to_owned));
+        }
+    }
+
+    fn has_streamed(&self, event: &Value) -> bool {
+        let (indices, item_id) = Self::part_key(event);
+        self.streamed
+            .get(&indices)
+            .is_some_and(|ids| ids.iter().any(|existing| existing.as_deref() == item_id))
     }
 
     fn call(&mut self, index: u64, emit: &mut dyn FnMut(Event)) -> &mut ToolCall {
@@ -480,18 +529,7 @@ impl StreamState {
     }
 
     fn progress(&self, emit: &mut dyn FnMut(Event)) {
-        if let Some(latest) = self.parts.calls.values().next_back() {
-            emit(Event::ToolProgress {
-                name: latest.function.name.clone(),
-                calls: self.parts.calls.len(),
-                bytes: self
-                    .parts
-                    .calls
-                    .values()
-                    .map(|call| call.function.arguments.len())
-                    .sum(),
-            });
-        }
+        emit_tool_progress(&self.parts.calls, emit);
     }
 
     fn reasoning(&mut self, text: &str, emit: &mut dyn FnMut(Event)) {
@@ -513,10 +551,12 @@ impl StreamState {
         match value["type"].as_str() {
             // The error event carries `code` and `message` at its top level.
             Some("error") => {
-                return Err(in_stream_error(
-                    "OpenAI",
-                    &json!({"code": value["code"], "message": value["message"]}),
-                ));
+                let error_obj = value
+                    .get("error")
+                    .filter(|error| !error.is_null())
+                    .cloned()
+                    .unwrap_or_else(|| json!({"code": value["code"], "message": value["message"]}));
+                return Err(in_stream_error("OpenAI", &error_obj));
             }
             Some("response.failed") => {
                 return Err(in_stream_error("OpenAI", &value["response"]["error"]));
@@ -533,7 +573,9 @@ impl StreamState {
             Some("response.output_item.added") => {
                 let index = self.index(&value)?;
                 let item = &value["item"];
-                if let Some(id) = item["id"].as_str() {
+                if let Some(id) = item["id"].as_str()
+                    && self.index_of.get(id) != Some(&index)
+                {
                     self.index_of.insert(id.to_owned(), index);
                 }
                 match item["type"].as_str() {
@@ -551,7 +593,7 @@ impl StreamState {
             }
             Some("response.output_text.delta" | "response.refusal.delta") => {
                 if let Some(delta) = value["delta"].as_str().filter(|d| !d.is_empty()) {
-                    self.streamed.insert(Self::key(&value));
+                    self.mark_streamed(&value);
                     if let Ok(index) = self.index(&value) {
                         self.parts
                             .messages
@@ -565,7 +607,7 @@ impl StreamState {
             }
             Some("response.output_text.done") => {
                 if let Some(text) = value["text"].as_str().filter(|t| !t.is_empty())
-                    && !self.streamed.contains(&Self::key(&value))
+                    && !self.has_streamed(&value)
                 {
                     if let Ok(index) = self.index(&value) {
                         self.parts.messages.entry(index).or_default().push_str(text);
@@ -579,7 +621,7 @@ impl StreamState {
                     .as_str()
                     .or_else(|| value["text"].as_str())
                     .filter(|t| !t.is_empty())
-                    && !self.streamed.contains(&Self::key(&value))
+                    && !self.has_streamed(&value)
                 {
                     if let Ok(index) = self.index(&value) {
                         self.parts.messages.entry(index).or_default().push_str(text);
@@ -590,7 +632,7 @@ impl StreamState {
             }
             Some("response.reasoning_summary_text.delta" | "response.reasoning_text.delta") => {
                 if let Some(delta) = value["delta"].as_str().filter(|d| !d.is_empty()) {
-                    self.streamed.insert(Self::key(&value));
+                    self.mark_streamed(&value);
                     if let Ok(index) = self.index(&value) {
                         self.streamed_reasoning.insert(index);
                     }
@@ -599,7 +641,7 @@ impl StreamState {
             }
             Some("response.reasoning_summary_text.done" | "response.reasoning_text.done") => {
                 if let Some(text) = value["text"].as_str().filter(|t| !t.is_empty())
-                    && !self.streamed.contains(&Self::key(&value))
+                    && !self.has_streamed(&value)
                 {
                     if let Ok(index) = self.index(&value) {
                         self.streamed_reasoning.insert(index);
@@ -648,7 +690,9 @@ impl StreamState {
                     _ => {}
                 }
             }
-            _ => {}
+            _ => {
+                check_error_field("OpenAI", &value)?;
+            }
         }
         Ok(Progress::Streaming)
     }
@@ -1426,5 +1470,45 @@ mod tests {
         ]);
         let failure = reasoning_only.unwrap_err();
         assert!(failure.unusable.is_some(), "{failure:?}");
+    }
+
+    #[test]
+    fn suppress_thinking_overrides_extra_body_reasoning_and_orphan_tool_degrades_to_text() {
+        let suppressed = Options {
+            suppress_thinking: true,
+            ..options()
+        };
+        let mut reasoning_rt = runtime("gpt-5.1", Some(ReasoningEffort::High));
+        reasoning_rt
+            .extra_body
+            .insert("reasoning".into(), json!({"effort": "high"}));
+        let sent = encode(&reasoning_rt, &user(), &[], &suppressed)
+            .unwrap()
+            .body;
+        assert_eq!(sent["reasoning"], json!({"effort": "none"}));
+
+        let mut plain_rt = runtime("qwen3-32b", None);
+        plain_rt
+            .extra_body
+            .insert("reasoning".into(), json!({"effort": "high"}));
+        let sent_plain = encode(&plain_rt, &user(), &[], &suppressed).unwrap().body;
+        assert!(sent_plain.get("reasoning").is_none(), "{sent_plain}");
+
+        // A tool result with a non-empty id whose call is no longer in history degrades to user text.
+        let orphan = body(
+            &runtime("o3", None),
+            &[
+                Message::text(Role::User, "go"),
+                Message::tool("ghost", "orphan-output".into()),
+            ],
+            &[],
+        );
+        let serialized = orphan.to_string();
+        assert!(!serialized.contains("function_call_output"), "{serialized}");
+        assert!(serialized.contains("orphan-output"), "{serialized}");
+        assert!(
+            serialized.contains("no longer in the conversation"),
+            "{serialized}"
+        );
     }
 }

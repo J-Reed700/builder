@@ -2,7 +2,10 @@
 //! (<5ms synchronous syntax validation) plus any ALREADY-WARM running LSP
 //! server in `LspPool` (never cold-starts a server on an edit).
 
-use crate::{code::semantic, security::redact};
+use crate::{
+    code::{lang, semantic},
+    security::redact,
+};
 use std::{path::Path, time::Duration};
 
 /// Maximum `tree-sitter` syntax errors reported per edit receipt.
@@ -23,18 +26,7 @@ pub struct SyntaxError {
 
 /// Select a bundled `tree-sitter` grammar for `path`, if supported.
 fn grammar_for_path(path: &Path) -> Option<tree_sitter::Language> {
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    let lang: tree_sitter::Language = match ext.as_str() {
-        "rs" => tree_sitter_rust::LANGUAGE.into(),
-        "py" | "pyi" => tree_sitter_python::LANGUAGE.into(),
-        "js" | "mjs" | "cjs" | "jsx" => tree_sitter_javascript::LANGUAGE.into(),
-        "ts" | "mts" | "cts" => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-        "tsx" => tree_sitter_typescript::LANGUAGE_TSX.into(),
-        "go" => tree_sitter_go::LANGUAGE.into(),
-        "java" => tree_sitter_java::LANGUAGE.into(),
-        _ => return None,
-    };
-    Some(lang)
+    lang::tree_sitter_language_for_path(path)
 }
 
 /// Run a fast (`<5ms`) `tree-sitter` syntax check on `source` for `path`,

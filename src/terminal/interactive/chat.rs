@@ -394,7 +394,12 @@ impl<'a> Chat<'a> {
                 reported(handle_connect_command(args, &mut self.state));
             }
             _ if let Some(args) = arguments(line, "/approval") => {
-                reported(handle_approval_command(args, self.agent, &self.state));
+                reported(handle_approval_command(
+                    args,
+                    self.agent,
+                    self.store,
+                    &mut self.state,
+                ));
             }
             _ if let Some(args) = arguments(line, "/plan") => self.plan(args).await,
             _ if let Some(args) = arguments(line, "/escalate") => {

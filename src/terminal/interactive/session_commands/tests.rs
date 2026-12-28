@@ -14,7 +14,8 @@ use builder_config::{Config, Profile, ProfileOverrides, Stack, TypedFlags, dropp
 use builder_config::{RoleRouting, RoleTarget};
 use builder_core::domain::protocol::{Message, Role};
 use builder_core::domain::session::{
-    FileCheckpointRepository, JournalRepository, SessionRepository, TurnRepository,
+    FileCheckpointRepository, JournalRepository, SessionRepository, SessionStateRepository,
+    TurnRepository,
 };
 use builder_provider::Endpoint;
 use builder_store::Store;
@@ -763,35 +764,118 @@ fn connect_adds_a_preset_as_a_profile_and_never_replaces_one() {
 fn approval_changes_the_mode_unless_the_session_started_read_only() {
     let Session {
         mut agent,
+        mut store,
         mut state,
         _home,
-        ..
     } = session_with_reviewer();
-    handle_approval_command("", &mut agent, &state).unwrap();
+    handle_approval_command("", &mut agent, &mut store, &mut state).unwrap();
     for (text, mode) in [
         ("trust", ApprovalMode::Trust),
         ("READ-ONLY", ApprovalMode::ReadOnly),
         ("auto", ApprovalMode::Trust),
         ("ask", ApprovalMode::Ask),
     ] {
-        handle_approval_command(text, &mut agent, &state).unwrap();
+        handle_approval_command(text, &mut agent, &mut store, &mut state).unwrap();
         assert_eq!(agent.approval, mode);
+        assert_eq!(
+            store.approval(&agent.session).unwrap(),
+            Some(builder_core::domain::session::SessionApproval {
+                mode,
+                locked: false,
+            })
+        );
     }
-    let error = handle_approval_command("superuser", &mut agent, &state).unwrap_err();
+    let error =
+        handle_approval_command("superuser", &mut agent, &mut store, &mut state).unwrap_err();
     assert!(
         format!("{error}").contains("ask|read-only|trust"),
         "{error}"
     );
-    assert!(handle_approval_command("trust ask", &mut agent, &state).is_err());
+    assert!(handle_approval_command("trust ask", &mut agent, &mut store, &mut state).is_err());
 
     state.approval_ceiling = Some(ApprovalMode::ReadOnly);
     agent.approval = ApprovalMode::ReadOnly;
+    handle_approval_command("read-only", &mut agent, &mut store, &mut state).unwrap();
     for text in ["ask", "trust"] {
-        let error = handle_approval_command(text, &mut agent, &state).unwrap_err();
+        let error = handle_approval_command(text, &mut agent, &mut store, &mut state).unwrap_err();
         assert!(error.to_string().contains("locked read-only"), "{error}");
         assert_eq!(agent.approval, ApprovalMode::ReadOnly);
+        assert_eq!(
+            store.approval(&agent.session).unwrap(),
+            Some(builder_core::domain::session::SessionApproval {
+                mode: ApprovalMode::ReadOnly,
+                locked: true,
+            })
+        );
     }
-    handle_approval_command("read-only", &mut agent, &state).unwrap();
+}
+
+#[test]
+fn approval_persists_immediately_for_reload_and_rolls_back_on_store_error() {
+    use builder_core::domain::session::SessionApproval;
+
+    let Session {
+        mut agent,
+        mut store,
+        mut state,
+        _home,
+    } = session_with_reviewer();
+
+    // Switching to read-only persists right away without running another turn.
+    handle_approval_command("read-only", &mut agent, &mut store, &mut state).unwrap();
+    let reopened = Store::open(_home.path()).unwrap();
+    let saved = reopened.approval(&agent.session).unwrap();
+    assert_eq!(
+        saved,
+        Some(SessionApproval {
+            mode: ApprovalMode::ReadOnly,
+            locked: false,
+        })
+    );
+    let resumed = session::starting_approval(None, saved);
+    assert_eq!(resumed.approval.mode, ApprovalMode::ReadOnly);
+    assert!(!resumed.approval.locked);
+    assert!(resumed.notice.is_none());
+
+    // Switching to trust persists immediately; resuming downgrades to ask with a notice.
+    handle_approval_command("trust", &mut agent, &mut store, &mut state).unwrap();
+    let saved = Store::open(_home.path())
+        .unwrap()
+        .approval(&agent.session)
+        .unwrap();
+    assert_eq!(
+        saved,
+        Some(SessionApproval {
+            mode: ApprovalMode::Trust,
+            locked: false,
+        })
+    );
+    let resumed = session::starting_approval(None, saved);
+    assert_eq!(resumed.approval.mode, ApprovalMode::Ask);
+    assert!(resumed.notice.is_some());
+
+    // Switching back to ask persists immediately and resumes cleanly.
+    handle_approval_command("ask", &mut agent, &mut store, &mut state).unwrap();
+    let saved = Store::open(_home.path())
+        .unwrap()
+        .approval(&agent.session)
+        .unwrap();
+    assert_eq!(
+        saved,
+        Some(SessionApproval {
+            mode: ApprovalMode::Ask,
+            locked: false,
+        })
+    );
+    let resumed = session::starting_approval(None, saved);
+    assert_eq!(resumed.approval.mode, ApprovalMode::Ask);
+    assert!(resumed.notice.is_none());
+
+    // A store write failure rolls back the in-memory approval mode.
+    agent.session = "missing-session-id".into();
+    let err = handle_approval_command("trust", &mut agent, &mut store, &mut state).unwrap_err();
+    assert!(!err.to_string().is_empty());
+    assert_eq!(agent.approval, ApprovalMode::Ask);
 }
 
 #[test]
@@ -1309,7 +1393,7 @@ async fn a_read_only_start_cannot_be_lifted_by_approval_profile_or_escalate() {
     state = state.locked_read_only(true);
 
     for text in ["ask", "trust"] {
-        assert!(handle_approval_command(text, &mut agent, &state).is_err());
+        assert!(handle_approval_command(text, &mut agent, &mut store, &mut state).is_err());
         assert_eq!(agent.approval, ApprovalMode::ReadOnly);
     }
     handle_profile_command("cloud", &mut agent, &mut store, &mut state)
@@ -1321,7 +1405,7 @@ async fn a_read_only_start_cannot_be_lifted_by_approval_profile_or_escalate() {
         .unwrap();
     assert_eq!(state.profile_name, "local");
     assert_eq!(agent.approval, ApprovalMode::ReadOnly);
-    assert!(handle_approval_command("trust", &mut agent, &state).is_err());
+    assert!(handle_approval_command("trust", &mut agent, &mut store, &mut state).is_err());
     assert_eq!(agent.approval, ApprovalMode::ReadOnly);
 }
 

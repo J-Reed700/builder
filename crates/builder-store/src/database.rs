@@ -49,6 +49,20 @@ fn private_database_options() -> std::fs::OpenOptions {
     options
 }
 
+/// Seed a new database file with private permissions without ever opening an
+/// existing database path: POSIX drops every advisory lock this process holds
+/// on a file whenever any descriptor for it is closed, so opening and closing
+/// the file beside a live SQLite connection would release that connection's
+/// WAL-mode shared lock. A second Builder process could then checkpoint and
+/// truncate the WAL underneath it, causing `SQLITE_IOERR_SHORT_READ`.
+fn ensure_private_file(path: &Path) -> Result<()> {
+    match private_database_options().open(path) {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn index_identity(scope: &str) -> Result<String> {
     ensure!(
         !scope.is_empty() && scope.len() <= 16 * 1024,
@@ -61,12 +75,7 @@ fn open_index(path: &Path) -> Result<Connection> {
     if let Some(parent) = path.parent() {
         builder_config::ensure_home(parent)?;
     }
-    let options = private_database_options();
-    match options.open(path) {
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error.into()),
-    }
+    ensure_private_file(path)?;
     let mut conn = Connection::open(path)?;
     conn.busy_timeout(INDEX_BUSY_TIMEOUT)?;
     conn.execute_batch(&format!(
@@ -110,20 +119,7 @@ impl Store {
     pub fn open(home: &Path) -> Result<Self> {
         builder_config::ensure_home(home)?;
         let path = home.join("builder.sqlite3");
-        let options = private_database_options();
-        // Seed a new database with private permissions; SQLite copies them to
-        // its WAL and shm files. Never open an existing database here: POSIX
-        // drops every advisory lock this process holds on a file whenever any
-        // descriptor for it is closed, so opening and closing the file beside
-        // a live SQLite connection released that connection's WAL-mode shared
-        // lock. A second Builder process could then checkpoint and truncate the
-        // WAL underneath it, and the next read failed with SQLITE_IOERR_SHORT_READ
-        // ("disk I/O error: Error code 522 ... file truncated?").
-        match options.open(&path) {
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error.into()),
-        }
+        ensure_private_file(&path)?;
         let mut conn = Connection::open(&path)?;
         conn.busy_timeout(JOURNAL_BUSY_TIMEOUT)?;
         conn.execute_batch(

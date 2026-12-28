@@ -23,14 +23,14 @@
 //! Hook output is untrusted text bound for the model, so it is redacted before
 //! it leaves this module.
 
-use crate::{security::env, security::redact};
+use crate::{safe_io, security::env, security::redact};
 use anyhow::{Context, Result, ensure};
 use builder_config::{Gated, trust::HOOKS_FILE};
 use builder_core::text::{ELLIPSIS, clip_marked};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{io::Read as _, path::Path, process::Stdio, time::Duration};
+use std::{path::Path, process::Stdio, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const DEFAULT_PRE_TIMEOUT_SECS: u64 = 10;
@@ -444,64 +444,27 @@ impl HookRunner {
 }
 
 fn read_user_hooks_file(path: &Path) -> Result<Option<String>> {
-    let link_meta = match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(error).with_context(|| format!("Failed to stat {}", path.display()));
-        }
-    };
-    ensure!(
-        !link_meta.file_type().is_symlink(),
-        "Hooks config file cannot be a symlink: {}",
-        path.display()
-    );
-    ensure!(
-        link_meta.is_file(),
+    let symlink_err = format!("Hooks config file cannot be a symlink: {}", path.display());
+    let not_regular_err = format!(
         "Hooks config path is not a regular file: {}",
         path.display()
     );
-    ensure!(
-        link_meta.len() <= MAX_HOOKS_CONFIG_BYTES,
-        "Hooks config exceeds {MAX_HOOKS_CONFIG_BYTES}-byte limit: {}",
-        path.display()
-    );
-
-    let file =
-        std::fs::File::open(path).with_context(|| format!("Failed to open {}", path.display()))?;
-    let opened = file.metadata()?;
-    ensure!(
-        same_file(&link_meta, &opened),
+    let changed_err = format!(
         "Hooks config changed after verification: {}",
         path.display()
     );
-    ensure!(
-        opened.len() <= MAX_HOOKS_CONFIG_BYTES,
+    let size_err = format!(
         "Hooks config exceeds {MAX_HOOKS_CONFIG_BYTES}-byte limit: {}",
         path.display()
     );
-    let mut raw = String::new();
-    file.take(MAX_HOOKS_CONFIG_BYTES + 1)
-        .read_to_string(&mut raw)
-        .with_context(|| format!("Failed to read {}", path.display()))?;
-    ensure!(
-        raw.len() as u64 <= MAX_HOOKS_CONFIG_BYTES,
-        "Hooks config exceeds {MAX_HOOKS_CONFIG_BYTES}-byte limit: {}",
-        path.display()
-    );
-    Ok(Some(raw))
-}
-
-fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        a.dev() == b.dev() && a.ino() == b.ino()
-    }
-    #[cfg(not(unix))]
-    {
-        a.len() == b.len() && a.modified().ok() == b.modified().ok()
-    }
+    safe_io::read_optional_regular_utf8(
+        path,
+        MAX_HOOKS_CONFIG_BYTES,
+        &symlink_err,
+        &not_regular_err,
+        &changed_err,
+        &size_err,
+    )
 }
 
 fn parse_config(source: &str) -> Result<HookConfig> {

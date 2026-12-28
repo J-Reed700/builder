@@ -189,6 +189,16 @@ fn ensure_real_file(path: &Path) -> Result<()> {
     }
 }
 
+fn protect_git_dir(git_dir: &Path) -> Result<()> {
+    ensure_real_dir_under(git_dir, Path::new("hooks"))?;
+    // Empty placeholder files, so there is always something to bind
+    // read-only: otherwise a sandboxed command could create them itself.
+    ensure_real_dir_under(git_dir, Path::new("info"))?;
+    ensure_real_file(&git_dir.join("info/attributes"))?;
+    ensure_real_file(&git_dir.join("config"))?;
+    Ok(())
+}
+
 /// Create the protected directories and placeholder files a sandboxed command
 /// could otherwise create and fill itself, since only a path that exists can be
 /// bound read-only: the directories of the gated files (`.builder`) always, and
@@ -218,17 +228,9 @@ fn create_protected_dirs(workspace_root: &Path) -> Result<()> {
         Err(error) => return Err(error.into()),
     };
     if git_meta.is_some_and(|meta| meta.is_dir()) {
-        ensure_real_dir_under(&git, Path::new("hooks"))?;
-        // Empty placeholder files, so there is always something to bind
-        // read-only: otherwise a sandboxed command could create them itself.
-        ensure_real_dir_under(&git, Path::new("info"))?;
-        ensure_real_file(&git.join("info/attributes"))?;
-        ensure_real_file(&git.join("config"))?;
+        protect_git_dir(&git)?;
         for module in submodule_git_dirs(&git) {
-            ensure_real_dir_under(&module, Path::new("hooks"))?;
-            ensure_real_dir_under(&module, Path::new("info"))?;
-            ensure_real_file(&module.join("info/attributes"))?;
-            ensure_real_file(&module.join("config"))?;
+            protect_git_dir(&module)?;
         }
     }
     Ok(())
@@ -624,6 +626,35 @@ pub fn bwrap_program_args(
     Ok(args)
 }
 
+/// Enforce `policy.mode` and, when enabled, wrap `build_bwrap_args` in `bwrap`.
+/// Returns `Ok(Some(cmd))` when sandboxed, `Ok(None)` when disabled, and `Err`
+/// when the sandbox was requested or unrecognized and cannot safely run.
+fn maybe_wrap_bwrap(
+    workspace_root: &Path,
+    policy: &SandboxPolicy,
+    build_bwrap_args: impl FnOnce() -> Result<Vec<OsString>>,
+) -> Result<Option<tokio::process::Command>> {
+    match &policy.mode {
+        SandboxMode::Disabled => Ok(None),
+        SandboxMode::Unrecognized(value) => bail!(
+            "BUILDER_SANDBOX={value:?} is not a recognized value (use 1, true, yes or on to enable the sandbox; 0, false, no, off or unset to disable it). Refusing to run the command."
+        ),
+        SandboxMode::Enabled => {
+            let Some(bwrap) = functional_bwrap() else {
+                bail!(
+                    "The shell sandbox is enabled (BUILDER_SANDBOX), but bubblewrap (`bwrap`) is not installed or cannot create namespaces here, and it is Linux-only. Refusing to run the command unsandboxed; install or fix bwrap, or unset BUILDER_SANDBOX."
+                );
+            };
+            create_protected_dirs(workspace_root)?;
+            let mut process = tokio::process::Command::new(bwrap);
+            process.args(build_bwrap_args()?);
+            env::apply_scrubbed_env(&mut process);
+            process.current_dir(workspace_root);
+            Ok(Some(process))
+        }
+    }
+}
+
 /// Build a scrubbed-environment [`tokio::process::Command`] for `command`,
 /// wrapping it in `bwrap` when the policy enables the sandbox.
 ///
@@ -637,24 +668,10 @@ pub fn wrap_shell_command(
     command: &str,
     policy: &SandboxPolicy,
 ) -> Result<(tokio::process::Command, bool)> {
-    match &policy.mode {
-        SandboxMode::Disabled => {}
-        SandboxMode::Unrecognized(value) => bail!(
-            "BUILDER_SANDBOX={value:?} is not a recognized value (use 1, true, yes or on to enable the sandbox; 0, false, no, off or unset to disable it). Refusing to run the command."
-        ),
-        SandboxMode::Enabled => {
-            let Some(bwrap) = functional_bwrap() else {
-                bail!(
-                    "The shell sandbox is enabled (BUILDER_SANDBOX), but bubblewrap (`bwrap`) is not installed or cannot create namespaces here, and it is Linux-only. Refusing to run the command unsandboxed; install or fix bwrap, or unset BUILDER_SANDBOX."
-                );
-            };
-            create_protected_dirs(workspace_root)?;
-            let mut process = tokio::process::Command::new(bwrap);
-            process.args(bwrap_args(workspace_root, policy, command)?);
-            env::apply_scrubbed_env(&mut process);
-            process.current_dir(workspace_root);
-            return Ok((process, true));
-        }
+    if let Some(process) = maybe_wrap_bwrap(workspace_root, policy, || {
+        bwrap_args(workspace_root, policy, command)
+    })? {
+        return Ok((process, true));
     }
 
     #[cfg(windows)]
@@ -691,29 +708,10 @@ pub fn wrap_program_command(
     program_args: &[String],
     policy: &SandboxPolicy,
 ) -> Result<(tokio::process::Command, bool)> {
-    match &policy.mode {
-        SandboxMode::Disabled => {}
-        SandboxMode::Unrecognized(value) => bail!(
-            "BUILDER_SANDBOX={value:?} is not a recognized value (use 1, true, yes or on to enable the sandbox; 0, false, no, off or unset to disable it). Refusing to run the command."
-        ),
-        SandboxMode::Enabled => {
-            let Some(bwrap) = functional_bwrap() else {
-                bail!(
-                    "The shell sandbox is enabled (BUILDER_SANDBOX), but bubblewrap (`bwrap`) is not installed or cannot create namespaces here, and it is Linux-only. Refusing to run the command unsandboxed; install or fix bwrap, or unset BUILDER_SANDBOX."
-                );
-            };
-            create_protected_dirs(workspace_root)?;
-            let mut process = tokio::process::Command::new(bwrap);
-            process.args(bwrap_program_args(
-                workspace_root,
-                policy,
-                program,
-                program_args,
-            )?);
-            env::apply_scrubbed_env(&mut process);
-            process.current_dir(workspace_root);
-            return Ok((process, true));
-        }
+    if let Some(process) = maybe_wrap_bwrap(workspace_root, policy, || {
+        bwrap_program_args(workspace_root, policy, program, program_args)
+    })? {
+        return Ok((process, true));
     }
 
     let mut process = tokio::process::Command::new(program);

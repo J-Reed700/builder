@@ -3,10 +3,8 @@
 
 use super::{
     FieldPatch, OverrideAction, ProfileOverrides,
-    fields::{
-        FIELD_SPECS, Group, Header, canonicalize_key, find_spec, is_clear_sampling_token,
-        parse_env_var_name,
-    },
+    fields::{FIELD_SPECS, Group, Header, find_spec},
+    parsers::{canonicalize_key, is_clear_sampling_token, parse_env_var_name},
 };
 use crate::{Api, ModelSettings, PipelineSettings, ReasoningEffort, Secret};
 use anyhow::{Context, Result, bail, ensure};
