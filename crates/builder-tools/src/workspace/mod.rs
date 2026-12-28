@@ -197,7 +197,8 @@ impl Workspace {
             hooks,
             mcp: gate.honored(trust::MCP_FILE).clone(),
             trust_notice: gate.notice(),
-            permissions: PermissionRules::new(&policy.permissions),
+            permissions: PermissionRules::new(&policy.permissions)
+                .with_workspace_root(root.clone()),
             read_only: false,
             config_dir,
             root,
@@ -221,7 +222,7 @@ impl Workspace {
             hooks: self.hooks.clone(),
             mcp: Gated::Absent,
             trust_notice: None,
-            permissions: self.permissions.clone(),
+            permissions: self.permissions.clone().with_workspace_root(root.clone()),
             read_only: self.read_only,
             config_dir: self.config_dir.clone(),
             root,

@@ -126,7 +126,8 @@ pub(super) async fn run(
     timeout_secs: Option<u64>,
     sandbox: &SandboxPolicy,
 ) -> Result<String> {
-    let (mut process, _sandboxed) = sandbox::wrap_shell_command(root, command, sandbox)?;
+    let mut prepared = sandbox::wrap_shell_command_async(root, command, sandbox).await?;
+    let process = &mut prepared.command;
     #[cfg(unix)]
     process.process_group(0);
     let mut child = process

@@ -438,11 +438,13 @@ name = "builder-tools"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "builder-config",
  "builder-core",
  "builder-tools",
  "dunce",
  "fs2",
+ "futures-util",
  "globset",
  "ignore",
  "nix",
@@ -451,6 +453,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "subtle",
  "syn 2.0.119",
  "tempfile",
  "tokio",
