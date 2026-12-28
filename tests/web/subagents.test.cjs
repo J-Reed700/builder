@@ -335,7 +335,7 @@ describe('subagent panel, /tasks, transcript viewer, and approvals', () => {
     await app.flush();
     const turn = app.get('subagent-messages').querySelector('article');
     expect(turn.querySelector('.prose')).toBeNull();
-    expect(turn.querySelector('.tool-calls').textContent).toBe('list_files({})');
+    expect(turn.querySelector('.tool-step .tool-pill').textContent).toContain('list');
   });
 
   test('stale tasks and transcript responses or errors after refresh, chat switch, or close are ignored', async () => {

@@ -1,19 +1,22 @@
-// Connecting to the host (or its gateway), polling its status, and disconnecting.
+// Connecting to the host (or its gateway), live SSE streaming with polling fallback, and disconnecting.
 import { api, gatewayStatus, rememberToken, savedToken } from '../core/api.js';
 import { controls, drafts, posting, queued } from '../core/composer.js';
-import { $, copyText, el, error } from '../core/dom.js';
+import { $, clearNotices, copyText, el, error } from '../core/dom.js';
+import { setDrawer } from '../core/drawer.js';
+import { setInspector } from '../core/inspector.js';
+import { active, app, state } from '../core/state.js';
+import { resetChanges } from './changes.js';
 import { renderAttachments, resetFiles } from './files.js';
 import { resetMemories } from './memories.js';
 import { resetModels, syncComposerModels } from './models.js';
 import { metadata, openSession, renderSessions, resetSessions, sessions } from './sessions.js';
-import { setDrawer } from '../core/drawer.js';
-import { setInspector } from '../core/inspector.js';
 import { clearCommands, loadCommands } from './shell.js';
 import { isSubagentActive, renderSubagents, resetSubagents } from './subagents.js';
-import { active, app, state } from '../core/state.js';
 import { history } from './transcript.js';
 
 let polling = false, gatewayPoll = false, gatewayTimer = null, runsKey = '', afterRefresh;
+let sseAbort = null, sseActive = false, sseRetryTimer = null;
+
 function stopGatewayPoll() { clearInterval(gatewayTimer); gatewayTimer = null; }
 function startGatewayPoll() {
   if (gatewayTimer) return;
@@ -30,7 +33,8 @@ function showGatewaySetup(status) {
   $('gateway-state').textContent = status?.paired ? `${name || 'Your computer'} is offline. Start Builder there, or generate a fresh pairing command.` : 'Builder is waiting for a computer.';
   startGatewayPoll();
 }
-// `afterRefresh` runs when a poll has brought the chat up to date; the entry module passes it, so this module never imports the composer's run.
+
+// `afterRefresh` runs when a status update has brought the chat up to date; the entry module passes it, so this module never imports the composer's run.
 export async function initialize(onRefreshed) {
   afterRefresh = onRefreshed;
   try {
@@ -44,6 +48,7 @@ export async function initialize(onRefreshed) {
   } catch (e) { error(e.message); if (e.gateway) { showGatewaySetup(); return; } }
   if (savedToken()) connect(savedToken(), true); else $('login').hidden = false;
 }
+
 function applyApprovalCeiling(result) {
   const ceiling = result.approval_ceiling || (result.approval_locked ? 'read-only' : result.approval_mode) || 'ask';
   const rank = { 'read-only': 0, ask: 1, trust: 2 }, maxRank = rank[ceiling] ?? 1, select = $('approval-mode');
@@ -56,6 +61,7 @@ function applyApprovalCeiling(result) {
   select.title = maxRank === 0 ? 'The host was started read-only' : maxRank === 1 ? 'The host caps permissions at ask; restart with --approval trust to allow auto-approve' : '';
   app.approvalTitle = select.title;
 }
+
 // Polling backs off while nothing changes and while the page is hidden.
 const POLL_MS = 1200, POLL_IDLE_MAX_MS = 10000, POLL_HIDDEN_MS = 30000;
 let idleSteps = 0, pollTimer;
@@ -66,7 +72,7 @@ function pollDelay() {
 function schedulePoll() {
   clearTimeout(pollTimer);
   pollTimer = null;
-  if (!app.token || $('app').hidden) return;
+  if (!app.token || $('app').hidden || sseActive) return;
   pollTimer = setTimeout(async () => { await refresh(); schedulePoll(); }, pollDelay());
 }
 // Anything the user does, or a run that is working, returns polling to full speed.
@@ -74,36 +80,92 @@ function wake() { if (idleSteps) { idleSteps = 0; schedulePoll(); } }
 document.addEventListener('pointerdown', wake);
 document.addEventListener('keydown', wake);
 document.addEventListener('visibilitychange', () => { if (!document.hidden && app.token && !$('app').hidden) { idleSteps = 0; refresh().finally(schedulePoll); } });
+
+async function applyStatus(result) {
+  if (!app.token) return;
+  app.states = result.states; app.subagents = result.subagents || []; app.subagentApprovals = result.subagent_approvals || [];
+  $('workspace').textContent = result.workspace; $('workspace').title = result.workspace;
+  applyApprovalCeiling(result);
+  // After `controls`, which sets the select for the open chat.
+  controls();
+  const current = state().approval_mode || $('approval-mode').value;
+  $('permission').textContent = { ask: 'Changes need approval', 'read-only': 'Read only', trust: 'Auto · all tools approved' }[current];
+  $('permission').setAttribute('data-mode', current);
+  renderSessions(); renderSubagents();
+  const allKey = app.states.map(s => s.run_id + ':' + s.phase).join('|');
+  const activeSubagents = app.subagents.some(sa => isSubagentActive(sa.status));
+  const quiet = allKey === runsKey && !activeSubagents && !app.states.some(s => active(s) || s.phase === 'maintaining');
+  idleSteps = quiet ? idleSteps + 1 : 0;
+  if (allKey !== runsKey) { runsKey = allKey; await sessions(); }
+  const s = state(), key = [s.run_id, s.phase, s.notices?.length, s.transcript_version, app.selected].join('|');
+  // The chat's stored state changes with a run or a transcript, not with each notice.
+  const stored = [s.run_id, s.phase, s.transcript_version, app.selected].join('|');
+  if (app.selected && key !== app.historyKey) {
+    const version = app.epoch;
+    await Promise.all([history(), ...(stored !== app.metaKey ? [metadata()] : [])]);
+    if (version === app.epoch) { app.historyKey = key; app.metaKey = stored; }
+  }
+  afterRefresh();
+}
+
 export async function refresh() {
   if (polling || !app.token || $('app').hidden) return;
   polling = true;
   try {
-    const result = await api('status'); if (!app.token) return;
-    app.states = result.states; app.subagents = result.subagents || []; app.subagentApprovals = result.subagent_approvals || [];
-    $('workspace').textContent = result.workspace; $('workspace').title = result.workspace;
-    applyApprovalCeiling(result);
-    // After `controls`, which sets the select for the open chat.
-    controls();
-    const current = state().approval_mode || $('approval-mode').value;
-    $('permission').textContent = { ask: 'Changes need approval', 'read-only': 'Read only', trust: 'Auto · all tools approved' }[current];
-    $('permission').setAttribute('data-mode', current);
-    renderSessions(); renderSubagents();
-    const allKey = app.states.map(s => s.run_id + ':' + s.phase).join('|');
-    const activeSubagents = app.subagents.some(sa => isSubagentActive(sa.status));
-    const quiet = allKey === runsKey && !activeSubagents && !app.states.some(s => active(s) || s.phase === 'maintaining');
-    idleSteps = quiet ? idleSteps + 1 : 0;
-    if (allKey !== runsKey) { runsKey = allKey; await sessions(); }
-    const s = state(), key = [s.run_id, s.phase, s.notices?.length, s.transcript_version, app.selected].join('|');
-    // The chat's stored state changes with a run or a transcript, not with each notice.
-    const stored = [s.run_id, s.phase, s.transcript_version, app.selected].join('|');
-    if (app.selected && key !== app.historyKey) {
-      const version = app.epoch;
-      await Promise.all([history(), ...(stored !== app.metaKey ? [metadata()] : [])]);
-      if (version === app.epoch) { app.historyKey = key; app.metaKey = stored; }
-    }
-    afterRefresh();
+    const result = await api('status');
+    await applyStatus(result);
   } catch (e) { if (app.token) error(e.message + ' · No action is automatically resubmitted.'); } finally { polling = false; }
 }
+
+function stopEvents() {
+  clearTimeout(sseRetryTimer); sseRetryTimer = null;
+  sseActive = false;
+  if (sseAbort) { sseAbort.abort(); sseAbort = null; }
+}
+
+async function startEvents() {
+  stopEvents();
+  if (app.gatewayMode || !app.token || $('app').hidden || typeof AbortController !== 'function') return;
+  const version = app.connection;
+  const controller = new AbortController();
+  sseAbort = controller;
+  try {
+    const res = await fetch('/api/events', {
+      method: 'GET',
+      headers: { 'X-Builder-Token': app.token, Accept: 'text/event-stream' },
+      signal: controller.signal,
+      cache: 'no-store',
+    });
+    if (version !== app.connection) return;
+    const contentType = res.headers?.get?.('content-type') || '';
+    if (!res.ok || !contentType.includes('text/event-stream') || !res.body?.getReader) return;
+    sseActive = true;
+    clearTimeout(pollTimer); pollTimer = null;
+    const reader = res.body.getReader(), decoder = new TextDecoder();
+    let buffer = '';
+    while (version === app.connection) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+      let boundary;
+      while ((boundary = buffer.indexOf('\n\n')) !== -1) {
+        const frame = buffer.slice(0, boundary);
+        buffer = buffer.slice(boundary + 2);
+        const dataLines = frame.split('\n').filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart());
+        if (!dataLines.length) continue;
+        try { await applyStatus(JSON.parse(dataLines.join('\n'))); } catch { /* Ignore malformed event frame. */ }
+      }
+    }
+  } catch { /* Stream closed or aborted; fallback below handles reconnection. */ }
+  if (version !== app.connection) return;
+  const wasActive = sseActive;
+  sseActive = false;
+  if (wasActive && app.token && !$('app').hidden) {
+    schedulePoll();
+    sseRetryTimer = setTimeout(() => { startEvents(); }, 3000);
+  }
+}
+
 async function connect(value, remember) {
   const version = ++app.connection; app.token = value;
   try {
@@ -118,24 +180,25 @@ async function connect(value, remember) {
     $('login').hidden = true; $('gateway-setup').hidden = true; $('app').hidden = false; $('error').hidden = true;
     await Promise.all([sessions(), loadCommands()]);
     const latest = app.states.at(-1); if (latest?.session) await openSession(latest.session); else await openSession(null);
-    await refresh(); idleSteps = 0; schedulePoll();
+    await refresh(); idleSteps = 0; schedulePoll(); startEvents();
   } catch (e) {
     if (version !== app.connection) return;
     if (app.gatewayMode) showGatewaySetup(); else { app.token = ''; if (remember && /token/i.test(e.message)) rememberToken(''); $('app').hidden = true; $('login').hidden = false; }
     error(e.message);
   }
 }
+
 const DIALOGS = ['folder-dialog', 'palette-dialog', 'manage-dialog', 'export-dialog', 'file-dialog', 'settings-dialog', 'memory-dialog', 'schedules-dialog', 'doctor-dialog', 'tasks-dialog', 'subagent-dialog'];
 $('connect').onsubmit = event => { event.preventDefault(); const value = $('token').value.trim(); $('token').value = ''; connect(value, $('remember').checked); };
 $('profile').onchange = () => { app.newModel = ''; syncComposerModels(); };
 $('disconnect').onclick = () => {
-  clearTimeout(pollTimer); pollTimer = null;
+  clearTimeout(pollTimer); pollTimer = null; stopEvents();
   app.token = app.gatewayMode ? 'gateway' : ''; rememberToken(''); app.newFolder = ''; app.newModel = ''; app.planMode = false; app.planFor = ''; app.attachments = []; clearCommands(); renderAttachments(); setDrawer(false); setInspector(false);
-  resetFiles(); resetMemories(); resetModels(); resetSubagents(); $('model').replaceChildren();
+  resetFiles(); resetChanges(); resetMemories(); resetModels(); resetSubagents(); $('model').replaceChildren();
   for (const id of DIALOGS) $(id).close();
   app.connection++; app.epoch++; resetSessions(); app.selected = null; app.items = []; app.states = []; app.subagents = []; app.subagentApprovals = []; app.info = null; app.sessionItems = []; drafts.clear(); queued.clear(); posting.clear();
   $('app').hidden = true; if (app.gatewayMode) showGatewaySetup(); else $('login').hidden = false;
-  $('messages').replaceChildren(); $('sessions').replaceChildren(); $('prompt').value = ''; $('error').hidden = true; $('toast').hidden = true;
+  $('messages').replaceChildren(); $('sessions').replaceChildren(); $('prompt').value = ''; $('error').hidden = true; clearNotices();
 };
 $('create-invitation').onclick = async () => {
   $('create-invitation').disabled = true; $('error').hidden = true;

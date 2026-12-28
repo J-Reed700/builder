@@ -1,5 +1,7 @@
-// Markdown, built from text nodes only.
+// Markdown, built from text nodes and pure DOM elements only (zero innerHTML).
+import { renderDiff } from './diff.js';
 import { copyText, el } from './dom.js';
+import { highlightCode } from './highlight.js';
 
 // A link whose text names one host while pointing at another is the classic
 // disguise. Such a link, one with credentials in it, and one that is not
@@ -36,16 +38,17 @@ function appendInline(parent, text) {
   if (last < text.length) parent.append(document.createTextNode(text.slice(last)));
 }
 function renderCodeBlock(lang, code) {
-  const block = el('div', 'code-block'), heading = el('div', 'code-heading'), pre = document.createElement('pre');
+  const block = el('div', 'code-block'), heading = el('div', 'code-heading');
   const copy = el('button', 'quiet', 'Copy'); copy.type = 'button';
-  if (/^(diff|patch)$/i.test(lang)) {
-    code.split('\n').forEach((line, idx, all) => {
-      const kind = line.startsWith('@@') ? 'diff-hunk' : line.startsWith('+') && !line.startsWith('+++') ? 'diff-add' : line.startsWith('-') && !line.startsWith('---') ? 'diff-del' : '';
-      pre.append(el('span', kind ? `diff-line ${kind}` : 'diff-line', idx + 1 < all.length ? line + '\n' : line));
-    });
-  } else pre.textContent = code;
   copy.onclick = () => copyText(code, copy, 'Clipboard unavailable. Select the code and copy it manually.');
-  heading.append(el('span', '', lang || 'code'), copy); block.append(heading, pre);
+  heading.append(el('span', 'code-lang', lang || 'code'), copy);
+  if (/^(diff|patch)$/i.test(lang)) {
+    block.append(heading, renderDiff(code, { header: false }));
+  } else {
+    const pre = document.createElement('pre');
+    pre.append(highlightCode(code, lang));
+    block.append(heading, pre);
+  }
   return block;
 }
 function renderMarkdownBlocks(div, text) {
@@ -89,9 +92,16 @@ function renderMarkdownBlocks(div, text) {
   }
   flush();
 }
+// Auto-close an unclosed triple-backtick fence (common while streaming live output)
+// so code inside it never spills out as broken headings or lists.
+function closeOpenFence(content) {
+  const normalized = content.replace(/\r\n/g, '\n');
+  const fences = normalized.match(/^```/gm);
+  return fences && fences.length % 2 === 1 ? normalized + '\n```' : normalized;
+}
 export function prose(content) {
   const div = el('div', 'prose');
-  for (const part of content.split(/(^```[^\n]*\n[\s\S]*?^```\s*$)/gm)) {
+  for (const part of closeOpenFence(content).split(/(^```[^\n]*\n[\s\S]*?^```\s*$)/gm)) {
     if (!part) continue;
     if (part.startsWith('```')) {
       const first = part.indexOf('\n');

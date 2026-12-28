@@ -46,6 +46,7 @@ pub(super) fn spawn_worker(
             let finish = FinishRun(run.clone());
             let _permit = permit;
             let wake = Arc::clone(&shared.subagent_wake);
+            let events_tx = shared.events_tx.clone();
             let result =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
                     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -75,6 +76,7 @@ pub(super) fn spawn_worker(
                 state.approval = None;
                 state.reply = None;
             }
+            events_tx.send_modify(|seq| *seq = seq.wrapping_add(1));
             wake.notify_one();
         })
         .map(drop)
@@ -203,9 +205,12 @@ async fn drive_run(
     drop(store);
     drop(guard);
     run.done.store(true, Ordering::Release);
-    let mut state = locked(&run.snapshot);
-    state.phase = ending.phase;
-    state.error = ending.error;
+    {
+        let mut state = locked(&run.snapshot);
+        state.phase = ending.phase;
+        state.error = ending.error;
+    }
+    shared.notify_event();
     Ok(())
 }
 
@@ -256,7 +261,8 @@ async fn drive_opened(
     }
     let mut emit = |event: AgentEvent| {
         locked(policy).end_grants_on(&event);
-        event_update(run, event)
+        event_update(run, event);
+        shared.notify_event();
     };
     let approval_cancel = cancel.clone();
     let switches_before = state.router.profile_switches();
@@ -274,7 +280,13 @@ async fn drive_opened(
             Action::Shell { command, .. } | Action::ShellBg { command } => shell_grant(command),
             _ => None,
         };
-        let choice = prompt_browser(run, asked.action, grant.as_ref(), &approval_cancel);
+        let choice = prompt_browser(
+            run,
+            asked.action,
+            grant.as_ref(),
+            &approval_cancel,
+            Some(&shared.events_tx),
+        );
         let mut choice = Some(choice);
         locked(policy).ask_with(asked.action, |_, _| {
             choice.take().unwrap_or(ApprovalChoice::No)
@@ -321,6 +333,7 @@ async fn drive_opened(
     let ending = Ending::of(result, assessment.as_ref());
     let maintenance = ending.phase == Phase::Complete && agent.memory.is_some();
     ending.show(run, assessment.as_ref(), maintenance);
+    shared.notify_event();
     if maintenance {
         // A completed run stays complete when its upkeep cannot start; the
         // chat says why, as the terminal's status does.

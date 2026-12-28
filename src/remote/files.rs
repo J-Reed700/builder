@@ -45,10 +45,15 @@ pub(super) const ATTACHMENT_LIMIT: usize = 256 * 1024;
 const ATTACHMENT_COUNT: usize = 16;
 const LIST_LIMIT: usize = 2000;
 const PATH_LIMIT: usize = 4096;
+const SEARCH_WALK_LIMIT: usize = 4000;
+const SEARCH_MAX_DEPTH: usize = 10;
+const SEARCH_DEFAULT_LIMIT: usize = 25;
+const SEARCH_MAX_LIMIT: usize = 100;
 
 pub(super) fn router() -> Router<Arc<Shared>> {
     Router::new()
         .route("/api/files", get(list))
+        .route("/api/files/search", get(search))
         .route("/api/file", get(read))
 }
 
@@ -182,6 +187,112 @@ impl Policy {
             global: Gitignore::global().0,
             rules: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// The canonical chat folder root guarded by this policy.
+    pub(super) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Whether `relative` is permitted under this policy without requiring it
+    /// to still exist on disk (so deleted tracked files in git diffs can be
+    /// checked cleanly against dotfiles, sensitive names, and ignore rules).
+    pub(super) fn allows_relative_path(&self, relative: &str) -> bool {
+        if relative.contains('\0') || relative.trim().len() > PATH_LIMIT {
+            return false;
+        }
+        let mut shown = PathBuf::new();
+        for component in Path::new(relative.trim()).components() {
+            match component {
+                Component::Normal(name) => shown.push(name),
+                Component::CurDir => {}
+                _ => return false,
+            }
+        }
+        if shown.as_os_str().is_empty() || refuse_hidden(&shown).is_err() {
+            return false;
+        }
+        let joined = self.root.join(&shown);
+        if joined.exists() {
+            return self.resolve(relative).is_ok();
+        }
+        let Some(from_host) = joined.strip_prefix(&self.host_root).ok() else {
+            return false;
+        };
+        if refuse_sensitive(from_host).is_err() {
+            return false;
+        }
+        if self.refuse_ignored(&joined, &shown).is_err() {
+            return false;
+        }
+        !self
+            .excluded
+            .iter()
+            .any(|excluded| joined.starts_with(excluded))
+    }
+
+    /// Recursively search visible files under the policy root using
+    /// case-insensitive substring and fuzzy subsequence matching.
+    pub(super) fn search(&self, query: &str, limit: usize) -> (Vec<(String, u64)>, bool) {
+        let needle = query.trim().to_lowercase();
+        let mut stack: Vec<(PathBuf, usize)> = vec![(self.root.clone(), 0)];
+        let mut matches: Vec<(u32, String, u64)> = Vec::new();
+        let mut visited = 0usize;
+        let mut truncated = false;
+
+        while let Some((dir, depth)) = stack.pop() {
+            let Ok(read_dir) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut entries: Vec<String> = read_dir
+                .filter_map(|e| e.ok()?.file_name().into_string().ok())
+                .collect();
+            entries.sort();
+            for name in entries {
+                visited += 1;
+                if visited > SEARCH_WALK_LIMIT {
+                    truncated = true;
+                    break;
+                }
+                let Some((kind, size)) = self.entry(&dir, &name) else {
+                    continue;
+                };
+                let Ok(rel) = dir.strip_prefix(&self.root) else {
+                    continue;
+                };
+                let rel_path = rel.join(&name);
+                match kind {
+                    EntryKind::Dir => {
+                        if depth < SEARCH_MAX_DEPTH {
+                            stack.push((dir.join(&name), depth + 1));
+                        }
+                    }
+                    EntryKind::File => {
+                        let shown = show(&rel_path);
+                        if let Some(score) = score_path(&shown, &needle) {
+                            matches.push((score, shown, size.unwrap_or(0)));
+                        }
+                    }
+                }
+            }
+            if truncated {
+                break;
+            }
+        }
+        matches.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.len().cmp(&b.1.len()))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        if matches.len() > limit {
+            truncated = true;
+            matches.truncate(limit);
+        }
+        let files = matches
+            .into_iter()
+            .map(|(_, path, size)| (path, size))
+            .collect();
+        (files, truncated)
     }
 
     /// The canonical path of `relative`, which names something visible.
@@ -708,8 +819,52 @@ struct FileQuery {
     path: String,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SearchQuery {
+    workspace: Option<String>,
+    #[serde(default)]
+    q: String,
+    limit: Option<usize>,
+}
+
+/// Lower scores sort first: exact filename match, filename prefix, filename
+/// substring, path substring, fuzzy subsequence. Returns `None` on no match.
+fn score_path(path: &str, needle: &str) -> Option<u32> {
+    if needle.is_empty() {
+        return Some(100);
+    }
+    let lower = path.to_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    if base == needle {
+        return Some(0);
+    }
+    if base.starts_with(needle) {
+        return Some(1);
+    }
+    if base.contains(needle) {
+        return Some(2);
+    }
+    if lower.contains(needle) {
+        return Some(3);
+    }
+    // Case-insensitive subsequence match with boundary bonus.
+    let mut chars = needle.chars().peekable();
+    let mut gaps = 0u32;
+    let mut matched_any = false;
+    for ch in lower.chars() {
+        if chars.peek().is_some_and(|&want| want == ch) {
+            chars.next();
+            matched_any = true;
+        } else if matched_any && chars.peek().is_some() {
+            gaps = gaps.saturating_add(1);
+        }
+    }
+    chars.peek().is_none().then_some(10u32.saturating_add(gaps))
+}
+
 /// Run `work` on the blocking pool against the policy of the folder `workspace`.
-async fn with_policy<T: Send + 'static>(
+pub(super) async fn with_policy<T: Send + 'static>(
     shared: Arc<Shared>,
     workspace: Option<String>,
     work: impl FnOnce(&Policy) -> Result<T, FileError> + Send + 'static,
@@ -772,6 +927,28 @@ async fn list(State(shared): State<Arc<Shared>>, Query(query): Query<FilesQuery>
     })
     .await;
     match listed {
+        Ok(body) => Json(body).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
+async fn search(State(shared): State<Arc<Shared>>, Query(query): Query<SearchQuery>) -> Response {
+    let q = query.q;
+    let limit = query
+        .limit
+        .unwrap_or(SEARCH_DEFAULT_LIMIT)
+        .clamp(1, SEARCH_MAX_LIMIT);
+    let q_clone = q.clone();
+    let found = with_policy(shared, query.workspace, move |policy| {
+        let (files, truncated) = policy.search(&q_clone, limit);
+        let entries: Vec<_> = files
+            .into_iter()
+            .map(|(path, size)| json!({ "path": path, "size": size }))
+            .collect();
+        Ok(json!({ "query": q_clone, "files": entries, "truncated": truncated }))
+    })
+    .await;
+    match found {
         Ok(body) => Json(body).into_response(),
         Err(error) => error.into_response(),
     }
@@ -952,5 +1129,30 @@ mod tests {
             policy.read(".env", 1024),
             Err(FileError::Forbidden(_))
         ));
+    }
+
+    #[test]
+    fn file_search_ranks_fuzzy_matches_and_hides_dotfiles_and_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        std::fs::create_dir_all(ws.join("src/remote")).unwrap();
+        std::fs::write(ws.join(".gitignore"), "ignored.rs\n").unwrap();
+        std::fs::write(ws.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(ws.join("src/remote/http.rs"), "fn http() {}\n").unwrap();
+        std::fs::write(ws.join("ignored.rs"), "hidden\n").unwrap();
+        std::fs::write(ws.join(".env"), "SECRET=1\n").unwrap();
+
+        let p = policy(ws);
+        let (all, truncated) = p.search("", 20);
+        assert!(!truncated);
+        let paths: Vec<&str> = all.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(paths, vec!["src/main.rs", "src/remote/http.rs"]);
+
+        let (fuzzy, _) = p.search("srh", 10);
+        assert_eq!(fuzzy.len(), 1);
+        assert_eq!(fuzzy[0].0, "src/remote/http.rs");
+
+        let (exact, _) = p.search("http.rs", 10);
+        assert_eq!(exact[0].0, "src/remote/http.rs");
     }
 }

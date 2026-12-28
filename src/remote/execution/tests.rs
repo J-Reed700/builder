@@ -373,7 +373,7 @@ async fn approval_prompt_does_not_hold_policy_lock_and_wakes_immediately_on_canc
             timeout_secs: None,
         };
         let grant = shell_grant("cargo test");
-        prompt_browser(&run_for_prompt, &action, grant.as_ref(), &cancel_rx)
+        prompt_browser(&run_for_prompt, &action, grant.as_ref(), &cancel_rx, None)
     });
     // Wait until the approval is published on the snapshot.
     for _ in 0..50 {
@@ -485,4 +485,66 @@ async fn begin_validates_submission_preconditions_before_mutating_profile_or_gra
     assert!(policy.lock().unwrap().session_summary().is_some());
     assert_eq!(agent.profile.model, config.profiles["local"].model);
     assert!(!state.router.plan_mode());
+}
+
+#[tokio::test]
+async fn sse_events_emits_initial_and_live_updates_and_closes_on_shutdown() {
+    use futures_util::StreamExt;
+    use tower::ServiceExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    Config::default().save(home.path()).unwrap();
+    let control = crate::remote::RemoteControl::new(RemoteOptions {
+        home: home.path().into(),
+        config_home: home.path().into(),
+        workspace: workspace.path().into(),
+        ..options_with_approval(ApprovalMode::Ask)
+    })
+    .unwrap();
+    let token = control.token().to_owned();
+    let router = control.router();
+    let request = axum::http::Request::builder()
+        .method("GET")
+        .uri("/api/events")
+        .header("x-builder-token", token)
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = router.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/event-stream")
+    );
+    let mut stream = response.into_body().into_data_stream();
+    let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let first_text = String::from_utf8_lossy(&first);
+    assert!(first_text.contains("event: status"), "{first_text}");
+    assert!(
+        first_text.contains("\"approval_mode\":\"ask\""),
+        "{first_text}"
+    );
+
+    // Trigger a live update and verify the SSE stream pushes a new status frame.
+    control.shared.notify_event();
+    let second = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let second_text = String::from_utf8_lossy(&second);
+    assert!(second_text.contains("event: status"), "{second_text}");
+
+    // Shutting down closes the stream cleanly instead of hanging.
+    control.cancel();
+    let ended = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .unwrap();
+    assert!(ended.is_none());
 }

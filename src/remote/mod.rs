@@ -3,6 +3,7 @@
 mod auth;
 mod catalog;
 mod ceiling;
+mod changes;
 mod commands;
 pub mod connection;
 mod diagnostics;
@@ -330,9 +331,17 @@ struct Shared {
     shutdown_tx: watch::Sender<bool>,
     /// Wakes the background subagent pump immediately after run/subagent changes.
     subagent_wake: Arc<Notify>,
+    /// Monotonic signal bumped whenever live status changes, waking `/api/events` SSE clients.
+    events_tx: watch::Sender<u64>,
+    /// Concurrent `/api/events` SSE client limit (separate from short-lived `readers`).
+    sse_clients: Arc<Semaphore>,
 }
 
 impl Shared {
+    /// Wake any connected `/api/events` SSE listeners with fresh state.
+    pub(crate) fn notify_event(&self) {
+        self.events_tx.send_modify(|seq| *seq = seq.wrapping_add(1));
+    }
     /// The approvals granted in `session` and the config's allow lists as
     /// they are now. A chat keeps its policy from one run to the next, so a
     /// grant lasts for the chat, while the allow lists follow the config that
@@ -430,6 +439,7 @@ impl RemoteControl {
         stack.config().check_run(stack.name(), &resolved.profile)?;
         let token = load_token(&options.home)?;
         let (shutdown_tx, _) = watch::channel(false);
+        let (events_tx, _) = watch::channel(0u64);
         let shared = Arc::new(Shared {
             paths: error::HostPaths::of(&options),
             options,
@@ -447,6 +457,8 @@ impl RemoteControl {
             subagent_pump_started: AtomicBool::new(false),
             shutdown_tx,
             subagent_wake: Arc::new(Notify::new()),
+            events_tx,
+            sse_clients: Arc::new(Semaphore::new(16)),
         });
         subagents::ensure_background_pump(&shared);
         Ok(Self { shared })
@@ -464,6 +476,7 @@ impl RemoteControl {
         subagents::ensure_background_pump(&self.shared);
         let api = Router::new()
             .merge(catalog::router())
+            .merge(changes::router())
             .merge(commands::router())
             .merge(execution::router())
             .merge(memory::router())
@@ -511,6 +524,7 @@ impl RemoteControl {
     fn cancel(&self) {
         self.shared.closing.store(true, Ordering::Release);
         let _ = self.shared.shutdown_tx.send(true);
+        self.shared.notify_event();
         self.shared.subagents.stop_all();
         for run in locked(&self.shared.registry).runs.values() {
             if let Some(cancel) = &locked(&run.snapshot).cancel {

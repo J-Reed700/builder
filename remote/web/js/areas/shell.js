@@ -1,26 +1,29 @@
-// The page's frame: the phone drawer, the command palette and the keys that reach both.
+// The page's frame: collapsible sidebar, phone drawer, command palette, theme, and global shortcuts.
 import { api } from '../core/api.js';
-import { openDoctor } from './doctor.js';
 import { $, el, empty, folderLabel, notice } from '../core/dom.js';
 import { isDrawerOpen, setDrawer } from '../core/drawer.js';
+import { icon } from '../core/icons.js';
+import { setInspector } from '../core/inspector.js';
+import { app } from '../core/state.js';
+import { openDoctor } from './doctor.js';
 import { browse } from './files.js';
 import { openMemory } from './memories.js';
 import { openSchedules } from './schedules.js';
 import { openSession } from './sessions.js';
 import { escalate, openSettings } from './settings.js';
 import { openTasks } from './subagents.js';
-import { app } from '../core/state.js';
-import { setInspector } from '../core/inspector.js';
 
 let commands = [], paletteItems = [], paletteIndex = 0;
+
 function press(id) {
   const button = $(id);
   if (button.hidden || button.disabled) notice('That command is not available for this chat right now.');
   else button.click();
 }
+
 // The slash commands come from GET /api/commands; each one the host lists maps to an action here.
 const COMMAND_ACTIONS = {
-  '/status': () => setInspector(true), '/todo': () => setInspector(true),
+  '/status': () => setInspector(true, 'activity'), '/todo': () => setInspector(true, 'activity'),
   '/model': () => openSettings(), '/profile': () => openSettings(), '/routing': () => openSettings(),
   '/plan': () => press('plan-toggle'), '/escalate': () => escalate(),
   '/schedule': () => openSchedules(), '/memory': () => openMemory(), '/tasks': () => openTasks(),
@@ -28,15 +31,21 @@ const COMMAND_ACTIONS = {
   '/compact': () => press('compact'), '/cancel': () => press('cancel-turn'),
   '/undo': () => press('undo'), '/rewind': () => press('rewind'), '/attach': () => press('attach-open'),
 };
+
+export function getCommands() { return commands; }
+export function runHostCommand(command) {
+  const action = COMMAND_ACTIONS[command.name] || (() => notice(`${command.name} is only available in the terminal.`));
+  action();
+}
+
 export async function loadCommands() {
   try { commands = (await api('commands')).commands; } catch { commands = []; /* An older host has no command list; local actions still work. */ }
   if (!$('palette-dialog').open) return;
-  // Opened before the list arrived: the commands go in above what it showed, so
-  // an entry the person had already moved to stays the selected one.
   const chosen = paletteIndex ? paletteItems[paletteIndex].label : null;
   renderPalette();
   if (chosen) movePalette(paletteItems.findIndex(entry => entry.label === chosen) - paletteIndex);
 }
+
 function buildPaletteEntries(query) {
   const q = query.trim().toLowerCase();
   const local = [
@@ -45,10 +54,9 @@ function buildPaletteEntries(query) {
   ];
   if (!app.selected) local.push({ label: 'Choose workspace folder', detail: 'Workspace', run: () => browse(app.newFolder) });
   if (app.selected && app.info && !app.info.archived) local.push({ label: 'Export transcript', detail: 'Chat', run: () => $('export').click() });
-  // An older host has no options; the palette works the same without them.
   const fromHost = commands.map(c => {
     const options = Array.isArray(c.options) ? c.options : [];
-    const entry = { label: c.usage, detail: c.summary, run: COMMAND_ACTIONS[c.name] || (() => notice(`${c.name} is only available in the terminal.`)) };
+    const entry = { label: c.usage, detail: c.summary, run: () => runHostCommand(c) };
     if (options.length) {
       entry.hint = options.map(o => o.term).filter(Boolean).join(' · ');
       entry.title = options.map(o => `${o.term} — ${o.description}`).join('\n');
@@ -58,6 +66,7 @@ function buildPaletteEntries(query) {
   const chats = app.sessionItems.map(s => ({ label: s.title, detail: folderLabel(s.folder), run: () => openSession(s.id, s.title) }));
   return [...fromHost, ...local, ...chats].filter(entry => !q || entry.label.toLowerCase().includes(q) || entry.detail.toLowerCase().includes(q) || (entry.hint || '').toLowerCase().includes(q));
 }
+
 function renderPalette() {
   paletteItems = buildPaletteEntries($('palette-input').value);
   paletteIndex = Math.min(paletteIndex, Math.max(0, paletteItems.length - 1));
@@ -83,6 +92,20 @@ function movePalette(step) {
   if (!paletteItems.length) return;
   paletteIndex = (paletteIndex + step + paletteItems.length) % paletteItems.length; renderPalette();
 }
+
+const SIDEBAR_KEY = 'builder-remote-sidebar';
+function setSidebarCollapsed(collapsed) {
+  app.sidebarCollapsed = collapsed;
+  $('app').setAttribute('data-sidebar-collapsed', String(collapsed));
+  $('sidebar-toggle').setAttribute('aria-pressed', String(collapsed));
+}
+try { if (localStorage.getItem(SIDEBAR_KEY) === 'collapsed') setSidebarCollapsed(true); } catch { /* Storage disabled. */ }
+$('sidebar-toggle').onclick = () => {
+  const next = !app.sidebarCollapsed;
+  setSidebarCollapsed(next);
+  try { localStorage.setItem(SIDEBAR_KEY, next ? 'collapsed' : 'open'); } catch { /* Storage disabled. */ }
+};
+
 $('palette-open').onclick = () => openPalette();
 $('palette-input').oninput = () => { paletteIndex = 0; renderPalette(); };
 $('palette-input').onkeydown = event => {
@@ -90,15 +113,24 @@ $('palette-input').onkeydown = event => {
   else if (event.key === 'ArrowUp') { event.preventDefault(); movePalette(-1); }
   else if (event.key === 'Enter' && paletteItems[paletteIndex]) { event.preventDefault(); runPaletteEntry(paletteItems[paletteIndex]); }
 };
+
 document.addEventListener('keydown', event => {
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
     event.preventDefault();
     if ($('palette-dialog').open) $('palette-dialog').close(); else openPalette();
     return;
   }
+  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'b' && !$('app').hidden) {
+    event.preventDefault();
+    $('sidebar-toggle').click();
+    return;
+  }
   if (event.key === 'Escape') {
-    if (isDrawerOpen()) setDrawer(false);
-    if ($('chat-tools').open) { $('chat-tools').open = false; $('chat-tools').querySelector('summary').focus(); }
+    if (isDrawerOpen()) { setDrawer(false); return; }
+    if ($('chat-tools').open) { $('chat-tools').open = false; $('chat-tools').querySelector('summary').focus(); return; }
+    if (!$('composer-popover').hidden) return;
+    if (!document.querySelector('dialog[open]') && !$('pause').hidden) $('pause').click();
+    return;
   }
   if (!isDrawerOpen() || event.key !== 'Tab') return;
   const focusable = [...$('drawer').querySelectorAll('button, input, select')].filter(item => !item.disabled && item.getClientRects().length);
@@ -127,10 +159,18 @@ const THEME_KEY = 'builder-remote-theme';
 function applyTheme(theme) {
   const light = theme === 'light';
   document.documentElement.dataset.theme = light ? 'light' : 'dark';
-  $('theme-toggle').textContent = light ? '☾' : '☀';
-  $('theme-toggle').setAttribute('aria-pressed', String(light));
+  const btn = $('theme-toggle');
+  btn.replaceChildren(icon(light ? 'moon' : 'sun'));
+  btn.setAttribute('aria-pressed', String(light));
+  btn.setAttribute('aria-label', light ? 'Switch to dark theme' : 'Switch to light theme');
 }
-try { const saved = localStorage.getItem(THEME_KEY); if (saved === 'light') applyTheme('light'); } catch { /* Storage disabled. */ }
+(() => {
+  let saved = null;
+  try { saved = localStorage.getItem(THEME_KEY); } catch { /* Storage disabled. */ }
+  const preferred = saved === 'light' || saved === 'dark' ? saved
+    : typeof matchMedia === 'function' && matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+  applyTheme(preferred);
+})();
 $('theme-toggle').onclick = () => {
   const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
   applyTheme(next);
