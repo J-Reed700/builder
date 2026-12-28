@@ -11,6 +11,13 @@ export function el(tagName, className, text) {
   if (text !== undefined) node.textContent = text;
   return node;
 }
+// The page redraws while people click. A click is lost when the button under it
+// is replaced, or put back, between the press and the release; WebKit loses it
+// even when only the button's text node is. So what stays on screen keeps its nodes.
+export function setText(node, text) { if (node.firstChild) node.firstChild.data = text; else node.append(text); }
+export function setChildren(parent, nodes) {
+  if (nodes.length !== parent.childNodes.length || nodes.some((node, index) => node !== parent.childNodes[index])) parent.replaceChildren(...nodes);
+}
 export function tag(text, tone) {
   const node = el('span', 'tag', text);
   if (tone) node.setAttribute('data-tone', tone);

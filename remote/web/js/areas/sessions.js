@@ -1,7 +1,7 @@
 // The chat list, and opening a chat.
 import { api } from '../core/api.js';
 import { controls, drafts, saveDraft } from '../core/composer.js';
-import { $, el, error, guard, notice } from '../core/dom.js';
+import { $, el, error, guard, notice, setChildren, setText } from '../core/dom.js';
 import { setDrawer } from '../core/drawer.js';
 import { renderAttachments } from './files.js';
 import { syncComposerModels } from './models.js';
@@ -10,23 +10,31 @@ import { history, renderMessages, scrollToEnd } from './transcript.js';
 
 let listVersion = 0, nextSessions = null, searchTimer;
 const sessionsCache = new WeakMap();
+// Each chat keeps its button from one redraw to the next (see `setChildren`).
+const rowButtons = new Map();
+function rowButton(id) {
+  if (!rowButtons.has(id)) { const button = el('button'); button.append(el('span', 'chat-name'), el('small')); rowButtons.set(id, button); }
+  return rowButtons.get(id);
+}
 export function renderSessions() {
   const container = $('sessions');
   const rows = app.sessionItems.map(s => ({ s, run: app.states.find(r => r.session === s.id), hasDraft: drafts.has(s.id) }));
   const key = JSON.stringify([app.selected, nextSessions, rows.map(({ s, run, hasDraft }) => [s.id, s.title, s.folder, s.profile, hasDraft, run?.phase, Boolean(run?.approval)])]);
   if (sessionsCache.get(container) === key) return;
   sessionsCache.set(container, key);
-  const fragment = document.createDocumentFragment();
-  for (const { s, run, hasDraft } of rows) {
-    const button = el('button'), detail = el('small', '', run ? phaseLabel(run.phase) : (s.folder ? s.folder + ' · ' : '') + s.profile);
-    if (hasDraft) detail.textContent += ' · Draft';
+  const nodes = rows.map(({ s, run, hasDraft }) => {
+    const button = rowButton(s.id), [name, detail] = button.children;
+    setText(name, s.title);
+    setText(detail, (run ? phaseLabel(run.phase) : (s.folder ? s.folder + ' · ' : '') + s.profile) + (hasDraft ? ' · Draft' : ''));
     button.title = s.title;
     button.className = [s.id === app.selected ? 'selected' : '', run && active(run) ? 'running' : '', run?.approval ? 'attention' : ''].filter(Boolean).join(' ');
     button.setAttribute('aria-current', s.id === app.selected ? 'page' : 'false');
-    button.append(el('span', 'chat-name', s.title), detail); button.onclick = () => openSession(s.id, s.title); fragment.append(button);
-  }
-  if (!rows.length) fragment.append(el('p', '', 'No matching chats.'));
-  container.replaceChildren(fragment); $('more-sessions').hidden = nextSessions === null;
+    button.onclick = () => openSession(s.id, s.title);
+    return button;
+  });
+  for (const id of rowButtons.keys()) if (!rows.some(({ s }) => s.id === id)) rowButtons.delete(id);
+  if (!nodes.length) nodes.push(el('p', '', 'No matching chats.'));
+  setChildren(container, nodes); $('more-sessions').hidden = nextSessions === null;
 }
 export async function sessions(more = false) {
   const version = ++listVersion, search = $('search').value, archive = $('chat-filter').value;
@@ -75,4 +83,4 @@ $('more-sessions').onclick = guard(() => sessions(true));
 $('search').oninput = () => { clearTimeout(searchTimer); searchTimer = setTimeout(guard(() => sessions()), 250); };
 $('chat-filter').onchange = guard(() => sessions());
 
-export function resetSessions() { clearTimeout(searchTimer); searchTimer = null; listVersion++; sessionsCache.delete($('sessions')); }
+export function resetSessions() { clearTimeout(searchTimer); searchTimer = null; listVersion++; sessionsCache.delete($('sessions')); rowButtons.clear(); }

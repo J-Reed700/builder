@@ -236,6 +236,17 @@ test('disconnect clears the poll timer and logged-out visibility changes do not 
   expect(app.calls.filter(c => c.path === '/api/status')).toHaveLength(before);
 });
 
+test('a changed chat keeps its button, and its text node, so a click across a refresh lands', async () => {
+  app = await boot(); await app.login(); await app.open();
+  const nodes = () => [app.get('sessions').querySelector('button'), ...[...app.get('sessions').querySelectorAll('button:first-child *')].map(n => n.firstChild),
+    ...['archive-chat', 'undo', 'rewind', 'folder'].map(id => app.get(id).firstChild)];
+  const before = nodes(), detail = before[2].data;
+  app.state.states = [{ run_id: 'r1', session: 'one', phase: 'working', notices: [], todos: [] }];
+  await app.poll();
+  expect(before[2].data).not.toBe(detail);
+  nodes().forEach((node, index) => expect(node).toBe(before[index]));
+});
+
 test('unchanged polls preserve session button nodes and disconnect clears pending search timers', async () => {
   app = await boot();
   await app.login();

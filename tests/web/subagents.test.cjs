@@ -267,6 +267,20 @@ describe('subagent panel, /tasks, transcript viewer, and approvals', () => {
       allow: true,
     });
   });
+  test('a running subagent keeps its Stop button while its time ticks, and loses it when done', async () => {
+    await ready();
+    const show = async subagents => { route('/api/status', { workspace: '/tmp/ws', approval_mode: 'ask', states: [{ phase: 'idle', session: 'one' }], subagents, subagent_approvals: [] }); await app.poll(); };
+    const buttons = () => [...app.get('subagents-list').querySelectorAll('button')];
+    await show([sampleSubagent()]);
+    const [inspect, stop] = buttons(), label = stop.firstChild;
+    await show([sampleSubagent({ elapsed_ms: 126000 })]);
+    expect(text('subagents-list')).toContain('2m 06s');
+    expect(buttons()).toEqual([inspect, stop]); expect(buttons()[1]).toBe(stop); expect(stop.firstChild).toBe(label);
+    await show([sampleSubagent({ elapsed_ms: 127000, status: 'completed' })]);
+    expect(buttons()).toHaveLength(1); expect(buttons()[0]).toBe(inspect);
+    await show([sampleSubagent({ session_id: 'child-other' })]);
+    expect(buttons()).toHaveLength(2); expect(buttons()[0]).not.toBe(inspect);
+  });
   test('a stop that matched nothing says so, and only the Tasks list reloads after a stop', async () => {
     await ready();
     route('/api/status', { workspace: '/tmp/ws', approval_mode: 'ask', states: [{ phase: 'idle', session: 'one' }], subagents: [sampleSubagent()], subagent_approvals: [] });

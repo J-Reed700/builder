@@ -1,6 +1,6 @@
 // Live subagent panel below the composer, /tasks modal, and child transcript viewer.
 import { api } from '../core/api.js';
-import { $, button, card, el, empty, error, fmtTokens, notice, tag } from '../core/dom.js';
+import { $, button, card, el, empty, error, fmtTokens, notice, setChildren, setText, tag } from '../core/dom.js';
 import { prose } from '../core/markdown.js';
 import { app } from '../core/state.js';
 
@@ -41,22 +41,26 @@ export function renderSubagents() {
   ]));
   if (subagentsCache.get(list) === key) return;
   subagentsCache.set(list, key);
-  if (!rows.length) { list.replaceChildren(); return; }
-  list.replaceChildren(...rows.map(item => {
-    const row = el('div', `subagent-row status-${item.status}`);
-    const info = el('div', 'subagent-info');
-    info.append(
-      el('strong', 'subagent-desc', item.description),
-      el('span', 'subagent-meta', rowMeta(item)),
-    );
-    const actions = el('div', 'subagent-actions');
-    actions.append(button('Inspect', () => openSubagentTranscript(item.session_id, item), 'quiet'));
-    if (isSubagentActive(item.status)) {
-      actions.append(button('Stop', () => stopSubagent(item.parent_id, item.call_id), 'quiet danger'));
-    }
-    row.append(info, actions);
-    return row;
-  }));
+  for (const id of rowNodes.keys()) if (!rows.some(item => item.session_id === id)) rowNodes.delete(id);
+  setChildren(list, rows.map(subagentRow));
+}
+// A running subagent's times change on every refresh, so its row is updated in
+// place and its buttons stay put under a click (see `setChildren`).
+const rowNodes = new Map();
+function subagentRow(item) {
+  if (!rowNodes.has(item.session_id)) {
+    const row = el('div'), info = el('div', 'subagent-info'), actions = el('div', 'subagent-actions');
+    const desc = el('strong', 'subagent-desc'), meta = el('span', 'subagent-meta');
+    info.append(desc, meta); row.append(info, actions);
+    rowNodes.set(item.session_id, { row, desc, meta, actions, inspect: button('Inspect', null, 'quiet'), stop: button('Stop', null, 'quiet danger') });
+  }
+  const { row, desc, meta, actions, inspect, stop } = rowNodes.get(item.session_id);
+  row.className = `subagent-row status-${item.status}`;
+  setText(desc, item.description); setText(meta, rowMeta(item));
+  inspect.onclick = () => openSubagentTranscript(item.session_id, item);
+  stop.onclick = () => stopSubagent(item.parent_id, item.call_id);
+  setChildren(actions, isSubagentActive(item.status) ? [inspect, stop] : [inspect]);
+  return row;
 }
 
 async function stopSubagent(parentId, subagentId) {
@@ -143,7 +147,7 @@ export function resetSubagents() {
   currentChild = null;
   subagentsCache.delete($('subagents-list'));
   $('subagents-panel').hidden = true;
-  $('subagents-list').replaceChildren();
+  $('subagents-list').replaceChildren(); rowNodes.clear();
 }
 
 $('tasks-close').onclick = () => { tasksVersion++; $('tasks-dialog').close(); };

@@ -1,5 +1,5 @@
 // The composer's state and the controls that follow the chat's state: drafts, queued messages, the approval card and the todo board.
-import { $, el, error, folderLabel } from './dom.js';
+import { $, el, error, folderLabel, setText } from './dom.js';
 import { prose } from './markdown.js';
 import { renderInspector } from './inspector.js';
 import { active, app, busy, compacting, draftKey, phaseLabel, state } from './state.js';
@@ -42,7 +42,7 @@ export function controls() {
   $('undo').disabled ||= noUserTurn;
   $('clear-chat').disabled ||= noUserTurn;
   $('compact').disabled ||= !!archived || !!app.info?.pending;
-  $('archive-chat').textContent = archived ? 'Restore chat' : 'Archive';
+  setText($('archive-chat'), archived ? 'Restore chat' : 'Archive');
   // A chat started `--approval read-only` stays read-only on every run. The
   // person's own choice comes back when they leave it, within the host's ceiling.
   const approvalSelect = $('approval-mode'), chatLocked = !!(app.selected && app.info?.approval_locked);
@@ -58,13 +58,13 @@ export function controls() {
   }
   approvalSelect.disabled = !!app.readOnlyHost || chatLocked;
   const keepsFiles = app.readOnlyHost || chatLocked;
-  $('undo').textContent = keepsFiles ? 'Undo last turn (read-only)' : 'Undo last turn and restore files';
-  $('rewind').textContent = keepsFiles ? 'Rewind last turn (read-only)' : 'Rewind last turn and restore files';
+  setText($('undo'), keepsFiles ? 'Undo last turn (read-only)' : 'Undo last turn and restore files');
+  setText($('rewind'), keepsFiles ? 'Rewind last turn (read-only)' : 'Rewind last turn and restore files');
   approvalSelect.title = chatLocked ? 'Started with --approval read-only' : app.approvalTitle || '';
   $('profile').disabled = !!app.selected || pending;
   $('model').disabled = pending || busy() || !!archived;
   $('folder').disabled = !!app.selected || pending;
-  $('folder').textContent = folderLabel(app.selected ? (app.info ? app.info.folder : '…') : app.newFolder); $('folder').title = app.selected ? 'Saved chats keep their folder' : 'Choose the folder this chat works in';
+  setText($('folder'), folderLabel(app.selected ? (app.info ? app.info.folder : '…') : app.newFolder)); $('folder').title = app.selected ? 'Saved chats keep their folder' : 'Choose the folder this chat works in';
   if (app.info?.profile) $('profile').value = app.info.profile;
   if (app.info?.model && [...$('model').options].some(o => o.value === app.info.model)) $('model').value = app.info.model;
   $('plan-toggle').setAttribute('aria-pressed', String(app.planMode));
@@ -93,7 +93,7 @@ function renderApproval(approval, runId) {
   source.textContent = activeApproval.subagent_description ? `Subagent: ${activeApproval.subagent_description}` : '';
   $('action').textContent = activeApproval.description;
   $('allow-grant').hidden = !activeApproval.grant;
-  if (activeApproval.grant) $('allow-grant').textContent = `Allow ${activeApproval.grant.label} for this chat`;
+  if (activeApproval.grant) setText($('allow-grant'), `Allow ${activeApproval.grant.label} for this chat`);
 }
 function todoBoard(s) {
   const list = s.todos || app.info?.todos || [], done = list.filter(t => t.status === 'completed').length;
