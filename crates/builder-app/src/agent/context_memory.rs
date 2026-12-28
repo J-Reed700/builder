@@ -1,4 +1,4 @@
-//! Bounded, extractive user memory. Selection is fallible; provenance is checked.
+//! Bounded, quote-backed user memory. Selection can fail; source links are checked.
 use crate::agent::{Agent, AgentEvent, CONTEXT_HEADROOM, estimate_tokens, usage};
 use crate::structured::{self, Answer, Entries, Problem};
 use anyhow::{Result, ensure};
@@ -81,8 +81,8 @@ fn apply(memory: &Memory, update: &Update, sources: &[(i64, Message)]) -> Result
     let mut next = memory.clone();
     let mut skipped = Vec::new();
     for (index, retirement) in update.retire.indexed() {
-        // Provenance and temporal ordering are mechanical checks; whether this
-        // passage *means* supersession is still a model judgment, covered by evals.
+        // Source matching and message ordering are mechanical checks; whether this
+        // passage actually supersedes the old one is still a model judgment, covered by evals.
         let refused = if !memory.pins.contains(&retirement.source) {
             Some("source is not an active pin; copy it exactly from \"active\"")
         } else if validate_quote(&retirement.evidence, sources).is_err() {
@@ -101,7 +101,7 @@ fn apply(memory: &Memory, update: &Update, sources: &[(i64, Message)]) -> Result
     }
     for (index, pin) in update.add.indexed() {
         // A bundled old quote can be split when only one requirement changes.
-        // Its remaining passages still have already-validated user provenance.
+        // Its remaining passages still come from an already-verified user message.
         let from_existing = !pin.quote.trim().is_empty()
             && memory
                 .pins

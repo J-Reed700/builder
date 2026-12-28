@@ -15,7 +15,7 @@ use builder_core::domain::{
     },
     protocol::{Message, Role},
     session::JournalRepository,
-    vector::cosine,
+    vector::vector_similarity,
 };
 use builder_tools::Workspace;
 use serde_json::json;
@@ -183,7 +183,7 @@ pub async fn search_with_trace(
 }
 
 /// The chunks every retrieval channel has found so far, by chunk id; each
-/// channel adds its reciprocal-rank vote to the chunk's score.
+/// channel adds a rank-based vote to the chunk's combined score.
 type Candidates = HashMap<String, Ranked>;
 
 /// The candidate for `chunk`, added when no channel found it before.
@@ -233,18 +233,18 @@ fn rank_lexical(
     ranked: &mut Candidates,
 ) -> Result<()> {
     let lexical = store.code_index_lexical(scope, terms, settings.code_index_lexical_candidates)?;
-    for (rank, (chunk, bm25)) in lexical.into_iter().enumerate() {
+    for (rank, (chunk, text_score)) in lexical.into_iter().enumerate() {
         let entry = candidate(ranked, chunk);
-        entry.score += reciprocal(rank, 1.0);
+        entry.score += rank_score(rank, 1.0);
         entry.lexical_rank = Some(rank + 1);
-        entry.bm25 = Some(bm25);
+        entry.text_score = Some(text_score);
     }
     let symbols =
         store.code_index_symbol_chunks(scope, terms, settings.code_index_exact_candidates)?;
     for (rank, (chunk, symbol, role)) in symbols.into_iter().enumerate() {
         let entry = candidate(ranked, chunk);
         if entry.exact_rank.is_none() {
-            entry.score += reciprocal(rank, 1.35);
+            entry.score += rank_score(rank, 1.35);
             entry.exact_rank = Some(rank + 1);
             entry.exact_symbol = Some(symbol);
             entry.exact_role = Some(role);
@@ -301,7 +301,7 @@ fn rank_history(
     {
         let rank = best[&chunk.path];
         let entry = candidate(ranked, chunk);
-        entry.score += reciprocal(rank - 1, 0.7);
+        entry.score += rank_score(rank - 1, 0.7);
         entry.history_rank = Some(rank);
     }
     Ok(History { hits, error })
@@ -335,7 +335,7 @@ async fn rank_semantic(
         .code_index_dense(scope, fingerprint, settings.code_index_max_chunks)?
         .into_iter()
         .filter_map(|(chunk, vector)| {
-            cosine(&query_vector, &vector)
+            vector_similarity(&query_vector, &vector)
                 .ok()
                 .map(|score| (chunk, score))
         })
@@ -357,7 +357,7 @@ async fn rank_semantic(
         .collect();
     for (rank, (chunk, similarity)) in dense.into_iter().enumerate() {
         let entry = candidate(ranked, chunk);
-        entry.score += reciprocal(rank, 1.0);
+        entry.score += rank_score(rank, 1.0);
         entry.semantic_rank = Some(rank + 1);
         entry.similarity = Some(similarity);
     }
@@ -418,7 +418,7 @@ fn expand_graph(
             );
             let entry = candidate(ranked, chunk);
             if entry.graph_hop.is_none() {
-                entry.score += reciprocal(rank, 0.45 / hop as f64);
+                entry.score += rank_score(rank, 0.45 / hop as f64);
                 entry.graph_rank = Some(rank + 1);
                 entry.graph_hop = Some(hop);
                 entry.graph_symbol = Some(symbol);
@@ -588,7 +588,8 @@ fn compare_ranked(left: &Ranked, right: &Ranked) -> std::cmp::Ordering {
         .then_with(|| left.chunk.id.cmp(&right.chunk.id))
 }
 
-pub(super) fn reciprocal(rank: usize, weight: f64) -> f64 {
+/// Convert a 0-based result rank into a weighted score that favors top hits.
+pub(super) fn rank_score(rank: usize, weight: f64) -> f64 {
     weight / (60 + rank + 1) as f64
 }
 
@@ -606,7 +607,7 @@ struct Ranked {
     graph_symbol: Option<String>,
     graph_role: Option<String>,
     history_rank: Option<usize>,
-    bm25: Option<f64>,
+    text_score: Option<f64>,
     similarity: Option<f64>,
 }
 impl Ranked {
@@ -625,7 +626,7 @@ impl Ranked {
             graph_symbol: None,
             graph_role: None,
             history_rank: None,
-            bm25: None,
+            text_score: None,
             similarity: None,
         }
     }

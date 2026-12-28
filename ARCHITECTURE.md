@@ -768,7 +768,7 @@ when memory is enabled (embedding only for the remote backend).
 project's settings over the user's config and selects the profile (an explicit
 choice, else the project's `default_profile`, else the user's);
 `Stack::resolve(session_overrides, cli_overrides)` returns the effective profile
-and a `Provenance` map from each setting that did not come from the user's own
+and a `SettingSources` map from each setting that did not come from the user's own
 profile to the layer that set it. Startup and resume, `doctor` and
 `config show --effective` all call these two functions, so none of them has a
 precedence rule of its own, and the commands that switch profile or model are

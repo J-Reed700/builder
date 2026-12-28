@@ -1,4 +1,4 @@
-//! Deterministic episodic memory consolidation: near-duplicate merging,
+//! Deterministic memory consolidation: near-duplicate merging,
 //! pruning by evidence status, and capacity control well before the
 //! 10,000-record SQLite cap while preserving exact user pins and notes whose
 //! evidence still checks out.
@@ -689,7 +689,7 @@ fn are_near_duplicates(a: &ScoredRecord, b: &ScoredRecord, min_similarity: f64) 
     if !a.norm_text.is_empty() && a.norm_text == b.norm_text {
         return true;
     }
-    let sim = jaccard_similarity(&a.tokens, &b.tokens);
+    let sim = token_overlap_ratio(&a.tokens, &b.tokens);
     if sim >= min_similarity {
         return true;
     }
@@ -791,7 +791,8 @@ fn is_stopword(token: &str) -> bool {
     )
 }
 
-fn jaccard_similarity(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
+/// Fraction of combined unique tokens shared by both notes (`shared / total`).
+fn token_overlap_ratio(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
     if a.is_empty() && b.is_empty() {
         return 1.0;
     }
@@ -799,7 +800,7 @@ fn jaccard_similarity(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
         return 0.0;
     }
     let (small, big) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-    let intersection = small.iter().filter(|token| big.contains(*token)).count();
-    let union = a.len() + b.len() - intersection;
-    intersection as f64 / union as f64
+    let shared = small.iter().filter(|token| big.contains(*token)).count();
+    let combined = a.len() + b.len() - shared;
+    shared as f64 / combined as f64
 }
