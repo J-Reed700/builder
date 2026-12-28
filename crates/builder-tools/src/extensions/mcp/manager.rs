@@ -2,6 +2,7 @@
 
 use super::{
     client::{McpClient, workspace_roots},
+    config::url_without_secrets,
     config::{McpConfig, McpServerConfig, parse_namespaced_tool},
     schema::{
         McpCallOutput, McpPrompt, McpPromptResult, McpResource, McpResourceContent, McpRoot,
@@ -313,6 +314,12 @@ impl McpManager {
             Some(mut warm) => match warm.call_tool_tracked(tool_name, arguments.clone()).await {
                 Ok(out) => (warm, out),
                 Err((first_err, dispatched)) => {
+                    // Never automatically retry a `tools/call` after the request
+                    // was delivered: the server may have already performed
+                    // non-idempotent side effects before crashing or timing out.
+                    // Only reconnect when the server never took the request: the
+                    // idle connection was already dead before it was written, or
+                    // a remote server had ended the session and refused it.
                     let dead_before_write = !dispatched && !warm.is_alive();
                     drop(warm);
                     if dead_before_write {
@@ -395,7 +402,7 @@ impl McpManager {
                 name: name.clone(),
                 transport: cfg.effective_transport().as_str().to_owned(),
                 command: cfg.command.clone(),
-                url: cfg.url.clone(),
+                url: cfg.url.as_deref().map(url_without_secrets),
                 enabled: cfg.enabled,
                 connected,
                 timeout_secs: cfg.timeout().as_secs(),

@@ -258,7 +258,7 @@ impl McpClient {
                 }
                 Err(_) => false,
             },
-            ClientTransport::StreamableHttp(_) => true,
+            ClientTransport::StreamableHttp(http) => !http.session_ended(),
             ClientTransport::LegacySse(sse) => sse.is_alive(),
         }
     }
@@ -630,8 +630,8 @@ impl McpClient {
     }
 
     /// Invoke a tool and also report whether the request was already dispatched
-    /// to the server (`true`) or failed before delivery on a dead pipe
-    /// (`false`, safe to respawn and send once).
+    /// to the server (`true`) or was never taken by it (`false`, safe to
+    /// reconnect and send once): the pipe was dead, or the session had ended.
     pub(super) async fn call_tool_tracked(
         &mut self,
         tool_name: &str,
@@ -809,12 +809,14 @@ impl McpClient {
                     )),
                 }
             }
-            ClientTransport::StreamableHttp(http) => http
-                .request(id, method, &payload, |req_method, req_id| {
-                    Self::build_server_request_reply(&roots, req_method, req_id)
-                })
-                .await
-                .map_err(|err| (err, true)),
+            ClientTransport::StreamableHttp(http) => {
+                let result = http
+                    .request(id, method, &payload, |req_method, req_id| {
+                        Self::build_server_request_reply(&roots, req_method, req_id)
+                    })
+                    .await;
+                result.map_err(|err| (err, !http.session_ended()))
+            }
             ClientTransport::LegacySse(sse) => sse
                 .request(id, method, &payload, |req_method, req_id| {
                     Self::build_server_request_reply(&roots, req_method, req_id)

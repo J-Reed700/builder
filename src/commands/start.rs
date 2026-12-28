@@ -98,6 +98,29 @@ pub(crate) async fn run(
     .await
 }
 
+/// The tools `--allowed-tools` and `--disallowed-tools` leave a run. A name no
+/// tool has is an error: `--disallowed-tools Shell` would restrict nothing.
+fn tool_filter(
+    allowed: &[String],
+    disallowed: &[String],
+) -> Result<Option<builder_app::agent::ToolFilter>> {
+    let filter = builder_app::agent::ToolFilter::from_lists(allowed, disallowed);
+    let unknown = filter.iter().flat_map(|filter| filter.unknown_names());
+    let problems: Vec<String> = unknown
+        .map(|(name, meant)| match meant {
+            Some(meant) => format!("'{name}' (did you mean '{meant}'?)"),
+            None => format!("'{name}'"),
+        })
+        .collect();
+    ensure!(
+        problems.is_empty(),
+        "--allowed-tools/--disallowed-tools: no tool is named {}. The tools are {}; an MCP tool is mcp__SERVER__TOOL",
+        problems.join(", "),
+        builder_tools::TOOL_NAMES.join(", ")
+    );
+    Ok(filter)
+}
+
 struct LaunchDirs {
     home: PathBuf,
     config_home: PathBuf,
@@ -293,7 +316,7 @@ async fn open_workspace_and_session(
                     .and_then(|_| append_system_prompt.clone())
                     .filter(|s| !s.trim().is_empty()),
             },
-            builder_app::agent::ToolFilter::from_lists(allowed_tools, disallowed_tools),
+            tool_filter(allowed_tools, disallowed_tools)?,
             append_system_prompt.as_deref(),
         ),
         _ => (interactive::RunSdkOptions::default(), None, None),
@@ -470,6 +493,7 @@ fn resumed(cli: &Cli, store: &mut Store) -> Result<Option<Option<Session>>> {
     if fork && let Some(parent) = target {
         let child_id = store.fork_session(&parent.id, None)?;
         let child = store.session(&child_id)?;
+        builder_app::agent::undo::copy_to_fork(store, &child.workspace, &parent.id, &child_id)?;
         eprintln!(
             "  {} {} → {}",
             style("Forked session").dim(),
@@ -773,5 +797,24 @@ impl Selection {
             ModelPick::Cancelled => return Ok(false),
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tool_list_with_a_name_no_tool_has_is_refused() {
+        let list = |names: &[&str]| names.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert!(tool_filter(&[], &[]).unwrap().is_none());
+        let filter = tool_filter(&list(&["read_file", "mcp__docs__find"]), &[]);
+        assert!(filter.unwrap().unwrap().permits("read_file"));
+        let error = tool_filter(&[], &list(&["Shell", "bash"])).unwrap_err();
+        let error = error.to_string();
+        assert!(
+            error.contains("'Shell' (did you mean 'shell'?), 'bash'"),
+            "{error}"
+        );
     }
 }

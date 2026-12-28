@@ -13,7 +13,7 @@ use crate::{
 use builder_config::PermissionsConfig;
 use builder_core::domain::protocol::{Function, ToolCall};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Tools with some operations that are reads and some that are not: only the
 /// others are ever asked about.
@@ -109,6 +109,8 @@ pub fn file_writing_tools() -> BTreeSet<String> {
 ///   reading is never put to the user (`deny_tools` does refuse a read);
 /// - `deny_tools` or `ask_tools` that names some of the tools that write
 ///   files and not all, which leaves the others to do the same job;
+/// - a path rule such as `Edit(src/**)` whose path the other tools that
+///   write files are still free to write;
 /// - a name that is no tool, which can never match.
 pub fn permission_warnings(config: &PermissionsConfig) -> Vec<String> {
     let mut warnings = Vec::new();
@@ -159,6 +161,7 @@ pub fn permission_warnings(config: &PermissionsConfig) -> Vec<String> {
                 missing.join(", ")
             ));
         }
+        warnings.extend(uncovered_path_writers(key, list, &named, &writers));
         for entry in list {
             match classify_tool_rule(entry) {
                 Some(ParsedRuleKind::McpWildcard | ParsedRuleKind::ScopedFile(_)) => continue,
@@ -192,6 +195,51 @@ pub fn permission_warnings(config: &PermissionsConfig) -> Vec<String> {
         }
     }
     warnings
+}
+
+/// A warning for each path that a rule of `list` keeps from some of the tools
+/// that write files and not from the others: `Edit(secrets/**)` does not cover
+/// `write_file`, nor `Write(secrets/**)` the edit tools. `named` are the
+/// writers `list` names outright.
+fn uncovered_path_writers(
+    key: &str,
+    list: &[String],
+    named: &BTreeSet<String>,
+    writers: &BTreeSet<String>,
+) -> Vec<String> {
+    let mut paths: BTreeMap<&str, (Vec<&str>, BTreeSet<String>)> = BTreeMap::new();
+    for entry in list {
+        if let Some(ParsedRuleKind::ScopedFile(scope)) = classify_tool_rule(entry)
+            && !scope.is_read_only()
+            && let Some((_, rest)) = entry.trim().split_once('(')
+        {
+            let (entries, covered) = paths.entry(rest.trim_end_matches(')')).or_default();
+            entries.push(entry.trim());
+            covered.extend(
+                writers
+                    .iter()
+                    .filter(|tool| scope.covers_tool(tool))
+                    .cloned(),
+            );
+        }
+    }
+    paths
+        .into_iter()
+        .filter_map(|(path, (entries, covered))| {
+            let missing: Vec<&str> = writers
+                .iter()
+                .filter(|tool| !covered.contains(*tool) && !named.contains(*tool))
+                .map(String::as_str)
+                .collect();
+            (!missing.is_empty()).then(|| {
+                format!(
+                    "{key} entry `{}` does not cover {}, which can still write `{path}`. `Write({path})` and `Edit({path})` together cover them all",
+                    entries.join("`, `"),
+                    missing.join(", ")
+                )
+            })
+        })
+        .collect()
 }
 
 fn join(names: &BTreeSet<String>) -> String {
@@ -324,11 +372,44 @@ mod tests {
     #[test]
     fn granular_scoped_and_mcp_wildcard_rules_are_recognized_cleanly() {
         let warnings = permission_warnings(&config(
-            &["Edit(src/**)", "Read(.env*)", "mcp__github__*"],
-            &["Write(secrets/**)", "Read(.env*)", "mcp__prod__*"],
+            &[
+                "Edit(src/**)",
+                "Write(src/**)",
+                "Read(.env*)",
+                "mcp__github__*",
+            ],
+            &[
+                "Write(secrets/**)",
+                "edit(secrets/**)",
+                "Read(.env*)",
+                "mcp__prod__*",
+            ],
         ));
         // Only `ask_tools = ["Read(.env*)"]` should warn (reads are never put to the user).
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("Read(.env*)") && warnings[0].contains("no effect"));
+    }
+
+    #[test]
+    fn a_path_rule_names_the_file_writing_tools_it_leaves_free() {
+        let warnings = permission_warnings(&config(
+            &["Write(docs/**)", "edit_file", "multi_edit", "apply_patch"],
+            &["Edit(secrets/**)", "write_file(keys/*)"],
+        ));
+        let paths: Vec<&String> = warnings
+            .iter()
+            .filter(|warning| warning.contains("can still write"))
+            .collect();
+        assert_eq!(paths.len(), 2, "{warnings:?}");
+        assert!(
+            paths[0].contains(
+                "`write_file(keys/*)` does not cover apply_patch, edit_file, multi_edit,"
+            ),
+            "{paths:?}"
+        );
+        assert!(
+            paths[1].contains("`Edit(secrets/**)` does not cover write_file,"),
+            "{paths:?}"
+        );
     }
 }

@@ -315,8 +315,7 @@ fn compile_tool_rule(entry: &str) -> Option<CompiledToolRule> {
 /// for safe glob matching.
 ///
 /// When `workspace_root` is supplied, the path is resolved against it and
-/// canonicalized through its deepest existing prefix with `dunce::canonicalize`
-/// so symlinks (e.g. `safe.txt -> .env`), `.`, `..`, and absolute paths inside
+/// followed one component at a time, as the file tools open it, so symlinks (e.g. `safe.txt -> .env`), `.`, `..`, and absolute paths inside
 /// the workspace cannot bypass path-scoped rules. Paths outside `workspace_root`
 /// return `None`.
 pub(crate) fn normalize_action_path(raw: &str, workspace_root: Option<&Path>) -> Option<String> {
@@ -332,8 +331,7 @@ pub(crate) fn normalize_action_path(raw: &str, workspace_root: Option<&Path>) ->
         } else {
             canonical_root.join(candidate)
         };
-        let folded = lexically_fold(&joined)?;
-        let resolved = crate::security::sandbox::canonicalize_existing_prefix(&folded);
+        let resolved = crate::workspace::canonicalize_existing_prefix(&joined);
         let rel = resolved.strip_prefix(&canonical_root).ok()?;
         return path_to_forward_slashes(rel);
     }
@@ -361,22 +359,6 @@ pub(crate) fn normalize_action_path(raw: &str, workspace_root: Option<&Path>) ->
         rel.push(part);
     }
     path_to_forward_slashes(&rel)
-}
-
-fn lexically_fold(path: &Path) -> Option<PathBuf> {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    return None;
-                }
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    Some(out)
 }
 
 fn path_to_forward_slashes(rel: &Path) -> Option<String> {
@@ -435,6 +417,16 @@ impl PermissionRules {
     /// Judge one action against an explicit workspace root. Deny outranks ask.
     pub fn verdict_in_workspace(&self, action: &Action, workspace_root: &Path) -> Verdict {
         self.verdict_with_root(action, Some(workspace_root))
+    }
+
+    /// Whether a `Read(...)` deny covers the file at `relative`, a path inside
+    /// the workspace that goes through no symlink. Searches, listings and
+    /// indexes leave such a file out, since they would show what is in it.
+    pub(crate) fn denies_reading(&self, relative: &Path) -> bool {
+        self.deny_tools.rules.iter().any(|rule| {
+            matches!(rule, CompiledToolRule::ScopedFile { scope: FileScope::Read, glob, .. }
+                if path_to_forward_slashes(relative).is_some_and(|path| glob.is_match(path)))
+        })
     }
 
     fn verdict_with_root(&self, action: &Action, workspace_root: Option<&Path>) -> Verdict {

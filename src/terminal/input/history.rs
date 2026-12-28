@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, OpenOptions},
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 
@@ -14,7 +14,7 @@ use std::{
 const HISTORY_FILE: &str = "prompt_history.jsonl";
 /// Maximum entries kept in memory and after compaction.
 pub const MAX_ENTRIES: usize = 500;
-/// Maximum bytes read from disk on load.
+/// Maximum bytes read from disk on load, counted from the end of the file.
 const MAX_LOAD_BYTES: u64 = 4 * 1024 * 1024;
 /// Individual prompts larger than this stay in session memory only so giant
 /// log pastes do not bloat disk history.
@@ -46,20 +46,12 @@ impl HistoryStore {
 
     /// Load up to [`MAX_ENTRIES`] recent prompts, skipping any corrupt lines.
     pub fn load(&self) -> Vec<String> {
-        let Ok(file) = fs::File::open(&self.path) else {
+        let Ok(raw) = self.newest_bytes() else {
             return Vec::new();
         };
-        let reader = BufReader::new(file.take(MAX_LOAD_BYTES));
         let mut entries: Vec<String> = Vec::new();
-        for line in reader.lines() {
-            let Ok(line) = line else {
-                break;
-            };
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Ok(entry) = serde_json::from_str::<Entry>(trimmed)
+        for line in raw.split(|byte| *byte == b'\n') {
+            if let Ok(entry) = serde_json::from_slice::<Entry>(line)
                 && !entry.text.trim().is_empty()
             {
                 if entries.last().is_some_and(|prev| prev == &entry.text) {
@@ -72,6 +64,17 @@ impl HistoryStore {
             entries.drain(..entries.len() - MAX_ENTRIES);
         }
         entries
+    }
+
+    /// The last [`MAX_LOAD_BYTES`] of the file. A line cut off at the start is
+    /// no valid entry and is skipped like any other corrupt line.
+    fn newest_bytes(&self) -> io::Result<Vec<u8>> {
+        let mut file = fs::File::open(&self.path)?;
+        let start = file.metadata()?.len().saturating_sub(MAX_LOAD_BYTES);
+        file.seek(SeekFrom::Start(start))?;
+        let mut raw = Vec::new();
+        file.take(MAX_LOAD_BYTES).read_to_end(&mut raw)?;
+        Ok(raw)
     }
 
     /// Append one prompt entry safely, compacting atomically when the file
@@ -175,6 +178,23 @@ mod tests {
             loaded,
             vec!["first prompt", "line one\nline two\n🦀", "after crash"]
         );
+    }
+
+    #[test]
+    fn an_unreadable_line_or_an_oversized_file_does_not_hide_the_newest_prompts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HistoryStore::in_dir(dir.path());
+        let mut raw = Vec::new();
+        while (raw.len() as u64) < MAX_LOAD_BYTES + 1024 {
+            raw.extend_from_slice(b"{\"text\":\"");
+            raw.extend_from_slice(&[b'o'; 60 * 1024]);
+            raw.extend_from_slice(b"\"}\n");
+        }
+        raw.extend_from_slice(b"\xff\xfe not text\n{\"text\":\"newest\"}\n");
+        fs::write(store.path(), raw).unwrap();
+        assert_eq!(store.load().last().map(String::as_str), Some("newest"));
+        store.compact().unwrap();
+        assert_eq!(store.load().last().map(String::as_str), Some("newest"));
     }
 
     #[test]

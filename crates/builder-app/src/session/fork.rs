@@ -10,6 +10,7 @@ use builder_core::domain::{
     routing::RoutingRepository,
     session::{
         JournalRepository, SessionForkRepository, SessionRepository, SessionStateRepository,
+        TurnRepository,
     },
 };
 
@@ -39,11 +40,13 @@ impl Session {
             + SessionStateRepository
             + RoutingRepository
             + SessionProfileRepository
-            + JournalRepository,
+            + JournalRepository
+            + TurnRepository,
     {
         self.save_record(store, &agent.session)?;
         self.save_state(store, agent)?;
         let child_id = store.fork_session_with_title(&agent.session, up_to_seq, title)?;
+        crate::agent::undo::copy_to_fork(store, agent.workspace.root(), &agent.session, &child_id)?;
         let child = store.session(&child_id)?;
         let messages_copied = store.messages(&child_id)?.len();
         Ok(ForkedSession {

@@ -34,10 +34,23 @@ fn main() {
 }
 
 async fn run() {
-    let result = app(Cli::parse()).await;
+    let cli = Cli::parse();
+    let (format, started) = (cli.output_format(), std::time::Instant::now());
+    let result = app(cli).await;
     // The warm language-server pool is a static and is never dropped.
     builder_tools::code::semantic::shutdown_global_pool().await;
     if let Err(error) = result {
+        // A run that never got to its first message still owes its reader a
+        // result on stdout.
+        if !error.is::<interactive::Reported>() {
+            interactive::Failure {
+                error: &error,
+                session: None,
+                text: "",
+                duration_ms: started.elapsed().as_millis() as u64,
+            }
+            .print(format);
+        }
         eprintln!(
             "\n{} {}",
             style("error:").red().bold(),

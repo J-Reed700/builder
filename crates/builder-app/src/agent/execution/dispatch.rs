@@ -7,7 +7,8 @@ use super::{
     subagent_dispatch::{ManagedSubagentCall, WorktreeDispatch},
 };
 use crate::agent::{
-    Agent, AgentEvent, ApprovalMode, Repositories, SubagentManager, subagent_slots, usage,
+    Agent, AgentEvent, ApprovalMode, Repositories, SubagentManager, subagent_slots,
+    undo::git_shadow, usage,
 };
 use anyhow::{Result, bail};
 use builder_core::domain::{
@@ -170,21 +171,6 @@ impl<P: Provider> Agent<P> {
             Ok(Action::ShellLogs { id, tail_lines }) => {
                 self.workspace.bg_shells().logs(id, *tail_lines)
             }
-            Ok(Action::WebFetch {
-                url,
-                max_bytes,
-                focus,
-            }) => {
-                Box::pin(builder_tools::web::web_fetch(
-                    self.workspace.root(),
-                    &builder_tools::web::WebFetchRequest {
-                        url: url.clone(),
-                        max_bytes: *max_bytes,
-                        focus: focus.clone(),
-                    },
-                ))
-                .await
-            }
             Ok(Action::WebSearch {
                 query,
                 max_results,
@@ -197,22 +183,6 @@ impl<P: Provider> Agent<P> {
                         domains: domains.clone(),
                     },
                 ))
-                .await
-            }
-            Ok(Action::Lsp {
-                operation,
-                path,
-                line,
-                character,
-                query,
-            }) => {
-                Box::pin(self.execute_lsp(builder_tools::LspQuery {
-                    operation: *operation,
-                    path: path.clone(),
-                    line: *line,
-                    character: *character,
-                    query: query.clone(),
-                }))
                 .await
             }
             Ok(Action::CodeSearch { query, limit }) => match store.reopen() {
@@ -353,7 +323,7 @@ impl<P: Provider> Agent<P> {
         ask_reason: Option<&str>,
         approve: &mut dyn FnMut(&Approval<'_>) -> bool,
     ) -> std::result::Result<Option<UserApproval>, String> {
-        let approval = Approval { action, ask_reason };
+        let approval = Approval::new(action, ask_reason);
         let allowed = match (action.risk(), self.approval) {
             (Risk::Read, _) => true,
             (_, ApprovalMode::ReadOnly) => false,
@@ -366,8 +336,13 @@ impl<P: Provider> Agent<P> {
             let why = ask_reason
                 .map(|reason| format!(" ({reason})"))
                 .unwrap_or_default();
+            let said = approval
+                .feedback
+                .get()
+                .map(|feedback| format!(" The user said: {feedback}"))
+                .unwrap_or_default();
             return Err(format!(
-                "DENIED: The user did not authorize this tool{why}. Do not repeat it."
+                "DENIED: The user did not authorize this tool{why}. Do not repeat it.{said}"
             ));
         }
         // A configured ask that was answered yes is what the workspace checks
@@ -477,17 +452,9 @@ impl<P: Provider> Agent<P> {
                     timeout_secs: self.profile.pipeline.command_timeout(*timeout_secs),
                 };
                 let turn_id = store.latest_user_seq(&self.session).unwrap_or(0);
-                let _ = crate::agent::undo::git_shadow::record_before(
-                    self.workspace.root(),
-                    &self.session,
-                    turn_id,
-                );
+                self.snapshot_before_shell(store, turn_id).await;
                 let res = Box::pin(self.run_allowed(&shell, user_approval, mutations)).await;
-                let _ = crate::agent::undo::git_shadow::record_after(
-                    self.workspace.root(),
-                    &self.session,
-                    turn_id,
-                );
+                self.snapshot_after_shell().await;
                 res
             }
             Action::ReadSkill { name, file } => self.read_skill(name, file.as_deref()),
@@ -539,6 +506,26 @@ impl<P: Provider> Agent<P> {
             worktree_outcome,
             handoff_signal,
         }
+    }
+
+    /// Snapshot the workspace for `/undo`, off the async thread: the first one
+    /// reads every file. A failure is kept with the records, so undo reports it.
+    async fn snapshot_before_shell(&self, store: &impl Repositories, turn_id: i64) {
+        let edited_first = store
+            .turn_file_checkpoints_from(&self.session, turn_id)
+            .map(|edits| edits.into_iter().map(|edit| edit.path).collect())
+            .unwrap_or_default();
+        let (root, session) = (self.workspace.root().to_owned(), self.session.clone());
+        let _ = tokio::task::spawn_blocking(move || {
+            git_shadow::record_before(&root, &session, turn_id, edited_first)
+        })
+        .await;
+    }
+
+    async fn snapshot_after_shell(&self) {
+        let (root, session) = (self.workspace.root().to_owned(), self.session.clone());
+        let _ =
+            tokio::task::spawn_blocking(move || git_shadow::record_after(&root, &session)).await;
     }
 
     fn classify_execution_outcome(

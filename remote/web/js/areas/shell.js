@@ -126,6 +126,8 @@ document.addEventListener('keydown', event => {
     return;
   }
   if (event.key === 'Escape') {
+    // Whatever took the key already (a popover it closed) was all it was for.
+    if (event.defaultPrevented) return;
     if (isDrawerOpen()) { setDrawer(false); return; }
     if ($('chat-tools').open) { $('chat-tools').open = false; $('chat-tools').querySelector('summary').focus(); return; }
     if (!$('composer-popover').hidden) return;

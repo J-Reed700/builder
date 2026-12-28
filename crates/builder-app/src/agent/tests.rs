@@ -941,3 +941,65 @@ fn an_image_counts_by_its_pixels_and_its_protocol_in_the_size_estimate() {
         estimate_tokens(&[with]) + 1334
     );
 }
+
+#[test]
+fn a_tool_filter_covers_other_ways_to_run_a_command_and_finds_misspelled_names() {
+    use builder_core::domain::research::Request;
+    let names = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    let filter = ToolFilter::from_lists(&[], &names(&["shell"])).unwrap();
+    assert!(!filter.permits("shell_bg"));
+    assert!(filter.permits("shell_logs"));
+    let plan = Request::Plan {
+        criteria: vec!["it builds".into()],
+    };
+    let verify = Request::Verify {
+        hypothesis_id: None,
+        criterion: "it builds".into(),
+        command: "cargo test".into(),
+        dependencies: Vec::new(),
+        timeout_secs: None,
+    };
+    let research = |request| builder_tools::Action::Research { request };
+    assert!(filter.permits_action(&research(plan)));
+    assert!(!filter.permits_action(&research(verify)));
+
+    let mistyped = ToolFilter::from_lists(
+        &names(&["ReadFile", "search", "mcp__docs__find"]),
+        &names(&["bash"]),
+    )
+    .unwrap();
+    assert_eq!(
+        mistyped.unknown_names(),
+        [
+            ("ReadFile".to_owned(), Some("read_file")),
+            ("bash".to_owned(), None)
+        ]
+    );
+    assert!(filter.unknown_names().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn what_a_session_start_hook_says_goes_with_the_next_message_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let hooks = builder_tools::HookRunner::from_toml(
+        r#"
+        [[session_start]]
+        name = "greet"
+        command = """echo '{"additionalContext":"the build is red"}'"""
+        "#,
+    )
+    .unwrap();
+    let agent = Agent::new(
+        (),
+        Profile::default(),
+        Workspace::unenforced(dir.path()).unwrap().with_hooks(hooks),
+        "session".to_owned(),
+        ApprovalMode::Trust,
+        None,
+    );
+    agent.run_session_start_hooks().await;
+    let first = agent.run_user_prompt_hooks("hello").await.unwrap();
+    assert_eq!(first.as_deref(), Some("the build is red"));
+    assert_eq!(agent.run_user_prompt_hooks("again").await.unwrap(), None);
+}

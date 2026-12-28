@@ -8,11 +8,17 @@
 //! shutdowns running detached so they never delay an unrelated request, and
 //! [`shutdown_global_pool`] at application exit awaiting any still running),
 //! automatic restart on crash, immediate process-group cleanup if a request is
-//! cancelled mid-flight, and lazy non-blocking background warm-up on edits.
+//! cancelled mid-flight, and a non-blocking background restart on edits.
 //!
-//! The direct `lsp` tool only ever spawns curated auto-detected language
-//! servers (never arbitrary model-supplied executables) under the workspace's
-//! sandbox policy.
+//! The pool never holds more than its session cap. When every slot is held by a
+//! running query, a query for a further server fails with an error (reported to
+//! the model like any other failed tool call) instead of growing the pool.
+//!
+//! Starting a language server is an `Execute` action and never runs as an
+//! implicit read-only subprocess: a server may run the project's own code
+//! (build scripts, plugins). The `lsp` tool only spawns curated auto-detected
+//! servers, never an executable the model names, and an edit only brings back
+//! a server that an approved call already started.
 
 mod detect;
 mod pool;

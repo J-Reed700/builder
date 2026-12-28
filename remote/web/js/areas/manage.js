@@ -84,7 +84,9 @@ async function changeChat(id, change) {
   if (change.action === 'undo') notice(`Undid ${result.undone} turn(s); ${restored}.`);
   if (change.action === 'rewind' && change.restore_files) notice(`Rewound the last turn; ${restored}.`);
   if (change.action === 'clear') notice(`Conversation cleared (${result.archived} message(s) archived); starting fresh.`);
-  if (result.uncertain) error(`${result.uncertain} uncertain tool execution(s) need inspection on the host before continuing.`);
+  const problems = [...(result.warnings || [])];
+  if (result.uncertain) problems.push(`${result.uncertain} uncertain tool execution(s) need inspection on the host before continuing.`);
+  if (problems.length) error(problems.join('\n'));
   if (app.selected === id) await openSession(id);
   await sessions();
 }

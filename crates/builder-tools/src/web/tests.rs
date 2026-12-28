@@ -1,6 +1,6 @@
 use super::{
     fetch::{WebFetchRequest, web_fetch, web_fetch_with_policy},
-    html::{decode_entities, extract_focused_sections, html_to_markdown},
+    html::{decode_entities, extract_attr, extract_focused_sections, html_to_markdown},
     search::{
         BingBackend, BraveBackend, DuckDuckGoBackend, SearxngBackend, TavilyBackend,
         WebSearchRequest, parse_duckduckgo_html, unwrap_ddg_url, web_search_with_backend,
@@ -596,4 +596,155 @@ async fn web_search_bounds_oversized_titles_snippets_and_total_output() {
             line.len()
         );
     }
+}
+
+/// Each of these once kept the parser busy forever, or for a time that grows
+/// with the square of the page.
+#[test]
+fn hostile_or_broken_markup_is_converted_in_one_pass() {
+    let shown = html_to_markdown("<p>5 < 6 is true</p> and a last <", None).markdown;
+    assert!(shown.contains("5 < 6 is true"), "{shown}");
+    assert!(shown.contains("and a last <"), "{shown}");
+
+    let started = std::time::Instant::now();
+    for page in [
+        "<".repeat(1_000_000),
+        "a < b ".repeat(200_000),
+        "&".repeat(1_000_000),
+        "<nav>".repeat(200_000),
+        "<div ".repeat(200_000),
+        "<!--".repeat(200_000),
+    ] {
+        html_to_markdown(&page, None);
+    }
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(20),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        decode_entities("a &amp; b &nosuchentityatall; &#x41;"),
+        "a & b &nosuchentityatall; A"
+    );
+}
+
+#[test]
+fn entities_become_the_characters_they_name() {
+    for (entity, text) in [
+        ("&amp;&lt;&gt;&quot;&apos;&nbsp;", "&<>\"' "),
+        ("&mdash;&ndash;&hellip;&bull;&middot;", "—–…•·"),
+        ("&lsquo;&rsquo;&ldquo;&rdquo;", "''\"\""),
+        ("&copy;&reg;&trade;&laquo;&raquo;&rarr;&larr;", "©®™«»→←"),
+        ("&#233;&#xe9;&#XE9;", "ééé"),
+        // Not a character, or not an entity: left as it is.
+        (
+            "&#xD800; &#x; &#abc; &nosuch; & ; &;",
+            "&#xD800; &#x; &#abc; &nosuch; & ; &;",
+        ),
+    ] {
+        assert_eq!(decode_entities(entity), text);
+    }
+}
+
+#[test]
+fn an_attribute_is_found_however_it_is_written() {
+    for (attributes, value) in [
+        (r#" href="a b" "#, Some("a b")),
+        (" HREF = 'x' ", Some("x")),
+        (" class=c href=/y?a&amp;b", Some("/y?a&b")),
+        (" / href=z", Some("z")),
+        (r#" data-href="no" href="yes""#, Some("yes")),
+        (r#" href="never closed"#, Some("never closed")),
+        (" href", None),
+        (" title=href ", None),
+        ("", None),
+    ] {
+        assert_eq!(
+            extract_attr(attributes, "href").as_deref(),
+            value,
+            "{attributes}"
+        );
+    }
+}
+
+#[test]
+fn a_page_keeps_its_structure_as_markdown() {
+    let base = Url::parse("https://docs.example/a/").unwrap();
+    for (html, markdown) in [
+        (
+            "<h1>A</h1><h2>B</h2><h3>C</h3><h4>D</h4><h5>E</h5><h6>F</h6>",
+            "# A\n\n## B\n\n### C\n\n#### D\n\n##### E\n\n###### F",
+        ),
+        ("<p>one<br>two</p><hr><p>three", "one\ntwo\n\n---\n\nthree"),
+        ("<ul><li>a</li><li>b</li></ul>", "- a\n\n- b"),
+        (
+            "<table><tr><th>k</th><th>v</th></tr><tr><td>a</td><td>1</td></tr></table>",
+            "k | v\n\na | 1",
+        ),
+        (
+            "<p>x</p><blockquote>said</blockquote><p>y</p>",
+            "x\n\n> said\n\ny",
+        ),
+        ("<p>run <code>ls</code> now</p>", "run `ls` now"),
+        ("<pre><code>a  b\n c</code></pre>", "```\na  b\n c\n```"),
+        (
+            r##"<a href="b?c">in</a> <a href="#x">here</a> <a href="javascript:x()">no</a>"##,
+            "[in](https://docs.example/a/b?c) here no",
+        ),
+        (
+            r#"<a href="https://e.example/">https://e.example/</a> <a href="ftp://e.example">f</a>"#,
+            "https://e.example/ f",
+        ),
+        (
+            r#"<a href="x"><b>two</b><i>words</i>!</a>"#,
+            "[two words!](https://docs.example/a/x)",
+        ),
+        ("a<!-- <p>gone</p> -->b<!-- never closed", "ab"),
+        ("<nav><form>gone</form></nav><svg/>kept</unknown>", "kept"),
+    ] {
+        assert_eq!(
+            html_to_markdown(html, Some(&base)).markdown,
+            markdown,
+            "{html}"
+        );
+    }
+    let page = html_to_markdown("<title>A &amp; B</title><p>x", None);
+    assert_eq!(page.title.as_deref(), Some("A & B"));
+}
+
+#[test]
+fn a_focus_keeps_the_best_sections_that_fit_in_page_order() {
+    let filler = "filler ".repeat(30);
+    let page = format!(
+        "# Intro\n{filler}\n# Setup\ntoken once {filler}\n# Token\ntoken token {filler}\n# End\n{filler}"
+    );
+    let both = extract_focused_sections(&page, "token", 600);
+    assert!(
+        both.starts_with("[Focused on `token` — showing 2 of 4 sections]"),
+        "{both}"
+    );
+    assert!(both.find("# Setup").unwrap() < both.find("# Token").unwrap());
+    let best = extract_focused_sections(&page, "token", 300);
+    assert!(
+        best.contains("showing 1 of 4") && best.contains("# Token"),
+        "{best}"
+    );
+    let none = extract_focused_sections(&page, "absent", 100);
+    assert!(
+        none.starts_with("[Focus `absent` matched 0 sections"),
+        "{none}"
+    );
+    assert_eq!(
+        extract_focused_sections(&page, "- !", 100),
+        page,
+        "no words"
+    );
+
+    // Without headings, paragraphs are the sections.
+    let plain = format!("{filler}\n\nthe token is here\n\n{filler}");
+    let found = extract_focused_sections(&plain, "token", 60);
+    assert!(
+        found.ends_with("showing 1 of 3 sections]\n\nthe token is here"),
+        "{found}"
+    );
 }

@@ -114,7 +114,7 @@ pub fn definitions_with_pipeline_and_phase(
         ),
         schema(
             "web_fetch",
-            "Fetch a public HTTP/HTTPS web page safely with strict SSRF protection (blocks loopback, private, link-local, and metadata addresses across all redirects), bounded response size, HTML-to-Markdown extraction, secret redaction, and spill-to-disk for large pages. Optional `max_bytes` caps downloaded bytes; optional `focus` extracts sections matching a topic on long pages.",
+            "Fetch a public HTTP/HTTPS web page safely with strict SSRF protection (blocks loopback, private, link-local, and metadata addresses across all redirects), bounded response size, HTML-to-Markdown extraction, secret redaction, and spill-to-disk for large pages. Optional `max_bytes` caps downloaded bytes; optional `focus` extracts sections matching a topic on long pages. Requires approval.",
             json!({
                 "url":{"type":"string","minLength":1,"maxLength":crate::web::MAX_URL_BYTES},
                 "max_bytes":{"type":"integer","minimum":crate::web::MIN_FETCH_BYTES,"maximum":crate::web::MAX_FETCH_BYTES},
@@ -134,7 +134,7 @@ pub fn definitions_with_pipeline_and_phase(
         ),
         schema(
             "lsp",
-            "Query an auto-detected installed language server (rust-analyzer, basedpyright/pyright/ruff, vtsls/typescript-language-server, gopls, clangd, jdtls, ruby-lsp, csharp-ls) for read-only semantic code intelligence. Positions use 0-based UTF-16 `line` and `character`. Operations: `definition`, `references`, `hover`, `implementation` (require `path`, `line`, `character`); `document_symbol`, `diagnostics` (require `path`); `workspace_symbol` (requires `query`, optional `path` language hint).",
+            "Query an auto-detected installed language server (rust-analyzer, basedpyright/pyright/ruff, vtsls/typescript-language-server, gopls, clangd, jdtls, ruby-lsp, csharp-ls) for read-only semantic code intelligence. Positions use 0-based UTF-16 `line` and `character`. Operations: `definition`, `references`, `hover`, `implementation` (require `path`, `line`, `character`); `document_symbol`, `diagnostics` (require `path`); `workspace_symbol` (requires `query`, optional `path` language hint). Requires approval.",
             json!({
                 "operation":{"type":"string","enum":["definition","references","hover","document_symbol","workspace_symbol","implementation","diagnostics"]},
                 "path":{"type":"string","minLength":1},

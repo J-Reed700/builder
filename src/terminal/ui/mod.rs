@@ -23,6 +23,38 @@ pub fn safe(text: &str) -> String {
     out
 }
 
+/// `text` with every character a terminal would act on, or show nothing for,
+/// spelled out: `␛` for an escape, `<U+202E>` for a direction override. For
+/// what a person approves, where [`safe`] would silently leave a part out.
+/// Newlines and tabs stay.
+pub fn reveal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\n' | '\t' => out.push(c),
+            '\u{7f}' => out.push('␡'),
+            '\0'..='\u{1f}' => out.push(char::from_u32(0x2400 + c as u32).unwrap_or('�')),
+            '\u{80}'..='\u{9f}'
+            | '\u{ad}'
+            | '\u{61c}'
+            | '\u{115f}'
+            | '\u{1160}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{e0000}'..='\u{e007f}' => {
+                out.push_str(&format!("<U+{:04X}>", c as u32));
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 /// Format a count compactly for live progress and status rows (e.g. `42`, `12.3k`).
 pub fn compact_count(count: u64) -> String {
     if count < 1000 {

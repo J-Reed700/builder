@@ -417,6 +417,14 @@ impl Cli {
         )
     }
 
+    /// How `run` prints its result; text for every other command.
+    pub fn output_format(&self) -> OutputFormat {
+        match self.command {
+            Some(Command::Run { output_format, .. }) => output_format,
+            _ => OutputFormat::Text,
+        }
+    }
+
     pub fn approval_mode(&self) -> ApprovalMode {
         self.typed_approval().unwrap_or(ApprovalMode::Ask)
     }

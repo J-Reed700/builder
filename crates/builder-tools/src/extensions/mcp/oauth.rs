@@ -194,7 +194,7 @@ impl OAuthTokenManager {
             anyhow!(
                 "MCP server '{}' OAuth token request failed: {}",
                 self.server_name,
-                redact::redact_secrets(&err.to_string())
+                redact::redact_secrets(&err.without_url().to_string())
             )
         })?;
 
@@ -207,7 +207,7 @@ impl OAuthTokenManager {
                     anyhow!(
                         "MCP server '{}' failed reading OAuth response: {}",
                         self.server_name,
-                        redact::redact_secrets(&err.to_string())
+                        redact::redact_secrets(&err.without_url().to_string())
                     )
                 })?;
                 ensure!(
@@ -252,7 +252,7 @@ impl OAuthTokenManager {
 
         let expires_at = parsed
             .expires_in
-            .map(|secs| Instant::now() + Duration::from_secs(secs));
+            .and_then(|secs| Instant::now().checked_add(Duration::from_secs(secs)));
         if let Some(new_refresh) = parsed.refresh_token.filter(|r| !r.trim().is_empty()) {
             self.rotated_refresh_token = Some(new_refresh);
         }

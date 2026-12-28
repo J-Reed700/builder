@@ -1,7 +1,7 @@
 //! Subagent prompts, tool allowlists, input/model validation, shared profile
 //! preparation, and the tool-filtered [`Delegated`] provider adapter.
 
-use crate::agent::ApprovalMode;
+use crate::agent::{ApprovalMode, ToolFilter};
 use anyhow::{Result, ensure};
 use builder_config::{Profile, SessionRuntimeConfig};
 use builder_core::domain::{
@@ -71,6 +71,30 @@ impl ToolAllowlist {
         match self {
             Self::Static(list) => list.contains(&name),
             Self::Owned(list) => list.iter().any(|item| item == name),
+        }
+    }
+
+    /// These tools without those the parent's own filter leaves out.
+    pub(crate) fn narrowed(self, parent: Option<&ToolFilter>) -> Self {
+        let Some(parent) = parent else { return self };
+        let names: Vec<&str> = match &self {
+            Self::Static(list) => list.to_vec(),
+            Self::Owned(list) => list.iter().map(String::as_str).collect(),
+        };
+        let kept = names.into_iter().filter(|name| parent.permits(name));
+        Self::Owned(kept.map(str::to_owned).collect())
+    }
+
+    /// The filter that refuses a call to any other tool: a model can ask for a
+    /// tool it was not shown.
+    pub(crate) fn filter(&self) -> ToolFilter {
+        let allowed = match self {
+            Self::Static(list) => list.iter().map(|name| (*name).to_owned()).collect(),
+            Self::Owned(list) => list.iter().cloned().collect(),
+        };
+        ToolFilter {
+            allowed: Some(allowed),
+            ..ToolFilter::default()
         }
     }
 }
@@ -354,6 +378,22 @@ mod tests {
     use super::*;
     use builder_tools::extensions::agents::{AgentScope, CustomAgent};
     use std::path::PathBuf;
+
+    #[test]
+    fn the_parents_tool_limits_reach_its_subagents() {
+        let names = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let parent = ToolFilter::from_lists(&[], &names(&["shell", "web_fetch"])).unwrap();
+        let tools = ToolAllowlist::Static(&["read_file", "shell", "shell_bg", "web_fetch"]);
+        let kept = tools.narrowed(Some(&parent));
+        assert!(kept.contains("read_file"));
+        // A call the model was not shown is refused too.
+        let filter = kept.filter();
+        for tool in ["shell", "shell_bg", "web_fetch", "edit_file"] {
+            assert!(!kept.contains(tool) && !filter.permits(tool), "{tool}");
+        }
+        let all = ToolAllowlist::Static(&["shell"]).narrowed(None);
+        assert!(all.contains("shell"), "a parent without limits adds none");
+    }
 
     #[test]
     fn custom_persona_empty_tool_intersection_fails_closed() {

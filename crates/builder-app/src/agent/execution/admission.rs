@@ -63,6 +63,16 @@ impl<P: Provider> Agent<P> {
                         entry.action = Ok(updated);
                     }
                     entry.pre_context = effect.additional_context;
+                    if let Some(why) = effect.ask {
+                        let read = matches!(&entry.action, Ok(a) if a.risk() == Risk::Read);
+                        if read || self.side_effect_free(&entry.action) {
+                            entry.refusal = Some(Refusal::denied(format!(
+                                "DENIED: {why}. A read is never put to the user, so it was refused."
+                            )));
+                        } else {
+                            entry.asked.get_or_insert(why);
+                        }
+                    }
                 }
                 Some(Err(error)) => {
                     entry.refusal = Some(Refusal::failed(format!("ERROR: {error:#}")));
@@ -312,9 +322,9 @@ impl<P: Provider> Agent<P> {
     ///
     /// 1. a `[permissions]` deny refuses it, in every approval mode, for every
     ///    caller, and nothing after this can undo that;
-    /// 2. plan mode refuses a write or an execution, and so does
-    ///    [`ApprovalMode::ReadOnly`] ([`Self::read_only_refuses`], answered by
-    ///    [`Self::execute`]);
+    /// 2. plan mode refuses a write or an execution other than a lookup
+    ///    ([`Action::is_lookup`]), and [`ApprovalMode::ReadOnly`] refuses every
+    ///    one ([`Self::read_only_refuses`], answered by [`Self::execute`]);
     /// 3. the `PreToolUse` hooks ([`Self::gate_with_hooks`]) may refuse it. A hook
     ///    only restricts: its `Allow` means it has no objection, not that the
     ///    call is approved, so it cannot lift a deny;
@@ -336,11 +346,11 @@ impl<P: Provider> Agent<P> {
     /// about before that.
     fn admission(&self, action: &Action, blocks: Blocks) -> (Option<Refusal>, Option<String>) {
         if let Some(filter) = &self.tool_filter
-            && !filter.permits(action.tool_name())
+            && !filter.permits_action(action)
         {
             return (
                 Some(Refusal::denied(format!(
-                    "DENIED: tool '{}' is disabled by --allowed-tools / --disallowed-tools for this run. Do not retry it.",
+                    "DENIED: tool '{}' is not available in this run: --allowed-tools, --disallowed-tools or the subagent's own tool list leaves it out. Do not retry it.",
                     action.tool_name()
                 ))),
                 None,
@@ -355,7 +365,7 @@ impl<P: Provider> Agent<P> {
                 None,
             );
         }
-        let refusal = if blocks.plan_mode && matches!(action.risk(), Risk::Write | Risk::Execute) {
+        let refusal = if blocks.plan_mode && action.risk() != Risk::Read && !action.is_lookup() {
             Some(Refusal::failed(crate::agent::PLAN_MODE_REFUSAL.to_owned()))
         } else if let Some(refusal) = blocks.write
             && (action.risk() == Risk::Write

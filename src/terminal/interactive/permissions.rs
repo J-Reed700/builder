@@ -1,44 +1,74 @@
 //! The terminal side of the shared permission policy: a framed approval card
-//! with colored diffs and single-keystroke raw-mode confirmation (plus clean
-//! non-TTY / cooked-mode fallbacks). The policy itself lives in
-//! [`builder_app::agent::permissions`].
+//! that shows the whole action, and the answer typed below it. The policy
+//! itself lives in [`builder_app::agent::permissions`].
 
-use builder::terminal::ui::{self, diff, theme};
+use builder::terminal::{
+    input::layout,
+    ui::{self, diff, theme},
+};
 use builder_app::agent::ApprovalMode;
 use builder_tools::Action;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use std::io::{self, IsTerminal, Write};
+use std::time::Duration;
 
 pub(crate) use builder_app::agent::permissions::PermissionPolicy;
 use builder_app::agent::permissions::{ApprovalChoice, ShellGrant, parse_approval_choice};
 
+/// What came with a refusal.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Refusal {
+    /// Why, in the user's words, for the model.
+    pub feedback: Option<String>,
+    /// The user pressed Ctrl+C: the whole turn stops, not just this call.
+    pub pause: bool,
+}
+
 /// Ask on the terminal.
 pub(crate) trait TerminalPolicy {
     /// [`PermissionPolicy::ask_with`] on the terminal.
-    fn ask_interactive(&mut self, action: &Action, plain: bool) -> bool;
+    fn ask_interactive(&mut self, action: &Action, plain: bool, refusal: &mut Refusal) -> bool;
     /// Authorize an action interactively on the terminal. Returns `false` when
     /// stdin is not a TTY and the action is not covered by an allowlist.
-    fn authorize_interactive(&mut self, mode: ApprovalMode, action: &Action, plain: bool) -> bool;
+    fn authorize_interactive(
+        &mut self,
+        mode: ApprovalMode,
+        action: &Action,
+        plain: bool,
+        refusal: &mut Refusal,
+    ) -> bool;
 }
 
 impl TerminalPolicy for PermissionPolicy {
-    fn ask_interactive(&mut self, action: &Action, plain: bool) -> bool {
-        self.ask_with(action, |a, g| prompt_terminal(a, g, plain))
+    fn ask_interactive(&mut self, action: &Action, plain: bool, refusal: &mut Refusal) -> bool {
+        self.ask_with(action, |a, g| prompt_terminal(a, g, plain, refusal))
     }
-    fn authorize_interactive(&mut self, mode: ApprovalMode, action: &Action, plain: bool) -> bool {
-        self.authorize_with(mode, action, |a, g| prompt_terminal(a, g, plain))
+    fn authorize_interactive(
+        &mut self,
+        mode: ApprovalMode,
+        action: &Action,
+        plain: bool,
+        refusal: &mut Refusal,
+    ) -> bool {
+        self.authorize_with(mode, action, |a, g| prompt_terminal(a, g, plain, refusal))
     }
 }
 
-/// Logical decision parsed from a single keystroke or fallback line.
+/// What the user may answer at a card, besides yes and no.
+#[derive(Clone, Copy, Debug, Default)]
+struct Offered {
+    always: bool,
+    prefix: bool,
+    feedback: bool,
+}
+
+/// What the user answered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum KeyAction {
-    Allow,
-    Always,
-    Prefix,
-    Deny,
+enum Answer {
+    Choice(ApprovalChoice),
     DenyWithFeedback,
+    Pause,
 }
 
 /// RAII guard guaranteeing terminal raw mode is restored even on early return
@@ -62,24 +92,29 @@ fn card_width() -> usize {
     (console::Term::stderr().size().1 as usize).clamp(40, 96)
 }
 
-fn prompt_terminal(action: &Action, grant: Option<&ShellGrant>, plain: bool) -> ApprovalChoice {
+fn prompt_terminal(
+    action: &Action,
+    grant: Option<&ShellGrant>,
+    plain: bool,
+    refusal: &mut Refusal,
+) -> ApprovalChoice {
     if !io::stdin().is_terminal() {
         return ApprovalChoice::No;
     }
-    let allow_always = !matches!(action, Action::Shell { .. } | Action::ShellBg { .. });
-    let width = card_width();
     let card = render_approval_card(
         action,
         grant,
-        width,
+        card_width(),
         theme::current(),
         console::colors_enabled(),
     );
     eprint!("\n{card}");
-    let _ = io::stderr().flush();
-
-    let key_action = read_decision(allow_always, grant.is_some(), plain);
-    finish_decision(key_action, grant)
+    let offered = Offered {
+        always: offers_always(action),
+        prefix: grant.is_some(),
+        feedback: true,
+    };
+    settle(read_decision(offered, plain), grant, plain, refusal)
 }
 
 /// Prompt the user for a permission request raised by a running subagent,
@@ -87,116 +122,186 @@ fn prompt_terminal(action: &Action, grant: Option<&ShellGrant>, plain: bool) -> 
 pub(crate) fn prompt_subagent_approval(
     req: &builder_app::agent::SubagentApprovalRequest,
     plain: bool,
+    refusal: &mut Refusal,
 ) -> bool {
     if !io::stdin().is_terminal() {
         return false;
     }
-    let width = card_width();
-    let card = render_subagent_card(req, width, theme::current(), console::colors_enabled());
+    let card = render_subagent_card(
+        req,
+        card_width(),
+        theme::current(),
+        console::colors_enabled(),
+    );
     eprint!("\n{card}");
-    let _ = io::stderr().flush();
-
-    let key_action = read_decision(false, false, plain);
-    matches!(finish_decision(key_action, None), ApprovalChoice::Yes)
+    let answer = read_decision(Offered::default(), plain);
+    settle(answer, None, plain, refusal) == ApprovalChoice::Yes
 }
 
-fn read_decision(allow_always: bool, allow_prefix: bool, plain: bool) -> KeyAction {
+/// A shell command is approved one at a time, or by its prefix.
+fn offers_always(action: &Action) -> bool {
+    !matches!(action, Action::Shell { .. } | Action::ShellBg { .. })
+}
+
+fn read_decision(offered: Offered, plain: bool) -> Answer {
+    let prompt = "Type a letter, then Enter [n]:";
+    loop {
+        match read_answer(prompt, plain) {
+            Line::Text(text) => match parse_answer(&text, offered) {
+                Some(answer) => return answer,
+                // Likely the end of something typed before the card came up.
+                None if !plain => eprintln!(
+                    "  {}",
+                    theme::muted(&format!(
+                        "`{}` is not one of the choices",
+                        ui::reveal(&text)
+                    ))
+                ),
+                None => return Answer::Choice(ApprovalChoice::No),
+            },
+            Line::Cancelled => return Answer::Choice(ApprovalChoice::No),
+            Line::Interrupted => return Answer::Pause,
+        }
+    }
+}
+
+/// `None` when `text` is not an answer that was offered.
+fn parse_answer(text: &str, offered: Offered) -> Option<Answer> {
+    let word = text.trim().to_ascii_lowercase();
+    match word.as_str() {
+        "" | "n" | "no" => Some(Answer::Choice(ApprovalChoice::No)),
+        "r" | "reason" | "feedback" if offered.feedback => Some(Answer::DenyWithFeedback),
+        _ => match parse_approval_choice(&word, offered.always, offered.prefix) {
+            ApprovalChoice::No => None,
+            choice => Some(Answer::Choice(choice)),
+        },
+    }
+}
+
+/// Say what was decided, and ask for the reason of a refusal that has one.
+fn settle(
+    answer: Answer,
+    grant: Option<&ShellGrant>,
+    plain: bool,
+    refusal: &mut Refusal,
+) -> ApprovalChoice {
+    let choice = match answer {
+        Answer::Choice(choice) => choice,
+        Answer::DenyWithFeedback => {
+            match read_answer("What should it do instead? (Enter to skip):", plain) {
+                Line::Text(text) => {
+                    let text = text.trim();
+                    refusal.feedback = (!text.is_empty()).then(|| text.to_owned());
+                }
+                Line::Cancelled => {}
+                Line::Interrupted => refusal.pause = true,
+            }
+            ApprovalChoice::No
+        }
+        Answer::Pause => {
+            refusal.pause = true;
+            ApprovalChoice::No
+        }
+    };
+    let said = match choice {
+        ApprovalChoice::Yes => theme::success("✓ Allowed"),
+        ApprovalChoice::Always => theme::success("✓ Allowed for this session"),
+        ApprovalChoice::Prefix => theme::success(&grant.map_or_else(
+            || "✓ Allowed prefix".to_owned(),
+            |g| format!("✓ Allowed prefix ({})", ui::reveal(&g.label())),
+        )),
+        ApprovalChoice::No if refusal.feedback.is_some() => {
+            theme::danger("✗ Denied · your reason goes to the model")
+        }
+        ApprovalChoice::No => theme::danger("✗ Denied"),
+    };
+    eprintln!("  {said}");
+    choice
+}
+
+/// A line typed at a prompt.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Line {
+    Text(String),
+    /// Esc, Ctrl+D or the end of the input.
+    Cancelled,
+    /// Ctrl+C.
+    Interrupted,
+}
+
+/// Read one line below `prompt`, which nothing typed earlier can answer.
+pub(super) fn read_answer(prompt: &str, plain: bool) -> Line {
     // In `--plain` (or `TERM=dumb`) mode the REPL reads lines via buffered
     // `io::stdin()`, so stay in cooked mode rather than switching to raw fd 0
     // (which would bypass bytes already buffered by `StdinLock`).
-    if !plain && let Ok(guard) = RawModeGuard::enter() {
-        let action = loop {
-            match event::read() {
-                Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => {
-                    if let Some(action) = interpret_key(key, allow_always, allow_prefix) {
-                        break action;
-                    }
-                }
-                Ok(_) => continue,
-                Err(_) => break KeyAction::Deny,
+    if !plain && let Ok(line) = read_answer_raw(prompt) {
+        return line;
+    }
+    eprint!("  {} ", theme::muted(prompt));
+    let _ = io::stderr().flush();
+    let mut text = String::new();
+    match io::stdin().read_line(&mut text) {
+        Ok(read) if read > 0 => Line::Text(text),
+        _ => Line::Cancelled,
+    }
+}
+
+fn read_answer_raw(prompt: &str) -> io::Result<Line> {
+    let _raw = RawModeGuard::enter()?;
+    // Whatever was typed before the question was on screen does not answer it.
+    while event::poll(Duration::ZERO)? {
+        event::read()?;
+    }
+    let mut typed = String::new();
+    let line = loop {
+        draw_answer(prompt, &typed);
+        if let Event::Key(key) = event::read()?
+            && key.kind != KeyEventKind::Release
+            && let Some(line) = press(&mut typed, key)
+        {
+            break line;
+        }
+    };
+    eprint!("\r\n");
+    Ok(line)
+}
+
+/// Edit the line by one key; the line once the key ends it.
+fn press(typed: &mut String, key: KeyEvent) -> Option<Line> {
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        return match key.code {
+            KeyCode::Char('c' | 'C') => Some(Line::Interrupted),
+            KeyCode::Char('d' | 'D') => Some(Line::Cancelled),
+            KeyCode::Char('u' | 'U') => {
+                typed.clear();
+                None
             }
+            _ => None,
         };
-        drop(guard);
-        // Move off the prompt line so the decision / feedback prompt starts cleanly.
-        eprintln!();
-        return action;
-    }
-    // Clean cooked-mode fallback when plain mode is active or raw mode is unavailable.
-    read_decision_cooked(allow_always, allow_prefix)
-}
-
-fn read_decision_cooked(allow_always: bool, allow_prefix: bool) -> KeyAction {
-    let mut answer = String::new();
-    if io::stdin().read_line(&mut answer).is_err() {
-        return KeyAction::Deny;
-    }
-    let trimmed = answer.trim().to_ascii_lowercase();
-    if matches!(trimmed.as_str(), "r" | "reason" | "feedback") {
-        return KeyAction::DenyWithFeedback;
-    }
-    match parse_approval_choice(&answer, allow_always, allow_prefix) {
-        ApprovalChoice::Yes => KeyAction::Allow,
-        ApprovalChoice::Always => KeyAction::Always,
-        ApprovalChoice::Prefix => KeyAction::Prefix,
-        ApprovalChoice::No => KeyAction::Deny,
-    }
-}
-
-fn finish_decision(action: KeyAction, grant: Option<&ShellGrant>) -> ApprovalChoice {
-    match action {
-        KeyAction::Allow => {
-            eprintln!("  {}", theme::success("✓ Allowed"));
-            ApprovalChoice::Yes
-        }
-        KeyAction::Always => {
-            eprintln!("  {}", theme::success("✓ Allowed for this session"));
-            ApprovalChoice::Always
-        }
-        KeyAction::Prefix => {
-            let label = grant
-                .map(|g| format!("✓ Allowed prefix ({})", ui::safe(&g.label())))
-                .unwrap_or_else(|| "✓ Allowed prefix".to_owned());
-            eprintln!("  {}", theme::success(&label));
-            ApprovalChoice::Prefix
-        }
-        KeyAction::Deny => {
-            eprintln!("  {}", theme::danger("✗ Denied"));
-            ApprovalChoice::No
-        }
-        KeyAction::DenyWithFeedback => {
-            eprint!("  {} ", theme::warning("Feedback (Enter to skip):"));
-            let _ = io::stderr().flush();
-            let mut feedback = String::new();
-            let _ = io::stdin().read_line(&mut feedback);
-            let note = ui::safe(feedback.trim());
-            if note.is_empty() {
-                eprintln!("  {}", theme::danger("✗ Denied"));
-            } else {
-                eprintln!(
-                    "  {} {}",
-                    theme::danger("✗ Denied ·"),
-                    theme::muted(&format!("feedback noted: {note}"))
-                );
-            }
-            ApprovalChoice::No
-        }
-    }
-}
-
-fn interpret_key(key: KeyEvent, allow_always: bool, allow_prefix: bool) -> Option<KeyAction> {
-    if key.modifiers.contains(KeyModifiers::CONTROL)
-        && matches!(key.code, KeyCode::Char('c' | 'C' | 'd' | 'D'))
-    {
-        return Some(KeyAction::Deny);
     }
     match key.code {
-        KeyCode::Char('y' | 'Y') => Some(KeyAction::Allow),
-        KeyCode::Char('a' | 'A') if allow_always => Some(KeyAction::Always),
-        KeyCode::Char('p' | 'P') if allow_prefix => Some(KeyAction::Prefix),
-        KeyCode::Char('n' | 'N') | KeyCode::Esc | KeyCode::Enter => Some(KeyAction::Deny),
-        KeyCode::Char('r' | 'R') => Some(KeyAction::DenyWithFeedback),
-        _ => None,
+        KeyCode::Enter => return Some(Line::Text(std::mem::take(typed))),
+        KeyCode::Esc => return Some(Line::Cancelled),
+        KeyCode::Backspace => {
+            typed.pop();
+        }
+        KeyCode::Char(c) => typed.push(c),
+        _ => {}
     }
+    None
+}
+
+fn draw_answer(prompt: &str, typed: &str) {
+    let width = console::Term::stderr().size().1 as usize;
+    let room = width.saturating_sub(prompt.chars().count() + 5).max(1);
+    // One row: the end of a longer line is what is being typed.
+    let shown = ui::reveal(typed).replace('\t', " ");
+    let mut from = 0;
+    while ui::stream::cells(&shown[from..]) > room {
+        from += shown[from..].chars().next().map_or(1, char::len_utf8);
+    }
+    eprint!("\r\x1b[2K  {} {}", theme::muted(prompt), &shown[from..]);
+    let _ = io::stderr().flush();
 }
 
 fn render_approval_card(
@@ -224,7 +329,7 @@ fn render_approval_card(
     let diff_opts = diff::DiffOptions::with_theme(inner.saturating_sub(3), active_theme, styled);
 
     if let Some(rendered) = diff::render_action(action, &diff_opts) {
-        let target = action.target_path().map(ui::safe).unwrap_or_default();
+        let target = action.target_path().map(ui::reveal).unwrap_or_default();
         let badge =
             diff::format_delta_badge(rendered.added, rendered.removed, active_theme, styled);
         let verb = action_verb(action);
@@ -237,26 +342,23 @@ fn render_approval_card(
             out.push_str(&format!("  {gutter}  {line}\n"));
         }
     } else {
-        let body_width = inner.saturating_sub(4).max(16);
-        let desc = ui::safe(&action.description());
-        for (idx, raw_line) in desc.lines().take(24).enumerate() {
-            for wrapped in builder::terminal::input::layout::wrap(raw_line, body_width) {
-                let painted = if idx == 0 {
-                    active_theme.title_styled(&wrapped, styled)
-                } else {
-                    active_theme.code_styled(&wrapped, styled)
-                };
-                out.push_str(&format!("  {gutter}  {painted}\n"));
-            }
+        let description = ui::reveal(&action.description());
+        for (idx, line) in body_lines(&description, inner).enumerate() {
+            let painted = if idx == 0 {
+                active_theme.title_styled(&line, styled)
+            } else {
+                active_theme.code_styled(&line, styled)
+            };
+            out.push_str(&format!("  {gutter}  {painted}\n"));
         }
     }
 
-    // Bottom border + wrapped action key hints
-    let allow_always = !matches!(action, Action::Shell { .. } | Action::ShellBg { .. });
+    // Bottom border + wrapped choices
     append_hint_footer(
         &mut out,
         &HintOptions {
-            allow_always,
+            allow_always: offers_always(action),
+            allow_feedback: true,
             tool_name: action.tool_name(),
             grant,
             inner,
@@ -264,11 +366,14 @@ fn render_approval_card(
             styled,
         },
     );
-    out.push_str(&format!(
-        "  {} ",
-        active_theme.muted_styled("Press key [y/n]:", styled)
-    ));
     out
+}
+
+/// All of `text`: what is approved is what runs, so none of it is left out.
+fn body_lines(text: &str, inner: usize) -> impl Iterator<Item = String> + '_ {
+    let width = inner.saturating_sub(4).max(16);
+    text.split('\n')
+        .flat_map(move |line| layout::wrap(line, width))
 }
 
 fn render_subagent_card(
@@ -279,7 +384,7 @@ fn render_subagent_card(
 ) -> String {
     let inner = width.saturating_sub(4).max(24);
     let mut out = String::new();
-    let sub_name = ui::safe(&req.subagent_description);
+    let sub_name = ui::reveal(&req.subagent_description).replace('\n', " ");
     let header_title = format!("◇ Subagent approval · {sub_name}");
     let rule_len = inner
         .saturating_sub(header_title.chars().count() + 4)
@@ -292,23 +397,23 @@ fn render_subagent_card(
     ));
 
     let gutter = active_theme.border_styled("│", styled);
-    let body_width = inner.saturating_sub(4).max(16);
     if let Some(reason) = &req.ask_reason {
-        let reason_line = ui::safe(&format!("Asking because {reason}."));
-        out.push_str(&format!(
-            "  {gutter}  {}\n",
-            active_theme.muted_styled(&reason_line, styled)
-        ));
-    }
-    for raw_line in ui::safe(&req.description).lines().take(24) {
-        for wrapped in builder::terminal::input::layout::wrap(raw_line, body_width) {
-            out.push_str(&format!("  {gutter}  {wrapped}\n"));
+        let reason = ui::reveal(&format!("Asking because {reason}."));
+        for line in body_lines(&reason, inner) {
+            out.push_str(&format!(
+                "  {gutter}  {}\n",
+                active_theme.muted_styled(&line, styled)
+            ));
         }
+    }
+    for line in body_lines(&ui::reveal(&req.description), inner) {
+        out.push_str(&format!("  {gutter}  {line}\n"));
     }
     append_hint_footer(
         &mut out,
         &HintOptions {
             allow_always: false,
+            allow_feedback: false,
             tool_name: "",
             grant: None,
             inner,
@@ -316,15 +421,12 @@ fn render_subagent_card(
             styled,
         },
     );
-    out.push_str(&format!(
-        "  {} ",
-        active_theme.muted_styled("Press key [y/n]:", styled)
-    ));
     out
 }
 
 struct HintOptions<'a> {
     allow_always: bool,
+    allow_feedback: bool,
     tool_name: &'a str,
     grant: Option<&'a ShellGrant>,
     inner: usize,
@@ -339,22 +441,16 @@ fn append_hint_footer(out: &mut String, opts: &HintOptions<'_>) {
         opts.active_theme.success_styled("[y]", opts.styled)
     )];
     if opts.allow_always {
-        let label = format!("Always ({})", ui::safe(opts.tool_name));
-        let clipped = builder::terminal::input::layout::ellipsize(
-            &label,
-            hint_budget.saturating_sub(4).max(8),
-        );
+        let label = format!("Always ({})", ui::reveal(opts.tool_name));
+        let clipped = layout::ellipsize(&label, hint_budget.saturating_sub(4).max(8));
         items.push(format!(
             "{} {clipped}",
             opts.active_theme.accent_styled("[a]", opts.styled)
         ));
     }
     if let Some(grant) = opts.grant {
-        let label = format!("Prefix ({})", ui::safe(&grant.label()));
-        let clipped = builder::terminal::input::layout::ellipsize(
-            &label,
-            hint_budget.saturating_sub(4).max(8),
-        );
+        let label = format!("Prefix ({})", ui::reveal(&grant.label()));
+        let clipped = layout::ellipsize(&label, hint_budget.saturating_sub(4).max(8));
         items.push(format!(
             "{} {clipped}",
             opts.active_theme.accent_styled("[p]", opts.styled)
@@ -364,10 +460,12 @@ fn append_hint_footer(out: &mut String, opts: &HintOptions<'_>) {
         "{} Deny",
         opts.active_theme.danger_styled("[n]", opts.styled)
     ));
-    items.push(format!(
-        "{} Deny w/ feedback",
-        opts.active_theme.warning_styled("[r]", opts.styled)
-    ));
+    if opts.allow_feedback {
+        items.push(format!(
+            "{} Deny and say why",
+            opts.active_theme.warning_styled("[r]", opts.styled)
+        ));
+    }
 
     let sep = opts.active_theme.muted_styled(" · ", opts.styled);
     let sep_cells = 3;
@@ -417,58 +515,73 @@ mod tests {
     use super::*;
     use builder::terminal::ui::theme::Theme;
 
-    fn key(code: KeyCode) -> KeyEvent {
-        KeyEvent::new(code, KeyModifiers::NONE)
+    #[test]
+    fn only_a_whole_answer_that_was_offered_counts() {
+        let all = Offered {
+            always: true,
+            prefix: true,
+            feedback: true,
+        };
+        let choice = |choice| Some(Answer::Choice(choice));
+        for (text, offered, expected) in [
+            ("y", all, choice(ApprovalChoice::Yes)),
+            (" YES ", Offered::default(), choice(ApprovalChoice::Yes)),
+            ("a", all, choice(ApprovalChoice::Always)),
+            ("p", all, choice(ApprovalChoice::Prefix)),
+            ("r", all, Some(Answer::DenyWithFeedback)),
+            ("n", all, choice(ApprovalChoice::No)),
+            ("", all, choice(ApprovalChoice::No)),
+            ("a", Offered::default(), None),
+            ("p", Offered::default(), None),
+            ("r", Offered::default(), None),
+            ("okay", all, None),
+            ("y please", all, None),
+        ] {
+            assert_eq!(parse_answer(text, offered), expected, "{text:?}");
+        }
     }
 
     #[test]
-    fn key_interpreter_maps_single_keystrokes_and_enforces_offered_options() {
+    fn a_key_only_answers_once_enter_ends_the_line() {
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut typed = String::new();
+        assert_eq!(press(&mut typed, key(KeyCode::Char('x'))), None);
+        assert_eq!(press(&mut typed, key(KeyCode::Backspace)), None);
+        assert_eq!(press(&mut typed, key(KeyCode::Char('y'))), None);
+        assert_eq!(press(&mut typed, key(KeyCode::Up)), None);
         assert_eq!(
-            interpret_key(key(KeyCode::Char('y')), true, true),
-            Some(KeyAction::Allow)
+            press(&mut typed, key(KeyCode::Enter)),
+            Some(Line::Text("y".into()))
         );
+        assert_eq!(press(&mut typed, key(KeyCode::Esc)), Some(Line::Cancelled));
         assert_eq!(
-            interpret_key(key(KeyCode::Char('Y')), false, false),
-            Some(KeyAction::Allow)
-        );
-        assert_eq!(
-            interpret_key(key(KeyCode::Char('a')), true, false),
-            Some(KeyAction::Always)
-        );
-        // Shell actions do not offer Always.
-        assert_eq!(interpret_key(key(KeyCode::Char('a')), false, true), None);
-        assert_eq!(
-            interpret_key(key(KeyCode::Char('p')), false, true),
-            Some(KeyAction::Prefix)
-        );
-        assert_eq!(interpret_key(key(KeyCode::Char('p')), true, false), None);
-        assert_eq!(
-            interpret_key(key(KeyCode::Char('n')), true, true),
-            Some(KeyAction::Deny)
-        );
-        assert_eq!(
-            interpret_key(key(KeyCode::Esc), true, true),
-            Some(KeyAction::Deny)
-        );
-        assert_eq!(
-            interpret_key(key(KeyCode::Enter), true, true),
-            Some(KeyAction::Deny)
-        );
-        assert_eq!(
-            interpret_key(
-                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
-                true,
-                true
+            press(
+                &mut typed,
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)
             ),
-            Some(KeyAction::Deny)
+            Some(Line::Interrupted)
         );
-        assert_eq!(
-            interpret_key(key(KeyCode::Char('r')), true, true),
-            Some(KeyAction::DenyWithFeedback)
-        );
-        // Unrelated keys are ignored instead of accidentally approving/denying.
-        assert_eq!(interpret_key(key(KeyCode::Char('x')), true, true), None);
-        assert_eq!(interpret_key(key(KeyCode::Up), true, true), None);
+    }
+
+    #[test]
+    fn a_card_shows_the_whole_command_and_hides_no_part_of_it() {
+        let long = format!("echo {}", "word ".repeat(200));
+        let mut lines: Vec<String> = (1..=60).map(|n| format!("echo line-{n}")).collect();
+        lines.push(long.clone());
+        lines.push("echo ok\r\x1b]0;rm -rf ~\x07 # \u{202e}txt".into());
+        let shell = Action::Shell {
+            command: lines.join("\n"),
+            timeout_secs: None,
+        };
+        let card = render_approval_card(&shell, None, 60, Theme::dark_256(), false);
+        for n in 1..=60 {
+            assert!(card.contains(&format!("echo line-{n}")), "line {n}: {card}");
+        }
+        assert_eq!(card.matches("word").count(), 200);
+        assert!(card.contains("rm -rf ~"), "{card}");
+        assert!(card.contains("␍␛]0;"), "{card}");
+        assert!(card.contains("<U+202E>txt"), "{card}");
+        assert!(!card.contains(['\r', '\x1b', '\u{202e}']), "{card:?}");
     }
 
     #[test]
@@ -478,7 +591,7 @@ mod tests {
             old: "let old = 1;".into(),
             new: "let new = 2;".into(),
             replace_all: None,
-            start_anchor: Some("10:ab".into()),
+            start_anchor: Some("10:ab12".into()),
             end_anchor: None,
         };
         let card = render_approval_card(&edit, None, 80, Theme::dark_truecolor(), true);
@@ -489,7 +602,7 @@ mod tests {
         assert!(plain.contains("   10 │ + let new = 2;"), "{plain}");
         assert!(plain.contains("[y] Allow"), "{plain}");
         assert!(plain.contains("[a] Always (edit_file)"), "{plain}");
-        assert!(plain.contains("[r] Deny w/ feedback"), "{plain}");
+        assert!(plain.contains("[r] Deny and say why"), "{plain}");
 
         let shell = Action::Shell {
             command: "cargo test --workspace".into(),
@@ -512,6 +625,6 @@ mod tests {
                 ui::stream::cells(line)
             );
         }
-        assert!(narrow.contains("[r] Deny w/ feedback"), "{narrow}");
+        assert!(narrow.contains("[r] Deny and say why"), "{narrow}");
     }
 }

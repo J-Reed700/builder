@@ -229,7 +229,7 @@ impl fmt::Debug for McpServerConfig {
             .field("command", &self.command)
             .field("args", &self.args)
             .field("env", &redacted_env)
-            .field("url", &self.url)
+            .field("url", &self.url.as_deref().map(url_without_secrets))
             .field("transport", &self.transport)
             .field("headers", &redacted_headers)
             .field("oauth", &self.oauth)
@@ -414,6 +414,19 @@ pub fn parse_namespaced_tool(namespaced: &str) -> Option<(&str, &str)> {
 /// Returns true if `name` is a valid `mcp__<server>__<tool>` namespaced tool name.
 pub fn is_mcp_tool_name(name: &str) -> bool {
     parse_namespaced_tool(name).is_some()
+}
+
+/// `raw` as it may be shown: without the user info, query and fragment, where
+/// some servers expect an API key.
+pub(super) fn url_without_secrets(raw: &str) -> String {
+    let Ok(mut url) = Url::parse(raw.trim()) else {
+        return "[invalid URL]".to_owned();
+    };
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.set_fragment(None);
+    url.to_string()
 }
 
 fn validate_http_url(raw: &str, label: &str) -> Result<Url> {

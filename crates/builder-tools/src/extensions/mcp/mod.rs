@@ -26,6 +26,8 @@ mod config;
 mod http_transport;
 mod manager;
 mod oauth;
+#[cfg(test)]
+mod remote_tests;
 mod schema;
 #[cfg(test)]
 mod tests;

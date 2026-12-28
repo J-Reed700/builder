@@ -92,8 +92,8 @@ impl PlannedRestore {
 
 impl UndoManager<'_> {
     /// The files undoing the last `turns` turns with `restore_files` would
-    /// change or delete: each checkpoint compared with what is on disk now,
-    /// reading only. A file already in its pre-turn state is not listed.
+    /// change or delete, by Builder's edits or by its shell commands: each
+    /// recorded state compared with what is on disk now, reading only. A file already in its pre-turn state is not listed.
     ///
     /// # Errors
     /// Those of [`Self::undo_turns`] for a file that cannot be restored safely.
@@ -105,7 +105,8 @@ impl UndoManager<'_> {
     ) -> Result<Vec<String>> {
         let min_turn_id = store.rewind_cutoff_seq(session_id, turns)?;
         let raw = store.turn_file_checkpoints_from(session_id, min_turn_id)?;
-        let mut files = Vec::new();
+        let (shell, raw) = super::git_shadow::plan(self.workspace, session_id, min_turn_id, raw);
+        let mut files: Vec<String> = shell.changes().map(str::to_owned).collect();
         for entry in collapse_checkpoints(raw) {
             let planned = self.plan_entry(entry)?;
             if !matches!(planned.action, RestoreAction::Keep) {

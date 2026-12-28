@@ -264,6 +264,27 @@ fn protected_sbpl_write_denies(workspace: &Path) -> (Vec<(PathBuf, bool)>, Vec<P
     (entries, immutable_dirs)
 }
 
+/// Every folder between a writable root and a hidden path inside it.
+fn hidden_path_parents<'a>(
+    hidden: impl Iterator<Item = &'a PathBuf>,
+    writable: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut parents = Vec::new();
+    for path in hidden {
+        for root in writable {
+            if path == root || !path.starts_with(root) {
+                continue;
+            }
+            for parent in path.ancestors().skip(1).take_while(|dir| dir != root) {
+                if !parents.iter().any(|known| known == parent) {
+                    parents.push(parent.to_path_buf());
+                }
+            }
+        }
+    }
+    parents
+}
+
 /// Generate a strict, fail-closed macOS Seatbelt SBPL profile for running
 /// sandboxed commands inside `workspace_root`.
 ///
@@ -366,6 +387,23 @@ pub fn seatbelt_profile(
         let quoted = sbpl_string(&dir)?;
         sbpl.push_str(&format!("(deny file-write-unlink (literal {quoted}))\n"));
         sbpl.push_str(&format!("(deny file-write-create (literal {quoted}))\n"));
+    }
+
+    // Pin the folders a hidden path sits in, when a writable root holds them (a
+    // workspace that is `$HOME`, say). The denies below go by path, so renaming
+    // `~/.config` would bring `~/.config/gh` out from under them.
+    let writable: Vec<PathBuf> = [workspace.clone(), temp.clone()]
+        .into_iter()
+        .chain(
+            policy
+                .extra_rw_binds
+                .iter()
+                .map(|path| canonicalize_existing_prefix(path)),
+        )
+        .collect();
+    for dir in hidden_path_parents(hidden_dirs.iter().chain(&hidden_files), &writable) {
+        let quoted = sbpl_string(&dir)?;
+        sbpl.push_str(&format!("(deny file-write-unlink (literal {quoted}))\n"));
     }
 
     // Sensitive credential directories & files: denied LAST for both read and write.

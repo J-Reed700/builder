@@ -171,7 +171,7 @@ pub(crate) fn handed_off(result: &str) -> bool {
 pub const REASONING_DROPPED_NOTICE: &str = "Your reasoning is discarded after each response; you will not see it again. Beside your next tool calls, write down in plain text what you have established and would otherwise have to work out again: findings with file and line, what you checked and found sound, and decisions. A few lines are enough. Do not repeat what you already wrote.";
 /// Trailing runtime instruction injected while interactive `/plan` mode is active.
 /// Keeps system prompt and tool JSON schemas 100% static for KV prefix caching.
-pub const PLAN_MODE_NOTICE: &str = "Plan mode is active. Inspect the workspace, analyze requirements, design the approach, and present a clear, concrete plan (files to change, design decisions, and verification steps). Do NOT modify files or run mutating/executing shell commands; all write and execute tools are mechanically blocked until the user runs /plan off.";
+pub const PLAN_MODE_NOTICE: &str = "Plan mode is active. Inspect the workspace, analyze requirements, design the approach, and present a clear, concrete plan (files to change, design decisions, and verification steps). Do NOT modify files or run mutating/executing shell commands; all write and execute tools are mechanically blocked until the user runs /plan off, except web_fetch and lsp, which only look things up.";
 
 /// Per-run execution options passed to [`Agent::run_with_options`].
 #[derive(Default)]
@@ -179,7 +179,7 @@ pub struct RunOptions<'a> {
     /// Swap-minimizing macro-phase router (`planner` → single swap →
     /// `implementer`, plus optional cloud `reviewer` escalation). It also owns
     /// plan mode, `/plan`'s mechanical blocking of every `Risk::Write` and
-    /// `Risk::Execute` tool call: a run has plan mode exactly when its router
+    /// `Risk::Execute` tool call but a lookup: a run has plan mode exactly when its router
     /// does, so the flag that pins the phase and the one that refuses tools
     /// cannot disagree. A run without a router has no plan mode.
     pub router: Option<&'a mut MacroPhaseRouter>,
@@ -228,6 +228,11 @@ impl ToolFilter {
             .iter()
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
+            .flat_map(|name| {
+                // Without this, a command refused by `shell` runs in the background.
+                let background = (name == "shell").then(|| "shell_bg".to_owned());
+                std::iter::once(name).chain(background)
+            })
             .collect();
         if allowed_set.is_empty() && disallowed_set.is_empty() {
             return None;
@@ -247,6 +252,41 @@ impl ToolFilter {
             Some(allowed) => allowed.contains(tool_name),
             None => true,
         }
+    }
+
+    /// Whether this filter permits `action`: its tool, and for a research step
+    /// that runs a command, the shell too.
+    pub fn permits_action(&self, action: &builder_tools::Action) -> bool {
+        use builder_core::domain::research::Request;
+        let runs_command = matches!(
+            action,
+            builder_tools::Action::Research {
+                request: Request::Verify { .. }
+                    | Request::Recheck { .. }
+                    | Request::CandidateTest { .. }
+            }
+        );
+        self.permits(action.tool_name()) && !(runs_command && self.disallowed.contains("shell"))
+    }
+
+    /// The names in either list that no tool has, each with the tool it was
+    /// probably meant to be. A misspelled entry would otherwise restrict nothing.
+    pub fn unknown_names(&self) -> Vec<(String, Option<&'static str>)> {
+        let named = self.allowed.iter().flatten().chain(&self.disallowed);
+        let mut unknown: Vec<_> = named
+            .filter(|name| !name.starts_with("mcp__"))
+            .filter(|name| !builder_tools::TOOL_NAMES.contains(&name.as_str()))
+            .map(|name| {
+                let plain = |s: &str| s.replace(['_', '-'], "").to_lowercase();
+                let close = |tool: &&&str| plain(tool) == plain(name);
+                (
+                    name.clone(),
+                    builder_tools::TOOL_NAMES.iter().find(close).copied(),
+                )
+            })
+            .collect();
+        unknown.sort();
+        unknown
     }
 }
 
@@ -269,6 +309,9 @@ pub struct Agent<P> {
     pub max_rounds: Option<usize>,
     /// Optional per-run tool allow/disallow filter.
     pub tool_filter: Option<ToolFilter>,
+    /// What the `SessionStart` hooks want the model told, until a message
+    /// carries it.
+    start_context: std::sync::Mutex<Option<String>>,
     /// Where utility calls go (compaction and the user-memory handoff that
     /// comes with it): the `routing.small` target, which routing never moves
     /// the session to. It is an agent of its own on the same session and
@@ -326,6 +369,7 @@ impl<P> Agent<P> {
             approval,
             max_rounds,
             tool_filter: None,
+            start_context: std::sync::Mutex::new(None),
             utility: None,
             notes_shown: Default::default(),
             image_refusals: Default::default(),
@@ -647,8 +691,12 @@ impl<P> Agent<P> {
     }
 
     /// Run `SessionStart` lifecycle hooks for this agent's workspace.
+    ///
+    /// The context they return goes to the model with the next message
+    /// ([`Self::run_user_prompt_hooks`]).
     pub async fn run_session_start_hooks(&self) -> builder_tools::LifecycleOutcome {
-        self.workspace
+        let outcome = self
+            .workspace
             .run_lifecycle_hook(
                 builder_tools::HookEvent::SessionStart,
                 None,
@@ -657,7 +705,9 @@ impl<P> Agent<P> {
                     "model": self.profile.model,
                 }),
             )
-            .await
+            .await;
+        *self.start_context.lock().unwrap_or_else(|e| e.into_inner()) = outcome.joined_context();
+        outcome
     }
 
     /// Run `SessionEnd` lifecycle hooks for this agent's workspace.
@@ -692,7 +742,16 @@ impl<P> Agent<P> {
         if let Some((hook, reason)) = outcome.blocked {
             anyhow::bail!("Blocked by UserPromptSubmit hook '{hook}': {reason}");
         }
-        Ok(outcome.joined_context())
+        let started = self
+            .start_context
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let parts: Vec<String> = started
+            .into_iter()
+            .chain(outcome.joined_context())
+            .collect();
+        Ok((!parts.is_empty()).then(|| parts.join("\n\n")))
     }
 
     /// Run `Notification` lifecycle hooks for an agent notification event.

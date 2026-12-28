@@ -5,7 +5,7 @@ use super::{DIFF_BYTES, render::print_styled_comparison, select::resolve_members
 use crate::interactive::{
     driver::{Paused, drive_isolated},
     overrides::await_gate_swap_with_label,
-    permissions::prompt_subagent_approval,
+    permissions::{Refusal, prompt_subagent_approval},
     start_idle_work,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -90,8 +90,12 @@ async fn wait_for_subagents(
         {
             let plain = !std::io::IsTerminal::is_terminal(&std::io::stdout())
                 || std::env::var("TERM").is_ok_and(|term| term == "dumb");
-            let allowed = prompt_subagent_approval(&request, plain);
+            let mut refusal = Refusal::default();
+            let allowed = prompt_subagent_approval(&request, plain, &mut refusal);
             let _ = request.respond(allowed);
+            if refusal.pause {
+                return Ok(false);
+            }
         }
         tokio::select! {
             biased;

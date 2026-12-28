@@ -13,12 +13,13 @@ use builder_core::domain::{
 
 impl UndoManager<'_> {
     /// Restore all files tracked by `turn_file_checkpoints` for `session_id`
-    /// starting at `min_turn_id` back to their pre-turn state.
+    /// starting at `min_turn_id` back to their pre-turn state, and those its
+    /// shell commands changed (see [`super::git_shadow`]).
     ///
     /// Plans every file (containment, symlink and backup-integrity checks, and
     /// a read of its current content) and saves externally edited content
-    /// *before* modifying anything. Any file that cannot be restored safely
-    /// fails the whole call with an error naming it.
+    /// *before* modifying anything. Any checkpointed file that cannot be
+    /// restored safely fails the whole call with an error naming it.
     pub fn restore_to_turn(
         &self,
         store: &dyn FileCheckpointRepository,
@@ -27,22 +28,11 @@ impl UndoManager<'_> {
     ) -> Result<FileRestoreReport> {
         let raw = store.turn_file_checkpoints_from(session_id, min_turn_id)?;
         let mut report = FileRestoreReport::default();
-        let mut handled = std::collections::HashSet::new();
-        if !raw.is_empty() {
-            let plan = self.plan_all(raw)?;
-            for planned in &plan {
-                handled.insert(planned.entry.path.clone());
-            }
-            self.preserve_external_edits(&plan, &mut report)?;
-            self.apply_planned_restores(plan, &mut report)?;
-        }
-        let _ = super::git_shadow::restore_from_shadows(
-            self.workspace,
-            session_id,
-            min_turn_id,
-            &handled,
-            &mut report,
-        )?;
+        let (shell, raw) = super::git_shadow::plan(self.workspace, session_id, min_turn_id, raw);
+        let plan = self.plan_all(raw)?;
+        self.preserve_external_edits(&plan, &mut report)?;
+        self.apply_planned_restores(plan, &mut report)?;
+        super::git_shadow::apply(self.workspace, shell, &mut report);
         Ok(report)
     }
 

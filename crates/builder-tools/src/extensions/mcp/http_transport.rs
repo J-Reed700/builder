@@ -175,6 +175,9 @@ pub(super) struct StreamableHttpTransport {
     headers: BTreeMap<String, Secret>,
     oauth: Option<OAuthTokenManager>,
     session_id: Option<String>,
+    /// The server answered 404 to a request that named `session_id`: it has
+    /// ended the session and did not run the request.
+    session_ended: bool,
     protocol_version: Option<String>,
     timeout: Duration,
 }
@@ -198,6 +201,7 @@ impl StreamableHttpTransport {
             headers: config.headers.clone(),
             oauth,
             session_id: None,
+            session_ended: false,
             protocol_version: None,
             timeout,
         })
@@ -209,6 +213,10 @@ impl StreamableHttpTransport {
 
     pub(super) fn session_id(&self) -> Option<&str> {
         self.session_id.as_deref()
+    }
+
+    pub(super) fn session_ended(&self) -> bool {
+        self.session_ended
     }
 
     async fn build_request_headers(&mut self) -> Result<HeaderMap> {
@@ -258,7 +266,7 @@ impl StreamableHttpTransport {
                 anyhow!(
                     "MCP server '{}' HTTP request failed: {}",
                     self.server_name,
-                    redact::redact_secrets(&err.to_string())
+                    redact::redact_secrets(&err.without_url().to_string())
                 )
             })?;
 
@@ -313,7 +321,9 @@ impl StreamableHttpTransport {
     where
         F: Fn(&str, &Value) -> Value,
     {
+        let in_session = self.session_id.is_some();
         let response = self.post_with_auth_retry(payload).await?;
+        self.session_ended = in_session && response.status() == reqwest::StatusCode::NOT_FOUND;
         if let Some(sid) = response
             .headers()
             .get(MCP_SESSION_ID_HEADER)
@@ -361,7 +371,7 @@ impl StreamableHttpTransport {
                         anyhow!(
                             "MCP server '{}' SSE read error: {}",
                             self.server_name,
-                            redact::redact_secrets(&err.to_string())
+                            redact::redact_secrets(&err.without_url().to_string())
                         )
                     })?;
                     for ev in parser.push_bytes(&chunk)? {
@@ -491,7 +501,7 @@ impl LegacySseTransport {
                         .map_err(|err| {
                             anyhow!(
                                 "MCP SSE server '{server_name}' connect failed: {}",
-                                redact::redact_secrets(&err.to_string())
+                                redact::redact_secrets(&err.without_url().to_string())
                             )
                         })?;
                 if resp.status() == reqwest::StatusCode::UNAUTHORIZED
@@ -536,7 +546,7 @@ impl LegacySseTransport {
                     Err(err) => {
                         let e = anyhow!(
                             "MCP SSE server '{task_server_name}' stream error: {}",
-                            redact::redact_secrets(&err.to_string())
+                            redact::redact_secrets(&err.without_url().to_string())
                         );
                         if let Some(tx) = endpoint_tx.take() {
                             let _ = tx.send(Err(e));
@@ -638,7 +648,7 @@ impl LegacySseTransport {
                 anyhow!(
                     "MCP SSE server '{}' POST failed: {}",
                     self.server_name,
-                    redact::redact_secrets(&err.to_string())
+                    redact::redact_secrets(&err.without_url().to_string())
                 )
             })?;
 
@@ -771,7 +781,7 @@ async fn read_bounded_bytes_limit(
             let bytes = chunk.map_err(|err| {
                 anyhow!(
                     "Failed reading MCP HTTP response body: {}",
-                    redact::redact_secrets(&err.to_string())
+                    redact::redact_secrets(&err.without_url().to_string())
                 )
             })?;
             ensure!(

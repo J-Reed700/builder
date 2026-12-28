@@ -89,6 +89,43 @@ fn current_session_context() -> Option<SessionContext> {
         .and_then(|slot| slot.clone())
 }
 
+/// What was typed while nothing was reading it: a response was running.
+static TYPED_AHEAD: Mutex<String> = Mutex::new(String::new());
+const MAX_TYPED_AHEAD: usize = 64 * 1024;
+
+/// Keep what `event` types, for the next draft to start with. A line end stays
+/// in the draft: it was not typed at a prompt, so it sends nothing.
+pub fn type_ahead(event: &Event) {
+    let mut typed = TYPED_AHEAD.lock().unwrap_or_else(|e| e.into_inner());
+    if typed.len() >= MAX_TYPED_AHEAD {
+        return;
+    }
+    match event {
+        Event::Paste(text) => typed.push_str(text),
+        Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
+            KeyCode::Char('j') if key.modifiers == KeyModifiers::CONTROL => typed.push('\n'),
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                typed.push(c);
+            }
+            KeyCode::Enter => typed.push('\n'),
+            KeyCode::Backspace => {
+                typed.pop();
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
+fn take_typed_ahead() -> String {
+    let typed = std::mem::take(&mut *TYPED_AHEAD.lock().unwrap_or_else(|e| e.into_inner()));
+    typed.trim_end_matches('\n').to_owned()
+}
+
 /// Whether interactive terminal widgets should fall back to plain line I/O:
 /// explicitly requested via `--plain`, running under `TERM=dumb`, or when
 /// stdin or stdout is not attached to a terminal.
@@ -382,6 +419,9 @@ impl Composer {
     ) -> io::Result<Input> {
         let mut screen = Screen::enter()?;
         self.reset_interactive_state();
+        if let Err(problem) = self.buffer.insert(&take_typed_ahead(), false) {
+            self.note = problem.into();
+        }
         let mut current_status = status.to_owned();
         let mut last_agent_version: Option<u64> = None;
         let mut last_tick = Instant::now();

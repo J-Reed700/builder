@@ -436,7 +436,9 @@ pub struct SandboxConfig {
     /// Additional host paths exposed read-write inside the sandbox.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub extra_rw_binds: Vec<String>,
-    /// Domain allowlist for the local HTTP/HTTPS CONNECT egress proxy.
+    /// Domain allowlist for the local HTTP/HTTPS CONNECT egress proxy. macOS
+    /// only: on Linux a sandboxed command has no network unless
+    /// `allow_network` is on.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub allowed_domains: Vec<String>,
 }

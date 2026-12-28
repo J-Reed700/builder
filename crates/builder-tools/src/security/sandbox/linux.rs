@@ -30,20 +30,17 @@ impl SandboxBackend for BwrapBackend {
         policy: &SandboxPolicy,
         spec: &SandboxCommandSpec<'_>,
         _temp_dir: Option<&Path>,
-        egress: Option<&EgressProxyEndpoint>,
+        _egress: Option<&EgressProxyEndpoint>,
     ) -> Result<tokio::process::Command> {
         let Some(bwrap) = functional_bwrap() else {
             bail!(
                 "The shell sandbox is enabled (BUILDER_SANDBOX), but bubblewrap (`bwrap`) is not installed or cannot create namespaces here, and it is Linux-only. Refusing to run the command unsandboxed; install or fix bwrap, or unset BUILDER_SANDBOX."
             );
         };
-        let args = bwrap_args_for_spec(workspace_root, policy, spec, egress.is_some())?;
+        let args = bwrap_args_for_spec(workspace_root, policy, spec)?;
         let mut process = tokio::process::Command::new(bwrap);
         process.args(args);
         env::apply_scrubbed_env(&mut process);
-        if let Some(endpoint) = egress {
-            endpoint.apply_env(&mut process);
-        }
         process.current_dir(workspace_root);
         Ok(process)
     }
@@ -83,11 +80,7 @@ pub(crate) fn functional_bwrap() -> Option<&'static Path> {
 }
 
 /// Shared `bwrap` mount, namespace, and credential-hiding arguments up to `--`.
-fn bwrap_mount_args(
-    workspace_root: &Path,
-    policy: &SandboxPolicy,
-    use_egress_proxy: bool,
-) -> Result<Vec<OsString>> {
+fn bwrap_mount_args(workspace_root: &Path, policy: &SandboxPolicy) -> Result<Vec<OsString>> {
     let (hidden_dirs, hidden_files) = policy.hidden_paths();
     let workspace = canonical_mount_path(workspace_root);
     ensure_workspace_outside_hidden(&workspace, &hidden_dirs)?;
@@ -160,7 +153,11 @@ fn bwrap_mount_args(
     args.push("--chdir".into());
     args.push(workspace.into_os_string());
 
-    if !policy.allow_network && !use_egress_proxy {
+    // `allowed_domains` does not keep the network: the egress proxy listens on
+    // the host's loopback, which a new network namespace cannot reach, and
+    // sharing the host's namespace instead would let any program that ignores
+    // `HTTP_PROXY` reach everything. So it means no network here.
+    if !policy.allow_network {
         args.push("--unshare-net".into());
     }
 
@@ -172,9 +169,8 @@ fn bwrap_args_for_spec(
     workspace_root: &Path,
     policy: &SandboxPolicy,
     spec: &SandboxCommandSpec<'_>,
-    use_egress_proxy: bool,
 ) -> Result<Vec<OsString>> {
-    let mut args = bwrap_mount_args(workspace_root, policy, use_egress_proxy)?;
+    let mut args = bwrap_mount_args(workspace_root, policy)?;
     match spec {
         SandboxCommandSpec::Shell(command) => {
             args.push("sh".into());
@@ -207,12 +203,7 @@ pub fn bwrap_args(
     policy: &SandboxPolicy,
     command: &str,
 ) -> Result<Vec<OsString>> {
-    bwrap_args_for_spec(
-        workspace_root,
-        policy,
-        &SandboxCommandSpec::Shell(command),
-        false,
-    )
+    bwrap_args_for_spec(workspace_root, policy, &SandboxCommandSpec::Shell(command))
 }
 
 /// Build the `bwrap` argument list for running `program` with `program_args`
@@ -230,6 +221,5 @@ pub fn bwrap_program_args(
             program,
             args: program_args,
         },
-        false,
     )
 }

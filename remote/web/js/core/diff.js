@@ -1,13 +1,36 @@
 // Unified diff parser, line-diff synthesizer for edit/write tools, and pure-DOM renderer.
 import { el } from './dom.js';
 
+const HUNK = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
+
+// What each line of a unified diff is: 'meta', 'hunk', 'add', 'del' or 'ctx'.
+// Inside a hunk a line starting with '--- ' or '+++ ' is a change to a line
+// that itself starts with dashes or pluses, so it must never pass for a header.
+function classifyLines(lines) {
+  let inHunk = false, oldLeft = 0, newLeft = 0;
+  return lines.map((line, i) => {
+    if (line.startsWith('@@')) {
+      const m = line.match(HUNK);
+      inHunk = true;
+      oldLeft = m ? Number(m[2] ?? 1) : 0;
+      newLeft = m ? Number(m[4] ?? 1) : 0;
+      return 'hunk';
+    }
+    const filled = oldLeft <= 0 && newLeft <= 0;
+    const nextFile = line.startsWith('diff --git ')
+      || (line.startsWith('--- ') && lines[i + 1]?.startsWith('+++ ') && lines[i + 2]?.startsWith('@@'));
+    if (inHunk && filled && nextFile) inHunk = false;
+    if (!inHunk) return /^(?:diff --git|index |new file|deleted file|old mode|new mode|similarity |rename |copy |--- |\+\+\+ )/.test(line) ? 'meta' : line.startsWith('+') ? 'add' : line.startsWith('-') ? 'del' : 'ctx';
+    if (line.startsWith('+')) { newLeft--; return 'add'; }
+    if (line.startsWith('-')) { oldLeft--; return 'del'; }
+    if (!line.startsWith('\\')) { oldLeft--; newLeft--; }
+    return 'ctx';
+  });
+}
+
 export function countDiffStats(diffText) {
-  let added = 0, removed = 0;
-  for (const line of String(diffText || '').split('\n')) {
-    if (line.startsWith('+') && !line.startsWith('+++')) added++;
-    else if (line.startsWith('-') && !line.startsWith('---')) removed++;
-  }
-  return { added, removed };
+  const kinds = classifyLines(String(diffText || '').split('\n'));
+  return { added: kinds.filter(k => k === 'add').length, removed: kinds.filter(k => k === 'del').length };
 }
 
 // Compute a concise unified diff between two text snippets (bounded to stay fast in browser).
@@ -99,8 +122,9 @@ export function renderDiff(diffText, options = {}) {
   }
   const body = el('div', 'diff-lines');
   let oldNum = 1, newNum = 1;
-  for (const line of rawLines) {
-    if (/^(?:diff --git|index [0-9a-f]|new file|deleted file|--- |\+\+\+ )/.test(line)) {
+  const kinds = classifyLines(rawLines);
+  for (const [i, line] of rawLines.entries()) {
+    if (kinds[i] === 'meta') {
       if (line.startsWith('diff --git ')) {
         const row = el('div', 'diff-line diff-meta');
         row.append(el('span', 'diff-gutter'), el('span', 'diff-gutter'), el('span', 'diff-sign'), el('span', 'diff-code', line));
@@ -108,15 +132,15 @@ export function renderDiff(diffText, options = {}) {
       }
       continue;
     }
-    const hunk = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
-    if (hunk || line.startsWith('@@')) {
-      if (hunk) { oldNum = Number(hunk[1]); newNum = Number(hunk[2]); }
+    if (kinds[i] === 'hunk') {
+      const hunk = line.match(HUNK);
+      if (hunk) { oldNum = Number(hunk[1]); newNum = Number(hunk[3]); }
       const row = el('div', 'diff-line diff-hunk');
       row.append(el('span', 'diff-gutter', '···'), el('span', 'diff-gutter', '···'), el('span', 'diff-sign', '@'), el('span', 'diff-code', line));
       body.append(row);
       continue;
     }
-    const isAdd = line.startsWith('+'), isDel = line.startsWith('-');
+    const isAdd = kinds[i] === 'add', isDel = kinds[i] === 'del';
     const kind = isAdd ? 'diff-add' : isDel ? 'diff-del' : 'diff-ctx';
     const row = el('div', `diff-line ${kind}`);
     row.append(

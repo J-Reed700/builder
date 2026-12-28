@@ -26,7 +26,8 @@ export function saveDraft() {
 const previewCache = new WeakMap(), todoCache = new WeakMap();
 export function controls() {
   const s = state(), key = draftKey(), pending = posting.has(key), queuedPrompt = queued.get(key), archived = app.info?.archived;
-  const canStop = !compacting(s) && (active(s) || s.phase === 'maintaining');
+  // While memory is updated the answer is saved, and the next message can go.
+  const canStop = !compacting(s) && active(s);
   const sendBtn = $('send');
   sendBtn.dataset.mode = canStop ? 'stop' : 'send';
   sendBtn.disabled = canStop ? false : (pending || archived || (busy() && !compacting(s)));

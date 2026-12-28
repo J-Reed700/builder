@@ -8,7 +8,7 @@ use super::{
     },
     protocol::{WarmDiagnostic, extract_warm_error_diagnostics, response},
     result::fit_result,
-    session::{LspKey, LspSession, QueryParams},
+    session::{LspKey, LspSession, QueryParams, SHUTDOWN_GRACE},
 };
 use crate::{
     Action, Workspace,
@@ -60,6 +60,9 @@ pub struct LspPool {
     /// Graceful shutdowns of evicted sessions, running detached from the
     /// request that evicted them. [`LspPool::shutdown_all`] awaits them.
     pub(super) shutdowns: std::sync::Mutex<JoinSet<()>>,
+    /// Servers an approved `lsp` or `research semantic` call has asked for. An
+    /// edit restarts one of these and never starts any other.
+    approved: std::sync::Mutex<HashSet<LspKey>>,
     /// Keys currently being warmed in the background (prevents duplicate spawns
     /// across rapid consecutive edits).
     warming: Arc<std::sync::Mutex<HashSet<LspKey>>>,
@@ -119,6 +122,7 @@ impl LspPool {
         Self {
             slots: Mutex::new(HashMap::new()),
             shutdowns: std::sync::Mutex::new(JoinSet::new()),
+            approved: std::sync::Mutex::new(HashSet::new()),
             warming: Arc::new(std::sync::Mutex::new(HashSet::new())),
             failed_warmups: Arc::new(std::sync::Mutex::new(HashMap::new())),
             idle_timeout,
@@ -225,15 +229,19 @@ impl LspPool {
     }
 
     /// Gracefully shut down every session currently in the pool, and wait for
-    /// the background shutdowns of sessions evicted earlier.
+    /// the background shutdowns of sessions evicted earlier. A slot that stays
+    /// busy is a server still starting or answering, for up to its own request
+    /// timeout; it is left to die with the process, which must not wait on it.
     pub async fn shutdown_all(&self) {
         let drained: Vec<SessionSlot> = {
             let mut map = self.slots.lock().await;
             map.drain().map(|(_, v)| v).collect()
         };
         for slot in drained {
-            let session = slot.lock().await.take();
-            if let Some(session) = session {
+            let Ok(mut slot) = tokio::time::timeout(SHUTDOWN_GRACE, slot.lock()).await else {
+                continue;
+            };
+            if let Some(session) = slot.take() {
                 session.graceful_shutdown().await;
             }
         }
@@ -367,8 +375,8 @@ impl LspPool {
     }
 
     /// Query error diagnostics from a warm LSP session for `(workspace_root, resolved_path)`,
-    /// or lazily kick off a non-blocking background warm-up for an installed language
-    /// server if none is running yet.
+    /// or kick off a non-blocking background restart of a server that an approved
+    /// call started before and that has stopped since.
     ///
     /// Waits at most `lazy_wait` for a newly-launched server to initialize and
     /// publish diagnostics so fast servers fire on the first edit while slower
@@ -403,7 +411,7 @@ impl LspPool {
         .await
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) async fn warm_or_lazy_error_diagnostics_with_server(
         &self,
         target: WarmupTarget<'_>,
@@ -437,6 +445,15 @@ impl LspPool {
             args: target.detected.args,
             sandbox: target.sandbox.clone(),
         };
+
+        if !self
+            .approved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&key)
+        {
+            return None;
+        }
 
         // Respect failure cooldown so a broken server isn't respawned on every edit.
         {
@@ -546,7 +563,15 @@ impl LspPool {
         }
     }
 
-    /// Execute a direct read-safe `lsp` tool query using an auto-detected
+    /// Record that the user's approval settings let `key`'s server start.
+    pub(super) fn approve(&self, key: &LspKey) {
+        self.approved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone());
+    }
+
+    /// Execute a direct `lsp` tool query using an auto-detected
     /// curated language server (never arbitrary model-supplied commands).
     pub async fn query_lsp(
         &self,
@@ -554,8 +579,21 @@ impl LspPool {
         query: &LspQuery,
         settings: &builder_config::PipelineSettings,
     ) -> Result<Value> {
+        self.query_lsp_on(workspace, query, settings, detect_server)
+            .await
+    }
+
+    /// [`Self::query_lsp`] on the server `detect` finds for the workspace and
+    /// the queried file.
+    pub(super) async fn query_lsp_on(
+        &self,
+        workspace: &Workspace,
+        query: &LspQuery,
+        settings: &builder_config::PipelineSettings,
+        detect: impl FnOnce(&Path, Option<&Path>) -> Option<DetectedServer>,
+    ) -> Result<Value> {
         settings.validate()?;
-        let prepared = prepare_direct_lsp_query(workspace, query)?;
+        let prepared = prepare_direct_lsp_query(workspace, query, detect)?;
         self.execute_prepared(workspace, prepared, settings).await
     }
 
@@ -578,6 +616,7 @@ impl LspPool {
         prepared: PreparedQuery,
         settings: &builder_config::PipelineSettings,
     ) -> Result<Value> {
+        self.approve(&prepared.key);
         let slot = self.get_or_create_slot(&prepared.key).await?;
         let deadline = Duration::from_secs(settings.semantic_timeout_secs);
         let diag_wait = settings
@@ -709,7 +748,11 @@ impl LspPool {
     }
 }
 
-fn prepare_direct_lsp_query(workspace: &Workspace, query: &LspQuery) -> Result<PreparedQuery> {
+fn prepare_direct_lsp_query(
+    workspace: &Workspace,
+    query: &LspQuery,
+    detect: impl FnOnce(&Path, Option<&Path>) -> Option<DetectedServer>,
+) -> Result<PreparedQuery> {
     // Enforce `[permissions]` deny rules on the `lsp` tool itself.
     let action = Action::Lsp {
         operation: query.operation,
@@ -768,7 +811,7 @@ fn prepare_direct_lsp_query(workspace: &Workspace, query: &LspQuery) -> Result<P
         None
     };
 
-    let detected = detect_server(workspace.root(), path_str.map(Path::new))
+    let detected = detect(workspace.root(), path_str.map(Path::new))
         .context("No supported language server detected on PATH for this workspace/file")?;
 
     let (uri, language, source) = if let Some(path) = path_str {

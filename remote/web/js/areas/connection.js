@@ -15,7 +15,21 @@ import { isSubagentActive, renderSubagents, resetSubagents } from './subagents.j
 import { history } from './transcript.js';
 
 let polling = false, gatewayPoll = false, gatewayTimer = null, runsKey = '', afterRefresh;
-let sseAbort = null, sseActive = false, sseRetryTimer = null;
+let sseAbort = null, sseActive = false, sseRetryTimer = null, sseWatchdog = null;
+// The host sends a comment every 15 s; a stream silent for longer than this is
+// a dead connection that no error will ever report.
+const SSE_SILENCE_MS = 40000, SSE_RETRY_MS = 3000, SSE_RETRY_MAX_MS = 60000;
+let sseWorked = false, sseRetryDelay = SSE_RETRY_MS;
+// A pushed status is not pushed again, so one that could not be shown (its
+// history request failed) is asked for until it is.
+const CATCH_UP_MS = 2000, CATCH_UP_MAX_MS = 30000;
+let catchUpTimer = null, catchUpDelay = CATCH_UP_MS;
+function shown() { clearTimeout(catchUpTimer); catchUpTimer = null; catchUpDelay = CATCH_UP_MS; }
+function catchUp() {
+  clearTimeout(catchUpTimer);
+  catchUpTimer = setTimeout(() => { catchUpTimer = null; refresh(); }, catchUpDelay);
+  catchUpDelay = Math.min(CATCH_UP_MAX_MS, catchUpDelay * 2);
+}
 
 function stopGatewayPoll() { clearInterval(gatewayTimer); gatewayTimer = null; }
 function startGatewayPoll() {
@@ -114,11 +128,17 @@ export async function refresh() {
   try {
     const result = await api('status');
     await applyStatus(result);
-  } catch (e) { if (app.token) error(e.message + ' · No action is automatically resubmitted.'); } finally { polling = false; }
+    shown();
+  } catch (e) {
+    if (app.token) error(e.message + ' · No action is automatically resubmitted.');
+    if (sseActive) catchUp();
+  } finally { polling = false; }
 }
 
 function stopEvents() {
   clearTimeout(sseRetryTimer); sseRetryTimer = null;
+  clearTimeout(sseWatchdog); sseWatchdog = null;
+  shown();
   sseActive = false;
   if (sseAbort) { sseAbort.abort(); sseAbort = null; }
 }
@@ -129,6 +149,8 @@ async function startEvents() {
   const version = app.connection;
   const controller = new AbortController();
   sseAbort = controller;
+  const heard = () => { clearTimeout(sseWatchdog); sseWatchdog = setTimeout(() => controller.abort(), SSE_SILENCE_MS); };
+  let answered = false;
   try {
     const res = await fetch('/api/events', {
       method: 'GET',
@@ -136,16 +158,19 @@ async function startEvents() {
       signal: controller.signal,
       cache: 'no-store',
     });
+    answered = true;
     if (version !== app.connection) return;
     const contentType = res.headers?.get?.('content-type') || '';
-    if (!res.ok || !contentType.includes('text/event-stream') || !res.body?.getReader) return;
-    sseActive = true;
+    if (!res.ok || !contentType.includes('text/event-stream') || !res.body?.getReader) throw new Error('No event stream');
+    sseActive = sseWorked = true; sseRetryDelay = SSE_RETRY_MS;
+    heard();
     clearTimeout(pollTimer); pollTimer = null;
     const reader = res.body.getReader(), decoder = new TextDecoder();
     let buffer = '';
     while (version === app.connection) {
       const { value, done } = await reader.read();
       if (done) break;
+      heard();
       buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
       let boundary;
       while ((boundary = buffer.indexOf('\n\n')) !== -1) {
@@ -153,21 +178,24 @@ async function startEvents() {
         buffer = buffer.slice(boundary + 2);
         const dataLines = frame.split('\n').filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart());
         if (!dataLines.length) continue;
-        try { await applyStatus(JSON.parse(dataLines.join('\n'))); } catch { /* Ignore malformed event frame. */ }
+        try { await applyStatus(JSON.parse(dataLines.join('\n'))); shown(); } catch { catchUp(); }
       }
     }
   } catch { /* Stream closed or aborted; fallback below handles reconnection. */ }
-  if (version !== app.connection) return;
-  const wasActive = sseActive;
+  if (version !== app.connection || sseAbort !== controller) return;
+  clearTimeout(sseWatchdog); sseWatchdog = null;
+  const dropped = sseActive;
   sseActive = false;
-  if (wasActive && app.token && !$('app').hidden) {
-    schedulePoll();
-    sseRetryTimer = setTimeout(() => { startEvents(); }, 3000);
-  }
+  if (!app.token || $('app').hidden) return;
+  if (dropped) { shown(); schedulePoll(); }
+  // A host that answers without ever having had a stream has none to retry.
+  if (answered && !sseWorked) return;
+  sseRetryTimer = setTimeout(startEvents, sseRetryDelay);
+  sseRetryDelay = Math.min(SSE_RETRY_MAX_MS, sseRetryDelay * 2);
 }
 
 async function connect(value, remember) {
-  const version = ++app.connection; app.token = value;
+  const version = ++app.connection; app.token = value; sseWorked = false; sseRetryDelay = SSE_RETRY_MS;
   try {
     const [result, profiles] = await Promise.all([api('status'), api('profiles')]); app.states = result.states;
     if (!app.gatewayMode) rememberToken(remember ? app.token : '');

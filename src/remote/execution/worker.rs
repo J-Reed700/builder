@@ -380,6 +380,14 @@ pub(super) async fn begin(
         }
         RunAction::Retry | RunAction::Compact => None,
     };
+    // The person's own message passes the prompt hooks, as in the terminal;
+    // subagent reports are not one. A hook that blocks it refuses the request.
+    let hook_context = match &prepared_message {
+        Some((prompt, _)) if request.reports.is_empty() => {
+            agent.run_user_prompt_hooks(prompt).await?
+        }
+        _ => None,
+    };
     // The chat's routing as its last run or escalation left it, and the file
     // contents its model has seen; this run's workspace is new.
     state.resume_state(store, agent)?;
@@ -422,12 +430,12 @@ pub(super) async fn begin(
     let Some((prompt, images)) = prepared_message else {
         return Ok(None);
     };
-    let submitted = agent.submit_with_images_and_context(
-        store,
-        prompt,
-        images,
-        attachments.context().as_deref(),
-    );
+    let context: Vec<String> = hook_context
+        .into_iter()
+        .chain(attachments.context())
+        .collect();
+    let context = (!context.is_empty()).then(|| context.join("\n\n"));
+    let submitted = agent.submit_with_images_and_context(store, prompt, images, context.as_deref());
     // Saved, though the turn waits for an inspection: the message is in the
     // journal, so the caller is told it was accepted, and the run ends with
     // the reason.

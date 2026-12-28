@@ -135,6 +135,8 @@ impl<P: Provider> Agent<P> {
             workspace,
             approval,
         } = setup;
+        let tools = tools.narrowed(self.tool_filter.as_ref());
+        let filter = tools.filter();
         self.with_child_model(requested_model, async |profile| {
             let mut child_store = store.reopen()?;
             let session =
@@ -175,7 +177,8 @@ impl<P: Provider> Agent<P> {
                 approval,
                 // It investigates until it answers or its context is full; then it reports.
                 None,
-            );
+            )
+            .with_tool_filter(Some(filter));
 
             let context_window = child.effective_context().await;
             let started_at = Instant::now();

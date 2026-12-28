@@ -597,6 +597,7 @@ async fn a_switch_on_the_sessions_server_waits_for_its_subagents() {
                 profile: parent_profile.clone(),
                 requested_model: None,
                 workspace: builder_tools::Workspace::unenforced(home.path()).unwrap(),
+                tool_filter: None,
                 provider: Box::new(stalled),
                 parallel_capacity: None,
                 gate_active: true,

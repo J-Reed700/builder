@@ -334,8 +334,13 @@ impl Renderer {
                 self.tool_started_at = Some(std::time::Instant::now());
                 self.tool_batch_id = self.tool_batch_id.wrapping_add(1);
             }
+            // A question is about to wait on this terminal; a spinner would
+            // draw over it.
+            let asks = name == "ask_user";
             self.running.push((name, detail));
-            self.start_running_spinner();
+            if !asks {
+                self.start_running_spinner();
+            }
         }
     }
 

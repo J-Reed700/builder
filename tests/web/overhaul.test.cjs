@@ -77,6 +77,77 @@ describe('SSE live streaming and polling fallback', () => {
     expect(eventFetches).toBe(2);
   });
 
+  // An event stream that stays open and says only what a test pushes.
+  function stream() {
+    const waiting = [];
+    const pending = signal => new Promise((resolve, reject) => {
+      waiting.push(value => resolve({ value: new TextEncoder().encode(value), done: false }));
+      signal.addEventListener('abort', () => reject(new Error('aborted')));
+    });
+    return {
+      push(value) { waiting.shift()(value); },
+      open: call => ({
+        ok: true, status: 200, headers: { get: () => 'text/event-stream' },
+        body: { getReader: () => ({ read: () => pending(call.init.signal) }) },
+      }),
+    };
+  }
+  const count = path => app.calls.filter(c => c.path === path).length;
+
+  test('a stream that goes silent is reopened, and retries slow down while the host is away', async () => {
+    const live = stream();
+    let up = true;
+    app = await boot({
+      overrides: [{ match: c => c.path === '/api/events', handle: call => { if (!up) throw new TypeError('offline'); return live.open(call); } }],
+    });
+    await app.login();
+    expect(count('/api/events')).toBe(1);
+    // A keepalive is enough to keep it open.
+    await jest.advanceTimersByTimeAsync(30000);
+    live.push(': keepalive\n\n');
+    await jest.advanceTimersByTimeAsync(30000);
+    expect(count('/api/events')).toBe(1);
+    up = false;
+    await jest.advanceTimersByTimeAsync(10000 + 3000);
+    expect(count('/api/events')).toBe(2);
+    await jest.advanceTimersByTimeAsync(3000);
+    expect(count('/api/events')).toBe(2);
+    await jest.advanceTimersByTimeAsync(3000);
+    expect(count('/api/events')).toBe(3);
+    up = true;
+    await jest.advanceTimersByTimeAsync(12000);
+    expect(count('/api/events')).toBe(4);
+    const polls = count('/api/status');
+    await jest.advanceTimersByTimeAsync(12000);
+    expect(count('/api/status')).toBe(polls);
+  });
+
+  test('a pushed update that could not be shown is fetched again until it is', async () => {
+    const live = stream();
+    let fail = false;
+    app = await boot({
+      overrides: [
+        { match: c => c.path === '/api/events', handle: call => live.open(call) },
+      ],
+    });
+    app.override(c => fail && c.path === '/api/sessions/one/messages', () => response({ error: 'busy' }, 503));
+    await app.login();
+    await app.open();
+    fail = true;
+    app.state.states = [{ session: 'one', run_id: 'r1', phase: 'complete', notices: [], transcript_version: 7 }];
+    app.messages.get('one').push(entry(3, 'assistant', 'The late answer'));
+    live.push(`event: status\ndata: ${JSON.stringify(app.state)}\n\n`);
+    await app.flush();
+    expect(app.get('messages').textContent).not.toContain('The late answer');
+    await jest.advanceTimersByTimeAsync(2000);
+    fail = false;
+    await jest.advanceTimersByTimeAsync(4000);
+    expect(app.get('messages').textContent).toContain('The late answer');
+    const polls = count('/api/status');
+    await jest.advanceTimersByTimeAsync(20000);
+    expect(count('/api/status')).toBe(polls);
+  });
+
   test('SSE reader abort during disconnect exits quietly without errors', async () => {
     const stuck = deferred();
     app = await boot({
@@ -358,6 +429,16 @@ describe('tabbed developer drawer: Context Meter, Files viewer, Changes git diff
     expect(app.get('changes-summary').textContent).toContain('2 files · +3 -1 (truncated)');
     expect(app.get('changes-list').querySelectorAll('.change-card')).toHaveLength(2);
     expect(app.get('changes-list').querySelector('.diff-add')).not.toBeNull();
+
+    // A removed SQL comment or an added `++` line is a change, not a file header.
+    route('/api/changes', {
+      is_git: true, truncated: false, summary: { files: 1, added: 1, removed: 1 },
+      files: [{ path: 'q.sql', status: 'M', added: 1, removed: 1, diff: '--- a/q.sql\n+++ b/q.sql\n@@ -1,2 +1,2 @@\n--- drop the table\n+++ counter\n select 1;\n' }],
+    });
+    await app.click('changes-refresh');
+    const changed = app.get('changes-list');
+    expect(changed.querySelector('.diff-del').textContent).toContain('-- drop the table');
+    expect(changed.querySelector('.diff-add').textContent).toContain('++ counter');
 
     route('/api/changes', { is_git: true, truncated: false, summary: { files: 0, added: 0, removed: 0 }, files: [] });
     await app.click('changes-refresh');

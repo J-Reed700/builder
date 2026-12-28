@@ -26,6 +26,16 @@ const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum concurrent proxy connections per sandboxed command.
 const MAX_CONCURRENT_CONNECTIONS: usize = 64;
+/// Request headers the proxy writes itself or that are only for the proxy, and
+/// so never copies from the client: its own auth token among them.
+const NOT_FORWARDED: &[&str] = &[
+    "host",
+    "connection",
+    "keep-alive",
+    "proxy-authorization",
+    "proxy-connection",
+    "upgrade",
+];
 /// Proxy username paired with the per-run random auth token.
 const PROXY_USERNAME: &str = "builder";
 
@@ -536,29 +546,29 @@ async fn handle_http_forward(
         origin_target.push_str(query);
     }
 
+    // Only this request was checked, and the bytes after it are relayed as they
+    // come. A client that kept the connection for its next request, to any
+    // host, would have it sent here unchecked and with the proxy's token, so
+    // the connection ends with this response. `Host` names the host that was
+    // checked, whatever the client sent.
     let mut forward = format!("{method} {origin_target} {version}\r\n");
-    let mut has_host = false;
+    if port == 80 {
+        forward.push_str(&format!("Host: {host}\r\n"));
+    } else {
+        forward.push_str(&format!("Host: {host}:{port}\r\n"));
+    }
+    forward.push_str("Connection: close\r\n");
     for &(name, value) in headers {
-        // Never leak the local proxy auth token or proxy-only hop headers upstream.
-        if name.eq_ignore_ascii_case("proxy-authorization")
-            || name.eq_ignore_ascii_case("proxy-connection")
+        if NOT_FORWARDED
+            .iter()
+            .any(|dropped| name.eq_ignore_ascii_case(dropped))
         {
             continue;
-        }
-        if name.eq_ignore_ascii_case("host") {
-            has_host = true;
         }
         forward.push_str(name);
         forward.push_str(": ");
         forward.push_str(value);
         forward.push_str("\r\n");
-    }
-    if !has_host {
-        if port == 80 {
-            forward.push_str(&format!("Host: {host}\r\n"));
-        } else {
-            forward.push_str(&format!("Host: {host}:{port}\r\n"));
-        }
     }
     forward.push_str("\r\n");
 

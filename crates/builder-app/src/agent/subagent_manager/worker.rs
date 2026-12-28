@@ -87,7 +87,8 @@ pub(super) fn run_spawned_worker<S: Repositories>(
             ctx.session_id.to_owned(),
             ctx.approval_mode,
             None,
-        );
+        )
+        .with_tool_filter(Some(ctx.tools.filter()));
 
         let context_window = tokio::select! {
             window = child.effective_context() => (!*ctx.cancel_rx.borrow()).then_some(window),

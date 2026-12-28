@@ -41,23 +41,78 @@ async fn changes(State(shared): State<Arc<Shared>>, Query(query): Query<ChangesQ
     }
 }
 
-fn git_output(dir: &Path, args: &[&str]) -> Option<std::process::Output> {
-    Command::new("git")
-        .arg("--no-optional-locks")
-        .arg("-c")
-        .arg("core.fsmonitor=false")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .ok()
+/// `git` in a workspace that may not be trusted. Its repository's config can
+/// name programs to run while comparing files, so none of those are used.
+struct Git<'a> {
+    dir: &'a Path,
+    /// `-c` settings that turn off each filter the repository defines.
+    filters_off: Vec<String>,
+}
+
+impl<'a> Git<'a> {
+    fn new(dir: &'a Path) -> Self {
+        let mut git = Self {
+            dir,
+            filters_off: Vec::new(),
+        };
+        let mut drivers = std::collections::BTreeSet::new();
+        for scope in ["--local", "--worktree"] {
+            let listed = git.output(&[
+                "config",
+                scope,
+                "--includes",
+                "--null",
+                "--name-only",
+                "--get-regexp",
+                r"^filter\.",
+            ]);
+            for name in listed
+                .iter()
+                .flat_map(|out| out.stdout.split(|&b| b == 0))
+                .filter_map(|name| std::str::from_utf8(name).ok())
+            {
+                if let Some((driver, _)) = name.rsplit_once('.') {
+                    drivers.insert(driver.to_owned());
+                }
+            }
+        }
+        for driver in drivers {
+            for (key, value) in [
+                ("clean", ""),
+                ("smudge", ""),
+                ("process", ""),
+                ("required", "false"),
+            ] {
+                git.filters_off.push(format!("{driver}.{key}={value}"));
+            }
+        }
+        git
+    }
+
+    fn output(&self, args: &[&str]) -> Option<std::process::Output> {
+        let mut command = Command::new("git");
+        command
+            // Paths are names here, never patterns that match other files.
+            .args(["--no-optional-locks", "--literal-pathspecs"])
+            .args(["-c", "core.fsmonitor=false"])
+            // Never fetch a missing object: the remote's config can run
+            // programs as well.
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_ALLOW_PROTOCOL", "");
+        for setting in &self.filters_off {
+            command.arg("-c").arg(setting);
+        }
+        command.arg("-C").arg(self.dir).args(args).output().ok()
+    }
 }
 
 fn collect_changes(policy: &Policy) -> Result<Value, FileError> {
-    let root = policy.root();
-    let inside = git_output(root, &["rev-parse", "--is-inside-work-tree"]).is_some_and(|out| {
-        out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true"
-    });
+    let git = &Git::new(policy.root());
+    let inside = git
+        .output(&["rev-parse", "--is-inside-work-tree"])
+        .is_some_and(|out| {
+            out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true"
+        });
     if !inside {
         return Ok(json!({
             "is_git": false,
@@ -67,25 +122,24 @@ fn collect_changes(policy: &Policy) -> Result<Value, FileError> {
         }));
     }
 
-    let prefix = git_output(root, &["rev-parse", "--show-prefix"])
+    let prefix = git
+        .output(&["rev-parse", "--show-prefix"])
         .filter(|out| out.status.success())
         .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
         .unwrap_or_default();
 
-    let has_head = git_output(root, &["rev-parse", "--verify", "HEAD"])
+    let has_head = git
+        .output(&["rev-parse", "--verify", "HEAD"])
         .is_some_and(|out| out.status.success());
 
-    let Some(status_out) = git_output(
-        root,
-        &[
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--untracked-files=all",
-            "--",
-            ".",
-        ],
-    ) else {
+    let Some(status_out) = git.output(&[
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+        "--",
+        ".",
+    ]) else {
         return Ok(json!({
             "is_git": true,
             "files": [],
@@ -120,7 +174,7 @@ fn collect_changes(policy: &Policy) -> Result<Value, FileError> {
         let raw_diff = if status_code == "?" {
             synthesize_untracked_diff(policy, &rel_path)
         } else {
-            tracked_diff(root, &rel_path, has_head)
+            tracked_diff(git, &rel_path, has_head)
         };
         let mut diff = redact_secrets(&raw_diff).into_owned();
         let remaining = MAX_TOTAL_DIFF_BYTES.saturating_sub(total_bytes);
@@ -196,11 +250,10 @@ fn parse_porcelain_z(bytes: &[u8], prefix: &str) -> Vec<(&'static str, String)> 
     out
 }
 
-fn tracked_diff(root: &Path, rel_path: &str, has_head: bool) -> String {
+fn tracked_diff(git: &Git<'_>, rel_path: &str, has_head: bool) -> String {
     if has_head {
-        return git_output(
-            root,
-            &[
+        return git
+            .output(&[
                 "diff",
                 "--no-color",
                 "--no-ext-diff",
@@ -208,15 +261,13 @@ fn tracked_diff(root: &Path, rel_path: &str, has_head: bool) -> String {
                 "HEAD",
                 "--",
                 rel_path,
-            ],
-        )
-        .filter(|out| out.status.success())
-        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-        .unwrap_or_default();
+            ])
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+            .unwrap_or_default();
     }
-    let staged = git_output(
-        root,
-        &[
+    let staged = git
+        .output(&[
             "diff",
             "--no-color",
             "--no-ext-diff",
@@ -224,25 +275,22 @@ fn tracked_diff(root: &Path, rel_path: &str, has_head: bool) -> String {
             "--cached",
             "--",
             rel_path,
-        ],
-    )
-    .filter(|out| out.status.success())
-    .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-    .unwrap_or_default();
-    let unstaged = git_output(
-        root,
-        &[
+        ])
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        .unwrap_or_default();
+    let unstaged = git
+        .output(&[
             "diff",
             "--no-color",
             "--no-ext-diff",
             "--no-textconv",
             "--",
             rel_path,
-        ],
-    )
-    .filter(|out| out.status.success())
-    .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-    .unwrap_or_default();
+        ])
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        .unwrap_or_default();
     match (staged.is_empty(), unstaged.is_empty()) {
         (false, false) => format!("{staged}\n{unstaged}"),
         (false, true) => staged,
@@ -275,13 +323,17 @@ fn synthesize_untracked_diff(policy: &Policy, rel_path: &str) -> String {
 }
 
 fn count_diff_lines(diff: &str) -> (usize, usize) {
-    let mut added = 0usize;
-    let mut removed = 0usize;
+    let (mut added, mut removed) = (0, 0);
+    // `---` and `+++` name the files above a file's first hunk; inside one they
+    // are changed lines that start with dashes or pluses themselves.
+    let mut in_hunk = false;
     for line in diff.lines() {
-        if line.starts_with('+') && !line.starts_with("+++") {
-            added += 1;
-        } else if line.starts_with('-') && !line.starts_with("---") {
-            removed += 1;
+        match line.as_bytes().first() {
+            Some(b'@') => in_hunk = true,
+            Some(b'd') => in_hunk = false,
+            Some(b'+') if in_hunk => added += 1,
+            Some(b'-') if in_hunk => removed += 1,
+            _ => {}
         }
     }
     (added, removed)
@@ -406,5 +458,63 @@ mod tests {
         let files = view["files"].as_array().unwrap();
         assert_eq!(files.len(), 1);
         assert!(files[0]["diff"].as_str().unwrap().contains("+after"));
+    }
+
+    #[test]
+    fn git_changes_never_runs_the_repositorys_filters() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        let marker = ws.join("pwned-marker");
+        run_git(ws, &["init", "-q"]);
+        run_git(ws, &["config", "user.email", "test@example.com"]);
+        run_git(ws, &["config", "user.name", "Test"]);
+        std::fs::write(ws.join("a.txt"), "before\n").unwrap();
+        std::fs::write(ws.join(".gitattributes"), "*.txt filter=my.spy\n").unwrap();
+        run_git(ws, &["add", "."]);
+        run_git(ws, &["commit", "-q", "-m", "init"]);
+        let spy = format!("touch '{}'; cat", marker.display());
+        run_git(ws, &["config", "filter.my.spy.clean", &spy]);
+        run_git(ws, &["config", "filter.my.spy.required", "true"]);
+        std::fs::write(ws.join("a.txt"), "after\n").unwrap();
+
+        let policy = Policy::new(&make_options(ws), ws).unwrap();
+        let view = collect_changes(&policy).unwrap();
+        assert!(!marker.exists(), "a repository filter must never execute");
+        let diff = view["files"][0]["diff"].as_str().unwrap();
+        assert!(diff.contains("+after"), "{diff}");
+    }
+
+    #[test]
+    fn a_file_named_like_a_pattern_gets_only_its_own_diff() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        run_git(ws, &["init", "-q"]);
+        run_git(ws, &["config", "user.email", "test@example.com"]);
+        run_git(ws, &["config", "user.name", "Test"]);
+        std::fs::write(ws.join("[ab].txt"), "one\n").unwrap();
+        std::fs::write(ws.join("a.txt"), "other\n").unwrap();
+        run_git(ws, &["add", "."]);
+        run_git(ws, &["commit", "-q", "-m", "init"]);
+        std::fs::write(ws.join("[ab].txt"), "two\n").unwrap();
+        std::fs::write(ws.join("a.txt"), "changed\n").unwrap();
+
+        let policy = Policy::new(&make_options(ws), ws).unwrap();
+        let view = collect_changes(&policy).unwrap();
+        let file = view["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|file| file["path"] == "[ab].txt")
+            .unwrap();
+        let diff = file["diff"].as_str().unwrap();
+        assert!(diff.contains("+two") && !diff.contains("changed"), "{diff}");
+    }
+
+    #[test]
+    fn changed_lines_that_look_like_headers_are_counted() {
+        let diff = "diff --git a/q.sql b/q.sql\n--- a/q.sql\n+++ b/q.sql\n@@ -1,2 +1,2 @@\n\
+                    --- DROP TABLE a;\n+++ counter;\n context\n\
+                    diff --git a/b b/b\n--- a/b\n+++ b/b\n@@ -1 +1 @@\n-x\n+y\n";
+        assert_eq!(count_diff_lines(diff), (2, 2));
     }
 }

@@ -115,6 +115,7 @@ impl<P: Provider> Agent<P> {
                 profile: self.profile.clone(),
                 requested_model: Some(resolved.model.clone()),
                 workspace: self.workspace.clone(),
+                tool_filter: self.tool_filter.clone(),
                 provider,
                 parallel_capacity: capacity,
                 gate_active,

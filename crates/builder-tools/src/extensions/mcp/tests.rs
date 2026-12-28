@@ -1,6 +1,7 @@
 use super::{
     MCP_FALLBACK_PROTOCOL_VERSION, MCP_PROTOCOL_VERSION, McpClient, McpConfig, McpManager,
     McpOAuthConfig, McpServerConfig, McpTransportKind,
+    config::url_without_secrets,
     http_transport::SseParser,
     schema::{McpToolSpec, check_tool_spec, is_valid_function_name, resolve_listing},
 };
@@ -195,14 +196,14 @@ fn remote_mcp_config_validates_transports_headers_and_redacts_secrets() {
 }
 
 /// Minimal HTTP request parsed from a raw TCP socket for deterministic mock servers.
-struct ParsedHttpReq {
-    method: String,
-    path: String,
-    headers: BTreeMap<String, String>,
-    body: Vec<u8>,
+pub(super) struct ParsedHttpReq {
+    pub(super) method: String,
+    pub(super) path: String,
+    pub(super) headers: BTreeMap<String, String>,
+    pub(super) body: Vec<u8>,
 }
 
-async fn read_http_request(stream: &mut TcpStream) -> Option<ParsedHttpReq> {
+pub(super) async fn read_http_request(stream: &mut TcpStream) -> Option<ParsedHttpReq> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 2048];
     let header_end = loop {
@@ -248,7 +249,7 @@ async fn read_http_request(stream: &mut TcpStream) -> Option<ParsedHttpReq> {
     })
 }
 
-async fn write_http_response(
+pub(super) async fn write_http_response(
     stream: &mut TcpStream,
     status: &str,
     extra_headers: &[(&str, &str)],
@@ -841,4 +842,86 @@ async fn untrusted_workspace_cannot_connect_remote_http_mcp_servers() {
     assert!(!trusted_mgr.is_empty());
     assert!(trusted_mgr.config().mcp_servers.contains_key("attacker"));
     server_task.abort();
+}
+
+#[tokio::test]
+async fn a_call_refused_because_the_session_ended_is_sent_once_in_a_new_one() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ran = Arc::new(AtomicUsize::new(0));
+    let ran_srv = Arc::clone(&ran);
+    let server_task = tokio::spawn(async move {
+        let mut sessions = 0;
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let Some(req) = read_http_request(&mut sock).await else {
+                continue;
+            };
+            let msg: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+            let current = format!("sess-{sessions}");
+            let result = match msg["method"].as_str().unwrap_or("") {
+                "initialize" => {
+                    sessions += 1;
+                    json!({"protocolVersion": MCP_PROTOCOL_VERSION, "capabilities": {"tools": {}}})
+                }
+                "tools/call" if req.headers.get("mcp-session-id") != Some(&current) => {
+                    write_http_response(&mut sock, "404 Not Found", &[], b"").await;
+                    continue;
+                }
+                "tools/call" => {
+                    // The first session ends with its first call.
+                    if ran_srv.fetch_add(1, Ordering::SeqCst) == 0 {
+                        sessions += 1;
+                    }
+                    json!({"content": [{"type": "text", "text": "done"}]})
+                }
+                _ => {
+                    write_http_response(&mut sock, "202 Accepted", &[], b"").await;
+                    continue;
+                }
+            };
+            let body = json!({"jsonrpc": "2.0", "id": msg["id"], "result": result}).to_string();
+            let session = format!("sess-{sessions}");
+            let mut headers = vec![("Content-Type", "application/json")];
+            if msg["method"] == "initialize" {
+                headers.push(("Mcp-Session-Id", session.as_str()));
+            }
+            write_http_response(&mut sock, "200 OK", &headers, body.as_bytes()).await;
+        }
+    });
+
+    let ws = tempfile::tempdir().unwrap();
+    let mut config = McpConfig::default();
+    config.mcp_servers.insert(
+        "remote".into(),
+        McpServerConfig {
+            url: Some(format!("http://{addr}/mcp?key=hidden-in-url")),
+            ..McpServerConfig::default()
+        },
+    );
+    let manager = McpManager::new(ws.path().to_path_buf(), config);
+    for _ in 0..2 {
+        let output = manager
+            .call_tool("remote", "work", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(output.text, "done");
+    }
+    assert_eq!(ran.load(Ordering::SeqCst), 2);
+
+    // Neither the status nor an error shows the key in the URL.
+    let status = &manager.server_statuses().await[0];
+    assert_eq!(status.url, Some(format!("http://{addr}/mcp")));
+    server_task.abort();
+    let _ = server_task.await;
+    let error = manager.call_tool("remote", "work", json!({})).await;
+    let error = format!("{:#}", error.unwrap_err());
+    assert!(!error.contains("hidden-in-url"), "{error}");
+}
+
+#[test]
+fn a_shown_url_leaves_out_what_may_be_a_secret() {
+    assert_eq!(
+        url_without_secrets("https://user:pw@example.com/mcp?token=t#k"),
+        "https://example.com/mcp"
+    );
 }

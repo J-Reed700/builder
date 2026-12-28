@@ -145,6 +145,11 @@ fn bwrap_args_enforce_ro_root_rw_workspace_and_network_option() {
     let mut net_ok = SandboxPolicy::strict();
     net_ok.allow_network = true;
     assert!(!args_for(dir.path(), &net_ok).contains(&"--unshare-net".to_owned()));
+
+    // A domain list cannot be enforced here, so it does not open the network.
+    let mut listed = SandboxPolicy::strict();
+    listed.allowed_domains = vec!["allowed.example".into()];
+    assert!(args_for(dir.path(), &listed).contains(&"--unshare-net".to_owned()));
 }
 
 #[test]
@@ -822,9 +827,9 @@ fn egress_domain_allowlist_and_ssrf_ip_filter_are_strict() {
     }
 }
 
-async fn send_proxy_raw(addr: SocketAddr, request: &str) -> String {
+async fn send_proxy_raw(addr: SocketAddr, request: impl AsRef<[u8]>) -> String {
     let mut stream = TcpStream::connect(addr).await.unwrap();
-    stream.write_all(request.as_bytes()).await.unwrap();
+    stream.write_all(request.as_ref()).await.unwrap();
     let mut buf = vec![0u8; 4096];
     let n = stream.read(&mut buf).await.unwrap();
     String::from_utf8_lossy(&buf[..n]).into_owned()
@@ -911,7 +916,8 @@ async fn egress_proxy_tunnels_connect_and_forwards_http_without_leaking_proxy_to
             let n = sock.read(&mut buf).await.unwrap();
             let req = String::from_utf8_lossy(&buf[..n]).into_owned();
             let leaked = req.to_ascii_lowercase().contains("proxy-authorization");
-            let body = format!("ok leaked={leaked}");
+            let head = req.replace("\r\n", "|");
+            let body = format!("ok leaked={leaked} |{head}");
             let reply = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
@@ -927,16 +933,23 @@ async fn egress_proxy_tunnels_connect_and_forwards_http_without_leaking_proxy_to
     let addr = proxy.endpoint().addr;
     let auth = basic_auth(proxy.endpoint().token());
 
-    // 1. Plain HTTP forward proxy strips Proxy-Authorization before hitting upstream.
+    // 1. Plain HTTP forward proxy strips Proxy-Authorization before hitting upstream,
+    //    names the host it checked, and does not let the connection be used again.
     let forward_resp = send_proxy_raw(
         addr,
         &format!(
-            "GET http://api.example.test/hello?x=1 HTTP/1.1\r\nHost: api.example.test\r\n{auth}Connection: close\r\n\r\n"
+            "GET http://api.example.test/hello?x=1 HTTP/1.1\r\nHost: blocked.example\r\n{auth}Connection: keep-alive\r\nAccept: */*\r\n\r\n"
         ),
     )
     .await;
     assert!(
         forward_resp.contains("200 OK") && forward_resp.contains("ok leaked=false"),
+        "{forward_resp}"
+    );
+    assert!(
+        forward_resp.contains(
+            "|GET /hello?x=1 HTTP/1.1|Host: api.example.test|Connection: close|Accept: */*||"
+        ),
         "{forward_resp}"
     );
 
@@ -963,6 +976,183 @@ async fn egress_proxy_tunnels_connect_and_forwards_http_without_leaking_proxy_to
     );
 
     upstream_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn egress_proxy_says_why_it_refuses_a_request() {
+    // A port nothing listens on.
+    let closed = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let closed_addr = closed.local_addr().unwrap();
+    drop(closed);
+    let resolver = Arc::new(move |host: &str, port: u16| match host {
+        "nowhere.example.test" => Ok(vec![]),
+        "private.example.test" => Ok(vec![SocketAddr::new(
+            Ipv4Addr::new(10, 0, 0, 1).into(),
+            port,
+        )]),
+        _ => Ok(vec![closed_addr]),
+    });
+    let allowed = ["*.example.test".to_owned()];
+    let proxy = EgressProxy::start_for_test(&allowed, resolver, true)
+        .await
+        .unwrap();
+    let addr = proxy.endpoint().addr;
+    let token = proxy.endpoint().token();
+    let auth = basic_auth(token);
+    for (line, headers, status, says) in [
+        ("nonsense", "", 400, "Malformed request line"),
+        (
+            "GET http://a.example.test/ HTTP/2.0",
+            "",
+            505,
+            "Only HTTP/1.x",
+        ),
+        (
+            "GET http://a.example.test/ HTTP/1.1",
+            "no colon\r\n",
+            400,
+            "Malformed header line",
+        ),
+        (
+            "GET http://a.example.test/ HTTP/1.1",
+            "b@d: x\r\n",
+            400,
+            "Invalid header name",
+        ),
+        (
+            "GET http://a.example.test/\n HTTP/1.1",
+            "",
+            400,
+            "forbidden control characters",
+        ),
+        (
+            "CONNECT a.example.test HTTP/1.1",
+            "",
+            400,
+            "Invalid CONNECT authority",
+        ),
+        (
+            "CONNECT a.example.test:0 HTTP/1.1",
+            "",
+            400,
+            "Invalid CONNECT authority",
+        ),
+        (
+            "CONNECT me@a.example.test:443 HTTP/1.1",
+            "",
+            400,
+            "Invalid CONNECT authority",
+        ),
+        (
+            "CONNECT 127.0.0.1:443 HTTP/1.1",
+            "",
+            403,
+            "sandbox.allowed_domains",
+        ),
+        (
+            "CONNECT nowhere.example.test:443 HTTP/1.1",
+            "",
+            403,
+            "no addresses",
+        ),
+        (
+            "CONNECT a.example.test:443 HTTP/1.1",
+            "",
+            502,
+            "Upstream connect failed",
+        ),
+        ("GET /relative HTTP/1.1", "", 400, "absolute http:// URL"),
+        (
+            "GET https://a.example.test/ HTTP/1.1",
+            "",
+            403,
+            "use CONNECT for HTTPS",
+        ),
+        (
+            "GET http://blocked.example/ HTTP/1.1",
+            "",
+            403,
+            "sandbox.allowed_domains",
+        ),
+        ("GET http://private.example.test/ HTTP/1.1", "", 403, "SSRF"),
+        (
+            "GET http://a.example.test/ HTTP/1.1",
+            "",
+            502,
+            "Upstream connect failed",
+        ),
+    ] {
+        let answer = send_proxy_raw(addr, format!("{line}\r\n{auth}{headers}\r\n")).await;
+        assert!(
+            answer.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{line}: {answer}"
+        );
+        assert!(answer.contains(says), "{line}: {answer}");
+    }
+    let answer = send_proxy_raw(
+        addr,
+        b"GET http://a.example.test/ HTTP/1.1\r\nX: \xff\r\n\r\n",
+    )
+    .await;
+    assert!(answer.contains("Invalid UTF-8"), "{answer}");
+
+    // Credentials in any other form are no credentials.
+    let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+    for credentials in [
+        format!("Bearer {token}"),
+        "Basic".into(),
+        "Basic !!!".into(),
+        format!("Basic {}", encode(token.as_bytes())),
+        format!("Basic {}", encode(&[0xff, b':', b'x'])),
+    ] {
+        let request = format!(
+            "CONNECT a.example.test:443 HTTP/1.1\r\nProxy-Authorization: {credentials}\r\n\r\n"
+        );
+        let answer = send_proxy_raw(addr, request).await;
+        assert!(
+            answer.starts_with("HTTP/1.1 407"),
+            "{credentials}: {answer}"
+        );
+    }
+    let shown = format!("{:?}", proxy.endpoint());
+    assert!(!shown.contains(token), "{shown}");
+}
+
+#[tokio::test]
+async fn egress_proxy_passes_on_the_body_and_a_port_other_than_80() {
+    let upstream = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let upstream_addr = upstream.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = upstream.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"hello") {
+            let mut chunk = [0u8; 1024];
+            let n = socket.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "the body never came");
+            request.extend_from_slice(&chunk[..n]);
+        }
+        socket
+            .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+            .await
+            .unwrap();
+        String::from_utf8(request).unwrap()
+    });
+    let resolver = Arc::new(move |_: &str, _: u16| Ok(vec![upstream_addr]));
+    let allowed = ["api.example.test".to_owned()];
+    let proxy = EgressProxy::start_for_test(&allowed, resolver, true)
+        .await
+        .unwrap();
+    let auth = basic_auth(proxy.endpoint().token());
+    let request = format!(
+        "POST http://api.example.test:8080 HTTP/1.1\r\n{auth}Content-Length: 5\r\n\r\nhello"
+    );
+    let answer = send_proxy_raw(proxy.endpoint().addr, request).await;
+    assert!(answer.starts_with("HTTP/1.1 204"), "{answer}");
+    let seen = server.await.unwrap();
+    assert!(
+        seen.starts_with("POST / HTTP/1.1\r\nHost: api.example.test:8080\r\n"),
+        "{seen}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1122,6 +1312,29 @@ async fn macos_seatbelt_sandbox_confines_writes_hides_credentials_and_blocks_net
     assert!(!workspace.join(".git.bak").exists());
     assert!(!workspace.join(".git/info.bak").exists());
     assert!(!workspace.join(".git/hooks/pre-commit").exists());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_hidden_folder_cannot_be_renamed_into_view_when_the_workspace_is_home() {
+    let base = tempfile::tempdir().unwrap();
+    let home = base.path().join("home");
+    std::fs::create_dir_all(home.join(".config/gh")).unwrap();
+    std::fs::write(home.join(".config/gh/hosts.yml"), "token").unwrap();
+    std::fs::create_dir_all(home.join(".cargo")).unwrap();
+    std::fs::write(home.join(".cargo/credentials.toml"), "token").unwrap();
+    std::fs::create_dir_all(home.join("project")).unwrap();
+    let policy = policy_with_home(&home);
+
+    let command = "! cat .config/gh/hosts.yml 2>/dev/null \
+         && ! mv .config moved 2>/dev/null \
+         && ! mv .cargo moved 2>/dev/null \
+         && echo x > .config/other.toml \
+         && mv .config/other.toml .config/renamed.toml \
+         && mv project renamed";
+    assert!(run_sandboxed(&home, command, &policy).await);
+    assert!(home.join(".config/gh/hosts.yml").exists());
+    assert!(home.join(".cargo/credentials.toml").exists());
 }
 
 #[cfg(target_os = "macos")]

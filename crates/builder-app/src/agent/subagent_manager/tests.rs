@@ -298,6 +298,7 @@ fn spawn_background_subagent_runs_persists_and_queues_completion() {
                 profile: Profile::default(),
                 requested_model: None,
                 workspace: ws,
+                tool_filter: None,
                 provider: ScriptedDynProvider::reply("Auth is verified."),
                 parallel_capacity: Some(4),
                 gate_active: false,
@@ -351,6 +352,7 @@ fn stop_requires_exact_parent_and_exact_id_no_prefix_or_cross_chat() {
                 profile: Profile::default(),
                 requested_model: None,
                 workspace: ws,
+                tool_filter: None,
                 provider: blocking_provider,
                 parallel_capacity: Some(4),
                 gate_active: false,
@@ -422,6 +424,7 @@ fn waiting_after_stop_all_leaves_no_worktree_behind() {
                 profile: Profile::default(),
                 requested_model: None,
                 workspace: ws,
+                tool_filter: None,
                 provider: Box::new(HangingProvider {
                     entered: Arc::clone(&entered),
                 }),
@@ -499,6 +502,7 @@ fn run_background(
                 profile: Profile::default(),
                 requested_model: None,
                 workspace: ws,
+                tool_filter: None,
                 provider,
                 parallel_capacity: Some(4),
                 gate_active: false,
@@ -613,6 +617,7 @@ fn crashed_worker_marks_failed_and_notifies_background_and_foreground() {
                 profile: Profile::default(),
                 requested_model: None,
                 workspace: ws.clone(),
+                tool_filter: None,
                 provider: ScriptedDynProvider::panicking("simulated worker panic"),
                 parallel_capacity: Some(4),
                 gate_active: false,
@@ -648,6 +653,7 @@ fn crashed_worker_marks_failed_and_notifies_background_and_foreground() {
                 profile: Profile::default(),
                 requested_model: None,
                 workspace: ws,
+                tool_filter: None,
                 provider: ScriptedDynProvider::panicking("foreground panic"),
                 parallel_capacity: Some(4),
                 gate_active: false,
@@ -703,10 +709,7 @@ fn stopping_subagent_purges_queued_and_marks_taken_approval_cancelled() {
             command: "cargo test".into(),
             timeout_secs: None,
         };
-        let approval = Approval {
-            action: &action,
-            ask_reason: Some("needs approval"),
-        };
+        let approval = Approval::new(&action, Some("needs approval"));
         mgr_thread.request_approval(
             ApprovalRequestMeta {
                 call_id: "c-app",
@@ -744,10 +747,7 @@ fn stopping_subagent_purges_queued_and_marks_taken_approval_cancelled() {
             command: "cargo build".into(),
             timeout_secs: None,
         };
-        let approval = Approval {
-            action: &action,
-            ask_reason: None,
-        };
+        let approval = Approval::new(&action, None);
         mgr_thread2.request_approval(
             ApprovalRequestMeta {
                 call_id: "c-app",
@@ -888,6 +888,7 @@ fn followup_message_runs_in_background_and_delivers_report() {
                 profile: Profile::default(),
                 requested_model: None,
                 workspace: ws.clone(),
+                tool_filter: None,
                 provider: ScriptedDynProvider::reply("First answer."),
                 parallel_capacity: Some(4),
                 gate_active: false,
@@ -959,6 +960,7 @@ fn foreground_detach_via_ctrl_b_delivers_report_as_background_completion() {
                 profile: Profile::default(),
                 requested_model: None,
                 workspace: ws,
+                tool_filter: None,
                 provider,
                 parallel_capacity: Some(4),
                 gate_active: false,

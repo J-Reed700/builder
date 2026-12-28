@@ -652,6 +652,74 @@ async fn plan_mode_blocks_writes_and_shell_then_plan_off_enables_them() {
     );
 }
 
+/// Planning needs documentation and code navigation, so those are put to the
+/// user as usual; a command is refused without asking.
+#[tokio::test]
+async fn plan_mode_asks_about_a_lookup_and_refuses_a_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws_dir = dir.path().join("ws");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    let workspace = Workspace::unenforced(&ws_dir).unwrap();
+    let session = store.create("plan", "local", &ws_dir, "system").unwrap();
+    let profile = Profile::default();
+    let profiles = BTreeMap::from([("local".into(), profile.clone())]);
+    let mut router = MacroPhaseRouter::new("local".into(), profile.clone(), profiles);
+    let proposal = router.propose_plan_mode(true).unwrap();
+    router.commit(proposal).unwrap();
+    let (provider, _) = RecordingProvider::new(vec![
+        tool_call_msg("fetch", "web_fetch", json!({"url": "https://example.com"})),
+        tool_call_msg(
+            "lsp",
+            "lsp",
+            json!({"operation": "workspace_symbol", "query": "main"}),
+        ),
+        tool_call_msg("shell", "shell", json!({"command": "touch made"})),
+        answer_msg("Plan: nothing to do."),
+    ]);
+    let mut agent = Agent::new(
+        provider,
+        profile,
+        workspace,
+        session,
+        ApprovalMode::Ask,
+        Some(10),
+    );
+    agent.submit(&mut store, "Plan it").unwrap();
+    let mut asked = Vec::new();
+    // Declined, so nothing is fetched and no server starts.
+    let mut approve = |approval: &builder_app::agent::Approval<'_>| {
+        asked.push(approval.action.tool_name().to_owned());
+        false
+    };
+    agent
+        .run_with_options(
+            &mut store,
+            &mut |_| {},
+            &mut approve,
+            RunOptions {
+                router: Some(&mut router),
+                subagents: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(asked, ["web_fetch", "lsp"]);
+    let history = store.history_messages(&agent.session).unwrap();
+    let results: Vec<_> = history
+        .iter()
+        .filter(|message| message.role == Role::Tool)
+        .filter_map(|message| message.content.as_deref())
+        .collect();
+    assert_eq!(results.len(), 3, "{results:?}");
+    assert!(results[0].starts_with("DENIED: The user"), "{results:?}");
+    assert!(results[1].starts_with("DENIED: The user"), "{results:?}");
+    assert!(
+        results[2].starts_with(PLAN_MODE_REFUSAL_PREFIX),
+        "{results:?}"
+    );
+}
+
 #[derive(Default)]
 struct MockHttpState {
     chat_requests: Vec<Value>,
@@ -1356,6 +1424,7 @@ sys.exit(proc.wait())
             "--approval",
             "ask",
         ])
+        .env("NO_COLOR", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

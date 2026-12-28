@@ -162,6 +162,22 @@ impl Store {
             }
         }
 
+        // Copy the file checkpoints of every copied turn: the fork works in the
+        // same files, so its `/undo` puts them back as the parent's would.
+        {
+            let mut copy = tx.prepare(
+                "INSERT INTO turn_file_checkpoints(
+                     session_id, turn_id, path, existed, backup_path,
+                     before_sha256, after_sha256, created_at)
+                 SELECT ?1, ?2, path, existed, backup_path,
+                        before_sha256, after_sha256, created_at
+                 FROM turn_file_checkpoints WHERE session_id=?3 AND turn_id=?4",
+            )?;
+            for (old_seq, new_seq) in &seq_map {
+                copy.execute(params![child_id, new_seq, id, old_seq])?;
+            }
+        }
+
         // Copy durable tool_runs referenced by copied messages so tool outcome
         // guards and inspection match the parent's history.
         if !referenced_call_ids.is_empty() {
@@ -319,6 +335,32 @@ mod tests {
             )
             .unwrap();
 
+        // One checkpoint for each of the two turns.
+        let turns = store.active_user_turn_seqs(&parent).unwrap();
+        for (seq, path) in turns.iter().zip(["first.rs", "second.rs"]) {
+            store
+                .conn
+                .execute(
+                    "INSERT INTO turn_file_checkpoints(session_id, turn_id, path, existed, created_at)
+                     VALUES (?1, ?2, ?3, 0, 'now')",
+                    params![parent, seq, path],
+                )
+                .unwrap();
+        }
+        let checkpoints = |store: &Store, session: &str| -> Vec<(i64, String)> {
+            let mut stmt = store
+                .conn
+                .prepare(
+                    "SELECT turn_id, path FROM turn_file_checkpoints
+                     WHERE session_id=?1 ORDER BY turn_id",
+                )
+                .unwrap();
+            stmt.query_map([session], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+
         // Full fork
         let child = store
             .fork_session_with_title(&parent, None, Some("Experiment branch"))
@@ -340,6 +382,12 @@ mod tests {
             Some("h1")
         );
         assert!(store.routing(&child).unwrap().unwrap().plan_mode);
+        // The files each turn changed, under the fork's own turns.
+        let own = store.active_user_turn_seqs(&child).unwrap();
+        assert_eq!(
+            checkpoints(&store, &child),
+            [(own[0], "first.rs".into()), (own[1], "second.rs".into())]
+        );
         let (child_ov, _) = store
             .session_overrides(&child, &Profile::default())
             .unwrap();
@@ -359,6 +407,9 @@ mod tests {
         let partial_msgs = store.messages(&partial).unwrap();
         assert_eq!(partial_msgs.len(), 2); // system + first prompt
         assert_eq!(partial_msgs[1].content.as_deref(), Some("first prompt"));
+        let kept = checkpoints(&store, &partial);
+        assert_eq!(kept.len(), 1, "only the copied turn's files: {kept:?}");
+        assert_eq!(kept[0].1, "first.rs");
         assert!(
             store
                 .session(&partial)

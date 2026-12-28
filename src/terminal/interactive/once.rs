@@ -5,11 +5,11 @@
 
 use super::{
     Attach, SessionOptions,
-    driver::drive_session,
+    driver::{drive_session, ensure_complete},
     sdk::{
-        NdjsonEmitter, RunSdkOptions, estimate_usage_cost_usd, load_json_schema,
-        parse_stream_json_prompts, schema_prompt_instruction, total_session_cost_usd,
-        usage_summary_json, validate_json_output,
+        Costs, Failure, NdjsonEmitter, Reported, RunSdkOptions, load_json_schema,
+        parse_stream_json_prompts, schema_prompt_instruction, unpriced, usage_summary_json,
+        validate_json_output,
     },
 };
 use crate::cli::{InputFormat, OutputFormat};
@@ -20,13 +20,15 @@ use builder_app::{
     session,
 };
 use builder_core::domain::{
+    execution::ExecutionRepository,
+    protocol::Role,
     session::{JournalRepository, TurnRepository},
     subagent::SubagentRepository,
     usage::UsageRepository,
 };
 use builder_provider::{Endpoint, Event};
 use builder_store::Store;
-use std::time::Instant;
+use std::{pin::Pin, time::Instant};
 
 /// Send `prompt`, with the pictures `images` names, drive the run to its end,
 /// and print the output in the requested [`OutputFormat`].
@@ -39,33 +41,32 @@ pub(crate) async fn run_once(
     sdk: RunSdkOptions,
 ) -> Result<()> {
     let started = Instant::now();
-    let result = run_once_inner(agent, store, prompt, images, options, &sdk, started).await;
-    if let Err(ref error) = result {
-        match sdk.output_format {
-            OutputFormat::StreamJson => {
-                NdjsonEmitter::stdout().emit_error(&format!("{error:#}"));
-            }
-            OutputFormat::Json => {
-                let usage = store.session_usage(&agent.session).unwrap_or_default();
-                let payload = serde_json::json!({
-                    "type": "result",
-                    "session_id": agent.session,
-                    "model": agent.profile.model,
-                    "text": "",
-                    "error": format!("{error:#}"),
-                    "usage": usage_summary_json(&usage),
-                    "cost_usd": total_session_cost_usd(&usage),
-                    "duration_ms": started.elapsed().as_millis() as u64,
-                    "is_error": true,
-                });
-                println!("{}", serde_json::to_string(&payload).unwrap_or_default());
-            }
-            OutputFormat::Text => {}
-        }
+    let mut said = String::new();
+    let result = run_once_inner(
+        agent, store, prompt, images, options, &sdk, started, &mut said,
+    )
+    .await;
+    let Err(error) = result else { return Ok(()) };
+    let usage = store.session_usage(&agent.session).unwrap_or_default();
+    let costs = Costs {
+        local: agent.profile.is_local(),
+    };
+    Failure {
+        error: &error,
+        session: Some((&agent.session, &agent.profile.model, &usage, costs)),
+        text: &said,
+        duration_ms: started.elapsed().as_millis() as u64,
     }
-    result
+    .print(sdk.output_format);
+    Err(match sdk.output_format {
+        OutputFormat::Text => error,
+        OutputFormat::Json | OutputFormat::StreamJson => Reported(error).into(),
+    })
 }
 
+/// `said` becomes the final answer as soon as there is one, for a failure
+/// that comes after it.
+#[allow(clippy::too_many_arguments)]
 async fn run_once_inner(
     agent: &mut Agent<Endpoint>,
     store: &mut Store,
@@ -74,12 +75,20 @@ async fn run_once_inner(
     options: SessionOptions,
     sdk: &RunSdkOptions,
     started: Instant,
+    said: &mut String,
 ) -> Result<()> {
+    let costs = Costs {
+        local: agent.profile.is_local(),
+    };
     if let Some(budget) = sdk.max_budget_usd {
         ensure!(
             budget.is_finite() && budget > 0.0,
             "--max-budget-usd must be a finite positive number"
         );
+        // Before anything is spent: a budget on a model whose price is not
+        // known would never stop the run.
+        let model = &agent.profile.model;
+        ensure!(costs.of(model, 0, 0, 0).is_some(), unpriced(model));
     }
     let schema = sdk
         .json_schema
@@ -118,14 +127,20 @@ async fn run_once_inner(
         );
     }
 
+    // One listener for all the turns, so a Ctrl+C between two is not lost.
+    let interrupt = tokio::signal::ctrl_c();
+    tokio::pin!(interrupt);
     let mut run: Result<()> = Ok(());
     for (idx, item) in prompts.iter().enumerate() {
         if let Some(budget) = sdk.max_budget_usd {
-            let spent = total_session_cost_usd(&store.session_usage(&agent.session)?);
-            if spent >= budget {
-                run = Err(anyhow::anyhow!(
+            run = match costs.total(&store.session_usage(&agent.session)?) {
+                Ok(spent) if spent < budget => Ok(()),
+                Ok(spent) => Err(anyhow::anyhow!(
                     "Budget limit reached (${spent:.4} >= ${budget:.4})"
-                ));
+                )),
+                Err(unknown) => Err(unknown),
+            };
+            if run.is_err() {
                 break;
             }
         }
@@ -168,6 +183,7 @@ async fn run_once_inner(
                     &mut state,
                     emitter.as_mut(),
                     sdk.max_budget_usd,
+                    interrupt.as_mut(),
                 )
                 .await
             }
@@ -182,17 +198,20 @@ async fn run_once_inner(
     if let Some(extensions) = &agent.extensions {
         extensions.shutdown().await;
     }
+    // Also for a run that failed: an answer that a failed command keeps from
+    // counting as done is still the answer.
+    let mut final_text = store
+        .messages(&agent.session)?
+        .pop()
+        .filter(|last| last.role == Role::Assistant)
+        .and_then(|last| last.content)
+        .unwrap_or_default();
+    said.clone_from(&final_text);
     run?;
     saved?;
 
-    let final_text = store
-        .messages(&agent.session)?
-        .last()
-        .and_then(|m| m.content.clone())
-        .unwrap_or_default();
-
     if let Some(schema) = &schema {
-        validate_json_output(&final_text, schema)?;
+        final_text = validate_json_output(&final_text, schema)?.to_owned();
     }
 
     let usage = store.session_usage(&agent.session)?;
@@ -209,7 +228,7 @@ async fn run_once_inner(
                 "model": agent.profile.model,
                 "text": final_text,
                 "usage": usage_summary_json(&usage),
-                "cost_usd": total_session_cost_usd(&usage),
+                "cost_usd": costs.total(&usage).ok(),
                 "duration_ms": duration_ms,
                 "is_error": false,
             });
@@ -222,6 +241,7 @@ async fn run_once_inner(
                     &agent.profile.model,
                     &final_text,
                     &usage,
+                    costs,
                     duration_ms,
                 );
             }
@@ -236,14 +256,21 @@ async fn drive_headless_turn(
     state: &mut session::Session,
     mut emitter: Option<&mut NdjsonEmitter>,
     max_budget_usd: Option<f64>,
+    mut interrupt: Pin<&mut impl Future<Output = std::io::Result<()>>>,
 ) -> Result<()> {
+    let costs = Costs {
+        local: agent.profile.is_local(),
+    };
     let switches_before = state.router.profile_switches();
-    let baseline_cost = total_session_cost_usd(&store.session_usage(&agent.session)?);
+    let baseline_cost = match max_budget_usd {
+        Some(_) => costs.total(&store.session_usage(&agent.session)?)?,
+        None => 0.0,
+    };
     let active_model = agent.profile.model.clone();
     let approval_mode = agent.approval;
     let mut cumulative_cost = baseline_cost;
     let mut budget_exceeded: Option<f64> = None;
-    let mut budget_cancelled = false;
+    let mut cancelled = false;
 
     let (budget_tx, mut budget_rx) = tokio::sync::watch::channel(false);
     let permissions = std::cell::RefCell::new(&mut state.permissions);
@@ -252,13 +279,13 @@ async fn drive_headless_turn(
         let mut emit = |event: AgentEvent| {
             permissions.borrow_mut().end_grants_on(&event);
             if let AgentEvent::Model(Event::Usage(ref u)) = event {
-                let delta = estimate_usage_cost_usd(
+                let cost = costs.of(
                     &active_model,
                     u.effective_prompt_tokens().unwrap_or(0),
                     u.cached_tokens.unwrap_or(0),
                     u.completion_tokens.unwrap_or(0),
                 );
-                cumulative_cost += delta;
+                cumulative_cost += cost.unwrap_or(0.0);
                 if let Some(cap) = max_budget_usd
                     && cumulative_cost > cap
                 {
@@ -267,7 +294,7 @@ async fn drive_headless_turn(
                 }
             }
             if let Some(em) = emitter.as_deref_mut() {
-                em.emit_agent_event(&active_model, &event);
+                em.emit_agent_event(&active_model, costs, &event);
             }
         };
         let mut approve = |approval: &Approval<'_>| {
@@ -300,16 +327,24 @@ async fn drive_headless_turn(
         };
         tokio::select! {
             biased;
+            signal = &mut interrupt => {
+                cancelled = true;
+                Err(match signal {
+                    Ok(()) => anyhow::anyhow!("Interrupted; continue with: builder resume"),
+                    Err(error) => error.into(),
+                })
+            }
             res = &mut task => res,
             () = budget_hit => {
-                budget_cancelled = true;
+                cancelled = true;
                 Err(anyhow::anyhow!("Budget limit exceeded"))
             }
         }
     };
 
-    if budget_cancelled {
-        let _ = store.interrupt_turn(&agent.session, None);
+    if cancelled {
+        store.interrupt_attempts(&agent.session)?;
+        store.interrupt_turn(&agent.session, None)?;
     }
     state.sync_after_run(agent, store, switches_before).await;
 
@@ -319,14 +354,17 @@ async fn drive_headless_turn(
         );
     }
     if let Some(cap) = max_budget_usd {
-        let actual = total_session_cost_usd(&store.session_usage(&agent.session)?);
+        // The ledger, not the running total: it knows every model the turn
+        // used and the calls made for a summary.
+        let actual = costs.total(&store.session_usage(&agent.session)?)?;
         if actual > cap {
             anyhow::bail!(
                 "Budget limit exceeded: estimated spend ${actual:.4} > --max-budget-usd ${cap:.4}"
             );
         }
     }
-    run_result
+    run_result?;
+    ensure_complete(agent, store, false)
 }
 
 fn combine_turn_context(a: Option<&str>, b: Option<&str>) -> Option<String> {

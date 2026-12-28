@@ -242,3 +242,22 @@ test('approval buttons refuse to post if the rendered approval ID or run ID no l
   ]);
   expect(app.get('approval').dataset.approvalId).toBeUndefined();
 });
+
+test('the next message can be sent while memory is updated, and Escape in a popover never pauses', async () => {
+  app = await boot({ status: { states: [{ session: 'one', run_id: 'r1', phase: 'maintaining', notices: [], transcript_version: 1 }] } });
+  await app.login(); await app.open();
+  expect(app.get('send').dataset.mode).toBe('send');
+  expect(app.get('send').disabled).toBe(false);
+
+  const pauses = () => app.calls.filter(c => c.method === 'POST' && c.path.includes('pause')).length;
+  const press = prevented => {
+    const event = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+    if (prevented) event.preventDefault();
+    app.get('pause').onclick = jest.fn();
+    app.get('prompt').dispatchEvent(event);
+    return app.get('pause').onclick.mock.calls.length;
+  };
+  expect(press(true)).toBe(0);
+  expect(press(false)).toBe(1);
+  expect(pauses()).toBe(0);
+});

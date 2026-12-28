@@ -45,7 +45,9 @@ pub(super) const ATTACHMENT_LIMIT: usize = 256 * 1024;
 const ATTACHMENT_COUNT: usize = 16;
 const LIST_LIMIT: usize = 2000;
 const PATH_LIMIT: usize = 4096;
-const SEARCH_WALK_LIMIT: usize = 4000;
+/// As many entries as the terminal's `@` picker indexes. Entries the file policy
+/// hides are not counted.
+const SEARCH_WALK_LIMIT: usize = 20_000;
 const SEARCH_MAX_DEPTH: usize = 10;
 const SEARCH_DEFAULT_LIMIT: usize = 25;
 const SEARCH_MAX_LIMIT: usize = 100;
@@ -249,14 +251,14 @@ impl Policy {
                 .collect();
             entries.sort();
             for name in entries {
+                let Some((kind, size)) = self.entry(&dir, &name) else {
+                    continue;
+                };
                 visited += 1;
                 if visited > SEARCH_WALK_LIMIT {
                     truncated = true;
                     break;
                 }
-                let Some((kind, size)) = self.entry(&dir, &name) else {
-                    continue;
-                };
                 let Ok(rel) = dir.strip_prefix(&self.root) else {
                     continue;
                 };

@@ -1,45 +1,37 @@
 //! Colored unified diff renderer with line numbers, hunk context windowing,
-//! and intraline change emphasis for file-mutation previews and completed rows.
+//! and intraline change emphasis, for the change a person is asked to approve.
 //!
-//! All untrusted text is sanitized through [`super::safe`] before styling
-//! escapes are added, and every function degrades cleanly to plain text when
-//! `styled == false` or `NO_COLOR` is active.
+//! What is approved is what runs, so every changed line is shown whole: long
+//! ones wrap, nothing is cut off, and characters a terminal would act on or
+//! hide are spelled out ([`super::reveal`]). Every function degrades cleanly to
+//! plain text when `styled == false` or `NO_COLOR` is active.
 
 use super::{
-    safe,
-    theme::{self, Color, Theme},
+    reveal,
+    theme::{Color, Theme},
 };
-use builder_tools::Action;
+use builder_tools::{Action, FileEdit};
+use std::ops::Range;
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 /// Bound the dynamic-programming LCS table so huge files never blow memory.
 const MAX_LCS_CELLS: usize = 250_000;
 
-/// Options controlling how a diff is windowed, clipped, and painted.
+/// Options controlling how a diff is windowed, wrapped, and painted.
 #[derive(Clone, Copy, Debug)]
 pub struct DiffOptions {
+    /// Unchanged lines shown around each change.
     pub context_lines: usize,
-    pub max_lines: usize,
     pub width: usize,
     pub theme: Theme,
     pub styled: bool,
 }
 
 impl DiffOptions {
-    pub fn for_terminal(width: usize) -> Self {
-        Self {
-            context_lines: 3,
-            max_lines: 40,
-            width: width.max(24),
-            theme: theme::current(),
-            styled: console::colors_enabled(),
-        }
-    }
-
     pub fn with_theme(width: usize, active_theme: Theme, styled: bool) -> Self {
         Self {
             context_lines: 3,
-            max_lines: 40,
             width: width.max(24),
             theme: active_theme,
             styled,
@@ -48,7 +40,7 @@ impl DiffOptions {
 }
 
 /// Rendered diff preview along with its `+N / -M` line delta counts.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DiffRender {
     pub added: usize,
     pub removed: usize,
@@ -114,61 +106,65 @@ pub fn render_pair(old: &str, new: &str, start_line: usize, opts: &DiffOptions) 
     render_ops(&ops, opts)
 }
 
-/// Render an already-formatted unified diff patch (e.g. `apply_patch.patch`).
+/// Render an already-formatted unified diff patch (e.g. `apply_patch.patch`),
+/// every line of it. As `apply_patch` reads it, `---` and `+++` name files only
+/// above the first hunk; in a hunk they are changes to lines that start with
+/// dashes or pluses themselves.
 pub fn render_unified_patch(patch: &str, opts: &DiffOptions) -> DiffRender {
-    let mut ops: Vec<DiffOp<'_>> = Vec::new();
-    let mut old_ln = 1usize;
-    let mut new_ln = 1usize;
-    let mut saw_hunk = false;
-
+    enum Row<'a> {
+        Header(&'a str),
+        Change(DiffOp<'a>),
+    }
+    let mut rows = Vec::new();
+    let (mut old_ln, mut new_ln) = (1usize, 1usize);
+    let mut in_hunk = false;
     for raw in patch.lines() {
-        if raw.starts_with("--- ") || raw.starts_with("+++ ") || raw.starts_with("diff ") {
+        if raw.starts_with("@@") {
+            in_hunk = true;
+            if let Some((old, new)) = parse_hunk_header(raw) {
+                (old_ln, new_ln) = (old, new);
+            }
+            rows.push(Row::Header(raw));
             continue;
         }
-        if let Some((o, n)) = parse_hunk_header(raw) {
-            old_ln = o;
-            new_ln = n;
-            saw_hunk = true;
+        let (kind, text) = match raw.as_bytes().first() {
+            _ if !in_hunk => (None, raw),
+            Some(b'+') => (Some(OpKind::Insert), &raw[1..]),
+            Some(b'-') => (Some(OpKind::Delete), &raw[1..]),
+            Some(b' ') => (Some(OpKind::Context), &raw[1..]),
+            None => (Some(OpKind::Context), raw),
+            Some(_) => (None, raw),
+        };
+        let Some(kind) = kind else {
+            rows.push(Row::Header(raw));
             continue;
-        }
-        if let Some(rest) = raw.strip_prefix('+') {
-            ops.push(DiffOp {
-                kind: OpKind::Insert,
-                old_line: None,
-                new_line: Some(new_ln),
-                text: rest,
-            });
-            new_ln += 1;
-        } else if let Some(rest) = raw.strip_prefix('-') {
-            ops.push(DiffOp {
-                kind: OpKind::Delete,
-                old_line: Some(old_ln),
-                new_line: None,
-                text: rest,
-            });
-            old_ln += 1;
-        } else if let Some(rest) = raw.strip_prefix(' ') {
-            ops.push(DiffOp {
-                kind: OpKind::Context,
-                old_line: Some(old_ln),
-                new_line: Some(new_ln),
-                text: rest,
-            });
-            old_ln += 1;
-            new_ln += 1;
-        } else if !saw_hunk && !raw.is_empty() {
-            ops.push(DiffOp {
-                kind: OpKind::Context,
-                old_line: Some(old_ln),
-                new_line: Some(new_ln),
-                text: raw,
-            });
-            old_ln += 1;
-            new_ln += 1;
-        }
+        };
+        let old_line = (kind != OpKind::Insert).then_some(old_ln);
+        let new_line = (kind != OpKind::Delete).then_some(new_ln);
+        old_ln += usize::from(old_line.is_some());
+        new_ln += usize::from(new_line.is_some());
+        rows.push(Row::Change(DiffOp {
+            kind,
+            old_line,
+            new_line,
+            text,
+        }));
     }
 
-    render_ops(&ops, opts)
+    let num_width = number_width(old_ln.max(new_ln));
+    let mut render = DiffRender::default();
+    let mut run: Vec<DiffOp<'_>> = Vec::new();
+    for row in rows {
+        match row {
+            Row::Change(op) => run.push(op),
+            Row::Header(line) => {
+                paint_ops(&std::mem::take(&mut run), num_width, opts, &mut render);
+                render.lines.extend(header_rows(line, opts));
+            }
+        }
+    }
+    paint_ops(&run, num_width, opts, &mut render);
+    render
 }
 
 /// Render a new-file preview for `write_file`.
@@ -193,15 +189,22 @@ pub fn render_action(action: &Action, opts: &DiffOptions) -> Option<DiffRender> 
         Action::EditFile {
             old,
             new,
+            replace_all,
             start_anchor,
+            end_anchor,
             ..
-        } => {
-            let start = start_anchor
-                .as_deref()
-                .and_then(parse_anchor_line)
-                .unwrap_or(1);
-            Some(render_pair(old, new, start, opts))
-        }
+        } => Some(render_file_edits(
+            &[FileEdit {
+                start_line: None,
+                end_line: None,
+                start_anchor: start_anchor.clone(),
+                end_anchor: end_anchor.clone(),
+                old: Some(old.clone()),
+                new: new.clone(),
+                replace_all: *replace_all == Some(true),
+            }],
+            opts,
+        )),
         Action::MultiEdit { edits, .. } => Some(render_file_edits(edits, opts)),
         Action::ApplyPatch {
             patch: Some(diff), ..
@@ -214,53 +217,48 @@ pub fn render_action(action: &Action, opts: &DiffOptions) -> Option<DiffRender> 
     }
 }
 
-fn render_file_edits(edits: &[builder_tools::FileEdit], opts: &DiffOptions) -> DiffRender {
-    let mut total_added = 0usize;
-    let mut total_removed = 0usize;
-    let mut lines = Vec::new();
-    let multi = edits.len() > 1;
-    let mut remaining_budget = opts.max_lines;
-
+fn render_file_edits(edits: &[FileEdit], opts: &DiffOptions) -> DiffRender {
+    let mut all = DiffRender::default();
     for (idx, edit) in edits.iter().enumerate() {
-        let start = edit
-            .line_range()
-            .map(|(s, _)| s)
-            .or_else(|| edit.start_anchor.as_deref().and_then(parse_anchor_line))
-            .unwrap_or(1);
+        let mut facts = Vec::new();
+        if edits.len() > 1 {
+            facts.push(format!("edit {}/{}", idx + 1, edits.len()));
+        }
         let old = edit.old.as_deref().unwrap_or("");
-        let sub_opts = DiffOptions {
-            max_lines: remaining_budget.max(4),
-            ..*opts
-        };
-        let rendered = render_pair(old, &edit.new, start, &sub_opts);
-        total_added += rendered.added;
-        total_removed += rendered.removed;
-
-        if remaining_budget == 0 {
-            continue;
+        let lines = edit.line_range();
+        // A line edit may replace lines it does not quote.
+        if let Some((start, end)) = lines.filter(|_| old.is_empty()) {
+            facts.push(if start == end {
+                format!("replaces line {start}")
+            } else {
+                format!("replaces lines {start}–{end}")
+            });
         }
-        if multi {
-            let header = format!("── edit {}/{} ──", idx + 1, edits.len());
-            lines.push(
-                opts.theme
-                    .paint_fg(opts.theme.palette.diff_hunk, &header, opts.styled),
-            );
-            remaining_budget = remaining_budget.saturating_sub(1);
+        if edit.replace_all {
+            facts.push("every match".to_owned());
         }
-        let take = rendered.lines.len().min(remaining_budget);
-        lines.extend(rendered.lines.into_iter().take(take));
-        remaining_budget = remaining_budget.saturating_sub(take);
+        if !facts.is_empty() {
+            let header = format!("── {} ──", facts.join(" · "));
+            all.lines.extend(header_rows(&header, opts));
+        }
+        let rendered = render_pair(old, &edit.new, lines.map_or(1, |(start, _)| start), opts);
+        all.added += rendered.added;
+        all.removed += rendered.removed;
+        all.lines.extend(rendered.lines);
     }
-
-    DiffRender {
-        added: total_added,
-        removed: total_removed,
-        lines,
-    }
+    all
 }
 
-fn parse_anchor_line(anchor: &str) -> Option<usize> {
-    anchor.split(':').next()?.trim().parse::<usize>().ok()
+/// A line about the change rather than of it, wrapped to the diff's width.
+fn header_rows(line: &str, opts: &DiffOptions) -> Vec<String> {
+    let text = shown(line);
+    wrap_ranges(&text, opts.width)
+        .into_iter()
+        .map(|row| {
+            opts.theme
+                .paint_fg(opts.theme.palette.diff_hunk, &text[row], opts.styled)
+        })
+        .collect()
 }
 
 fn parse_hunk_header(line: &str) -> Option<(usize, usize)> {
@@ -276,9 +274,8 @@ fn split_lines(text: &str) -> Vec<&str> {
     if text.is_empty() {
         return Vec::new();
     }
-    text.split('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l))
-        .collect()
+    // A `\r` stays, so a change of line endings alone is still a change.
+    text.split('\n').collect()
 }
 
 /// Compute line-level diff operations using common prefix/suffix trimming plus
@@ -434,77 +431,43 @@ fn lcs_diff<'a>(
 }
 
 fn render_ops(ops: &[DiffOp<'_>], opts: &DiffOptions) -> DiffRender {
-    let added = ops.iter().filter(|op| op.kind == OpKind::Insert).count();
-    let removed = ops.iter().filter(|op| op.kind == OpKind::Delete).count();
-
-    if ops.is_empty() {
-        return DiffRender {
-            added: 0,
-            removed: 0,
-            lines: Vec::new(),
-        };
-    }
-
+    let mut render = DiffRender::default();
     let hunks = build_hunks(ops, opts.context_lines);
-    let max_ln = ops
-        .iter()
-        .filter_map(|op| op.old_line.max(op.new_line))
-        .max()
-        .unwrap_or(1);
-    let num_width = max_ln.to_string().len().max(2);
-    // Gutter: "<old> <new> │ <sign> "
-    let gutter_cells = num_width * 2 + 6;
-    let body_width = opts.width.saturating_sub(gutter_cells).max(16);
-
+    let num_width = number_width(
+        ops.iter()
+            .filter_map(|op| op.old_line.max(op.new_line))
+            .max()
+            .unwrap_or(1),
+    );
     let show_hunk_headers = hunks.len() > 1
         || hunks
             .first()
             .is_some_and(|range| range.start > 0 || range.end < ops.len());
-
-    let mut rendered = Vec::new();
-    let mut total_emittable = 0usize;
-
-    for range in &hunks {
-        let slice = &ops[range.clone()];
-        let intraline = compute_intraline_spans(slice);
-
+    for range in hunks {
+        let slice = &ops[range];
         if show_hunk_headers {
-            total_emittable += 1;
-            if rendered.len() < opts.max_lines {
-                let header = format_hunk_header(slice);
-                rendered.push(opts.theme.paint_fg(
-                    opts.theme.palette.diff_hunk,
-                    &header,
-                    opts.styled,
-                ));
-            }
+            let header = format_hunk_header(slice);
+            render.lines.extend(header_rows(&header, opts));
         }
-
-        for (idx, op) in slice.iter().enumerate() {
-            total_emittable += 1;
-            if rendered.len() >= opts.max_lines {
-                continue;
-            }
-            let emph = intraline.get(idx).copied().flatten();
-            rendered.push(format_diff_line(op, emph, num_width, body_width, opts));
-        }
+        paint_ops(slice, num_width, opts, &mut render);
     }
+    render
+}
 
-    if total_emittable > opts.max_lines {
-        let omitted = total_emittable - opts.max_lines;
-        rendered.push(opts.theme.muted_styled(
-            &format!(
-                "… +{omitted} more line{}",
-                if omitted == 1 { "" } else { "s" }
-            ),
-            opts.styled,
-        ));
-    }
+fn number_width(max_line: usize) -> usize {
+    max_line.to_string().len().max(2)
+}
 
-    DiffRender {
-        added,
-        removed,
-        lines: rendered,
+/// Add every line of `ops` to `render`.
+fn paint_ops(ops: &[DiffOp<'_>], num_width: usize, opts: &DiffOptions, render: &mut DiffRender) {
+    // Gutter: "<old> <new> │ <sign> "
+    let body_width = opts.width.saturating_sub(num_width * 2 + 6).max(16);
+    for (op, emph) in ops.iter().zip(compute_intraline_spans(ops)) {
+        render.added += usize::from(op.kind == OpKind::Insert);
+        render.removed += usize::from(op.kind == OpKind::Delete);
+        render
+            .lines
+            .extend(format_diff_line(op, emph, num_width, body_width, opts));
     }
 }
 
@@ -564,8 +527,8 @@ fn compute_intraline_spans(slice: &[DiffOp<'_>]) -> Vec<Option<(usize, usize)>> 
         let count = del_end - del_start;
         if count == ins_end - ins_start && count <= 8 {
             for k in 0..count {
-                let a = sanitize_diff_line(slice[del_start + k].text);
-                let b = sanitize_diff_line(slice[ins_start + k].text);
+                let a = shown(slice[del_start + k].text);
+                let b = shown(slice[ins_start + k].text);
                 if let Some((sa, sb)) = intraline_change_bounds(&a, &b) {
                     spans[del_start + k] = Some(sa);
                     spans[ins_start + k] = Some(sb);
@@ -618,64 +581,86 @@ fn intraline_change_bounds(a: &str, b: &str) -> Option<((usize, usize), (usize, 
     Some(((a_start, a_end), (b_start, b_end)))
 }
 
+/// One line of the diff, wrapped to as many rows as it takes.
 fn format_diff_line(
     op: &DiffOp<'_>,
     emph: Option<(usize, usize)>,
     num_width: usize,
     body_width: usize,
     opts: &DiffOptions,
-) -> String {
-    let old_num = op
-        .old_line
-        .map_or_else(|| " ".repeat(num_width), |n| format!("{n:>num_width$}"));
-    let new_num = op
-        .new_line
-        .map_or_else(|| " ".repeat(num_width), |n| format!("{n:>num_width$}"));
-    let gutter_raw = format!("{old_num} {new_num} │");
-    let gutter = opts
-        .theme
-        .paint_fg(opts.theme.palette.diff_gutter, &gutter_raw, opts.styled);
-
-    let sanitized = sanitize_diff_line(op.text);
-    let (clipped, visible_prefix_bytes) = clip_to_width(&sanitized, body_width);
-    let clamped_emph = emph.and_then(|(start, end)| {
-        if start >= visible_prefix_bytes {
-            return None;
-        }
-        let end = end.min(visible_prefix_bytes);
-        (start < end && clipped.is_char_boundary(start) && clipped.is_char_boundary(end))
-            .then_some((start, end))
-    });
+) -> Vec<String> {
+    let number = |line: Option<usize>, first: bool| {
+        let line = line.filter(|_| first).map(|n| n.to_string());
+        format!("{:>num_width$}", line.unwrap_or_default())
+    };
+    let text = shown(op.text);
     let p = opts.theme.palette;
-
-    match op.kind {
-        OpKind::Context => format!(
-            "{gutter}   {}",
-            opts.theme.muted_styled(&clipped, opts.styled)
-        ),
-        OpKind::Insert => {
-            let tone = DiffTone {
-                fg: p.diff_add_fg,
-                bg: p.diff_add_bg,
-                emph_bg: p.diff_add_emph_bg,
+    wrap_ranges(&text, body_width)
+        .into_iter()
+        .enumerate()
+        .map(|(row, range)| {
+            let first = row == 0;
+            let gutter = opts.theme.paint_fg(
+                p.diff_gutter,
+                &format!(
+                    "{} {} │",
+                    number(op.old_line, first),
+                    number(op.new_line, first)
+                ),
+                opts.styled,
+            );
+            let emph = emph.and_then(|(start, end)| {
+                let (start, end) = (start.max(range.start), end.min(range.end));
+                (start < end).then(|| (start - range.start, end - range.start))
+            });
+            let body = &text[range];
+            let (sign, tone) = match op.kind {
+                OpKind::Context => {
+                    return format!("{gutter}   {}", opts.theme.muted_styled(body, opts.styled));
+                }
+                OpKind::Insert => (
+                    "+ ",
+                    DiffTone {
+                        fg: p.diff_add_fg,
+                        bg: p.diff_add_bg,
+                        emph_bg: p.diff_add_emph_bg,
+                    },
+                ),
+                OpKind::Delete => (
+                    "- ",
+                    DiffTone {
+                        fg: p.diff_del_fg,
+                        bg: p.diff_del_bg,
+                        emph_bg: p.diff_del_emph_bg,
+                    },
+                ),
             };
-            let body = paint_diff_body("+ ", &clipped, clamped_emph, tone, opts);
-            format!("{gutter} {body}")
-        }
-        OpKind::Delete => {
-            let tone = DiffTone {
-                fg: p.diff_del_fg,
-                bg: p.diff_del_bg,
-                emph_bg: p.diff_del_emph_bg,
-            };
-            let body = paint_diff_body("- ", &clipped, clamped_emph, tone, opts);
-            format!("{gutter} {body}")
-        }
-    }
+            let sign = if first { sign } else { "  " };
+            format!("{gutter} {}", paint_diff_body(sign, body, emph, tone, opts))
+        })
+        .collect()
 }
 
-fn sanitize_diff_line(text: &str) -> String {
-    safe(text).replace('\t', "    ")
+/// `text` as it is shown: nothing hidden, tabs as four spaces, without the
+/// `\r` of a line that ends in one.
+fn shown(text: &str) -> String {
+    reveal(text.strip_suffix('\r').unwrap_or(text)).replace('\t', "    ")
+}
+
+/// Cut `text` into rows of at most `width` cells, losing nothing.
+fn wrap_ranges(text: &str, width: usize) -> Vec<Range<usize>> {
+    let mut rows = Vec::new();
+    let (mut start, mut cells) = (0, 0);
+    for (at, grapheme) in text.grapheme_indices(true) {
+        let next = grapheme.width();
+        if cells + next > width && at > start {
+            rows.push(start..at);
+            (start, cells) = (at, 0);
+        }
+        cells += next;
+    }
+    rows.push(start..text.len());
+    rows
 }
 
 #[derive(Clone, Copy)]
@@ -715,16 +700,6 @@ fn paint_diff_body(
     format!("\x1b[{fg_sgr};{bg_sgr}m{sign}{text}\x1b[0m")
 }
 
-fn clip_to_width(text: &str, max_cells: usize) -> (String, usize) {
-    if text.width() <= max_cells {
-        let len = text.len();
-        return (text.to_owned(), len);
-    }
-    let clipped = crate::terminal::input::layout::ellipsize(text, max_cells);
-    let prefix_len = clipped.strip_suffix('…').map_or(clipped.len(), str::len);
-    (clipped, prefix_len)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -737,7 +712,6 @@ mod tests {
         let theme = Theme::dark_truecolor();
         let opts = DiffOptions {
             context_lines: 1,
-            max_lines: 40,
             width: 80,
             theme,
             styled: true,
@@ -775,37 +749,67 @@ mod tests {
         let joined = rendered.lines.join("\n");
         assert!(!joined.contains('\x1b'), "{joined:?}");
         assert!(!joined.contains('\x07'), "{joined:?}");
-        assert!(joined.contains("10    │ - old red"), "{joined}");
-        assert!(joined.contains("   10 │ + new ok"), "{joined}");
+        assert!(joined.contains("10    │ - old ␛[31mred␛[0m"), "{joined}");
+        assert!(joined.contains("   10 │ + new ␛]0;evil␇ok"), "{joined}");
     }
 
     #[test]
-    fn renders_unified_patch_and_write_preview_with_truncation() {
-        let patch = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -10,3 +10,3 @@\n keep\n-before\n+after\n tail\n";
+    fn a_patch_shows_every_line_including_ones_that_look_like_headers() {
+        let patch = "--- a/q.sql\n+++ b/q.sql\n@@ -10,4 +10,3 @@\n keep\n--- DROP TABLE a;\n-- plain\n+++ counter;\n\n\\ No newline at end of file\n";
         let opts = DiffOptions::with_theme(80, Theme::light_truecolor(), true);
         let rendered = render_unified_patch(patch, &opts);
-        assert_eq!((rendered.added, rendered.removed), (1, 1));
-        let joined = rendered.lines.join("\n");
-        let plain = console::strip_ansi_codes(&joined);
-        assert!(plain.contains("11    │ - before"), "{plain}");
-        assert!(plain.contains("   11 │ + after"), "{plain}");
+        assert_eq!((rendered.added, rendered.removed), (1, 2));
+        assert_eq!(rendered.lines.len(), patch.lines().count());
+        let plain = console::strip_ansi_codes(&rendered.lines.join("\n")).into_owned();
+        assert!(plain.contains("11    │ - -- DROP TABLE a;"), "{plain}");
+        assert!(plain.contains("12    │ - - plain"), "{plain}");
+        assert!(plain.contains("   11 │ + ++ counter;"), "{plain}");
+        assert!(plain.contains("+++ b/q.sql"), "{plain}");
+    }
 
-        let big = (1..=20)
+    #[test]
+    fn a_new_file_is_shown_to_its_last_line() {
+        let big = (1..=500)
             .map(|i| format!("line {i}"))
             .collect::<Vec<_>>()
             .join("\n");
-        let small_opts = DiffOptions {
-            max_lines: 5,
-            ..opts
+        let opts = DiffOptions::with_theme(80, Theme::dark_256(), false);
+        let preview = render_write_preview(&big, &opts);
+        assert_eq!((preview.added, preview.lines.len()), (500, 500));
+        assert!(preview.lines[499].ends_with("+ line 500"));
+    }
+
+    #[test]
+    fn every_edit_is_shown_with_what_it_replaces() {
+        let edit = |old: Option<&str>, new: &str| FileEdit {
+            start_line: None,
+            end_line: None,
+            start_anchor: None,
+            end_anchor: None,
+            old: old.map(str::to_owned),
+            new: new.to_owned(),
+            replace_all: false,
         };
-        let preview = render_write_preview(&big, &small_opts);
-        assert_eq!(preview.added, 20);
-        assert_eq!(preview.removed, 0);
-        assert!(
-            console::strip_ansi_codes(preview.lines.last().unwrap()).contains("+15 more lines"),
-            "{:?}",
-            preview.lines
-        );
+        let mut edits: Vec<FileEdit> = (1..=30)
+            .map(|n| edit(Some(&format!("old {n}\nsame")), &format!("new {n}\nsame")))
+            .collect();
+        edits[1].replace_all = true;
+        edits.push(FileEdit {
+            start_line: Some(40),
+            end_line: Some(90),
+            ..edit(None, "gone")
+        });
+        let action = Action::MultiEdit {
+            path: "a.rs".into(),
+            edits,
+        };
+        let opts = DiffOptions::with_theme(80, Theme::dark_256(), false);
+        let text = render_action(&action, &opts).unwrap().lines.join("\n");
+        for n in 1..=30 {
+            assert!(text.contains(&format!("+ new {n}\n")), "edit {n}: {text}");
+        }
+        assert!(text.contains("edit 2/31 · every match"), "{text}");
+        assert!(text.contains("edit 31/31 · replaces lines 40–90"), "{text}");
     }
 
     #[test]
@@ -816,7 +820,7 @@ mod tests {
             old: "let a = 1;".into(),
             new: "let a = 2;".into(),
             replace_all: None,
-            start_anchor: Some("42:a1".into()),
+            start_anchor: Some("42:a1f3".into()),
             end_anchor: None,
         };
         let rendered = render_action(&edit, &opts).expect("edit diff");
@@ -860,23 +864,24 @@ mod tests {
             rendered.lines[1]
         );
 
-        // Clip inside the changed span: highlight must stop before the trailing `…`.
+        // A line that does not fit wraps, with nothing lost.
         let narrow = DiffOptions::with_theme(28, theme, true);
-        let clipped = render_pair(
-            "prefix_alpha_beta_gamma_delta",
-            "prefix_OMEGA_SIGMA_THETA_ZETA",
-            1,
-            &narrow,
-        );
-        for line in &clipped.lines {
+        let old = "prefix_alpha_beta_gamma_delta";
+        let wrapped = render_pair(old, "prefix_OMEGA_SIGMA_THETA_ZETA", 1, &narrow);
+        assert!(wrapped.lines.len() > 2, "{:?}", wrapped.lines);
+        let mut removed = String::new();
+        for line in &wrapped.lines {
             assert!(Sgr::of(line).is_plain(), "unclosed SGR: {line:?}");
-            let plain = console::strip_ansi_codes(line);
-            assert!(plain.ends_with('…'), "expected clipped line: {plain:?}");
-            // Ensure the ellipsis itself is outside the bold intraline emphasis span.
-            assert!(
-                !line.contains("…\x1b[22;"),
-                "intraline highlight bled into ellipsis: {line:?}"
-            );
+            let plain = console::strip_ansi_codes(line).into_owned();
+            assert!(plain.width() <= 28, "{plain:?}");
+            let body = plain.split_once("│ ").unwrap().1;
+            if body.starts_with("- ") || (body.starts_with("  ") && !removed.is_empty()) {
+                removed.push_str(&body[2..]);
+            }
+            if body.starts_with("+ ") {
+                break;
+            }
         }
+        assert_eq!(removed, old);
     }
 }

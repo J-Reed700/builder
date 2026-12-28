@@ -5,7 +5,7 @@
 //! inside the platform's OS sandbox:
 //! - **Linux (`bwrap`)**: read-only root filesystem, writable workspace root
 //!   and ephemeral `/tmp`, private PID/IPC/UTS namespaces, `--cap-drop ALL`,
-//!   optional `--unshare-net`, hidden credential directories/files, and
+//!   `--unshare-net` unless `allow_network`, hidden credential directories/files, and
 //!   read-only protected workspace paths (`.builder`, `.git/hooks`, `.git/config`,
 //!   `.git/info/attributes`, and submodule equivalents).
 //! - **macOS (`sandbox-exec` / Seatbelt)**: fail-closed SBPL profile allowing
@@ -355,7 +355,8 @@ pub struct SandboxPolicy {
     /// Additional host paths to bind/expose read-write into the sandbox.
     pub extra_rw_binds: Vec<PathBuf>,
     /// Domain allowlist for the local HTTP/HTTPS CONNECT egress proxy when
-    /// `allow_network` is `false`.
+    /// `allow_network` is `false`. Only Seatbelt (macOS) can hold a command to
+    /// the proxy; under `bwrap` a command gets no network at all.
     pub allowed_domains: Vec<String>,
     /// The user's home directory; its [`HIDDEN_HOME_DIRS`] and
     /// [`HIDDEN_HOME_FILES`] are hidden when sandboxed. `None` hides nothing
@@ -779,7 +780,8 @@ async fn wrap_command_async(
             _temp_dir: None,
         });
     }
-    let egress = if policy.uses_egress_proxy() {
+    // Under `bwrap` nothing could reach the proxy (see `bwrap_mount_args`).
+    let egress = if cfg!(target_os = "macos") && policy.uses_egress_proxy() {
         Some(EgressProxy::start(&policy.allowed_domains).await?)
     } else {
         None

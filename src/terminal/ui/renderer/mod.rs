@@ -111,11 +111,24 @@ impl Renderer {
         eprintln!("\n  {}", theme::muted(&safe(line)));
     }
 
-    pub fn finish(&mut self) {
+    /// Leave the terminal to a prompt: nothing redraws until [`Self::resume`]
+    /// or the next event.
+    pub fn suspend(&mut self) {
         self.collapse_thinking();
         self.flush_read_group();
         self.finish_stream();
         self.clear_spinner();
+    }
+
+    /// Show again what was running before [`Self::suspend`].
+    pub fn resume(&mut self) {
+        if self.interactive && !self.running.is_empty() {
+            self.start_running_spinner();
+        }
+    }
+
+    pub fn finish(&mut self) {
+        self.suspend();
         if self.started {
             println!();
         }

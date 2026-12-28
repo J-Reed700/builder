@@ -11,12 +11,23 @@
 //! - `session/load`
 //! - `session/prompt` (streams `session/update` notifications for text chunks,
 //!   thought chunks, tool calls, and todo plans)
-//! - `session/cancel` (cancels an in-flight `session/prompt` turn)
+//! - `session/cancel` (cancels an in-flight `session/prompt` turn, and any that
+//!   is queued for the session)
+//!
+//! A call that needs approval is put to the client with
+//! `session/request_permission`.
 
 use crate::cli::Cli;
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
+use builder::terminal::ui::{
+    self,
+    diff::{DiffOptions, render_action},
+};
 use builder_app::{
-    agent::{Agent, AgentEvent, Approval, ApprovalMode, RunOptions, permissions::PolicyDecision},
+    agent::{
+        Agent, AgentEvent, Approval, ApprovalMode, RunOptions,
+        permissions::{ApprovalChoice, PolicyDecision, ShellGrant, shell_grant},
+    },
     session,
 };
 use builder_config::{Config, Gate, Profile, ProfileOverrides, TypedFlags};
@@ -29,13 +40,17 @@ use builder_core::domain::{
 };
 use builder_provider::{Endpoint, Event, Provider};
 use builder_store::{SessionGuard, Store};
-use builder_tools::{Workspace, WorkspacePolicy};
+use builder_tools::{Action, Workspace, WorkspacePolicy};
 use serde_json::{Value, json};
 use std::{
+    cell::{Cell, RefCell},
     collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
 };
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::{
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+};
 
 const ACP_PROTOCOL_VERSION: u64 = 1;
 const ERR_PARSE: i64 = -32700;
@@ -52,7 +67,8 @@ pub(crate) struct AcpConfig {
     pub(crate) default_workspace: PathBuf,
     pub(crate) profile_name: Option<String>,
     pub(crate) overrides: ProfileOverrides,
-    pub(crate) approval: ApprovalMode,
+    /// The approval mode typed on the command line, if one was.
+    pub(crate) approval: Option<ApprovalMode>,
     pub(crate) max_rounds: Option<usize>,
 }
 
@@ -112,7 +128,7 @@ pub(crate) async fn run(
         default_workspace: cli.workspace.clone(),
         profile_name: cli.profile.clone(),
         overrides,
-        approval: cli.approval_mode(),
+        approval: cli.typed_approval(),
         max_rounds: cli.max_rounds.map(usize::from),
     };
     let stdin = BufReader::new(tokio::io::stdin());
@@ -127,35 +143,201 @@ struct ActiveSession<P> {
     _lock: SessionGuard,
 }
 
-/// Run the ACP JSON-RPC 2.0 loop over arbitrary async reader/writer streams.
-pub(crate) async fn serve<R, W, F>(
-    mut reader: R,
+/// The connection to the client. Its two streams are read and written by tasks of
+/// their own, so a message is never lost when a turn ends or is cancelled midway
+/// through one, and the client can answer while a turn waits for it.
+struct Client {
+    incoming: UnboundedReceiver<String>,
+    /// Lines that arrived while a turn ran, to be handled after it.
+    queued: VecDeque<String>,
+    outgoing: UnboundedSender<Value>,
+    /// Requests sent to the client so far, which number them.
+    requests: u64,
+}
+
+impl Client {
+    async fn next(&mut self) -> Option<String> {
+        match self.queued.pop_front() {
+            Some(line) => Some(line),
+            None => self.incoming.recv().await,
+        }
+    }
+
+    fn send(&self, message: Value) -> Result<()> {
+        self.outgoing
+            .send(message)
+            .ok()
+            .context("The ACP client closed its end")
+    }
+
+    /// Handle a line that arrived during a turn of `session_id`. Whether it
+    /// cancels that turn is returned; what is not about a turn waits.
+    fn during_turn(&mut self, line: String, session_id: &str) -> Result<bool> {
+        let Some((cancelled, request)) = cancel_request(&line) else {
+            self.queued.push_back(line);
+            return Ok(false);
+        };
+        // A prompt still queued for the cancelled session never starts.
+        let mut dropped = Vec::new();
+        self.queued.retain(|queued| match prompt_request(queued) {
+            Some((session, id)) if session == cancelled => {
+                dropped.push(id);
+                false
+            }
+            _ => true,
+        });
+        for id in dropped {
+            self.send(result(id, json!({ "stopReason": "cancelled" })))?;
+        }
+        if let Some(id) = request {
+            self.send(result(id, json!({})))?;
+        }
+        Ok(cancelled == session_id)
+    }
+
+    /// Put `asked` to the client and wait for its answer. Blocks this thread, as
+    /// the terminal's prompt does: the turn cannot go on without the answer. No
+    /// answer, because the client left or cancelled the turn, is a no.
+    fn ask(
+        &mut self,
+        session_id: &str,
+        tool_call: Value,
+        grant: Option<&ShellGrant>,
+        lasting: bool,
+    ) -> Answer {
+        self.requests += 1;
+        let id = json!(format!("builder-{}", self.requests));
+        let option = |id: &str, name: &str, kind: &str| json!({ "optionId": id, "name": name, "kind": kind });
+        let mut options = vec![option("yes", "Allow", "allow_once")];
+        if let Some(grant) = grant {
+            let name = format!("Allow {} for this session", grant.label());
+            options.push(option("prefix", &name, "allow_always"));
+        } else if lasting {
+            options.push(option("always", "Allow for this session", "allow_always"));
+        }
+        options.push(option("no", "Deny", "reject_once"));
+        let sent = self.send(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "session/request_permission",
+            "params": { "sessionId": session_id, "toolCall": tool_call, "options": options },
+        }));
+        if sent.is_err() {
+            return Answer::Cancelled;
+        }
+        loop {
+            let Some(line) = tokio::task::block_in_place(|| self.incoming.blocking_recv()) else {
+                return Answer::Cancelled;
+            };
+            let message: Value = serde_json::from_str(&line).unwrap_or_default();
+            if message.get("method").is_none() && message["id"] == id {
+                let outcome = &message["result"]["outcome"];
+                return match outcome["optionId"].as_str() {
+                    _ if outcome["outcome"] == "cancelled" => Answer::Cancelled,
+                    Some("yes") => Answer::Choice(ApprovalChoice::Yes),
+                    Some("prefix") if grant.is_some() => Answer::Choice(ApprovalChoice::Prefix),
+                    Some("always") if grant.is_none() && lasting => {
+                        Answer::Choice(ApprovalChoice::Always)
+                    }
+                    _ => Answer::Choice(ApprovalChoice::No),
+                };
+            }
+            match self.during_turn(line, session_id) {
+                Ok(false) => {}
+                Ok(true) | Err(_) => return Answer::Cancelled,
+            }
+        }
+    }
+}
+
+/// What the client said to a permission request.
+enum Answer {
+    Choice(ApprovalChoice),
+    /// The turn is to end.
+    Cancelled,
+}
+
+/// Every line `reader` has, in order. Bytes that are not UTF-8 are replaced, so
+/// one bad message does not end the connection.
+async fn read_lines<R: AsyncBufRead + Unpin>(mut reader: R, lines: UnboundedSender<String>) {
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line).await {
+            Ok(0) => return,
+            Ok(_) => {}
+            Err(error) => {
+                eprintln!("Reading from the ACP client failed: {error}");
+                return;
+            }
+        }
+        if lines
+            .send(String::from_utf8_lossy(&line).into_owned())
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+
+async fn write_lines<W: AsyncWrite + Unpin>(
     mut writer: W,
-    cfg: AcpConfig,
-    factory: F,
-) -> Result<()>
+    mut messages: UnboundedReceiver<Value>,
+) -> Result<()> {
+    while let Some(message) = messages.recv().await {
+        write_json_line(&mut writer, &message).await?;
+    }
+    Ok(())
+}
+
+/// Run the ACP JSON-RPC 2.0 loop over arbitrary async reader/writer streams.
+pub(crate) async fn serve<R, W, F>(reader: R, writer: W, cfg: AcpConfig, factory: F) -> Result<()>
 where
-    R: AsyncBufRead + Unpin,
-    W: AsyncWrite + Unpin,
+    R: AsyncBufRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
     F: ProviderFactory,
 {
+    let (lines, incoming) = unbounded_channel();
+    let (outgoing, messages) = unbounded_channel();
+    let reading = tokio::spawn(read_lines(reader, lines));
+    let writing = tokio::spawn(write_lines(writer, messages));
+    let mut client = Client {
+        incoming,
+        queued: VecDeque::new(),
+        outgoing,
+        requests: 0,
+    };
+    let served = serve_client(&mut client, &cfg, &factory).await;
+    reading.abort();
+    drop(client);
+    let written = writing.await.context("Writing to the ACP client failed")?;
+    served.and(written)
+}
+
+async fn serve_client<F: ProviderFactory>(
+    client: &mut Client,
+    cfg: &AcpConfig,
+    factory: &F,
+) -> Result<()> {
     let mut sessions: HashMap<String, ActiveSession<F::Provider>> = HashMap::new();
-    let mut pending_lines: VecDeque<String> = VecDeque::new();
-    let mut eof = false;
+    let handled = handle_messages(client, cfg, factory, &mut sessions).await;
+    for (_, mut active) in sessions {
+        let _ = active.agent.run_session_end_hooks().await;
+        let _ = active.state.save_state(&mut active.store, &active.agent);
+        if let Some(ext) = &active.agent.extensions {
+            ext.shutdown().await;
+        }
+    }
+    handled
+}
 
-    loop {
-        let line = if let Some(queued) = pending_lines.pop_front() {
-            queued
-        } else if eof {
-            break;
-        } else {
-            let mut buf = String::new();
-            match reader.read_line(&mut buf).await? {
-                0 => break,
-                _ => buf,
-            }
-        };
-
+async fn handle_messages<F: ProviderFactory>(
+    client: &mut Client,
+    cfg: &AcpConfig,
+    factory: &F,
+    sessions: &mut HashMap<String, ActiveSession<F::Provider>>,
+) -> Result<()> {
+    while let Some(line) = client.next().await {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -163,122 +345,55 @@ where
         let msg: Value = match serde_json::from_str(trimmed) {
             Ok(v) => v,
             Err(err) => {
-                write_error(
-                    &mut writer,
-                    Value::Null,
-                    ERR_PARSE,
-                    &format!("Parse error: {err}"),
-                )
-                .await?;
+                let message = format!("Parse error: {err}");
+                client.send(error(Value::Null, ERR_PARSE, &message))?;
                 continue;
             }
         };
         let Some(obj) = msg.as_object() else {
-            write_error(
-                &mut writer,
-                Value::Null,
-                ERR_INVALID_REQUEST,
-                "JSON-RPC message must be an object",
-            )
-            .await?;
+            let message = "JSON-RPC message must be an object";
+            client.send(error(Value::Null, ERR_INVALID_REQUEST, message))?;
             continue;
         };
         let id = obj.get("id").cloned();
         let Some(method) = obj.get("method").and_then(Value::as_str) else {
-            if let Some(req_id) = id {
-                write_error(&mut writer, req_id, ERR_INVALID_REQUEST, "Missing method").await?;
+            // An answer to a request of ours that is no longer waited for.
+            let answer = obj.contains_key("result") || obj.contains_key("error");
+            if let Some(id) = id.filter(|_| !answer) {
+                client.send(error(id, ERR_INVALID_REQUEST, "Missing method"))?;
             }
             continue;
         };
         let params = obj.get("params").cloned().unwrap_or(Value::Null);
 
-        match method {
-            "initialize" => {
-                if let Some(req_id) = id {
-                    write_result(&mut writer, req_id, initialize_result()).await?;
-                }
-            }
-            "session/new" => {
-                let res = handle_session_new(&cfg, &factory, &params, &mut sessions).await;
-                if let Some(req_id) = id {
-                    match res {
-                        Ok(result) => write_result(&mut writer, req_id, result).await?,
-                        Err(err) => {
-                            write_error(&mut writer, req_id, ERR_INTERNAL, &format!("{err:#}"))
-                                .await?;
-                        }
-                    }
-                }
-            }
-            "session/load" => {
-                let res =
-                    handle_session_load(&cfg, &factory, &params, &mut sessions, &mut writer).await;
-                if let Some(req_id) = id {
-                    match res {
-                        Ok(result) => write_result(&mut writer, req_id, result).await?,
-                        Err(err) => {
-                            let code = if err.downcast_ref::<InvalidParams>().is_some() {
-                                ERR_INVALID_PARAMS
-                            } else {
-                                ERR_INTERNAL
-                            };
-                            write_error(&mut writer, req_id, code, &format!("{err:#}")).await?;
-                        }
-                    }
-                }
-            }
-            "session/prompt" => {
-                let Some(req_id) = id else {
-                    continue;
-                };
-                match handle_session_prompt(
-                    &factory,
-                    &params,
-                    &mut sessions,
-                    &mut reader,
-                    &mut writer,
-                    &mut pending_lines,
-                    &mut eof,
-                )
-                .await
-                {
-                    Ok(result) => write_result(&mut writer, req_id, result).await?,
-                    Err(err) => {
-                        let code = if err.downcast_ref::<InvalidParams>().is_some() {
-                            ERR_INVALID_PARAMS
-                        } else {
-                            ERR_INTERNAL
-                        };
-                        write_error(&mut writer, req_id, code, &format!("{err:#}")).await?;
-                    }
-                }
-            }
-            "session/cancel" => {
-                // No prompt currently active in this branch; acknowledge if it had an id.
-                if let Some(req_id) = id {
-                    write_result(&mut writer, req_id, json!({})).await?;
-                }
-            }
+        let handled = match method {
+            "initialize" => Ok(initialize_result()),
+            "session/new" => handle_session_new(cfg, factory, &params, sessions).await,
+            "session/load" => handle_session_load(cfg, factory, &params, sessions, client).await,
+            "session/prompt" if id.is_none() => continue,
+            "session/prompt" => handle_session_prompt(factory, &params, sessions, client).await,
+            // No prompt is active here; acknowledge if it had an id.
+            "session/cancel" => Ok(json!({})),
             other => {
-                if let Some(req_id) = id {
-                    write_error(
-                        &mut writer,
-                        req_id,
-                        ERR_METHOD_NOT_FOUND,
-                        &format!("Method not found: {other}"),
-                    )
-                    .await?;
+                if let Some(id) = id {
+                    let message = format!("Method not found: {other}");
+                    client.send(error(id, ERR_METHOD_NOT_FOUND, &message))?;
                 }
+                continue;
             }
-        }
-    }
-
-    for (_, mut active) in sessions {
-        let _ = active.agent.run_session_end_hooks().await;
-        let _ = active.state.save_state(&mut active.store, &active.agent);
-        if let Some(ext) = &active.agent.extensions {
-            ext.shutdown().await;
-        }
+        };
+        let Some(id) = id else { continue };
+        client.send(match handled {
+            Ok(value) => result(id, value),
+            Err(err) => {
+                let code = if err.downcast_ref::<InvalidParams>().is_some() {
+                    ERR_INVALID_PARAMS
+                } else {
+                    ERR_INTERNAL
+                };
+                error(id, code, &format!("{err:#}"))
+            }
+        })?;
     }
     Ok(())
 }
@@ -328,12 +443,12 @@ async fn handle_session_new<F: ProviderFactory>(
     Ok(json!({ "sessionId": session_id }))
 }
 
-async fn handle_session_load<W: AsyncWrite + Unpin, F: ProviderFactory>(
+async fn handle_session_load<F: ProviderFactory>(
     cfg: &AcpConfig,
     factory: &F,
     params: &Value,
     sessions: &mut HashMap<String, ActiveSession<F::Provider>>,
-    writer: &mut W,
+    client: &Client,
 ) -> Result<Value> {
     let session_id = params
         .get("sessionId")
@@ -371,18 +486,13 @@ async fn handle_session_load<W: AsyncWrite + Unpin, F: ProviderFactory>(
                 Role::Assistant => "agent_message_chunk",
                 Role::System | Role::Tool => continue,
             };
-            write_notification(
-                writer,
-                "session/update",
+            client.send(update(
+                &resolved_id,
                 json!({
-                    "sessionId": resolved_id,
-                    "update": {
-                        "sessionUpdate": kind,
-                        "content": { "type": "text", "text": text }
-                    }
+                    "sessionUpdate": kind,
+                    "content": { "type": "text", "text": text }
                 }),
-            )
-            .await?;
+            ))?;
         }
     }
 
@@ -433,7 +543,10 @@ async fn open_active_session<F: ProviderFactory>(
     };
     let lock = store.lock(&session_id)?;
     let approval =
-        builder_app::session::starting_approval(Some(cfg.approval), store.approval(&session_id)?);
+        builder_app::session::starting_approval(cfg.approval, store.approval(&session_id)?);
+    if let Some(notice) = &approval.notice {
+        eprintln!("  {}", ui::safe(notice));
+    }
     store.save_approval(&session_id, &approval.approval)?;
     builder_app::session::save_record(
         &mut store,
@@ -485,20 +598,12 @@ async fn open_active_session<F: ProviderFactory>(
     ))
 }
 
-async fn handle_session_prompt<R, W, F>(
+async fn handle_session_prompt<F: ProviderFactory>(
     factory: &F,
     params: &Value,
     sessions: &mut HashMap<String, ActiveSession<F::Provider>>,
-    reader: &mut R,
-    writer: &mut W,
-    pending_lines: &mut VecDeque<String>,
-    eof: &mut bool,
-) -> Result<Value>
-where
-    R: AsyncBufRead + Unpin,
-    W: AsyncWrite + Unpin,
-    F: ProviderFactory,
-{
+    client: &mut Client,
+) -> Result<Value> {
     let session_id = params
         .get("sessionId")
         .and_then(Value::as_str)
@@ -518,35 +623,59 @@ where
     active.state.person_sent(&submitted);
     submitted?;
 
-    let (notif_tx, mut notif_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
     let approval_mode = active.agent.approval;
     let switches_before = active.state.router.profile_switches();
 
-    let mut cancelled = false;
     let mut tool_seq: u64 = 0;
-    let mut active_tools: VecDeque<(String, String)> = VecDeque::new();
-    let permissions = std::cell::RefCell::new(&mut active.state.permissions);
+    let active_tools = RefCell::new(VecDeque::new());
+    let permissions = RefCell::new(&mut active.state.permissions);
+    let outgoing = client.outgoing.clone();
+    // The turn asks the client from inside itself, between the polls that listen
+    // to the client beside it.
+    let client = RefCell::new(client);
+    let cancelled = Cell::new(false);
 
     let run_result = {
-        let sid_for_emit = session_id.clone();
-        let tx_for_emit = notif_tx.clone();
         let mut emit = |event: AgentEvent| {
             permissions.borrow_mut().end_grants_on(&event);
-            if let Some(update) =
-                agent_event_to_acp_update(&event, &mut tool_seq, &mut active_tools)
-            {
-                let _ = tx_for_emit.send(json!({
-                    "sessionId": sid_for_emit,
-                    "update": update,
-                }));
+            let shown =
+                agent_event_to_acp_update(&event, &mut tool_seq, &mut active_tools.borrow_mut());
+            if let Some(shown) = shown {
+                // A client that left is noticed where the turn's result is sent.
+                let _ = outgoing.send(update(&session_id, shown));
             }
         };
         let mut approve = |approval: &Approval<'_>| {
-            approval.ask_reason.is_none()
-                && permissions
-                    .borrow()
-                    .evaluate(approval_mode, approval.action)
-                    == PolicyDecision::Allow
+            // One cancel answers every other call of the round.
+            if cancelled.get() {
+                return false;
+            }
+            let mut permissions = permissions.borrow_mut();
+            if approval.ask_reason.is_none() {
+                match permissions.evaluate(approval_mode, approval.action) {
+                    PolicyDecision::Allow => return true,
+                    PolicyDecision::Deny => return false,
+                    PolicyDecision::Prompt => {}
+                }
+            }
+            let command = match approval.action {
+                Action::Shell { command, .. } | Action::ShellBg { command } => Some(command),
+                _ => None,
+            };
+            let grant = command.and_then(|command| shell_grant(command));
+            let call = permission_tool_call(approval, &active_tools.borrow());
+            let answer =
+                client
+                    .borrow_mut()
+                    .ask(&session_id, call, grant.as_ref(), command.is_none());
+            let choice = match answer {
+                Answer::Choice(choice) => choice,
+                Answer::Cancelled => {
+                    cancelled.set(true);
+                    ApprovalChoice::No
+                }
+            };
+            permissions.ask_with(approval.action, |_, _| choice)
         };
         let task = active.agent.run_with_options(
             &mut active.store,
@@ -559,36 +688,29 @@ where
         );
         tokio::pin!(task);
 
-        let mut line_buf = String::new();
+        let mut left = false;
         loop {
+            // Borrowed for one poll at a time, because the turn borrows it too.
+            let incoming = std::future::poll_fn(|cx| client.borrow_mut().incoming.poll_recv(cx));
             tokio::select! {
                 biased;
-                Some(notif) = notif_rx.recv() => {
-                    write_notification(writer, "session/update", notif).await?;
-                }
-                res = &mut task => {
-                    // Drain any remaining queued notifications before returning.
-                    while let Ok(notif) = notif_rx.try_recv() {
-                        write_notification(writer, "session/update", notif).await?;
+                res = &mut task => break res,
+                line = incoming, if !left => match line {
+                    Some(line) => {
+                        if client.borrow_mut().during_turn(line, &session_id)? {
+                            cancelled.set(true);
+                        }
                     }
-                    break res;
+                    // What it asked for is still finished and saved.
+                    None => left = true,
                 }
-                read_res = reader.read_line(&mut line_buf), if !*eof => {
-                    let n = read_res?;
-                    if n == 0 {
-                        *eof = true;
-                        continue;
-                    }
-                    let incoming = std::mem::take(&mut line_buf);
-                    if is_cancel_for_session(&incoming, &session_id) {
-                        cancelled = true;
-                        break Ok(());
-                    }
-                    pending_lines.push_back(incoming);
-                }
+            }
+            if cancelled.get() {
+                break Ok(());
             }
         }
     };
+    let cancelled = cancelled.get();
 
     if cancelled {
         let _ = active.store.interrupt_turn(&session_id, None);
@@ -619,16 +741,59 @@ where
     }
 }
 
-fn is_cancel_for_session(raw_line: &str, session_id: &str) -> bool {
-    let Ok(val) = serde_json::from_str::<Value>(raw_line.trim()) else {
-        return false;
+/// The session a `session/cancel` line names, and its id when it is a request.
+fn cancel_request(line: &str) -> Option<(String, Option<Value>)> {
+    let message: Value = serde_json::from_str(line).ok()?;
+    (message["method"] == "session/cancel").then_some(())?;
+    let session = message["params"]["sessionId"].as_str()?.to_owned();
+    Some((session, message.get("id").cloned()))
+}
+
+/// The session a `session/prompt` line names, and its id.
+fn prompt_request(line: &str) -> Option<(String, Value)> {
+    let message: Value = serde_json::from_str(line).ok()?;
+    (message["method"] == "session/prompt").then_some(())?;
+    let session = message["params"]["sessionId"].as_str()?.to_owned();
+    Some((session, message.get("id")?.clone()))
+}
+
+/// The call the client is asked about: all of what it would do, and why it is
+/// asked when a rule or a hook says so.
+fn permission_tool_call(
+    approval: &Approval<'_>,
+    active_tools: &VecDeque<(String, String)>,
+) -> Value {
+    let action = approval.action;
+    let name = action.tool_name();
+    let arguments = serde_json::to_value(action)
+        .ok()
+        .and_then(|value| value.get("arguments").cloned())
+        .unwrap_or_default();
+    let options = DiffOptions::with_theme(120, ui::theme::Theme::dark_256(), false);
+    let body = match action {
+        Action::Shell { command, .. } | Action::ShellBg { command } => ui::reveal(command),
+        _ => match render_action(action, &options) {
+            Some(diff) => diff.lines.join("\n"),
+            None => serde_json::to_string_pretty(&arguments).unwrap_or_default(),
+        },
     };
-    val.get("method").and_then(Value::as_str) == Some("session/cancel")
-        && val
-            .get("params")
-            .and_then(|p| p.get("sessionId"))
-            .and_then(Value::as_str)
-            == Some(session_id)
+    let mut text = format!("```\n{body}\n```");
+    if let Some(reason) = approval.ask_reason {
+        text = format!("Asking because {}.\n\n{text}", ui::reveal(reason));
+    }
+    let started = active_tools.iter().rev().find(|(tool, _)| tool == name);
+    let title = match action.target_path() {
+        Some(path) => format!("{name}: {}", ui::reveal(path)),
+        None => name.to_owned(),
+    };
+    json!({
+        "toolCallId": started.map_or(name, |(_, id)| id),
+        "title": title,
+        "kind": tool_kind(name),
+        "status": "pending",
+        "rawInput": arguments,
+        "content": [{ "type": "content", "content": { "type": "text", "text": text } }],
+    })
 }
 
 fn extract_prompt_text(params: &Value) -> Result<String> {
@@ -663,6 +828,12 @@ fn extract_prompt_text(params: &Value) -> Result<String> {
                     if let Some(text) = res.get("text").and_then(Value::as_str) {
                         parts.push(format!("[Resource: {uri}]\n{text}"));
                     }
+                }
+            }
+            Some("resource_link") => {
+                if let Some(uri) = block.get("uri").and_then(Value::as_str) {
+                    let name = block.get("name").and_then(Value::as_str).unwrap_or(uri);
+                    parts.push(format!("[Linked resource: {name}] {uri}"));
                 }
             }
             _ => {}
@@ -785,56 +956,20 @@ async fn write_json_line<W: AsyncWrite + Unpin>(writer: &mut W, value: &Value) -
     Ok(())
 }
 
-async fn write_result<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    id: Value,
-    result: Value,
-) -> Result<()> {
-    write_json_line(
-        writer,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": result,
-        }),
-    )
-    .await
+fn result(id: Value, result: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "result": result })
 }
 
-async fn write_error<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    id: Value,
-    code: i64,
-    message: &str,
-) -> Result<()> {
-    write_json_line(
-        writer,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": {
-                "code": code,
-                "message": message,
-            }
-        }),
-    )
-    .await
+fn error(id: Value, code: i64, message: &str) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
-async fn write_notification<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    method: &str,
-    params: Value,
-) -> Result<()> {
-    write_json_line(
-        writer,
-        &json!({
-            "jsonrpc": "2.0",
-            "method": method,
-            "params": params,
-        }),
-    )
-    .await
+fn update(session_id: &str, update: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": { "sessionId": session_id, "update": update },
+    })
 }
 
 #[cfg(test)]
@@ -945,7 +1080,7 @@ mod tests {
             default_workspace: ws.to_path_buf(),
             profile_name: Some("local".into()),
             overrides: ProfileOverrides::default(),
-            approval: ApprovalMode::Trust,
+            approval: Some(ApprovalMode::Trust),
             max_rounds: Some(4),
         }
     }
@@ -1177,5 +1312,238 @@ mod tests {
         };
         let (server_res, ()) = tokio::join!(server_fut, client_fut);
         server_res.unwrap();
+    }
+
+    /// A client connected to a server of its own.
+    struct TestClient {
+        write: tokio::io::DuplexStream,
+        read: BufReader<tokio::io::DuplexStream>,
+        server: tokio::task::JoinHandle<Result<()>>,
+    }
+
+    impl TestClient {
+        fn connect(cfg: AcpConfig, step: ScriptedStep) -> Self {
+            let (write, server_read) = duplex(64 * 1024);
+            let (server_write, read) = duplex(64 * 1024);
+            let (done, finished) = tokio::sync::oneshot::channel();
+            // On a thread of its own, as `builder acp` runs it: a turn that waits
+            // for an answer blocks its thread, and is not `Send`.
+            let handle = tokio::runtime::Handle::current();
+            std::thread::spawn(move || {
+                let served = handle.block_on(serve(
+                    BufReader::new(server_read),
+                    server_write,
+                    cfg,
+                    ScriptedFactory { step },
+                ));
+                let _ = done.send(served);
+            });
+            Self {
+                write,
+                read: BufReader::new(read),
+                server: tokio::spawn(async { finished.await.context("the server panicked")? }),
+            }
+        }
+
+        async fn send(&mut self, message: Value) {
+            write_json_line(&mut self.write, &message).await.unwrap();
+        }
+
+        async fn receive(&mut self) -> Value {
+            let next = read_json_msg(&mut self.read);
+            tokio::time::timeout(std::time::Duration::from_secs(20), next)
+                .await
+                .expect("the server said nothing")
+        }
+
+        /// The next message that is not a `session/update`.
+        async fn reply(&mut self) -> Value {
+            loop {
+                let message = self.receive().await;
+                if message["method"] != "session/update" {
+                    return message;
+                }
+            }
+        }
+
+        async fn new_session(&mut self) -> String {
+            self.send(json!({"jsonrpc":"2.0","id":"new","method":"session/new","params":{}}))
+                .await;
+            let created = self.reply().await;
+            created["result"]["sessionId"].as_str().unwrap().to_owned()
+        }
+
+        async fn prompt(&mut self, id: i64, session: &str) {
+            self.send(json!({
+                "jsonrpc":"2.0", "id": id, "method":"session/prompt",
+                "params":{"sessionId": session, "prompt":[{"type":"text","text":"go"}]}
+            }))
+            .await;
+        }
+
+        async fn close(self) {
+            drop(self.write);
+            self.server.await.unwrap().unwrap();
+        }
+    }
+
+    fn writes_file() -> ScriptedStep {
+        ScriptedStep::ToolThenAnswer {
+            tool_name: "write_file".into(),
+            tool_args: r#"{"path":"made.txt","content":"by the agent\n"}"#.into(),
+            answer: "done".into(),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_change_is_put_to_the_client_and_its_answer_holds() {
+        for (outcome, allowed, stop) in [
+            (
+                json!({"outcome":"selected","optionId":"yes"}),
+                true,
+                "end_turn",
+            ),
+            (
+                json!({"outcome":"selected","optionId":"no"}),
+                false,
+                "end_turn",
+            ),
+            (json!({"outcome":"cancelled"}), false, "cancelled"),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let ws = tempfile::tempdir().unwrap();
+            let mut cfg = test_acp_config(home.path(), ws.path());
+            cfg.approval = None;
+            let mut client = TestClient::connect(cfg, writes_file());
+            let session = client.new_session().await;
+            client.prompt(1, &session).await;
+
+            let asked = client.reply().await;
+            assert_eq!(asked["method"], "session/request_permission", "{asked}");
+            assert_eq!(asked["params"]["sessionId"], session);
+            assert!(
+                asked["params"]["toolCall"]
+                    .to_string()
+                    .contains("by the agent"),
+                "the client shows what is written: {asked}"
+            );
+            assert!(!ws.path().join("made.txt").exists());
+            // An answer to something else is not an answer to this.
+            client
+                .send(json!({"jsonrpc":"2.0","id":"other","result":{"outcome":{"outcome":"selected","optionId":"yes"}}}))
+                .await;
+            client
+                .send(json!({"jsonrpc":"2.0","id":asked["id"],"result":{"outcome":outcome}}))
+                .await;
+
+            let ended = client.reply().await;
+            assert_eq!(ended["id"], 1, "{ended}");
+            assert_eq!(ended["result"]["stopReason"], stop, "{ended}");
+            assert_eq!(ws.path().join("made.txt").exists(), allowed);
+            client.close().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancel_ends_the_running_prompt_and_the_one_waiting_behind_it() {
+        let home = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let slow = ScriptedStep::SlowAnswer {
+            delay_ms: 60_000,
+            answer: "never".into(),
+        };
+        let mut client = TestClient::connect(test_acp_config(home.path(), ws.path()), slow);
+        let session = client.new_session().await;
+        client.prompt(1, &session).await;
+        assert_eq!(client.receive().await["method"], "session/update");
+        client.prompt(2, &session).await;
+        client
+            .send(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session}}))
+            .await;
+        let mut ended = [client.reply().await, client.reply().await];
+        ended.sort_by_key(|reply| reply["id"].as_i64());
+        for (reply, id) in ended.iter().zip([1, 2]) {
+            assert_eq!(reply["id"], id);
+            assert_eq!(reply["result"]["stopReason"], "cancelled", "{reply}");
+        }
+        client.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_message_is_lost_across_the_end_of_a_turn_or_to_bad_bytes() {
+        let home = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let quick = ScriptedStep::SlowAnswer {
+            delay_ms: 300,
+            answer: "ok".into(),
+        };
+        let mut client = TestClient::connect(test_acp_config(home.path(), ws.path()), quick);
+        let session = client.new_session().await;
+        client.prompt(1, &session).await;
+        // Half a message while the turn runs, the rest after it ended.
+        let next = json!({"jsonrpc":"2.0","id":2,"method":"initialize","params":{}}).to_string();
+        let (start, rest) = next.split_at(20);
+        client.write.write_all(start.as_bytes()).await.unwrap();
+        assert_eq!(client.reply().await["id"], 1);
+        client.write.write_all(rest.as_bytes()).await.unwrap();
+        client.write.write_all(b"\n").await.unwrap();
+        assert_eq!(client.reply().await["id"], 2);
+
+        client.write.write_all(b"\xff\xfe\n").await.unwrap();
+        assert_eq!(client.reply().await["error"]["code"], ERR_PARSE);
+        client
+            .send(json!({"jsonrpc":"2.0","id":3,"method":"initialize","params":{}}))
+            .await;
+        assert_eq!(client.reply().await["id"], 3);
+        client.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn loading_a_read_only_session_keeps_it_read_only() {
+        let home = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let session = {
+            let mut store = Store::open(home.path()).unwrap();
+            let id = store.create("locked", "local", ws.path(), "sys").unwrap();
+            store.append(&id, &Message::text(Role::User, "hi")).unwrap();
+            store
+                .append(&id, &Message::text(Role::Assistant, "hello"))
+                .unwrap();
+            store
+                .save_approval(
+                    &id,
+                    &builder_core::domain::session::SessionApproval {
+                        mode: ApprovalMode::ReadOnly,
+                        locked: true,
+                    },
+                )
+                .unwrap();
+            id
+        };
+        let mut cfg = test_acp_config(home.path(), ws.path());
+        cfg.approval = None;
+        let mut client = TestClient::connect(cfg, writes_file());
+        client
+            .send(json!({"jsonrpc":"2.0","id":1,"method":"session/load","params":{"sessionId":session}}))
+            .await;
+        assert_eq!(client.reply().await["id"], 1);
+        client.prompt(2, &session).await;
+        let ended = client.reply().await;
+        assert_eq!(ended["id"], 2, "nothing is asked for: {ended}");
+        assert!(!ws.path().join("made.txt").exists());
+        client.close().await;
+    }
+
+    #[test]
+    fn a_linked_file_is_named_in_the_prompt() {
+        let text = extract_prompt_text(&json!({"prompt":[
+            {"type":"text","text":"look at"},
+            {"type":"resource_link","name":"a.rs","uri":"file:///work/a.rs"}
+        ]}))
+        .unwrap();
+        assert!(
+            text.contains("look at") && text.contains("/work/a.rs"),
+            "{text}"
+        );
     }
 }

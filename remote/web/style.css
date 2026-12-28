@@ -340,6 +340,8 @@ input[type=checkbox] { accent-color: var(--accent); width: 14px; height: 14px; f
 }
 .message:hover .message-actions, .message:focus-within .message-actions { opacity: 1; }
 .msg-action { font-size: 11px; font-weight: 500; padding: 2px 7px; border-radius: 6px; text-transform: none; letter-spacing: 0; color: var(--muted); }
+/* A touch screen never hovers, so there they are always shown. */
+@media (hover: none) { .session-actions, .message-actions { opacity: 1; } }
 pre { font-family: var(--mono); font-size: 12.5px; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.65; margin: 0; }
 
 .message.user {

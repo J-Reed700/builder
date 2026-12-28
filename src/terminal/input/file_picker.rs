@@ -15,6 +15,8 @@ use std::{
 
 /// Upper bound on indexed files so huge repositories stay responsive.
 const MAX_INDEXED_FILES: usize = 20_000;
+/// What starts each file [`FileIndex`] adds to a prompt, after what was typed.
+pub const ATTACHED_FILE: &str = "\n\n<attached_file path=";
 /// Refresh the cached walk after this interval when opening `@` completion.
 const INDEX_TTL: Duration = Duration::from_secs(10);
 /// Per-file byte cap when expanding inline `@file` chips on submit.
@@ -233,7 +235,7 @@ pub fn expand_attached_files(root: &Path, paths: &[String]) -> ExpandedFiles {
         total_bytes += text.len();
         out.attached.push(rel.clone());
         out.appendix
-            .push_str(&format!("\n\n<attached_file path=\"{rel}\">\n{text}"));
+            .push_str(&format!("{ATTACHED_FILE}\"{rel}\">\n{text}"));
         if !text.ends_with('\n') {
             out.appendix.push('\n');
         }

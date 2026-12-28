@@ -1,5 +1,6 @@
 //! Interactive terminal handler for the structured `ask_user` tool.
 
+use super::permissions::{Line, read_answer};
 use anyhow::{Result, bail};
 use builder::terminal::ui;
 use builder_app::agent::UserQuestionHandler;
@@ -8,23 +9,72 @@ use console::style;
 use std::io::{self, BufRead, IsTerminal, Write};
 
 /// Terminal implementation of [`UserQuestionHandler`] for interactive REPL sessions.
-pub(crate) struct TerminalQuestionHandler;
+pub(crate) struct TerminalQuestionHandler {
+    pub plain: bool,
+}
+
+/// The user pressed Ctrl+C at a question: the turn stops.
+#[derive(Debug)]
+pub(crate) struct QuestionInterrupted;
+
+impl std::fmt::Display for QuestionInterrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The user interrupted the question")
+    }
+}
+
+impl std::error::Error for QuestionInterrupted {}
 
 impl UserQuestionHandler for TerminalQuestionHandler {
     fn ask_user(&self, questions: &[UserQuestion]) -> Result<Vec<UserQuestionAnswer>> {
         if !io::stdin().is_terminal() {
             bail!("ask_user requires an interactive terminal; stdin is not a TTY");
         }
-        let stdin = io::stdin();
-        let mut input = stdin.lock();
         let mut output = io::stderr();
-        prompt_questions(questions, &mut input, &mut output)
+        if self.plain {
+            prompt_questions(questions, &mut Cooked(io::stdin().lock()), &mut output)
+        } else {
+            prompt_questions(questions, &mut Edited, &mut output)
+        }
+    }
+}
+
+/// Where answers come from.
+trait Answers {
+    fn line(&mut self, prompt: &str, output: &mut dyn Write) -> Result<String>;
+}
+
+/// Whole lines, as the terminal hands them over.
+struct Cooked<R>(R);
+
+impl<R: BufRead> Answers for Cooked<R> {
+    fn line(&mut self, prompt: &str, output: &mut dyn Write) -> Result<String> {
+        write!(output, "  {prompt} ")?;
+        output.flush()?;
+        let mut line = String::new();
+        if self.0.read_line(&mut line)? == 0 {
+            bail!("Input closed before answering clarification question");
+        }
+        Ok(line)
+    }
+}
+
+/// Lines typed at a prompt that Esc closes and Ctrl+C interrupts.
+struct Edited;
+
+impl Answers for Edited {
+    fn line(&mut self, prompt: &str, _output: &mut dyn Write) -> Result<String> {
+        match read_answer(prompt, false) {
+            Line::Text(line) => Ok(line),
+            Line::Cancelled => bail!("The user closed the question without answering it"),
+            Line::Interrupted => Err(QuestionInterrupted.into()),
+        }
     }
 }
 
 fn prompt_questions(
     questions: &[UserQuestion],
-    input: &mut dyn BufRead,
+    input: &mut dyn Answers,
     output: &mut dyn Write,
 ) -> Result<Vec<UserQuestionAnswer>> {
     // Clear any in-progress spinner line before rendering the prompt block.
@@ -49,7 +99,7 @@ fn prompt_one(
     index: usize,
     total: usize,
     q: &UserQuestion,
-    input: &mut dyn BufRead,
+    input: &mut dyn Answers,
     output: &mut dyn Write,
 ) -> Result<UserQuestionAnswer> {
     let prefix = if total > 1 {
@@ -72,35 +122,23 @@ fn prompt_one(
 
     let hint = match (q.multi_select, q.allow_other) {
         (true, true) => format!(
-            "Choose one or more (e.g. 1,2), or 'o' for custom [1-{}]: ",
+            "Choose one or more (e.g. 1,2), or 'o' for custom [1-{}]:",
             q.options.len()
         ),
-        (true, false) => format!("Choose one or more (e.g. 1,2) [1-{}]: ", q.options.len()),
-        (false, true) => format!("Choose 1-{} or 'o' for custom answer: ", q.options.len()),
-        (false, false) => format!("Choose 1-{}: ", q.options.len()),
+        (true, false) => format!("Choose one or more (e.g. 1,2) [1-{}]:", q.options.len()),
+        (false, true) => format!("Choose 1-{} or 'o' for custom answer:", q.options.len()),
+        (false, false) => format!("Choose 1-{}:", q.options.len()),
     };
 
     for _attempt in 0..5 {
-        write!(output, "  {hint}")?;
-        output.flush()?;
-        let mut line = String::new();
-        let read = input.read_line(&mut line)?;
-        if read == 0 {
-            bail!("Input closed before answering clarification question");
-        }
+        let line = input.line(&hint, output)?;
         match parse_selection(line.trim(), q) {
             Ok(Selection::Chosen {
                 selected,
                 needs_other,
             }) => {
                 let other = if needs_other {
-                    write!(output, "  Enter custom answer: ")?;
-                    output.flush()?;
-                    let mut custom = String::new();
-                    let n = input.read_line(&mut custom)?;
-                    if n == 0 {
-                        bail!("Input closed before entering custom answer");
-                    }
+                    let custom = input.line("Enter custom answer:", output)?;
                     let trimmed = custom.trim().to_owned();
                     if trimmed.is_empty() && selected.is_empty() {
                         writeln!(output, "  Please enter a non-empty answer.")?;
@@ -221,7 +259,7 @@ mod tests {
             sample_question(true, true),
             sample_question(false, false),
         ];
-        let mut input = io::Cursor::new("2\n1,3,o\nRedis\n9\n1\n");
+        let mut input = Cooked(io::Cursor::new("2\n1,3,o\nRedis\n9\n1\n"));
         let mut out = Vec::new();
         let answers = prompt_questions(&questions, &mut input, &mut out).unwrap();
 
@@ -242,7 +280,7 @@ mod tests {
     #[test]
     fn inline_custom_answer_works_when_allow_other_is_true() {
         let questions = vec![sample_question(false, true)];
-        let mut input = io::Cursor::new("Use in-memory HashMap\n");
+        let mut input = Cooked(io::Cursor::new("Use in-memory HashMap\n"));
         let mut out = Vec::new();
         let answers = prompt_questions(&questions, &mut input, &mut out).unwrap();
         assert!(answers[0].selected.is_empty());
@@ -252,7 +290,7 @@ mod tests {
     #[test]
     fn eof_fails_cleanly_without_panicking() {
         let questions = vec![sample_question(false, true)];
-        let mut input = io::Cursor::new("");
+        let mut input = Cooked(io::Cursor::new(""));
         let mut out = Vec::new();
         let err = prompt_questions(&questions, &mut input, &mut out).unwrap_err();
         assert!(err.to_string().contains("Input closed"), "{err:#}");

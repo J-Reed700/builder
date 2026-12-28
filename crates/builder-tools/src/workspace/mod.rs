@@ -34,6 +34,7 @@ pub use backups::{
 };
 pub use bg_shell::{BgJobInfo, BgJobStatus, BgShellManager};
 pub use patch::{FileEdit, MAX_PATCH_EDITS};
+pub(crate) use paths::canonicalize_existing_prefix;
 pub use policy::is_sensitive_path;
 pub(crate) use read::{NO_FILES, NO_MATCHES};
 #[cfg(unix)]
@@ -89,6 +90,16 @@ pub struct PreToolEffect {
     pub updated_action: Option<Action>,
     /// Additional redacted context injected by `PreToolUse` hook(s).
     pub additional_context: Option<String>,
+    /// Why a hook wants the user asked before the action runs.
+    pub ask: Option<String>,
+}
+
+/// Refuse what a hook wants the user asked about, where nobody can be asked.
+fn refuse_unasked(effect: &PreToolEffect) -> Result<()> {
+    match &effect.ask {
+        Some(why) => bail!("Needs the user's approval, and nobody can be asked here: {why}"),
+        None => Ok(()),
+    }
 }
 
 fn rebuild_action_with_args(original: &Action, new_args: serde_json::Value) -> Result<Action> {
@@ -511,16 +522,26 @@ impl Workspace {
     /// a typed [`Action`] for the same tool (so a hook cannot switch tools or
     /// smuggle unknown fields), and `[permissions]` rules are re-checked on the
     /// rewritten action so a hook can never bypass a deny rule.
+    ///
+    /// The caller must put [`PreToolEffect::ask`] to the user, or refuse.
     pub async fn gate_with_effect(&self, action: &Action) -> Result<PreToolEffect> {
         if self.hooks.is_empty() {
             return Ok(PreToolEffect::default());
         }
         let ctx = self.hook_context(action);
-        match self.hooks.run_pre_tool_use(&self.root, &ctx).await {
+        let path_of = |arguments: &serde_json::Value| {
+            let rebuilt = rebuild_action_with_args(action, arguments.clone()).ok()?;
+            rebuilt.target_path().map(|path| self.hook_path(path))
+        };
+        let decision = self
+            .hooks
+            .run_pre_tool_use_rewriting(&self.root, &ctx, &path_of);
+        match decision.await {
             PreToolDecision::Allow => Ok(PreToolEffect::default()),
             PreToolDecision::AllowWith {
                 updated_input,
                 additional_context,
+                ask,
             } => {
                 let updated_action = match updated_input {
                     Some(new_args) => {
@@ -541,6 +562,7 @@ impl Workspace {
                 Ok(PreToolEffect {
                     updated_action,
                     additional_context,
+                    ask,
                 })
             }
             PreToolDecision::Block { hook, reason } => {
@@ -557,8 +579,7 @@ impl Workspace {
     /// the user about an ask after the hooks: a shell command meets them where
     /// it runs ([`Self::execute_recorded`]).
     pub async fn gate(&self, action: &Action) -> Result<()> {
-        let _ = self.gate_with_effect(action).await?;
-        Ok(())
+        refuse_unasked(&self.gate_with_effect(action).await?)
     }
 
     /// Run hooks registered for a non-tool lifecycle event (`SessionStart`,
@@ -585,6 +606,7 @@ impl Workspace {
     pub async fn execute(&self, action: &Action) -> Result<String> {
         self.enforce(action, None)?;
         let effect = self.gate_with_effect(action).await?;
+        refuse_unasked(&effect)?;
         let effective = effect.updated_action.as_ref().unwrap_or(action);
         if effect.updated_action.is_some() {
             self.enforce(effective, None)?;

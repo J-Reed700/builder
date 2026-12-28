@@ -324,6 +324,37 @@ pub const SUBAGENT_TOOL: &str = "subagent";
 pub const REVIEW_TOOL: &str = "review_report";
 pub const PHASE_HANDOFF_TOOL: &str = "phase_handoff";
 pub const ASK_USER_TOOL: &str = "ask_user";
+
+/// Every built-in tool, whether or not a session offers it. An MCP server's
+/// tools are named `mcp__<server>__<tool>`.
+pub const TOOL_NAMES: [&str; 26] = [
+    "research",
+    "list_files",
+    "read_file",
+    "search",
+    "code_search",
+    "write_file",
+    "edit_file",
+    "multi_edit",
+    "apply_patch",
+    "memory_search",
+    "memory_get",
+    "memory_upsert",
+    "memory_forget",
+    builder_core::domain::todo::TOOL,
+    SUBAGENT_TOOL,
+    "shell",
+    "shell_bg",
+    "shell_logs",
+    "shell_stop",
+    "read_skill",
+    REVIEW_TOOL,
+    PHASE_HANDOFF_TOOL,
+    "web_fetch",
+    "web_search",
+    ASK_USER_TOOL,
+    "lsp",
+];
 pub const MAX_USER_QUESTIONS: usize = 4;
 pub const MAX_USER_QUESTION_OPTIONS: usize = 10;
 const MAX_USER_QUESTION_CHARS: usize = 500;
@@ -566,9 +597,7 @@ impl Action {
                     | Self::MemorySearch { .. }
                     | Self::MemoryGet { .. }
                     | Self::ShellLogs { .. }
-                    | Self::WebFetch { .. }
                     | Self::WebSearch { .. }
-                    | Self::Lsp { .. }
             )
             || matches!(
                 self,
@@ -602,6 +631,13 @@ impl Action {
                 | Self::MultiEdit { .. }
                 | Self::ApplyPatch { .. }
         )
+    }
+
+    /// Whether this action only looks something up, though it needs approval for
+    /// how it does so: `web_fetch` tells a server what is asked of it, and `lsp`
+    /// starts a language server. Plan mode lets both through to be approved.
+    pub fn is_lookup(&self) -> bool {
+        matches!(self, Self::WebFetch { .. } | Self::Lsp { .. })
     }
 
     /// Whether this action is a `subagent` call requesting git worktree isolation.
@@ -647,6 +683,12 @@ impl Action {
             | Self::ShellBg { .. }
             | Self::ShellStop { .. }
             | Self::McpTool { .. } => Risk::Execute,
+            // The model picks the address, so a fetch can send what it has
+            // read to any server.
+            Self::WebFetch { .. } => Risk::Execute,
+            // Starts a language server, which may run the project's own code
+            // (build scripts, plugins).
+            Self::Lsp { .. } => Risk::Execute,
             Self::ReadSkill { .. } => Risk::Read,
             _ => Risk::Read,
         }

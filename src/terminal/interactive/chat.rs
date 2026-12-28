@@ -8,7 +8,7 @@ use super::{
     driver::drive_foreground,
     handle_memory_command, handle_settings_command,
     overrides::{handle_effort_command, handle_model_command, handle_set_command},
-    permissions::prompt_subagent_approval,
+    permissions::{Refusal, prompt_subagent_approval},
     prepare_images, print_help_request, report, restored_answer, review,
     routing::handle_routing_command,
     session_commands::{
@@ -141,7 +141,9 @@ impl<'a> Chat<'a> {
             || std::env::var("TERM").is_ok_and(|term| term == "dumb")
             || !io::stdout().is_terminal();
         if io::stdin().is_terminal() {
-            agent.set_question_handler(Some(Arc::new(super::ask_user::TerminalQuestionHandler)));
+            agent.set_question_handler(Some(Arc::new(super::ask_user::TerminalQuestionHandler {
+                plain,
+            })));
         }
         Ok(Self {
             agent,
@@ -562,7 +564,7 @@ impl<'a> Chat<'a> {
             return false;
         };
         if !request.is_cancelled() {
-            let allowed = prompt_subagent_approval(&request, self.plain);
+            let allowed = prompt_subagent_approval(&request, self.plain, &mut Refusal::default());
             let _ = request.respond(allowed);
         }
         true

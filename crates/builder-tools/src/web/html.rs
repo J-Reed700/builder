@@ -14,6 +14,13 @@ pub struct ExtractedHtml {
     pub markdown: String,
 }
 
+/// Deepest nesting of dropped elements that is tracked. A page is untrusted, and
+/// closing a tag searches the stack.
+const MAX_IGNORED_DEPTH: usize = 256;
+
+/// The longest character reference that is decoded, without `&` and `;`.
+const MAX_ENTITY_BYTES: usize = 12;
+
 /// Convert raw HTML into clean, readable Markdown, resolving relative link
 /// `href` values against `base_url` when supplied.
 pub fn html_to_markdown(html: &str, base_url: Option<&Url>) -> ExtractedHtml {
@@ -32,9 +39,11 @@ pub fn decode_entities(input: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'&'
-            && let Some(semi_rel) = input[i + 1..].find(';')
+            && let Some(semi_rel) = bytes[i + 1..]
+                .iter()
+                .take(MAX_ENTITY_BYTES + 1)
+                .position(|b| *b == b';')
             && semi_rel > 0
-            && semi_rel <= 12
         {
             let entity = &input[i + 1..i + 1 + semi_rel];
             if let Some(decoded) = decode_entity(entity) {
@@ -197,6 +206,7 @@ impl<'a> Converter<'a> {
 
     fn parse(&mut self, html: &str) {
         let bytes = html.as_bytes();
+        let mut ends = tag_ends(bytes);
         let mut i = 0;
         while i < bytes.len() {
             if bytes[i] == b'<' {
@@ -207,9 +217,12 @@ impl<'a> Converter<'a> {
                     };
                     continue;
                 }
-                if let Some(end_rel) = find_tag_end(&html[i..]) {
-                    let raw_tag = &html[i + 1..i + end_rel];
-                    let after_tag = i + end_rel + 1;
+                while ends.last().is_some_and(|(start, _)| *start < i) {
+                    ends.pop();
+                }
+                if let Some((_, end)) = ends.pop_if(|(start, _)| *start == i) {
+                    let raw_tag = &html[i + 1..end];
+                    let after_tag = end + 1;
                     if let Some(raw_elem) = self.handle_tag(raw_tag) {
                         i = after_tag + skip_raw_text_element(&html[after_tag..], raw_elem);
                     } else {
@@ -218,7 +231,9 @@ impl<'a> Converter<'a> {
                     continue;
                 }
             }
-            let next_lt = html[i..].find('<').map_or(bytes.len(), |rel| i + rel);
+            // A `<` that opens no tag is text, up to the next one.
+            let from = i + usize::from(bytes[i] == b'<');
+            let next_lt = html[from..].find('<').map_or(bytes.len(), |rel| from + rel);
             let text = &html[i..next_lt];
             self.handle_text(text);
             i = next_lt;
@@ -264,7 +279,11 @@ impl<'a> Converter<'a> {
                 if let Some(pos) = self.ignored_stack.iter().rposition(|t| t == &name) {
                     self.ignored_stack.truncate(pos);
                 }
-            } else if !self_closing && !is_void_tag(&name) && is_ignored_tag(&name) {
+            } else if !self_closing
+                && !is_void_tag(&name)
+                && is_ignored_tag(&name)
+                && self.ignored_stack.len() < MAX_IGNORED_DEPTH
+            {
                 self.ignored_stack.push(name);
             }
             return None;
@@ -469,18 +488,31 @@ impl<'a> Converter<'a> {
     }
 }
 
-fn find_tag_end(slice: &str) -> Option<usize> {
-    let mut quote: Option<u8> = None;
-    for (idx, b) in slice.bytes().enumerate().skip(1) {
-        match quote {
-            Some(q) if b == q => quote = None,
-            Some(_) => {}
-            None if b == b'"' || b == b'\'' => quote = Some(b),
-            None if b == b'>' => return Some(idx),
-            None => {}
+/// Whether `<` followed by this byte opens a tag; in `5 < 6` it is text.
+fn opens_tag(next: u8) -> bool {
+    next.is_ascii_alphabetic() || matches!(next, b'/' | b'!' | b'?')
+}
+
+/// Where the tag that each `<` opens ends: `(start, end)` pairs in descending
+/// order of `start`, `end` being the first `>` outside quotes. A `<` with none
+/// is left out. Found in one pass from the end: scanning ahead from every `<`
+/// takes quadratic time on a page made of unclosed tags.
+fn tag_ends(html: &[u8]) -> Vec<(usize, usize)> {
+    let mut ends = Vec::new();
+    // The end of a tag read from here on: outside quotes, in `"`, and in `'`.
+    let (mut outside, mut in_double, mut in_single) = (None, None, None);
+    for (at, byte) in html.iter().enumerate().rev() {
+        match byte {
+            b'"' => std::mem::swap(&mut outside, &mut in_double),
+            b'\'' => std::mem::swap(&mut outside, &mut in_single),
+            b'>' => outside = Some(at),
+            b'<' if html.get(at + 1).is_some_and(|next| opens_tag(*next)) => {
+                ends.extend(outside.map(|end| (at, end)));
+            }
+            _ => {}
         }
     }
-    None
+    ends
 }
 
 /// Extract an HTML attribute value (quoted or unquoted) case-insensitively.

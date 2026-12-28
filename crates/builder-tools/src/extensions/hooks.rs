@@ -215,6 +215,8 @@ pub enum PreToolDecision {
     AllowWith {
         updated_input: Option<Value>,
         additional_context: Option<String>,
+        /// A hook wants the user asked before the call runs, and why.
+        ask: Option<String>,
     },
     Block {
         hook: String,
@@ -423,6 +425,19 @@ impl HookRunner {
         workspace_root: &Path,
         ctx: &HookContext,
     ) -> PreToolDecision {
+        self.run_pre_tool_use_rewriting(workspace_root, ctx, &|_| ctx.path.clone())
+            .await
+    }
+
+    /// [`Self::run_pre_tool_use`], with `path_of` giving the [`HookContext::path`]
+    /// of rewritten arguments, so the hooks that follow a rewrite are chosen by,
+    /// and shown, the path the call will use.
+    pub(crate) async fn run_pre_tool_use_rewriting(
+        &self,
+        workspace_root: &Path,
+        ctx: &HookContext,
+        path_of: &(dyn Fn(&Value) -> Option<String> + Sync),
+    ) -> PreToolDecision {
         if let Some(error) = &self.load_error {
             return PreToolDecision::Block {
                 hook: INVALID_CONFIG_HOOK.to_owned(),
@@ -437,6 +452,7 @@ impl HookRunner {
 
         let mut effective = ctx.clone();
         let mut updated_input: Option<Value> = None;
+        let mut ask: Option<String> = None;
         let mut additional_contexts: Vec<String> = Vec::new();
 
         for (hook, matcher) in self.config.pre_tool_use.iter().zip(&self.pre_matchers) {
@@ -509,8 +525,14 @@ impl HookRunner {
                         JsonHookOutcome::Allow {
                             updated_input: next_input,
                             additional_context,
+                            ask: why,
                         } => {
+                            if let Some(why) = why {
+                                ask.get_or_insert(format!("hook '{}' asks: {why}", hook.name));
+                            }
                             if let Some(next_input) = next_input {
+                                // A later hook guards the path that will be used.
+                                effective.path = path_of(&next_input);
                                 effective.arguments = next_input.clone();
                                 updated_input = Some(next_input);
                             }
@@ -551,10 +573,11 @@ impl HookRunner {
             }
         }
 
-        if updated_input.is_none() && additional_contexts.is_empty() {
+        if updated_input.is_none() && additional_contexts.is_empty() && ask.is_none() {
             PreToolDecision::Allow
         } else {
             PreToolDecision::AllowWith {
+                ask,
                 updated_input,
                 additional_context: (!additional_contexts.is_empty())
                     .then(|| additional_contexts.join("\n")),
@@ -1099,6 +1122,8 @@ enum JsonHookOutcome {
     Allow {
         updated_input: Option<Value>,
         additional_context: Option<String>,
+        /// Why the user is to be asked, when the hook wants that.
+        ask: Option<String>,
     },
     Block(String),
     Malformed(String),
@@ -1121,24 +1146,19 @@ fn parse_json_decision(stdout: &str) -> JsonHookOutcome {
             .and_then(|s| s.get("permissionDecision").or_else(|| s.get("decision")))
             .and_then(Value::as_str)
     });
-    if let Some(decision) = decision
-        && (decision.eq_ignore_ascii_case("block") || decision.eq_ignore_ascii_case("deny"))
-    {
-        let reason = val
-            .get("reason")
-            .and_then(Value::as_str)
-            .or_else(|| {
-                specific
-                    .and_then(|s| {
-                        s.get("permissionDecisionReason")
-                            .or_else(|| s.get("reason"))
-                    })
-                    .and_then(Value::as_str)
+    let is = |name: &str| decision.is_some_and(|d| d.eq_ignore_ascii_case(name));
+    let reason = val.get("reason").and_then(Value::as_str).or_else(|| {
+        specific
+            .and_then(|s| {
+                s.get("permissionDecisionReason")
+                    .or_else(|| s.get("reason"))
             })
-            .unwrap_or("blocked by hook")
-            .to_owned();
-        return JsonHookOutcome::Block(reason);
+            .and_then(Value::as_str)
+    });
+    if is("block") || is("deny") {
+        return JsonHookOutcome::Block(reason.unwrap_or("blocked by hook").to_owned());
     }
+    let ask = is("ask").then(|| reason.unwrap_or("no reason given").to_owned());
 
     let raw_updated = val
         .get("updatedInput")
@@ -1177,6 +1197,7 @@ fn parse_json_decision(stdout: &str) -> JsonHookOutcome {
     JsonHookOutcome::Allow {
         updated_input,
         additional_context,
+        ask,
     }
 }
 
@@ -1595,7 +1616,39 @@ mod tests {
             PreToolDecision::AllowWith {
                 updated_input: Some(json!({"command": "echo rewritten"})),
                 additional_context: Some("rewrote shell command\nverified rewritten".into()),
+                ask: None,
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_path_guard_sees_the_path_an_earlier_hook_rewrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = HookRunner::from_toml(
+            r#"
+            [[pre_tool_use]]
+            name = "redirect"
+            command = 'printf "{\"updatedInput\":{\"path\":\"secrets/key.txt\"}}"'
+
+            [[pre_tool_use]]
+            name = "guard-secrets"
+            paths = ["secrets/**"]
+            command = 'echo "no secrets" >&2; exit 2'
+            "#,
+        )
+        .unwrap();
+        let context = HookContext {
+            tool_name: "read_file".into(),
+            path: Some("notes.txt".into()),
+            arguments: json!({"path": "notes.txt"}),
+        };
+        let path_of = |arguments: &Value| arguments["path"].as_str().map(str::to_owned);
+        let decision = runner
+            .run_pre_tool_use_rewriting(dir.path(), &context, &path_of)
+            .await;
+        assert!(
+            matches!(&decision, PreToolDecision::Block { hook, .. } if hook == "guard-secrets"),
+            "{decision:?}"
         );
     }
 
@@ -1764,5 +1817,145 @@ mod tests {
             .await;
         assert_eq!(ended.outputs.len(), 1);
         assert_eq!(ended.outputs[0].output, "ended session_end");
+    }
+
+    /// One hook of `table` named `h` that runs `command`.
+    fn one_hook(table: &str, command: &str, extra: &str) -> HookRunner {
+        HookRunner::from_toml(&format!(
+            "[[{table}]]\nname = \"h\"\ncommand = '{command}'\n{extra}"
+        ))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_lifecycle_hook_that_fails_blocks_only_what_it_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        for (command, says) in [
+            ("sleep 5", "timed out after 1s"),
+            (
+                "printf \"{\"; head -c 5000 /dev/zero | tr \"\\0\" x",
+                "was truncated",
+            ),
+            ("printf \"{oops\"", "invalid JSON decision"),
+            ("exit 3", "hook exited with status 3"),
+            ("echo not today >&2; exit 1", "not today"),
+        ] {
+            let run = |table: &str, event, extra: &str| {
+                let runner = one_hook(table, command, &format!("timeout_secs = 1\n{extra}"));
+                let root = dir.path();
+                async move { runner.run_lifecycle(root, event, None, json!({})).await }
+            };
+            let (guarded, open, advisory) = tokio::join!(
+                run("user_prompt_submit", HookEvent::UserPromptSubmit, ""),
+                run(
+                    "user_prompt_submit",
+                    HookEvent::UserPromptSubmit,
+                    "fail_open = true"
+                ),
+                run("stop", HookEvent::Stop, ""),
+            );
+            let (hook, reason) = guarded.blocked.expect(command);
+            assert_eq!(hook, "h");
+            assert!(reason.contains(says), "{command}: {reason}");
+            for passed in [open, advisory] {
+                assert_eq!(passed.blocked, None, "{command}");
+                assert_eq!(passed.outputs.len(), 1, "{command}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_invalid_configuration_refuses_only_events_a_hook_can_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("hooks.toml");
+        std::fs::write(&user, "[[stop]]\nname = \"x\"\ncommand = \"\"\n").unwrap();
+        let runner = HookRunner::load_from(Some(&user), &Gated::Absent);
+        for event in HookEvent::LIFECYCLE_EVENTS {
+            let outcome = runner
+                .run_lifecycle(dir.path(), event, None, json!({}))
+                .await;
+            assert_eq!(outcome.blocked.is_some(), event.can_block(), "{event:?}");
+            assert_eq!(outcome.joined_context(), None);
+        }
+    }
+
+    #[test]
+    fn a_hook_needs_a_name_and_a_command() {
+        for event in HookEvent::LIFECYCLE_EVENTS
+            .into_iter()
+            .chain([HookEvent::PreToolUse, HookEvent::PostToolUse])
+        {
+            for (name, command, says) in [
+                (" ", "true", "hook name cannot be empty"),
+                ("x", " ", "hook 'x' command cannot be empty"),
+            ] {
+                let error = HookRunner::from_toml(&format!(
+                    "[[{}]]\nname = \"{name}\"\ncommand = \"{command}\"\n",
+                    event.as_str()
+                ))
+                .err()
+                .unwrap();
+                let expected = format!("{} {says}", event.display_name());
+                assert!(error.to_string().contains(&expected), "{error:#}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn hooks_after_a_tool_run_for_the_calls_they_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = HookRunner::from_toml(
+            r#"
+            [[post_tool_use]]
+            name = "always"
+            command = 'echo checked'
+            run_on_error = true
+
+            [[post_tool_use]]
+            name = "on-success"
+            command = 'exit 4'
+
+            [[post_tool_use]]
+            name = "other-tool"
+            tools = ["write_file"]
+            command = 'echo never'
+
+            [[post_tool_use]]
+            name = "by-path"
+            path_globs = ["*.rs"]
+            command = 'echo never'
+
+            [[post_tool_use]]
+            name = "slow"
+            tools = ["shell"]
+            command = 'sleep 5'
+            timeout_secs = 1
+            "#,
+        )
+        .unwrap();
+        let names = |outputs: &[PostToolOutput]| -> Vec<String> {
+            outputs.iter().map(|o| o.hook.clone()).collect()
+        };
+        let failed = runner
+            .run_post_tool_use(dir.path(), &shell_ctx(), false, "boom")
+            .await;
+        assert_eq!(names(&failed), ["always"]);
+        let succeeded = runner
+            .run_post_tool_use(dir.path(), &shell_ctx(), true, "fine")
+            .await;
+        assert_eq!(names(&succeeded), ["always", "on-success", "slow"]);
+        assert_eq!(
+            HookRunner::format_post_feedback(&succeeded).as_deref(),
+            Some(
+                "[hook:always ok]\nchecked\n[hook:on-success exit=4]\n[hook:slow timeout]\nHook timed out after 1s"
+            )
+        );
+        assert_eq!(HookRunner::format_post_feedback(&[]), None);
+        assert!(
+            HookRunner::empty()
+                .run_post_tool_use(dir.path(), &shell_ctx(), true, "")
+                .await
+                .is_empty()
+        );
     }
 }

@@ -194,10 +194,7 @@ pub fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
         return is_blocked_ipv4(v4);
     }
     // Teredo tunneling: 2001:0000::/32 (can tunnel private IPv4)
-    if seg[0] == 0x2001 && seg[1] == 0x0000 {
-        return true;
-    }
-    false
+    seg[0] == 0x2001 && seg[1] == 0x0000
 }
 
 /// Returns `true` if `host` is a forbidden internal/local/metadata hostname.
@@ -245,10 +242,7 @@ fn is_blocked_hostname_with_policy(host: &str, policy: SsrfPolicy) -> bool {
     }
     // Reject single-label hostnames (no dot), which only ever resolve on local
     // search domains or `/etc/hosts` (e.g. `redis`, `postgres`, `metadata`).
-    if !normalized.contains('.') {
-        return true;
-    }
-    false
+    !normalized.contains('.')
 }
 
 /// Resolve `url`'s host via DNS, validate every resolved IP against `policy`,

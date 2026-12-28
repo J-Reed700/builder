@@ -123,6 +123,7 @@ impl SubagentManager {
             tools,
             approval_mode,
         } = isolation_spec_with_custom(effective_isolation, &req.description, custom.as_ref());
+        let tools = tools.narrowed(req.tool_filter.as_ref());
 
         let session_id = child_store.create_subagent(
             &req.parent_session,
