@@ -1,9 +1,10 @@
 use super::*;
+use anyhow::Result;
 use builder_core::domain::{
     execution::ToolOutcome,
-    protocol::Usage,
+    protocol::{Message, Role, Usage},
     session::{JournalRepository, Reopen, SessionRepository},
-    subagent::SubagentRepository,
+    subagent::{SavedReport, SubagentIsolation, SubagentRepository},
 };
 use builder_provider::{DynProvider, Event, Provider};
 use builder_store::Store;

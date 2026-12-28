@@ -743,3 +743,85 @@ pub fn estimate_history_tokens(messages: &[Message], profile: &Profile) -> usize
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod validation_tests {
+    use super::*;
+    use builder_config::ModelSettings;
+
+    fn profile_with_broken_sibling(model: &str, base_url: &str) -> Profile {
+        let mut profile = Profile {
+            base_url: base_url.into(),
+            model: model.into(),
+            ..Profile::default()
+        };
+        profile.models.insert(
+            "unused-broken-sibling".into(),
+            ModelSettings {
+                context_tokens: Some(4_096),
+                max_output_tokens: Some(8_192),
+                ..ModelSettings::default()
+            },
+        );
+        assert!(
+            profile.validate().is_err(),
+            "sanity check: full validate() must reject the broken sibling entry"
+        );
+        profile
+    }
+
+    #[tokio::test]
+    async fn runtime_profile_transitions_ignore_invalid_unused_sibling_models() {
+        let ws_dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::unenforced(ws_dir.path()).unwrap();
+        let initial = profile_with_broken_sibling("active-a", "http://127.0.0.1:8080/v1");
+
+        let mut agent = Agent::new(
+            Endpoint::new(initial.clone()).unwrap(),
+            initial.clone(),
+            workspace,
+            "s-validate-effective".into(),
+            ApprovalMode::ReadOnly,
+            None,
+        );
+
+        let switched = profile_with_broken_sibling("active-b", "http://127.0.0.1:8080/v1");
+        agent
+            .switch_profile(switched.clone())
+            .await
+            .expect("switch_profile must allow valid active model with invalid unused sibling");
+        assert_eq!(agent.profile.model, "active-b");
+
+        let reconfigured = profile_with_broken_sibling("active-c", "http://127.0.0.1:8081/v1");
+        let new_endpoint = Endpoint::new(reconfigured.clone()).unwrap();
+        agent
+            .reconfigure(reconfigured.clone(), new_endpoint)
+            .await
+            .expect("reconfigure must allow valid active model with invalid unused sibling");
+        assert_eq!(agent.profile.model, "active-c");
+
+        let small = profile_with_broken_sibling("utility-small", "http://127.0.0.1:8082/v1");
+        agent
+            .route_utility_to(Some(small))
+            .expect("route_utility_to must allow valid active model with invalid unused sibling");
+        assert_eq!(agent.utility_profile().model, "utility-small");
+
+        let target = profile_with_broken_sibling("reviewer-model", "https://cloud.example/v1");
+        let transition = RouteTransition {
+            from_phase: MacroPhase::Plan,
+            to_phase: MacroPhase::Review,
+            from_profile: "local".into(),
+            from_model: "active-c".into(),
+            to_profile: "cloud".into(),
+            to_model: "reviewer-model".into(),
+            target_profile: target,
+            same_endpoint: false,
+            reason: TransitionReason::ManualEscalation,
+        };
+        agent
+            .apply_transition(&transition)
+            .await
+            .expect("apply_transition must allow valid active model with invalid unused sibling");
+        assert_eq!(agent.profile.model, "reviewer-model");
+    }
+}
