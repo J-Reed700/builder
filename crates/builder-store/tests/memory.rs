@@ -1,7 +1,7 @@
 use builder_core::domain::memory::MemoryRepository;
 use builder_core::domain::{
     execution::ExecutionRepository,
-    memory::{Memory, MemoryKind, TaskState, cosine},
+    memory::{Memory, MemoryKind, TaskState, vector_similarity},
     protocol::{Message, Role},
     session::{JournalRepository, SessionRepository, TurnRepository},
 };
@@ -138,8 +138,8 @@ fn vectors_are_finite_dimension_checked_and_model_separated() {
     ] {
         assert!(store.memory_set_vector("a", "rates", 1, "m", &bad).is_err());
     }
-    assert!(cosine(&[1., 0.], &[1.]).is_err());
-    assert!((cosine(&[1., 0.], &[2., 0.]).unwrap() - 1.).abs() < 1e-6);
+    assert!(vector_similarity(&[1., 0.], &[1.]).is_err());
+    assert!((vector_similarity(&[1., 0.], &[2., 0.]).unwrap() - 1.).abs() < 1e-6);
     store
         .memory_set_vector("a", "rates", 1, "m1", &[1., 2.])
         .unwrap();

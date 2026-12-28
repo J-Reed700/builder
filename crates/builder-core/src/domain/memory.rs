@@ -5,7 +5,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 pub use crate::domain::vector::{
-    DigestHasher, copy_and_digest, cosine, digest, digest_reader, validate_vector,
+    DigestHasher, copy_and_digest, digest, digest_reader, validate_vector, vector_similarity,
 };
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -147,7 +147,7 @@ pub trait MemoryRepository {
         call_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<(i64, Message, ToolCall)>>;
-    /// Select active finished shell executions in chronological order so episodic
+    /// Select active finished shell executions in chronological order so session
     /// memory can learn from failure → passing fix sequences.
     fn memory_shell_runs(
         &self,

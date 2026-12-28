@@ -158,11 +158,11 @@ pub(crate) fn print_effective(stack: &Stack, resolved: &Resolved) -> Result<()> 
             println!("  {}", ui::safe(&path.display().to_string()));
         }
     }
-    if resolved.provenance.is_empty() {
+    if resolved.sources.is_empty() {
         println!("Every setting is from your own profile.");
     } else {
         println!("Settings not from your own profile:");
-        for (key, source) in resolved.provenance.iter() {
+        for (key, source) in resolved.sources.iter() {
             println!("  {}: {}", ui::safe(key), ui::safe(&source.to_string()));
         }
     }

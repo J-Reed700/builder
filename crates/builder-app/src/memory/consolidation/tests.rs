@@ -672,19 +672,19 @@ fn reference_brute_force_merges(
 }
 
 #[test]
-fn prefix_len_bound_never_misses_boundary_jaccard_ratios() {
+fn prefix_len_bound_never_misses_boundary_overlap_ratios() {
     for len in 1..=120 {
         for threshold in [0.14, 0.29, 0.40, 0.50, 0.72, 0.99, 1.0] {
-            let prefix = index::prefix_len_for_jaccard(len, threshold);
+            let prefix = index::required_prefix_len(len, threshold);
             assert!(prefix >= 1 && prefix <= len);
             let max_skipped = len - prefix;
-            // Any overlap `k` with `k / len >= threshold` must satisfy `k > max_skipped`,
-            // guaranteeing at least one overlapping token in the prefix.
-            for k in 1..=len {
-                if (k as f64 / len as f64) >= threshold {
+            // Any overlap `shared` with `shared / len >= threshold` must satisfy
+            // `shared > max_skipped`, guaranteeing at least one overlapping token in the prefix.
+            for shared in 1..=len {
+                if (shared as f64 / len as f64) >= threshold {
                     assert!(
-                        k > max_skipped,
-                        "len={len} threshold={threshold} k={k} prefix={prefix}"
+                        shared > max_skipped,
+                        "len={len} threshold={threshold} shared={shared} prefix={prefix}"
                     );
                 }
             }
@@ -725,7 +725,7 @@ fn inverted_index_merge_matches_brute_force_across_all_duplicate_rules() {
         fx.note("a", "the and", vec![], false, Some(0.85));
         fx.note("b", "for with", vec![], false, Some(0.65));
 
-        // 3. Shared boilerplate tokens + high-Jaccard cluster + contradictory negation.
+        // 3. Shared boilerplate tokens + high-overlap cluster + contradictory negation.
         fx.note(
             "cluster_primary",
             "rust cargo workspace module caches compiled artifacts inside target dir",
@@ -751,7 +751,7 @@ fn inverted_index_merge_matches_brute_force_across_all_duplicate_rules() {
         // 4. Substring containment via dynamically absorbed evidence path:
         //    `cluster_primary` starts with only `alpha.rs`, absorbs `beta.rs` from `cluster_dup`,
         //    and then matches `cluster_sub_beta` (which shares `beta.rs` and contains a 16+ byte
-        //    substring despite low Jaccard < 0.50).
+        //    substring despite low overlap < 0.50).
         fx.note(
             "cluster_sub_beta",
             "rust cargo workspace module caches compiled artifacts inside target dir plus extra diagnostic flags for nightly profiling builds and custom linker overrides",
@@ -760,7 +760,7 @@ fn inverted_index_merge_matches_brute_force_across_all_duplicate_rules() {
             Some(0.60),
         );
 
-        // 5. Same normalized key (`norm_key`) with moderate Jaccard >= 0.40 and < 0.72.
+        // 5. Same normalized key (`norm_key`) with moderate overlap >= 0.40 and < 0.72.
         fx.note(
             "retry_policy",
             "http client uses exponential backoff jitter retries",

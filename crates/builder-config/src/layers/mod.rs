@@ -73,9 +73,9 @@ impl fmt::Display for Source {
 /// or `permissions.deny_tools`), with where it came from. A key that is absent
 /// is the user's.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Provenance(BTreeMap<String, Source>);
+pub struct SettingSources(BTreeMap<String, Source>);
 
-impl Provenance {
+impl SettingSources {
     pub fn get(&self, key: &str) -> Option<&Source> {
         self.0.get(key)
     }
@@ -102,7 +102,7 @@ pub struct Resolved {
     /// attached: apply them to [`Stack::base`] to get [`Self::profile`] again.
     /// Serializing or saving them writes the session's own overrides only.
     pub overrides: ProfileOverrides,
-    pub provenance: Provenance,
+    pub sources: SettingSources,
 }
 
 /// The user's config, the trusted project's settings and the profile they
@@ -117,7 +117,7 @@ pub struct Stack {
     base: Profile,
     config: Config,
     overlay: ProfileOverrides,
-    sources: Provenance,
+    sources: SettingSources,
     files: Vec<PathBuf>,
     /// What the stack was opened with, so it can be opened again on another
     /// profile ([`Self::moved_to`]) without reading the files a second time.
@@ -151,7 +151,7 @@ impl Stack {
     /// aliases) is an error naming the file.
     pub fn open(user: &Config, project: &[ProjectFile], requested: Option<&str>) -> Result<Self> {
         let mut view = user.clone();
-        let mut sources = Provenance::default();
+        let mut sources = SettingSources::default();
         let mut project_profile: Option<String> = None;
         let mut system_prompt = None;
         let mut skipped = Vec::new();
@@ -580,22 +580,22 @@ impl Stack {
         let overrides = session.with_project(&self.overlay).with_cli(cli);
         let profile = overrides.apply_to(&self.base)?;
 
-        let mut provenance = self.sources.clone();
+        let mut sources = self.sources.clone();
         for key in self.base.preset_keys(&profile.model) {
-            provenance.set(key, Source::Preset(profile.model.clone()));
+            sources.set(key, Source::Preset(profile.model.clone()));
         }
         for (key, layer) in overrides.layer_keys() {
             match layer {
                 // The project's values keep the file they came from.
                 OverrideLayer::Project => {}
-                OverrideLayer::Session => provenance.set(key, Source::Session),
-                OverrideLayer::Cli => provenance.set(key, Source::Cli),
+                OverrideLayer::Session => sources.set(key, Source::Session),
+                OverrideLayer::Cli => sources.set(key, Source::Cli),
             }
         }
         Ok(Resolved {
             profile,
             overrides,
-            provenance,
+            sources,
         })
     }
 }
@@ -604,7 +604,7 @@ fn tighten_permissions(
     view: &mut Config,
     project: &ProjectConfig,
     path: &Path,
-    sources: &mut Provenance,
+    sources: &mut SettingSources,
 ) {
     let mut record = |key: &str| sources.set(key, Source::Project(path.to_owned()));
     let permissions = &mut view.permissions;

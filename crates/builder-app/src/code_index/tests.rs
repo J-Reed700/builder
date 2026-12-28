@@ -180,11 +180,11 @@ async fn each_retrieval_channel_votes_once_even_with_recursive_symbols() {
         let mut expected = 0.0;
         for (field, weight) in [("lexical_rank", 1.0), ("exact_rank", 1.35)] {
             if let Some(rank) = candidate[field].as_u64() {
-                expected += reciprocal(rank as usize - 1, weight);
+                expected += rank_score(rank as usize - 1, weight);
             }
         }
         if let Some(rank) = candidate["graph_rank"].as_u64() {
-            expected += reciprocal(
+            expected += rank_score(
                 rank as usize - 1,
                 0.45 / candidate["graph_hop"].as_u64().unwrap() as f64,
             );

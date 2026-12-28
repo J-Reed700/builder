@@ -2,7 +2,7 @@
 use super::{MemoryRuntime, bounded, consolidation::EventActiveCache};
 use anyhow::{Result, ensure};
 use builder_core::{
-    domain::memory::{Memory, MemoryRepository, cosine},
+    domain::memory::{Memory, MemoryRepository, vector_similarity},
     domain::protocol::{Message, Role},
     domain::session::JournalRepository,
 };
@@ -177,7 +177,7 @@ impl MemoryRuntime {
             let similarity = if let Some(v) = &vector {
                 store
                     .memory_vector(scope, &memory.key, memory.revision, fingerprint)?
-                    .and_then(|x| cosine(v, &x).ok())
+                    .and_then(|x| vector_similarity(v, &x).ok())
             } else {
                 None
             };

@@ -74,7 +74,8 @@ pub fn validate_vector(vector: &[f32]) -> Result<()> {
     Ok(())
 }
 
-pub fn cosine(a: &[f32], b: &[f32]) -> Result<f64> {
+/// Measure how similar two embedding vectors are, from `-1.0` (opposite) to `1.0` (identical).
+pub fn vector_similarity(a: &[f32], b: &[f32]) -> Result<f64> {
     validate_vector(a)?;
     validate_vector(b)?;
     ensure!(a.len() == b.len(), "Embedding dimension mismatch");
@@ -83,8 +84,8 @@ pub fn cosine(a: &[f32], b: &[f32]) -> Result<f64> {
         .zip(b)
         .map(|(x, y)| f64::from(*x) * f64::from(*y))
         .sum::<f64>();
-    let norm = |v: &[f32]| v.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
-    Ok(dot / (norm(a) * norm(b)))
+    let length = |v: &[f32]| v.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
+    Ok(dot / (length(a) * length(b)))
 }
 
 #[cfg(test)]
@@ -112,15 +113,15 @@ mod tests {
     }
 
     #[test]
-    fn cosine_and_validation_enforce_vector_invariants() {
-        assert!((cosine(&[1.0, 0.0], &[1.0, 0.0]).unwrap() - 1.0).abs() < 1e-12);
-        assert!(cosine(&[1.0, 0.0], &[0.0, 1.0]).unwrap().abs() < 1e-12);
-        assert!((cosine(&[1.0, 0.0], &[-1.0, 0.0]).unwrap() + 1.0).abs() < 1e-12);
+    fn vector_similarity_and_validation_check_inputs() {
+        assert!((vector_similarity(&[1.0, 0.0], &[1.0, 0.0]).unwrap() - 1.0).abs() < 1e-12);
+        assert!(vector_similarity(&[1.0, 0.0], &[0.0, 1.0]).unwrap().abs() < 1e-12);
+        assert!((vector_similarity(&[1.0, 0.0], &[-1.0, 0.0]).unwrap() + 1.0).abs() < 1e-12);
 
         assert!(validate_vector(&[]).is_err());
         assert!(validate_vector(&[0.0, 0.0]).is_err());
         assert!(validate_vector(&[f32::NAN, 1.0]).is_err());
         assert!(validate_vector(&[f32::INFINITY, 1.0]).is_err());
-        assert!(cosine(&[1.0, 0.0], &[1.0]).is_err());
+        assert!(vector_similarity(&[1.0, 0.0], &[1.0]).is_err());
     }
 }
