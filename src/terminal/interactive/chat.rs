@@ -450,6 +450,7 @@ impl<'a> Chat<'a> {
                     self.store,
                     &mut self.state,
                     &mut self.idle_work,
+                    &self.subagents,
                 )
                 .await,
             ),

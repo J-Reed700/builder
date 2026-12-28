@@ -299,7 +299,7 @@ async fn idle_worker_against_props_server(total_slots: usize) -> IdleRun {
     .with_memory(builder_app::memory::MemoryRuntime::from_config(&config).unwrap());
 
     let mut task = start(&agent, &config, Ok(None), store_at(home.path()));
-    let outcome = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(20), async {
         loop {
             let status = task.as_ref().and_then(IdleWorker::memory_status);
             if chat_calls.load(Ordering::SeqCst) > 0

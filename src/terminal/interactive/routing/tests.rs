@@ -406,6 +406,7 @@ async fn the_help_row_documents_every_form_the_handler_accepts() {
         "implementer <target|unset>",
         "reviewer <target|unset>",
         "small <target|unset>",
+        "panel [m1,m2,...|unset]",
         "stall on|off",
         "cycles N",
         "reset",
@@ -422,6 +423,8 @@ async fn the_help_row_documents_every_form_the_handler_accepts() {
         "",
         "planner cloud/",
         "planner unset",
+        "panel local-model,cloud/",
+        "panel unset",
         "stall on",
         "stall off",
         "cycles 3",
@@ -748,4 +751,30 @@ async fn after_escalating_settings_are_checked_for_the_reviewers_model_only() {
     assert_eq!(stored(&f, cloud), Some(warmer));
     assert_eq!(f.agent.profile.max_output_tokens, 300_000);
     assert_eq!(f.agent.profile.completion.temperature, Some(0.2));
+}
+
+#[tokio::test]
+async fn routing_panel_sets_persists_validates_and_clears_ordered_reviewers() {
+    let mut f = fixture();
+    run(&mut f, "panel muse-glimmer,nemotron,cloud/")
+        .await
+        .unwrap();
+    let expected = vec![
+        "local/muse-glimmer".to_owned(),
+        "local/nemotron".to_owned(),
+        "cloud/cloud-model".to_owned(),
+    ];
+    assert_eq!(f.state.config.review_panel, expected);
+    assert_eq!(view_of(&f.state).review_panel, expected);
+    assert_eq!(Config::load(f.home.path()).unwrap().review_panel, expected);
+
+    // Unknown profile is rejected without overwriting the saved panel.
+    assert!(run(&mut f, "panel ghost/model").await.is_err());
+    assert_eq!(Config::load(f.home.path()).unwrap().review_panel, expected);
+
+    // `unset` clears the saved panel both in memory and on disk.
+    run(&mut f, "panel unset").await.unwrap();
+    assert!(f.state.config.review_panel.is_empty());
+    assert!(view_of(&f.state).review_panel.is_empty());
+    assert!(Config::load(f.home.path()).unwrap().review_panel.is_empty());
 }

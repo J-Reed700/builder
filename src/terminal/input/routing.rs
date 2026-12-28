@@ -42,6 +42,9 @@ pub struct RoutingView {
     /// The session's profile, whose routing this is.
     pub profile: String,
     pub roles: Vec<RoleLine>,
+    /// Ordered `profile/model` list saved in `config.toml` (`review_panel`)
+    /// for sequential multi-model `/review`.
+    pub review_panel: Vec<String>,
     pub stall: bool,
     pub stall_session: bool,
     pub cycles: u8,
@@ -58,6 +61,10 @@ pub enum Command {
     /// Open the per-model settings editor for the role's target.
     Tune(String),
     Unset(String),
+    /// Open the multi-select picker to configure `review_panel` in run order.
+    ChoosePanel,
+    /// Clear the saved `review_panel` list.
+    ClearPanel,
     Stall(bool),
     Cycles(u8),
     Save,
@@ -68,6 +75,7 @@ pub enum Command {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Entry {
     Role(usize),
+    ReviewPanel,
     Stall,
     Cycles,
     Save,
@@ -79,6 +87,7 @@ fn entries(view: &RoutingView) -> Vec<Entry> {
     (0..view.roles.len())
         .map(Entry::Role)
         .chain([
+            Entry::ReviewPanel,
             Entry::Stall,
             Entry::Cycles,
             Entry::Save,
@@ -99,7 +108,7 @@ fn describe(role: &str) -> (&str, &str, &str) {
         ),
         "reviewer" => (
             "Reviewer",
-            "/escalate, stall escalation, and auto-reviews.",
+            "/escalate, stall escalation, auto-reviews, and single-model /review.",
             "Unset: /escalate requires a profile name.",
         ),
         "small" => (
@@ -229,6 +238,16 @@ impl RoutingMenu {
             );
         }
         rows.push(menu::heading("Review"));
+        let panel_value = if view.review_panel.is_empty() {
+            Value::Text("unset".into())
+        } else {
+            Value::Number(format_panel_summary(&view.review_panel, &view.profile))
+        };
+        push(
+            &mut rows,
+            Entry::ReviewPanel,
+            menu::item("Review panel", panel_value),
+        );
         let stall = match (view.stall, view.stall_session) {
             (on, true) => Value::Text(format!("{}{SESSION}", if on { "On" } else { "Off" })),
             (true, false) => Value::On,
@@ -298,6 +317,16 @@ impl RoutingMenu {
                         ),
                     },
                     (Some(target), None) => format!("{target} does not resolve. {routes}"),
+                }
+            }
+            Entry::ReviewPanel => {
+                if view.review_panel.is_empty() {
+                    "Ordered models for /review (runs sequentially on fresh contexts). Unset: uses Reviewer.".into()
+                } else {
+                    format!(
+                        "Runs in order on /review: {}. Saved in config.toml.",
+                        view.review_panel.join(" → ")
+                    )
                 }
             }
             Entry::Stall => "Escalate to reviewer on repeated stalls.".into(),
@@ -388,6 +417,7 @@ impl RoutingMenu {
             KeyCode::Right | KeyCode::Char('l' | '+' | '=') => self.adjust(entry, 1, view),
             KeyCode::Enter | KeyCode::Char(' ') => Some(match entry {
                 Entry::Role(index) => Command::Choose(view.roles[index].role.clone()),
+                Entry::ReviewPanel => Command::ChoosePanel,
                 Entry::Stall => Command::Stall(!view.stall),
                 Entry::Cycles => Command::Cycles(view.cycles % MAX_REVIEW_CYCLES_LIMIT + 1),
                 Entry::Save => Command::Save,
@@ -399,19 +429,29 @@ impl RoutingMenu {
     }
 
     fn unset(&mut self, entry: Entry, view: &RoutingView) -> Option<Command> {
-        let Entry::Role(index) = entry else {
-            return None;
-        };
-        let line = &view.roles[index];
-        if line.target.is_none() {
-            self.report(format!("{} is not routed.", role_label(&line.role)), false);
-            return None;
+        match entry {
+            Entry::Role(index) => {
+                let line = &view.roles[index];
+                if line.target.is_none() {
+                    self.report(format!("{} is not routed.", role_label(&line.role)), false);
+                    return None;
+                }
+                Some(Command::Unset(line.role.clone()))
+            }
+            Entry::ReviewPanel => {
+                if view.review_panel.is_empty() {
+                    self.report("Review panel is unset.", false);
+                    return None;
+                }
+                Some(Command::ClearPanel)
+            }
+            _ => None,
         }
-        Some(Command::Unset(line.role.clone()))
     }
 
     fn adjust(&mut self, entry: Entry, delta: i8, view: &RoutingView) -> Option<Command> {
         match entry {
+            Entry::ReviewPanel if delta > 0 => Some(Command::ChoosePanel),
             Entry::Stall => ((delta > 0) != view.stall).then_some(Command::Stall(delta > 0)),
             Entry::Cycles => {
                 let next = view
@@ -435,6 +475,19 @@ impl RoutingMenu {
     }
 }
 
+fn format_panel_summary(entries: &[String], home_profile: &str) -> String {
+    let labels: Vec<&str> = entries
+        .iter()
+        .map(|entry| {
+            entry
+                .split_once('/')
+                .and_then(|(profile, model)| (profile == home_profile).then_some(model))
+                .unwrap_or(entry.as_str())
+        })
+        .collect();
+    labels.join(" → ")
+}
+
 fn subtitle(view: &RoutingView) -> String {
     match view.session_changes {
         0 => "as in config.toml".into(),
@@ -445,6 +498,7 @@ fn subtitle(view: &RoutingView) -> String {
 fn hint(entry: Entry) -> &'static str {
     match entry {
         Entry::Role(_) => "↑↓ move · enter choose · t tune · u unset · s save · r reset · esc done",
+        Entry::ReviewPanel => "↑↓ move · enter pick models · u clear · esc done",
         Entry::Stall => "↑↓ move · space toggle · s save · r reset · esc done",
         Entry::Cycles => "↑↓ move · ←→ change · s save · r reset · esc done",
         Entry::Save | Entry::Reset | Entry::Done => "↑↓ move · enter select · esc done",
@@ -481,6 +535,7 @@ mod tests {
                 },
                 line("small"),
             ],
+            review_panel: Vec::new(),
             stall: false,
             stall_session: false,
             cycles: 3,
@@ -522,6 +577,7 @@ mod tests {
                 "Reviewer: cloud · big [session]",
                 "Small (utility): unset",
                 "# Review",
+                "Review panel: unset",
                 "Escalate on stall: Off",
                 "Max review cycles: 3",
                 "# Apply",
@@ -568,7 +624,8 @@ mod tests {
     fn stall_toggles_and_cycles_step_within_their_bounds() {
         let mut view = view();
         let mut menu = RoutingMenu::default();
-        for _ in 0..4 {
+        // 4 roles -> ReviewPanel -> Stall
+        for _ in 0..5 {
             menu.key(key(KeyCode::Down), &view);
         }
         assert_eq!(
@@ -700,5 +757,38 @@ mod tests {
 
         menu.select(Entry::Stall, &v);
         assert_eq!(menu.key(key(KeyCode::Char('t')), &v), None);
+    }
+
+    #[test]
+    fn review_panel_row_renders_ordered_models_and_supports_choose_and_clear() {
+        let mut v = view();
+        v.review_panel = vec![
+            "local/muse-glimmer".into(),
+            "local/nemotron".into(),
+            "cloud/qwen-27b".into(),
+        ];
+        let mut menu = RoutingMenu::default();
+        menu.select(Entry::ReviewPanel, &v);
+        let (rows, selected) = menu.rows(&v);
+        let Row::Item { label, value } = &rows[selected] else {
+            panic!("selected row must be Review panel");
+        };
+        assert_eq!(label, "Review panel");
+        assert_eq!(plain(value), "muse-glimmer → nemotron → cloud/qwen-27b");
+        assert_eq!(
+            menu.key(key(KeyCode::Enter), &v),
+            Some(Command::ChoosePanel)
+        );
+        assert_eq!(
+            menu.key(key(KeyCode::Right), &v),
+            Some(Command::ChoosePanel)
+        );
+        assert_eq!(
+            menu.key(key(KeyCode::Char('u')), &v),
+            Some(Command::ClearPanel)
+        );
+        v.review_panel.clear();
+        assert_eq!(menu.key(key(KeyCode::Char('u')), &v), None);
+        assert_eq!(menu.detail(&v).0, "Review panel is unset.");
     }
 }

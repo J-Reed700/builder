@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Ctrl+C in a `/review --models` panel ends the panel, not just one reviewer.
+"""Ctrl+C in a `/review --models` panel ends the panel, not just one reviewer,
+and a reviewer runs no command while the session is in plan mode.
 
 Run after cargo build: python3 tests/terminal/review_panel.py [path/to/builder]
 """
@@ -15,7 +16,8 @@ from smoke import Terminal
 
 
 class Endpoint(http.server.BaseHTTPRequestHandler):
-    """Model `first` reviews and reports, `second` never finishes its answer."""
+    """Model `first` reviews and reports, `second` never finishes its answer,
+    and `runner` is `first` after it has asked to run a command."""
     requests = []
     release = threading.Event()
 
@@ -37,6 +39,8 @@ class Endpoint(http.server.BaseHTTPRequestHandler):
         called = [call["function"]["name"] for m in messages for call in m.get("tool_calls") or []]
         if any("Multi-model /review panel of" in (m.get("content") or "") for m in messages):
             self.event({"content": "Follow-up answered."})
+        elif request["model"] == "runner" and "shell" not in called:
+            self.call("shell", {"command": "touch ran-in-plan-mode.txt"})
         elif "read_file" not in called:
             self.call("read_file", {"path": "app.py"})
         elif "review_report" not in called:
@@ -88,7 +92,7 @@ model = "first"
 context_tokens = 100000
 max_output_tokens = 1024
 ''')
-        terminal = Terminal(binary, home, root)
+        terminal = Terminal(binary, home, root, args=("--approval", "trust"))
         threading.Thread(target=endpoint.serve_forever, daemon=True).start()
         try:
             terminal.expect("Ask Builder")
@@ -123,10 +127,20 @@ max_output_tokens = 1024
             terminal.expect("Ask Builder", after)
             assert b"Multi-model review comparison" not in terminal.output[mark:]
             assert not any(request["model"] == "third" for request in Endpoint.requests)
+            # The session approves every command, but plan mode refuses them all.
+            mark = len(terminal.output)
+            terminal.send("/plan on\r")
+            after = terminal.expect("PLAN ON", mark)
+            terminal.send("/review --models runner\r")
+            after = terminal.expect("runner accepted (0 findings)", after, timeout=20)
+            terminal.expect("Ask Builder", after)
+            assert not (root / "ran-in-plan-mode.txt").exists(), \
+                "A reviewer ran a command while the session was in plan mode"
+
             mark = len(terminal.output)
             terminal.send("/exit\r")
             terminal.expect("Saved. Continue with", mark)
-            print("PASS: Ctrl+C ends the whole review panel, finished reviews are compared and kept in the conversation")
+            print("PASS: Ctrl+C ends the whole review panel, finished reviews are compared and kept in the conversation, and plan mode holds for reviewers")
         finally:
             terminal.close()
             Endpoint.release.set()

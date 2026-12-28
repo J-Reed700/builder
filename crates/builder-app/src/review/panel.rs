@@ -246,10 +246,15 @@ pub fn analyze(brief: &Brief, entries: &[PanelEntry]) -> PanelAnalysis {
     }
 }
 
-/// Format a clean Markdown side-by-side comparison report (used both for
-/// plain output and for saving the panel's synthesis into the parent session
-/// journal so the user can immediately follow up in chat).
+/// Format a clean Markdown review report (used both for plain output and for
+/// saving the synthesis into the parent session journal so the user can
+/// immediately follow up in chat). For a single isolated reviewer, omits the
+/// multi-model consensus/unique split and renders a focused single-reviewer
+/// summary.
 pub fn render_markdown(brief: &Brief, entries: &[PanelEntry]) -> String {
+    if let [single] = entries {
+        return render_single_markdown(brief, single);
+    }
     let analysis = analyze(brief, entries);
     let mut out = format!(
         "# Multi-model code review: {}\n\nPanel ({} reviewers): {}\n\n",
@@ -421,6 +426,78 @@ pub fn render_markdown(brief: &Brief, entries: &[PanelEntry]) -> String {
         }
     }
 
+    out
+}
+
+fn render_single_markdown(brief: &Brief, entry: &PanelEntry) -> String {
+    let mut out = format!(
+        "# Code review: {}\n\nReviewer: {} ({})\n\n",
+        brief.label,
+        entry.label,
+        format_duration(entry.elapsed),
+    );
+    match &entry.outcome {
+        PanelOutcome::Accepted(report) => {
+            out.push_str(&format!("## Verdict\n\n{}\n", report.summary));
+            if !report.problems.is_empty() {
+                out.push_str(&format!("\n*Notes:* {}\n", report.problems.join("; ")));
+            }
+            out.push_str(&format!("\n## Findings ({})\n\n", report.findings.len()));
+            if report.findings.is_empty() {
+                out.push_str("- None.\n");
+            } else {
+                for (idx, finding) in report.findings.iter().enumerate() {
+                    let loc = if finding.location.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", finding.location)
+                    };
+                    out.push_str(&format!(
+                        "{}. `[{}]` **{}**{}\n   {}\n   *Evidence: {} ({})*\n",
+                        idx + 1,
+                        finding.severity.label(),
+                        finding.title,
+                        loc,
+                        finding.claim,
+                        finding.evidence_call_ids.join(", "),
+                        check_tag(&finding.check),
+                    ));
+                }
+            }
+            if !brief.items.is_empty() {
+                out.push_str(
+                    "\n## Checklist\n\n| Item | Status | Requirement |\n| :--- | :---: | :--- |\n",
+                );
+                for item in &brief.items {
+                    let status = report
+                        .items
+                        .iter()
+                        .find(|settled| settled.id.eq_ignore_ascii_case(&item.id))
+                        .and_then(|settled| settled.status);
+                    let cell = match status {
+                        Some(Status::Checked) => "✓",
+                        Some(Status::NotApplicable) => "–",
+                        Some(Status::NotChecked) => "✗",
+                        None => "?",
+                    };
+                    let (short_text, cut) = clip(&item.text, 72);
+                    out.push_str(&format!(
+                        "| {} | {} | {}{} |\n",
+                        item.id,
+                        cell,
+                        escape_cell(short_text),
+                        if cut { "…" } else { "" }
+                    ));
+                }
+            }
+        }
+        PanelOutcome::Incomplete(reason) => {
+            out.push_str(&format!("## Incomplete\n\n{reason}\n"));
+        }
+        PanelOutcome::Failed(reason) => {
+            out.push_str(&format!("## Failed\n\n{reason}\n"));
+        }
+    }
     out
 }
 
@@ -847,5 +924,32 @@ mod tests {
         assert!(md.contains("| qwen3.8-27b | incomplete |"));
         assert!(md.contains("server returned 503"));
         assert!(md.contains("interrupted by user"));
+    }
+
+    #[test]
+    fn single_reviewer_markdown_omits_consensus_section() {
+        let brief = brief();
+        let entries = vec![entry(
+            "qwen3.8-27b",
+            PanelOutcome::Accepted(report(
+                "One bug found.",
+                vec![finding(
+                    Severity::Major,
+                    "Missing check",
+                    "value is unchecked",
+                    "src/lib.rs:42",
+                )],
+                Status::Checked,
+                Status::NotApplicable,
+            )),
+            18,
+        )];
+        let md = render_markdown(&brief, &entries);
+        assert!(md.contains("# Code review: pull request #75"));
+        assert!(md.contains("Reviewer: qwen3.8-27b"));
+        assert!(md.contains("## Findings (1)"));
+        assert!(md.contains("Missing check"));
+        assert!(!md.contains("Consensus findings"));
+        assert!(!md.contains("Unique findings"));
     }
 }

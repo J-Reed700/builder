@@ -261,6 +261,27 @@ impl Endpoint {
         }
     }
 
+    /// Probe `llama-gate` before an explicit model switch, distinguishing a
+    /// server without a gate (`Ok(None)`) from a transient probe failure. When
+    /// `require_known_gate` is true (or this endpoint already saw a gate), a
+    /// transient error is returned as `Err` instead of silently skipping the
+    /// swap.
+    pub async fn probe_gate_for_switch(
+        &self,
+        require_known_gate: bool,
+    ) -> Result<Option<GateStatus>> {
+        match self.probe_gate_status().await {
+            HttpProbe::Ok(status) => Ok(Some(status)),
+            HttpProbe::Unsupported => Ok(None),
+            HttpProbe::Transient
+                if require_known_gate || self.transport.gate_seen.load(Ordering::Relaxed) =>
+            {
+                anyhow::bail!("llama-gate did not report which model it is serving")
+            }
+            HttpProbe::Transient => Ok(None),
+        }
+    }
+
     /// Triggers an explicit model swap on `llama-gate` (`POST {root}/gate/switch`),
     /// retrying transiently on `429`/`502`/`503`/`504` and invalidating cached props
     /// upon completion.
@@ -448,7 +469,7 @@ mod tests {
         for allowed in [
             "http://127.0.0.1:8080/v1",
             "http://localhost:11434/v1",
-            "https://llama.vaulltt.org/v1",
+            "https://gate.example.com/v1",
             "https://my-openai.internal.example/v1",
         ] {
             let url = reqwest::Url::parse(allowed).unwrap();
