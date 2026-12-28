@@ -199,31 +199,31 @@ async fn post_tool_use_runs_once_for_every_tool_family() {
     let research = |id, request: Value| (id, "research", json!({ "request": request }));
     let provider = Scripted::with_children(
         vec![
-            calls(&[
-                ("read", "read_file", json!({"path": "a.txt"})),
-                (
-                    "write",
-                    "write_file",
-                    json!({"path": "b.txt", "content": "x"}),
-                ),
-                ("shell", "shell", json!({"command": "true"})),
-                (
-                    "todo",
-                    "todo_write",
-                    json!({"todos": [{"content": "a", "status": "pending"}]}),
-                ),
-                ("mcp", "mcp__demo__greet", json!({})),
-                (
-                    "sub",
-                    "subagent",
-                    json!({"description": "look", "prompt": "look around"}),
-                ),
-                (
-                    "wt",
-                    "subagent",
-                    json!({"description": "edit", "prompt": "edit", "isolation": "worktree"}),
-                ),
-            ]),
+            // One call to a reply: the hooks of calls made together run together,
+            // and Windows refuses a second `>>` to a file while one has it open.
+            calls(&[("read", "read_file", json!({"path": "a.txt"}))]),
+            calls(&[(
+                "write",
+                "write_file",
+                json!({"path": "b.txt", "content": "x"}),
+            )]),
+            calls(&[("shell", "shell", json!({"command": "true"}))]),
+            calls(&[(
+                "todo",
+                "todo_write",
+                json!({"todos": [{"content": "a", "status": "pending"}]}),
+            )]),
+            calls(&[("mcp", "mcp__demo__greet", json!({}))]),
+            calls(&[(
+                "sub",
+                "subagent",
+                json!({"description": "look", "prompt": "look around"}),
+            )]),
+            calls(&[(
+                "wt",
+                "subagent",
+                json!({"description": "edit", "prompt": "edit", "isolation": "worktree"}),
+            )]),
             calls(&[(
                 "memory",
                 "memory_upsert",
@@ -271,7 +271,7 @@ async fn post_tool_use_runs_once_for_every_tool_family() {
         workspace,
         session.clone(),
         ApprovalMode::Trust,
-        Some(8),
+        Some(14),
     )
     .with_memory(Some(MemoryRuntime::lexical()))
     .with_extensions(mcp)
