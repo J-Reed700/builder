@@ -1,98 +1,65 @@
 # Testing
 
-Builder is tested across four deterministic layers using disposable workspaces and scripted local HTTP endpoints (no model credentials or downloads required):
-
-1. **Rust unit & integration** (`src/`, `crates/`, `tests/*/`)
-2. **Web client unit** (`tests/web/` via Jest + jsdom against real `remote/web/js/*.js` ES modules)
-3. **End-to-end browser** (`tests/browser/` via Playwright against a real `builder remote` process)
-4. **Real terminal PTY** (`tests/terminal/*.py` on Linux/macOS) + **offline retrieval gates** (`eval/retrieval/`)
-
-## Running the suite
-
-Requires Rust 1.95+, Node.js 22+, and Python 3.11+.
+You need Rust 1.95+, Node.js 22+ and Python 3.11+. No test needs a model or an API
+key.
 
 ```sh
 npm ci
-npx playwright install chromium firefox webkit   # add --with-deps on Linux
+npx playwright install chromium firefox webkit    # on Linux, add --with-deps
 npm run test:all
 ```
 
-Focused runs:
-
-```sh
-# Rust
-cargo test --workspace --locked
-cargo test --locked --test remote
-cargo test --locked --test cli input_properties::
-cargo test --locked -p builder-provider --test sse_boundaries
-
-# Web & browser
-npm test                                         # Jest + coverage
-npm run test:unit:watch
-npm run test:browser -- --project=chromium
-npm run test:browser:ui
-
-# Runner options
-python3 scripts/test.py --skip-browsers
-python3 scripts/test.py --docker                 # includes Docker gateway test (tests/remote/container.py)
-
-# Real terminal PTY suites (Linux / macOS)
-cargo build --locked
-python3 tests/terminal/smoke.py target/debug/builder          # paste, layout, resize (--clipboard on macOS)
-python3 tests/terminal/interrupt.py target/debug/builder      # Ctrl+C, rewind, cancel, resume
-python3 tests/terminal/compact.py target/debug/builder        # auto/manual compaction & recovery
-python3 tests/terminal/pipeline.py target/debug/builder       # /settings menu
-python3 tests/terminal/memory.py target/debug/builder         # /memory menu
-python3 tests/terminal/review_panel.py target/debug/builder   # /review --models & Ctrl+C
-
-# Offline retrieval regression corpus
-cargo run --locked --example retrieval_eval -- eval/retrieval/cases.json
-```
-
-## What each layer covers
-
-| Layer | Location | Scope |
+| Tests | Where | Run with |
 | --- | --- | --- |
-| Rust unit & integration | `src/`, `crates/`, `tests/*/` | Persistence, tool claims, crash/uncertainty recovery, permissions, retries, SSE/UTF-8 property tests, composer model tests (32k ops), compaction, memory, code index, research, scheduling, CLI subprocesses, architecture boundary enforcement, in-process gateway pairing |
-| Jest + jsdom | `tests/web/` | Production ES modules (`remote/web/js/app.js`): auth, drafts, approvals/grants, command palette, undo confirmation, plan mode, attachments, dialogs, polling backoff, pagination, queued sends, stale responses, focus |
-| Playwright | `tests/browser/` | Desktop Chromium/Firefox/WebKit + Pixel/iPhone profiles against live `builder remote`: login/reload/disconnect, Unicode history, approved/denied writes, read-only ceiling, lost acks, pause/retry/cancel, compaction, hostile HTML |
-| Unix PTY | `tests/terminal/*.py` | Bracketed paste, 1 MiB paste folding, resize, Ctrl+C interrupt/steer/rewind, compaction, `/settings`, `/memory`, `/review --models` |
-| Retrieval gates | `eval/retrieval/`, `tests/memory/retrieval_eval_cli.py` | Recall/MRR/abstention quality gates and manifest hash checks |
-| Docker gateway | `tests/remote/container.py` | End-to-end container pairing, outbound WS relay, proxy identity auth, browser approval, host mutation |
+| Rust | `src/`, `crates/`, `tests/` | `cargo test --workspace --locked` |
+| Browser client | `tests/web/` | `npm test` |
+| Browser client with a real host | `tests/browser/` | `npm run test:browser` |
+| Terminal (Linux, macOS) | `tests/terminal/*.py` | `cargo build --locked && python3 tests/terminal/smoke.py target/debug/builder` |
+| Code search | `eval/retrieval/` | `cargo run --locked --example retrieval_eval -- eval/retrieval/cases.json` |
+| Gateway in Docker | `tests/remote/container.py` | `python3 scripts/test.py --docker` |
 
-Playwright fails on any uncaught browser JS error, disables automatic retries, and saves screenshots, video, traces, and host logs on failure (`npx playwright show-report` or `npx playwright show-trace path/to/trace.zip`).
+`npm run test:all` runs everything except the Docker test.
+`python3 scripts/test.py --skip-browsers` leaves out Playwright. Tests that need a
+real model are described in [Evaluations](EVALUATIONS.md).
 
-## Contract fixtures (`tests/web/fixtures/`)
+When a browser test fails, look at it with `npx playwright show-report`.
 
-The Jest suite tests the web client against JSON captured from real Rust host routes:
+## Fixtures
 
-- Rust tests in `tests/remote/host.rs` assert responses via `assert_fixture("<name>", &value)`.
-- Jest tests load the same file via `fixture('<name>')` from `tests/web/harness.cjs` (do not hand-write server JSON in JS tests).
+The browser client's tests use JSON captured from the real host, in
+`tests/web/fixtures/`. Don't write those files by hand. If you change a response,
+update them and check the difference:
 
 ```sh
-cargo test --test remote                      # fails when a fixture drifts
-UPDATE_FIXTURES=1 cargo test --test remote    # regenerate fixtures; review diff
+UPDATE_FIXTURES=1 cargo test --test remote
 npm test
 ```
 
-When adding a route fixture, replace nondeterministic IDs, timestamps, or paths with constants in the Rust test before calling `assert_fixture`, then run once with `UPDATE_FIXTURES=1`.
+For a new fixture, replace IDs, times and paths with fixed values before calling
+`assert_fixture`.
 
 ## Coverage
 
-- **Web (`jest.config.cjs`):** Enforced across all files under `remote/web/` — 100% lines, 100% functions, 99% statements, 94% branches. Reports write to `coverage/web/`.
-- **Rust (`cargo-llvm-cov`):**
-  ```sh
-  rustup component add llvm-tools-preview
-  cargo install cargo-llvm-cov --locked --version 0.9.1
-  npm run test:coverage:rust     # workspace crates -> coverage/rust/html/index.html
-  npm run test:coverage:all      # includes PTY, retrieval, and Chromium coverage (Linux/macOS)
-  ```
+`npm test` fails if the browser client drops below 100% of lines and functions, 99%
+of statements or 94% of branches. Rust has a minimum per package in
+`tests/coverage/baseline.json`:
 
-Live model evaluations are opt-in and ignored in the default suite; see [EVALUATIONS.md](EVALUATIONS.md).
+```sh
+rustup component add llvm-tools-preview
+cargo install cargo-llvm-cov --locked --version 0.9.1
+npm run test:coverage:rust    # report in coverage/rust/html/index.html
+```
 
-## Writing regressions
+## CI
 
-1. Reproduce at the smallest boundary; assert preserved history, exact output, denied side effects, or request counts.
-2. For UI/interactive bugs, add a Playwright or PTY scenario alongside the unit test using condition-based waits (no fixed sleeps).
-3. For write/mutation failure paths, prove no automatic replay occurs.
-4. Never weaken assertions, exclude production files from coverage, or add retries to mask flakes.
+Checks run on pull requests and on `main`. `scripts/changed_parts.py` looks at the
+changed files: a docs-only change skips the tests, and a change to the browser client
+runs only its own. Anything else runs everything. Windows and macOS each run as two
+jobs, one for the `builder` package and one for the rest.
+
+## Writing tests
+
+- Test at the smallest level that shows the problem.
+- Wait for a condition, not for a fixed time.
+- For a failed edit or command, check that it isn't run again.
+- Don't add retries or lower a minimum to get a test to pass.

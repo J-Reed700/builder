@@ -1,240 +1,154 @@
 # Remote control
 
-[README](../README.md) · [Quick start](../remote/README.md)
-
-Builder Gateway is the public relay for a Builder process running on your machine. Your computer opens an outbound WebSocket to the gateway—no container needs access to your host filesystem, SQLite database, model credentials, or Docker socket.
+To set this up, start with [Builder Remote](../remote/README.md). This page has the
+details: proxy requirements, connection behavior, limits and the HTTP API.
 
 ```text
-Browser ──HTTPS──> reverse proxy / tunnel ──HTTP──> Builder Gateway (:8080)
-                                                          ▲
-                                                          │ outbound WSS
-                                                          │
-                                                 Builder host process
-                                                 workspace · model · SQLite · tools
+Browser ──HTTPS──> your proxy or tunnel ──> Builder Gateway (:8080)
+                                                  ▲
+                                                  │ WebSocket opened by your computer
+                                                  │
+                                             Builder on your computer
 ```
 
----
+The gateway only passes requests on. Your files, model keys and sessions stay on your
+computer.
 
-## Reverse-proxy contract
+## Proxy requirements
 
-Works behind Caddy, Nginx, Traefik, HAProxy, Pangolin/Newt, or any authenticated tunnel. Your proxy must:
+Any proxy or tunnel that supports WebSockets works. It must:
 
-- Terminate HTTPS and forward HTTP + WebSocket upgrades to port `8080`.
-- Authenticate browser routes and set `BUILDER_GATEWAY_AUTH_HEADER` to a stable user identity (stripping any client-supplied value).
-- Exempt `/api/gateway/connect` from interactive browser login (Builder authenticates it with a one-time pairing code or saved 256-bit device credential).
-- Set `BUILDER_GATEWAY_ORIGIN` to the exact browser origin (no path or trailing slash). Never expose port `8080` directly to the internet.
+- handle HTTPS and forward requests and WebSocket upgrades to port `8080`
+- sign users in, and set the header named in `BUILDER_GATEWAY_AUTH_HEADER` to a fixed
+  user ID, replacing any value the client sent
+- let `/api/gateway/connect` through without a login, since Builder checks a pairing
+  code or saved key there
 
-### Spoofing protection on shared networks
+Set `BUILDER_GATEWAY_ORIGIN` to the address you open in the browser, without a path or
+trailing slash. Never expose port `8080` to the internet.
 
-When running on a shared Docker network, set one or both of:
+If other containers can reach the gateway, they could fake the user header. Set one or
+both of these, and other requests get `403`:
 
-- `BUILDER_GATEWAY_PROXY_SECRET` — shared secret (>= 16 bytes, no leading/trailing whitespace; gateway refuses to start otherwise) sent by your proxy in `X-Builder-Proxy-Secret` (override header name with `BUILDER_GATEWAY_PROXY_SECRET_HEADER`).
-- `BUILDER_GATEWAY_TRUSTED_PROXIES` — comma-separated peer IPs, CIDRs, or `loopback`.
+- `BUILDER_GATEWAY_PROXY_SECRET`: at least 16 bytes, sent by your proxy in
+  `X-Builder-Proxy-Secret` (change the name with `BUILDER_GATEWAY_PROXY_SECRET_HEADER`)
+- `BUILDER_GATEWAY_TRUSTED_PROXIES`: IP addresses, ranges or `loopback`, separated by
+  commas
 
-If either is set, browser API requests failing the check return `403`. Without either, the gateway logs a startup warning.
+`BUILDER_GATEWAY_AUTH_HEADER=none` turns off sign-in. Use it only for tests on your own
+machine.
 
----
+## Pairing
 
-## Deployment
+A pairing code works for 10 minutes and for one computer. The computer then saves a key
+under `remote-gateways/` in its data directory and doesn't need a code again. If the
+key is lost, create a new code. That replaces the old key.
 
-### Standalone Docker Compose
-
-```sh
-cp remote/.env.example remote/.env
-```
-
-```dotenv
-BUILDER_GATEWAY_ORIGIN=https://builder.example.com
-BUILDER_GATEWAY_AUTH_HEADER=X-Authenticated-User
-COMPOSE_FILE=compose.yaml
-```
-
-```sh
-cd remote && docker compose up -d
-```
-
-Binds `127.0.0.1:8080` by default and persists enrollment in the `builder-gateway-data` volume (runs unprivileged, `no-new-privileges`). Add `proxy-network.yaml` with `BUILDER_PROXY_NETWORK=<name>` if your proxy lives on an external Docker network. `BUILDER_GATEWAY_AUTH_HEADER=none` is for loopback-only local testing.
-
-To build from source instead of pulling `ghcr.io/j-reed700/builder-gateway:latest`:
-
-```sh
-docker compose -f remote/compose.yaml -f remote/compose.build.yaml build builder-gateway
-```
-
-### Pangolin / Newt stack
-
-Put `BUILDER_GATEWAY_ORIGIN=https://builder.example.com` and `BUILDER_DOMAIN=builder.example.com` in your existing Newt stack's `.env`, then merge:
-
-```sh
-docker compose \
-  -f compose.yml \
-  -f /path/to/builder/remote/compose.yaml \
-  -f /path/to/builder/remote/pangolin-labels.yaml \
-  up -d builder-gateway
-```
-
-`pangolin-labels.yaml` configures Pangolin SSO and exempts only `/api/gateway/connect`. If Newt runs on a separate network, pass `BUILDER_PROXY_NETWORK=pangolin-network` and `-f remote/proxy-network.yaml`.
-
-### Local direct mode (no Docker)
-
-```sh
-builder -C /path/to/project remote [--listen 127.0.0.1:7432] [--origin URL]
-```
-
-Open `http://127.0.0.1:7432` and paste the token from the file path printed at startup.
-
----
-
-## Pairing and Linux systemd service
-
-1. Open `BUILDER_GATEWAY_ORIGIN`, sign in through your proxy, and click **Generate connect command** (codes expire after 10 minutes and bind to one device).
-2. Run the command in your workspace root:
-
-```sh
-cd /path/to/project
-builder remote connect https://builder.example.com --code CODE_FROM_DASHBOARD
-```
-
-After pairing, Builder saves the device credential under `<data-dir>/remote-gateways/` (mode `0600`). Subsequent runs omit `--code`:
-
-```sh
-builder -C /path/to/project remote connect https://builder.example.com
-```
-
-Generating a new invitation from the same signed-in user replaces the paired device credential (also the recovery flow if a host credential is lost). One gateway controls one host; each new browser chat picks a subfolder under the workspace root.
-
-### Systemd user service (Linux)
-
-Installs without `sudo` and pairs the host:
-
-```sh
-remote/install-host-service.sh \
-  --gateway https://builder.example.com \
-  --code CODE_FROM_DASHBOARD \
-  --workspace /path/to/project
-```
-
-Put any env vars needed by model profiles in `~/.config/builder/remote.env`, then:
-
-```sh
-systemctl --user status builder-remote
-systemctl --user restart builder-remote
-journalctl --user -u builder-remote -f
-```
-
-Enable systemd lingering (`loginctl enable-linger $USER`) if the host should stay connected after logout. Remove with `systemctl --user disable --now builder-remote`.
-
----
+One gateway connects to one computer and belongs to the user who paired it. Each chat
+can use a different folder under the workspace.
 
 ## Connection lifecycle
 
-Each stage has a hard deadline:
+Builder reconnects by itself:
 
-| Stage | Deadline | Purpose |
-| --- | --- | --- |
-| Dial | 10s DNS/TCP, 15s TLS + WS upgrade | Aborts hung proxies |
-| Handshake | 8s send hello, 10s gateway reply | Aborts unresponsive gateways |
-| Link | 50s without any inbound frame | Detects half-open NAT/tunnel drops |
+| Problem | What Builder does |
+| --- | --- |
+| Network error, timeout, `408`, `425`, `429`, `5xx` | Retries after 1 to 60 seconds |
+| Login page, `401`, `403`, `404`, TLS error | Retries after 15 seconds to 5 minutes, and says what to fix |
+| Gateway refuses the saved key | Exits with status `78` after three refusals; pair again |
+| Invalid code or address | Exits with status `78` |
 
-- **Keepalives:** Host pings after 15s idle; gateway pings every 20s and drops hosts silent for 60s. Outbound writes time out after 30s (`TCP_USER_TIMEOUT = 55s` on Linux).
-- **Concurrency:** Up to 32 relayed requests in flight (`503` above cap), 128 KiB request limit, 8 MiB response limit, 12s relay deadline.
-- **Systemd integration:** Sends `READY=1`, live `STATUS=` lines, and watchdog pings (`WatchdogSec=60s`). Restarts automatically except on exit status `78`.
+A connection with no traffic for 50 seconds counts as lost.
 
-### Failure classification
+## Limits and permissions
 
-| Class | Examples | Behavior |
-| --- | --- | --- |
-| **Transient** | DNS/TCP reset, timeouts, `408`, `425`, `429`, `5xx` (e.g. tunnel `502–504`) | Exponential jittered backoff `1s..60s` (honors `Retry-After` up to 5m). Resets after 30s healthy link. |
-| **Misconfigured** | Login redirect (`302`), `401`, `403`, `404`, TLS errors, protocol mismatch | Slow backoff `15s..5m` with diagnostic message; recovers automatically once fixed. |
-| **Rejected** | Gateway refused saved device credential | Slow backoff; exits `78` after 3 consecutive refusals (`re-pair this computer`). |
-| **Fatal** | Invalid pairing code, bad URL, credential write failure, oversized wire frame | Exits `78` immediately with cause. |
+- The host's `--approval` is the most a browser can use. A chat can be stricter, never
+  looser. A session started in the terminal as `read-only` stays that way.
+- `--model`, `--base-url` and similar options apply only to the profile the host
+  started with. `--profile NAME` fixes the profile for every chat.
+- A browser can change the model, sampling, limits and roles, but not server addresses,
+  keys, headers or `extra_body`.
+- Project settings, hooks, MCP servers and skills load only in
+  [trusted](CLI_GUIDE.md#trusting-a-repository) folders.
+- Up to four chats run at once. A run continues if the browser disconnects.
+- An approval request expires after two minutes.
+- A message is never sent twice automatically. If the browser says a result is
+  uncertain, look at the chat before sending again.
+- Requests are limited to 128 KiB and responses to 8 MiB.
 
----
+The browser can't open hidden files, ignored files, credentials, or links that lead
+outside the folder.
 
-## Host flags, permissions, and overrides
+## HTTP API
 
-- **Host approval ceiling:** The host's `--approval` (`read-only < ask < trust`) is a hard ceiling. Per-run `approval` in `POST /api/run` may keep or tighten it; escalation returns `403`. Sessions started in the terminal with `--approval read-only` stay locked read-only (`approval_locked: true`).
-- **Host CLI flags:** `--model`, `--base-url`, `--set`, and `--pipeline` work on `builder remote` and `builder remote connect`. Endpoint-bound flags (`--model`, `--base-url`, `api`, `context_tokens`, `max_output_tokens`, `completion.*`, `extra_body.*`, etc.) apply only to the profile/endpoint the host started on; portable flags (`stream`, `tools`, compaction, timeouts, `--pipeline`) apply to all profiles. Passing `--profile NAME` pins every chat to that profile.
-- **Remote override rule:** Browser/API clients may tune model behavior (`stream`, `tools`, compaction, timeouts, `pipeline.*`, sampling, `reasoning_effort`, `reasoning_budget_tokens`, `context_tokens`, `max_output_tokens`, `reasoning_history`) and per-session `routing.*` roles (validated against the host's configured profiles). Destination keys (`base_url`, `api`, `api_key_env`, `headers.*`, `env_headers.*`, `extra_body.*`) are rejected with `400`.
-- **Workspace trust:** Remote chats load `.builder/mcp.json`, hooks, skills, and project settings only for workspaces trusted in `config.toml`.
-- **No automatic replay:** The browser and gateway never retry a `POST`. Duplicate `request_id` UUIDs are rejected for the process lifetime (up to 4,096 runs). A browser disconnect leaves running work active; click **Pause run** to cancel. Up to 4 chats run concurrently.
+Every `/api/*` route needs sign-in: the proxy's user header through the gateway, or the
+token printed by `builder remote` locally. Requests that change something also need the
+exact `Origin`. Errors are returned as `{"error": "..."}`.
 
----
-
-## HTTP API reference
-
-All `/api/*` routes require auth (reverse-proxy identity header through the gateway, or the local bearer token in direct mode). Mutations also require the exact configured `Origin` header. Errors return `{"error": "..."}`.
-
-### Gateway routes
+### Gateway
 
 | Route | Purpose |
 | --- | --- |
-| `GET /healthz` | Health probe (no private state) |
-| `GET /api/gateway/status` | Paired and host-connected status |
-| `POST /api/gateway/invitations` | Create 10-minute single-device pairing command |
-| `GET /api/gateway/connect` | Host WebSocket upgrade (bypasses browser SSO) |
-| `/api/*` | Authenticated relay to connected host |
+| `GET /healthz` | Health check |
+| `GET /api/gateway/status` | Whether a computer is paired and connected |
+| `POST /api/gateway/invitations` | Create a pairing code |
+| `GET /api/gateway/connect` | The computer's WebSocket |
 
-### Host chat & run routes
+All other `/api/*` requests go to the connected computer.
 
-| Route | Purpose / payload |
-| --- | --- |
-| `GET /api/status` | Host state, `approval_ceiling`, `approval_locked`, active runs, pending `approval` (`id`, `tool`, `description`, `grant`), and `usage` |
-| `GET /api/commands` | Slash-command metadata table for the web palette |
-| `GET /api/folders` | Selectable workspace subfolders under host root |
-| `POST /api/run` | Start a turn (`202`). Accepts `request_id`, `session`, `operation`, `profile`, `workspace`, `approval`, `model`, `overrides`, `plan_mode`, `auto_execute`, `attachments` (<= 16 paths, <= 256 KiB text; images <= 5 MiB each / 20 MiB total) |
-| `POST /api/approval` | Answer pending prompt: `{"run_id", "approval_id", "allow", "scope": "once"\|"grant"}` (grants live in host memory per chat and clear on profile switch, archive, or restart) |
-| `GET /api/sessions/{id}` | Session metadata: `profile`, `model`, `overrides`, `override_warnings`, `archived`, `tip`, `approval_locked`, `plan_mode`, `todos` |
-| `GET /api/sessions/{id}/messages` | Paginated transcript (supports `include_archived`; images reported as metadata, never raw bytes) |
-| `GET /api/sessions/{id}/routing` | Effective role routing table, refusals, and selectable profile/model targets |
-| `POST /api/sessions/{id}` | Session actions (`409` while running): see table below |
-| `GET /api/sessions/{id}/subagents` | Live and recorded subagents for the chat |
-| `POST /api/sessions/{id}/subagents/{sid}/stop` | Stop a live subagent (`{"stopped": bool}`) |
-| `POST /api/sessions/{id}/subagents/{sid}/message` | Send a follow-up message to a subagent's child session |
-
-#### `POST /api/sessions/{id}` actions
-
-| `action` | Fields | Behavior |
-| --- | --- | --- |
-| `rename`, `archive`, `cancel` | title / flag | Rename, archive/restore, or cancel pending turn |
-| `rewind` | `expected_tip`, `restore_files?`, `confirm?` | Archive last turn, return `draft` (null if > 64 KiB); optional file restore |
-| `undo` | `expected_tip`, `turns?` (1–100), `restore_files?`, `confirm?` | Archive last `N` turns; optional file restore |
-| `clear` | `expected_tip` | Archive conversation and start fresh in same session (clears grants) |
-| `set_overrides` | `model?`, `set?`, `unset?`, `clear?` | Update session model, overrides, or per-session `routing.*` (max 32 ops) |
-| `switch_profile` | `profile`, `model?` | Switch profile (clears overrides & grants unless reloading same endpoint) |
-| `escalate` | *(none)* | Hand off to `routing.reviewer` (`409` if unconfigured/already escalated) |
-
-*File restore on `undo`/`rewind` with `restore_files: true`:* `read-only` host or `approval_locked` chat → `403`; `ask` host → `409 {"needs_confirmation": true, "files": [...]}` until repeated with `confirm: true`; `trust` host → restores directly.
-
-### Files, schedules, memories, and diagnostics
+### Chats
 
 | Route | Purpose |
 | --- | --- |
-| `GET /api/files?workspace=&path=` | List non-hidden, non-ignored, non-sensitive entries inside workspace |
-| `GET /api/file?workspace=&path=` | Read UTF-8 file (capped at 64 KiB; `403` hidden/sensitive/symlink escape, `413` binary) |
-| `GET /api/schedules?workspace=` | List schedules at or under workspace |
-| `POST /api/schedules` | Create read-only schedule (`request_id`, `workspace?`, `cadence`, `prompt`, `profile?`). Cadence requires keyword (`every 30m`, `in 20m`, `at <rfc3339>`, `cron <5-fields> [tz]`). Caps: 50/folder, 200/host. `read-only` host → `403`. |
-| `POST /api/schedules/{id}` | `{"action": "pause"\|"resume"\|"delete"}` (`resume` on a `trust` schedule requires a `trust` host) |
-| `GET /api/memories?workspace=&query=` | List or search **project notes only** (`@user` preferences are never exposed remotely) |
-| `POST /api/memories` | `{"workspace"?, "action": "pin"\|"unpin"\|"forget", "key"}` or `{"action": "consolidate"}` (`read-only` → `403`) |
-| `GET /api/diagnostics` | Non-probing `doctor` checks (config, storage, profile, workspace, extensions; paths shown relative or `~`) |
+| `GET /api/status` | Running chats, waiting approvals and token use |
+| `GET /api/events` | The same as a live stream (local only; the gateway doesn't pass it on) |
+| `GET /api/commands`, `/api/profiles`, `/api/models`, `/api/folders` | What the browser can offer |
+| `POST /api/run` | Send a message: `request_id`, `session`, `operation`, `profile`, `workspace`, `approval`, `model`, `overrides`, `plan_mode`, `auto_execute`, `attachments` |
+| `POST /api/pause` | Pause a run |
+| `POST /api/approval` | Answer an approval: `run_id`, `approval_id`, `allow`, `scope` (`once` or `grant`) |
+| `GET /api/sessions/{id}` | A chat's settings and state |
+| `GET /api/sessions/{id}/messages` | Its messages, in pages |
+| `GET /api/sessions/{id}/routing` | Its roles and the models they can use |
+| `POST /api/sessions/{id}` | Change it (see below) |
+| `GET /api/sessions/{id}/subagents` | Its subagents |
+| `POST /api/sessions/{id}/subagents/{sid}/stop` | Stop a subagent |
+| `POST /api/sessions/{id}/subagents/{sid}/message` | Send a subagent a message |
 
-**File policy** (shared by `/api/files`, `/api/file`, and run attachments): blocks dotfiles (`.git`, `.builder`, `.env*`), sensitive credential paths (SSH/cloud/kube/docker/terraform/keys), gitignored files, symlinks escaping the folder (verified via open fd), multi-hardlink files, and FIFOs/devices.
+`POST /api/sessions/{id}` takes an `action`. It returns `409` while the chat is running.
 
----
+| Action | Fields |
+| --- | --- |
+| `rename`, `archive`, `cancel` | A title or flag |
+| `rewind` | `expected_tip`, `restore_files`, `confirm` |
+| `undo` | `expected_tip`, `turns` (1 to 100), `restore_files`, `confirm` |
+| `clear` | `expected_tip` |
+| `set_overrides` | `model`, `set`, `unset`, `clear` |
+| `switch_profile` | `profile`, `model` |
+| `escalate` | |
+
+With `restore_files`, a host in `ask` mode first answers `409` with the list of files.
+Send the request again with `confirm: true`.
+
+### Files, schedules and memory
+
+| Route | Purpose |
+| --- | --- |
+| `GET /api/files`, `/api/files/search`, `/api/file` | List, search and read files (64 KiB at most) |
+| `GET /api/changes` | Uncommitted Git changes |
+| `GET /api/schedules`, `POST /api/schedules` | List or add tasks (read-only tasks; 50 per folder, 200 in all) |
+| `POST /api/schedules/{id}` | `pause`, `resume` or `delete` |
+| `GET /api/memories`, `POST /api/memories` | Show project notes, or `pin`, `unpin`, `forget`, `consolidate` |
+| `GET /api/diagnostics` | The checks from `builder doctor` that don't contact a model |
 
 ## Troubleshooting
 
-| Symptom | Fix |
+| Problem | Fix |
 | --- | --- |
-| Dashboard says host is offline | Run `systemctl --user status builder-remote` (check its `Status:` line) or inspect `builder remote connect` output. |
-| Service failed with exit status `78` | Permanent rejection (often re-paired elsewhere). Check `Status:`, generate a new connect command, and re-run pairing. |
-| Connector logs `502` / `503` / `504` | Proxy/tunnel reconnecting; connector retries automatically. |
-| Connector logs `302`, `401`, or `403` | Exempt only `/api/gateway/connect` from browser SSO. |
-| Browser receives `401` | Verify proxy forwards `BUILDER_GATEWAY_AUTH_HEADER`. |
-| Browser receives `403` | Check `BUILDER_GATEWAY_PROXY_SECRET` header or `BUILDER_GATEWAY_TRUSTED_PROXIES`. |
-| Dashboard says another user owns gateway | Sign in with the user who paired it, or reset with `docker compose down -v` (deletes enrollment only; never touches host data). |
-| Pairing code rejected | Codes expire after 10 minutes and bind to one device; generate a fresh one. |
-| Send reports an uncertain result | Check chat history/status before resending; do not blindly resubmit. |
-| Session already open | Exit the terminal or other Builder process holding that session lock. |
-| Missing model credentials in service | Add env vars to `~/.config/builder/remote.env` and restart `builder-remote`. |
+| Computer shows as offline | Check the output of `builder remote connect`, or `systemctl --user status builder-remote` |
+| Service stopped with status `78` | Create a new code and pair again |
+| Connecting gives `302`, `401` or `403` | Exempt `/api/gateway/connect` from your proxy's login |
+| Browser gets `401` | Your proxy isn't sending the user header |
+| Browser gets `403` | Check the proxy secret or trusted proxies |
+| Gateway belongs to another user | Sign in as that user, or reset it with `docker compose down -v` (this only removes the pairing) |
+| Session already open | Close it in the terminal or the other process |
+| Model key missing in the service | Add it to `~/.config/builder/remote.env` and restart the service |

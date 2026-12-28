@@ -1,193 +1,180 @@
 # Architecture
 
-Builder is a local-first coding agent runtime written in Rust. Its central design rule is that **the SQLite journal owns conversation state; the model connection does not.**
+Builder is a Rust workspace of ten packages. The main rule: the SQLite journal owns
+the conversation. A model connection can fail at any point without losing or
+corrupting it.
 
-## Crate boundaries and dependency layers
+## Packages
 
-The workspace enforces an inward dependency rule across 10 packages (checked automatically by `tests/architecture/main.rs`, with `unsafe_code = "forbid"` workspace-wide):
-
-```text
-Frontends       builder (CLI, terminal, remote host), builder-gateway, builder-remote-protocol
-                    │
-Application     builder-app (agent loop, session service, memory, research, code index, scheduling, doctor)
-                    │
-Infrastructure  builder-store (SQLite), builder-provider (HTTP/SSE/local server), builder-tools, builder-embedding
-                    │
-Configuration   builder-config (layers, profiles, overrides, trust, imports, atomic/locked files)
-                    │
-Domain          builder-core (domain values, pure interpretation, repository & embedder ports)
-```
-
-| Crate | Owns | Does not own |
-| --- | --- | --- |
-| `builder-core` | Domain types (`Message`, `ToolOutcome`, `ProviderState`, etc.), pure interpretation, repository & `Embedder` ports | SQL, config files, HTTP, terminal UI, tool execution |
-| `builder-config` | Config layers (`Stack`), `ProfileOverrides`, presets, workspace `trust::Gate`, imports, atomic/locked file I/O | Durable sessions, transport, UI |
-| `builder-store` | Private SQLite connections, transactional migrations, `Store` implementing all repository ports, session/index/scheduler OS locks | Config policy, transport, UI |
-| `builder-provider` | `Provider` trait, `Endpoint`, wire protocols, retry classification, SSE streaming, `llama-gate`, managed `llama-server` | Durable messages, permissions, filesystem execution |
-| `builder-embedding` | Pinned local MiniLM ONNX model setup and CPU inference | Chat transport, retrieval policy, durable memory |
-| `builder-tools` | Typed tool actions/schemas, `Workspace` path confinement & OCC edits, shell/`bwrap` sandbox, hooks, MCP, skills, Tree-sitter/LSP | Model calls, conversation policy, permission UI |
-| `builder-remote-protocol` | Transport-neutral host/gateway messages and embedded web asset table | HTTP/WS routing, auth, app state |
-| `builder-gateway` | Enrollment, reverse-proxy identity auth, host connection registry, bounded request relay | Agent orchestration, workspace access, model calls |
-| `builder-app` | `Agent<P>`, `session::Session`, context budget & compaction, routing, memory, research, code index, scheduling, diagnostics | Terminal rendering, HTTP routing, opening `Store` |
-| `builder` | Composition root (`main.rs`), CLI grammar (`cli.rs`), one-shot commands, terminal UI/input, Axum remote host + WS connector | Agent policy, durable state, wire protocols |
-
-### Module map
+Each layer depends only on the layers below it. `tests/architecture/main.rs`
+enforces this, and `unsafe` code is forbidden.
 
 ```text
-src/                        CLI & frontends (root `builder` package)
-├── main.rs                 composition root
-├── cli.rs                  clap grammar and global flags
-├── commands/               one-shot CLI handlers (config, local, memory, schedules, service, trust, ...)
-├── terminal/               interactive/ (session loop, commands, permissions), input/ (buffer, layout, menus), ui/ (markdown, renderer)
-├── remote/                 Axum host API, auth, run execution, connection/ (resilient outbound WS client)
-└── presentation/           shared formatters and single slash-command table (`command_table.rs`)
-
-crates/builder-app/src/
-├── agent/                  run loop, request assembly, allowance, compaction, routing/, subagents, instructions, mcp_bridge, completion
-├── bootstrap/              shared startup stack, profile resolution, system prompt, image GC
-├── session/                use-case service shared by terminal and remote host (`Session`, `Switch`, `OverridesMut`)
-├── memory/                 extraction, hybrid retrieval, consolidation, idle KV-cache guard, shared ops
-├── retrieval/              shared `EmbeddingRuntime` (fingerprints, deadlines, cache) + eval harness
-├── code_index/             query fusion, watcher, background refresh
-├── research/               evidence freshness, candidates, review/analysis, procedural recall
-├── scheduling/             durable local daemon loop
-└── diagnostics/            `doctor` checks and active endpoint conformance probes
+Frontends       builder, builder-gateway, builder-remote-protocol
+Application     builder-app
+Infrastructure  builder-store, builder-provider, builder-tools, builder-embedding
+Configuration   builder-config
+Domain          builder-core
 ```
 
-### Key decoupling patterns
+| Package | Responsible for |
+| --- | --- |
+| `builder-core` | Domain types and the traits storage and embedding implement. No I/O. |
+| `builder-config` | `config.toml`, profiles, project settings, trust, imports |
+| `builder-store` | SQLite, migrations, session and scheduler locks. The only package with SQL. |
+| `builder-provider` | Requests to model servers, streaming, retries, the managed `llama-server` |
+| `builder-embedding` | The local embedding model |
+| `builder-tools` | Tool schemas and execution, path checks, sandbox, hooks, MCP, skills, language servers |
+| `builder-app` | The agent loop, sessions, compaction, routing, review, memory, code index, research, scheduling |
+| `builder-remote-protocol` | Messages between host and gateway, and the embedded web client |
+| `builder-gateway` | The public relay: pairing, login checks, forwarding requests |
+| `builder` | Command line, terminal UI and the browser host. `main.rs` connects everything. |
 
-- **Ports and adapters:** Domain contexts declare narrow repository traits (`SessionRepository`, `JournalRepository`, `TurnRepository`, `FileCheckpointRepository`, `ExecutionRepository`, `UsageRepository`, `ImageRepository`, `MemoryRepository`, `ResearchRepository`, `CodeIndexRepository`, `ScheduleRepository`, `SessionLocks`, `Reopen`). `builder-store::Store` implements them all; frontends open `Store` and pass it in so `builder-app` has no non-test dependency on `builder-store`.
-- **Static provider dispatch:** `Agent<P: Provider>` uses static dispatch without `async-trait`; nested subagents wrap the parent's provider through an object-safe `DynProvider` once to avoid unbounded monomorphization.
-- **Narrow capabilities:** Code indexing accepts `Option<&EmbeddingRuntime>`, not the whole `MemoryRuntime`. Terminal input modules (`src/terminal/input/`) cannot import `builder-provider`, HTTP, or SQLite (enforced by `tests/architecture/main.rs`).
+`builder-app` works against the traits in `builder-core`, not `builder-store`. The
+frontend opens the `Store` and passes it in. The terminal, the browser host and
+`builder acp` all use the same `session::Session`, so profile, routing and undo
+behave the same in each.
 
----
-
-## Turn state machine
+## A turn
 
 ```mermaid
 stateDiagram-v2
     [*] --> Ready
-    Ready --> Pending: commit user message
-    Pending --> Generating: send active checkpoint + recent messages
-    Generating --> Generating: discard partial and retry
-    Generating --> Pending: attempts exhausted or cancelled
-    Generating --> Ready: commit complete assistant answer
-    Generating --> ToolsPending: commit complete assistant tool calls
-    ToolsPending --> ToolClaimed: persist execution claim
-    ToolClaimed --> ToolRecorded: execute and atomically commit result + message
-    ToolRecorded --> ToolsPending: more calls in batch
-    ToolRecorded --> Pending: all results ready
-    ToolClaimed --> NeedsInspection: mutating call interrupted without durable result
-    ToolClaimed --> ToolRecorded: side-effect-free call interrupted; closed as retryable failure
-    NeedsInspection --> Pending: record uncertainty and explicit continuation
+    Ready --> Pending: save user message
+    Pending --> Generating: send request
+    Generating --> Generating: discard partial reply, retry
+    Generating --> Pending: out of attempts, or paused
+    Generating --> Ready: save answer
+    Generating --> ToolsPending: save tool calls
+    ToolsPending --> ToolClaimed: save claim
+    ToolClaimed --> ToolRecorded: run, save result
+    ToolRecorded --> ToolsPending: more calls
+    ToolRecorded --> Pending: all done
+    ToolClaimed --> NeedsInspection: edit or command interrupted
+    ToolClaimed --> ToolRecorded: read interrupted, recorded as failed
+    NeedsInspection --> Pending: user continues
 ```
 
-Readiness is always derived from active committed messages—never from a second in-memory status that could drift across crashes. The `attempts` table is an audit log only, not authoritative turn state.
+The state is worked out from the saved messages each time. There is no separate
+status that could disagree with them.
 
-### Persistence invariants
+These rules must hold:
 
-1. Commit the user message before building any model request.
-2. Build retry requests from committed state; never append partial output to retry input.
-3. A successful provider return must be a complete, validated assistant message.
-4. Commit the entire assistant tool-call batch before dispatching any tool.
-5. Durably claim each call ID before execution; reject call ID reuse across active and archived history.
-6. Store each tool result (with its typed `ToolOutcome`) and conversation message in one transaction.
-7. Never automatically replay a claimed mutating tool without a durable result; halt for inspection.
-8. Hold the session's OS advisory file lock for the agent's full lifetime.
-9. Never silently drop conversation history to fit a context window.
+1. Save the user message before building a request.
+2. Build every retry from saved state. Never include a partial reply. A note added
+   for a retry is not saved.
+3. Save only complete, validated replies.
+4. Save all of a reply's tool calls before running any of them.
+5. Claim each call in the journal before running it. A call ID is never reused.
+6. Save a tool's result and its message in one transaction.
+7. Never rerun an edit or command that has a claim but no result. Stop and let the
+   user look.
+8. Hold the session's file lock for as long as the agent lives.
+9. Never drop history silently to make a request fit.
 
-> **Guarantee boundary:** No local journal can make arbitrary shell commands atomic with SQLite. Builder's guarantee is **no automatic replay of an ambiguous existing call**.
+SQLite can't make a shell command atomic, so rule 7 is the guarantee: Builder may
+not know whether an interrupted command finished, but it won't run it twice.
 
----
+## Failures
 
-## Failure and recovery semantics
-
-| Failure | Behavior |
+| Failure | What happens |
 | --- | --- |
-| Disconnect mid-stream | Discard partial assembly; retry identical committed input |
-| HTTP `408`, `429`, `500`, `502`, `503`, `504`, `529` | Exponential backoff + jitter (honoring `Retry-After`, capped at 5m) up to `max_attempts`, then `fallback` chain |
-| HTTP `400`, `401`, `403`, other non-retryable | Stop immediately with sanitized error; keep turn pending (no failover) |
-| Malformed tool JSON or empty/reasoning-only reply | Discard attempt; retry within `max_attempts` (reasoning-only retries quote the tail and disable thinking where supported) |
-| `length` (`OutputLimit`) finish | Discard partial; retry once per response with up to 2x output allowance (capped at `65,536` and available context) |
-| Invalid SSE framing or unsupported finish reason | Stop without committing or dispatching |
-| Tool error or denial | Commit error/denial tool result for the model |
-| Crash during side-effect-free tool | Close claim as retryable failure on resume/interrupt |
-| Crash during mutating tool | Mark uncertain; halt recovery for user inspection |
-| Context threshold reached | Run deterministic micro-compaction; if still over budget, summarize into atomic checkpoint while keeping originals |
-| Uncompactable context | Preserve original history and stop with an actionable error |
+| Dropped connection, HTTP `408`, `429`, `500`, `502`, `503`, `504`, `529` | Retry the same request with growing pauses, honoring `Retry-After` |
+| Connection timeout | Retry with twice the time to connect, up to 60 seconds |
+| Reply timeout | Retry with both deadlines doubled, until the total would pass an hour |
+| Malformed tool call, or no answer | Retry with a note saying what was wrong |
+| Reply cut off by the output limit | Retry once with a higher limit |
+| `400`, `401`, `403` and other rejections | Stop; the turn stays pending |
+| Tool error or refusal | Save it as the result, so the model sees it |
+| Crash during a read | Record it as failed and continue |
+| Crash during an edit or command | Stop for the user to look |
+| Context too large to compact | Stop with an error; history is untouched |
 
----
+Retries stop at `max_attempts`, and then the `fallback` chain is tried.
+`respond_once` in `endpoint/execute.rs` decides what each retry changes.
 
-## Ownership, cancellation, and panic safety
+## Ownership and cancellation
 
-- **Cancellation:** Dropping a generation future drops its HTTP stream. `Ctrl+C` (or remote Pause) cancels the active future, closes unclaimed calls as cancelled, marks claimed mutating calls uncertain, and returns to a pending state. On Unix, shell tools own a process-group guard terminating non-detached descendants on completion, timeout, or cancellation.
-- **RAII guards:** Session locks, checkout index locks, scheduler daemon locks, terminal raw-mode/bracketed-paste state, temporary candidate/worktree directories, and gateway pending-response registry slots are all drop-guarded.
-- **Panic isolation:** Remote runs, subagents, and manual compaction workers execute inside `catch_unwind` so a single failure cannot take down the host process. Shared in-memory maps/registries recover from poisoned locks (`unwrap_or_else(PoisonError::into_inner)`) because critical sections replace whole values atomically.
+- Dropping a generation future closes its HTTP stream. Pausing cancels it, closes
+  calls that haven't started, and marks a running edit or command as uncertain.
+- On Unix, a shell command runs in its own process group, which is killed when the
+  command ends, times out or is cancelled.
+- Locks, raw terminal mode, temporary worktrees and pending gateway requests are
+  released by drop guards.
+- Browser runs, subagents and manual compaction catch panics, so one failure
+  doesn't take down the host. Shared maps recover from poisoned locks, because each
+  critical section replaces whole values.
 
----
+## Main parts
 
-## Subsystems
+### Model servers
 
-### Provider, wire protocols, and local server
+`Endpoint` in `builder-provider` holds the HTTP client and credentials separately
+from the model, limits and sampling, so `/model` and `/set` don't rebuild the
+client. Each API has a module in `protocol/` for authorizing, encoding and decoding.
+`effort.rs` translates reasoning settings for each model family.
 
-`Endpoint` separates immutable `TransportConfig` (HTTP client, resolved auth headers, base URL, proxy, custom CA cert bytes) from request-scoped `SessionRuntimeConfig` (model, budgets, sampling, `extra_body`), avoiding client rebuilds on `/model` or `/set`. Redirects are disabled and error bodies are scrubbed.
+Some APIs return reasoning that must be sent back unchanged. It is saved as
+`ProviderState` with the API, address and model that produced it, and is only sent
+back to that same combination.
 
-Each protocol module in `builder-provider/src/protocol/` owns auth headers, request encoding, and buffered/streamed decoding over a shared SSE reader (`read_events`) and output validator (`reply::validate`):
+`local_server/` runs one `llama-server` for all sessions. Each session holds a
+lease, and a server in use is never replaced. `endpoint/gate.rs` supports an
+optional router that swaps models on one server; it is only used when the server
+identifies itself as one.
 
-- **`openai.rs`:** Chat Completions, `stream_options.include_usage`, `reasoning_content` (`current_turn`/`strip`/`send`), `<think>` extraction, trivial malformed tool JSON repair, and `llama.cpp` `/props` & `prompt_progress`.
-- **`openai_responses.rs`:** Stateless Responses API (`store: false`, `prompt_cache_key`, `reasoning.encrypted_content` preserved in `ProviderState`).
-- **`anthropic.rs`:** Messages API (`x-api-key`, rejects Pro/Max OAuth tokens), ephemeral cache breakpoints on system/tools/history, and signed `thinking` / `redacted_thinking` blocks in `ProviderState`.
-- **`gemini.rs`:** `generateContent` / SSE streaming, Gemini schema subset reduction, random tool-call IDs when omitted, and Gemini 3 `thoughtSignature` replay in `ProviderState`.
-- **`effort.rs`:** Single source of truth translating `reasoning_effort` / `reasoning_budget_tokens` and stripping API-rejected sampling parameters per model family.
-- **`endpoint/gate.rs`:** `llama-gate` `/gate/status` & `/gate/switch` integration with a model-keyed invalidatable props cache.
-- **`local_server/`:** Manages one shared `llama-server` per Builder home using a `0o600` state file, start lock, and per-session leases so an active session's model is never swapped out from under it.
+### Storage
 
-`ProviderState { api, model, endpoint, data }` is stored on assistant messages and replayed only to the exact `(api, endpoint, model)` that created it.
+`builder.sqlite3` holds sessions, tool claims, undo data, usage, images, memory and
+schedules. Each checkout's code index is a separate database that can be rebuilt, so
+indexing never blocks a conversation.
 
-### Storage, compaction, images, and usage
+Compaction has two steps. The first shortens old tool output in the request only.
+The second saves a summary as a checkpoint and sends that in place of older
+messages. The original rows are never deleted.
 
-- **Two-database split:** `builder.sqlite3` (WAL, `synchronous=FULL`, `IMMEDIATE` transactions) is the authoritative journal for sessions, messages, checkpoints, tool claims, undo checkpoints, usage, images, memory, and schedules. Rebuildable code indexes live in per-checkout sidecar DBs (`code-index/<sha256(path)>.sqlite3`) with checkout-scoped advisory locks so indexing never blocks conversation writes.
-- **Context sizing & calibration:** Effective window comes from `Profile::context_window` (server-reported limit within optional `context_tokens` ceiling; fallback `65,536`). Byte estimates calibrate per `(session, endpoint, model)` from reported `usage.prompt_tokens` with outlier guards (`0.25x..2x`, max `1/8` step decay).
-- **Compaction:**
-  1. *Micro-compaction* pins masked successful tool outputs older than 4 assistant rounds (`MaskWatermark`) to keep prompt-prefix KV caches stable while leaving SQLite lossless.
-  2. *Checkpoint summarization* builds a new active row in `context_checkpoints` atomically after all fragments validate. It preserves system prompt, latest user turn, recent tool batches, denial/uncertainty constraints, up to 32 source-verified user instruction quotes, a 32-file read inventory, and a hash-verified read/edit working set. Original `messages` rows are never deleted.
-- **Images:** Deduplicated by SHA-256 in `image_blobs` inside the session DB (inserted atomically with the referencing message). `ImageRef::attach` validates magic bytes, enforces size caps, and resizes oversized images before storage. `Store::expire_images` deletes unused blobs on startup and runs `incremental_vacuum`.
-- **Usage ledger:** `agent::usage::Tally` records every model call (main loop, subagents, compaction, memory extraction, research analysis) into `model_costs` per `(session, model)`.
+Token counts are estimated from bytes and corrected with the counts the server
+reports.
 
-### Configuration layers, trust, and permissions
+### Running tools
 
-- **Config stack (`builder-config::layers`):** `Stack::open` + `Stack::resolve` compute the single effective profile and per-field provenance (`user profile → per-model entry → trusted project → session overrides → CLI flags`). All `config.toml` writes go through `Config::update` under an advisory lock with `ConfigBaseline` conflict detection; project and flag layers are never persisted.
-- **Trust (`builder-config::trust::Gate`):** Reads the five gated workspace files (`.builder.toml`, `.builder/config.toml`, `.builder/config.local.toml`, `.builder/hooks.toml`, `.builder/mcp.json`) once per start via `O_NOFOLLOW` / `openat` on Unix (refusing symlinks and files > 1 MiB), verifies against `trusted_workspaces` SHA-256 pins, and feeds those exact bytes to config, hooks, and MCP loaders so TOCTOU races cannot load unreviewed bytes.
-- **Tool admission (`agent/execution.rs`):** Every tool call passes one ordered pipeline: `deny_*` rules → plan mode / `read-only` → `PreToolUse` hooks → `ask_*` rules → session grants & `allow_*` → approval mode → execution → `PostToolUse` hooks. `builder-tools::command_words` parses POSIX shell commands for rule matching and unprefixable grant checks.
-- **Extensions:** `Agent::equip` wires memory, utility target, `InstructionLoader` (`AGENTS.md`/`CLAUDE.md` + `.builder/rules/*.md`), and trust-gated `ExtensionRuntime` (MCP stdio pool + progressive `SKILL.md` registry). Scheduled runs always set `extensions: None`.
+Every tool call goes through the same checks, in order: `deny` rules, plan mode and
+read-only mode, `PreToolUse` hooks, `ask` rules, session approvals and `allow` rules,
+the approval mode. After the tool runs, `PostToolUse` hooks run.
 
-### Routing, parallel tools, and subagents
+Neighboring calls that only read run in parallel, and their results are saved in
+order. Files in a repository that can run commands go through `trust::Gate`, which
+reads each file once, compares it with the accepted hash and passes on those exact
+bytes.
 
-- **Session service & router:** `session::Session` owns profile/override/routing mutations identically for terminal and remote frontends. `MacroPhaseRouter` emits pure transition proposals; `Agent::apply_transition` validates, swaps models, and commits only on success.
-- **Parallel tool batches:** Consecutive side-effect-free calls (`list_files`, `read_file`, `search`, `code_search`, `subagent`) execute concurrently up to `parallel_tools` (default `8`) while claiming and committing sequentially in call order.
-- **Subagents:** Each `subagent` spawns a child `Agent` linked via `subagent_sessions` with its own `Store` handle (`Reopen`). `readonly` children receive only inspection schemas; `worktree` children run in a temporary git worktree and apply diffs in two phases (validate all + `PreToolUse` hooks, then atomic backup/write/undo-checkpoint per file). Context pressure ends a subagent with a forced tool-free report (or raw evidence fallback) instead of compacting.
+Undo restores files from copies the edit tools save. For shell commands in a git
+repository, Builder compares a snapshot from before the command with one from after.
 
-### Memory, code index, research, and scheduling
+A subagent is a child `Agent` with its own session. Its changes from a worktree are
+all checked before any are applied.
 
-Each bounded context keeps domain types in `builder-core`, SQLite persistence in `builder-store`, and runtime policy in `builder-app`:
+### Browser and gateway
 
-- **Memory:** Revisioned CAS findings + FTS5 + local/remote vectors + deterministic consolidation (`docs/MEMORY.md`). Idle extraction runs post-answer behind a KV-cache/`llama-gate` guard.
-- **Code index:** Tree-sitter chunking, exact symbol/reference graph, Git history priors, hybrid RRF fusion, live source-hash freshness verification (`docs/CODE_INDEX.md`).
-- **Research runtime:** Derived view over committed `research` tool calls/results with source-manifest invalidation, warm `LspPool`, disposable candidates, and plan completion gate (`docs/RESEARCH_RUNTIME.md`).
-- **Scheduling:** Single-process OS-locked daemon claiming due/manual jobs in `IMMEDIATE` transactions with coalesced missed ticks (`docs/SCHEDULING.md`).
+The host in `src/remote/` uses the same sessions and locks as the terminal. Up to
+four chats run at once, and `--approval` on the host limits what a browser can
+allow. The web client is plain JavaScript modules with no build step.
 
-### Remote host and gateway
+The gateway never sees the workspace. The host opens the connection to it, and the
+gateway forwards requests. See [Remote control](docs/REMOTE_CONTROL.md).
 
-- **Host (`src/remote/`):** Axum adapter exposing the same `Session`, `Agent`, `Store`, and session locks as the terminal. A 4-permit semaphore caps concurrent runs; each run executes on its own current-thread Tokio runtime with channel-backed approval callbacks. Host `--approval` is a non-escalatable ceiling (`403` on escalation attempts).
-- **Web client (`remote/web/`):** Zero-build native ES modules (`js/app.js`, `js/core/*`, `js/areas/*`) embedded via `builder-remote-protocol::WEB_CLIENT` with strict `script-src 'self'` CSP and acyclic import enforcement.
-- **Gateway & connector (`crates/builder-gateway`, `src/remote/connection/`):** Outbound WebSocket with dial/handshake/link deadlines, concurrent request relay (cap 32, 12s deadline, 128 KiB req / 8 MiB resp), reverse-proxy identity header + optional proxy secret / trusted CIDR enforcement, and systemd readiness/watchdog notifications.
+[Memory](docs/MEMORY.md), the [code index](docs/CODE_INDEX.md),
+[research](docs/RESEARCH_RUNTIME.md) and [scheduling](docs/SCHEDULING.md) have their
+own pages.
 
----
+## Adding things
 
-## Extension rules
-
-- **Add a wire protocol:** Add an `Api` variant (with `reserved_body_keys`) in `builder-core`, a `Protocol` variant + `effort.rs` branch + `protocol/<name>.rs` (`authorize`, `encode`, `parse`, `stream`) in `builder-provider`.
-- **Add a tool:** Define typed action, JSON schema, risk level, and bounded executor in `builder-tools`; add admission/permission and recovery tests. Never move journal ownership into tools.
-- **Add a frontend:** Consume `AgentEvent`, supply an approval callback, and use `session::Session` while preserving cancellation and session-lock ownership.
-- **Add a database migration:** Add a transactional version step in `builder-store/src/migrations.rs` with a fixture upgrade test. Always reject schemas newer than the binary.
-- **Add a sandbox backend:** Implement an execution backend in `builder-tools/src/security/` that fails closed when unavailable.
+- **An API:** an `Api` variant in `builder-core`, then a `Protocol` variant, a module
+  in `protocol/` and a branch in `effort.rs` in `builder-provider`.
+- **A tool:** the action, schema, risk and execution in `builder-tools`, with tests
+  for permissions and recovery. Tools never write to the journal.
+- **A frontend:** use `session::Session`, handle `AgentEvent`, and supply an approval
+  callback.
+- **A migration:** a step in `builder-store/src/migrations.rs` and an upgrade test.
+  Builder must refuse a database newer than itself.
+- **A sandbox:** a backend in `builder-tools/src/security/sandbox/` that refuses to
+  run commands when it isn't available.
