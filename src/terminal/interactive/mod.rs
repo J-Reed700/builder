@@ -25,7 +25,7 @@ use anyhow::{Context, Result, ensure};
 use builder::terminal::ui;
 use builder_app::maintenance::{self, IdleWorker};
 use builder_app::{
-    agent::{Agent, ApprovalMode, pending},
+    agent::{Agent, pending},
     session::{self, Notice},
 };
 use builder_config::{self as config, Config, ProfileOverrides, Stack, TypedFlags};
@@ -87,13 +87,7 @@ fn print_help_request(request: ui::HelpRequest) {
     }
 }
 
-fn approval_label(mode: ApprovalMode) -> &'static str {
-    match mode {
-        ApprovalMode::Ask => "approve changes",
-        ApprovalMode::ReadOnly => "read only",
-        ApprovalMode::Trust => "auto · all tools approved",
-    }
-}
+pub(crate) use ui::approval_label;
 
 /// Idle maintenance for `agent`'s session until its next turn, on stores
 /// opened on the session's home.
@@ -429,6 +423,7 @@ pub(crate) fn submit_prepared<P: builder_provider::Provider>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use builder_app::agent::ApprovalMode;
     use builder_config::Profile;
     use builder_core::domain::session::SessionRepository;
 
