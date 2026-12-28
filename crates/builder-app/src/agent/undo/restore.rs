@@ -26,14 +26,23 @@ impl UndoManager<'_> {
         min_turn_id: i64,
     ) -> Result<FileRestoreReport> {
         let raw = store.turn_file_checkpoints_from(session_id, min_turn_id)?;
-        if raw.is_empty() {
-            return Ok(FileRestoreReport::default());
-        }
-        let plan = self.plan_all(raw)?;
-
         let mut report = FileRestoreReport::default();
-        self.preserve_external_edits(&plan, &mut report)?;
-        self.apply_planned_restores(plan, &mut report)?;
+        let mut handled = std::collections::HashSet::new();
+        if !raw.is_empty() {
+            let plan = self.plan_all(raw)?;
+            for planned in &plan {
+                handled.insert(planned.entry.path.clone());
+            }
+            self.preserve_external_edits(&plan, &mut report)?;
+            self.apply_planned_restores(plan, &mut report)?;
+        }
+        let _ = super::git_shadow::restore_from_shadows(
+            self.workspace,
+            session_id,
+            min_turn_id,
+            &handled,
+            &mut report,
+        )?;
         Ok(report)
     }
 
@@ -67,6 +76,7 @@ impl UndoManager<'_> {
                 "Files were restored but the conversation could not be rewound; run the undo again",
             )?;
 
+        super::git_shadow::prune_from(self.workspace.root(), session_id, min_turn_id);
         self.prune_unreferenced_backups(store, session_id, &files);
 
         // What the rewind took off the end of the conversation.

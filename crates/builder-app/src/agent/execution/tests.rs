@@ -526,6 +526,7 @@ fn execution_futures_stay_compact_on_the_stack() {
         detail: String::new(),
         refusal: None,
         asked: None,
+        pre_context: None,
         feedback: None,
     };
 

@@ -115,6 +115,9 @@ async fn app(cli: Cli) -> Result<()> {
             println!("{said}");
             return Ok(());
         }
+        Some(Command::Acp) => {
+            return commands::acp::run(&cli, home, config_home, config).await;
+        }
         Some(Command::Daemon { once, service }) => {
             return daemon(&cli, *once, service.as_ref(), &home, &config_home, &config).await;
         }

@@ -20,6 +20,7 @@ pub(super) use run::conclude_child_run;
 pub(crate) use spec::WorktreeSubagentRequest;
 pub use spec::{Delegated, SYSTEM, WORKTREE_SYSTEM};
 pub(super) use spec::{
-    INSPECTION_TOOLS, IsolationSpec, MAX_REPORT_BYTES, isolation_spec, prepare_child_profile,
-    resolve_child_profile, validate_requested_model, validate_subagent_inputs,
+    INSPECTION_TOOLS, IsolationSpec, MAX_REPORT_BYTES, ToolAllowlist, isolation_spec_with_custom,
+    prepare_child_profile, resolve_child_profile, validate_requested_model,
+    validate_subagent_inputs,
 };

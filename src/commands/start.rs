@@ -46,7 +46,7 @@ pub(crate) async fn run(
     mut baseline: ConfigBaseline,
     mut store: Store,
 ) -> Result<()> {
-    let Some(resume) = resumed(cli, &store)? else {
+    let Some(resume) = resumed(cli, &mut store)? else {
         return Ok(());
     };
     let workspace_dir = resume
@@ -220,6 +220,7 @@ struct PreparedSession {
     approval_locked: bool,
     initial_prompt: Option<String>,
     initial_images: Vec<String>,
+    sdk: interactive::RunSdkOptions,
     interrupt: Option<local::ExitOnInterrupt>,
     _lock_guard: StoreLockGuard,
 }
@@ -271,6 +272,28 @@ async fn open_workspace_and_session(
         eprintln!("  {} {}", style("!").yellow(), ui::safe(&notice));
     }
     let (initial_prompt, initial_images) = initial_input(cli)?;
+    let (sdk, tool_filter, append_system_prompt) = match &cli.command {
+        Some(Command::Run {
+            output_format,
+            input_format,
+            json_schema,
+            allowed_tools,
+            disallowed_tools,
+            append_system_prompt,
+            max_budget_usd,
+            ..
+        }) => (
+            interactive::RunSdkOptions {
+                output_format: *output_format,
+                input_format: *input_format,
+                json_schema: json_schema.clone(),
+                max_budget_usd: *max_budget_usd,
+            },
+            builder_app::agent::ToolFilter::from_lists(allowed_tools, disallowed_tools),
+            append_system_prompt.as_deref(),
+        ),
+        _ => (interactive::RunSdkOptions::default(), None, None),
+    };
     // `--profile`, `--model p/m` or `--pick-model` took a resumed session to
     // another profile: its routing was the old profile's, and ends.
     let moved = resume
@@ -284,6 +307,7 @@ async fn open_workspace_and_session(
             &workspace,
             &dirs.config_home,
             initial_prompt.as_deref(),
+            append_system_prompt,
         )?,
     };
     let lock_guard = store.lock(&session)?;
@@ -310,6 +334,7 @@ async fn open_workspace_and_session(
         approval.mode,
         cli.max_rounds.map(usize::from),
     )
+    .with_tool_filter(tool_filter)
     .equip(config, &dirs.config_home, small)?;
     if let Some(error) = extensions_failed {
         eprintln!(
@@ -329,6 +354,7 @@ async fn open_workspace_and_session(
         approval_locked: approval.locked,
         initial_prompt,
         initial_images,
+        sdk,
         interrupt,
         _lock_guard: lock_guard,
     }))
@@ -364,6 +390,7 @@ async fn launch_agent(
             &prompt,
             &prepared.initial_images,
             options,
+            prepared.sdk,
         )
         .await;
     }
@@ -417,18 +444,37 @@ async fn start_local_server(
 
 /// The session `resume` or `run --session` names, `Some(None)` for a new one,
 /// and `None` when the person left the session picker without choosing.
-fn resumed(cli: &Cli, store: &Store) -> Result<Option<Option<Session>>> {
-    Ok(Some(match &cli.command {
-        Some(Command::Resume { session: Some(id) })
-        | Some(Command::Run {
+/// When `resume --fork` is passed, clones the chosen session into a new ID.
+fn resumed(cli: &Cli, store: &mut Store) -> Result<Option<Option<Session>>> {
+    let (target, fork) = match &cli.command {
+        Some(Command::Resume {
+            session: Some(id),
+            fork,
+        }) => (Some(store.resolve(id)?), *fork),
+        Some(Command::Run {
             session: Some(id), ..
-        }) => Some(store.resolve(id)?),
-        Some(Command::Resume { session: None }) => match sessions::pick(store, cli.plain)? {
-            Some(session) => Some(session),
+        }) => (Some(store.resolve(id)?), false),
+        Some(Command::Resume {
+            session: None,
+            fork,
+        }) => match sessions::pick(store, cli.plain)? {
+            Some(session) => (Some(session), *fork),
             None => return Ok(None),
         },
-        _ => None,
-    }))
+        _ => (None, false),
+    };
+    if fork && let Some(parent) = target {
+        let child_id = store.fork_session(&parent.id, None)?;
+        let child = store.session(&child_id)?;
+        eprintln!(
+            "  {} {} → {}",
+            style("Forked session").dim(),
+            ui::short_id(&parent.id),
+            ui::short_id(&child.id)
+        );
+        return Ok(Some(Some(child)));
+    }
+    Ok(Some(target))
 }
 
 /// The first message, from the command line or, for `-`, from stdin, and the
@@ -464,13 +510,21 @@ fn create(
     workspace: &Workspace,
     config_home: &Path,
     prompt: Option<&str>,
+    append_system_prompt: Option<&str>,
 ) -> Result<String> {
-    let system = builder_app::bootstrap::startup::system_prompt(
+    let mut system = builder_app::bootstrap::startup::system_prompt(
         &selection.stack,
         workspace.root(),
         config_home,
         None,
     );
+    if let Some(extra) = append_system_prompt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        system.push_str("\n\n");
+        system.push_str(extra);
+    }
     store.create(
         prompt.unwrap_or("Interactive session"),
         selection.name(),

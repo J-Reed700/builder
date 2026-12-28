@@ -14,6 +14,7 @@
 //! terminal's way, and the session writes back what changed.
 
 mod approval;
+mod fork;
 mod overrides;
 mod route;
 mod state;
@@ -21,6 +22,7 @@ mod switch;
 pub mod targets;
 
 pub use approval::{AboveCeiling, admit_approval};
+pub use fork::ForkedSession;
 pub use overrides::effective_profile;
 pub use route::{Escalated, NotEscalated, router_for};
 pub use state::{SavedState, StartingApproval, end_stored_workflow, starting_approval};

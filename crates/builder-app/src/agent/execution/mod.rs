@@ -147,6 +147,8 @@ struct Admitted<'a> {
     refusal: Option<Refusal>,
     /// Why a `[permissions]` ask applies: the user answers before it runs.
     asked: Option<String>,
+    /// Optional `additionalContext` injected by an allowing `PreToolUse` hook.
+    pre_context: Option<String>,
     /// What the `PostToolUse` hooks said about the result, for the model.
     feedback: Option<String>,
 }

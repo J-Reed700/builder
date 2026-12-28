@@ -410,7 +410,19 @@ impl<P: Provider> Agent<P> {
                     command: command.clone(),
                     timeout_secs: self.profile.pipeline.command_timeout(*timeout_secs),
                 };
-                Box::pin(self.run_allowed(&shell, user_approval, mutations)).await
+                let turn_id = store.latest_user_seq(&self.session).unwrap_or(0);
+                let _ = crate::agent::undo::git_shadow::record_before(
+                    self.workspace.root(),
+                    &self.session,
+                    turn_id,
+                );
+                let res = Box::pin(self.run_allowed(&shell, user_approval, mutations)).await;
+                let _ = crate::agent::undo::git_shadow::record_after(
+                    self.workspace.root(),
+                    &self.session,
+                    turn_id,
+                );
+                res
             }
             Action::ReadSkill { name, file } => self.read_skill(name, file.as_deref()),
             Action::PhaseHandoff { outcome, summary } => match policy.workflow {

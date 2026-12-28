@@ -11,7 +11,10 @@ pub mod command_words;
 pub mod extensions;
 pub mod security;
 
-pub use extensions::hooks::{HookConfig, HookContext, HookRunner, PostToolOutput, PreToolDecision};
+pub use extensions::hooks::{
+    HookConfig, HookContext, HookEvent, HookRunner, LifecycleHook, LifecycleHookOutput,
+    LifecycleOutcome, PostToolOutput, PreToolDecision,
+};
 pub use registry::action::{
     Action, MAX_EDITS, PHASE_HANDOFF_TOOL, PhaseHandoffOutcome, REVIEW_TOOL, Risk,
     SUBAGENT_DESCRIPTION_BYTES, SUBAGENT_EVIDENCE, SUBAGENT_PROMPT_BYTES, SUBAGENT_TOOL,
@@ -30,7 +33,7 @@ pub use text::nearest;
 pub use workspace::{
     BACKUPS_REL_DIR, BackupPruneStats, BackupRetentionPolicy, BgJobInfo, BgJobStatus,
     BgShellManager, DEFAULT_MAX_BACKUP_BYTES, DEFAULT_MAX_BACKUP_COUNT, FileEdit,
-    FileMutationRecord, MAX_FILE, MAX_PATCH_EDITS, Recorded, SPILL_THRESHOLD_BYTES, ShellFailure,
-    ShellFailureKind, SpilledOutput, Workspace, WorkspacePolicy, diagnostics, hashline,
-    is_sensitive_path, validate_backup_path,
+    FileMutationRecord, MAX_FILE, MAX_PATCH_EDITS, PreToolEffect, Recorded, SPILL_THRESHOLD_BYTES,
+    ShellFailure, ShellFailureKind, SpilledOutput, Workspace, WorkspacePolicy, diagnostics,
+    hashline, is_sensitive_path, validate_backup_path,
 };

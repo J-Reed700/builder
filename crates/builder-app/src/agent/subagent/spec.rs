@@ -58,32 +58,104 @@ pub(crate) struct WorktreeSubagentResult {
     pub outcome: ToolOutcome,
 }
 
+/// Tool allowlist for a delegated child agent: either a static built-in list
+/// or a custom persona's validated subset.
+#[derive(Debug, Clone)]
+pub(crate) enum ToolAllowlist {
+    Static(&'static [&'static str]),
+    Owned(Vec<String>),
+}
+
+impl ToolAllowlist {
+    pub(crate) fn contains(&self, name: &str) -> bool {
+        match self {
+            Self::Static(list) => list.contains(&name),
+            Self::Owned(list) => list.iter().any(|item| item == name),
+        }
+    }
+}
+
 /// Mode-specific child session parameters shared by direct delegation and
 /// managed subagent workers.
 pub(crate) struct IsolationSpec {
     pub title: String,
-    pub system: &'static str,
-    pub tools: &'static [&'static str],
+    pub system: Cow<'static, str>,
+    pub tools: ToolAllowlist,
     pub approval_mode: ApprovalMode,
 }
 
-/// Build the title, system prompt, tool allowlist, and approval mode for a
-/// subagent with `isolation` and `description`.
-pub(crate) fn isolation_spec(isolation: SubagentIsolation, description: &str) -> IsolationSpec {
+/// Build child session parameters, optionally applying a declarative custom
+/// subagent persona (`.builder/agents/*.md`).
+///
+/// Security invariants:
+/// - A persona marked `read_only: true` always runs in [`ApprovalMode::ReadOnly`]
+///   with tools restricted to [`INSPECTION_TOOLS`], even if worktree isolation
+///   was requested.
+/// - Custom `tools` are intersected with the mode's permitted tool list so a
+///   persona can only narrow, never expand, the subagent sandbox.
+pub(crate) fn isolation_spec_with_custom(
+    isolation: SubagentIsolation,
+    description: &str,
+    custom: Option<&builder_tools::extensions::agents::CustomAgent>,
+) -> IsolationSpec {
     let trimmed = description.trim();
-    match isolation {
-        SubagentIsolation::ReadOnly => IsolationSpec {
-            title: format!("subagent · {trimmed}"),
-            system: SYSTEM,
-            tools: &INSPECTION_TOOLS[..],
-            approval_mode: ApprovalMode::ReadOnly,
-        },
-        SubagentIsolation::Worktree => IsolationSpec {
-            title: format!("subagent [worktree] · {trimmed}"),
-            system: WORKTREE_SYSTEM,
-            tools: &WORKTREE_TOOLS[..],
-            approval_mode: ApprovalMode::Trust,
-        },
+    let effective_isolation = if custom.is_some_and(|c| c.read_only) {
+        SubagentIsolation::ReadOnly
+    } else {
+        isolation
+    };
+    let (base_title, base_system, allowed_pool, approval_mode) = match effective_isolation {
+        SubagentIsolation::ReadOnly => (
+            format!("subagent · {trimmed}"),
+            SYSTEM,
+            &INSPECTION_TOOLS[..],
+            ApprovalMode::ReadOnly,
+        ),
+        SubagentIsolation::Worktree => (
+            format!("subagent [worktree] · {trimmed}"),
+            WORKTREE_SYSTEM,
+            &WORKTREE_TOOLS[..],
+            ApprovalMode::Trust,
+        ),
+    };
+    let Some(persona) = custom else {
+        return IsolationSpec {
+            title: base_title,
+            system: Cow::Borrowed(base_system),
+            tools: ToolAllowlist::Static(allowed_pool),
+            approval_mode,
+        };
+    };
+    let title = match effective_isolation {
+        SubagentIsolation::ReadOnly => format!("subagent [@{}] · {trimmed}", persona.name),
+        SubagentIsolation::Worktree => {
+            format!("subagent [@{}, worktree] · {trimmed}", persona.name)
+        }
+    };
+    let system = Cow::Owned(format!(
+        "{base_system}\n\n## Custom Persona (@{})\n{}",
+        persona.name, persona.system_prompt
+    ));
+    let tools = match &persona.tools {
+        Some(requested) => {
+            let narrowed: Vec<String> = requested
+                .iter()
+                .filter(|name| allowed_pool.contains(&name.as_str()))
+                .cloned()
+                .collect();
+            if narrowed.is_empty() {
+                ToolAllowlist::Static(allowed_pool)
+            } else {
+                ToolAllowlist::Owned(narrowed)
+            }
+        }
+        None => ToolAllowlist::Static(allowed_pool),
+    };
+    IsolationSpec {
+        title,
+        system,
+        tools,
+        approval_mode,
     }
 }
 
@@ -164,7 +236,7 @@ pub struct Delegated<'a, M = &'a dyn DynProvider> {
     /// The model the subagent runs, which the host serves for it.
     child_model: Cow<'a, str>,
     max_output_tokens: usize,
-    allowed_tools: &'static [&'static str],
+    allowed_tools: ToolAllowlist,
 }
 
 impl<'a> Delegated<'a> {
@@ -172,7 +244,7 @@ impl<'a> Delegated<'a> {
         model: &'a dyn DynProvider,
         child_model: &'a str,
         max_output_tokens: usize,
-        allowed_tools: &'static [&'static str],
+        allowed_tools: ToolAllowlist,
     ) -> Self {
         Self {
             model,
@@ -188,7 +260,7 @@ impl Delegated<'static, Box<dyn DynProvider + Send + Sync>> {
         model: Box<dyn DynProvider + Send + Sync>,
         child_model: String,
         max_output_tokens: usize,
-        allowed_tools: &'static [&'static str],
+        allowed_tools: ToolAllowlist,
     ) -> Self {
         Self {
             model,
@@ -206,7 +278,7 @@ impl<M> Delegated<'_, M> {
             .filter(|tool| {
                 tool["function"]["name"]
                     .as_str()
-                    .is_some_and(|name| self.allowed_tools.contains(&name))
+                    .is_some_and(|name| self.allowed_tools.contains(name))
             })
             .cloned()
             .collect()

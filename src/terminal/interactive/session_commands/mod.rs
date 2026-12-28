@@ -5,12 +5,17 @@
 //! switching, macro-phase routing, and status rendering stay orthogonal and
 //! easy to test independently of the terminal event loop.
 
+mod custom;
+mod fork;
 mod history;
 mod modes;
 mod profile;
 mod status;
 #[cfg(test)]
 mod tests;
+
+pub(super) use custom::resolve_custom_command;
+pub(super) use fork::handle_fork_command;
 
 pub(super) use history::{handle_rewind_command, handle_undo_command};
 pub(super) use modes::{handle_approval_command, handle_escalate_command, handle_plan_command};

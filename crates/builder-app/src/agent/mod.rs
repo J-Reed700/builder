@@ -206,6 +206,50 @@ fn subagent_slots(profile: &Profile, capacity: Option<usize>) -> usize {
 
 pub use builder_core::domain::session::ApprovalMode;
 
+/// Optional per-run tool allowlist/denylist filter (e.g. CLI `--allowed-tools`
+/// / `--disallowed-tools`). Applied statically at run setup and enforced at
+/// call admission so disallowed tools are neither advertised nor executable.
+#[derive(Debug, Clone, Default)]
+pub struct ToolFilter {
+    pub allowed: Option<std::collections::HashSet<String>>,
+    pub disallowed: std::collections::HashSet<String>,
+}
+
+impl ToolFilter {
+    /// Construct a filter from raw tool name lists, returning `None` when both
+    /// lists are empty.
+    pub fn from_lists(allowed: &[String], disallowed: &[String]) -> Option<Self> {
+        let allowed_set: std::collections::HashSet<String> = allowed
+            .iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let disallowed_set: std::collections::HashSet<String> = disallowed
+            .iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if allowed_set.is_empty() && disallowed_set.is_empty() {
+            return None;
+        }
+        Some(Self {
+            allowed: (!allowed_set.is_empty()).then_some(allowed_set),
+            disallowed: disallowed_set,
+        })
+    }
+
+    /// Returns `true` when `tool_name` is permitted by this filter.
+    pub fn permits(&self, tool_name: &str) -> bool {
+        if self.disallowed.contains(tool_name) {
+            return false;
+        }
+        match &self.allowed {
+            Some(allowed) => allowed.contains(tool_name),
+            None => true,
+        }
+    }
+}
+
 pub struct Agent<P> {
     pub provider: P,
     pub memory: Option<crate::memory::MemoryRuntime>,
@@ -223,6 +267,8 @@ pub struct Agent<P> {
     /// An explicit cap on model rounds for one run, such as `--max-rounds`.
     /// `None` runs until the work is done or the user stops it.
     pub max_rounds: Option<usize>,
+    /// Optional per-run tool allow/disallow filter.
+    pub tool_filter: Option<ToolFilter>,
     /// Where utility calls go (compaction and the user-memory handoff that
     /// comes with it): the `routing.small` target, which routing never moves
     /// the session to. It is an agent of its own on the same session and
@@ -276,6 +322,7 @@ impl<P> Agent<P> {
             session,
             approval,
             max_rounds,
+            tool_filter: None,
             utility: None,
             notes_shown: Default::default(),
             image_refusals: Default::default(),
@@ -304,6 +351,12 @@ impl<P> Agent<P> {
         } else {
             Some(extensions)
         };
+        self
+    }
+
+    /// Restrict advertised and executable tools for this agent run.
+    pub fn with_tool_filter(mut self, filter: Option<ToolFilter>) -> Self {
+        self.tool_filter = filter;
         self
     }
 }
@@ -575,6 +628,74 @@ impl<P> Agent<P> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+    }
+
+    /// Run `SessionStart` lifecycle hooks for this agent's workspace.
+    pub async fn run_session_start_hooks(&self) -> builder_tools::LifecycleOutcome {
+        self.workspace
+            .run_lifecycle_hook(
+                builder_tools::HookEvent::SessionStart,
+                None,
+                serde_json::json!({
+                    "session_id": self.session,
+                    "model": self.profile.model,
+                }),
+            )
+            .await
+    }
+
+    /// Run `SessionEnd` lifecycle hooks for this agent's workspace.
+    pub async fn run_session_end_hooks(&self) -> builder_tools::LifecycleOutcome {
+        self.workspace
+            .run_lifecycle_hook(
+                builder_tools::HookEvent::SessionEnd,
+                None,
+                serde_json::json!({
+                    "session_id": self.session,
+                    "model": self.profile.model,
+                }),
+            )
+            .await
+    }
+
+    /// Run `UserPromptSubmit` lifecycle hooks before saving a user prompt.
+    /// Returns an error if a hook blocks submission, or optional redacted
+    /// `additionalContext` to attach to the turn.
+    pub async fn run_user_prompt_hooks(&self, prompt: &str) -> Result<Option<String>> {
+        let outcome = self
+            .workspace
+            .run_lifecycle_hook(
+                builder_tools::HookEvent::UserPromptSubmit,
+                None,
+                serde_json::json!({
+                    "session_id": self.session,
+                    "prompt": prompt,
+                }),
+            )
+            .await;
+        if let Some((hook, reason)) = outcome.blocked {
+            anyhow::bail!("Blocked by UserPromptSubmit hook '{hook}': {reason}");
+        }
+        Ok(outcome.joined_context())
+    }
+
+    /// Run `Notification` lifecycle hooks for an agent notification event.
+    pub async fn run_notification_hooks(
+        &self,
+        kind: &str,
+        message: &str,
+    ) -> builder_tools::LifecycleOutcome {
+        self.workspace
+            .run_lifecycle_hook(
+                builder_tools::HookEvent::Notification,
+                Some(kind),
+                serde_json::json!({
+                    "session_id": self.session,
+                    "kind": kind,
+                    "message": message,
+                }),
+            )
+            .await
     }
 }
 

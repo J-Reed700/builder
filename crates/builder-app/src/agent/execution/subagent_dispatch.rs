@@ -62,7 +62,14 @@ impl<P: Provider> Agent<P> {
         } else {
             SubagentMode::Foreground
         };
-        let requested_model = match model.map(str::trim) {
+        let custom = self
+            .extensions
+            .as_ref()
+            .and_then(|ext| ext.resolve_custom_agent(description, prompt))
+            .cloned();
+        let effective_model_opt =
+            model.or_else(|| custom.as_ref().and_then(|c| c.model.as_deref()));
+        let requested_model = match effective_model_opt.map(str::trim) {
             Some(m) if !m.is_empty() => m.to_owned(),
             _ => self.profile.model.clone(),
         };
@@ -95,7 +102,7 @@ impl<P: Provider> Agent<P> {
             return Ok(None);
         };
         let child_store = store.reopen()?;
-        let (session_id, fg_rx, detach_rx) = manager.spawn_subagent(
+        let (session_id, fg_rx, detach_rx) = manager.spawn_custom_subagent(
             child_store,
             SpawnSubagentRequest {
                 parent_session: self.session.clone(),
@@ -112,6 +119,7 @@ impl<P: Provider> Agent<P> {
                 parallel_capacity: capacity,
                 gate_active,
             },
+            custom,
         )?;
         let short_id = crate::short_id(&session_id);
         let pin_note = resolved
