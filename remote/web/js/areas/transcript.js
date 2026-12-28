@@ -28,11 +28,14 @@ export function renderMessages() {
   if (bottom) scrollToEnd(); else updateJumpButton();
 }
 
+// Loads of the latest page can overlap; one that was overtaken is not shown.
+let loads = 0, shownLoad = 0;
 export async function history(older = false) {
   if (!app.selected || app.viewLimited) return;
-  const id = app.selected, version = app.epoch, archive = $('archived').checked;
+  const id = app.selected, version = app.epoch, archive = $('archived').checked, load = older ? 0 : ++loads;
   const page = await api(`sessions/${id}/messages?include_archived=${archive}${older && app.nextBefore !== null ? '&before=' + app.nextBefore : ''}`);
   if (app.selected !== id || version !== app.epoch) return;
+  if (!older) { if (load < shownLoad) return; shownLoad = load; }
   const merged = new Map((older ? app.items : app.items.filter(e => e.seq < (page.entries[0]?.seq ?? -Infinity))).map(e => [e.seq, e]));
   page.entries.forEach(e => merged.set(e.seq, e));
   const candidate = [...merged.values()].sort((a, b) => a.seq - b.seq);
