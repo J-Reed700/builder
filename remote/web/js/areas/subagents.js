@@ -1,10 +1,11 @@
 // Live subagent panel below the composer, /tasks modal, and child transcript viewer.
 import { api } from '../core/api.js';
-import { $, button, card, el, empty, error, fmtTokens, notice, tag } from '../core/dom.js';
+import { $, button, card, el, empty, error, fmtTokens, notice, setChildren, setText, tag } from '../core/dom.js';
 import { prose } from '../core/markdown.js';
 import { app } from '../core/state.js';
 
 let currentChild = null, tasksVersion = 0, transcriptVersion = 0;
+const subagentsCache = new WeakMap();
 
 export function formatContext(used, windowSize) {
   if (windowSize > 0) return `${fmtTokens(used)}/${fmtTokens(windowSize)}`;
@@ -16,7 +17,7 @@ export function formatElapsed(ms) {
   return secs < 60 ? `${secs}s` : `${Math.floor(secs / 60)}m ${String(secs % 60).padStart(2, '0')}s`;
 }
 
-function isActive(status) {
+export function isSubagentActive(status) {
   return status === 'running' || status === 'waiting_approval';
 }
 
@@ -34,22 +35,32 @@ export function renderSubagents() {
   const panel = $('subagents-panel'), list = $('subagents-list');
   const rows = app.subagents.filter(s => !app.selected || s.parent_id === app.selected);
   panel.hidden = !rows.length;
-  if (!rows.length) { list.replaceChildren(); return; }
-  list.replaceChildren(...rows.map(item => {
-    const row = el('div', `subagent-row status-${item.status}`);
-    const info = el('div', 'subagent-info');
-    info.append(
-      el('strong', 'subagent-desc', item.description),
-      el('span', 'subagent-meta', rowMeta(item)),
-    );
-    const actions = el('div', 'subagent-actions');
-    actions.append(button('Inspect', () => openSubagentTranscript(item.session_id, item), 'quiet'));
-    if (isActive(item.status)) {
-      actions.append(button('Stop', () => stopSubagent(item.parent_id, item.call_id), 'quiet danger'));
-    }
-    row.append(info, actions);
-    return row;
-  }));
+  const key = JSON.stringify(rows.map(item => [
+    item.session_id, item.parent_id, item.call_id, item.description,
+    item.status, item.activity, item.actions, item.context_used, item.context_window, item.elapsed_ms,
+  ]));
+  if (subagentsCache.get(list) === key) return;
+  subagentsCache.set(list, key);
+  for (const id of rowNodes.keys()) if (!rows.some(item => item.session_id === id)) rowNodes.delete(id);
+  setChildren(list, rows.map(subagentRow));
+}
+// A running subagent's times change on every refresh, so its row is updated in
+// place and its buttons stay put under a click (see `setChildren`).
+const rowNodes = new Map();
+function subagentRow(item) {
+  if (!rowNodes.has(item.session_id)) {
+    const row = el('div'), info = el('div', 'subagent-info'), actions = el('div', 'subagent-actions');
+    const desc = el('strong', 'subagent-desc'), meta = el('span', 'subagent-meta');
+    info.append(desc, meta); row.append(info, actions);
+    rowNodes.set(item.session_id, { row, desc, meta, actions, inspect: button('Inspect', null, 'quiet'), stop: button('Stop', null, 'quiet danger') });
+  }
+  const { row, desc, meta, actions, inspect, stop } = rowNodes.get(item.session_id);
+  row.className = `subagent-row status-${item.status}`;
+  setText(desc, item.description); setText(meta, rowMeta(item));
+  inspect.onclick = () => openSubagentTranscript(item.session_id, item);
+  stop.onclick = () => stopSubagent(item.parent_id, item.call_id);
+  setChildren(actions, isSubagentActive(item.status) ? [inspect, stop] : [inspect]);
+  return row;
 }
 
 async function stopSubagent(parentId, subagentId) {
@@ -74,13 +85,16 @@ async function loadTasks() {
   const list = $('tasks-list');
   list.replaceChildren(empty('Loading subagent tasks…'));
   try {
+    // Tasks a host restart cut short are still saved as running until the host
+    // looks for them. It cannot while the chat is busy; the list is right then.
+    await api(`sessions/${encodeURIComponent(chatId)}/subagents/recover`, {}).catch(() => {});
     const { subagents } = await api(`sessions/${encodeURIComponent(chatId)}/subagents`);
     if (version !== tasksVersion || epoch !== app.epoch || !$('tasks-dialog').open) return;
     if (!subagents.length) { list.replaceChildren(empty('No subagent tasks in this chat yet.')); return; }
     list.replaceChildren(...subagents.map(item => {
       const tags = [tag(item.status.replace('_', ' ')), ...(item.model ? [tag(item.model)] : []), tag(rowMeta(item))];
       const actions = [button('Transcript', () => { $('tasks-dialog').close(); openSubagentTranscript(item.session_id, item); }, 'quiet')];
-      if (isActive(item.status)) {
+      if (isSubagentActive(item.status)) {
         actions.push(button('Stop', async () => { await stopSubagent(chatId, item.call_id); await loadTasks(); }, 'quiet danger'));
       }
       return card(item.description, tags, actions, item.error || item.summary || '');
@@ -95,7 +109,7 @@ export async function openSubagentTranscript(sessionId, meta) {
   currentChild = { sessionId, meta };
   $('subagent-title').textContent = meta.description;
   $('subagent-meta').textContent = [meta.status.replace('_', ' '), meta.model, rowMeta(meta)].filter(Boolean).join(' · ');
-  $('subagent-stop').hidden = !isActive(meta.status);
+  $('subagent-stop').hidden = !isSubagentActive(meta.status);
   $('subagent-dialog').showModal();
   await loadTranscript();
 }
@@ -131,8 +145,9 @@ export function resetSubagents() {
   tasksVersion++;
   transcriptVersion++;
   currentChild = null;
+  subagentsCache.delete($('subagents-list'));
   $('subagents-panel').hidden = true;
-  $('subagents-list').replaceChildren();
+  $('subagents-list').replaceChildren(); rowNodes.clear();
 }
 
 $('tasks-close').onclick = () => { tasksVersion++; $('tasks-dialog').close(); };

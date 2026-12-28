@@ -2,7 +2,7 @@
 import { api } from '../core/api.js';
 import { run } from './chat.js';
 import { drafts } from '../core/composer.js';
-import { $, el, error, guard, notice } from '../core/dom.js';
+import { $, copyText, el, error, guard, notice } from '../core/dom.js';
 import { openSession, sessions } from './sessions.js';
 import { app } from '../core/state.js';
 
@@ -99,4 +99,4 @@ $('export').onclick = async () => {
 };
 $('close-export').onclick = () => $('export-dialog').close();
 $('export-dialog').onclose = () => { if (exportUrl) URL.revokeObjectURL(exportUrl); exportUrl = null; $('download-transcript').removeAttribute('href'); $('export-text').value = ''; };
-$('copy-transcript').onclick = async () => { try { await navigator.clipboard.writeText($('export-text').value); $('copy-transcript').textContent = 'Copied'; } catch { $('export-text').select(); error('Clipboard unavailable. Copy the selected transcript text manually.'); } };
+$('copy-transcript').onclick = () => copyText($('export-text').value, $('copy-transcript'), 'Clipboard unavailable. Copy the selected transcript text manually.', () => $('export-text').select());

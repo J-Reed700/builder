@@ -45,6 +45,19 @@ describe('command palette', () => {
     expect(text('toast')).toContain('/frobnicate is only available in the terminal');
   });
 
+  test.each([['the first entry', 0], ['an entry the person moved to', 1]])('a palette opened before the command list arrives fills in, with %s selected', async (_, moves) => {
+    app = await boot();
+    const list = deferred();
+    app.override(c => c.path === '/api/commands', () => list.promise);
+    await app.login(); await app.click('palette-open');
+    expect(text('palette-list')).not.toContain('/status');
+    if (moves) app.get('palette-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+    list.resolve(response(fixture('commands'))); await app.flush();
+    expect(text('palette-list')).toContain('/status');
+    const selected = app.get('palette-list').querySelector('[aria-selected="true"]').firstChild.textContent;
+    expect(selected).toBe(moves ? 'Host diagnostics' : '/status');
+  });
+
   test('an older host without the route still gets the local entries', async () => {
     app = await boot();
     app.override(c => c.path === '/api/commands', () => response({ error: 'Not found' }, 404));

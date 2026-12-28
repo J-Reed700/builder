@@ -29,7 +29,16 @@ use builder_provider::{Endpoint, Provider};
 use builder_store::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, atomic::Ordering},
+    time::{Duration, Instant},
+};
+
+/// How long a chat that could not take its subagents' reports is left alone.
+/// Another process can free the chat without this host hearing of it, so the
+/// chat is asked again, and each time opens the store.
+const DELIVERY_RETRY: Duration = Duration::from_secs(2);
 
 /// Pending permission request raised by a running subagent, exposed in
 /// `GET /api/status` and answered via `POST /api/approval`.
@@ -52,6 +61,10 @@ pub(super) fn router() -> Router<Arc<Shared>> {
     Router::new()
         .route("/api/sessions/{id}/subagents", get(list_subagents))
         .route(
+            "/api/sessions/{id}/subagents/recover",
+            post(recover_subagents),
+        )
+        .route(
             "/api/sessions/{id}/subagents/{subagent_id}/stop",
             post(stop_subagent),
         )
@@ -59,6 +72,52 @@ pub(super) fn router() -> Router<Arc<Shared>> {
             "/api/sessions/{id}/subagents/{subagent_id}/message",
             post(message_subagent),
         )
+}
+
+/// Start the host's single background coordinator for subagent approvals and
+/// completion deliveries, if a Tokio runtime is active and the host is open.
+/// Running this off the HTTP `GET /api/status` path keeps `GET` strictly
+/// read-only and ensures completions deliver even without an active poller.
+pub(super) fn ensure_background_pump(shared: &Arc<Shared>) {
+    if shared.closing.load(Ordering::Acquire) {
+        return;
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    if shared
+        .subagent_pump_started
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let shared = Arc::clone(shared);
+    let mut shutdown = shared.shutdown_tx.subscribe();
+    handle.spawn(async move {
+        loop {
+            if shared.closing.load(Ordering::Acquire) || *shutdown.borrow() {
+                break;
+            }
+            drain_approvals(&shared);
+            dispatch_completions(&shared);
+            // Reports waiting for their chat need no faster turn: a run that
+            // ends wakes this loop, and any other wait has its own delay.
+            let active = !shared.subagents.panel_snapshots(None).is_empty()
+                || !locked(&shared.subagent_approvals).is_empty();
+            let delay = if active {
+                Duration::from_millis(50)
+            } else {
+                Duration::from_millis(250)
+            };
+            tokio::select! {
+                biased;
+                _ = execution::worker::cancelled(&mut shutdown) => break,
+                _ = shared.subagent_wake.notified() => {},
+                _ = tokio::time::sleep(delay) => {},
+            }
+        }
+    });
 }
 
 /// Prune cancelled subagent approvals and move newly arrived requests into
@@ -95,7 +154,8 @@ pub(super) fn try_answer_approval(
 /// batch as a follow-up turn the host starts. A chat that is running,
 /// archived or paused on a turn keeps its reports queued: a report is not the
 /// instruction a paused turn waits for from the person. One delivery per chat
-/// at a time.
+/// at a time, and none for [`DELIVERY_RETRY`] after one the chat could not
+/// take.
 pub(super) fn dispatch_completions(shared: &Arc<Shared>) {
     if shared.closing.load(std::sync::atomic::Ordering::Acquire) {
         return;
@@ -109,18 +169,54 @@ pub(super) fn dispatch_completions(shared: &Arc<Shared>) {
             .map(|(id, _)| id.clone())
             .collect()
     };
-    for parent in shared.subagents.parents_awaiting_delivery() {
-        if busy.contains(&parent) || !locked(&shared.delivering).insert(parent.clone()) {
+    let awaiting = shared.subagents.parents_awaiting_delivery();
+    let now = Instant::now();
+    locked(&shared.delivering).forget_all_but(&awaiting);
+    for parent in awaiting {
+        if busy.contains(&parent) || !locked(&shared.delivering).begin(&parent, now) {
             continue;
         }
         let mut delivery = Delivery {
             shared: Arc::clone(shared),
             parent,
             in_flight: Vec::new(),
+            refused: false,
         };
-        tokio::spawn(async move {
-            deliver_reports(&delivery.shared, &delivery.parent, &mut delivery.in_flight).await;
-        });
+        tokio::spawn(async move { deliver_reports(&mut delivery).await });
+    }
+}
+
+/// The chats a delivery of subagent reports is under way for, and when those
+/// that could not take one are tried again.
+#[derive(Default)]
+pub(super) struct DeliverySlots {
+    under_way: HashSet<String>,
+    retry_at: HashMap<String, Instant>,
+}
+
+impl DeliverySlots {
+    /// Take `parent`'s slot, unless a delivery holds it or its retry is not
+    /// due at `now`.
+    fn begin(&mut self, parent: &str, now: Instant) -> bool {
+        if self.retry_at.get(parent).is_some_and(|at| now < *at) {
+            return false;
+        }
+        self.retry_at.remove(parent);
+        self.under_way.insert(parent.to_owned())
+    }
+
+    /// Free `parent`'s slot, for a delivery from `retry_at` on if given.
+    fn end(&mut self, parent: &str, retry_at: Option<Instant>) {
+        self.under_way.remove(parent);
+        if let Some(at) = retry_at {
+            self.retry_at.insert(parent.to_owned(), at);
+        }
+    }
+
+    /// Drop the retries of chats whose reports no longer wait: a run of the
+    /// chat may have taken them.
+    fn forget_all_but(&mut self, awaiting: &[String]) {
+        self.retry_at.retain(|parent, _| awaiting.contains(parent));
     }
 }
 
@@ -135,12 +231,15 @@ struct Delivery {
     parent: String,
     /// The sessions of the reports taken for this delivery and not settled.
     in_flight: Vec<String>,
+    /// The chat could not take its reports for now; they are still queued.
+    refused: bool,
 }
 
 impl Drop for Delivery {
     fn drop(&mut self) {
         self.shared.subagents.settle(&self.in_flight);
-        locked(&self.shared.delivering).remove(&self.parent);
+        let retry_at = self.refused.then(|| Instant::now() + DELIVERY_RETRY);
+        locked(&self.shared.delivering).end(&self.parent, retry_at);
     }
 }
 
@@ -153,10 +252,12 @@ enum Readiness {
     Gone,
 }
 
-async fn deliver_reports(shared: &Arc<Shared>, parent: &str, in_flight: &mut Vec<String>) {
+async fn deliver_reports(delivery: &mut Delivery) {
+    let shared = Arc::clone(&delivery.shared);
+    let parent = delivery.parent.clone();
     let readiness = {
-        let shared = Arc::clone(shared);
-        let parent = parent.to_owned();
+        let shared = Arc::clone(&shared);
+        let parent = parent.clone();
         tokio::task::spawn_blocking(move || -> anyhow::Result<Readiness> {
             let store = Store::open(&shared.options.home)?;
             if store.session(&parent).is_err() {
@@ -175,28 +276,27 @@ async fn deliver_reports(shared: &Arc<Shared>, parent: &str, in_flight: &mut Vec
     match readiness {
         Ok(Ok(Readiness::Ready)) => {}
         Ok(Ok(Readiness::Gone)) => {
-            let gone = shared.subagents.take_completions(Some(parent));
+            let gone = shared.subagents.take_completions(Some(&parent));
             shared.subagents.settle(&session_ids(&gone));
             return;
         }
-        _ => return,
+        _ => {
+            delivery.refused = true;
+            return;
+        }
     }
     let items = shared
         .subagents
-        .take_batch(parent, execution::MAX_PROMPT_BYTES);
+        .take_batch(&parent, execution::MAX_PROMPT_BYTES);
     if items.is_empty() {
         return;
     }
     let ids = session_ids(&items);
-    in_flight.clone_from(&ids);
+    delivery.in_flight.clone_from(&ids);
     let prompt = format_subagent_completion_prompt(&items);
-    let response = execution::trigger_background_followup(
-        Arc::clone(shared),
-        parent.to_owned(),
-        prompt,
-        ids.clone(),
-    )
-    .await;
+    let response =
+        execution::trigger_background_followup(Arc::clone(&shared), parent, prompt, ids.clone())
+            .await;
     let transient = response.status() == StatusCode::SERVICE_UNAVAILABLE
         || response.extensions().get::<Transient>().is_some();
     if response.status() == StatusCode::ACCEPTED {
@@ -206,13 +306,14 @@ async fn deliver_reports(shared: &Arc<Shared>, parent: &str, in_flight: &mut Vec
         // Busy for now (a run, another process, the host's run limit), or
         // paused or archived since it was checked: tried again later.
         shared.subagents.requeue(items);
+        delivery.refused = true;
     } else {
         // Refused for good (an unrunnable profile, a run that could not
         // start): the store keeps them undelivered, and the chat's next run
         // finds them ([`SubagentManager::recover`]).
         shared.subagents.settle(&ids);
     }
-    in_flight.clear();
+    delivery.in_flight.clear();
 }
 
 fn session_ids(items: &[builder_app::agent::SubagentCompletion]) -> Vec<String> {
@@ -235,23 +336,11 @@ async fn with_store<T: Send + 'static>(
     }
 }
 
+/// Pure read-only listing of a chat's persisted and live subagents.
+/// Orphaned subagent recovery mutates persistent state and queues follow-up
+/// deliveries, so it runs only on explicit `POST` transitions (`POST /api/run`
+/// or `POST /api/sessions/{id}/subagents/recover`), never on `GET`.
 async fn list_subagents(State(shared): State<Arc<Shared>>, Path(id): Path<String>) -> Response {
-    // A chat no process drives (its lock is free) has no live subagents but
-    // this host's: any other recorded as running was cut short by a restart.
-    {
-        let shared = Arc::clone(&shared);
-        let id = id.clone();
-        let _ = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-            let mut store = Store::open(&shared.options.home)?;
-            catalog::scoped_session(&store, &shared.options, &id)
-                .map_err(|_| anyhow::anyhow!("No such chat"))?;
-            if let Ok(_guard) = store.lock(&id) {
-                shared.subagents.recover(&mut store, &id)?;
-            }
-            Ok(())
-        })
-        .await;
-    }
     let live = shared.subagents.snapshots_for_parent(&id);
     let mut by_session: HashMap<String, SubagentSnapshot> = live
         .into_iter()
@@ -302,6 +391,40 @@ async fn list_subagents(State(shared): State<Arc<Shared>>, Path(id): Path<String
     Json(json!({ "subagents": out })).into_response()
 }
 
+async fn recover_subagents(State(shared): State<Arc<Shared>>, Path(id): Path<String>) -> Response {
+    if shared.closing.load(Ordering::Acquire) {
+        return problem(StatusCode::SERVICE_UNAVAILABLE, "Host is stopping");
+    }
+    ensure_background_pump(&shared);
+    let shared_for_task = Arc::clone(&shared);
+    let result = tokio::task::spawn_blocking(move || -> Result<usize, ApiError> {
+        let mut store = Store::open(&shared_for_task.options.home)?;
+        catalog::scoped_session(&store, &shared_for_task.options, &id)?;
+        let _guard = store.lock(&id).map_err(|error| {
+            let contended = error.chain().any(|cause| {
+                cause
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(builder_config::files::lockfile::lock_contended)
+            });
+            if contended {
+                ApiError::transient(format!("{error:#}"))
+            } else {
+                error.into()
+            }
+        })?;
+        Ok(shared_for_task.subagents.recover(&mut store, &id)?)
+    })
+    .await;
+    match result {
+        Ok(Ok(recovered)) => {
+            shared.subagent_wake.notify_one();
+            Json(json!({ "recovered": recovered })).into_response()
+        }
+        Ok(Err(error)) => error.into_response(),
+        Err(_) => problem(StatusCode::INTERNAL_SERVER_ERROR, "Storage worker failed"),
+    }
+}
+
 async fn stop_subagent(
     State(shared): State<Arc<Shared>>,
     Path((id, subagent_id)): Path<(String, String)>,
@@ -318,6 +441,7 @@ async fn stop_subagent(
     let stopped = shared.subagents.stop(&id, &subagent_id);
     if stopped {
         drain_approvals(&shared);
+        shared.subagent_wake.notify_one();
     }
     Json(json!({ "stopped": stopped })).into_response()
 }
@@ -333,9 +457,10 @@ async fn message_subagent(
     Path((id, subagent_id)): Path<(String, String)>,
     Json(body): Json<MessageSubagentRequest>,
 ) -> Response {
-    if shared.closing.load(std::sync::atomic::Ordering::Acquire) {
+    if shared.closing.load(Ordering::Acquire) {
         return problem(StatusCode::SERVICE_UNAVAILABLE, "Host is stopping");
     }
+    ensure_background_pump(&shared);
     let message = body.message.trim().to_owned();
     if message.is_empty() || message.len() > execution::MAX_PROMPT_BYTES {
         return problem(
@@ -421,7 +546,10 @@ async fn message_subagent(
     })
     .await;
     match result {
-        Ok(()) => Json(json!({ "accepted": true })).into_response(),
+        Ok(()) => {
+            shared.subagent_wake.notify_one();
+            Json(json!({ "accepted": true })).into_response()
+        }
         Err(error) => error.into_response(),
     }
 }
@@ -447,17 +575,18 @@ mod tests {
         })
         .unwrap();
         let shared = control.shared.clone();
-        assert!(locked(&shared.delivering).insert("chat".into()));
+        assert!(locked(&shared.delivering).begin("chat", Instant::now()));
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _delivery = Delivery {
                 shared: Arc::clone(&shared),
                 parent: "chat".into(),
                 in_flight: vec!["child".into()],
+                refused: false,
             };
             panic!("the delivery panicked");
         }));
         assert!(panicked.is_err());
-        assert!(locked(&shared.delivering).insert("chat".into()));
+        assert!(locked(&shared.delivering).begin("chat", Instant::now()));
     }
 
     #[tokio::test]
@@ -616,5 +745,244 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE
         );
         control.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn get_subagents_is_read_only_and_explicit_recover_marks_orphaned_tasks() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use builder_core::domain::subagent::{
+            SubagentIsolation, SubagentMode, SubagentStartMeta, SubagentStatus,
+        };
+        use tower::ServiceExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let control = RemoteControl::new(RemoteOptions {
+            home: home.path().into(),
+            config_home: home.path().into(),
+            workspace: workspace.path().into(),
+            profile: None,
+            flags: Default::default(),
+            approval: ApprovalMode::Ask,
+            max_rounds: None,
+            origin: "http://127.0.0.1:7432".into(),
+        })
+        .unwrap();
+        let token = control.token().to_owned();
+        let app = control.router();
+
+        let mut store = Store::open(home.path()).unwrap();
+        let parent = store
+            .create("hi", "local", workspace.path(), "system")
+            .unwrap();
+        let child = store
+            .create_subagent(&parent, "call-orphan", "orphan", "system")
+            .unwrap();
+        store
+            .record_subagent_start(
+                &child,
+                &SubagentStartMeta {
+                    description: "orphan",
+                    model: "local-model",
+                    isolation: SubagentIsolation::ReadOnly,
+                    mode: SubagentMode::Background,
+                    context_window: None,
+                },
+            )
+            .unwrap();
+
+        // GET /api/sessions/{id}/subagents must not mutate SQLite or queue deliveries.
+        let get_req = Request::builder()
+            .method("GET")
+            .uri(format!("/api/sessions/{parent}/subagents"))
+            .header("x-builder-token", &token)
+            .header("origin", "http://127.0.0.1:7432")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(get_req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            store.subagent(&child).unwrap().unwrap().status,
+            SubagentStatus::Running
+        );
+        assert!(
+            control
+                .shared
+                .subagents
+                .parents_awaiting_delivery()
+                .is_empty()
+        );
+
+        // Explicit POST .../recover reconciles the orphaned subagent in SQLite.
+        let recover_req = Request::builder()
+            .method("POST")
+            .uri(format!("/api/sessions/{parent}/subagents/recover"))
+            .header("x-builder-token", &token)
+            .header("origin", "http://127.0.0.1:7432")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(recover_req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            store.subagent(&child).unwrap().unwrap().status,
+            SubagentStatus::Failed
+        );
+        control.shutdown().await;
+    }
+
+    /// A host whose background pump is stopped, and a chat with one finished
+    /// subagent whose report is queued for it.
+    fn host_with_a_queued_report(
+        home: &std::path::Path,
+        workspace: &std::path::Path,
+    ) -> (RemoteControl, Store, String) {
+        use builder_core::domain::subagent::{
+            SavedReport, SubagentFinishMeta, SubagentIsolation, SubagentMode, SubagentStartMeta,
+            SubagentStatus,
+        };
+
+        let control = RemoteControl::new(RemoteOptions {
+            home: home.into(),
+            config_home: home.into(),
+            workspace: workspace.into(),
+            profile: None,
+            flags: Default::default(),
+            approval: ApprovalMode::Ask,
+            max_rounds: None,
+            origin: "http://127.0.0.1:7432".into(),
+        })
+        .unwrap();
+        let _ = control.shared.shutdown_tx.send(true);
+
+        let mut store = Store::open(home).unwrap();
+        let parent = store.create("hi", "local", workspace, "system").unwrap();
+        let child = store
+            .create_subagent(&parent, "call-done", "done", "system")
+            .unwrap();
+        store
+            .record_subagent_start(
+                &child,
+                &SubagentStartMeta {
+                    description: "done",
+                    model: "local-model",
+                    isolation: SubagentIsolation::ReadOnly,
+                    mode: SubagentMode::Background,
+                    context_window: None,
+                },
+            )
+            .unwrap();
+        store
+            .finish_subagent(
+                &child,
+                &SubagentFinishMeta {
+                    status: SubagentStatus::Completed,
+                    actions: 1,
+                    context_used: 0,
+                    context_window: None,
+                    total_tokens: 0,
+                    elapsed_ms: 5,
+                    summary: Some("finished"),
+                    error: None,
+                    report: Some(SavedReport {
+                        text: "report body",
+                        delivered: false,
+                    }),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            control
+                .shared
+                .subagents
+                .recover(&mut store, &parent)
+                .unwrap(),
+            1
+        );
+        (control, store, parent)
+    }
+
+    #[tokio::test]
+    async fn get_status_is_read_only_and_does_not_dispatch_deliveries() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let (control, _store, parent) = host_with_a_queued_report(home.path(), workspace.path());
+        let token = control.token().to_owned();
+        let app = control.router();
+        let version_before = control.shared.subagents.version();
+
+        let req = Request::builder()
+            .method("GET")
+            .uri("/api/status")
+            .header("x-builder-token", &token)
+            .header("origin", "http://127.0.0.1:7432")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(control.shared.subagents.version(), version_before);
+        assert_eq!(
+            control.shared.subagents.parents_awaiting_delivery(),
+            vec![parent]
+        );
+        assert!(locked(&control.shared.delivering).under_way.is_empty());
+        control.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_report_for_an_archived_chat_waits_without_being_tried_again_at_once() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let (control, mut store, parent) = host_with_a_queued_report(home.path(), workspace.path());
+        store.archive_chat(&parent, true).unwrap();
+
+        dispatch_completions(&control.shared);
+        assert!(
+            locked(&control.shared.delivering)
+                .under_way
+                .contains(&parent)
+        );
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !locked(&control.shared.delivering).under_way.is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            control.shared.subagents.parents_awaiting_delivery(),
+            vec![parent.clone()],
+            "the report stays queued"
+        );
+        let retry_at = locked(&control.shared.delivering).retry_at[&parent];
+        assert!(retry_at <= Instant::now() + DELIVERY_RETRY);
+        assert!(
+            !locked(&control.shared.delivering).begin(&parent, retry_at - Duration::from_millis(1))
+        );
+        assert!(locked(&control.shared.delivering).begin(&parent, retry_at));
+        control.shutdown().await;
+    }
+
+    #[test]
+    fn delivery_slots_hold_one_delivery_a_chat_and_forget_retries_no_longer_needed() {
+        let now = Instant::now();
+        let mut slots = DeliverySlots::default();
+        assert!(slots.begin("chat", now));
+        assert!(!slots.begin("chat", now), "one delivery at a time");
+        slots.end("chat", None);
+        assert!(slots.begin("chat", now), "a finished delivery frees it");
+
+        let later = now + DELIVERY_RETRY;
+        slots.end("chat", Some(later));
+        assert!(!slots.begin("chat", now));
+        assert!(slots.begin("other", now), "only the refusing chat waits");
+        slots.forget_all_but(&["chat".into()]);
+        assert!(!slots.begin("chat", now));
+        slots.forget_all_but(&[]);
+        assert!(slots.begin("chat", now), "its reports were taken since");
     }
 }

@@ -30,6 +30,12 @@ const COMMAND_ACTIONS = {
 };
 export async function loadCommands() {
   try { commands = (await api('commands')).commands; } catch { commands = []; /* An older host has no command list; local actions still work. */ }
+  if (!$('palette-dialog').open) return;
+  // Opened before the list arrived: the commands go in above what it showed, so
+  // an entry the person had already moved to stays the selected one.
+  const chosen = paletteIndex ? paletteItems[paletteIndex].label : null;
+  renderPalette();
+  if (chosen) movePalette(paletteItems.findIndex(entry => entry.label === chosen) - paletteIndex);
 }
 function buildPaletteEntries(query) {
   const q = query.trim().toLowerCase();

@@ -144,6 +144,29 @@ test('selected subfolder scopes a real tool write and existing chats keep that f
   await expect(page.locator('#folder')).toBeDisabled(); await expect(page.locator('#folder')).toHaveText('src');
 });
 
+test('a click still lands when the page refreshes between the press and the release', async ({ page, host }) => {
+  await login(page, host); await send(page, 'press and hold'); await finished(page);
+  // Answers the host's status with another phase, and waits until the page shows it.
+  let phase = null;
+  await page.route('**/api/status', async route => {
+    const response = await route.fetch(), body = await response.json();
+    if (phase) for (const state of body.states) state.phase = phase;
+    await route.fulfill({ response, json: body });
+  });
+  const pressAcross = async (target, next) => {
+    await target.hover(); await page.mouse.down();
+    phase = next; await expect(page.locator('#sessions small').first()).toContainText(next === 'failed' ? 'Stopped' : 'Answer saved');
+    await page.mouse.up();
+  };
+  await page.getByText('Conversation options', { exact: true }).click();
+  await pressAcross(page.getByRole('button', { name: 'Rewind last turn and restore files', exact: true }), 'failed');
+  await expect(page.locator('#manage-dialog')).toBeVisible();
+  await page.locator('#dialog-cancel').click();
+  await page.getByRole('button', { name: 'New conversation', exact: true }).click(); await drawer(page);
+  await pressAcross(page.locator('#sessions button').first(), 'complete');
+  await expect(page.locator('#messages')).toContainText('press and hold');
+});
+
 test('untrusted model HTML renders as text without executing and code stays readable', async ({ page, host }) => {
   const content = '<img src=x onerror="window.pwned=true">\n<script>window.pwned=true</script>\n```js\nconst safe = "<b>";\n```';
   host.replies.push({ message: answer(content) }); await login(page, host); await send(page, 'show text'); await finished(page);

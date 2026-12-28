@@ -267,6 +267,20 @@ describe('subagent panel, /tasks, transcript viewer, and approvals', () => {
       allow: true,
     });
   });
+  test('a running subagent keeps its Stop button while its time ticks, and loses it when done', async () => {
+    await ready();
+    const show = async subagents => { route('/api/status', { workspace: '/tmp/ws', approval_mode: 'ask', states: [{ phase: 'idle', session: 'one' }], subagents, subagent_approvals: [] }); await app.poll(); };
+    const buttons = () => [...app.get('subagents-list').querySelectorAll('button')];
+    await show([sampleSubagent()]);
+    const [inspect, stop] = buttons(), label = stop.firstChild;
+    await show([sampleSubagent({ elapsed_ms: 126000 })]);
+    expect(text('subagents-list')).toContain('2m 06s');
+    expect(buttons()).toEqual([inspect, stop]); expect(buttons()[1]).toBe(stop); expect(stop.firstChild).toBe(label);
+    await show([sampleSubagent({ elapsed_ms: 127000, status: 'completed' })]);
+    expect(buttons()).toHaveLength(1); expect(buttons()[0]).toBe(inspect);
+    await show([sampleSubagent({ session_id: 'child-other' })]);
+    expect(buttons()).toHaveLength(2); expect(buttons()[0]).not.toBe(inspect);
+  });
   test('a stop that matched nothing says so, and only the Tasks list reloads after a stop', async () => {
     await ready();
     route('/api/status', { workspace: '/tmp/ws', approval_mode: 'ask', states: [{ phase: 'idle', session: 'one' }], subagents: [sampleSubagent()], subagent_approvals: [] });
@@ -288,6 +302,25 @@ describe('subagent panel, /tasks, transcript viewer, and approvals', () => {
     await app.flush();
     expect(post('/api/sessions/one/subagents/call-1/stop')).toEqual({});
     expect(listLoads().map(c => c.path)).toEqual(['/api/sessions/one/subagents', '/api/sessions/one/subagents']);
+  });
+
+  test('the Tasks list has the host look for tasks a restart cut short, and loads when it cannot', async () => {
+    await ready();
+    const recover = '/api/sessions/one/subagents/recover';
+    let status = 'running';
+    app.override(c => c.path === recover && c.method === 'POST', () => { status = 'failed'; return response({ recovered: 1 }); });
+    app.override(c => c.path === '/api/sessions/one/subagents', () => response({ subagents: [sampleSubagent({ status })] }));
+    await app.click('palette-open');
+    await app.type('palette-input', '/tasks');
+    app.get('palette-list').querySelector('button').click();
+    await app.flush();
+    expect(app.get('tasks-list').querySelector('.tag').textContent).toBe('failed');
+
+    route(recover, { error: 'The chat is in use' }, 409, 'POST');
+    await app.click('tasks-refresh');
+    expect(app.posts(recover)).toHaveLength(2);
+    expect(text('tasks-list')).toContain('Explore auth');
+    expect(app.get('error').hidden).toBe(true);
   });
 
   test('a transcript turn with only tool calls shows the calls without an empty body', async () => {
@@ -370,5 +403,21 @@ describe('subagent panel, /tasks, transcript viewer, and approvals', () => {
     errTranscript.resolve(response({ error: 'Late transcript error' }, 500));
     await app.flush();
     expect(app.get('error').hidden).toBe(true);
+  });
+
+  test('unchanged status polls keep existing subagent row DOM nodes intact', async () => {
+    await ready();
+    route('/api/status', {
+      workspace: '/tmp/ws',
+      approval_mode: 'ask',
+      states: [{ phase: 'idle', session: 'one' }],
+      subagents: [sampleSubagent()],
+      subagent_approvals: [],
+    });
+    await app.poll();
+    const rowBefore = app.get('subagents-list').querySelector('.subagent-row');
+    expect(rowBefore).not.toBeNull();
+    await app.poll();
+    expect(app.get('subagents-list').querySelector('.subagent-row')).toBe(rowBefore);
   });
 });
