@@ -17,7 +17,7 @@ const SPINNER_CHROME: usize = 14;
 /// of " · ", then the label.
 const ACTIVITY_CHROME: usize = 3 + WAITING.len();
 /// The status while compacting, when a request's size would be stale or absent.
-pub(super) const SUMMARIZING: &str = "Summarizing context · ctrl+c cancel";
+pub(super) const SUMMARIZING: &str = "Summarizing context";
 
 #[derive(Clone)]
 pub(super) struct ModelActivity(Arc<AtomicU64>);
@@ -83,9 +83,9 @@ impl Renderer {
         match (self.running.as_slice(), latest) {
             ([(name, detail)], None) => {
                 let label = tool_label(name);
-                match self.fit(detail, label.len() + 36) {
-                    detail if detail.is_empty() => format!("{label} · ctrl+c cancel"),
-                    detail => format!("{label}  {detail} · ctrl+c cancel"),
+                match self.fit(detail, label.len() + 22) {
+                    detail if detail.is_empty() => label,
+                    detail => format!("{label}  {detail}"),
                 }
             }
             ([_], Some(status)) => {
@@ -96,7 +96,7 @@ impl Renderer {
                 .map(|c| format!(" · {c}"))
                 .unwrap_or_default();
                 format!(
-                    "Subagent  {} · {} · {} actions{ctx} · {} · ctrl+c cancel",
+                    "Subagent  {} · {} · {} actions{ctx} · {}",
                     status.description,
                     subagent_round(status.round, status.reporting),
                     status.actions,
@@ -111,17 +111,14 @@ impl Renderer {
                 .map(|c| format!(" · {c}"))
                 .unwrap_or_default();
                 format!(
-                    "{} running ({subagents} subagents, {} actions) · {}: {}{ctx} · ctrl+c cancel",
+                    "{} running ({subagents} subagents, {} actions) · {}: {}{ctx}",
                     running.len(),
                     self.subagents.values().map(|s| s.actions).sum::<usize>(),
                     status.description,
                     subagent_activity(&status.activity)
                 )
             }
-            (running, None) => format!(
-                "Running {} actions in parallel · ctrl+c cancel",
-                running.len()
-            ),
+            (running, None) => format!("Running {} actions in parallel", running.len()),
         }
     }
 
@@ -164,7 +161,7 @@ impl Renderer {
         let bar = indicatif::ProgressBar::new(1000);
         bar.set_style(
             indicatif::ProgressStyle::with_template(
-                "  {spinner:.cyan} Summarizing {bar:28.117/238} {percent:>3}%  {msg:.dim} · {elapsed:.dim} · ctrl+c cancel",
+                "  {spinner:.cyan} Summarizing {bar:28.117/238} {percent:>3}%  {msg:.dim} · {elapsed:.dim}",
             )
             .expect("static progress template")
             .progress_chars("━╸─")

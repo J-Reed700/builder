@@ -11,7 +11,8 @@ pub use format::{compaction_notice, summary_stage};
 
 use self::format::long_duration;
 use self::progress::ModelActivity;
-use super::{safe, stream, theme};
+use self::tool_row::ReadEntry;
+use super::{compact_count, safe, stream, theme};
 use builder_app::agent::SubagentActivity;
 use std::io;
 
@@ -40,6 +41,18 @@ pub struct Renderer {
     subagents: std::collections::BTreeMap<String, SubagentStatus>,
     /// The todo list as last shown, so an update prints only what moved.
     todos: Option<builder_core::domain::todo::List>,
+    /// Active thinking phase start time & bounded single-line live preview.
+    thinking_started_at: Option<std::time::Instant>,
+    thinking_preview: String,
+    /// Live turn token & speed telemetry from `Event::Usage`.
+    turn_input_tokens: u64,
+    turn_output_tokens: u64,
+    turn_cached_tokens: u64,
+    last_tok_per_sec: Option<f64>,
+    stream_started_at: Option<std::time::Instant>,
+    /// Consecutive non-failed read-only calls held so 2+ collapse into one
+    /// grouped summary row instead of flooding the transcript.
+    read_group: Vec<ReadEntry>,
 }
 
 pub(super) struct SubagentStatus {
@@ -69,43 +82,89 @@ impl Renderer {
             markdown: super::markdown::Markdown::new(super::markdown::Mode::detect(
                 std::io::IsTerminal::is_terminal(&io::stdout()),
                 console::colors_enabled(),
-            )),
+            ))
+            .with_hyperlinks(theme::supports_hyperlinks()),
             after_tool: false,
             prompt_tokens: 0,
             model_activity: None,
             running: Vec::new(),
             subagents: std::collections::BTreeMap::new(),
             todos: None,
+            thinking_started_at: None,
+            thinking_preview: String::new(),
+            turn_input_tokens: 0,
+            turn_output_tokens: 0,
+            turn_cached_tokens: 0,
+            last_tok_per_sec: None,
+            stream_started_at: None,
+            read_group: Vec::new(),
         }
     }
 
     /// Print a muted status line without leaving an active progress bar behind.
     pub fn notice(&mut self, line: &str) {
+        self.collapse_thinking();
+        self.flush_read_group();
         self.clear_spinner();
         eprintln!("\n  {}", theme::muted(&safe(line)));
     }
 
     pub fn finish(&mut self) {
+        self.collapse_thinking();
+        self.flush_read_group();
         self.finish_stream();
         self.clear_spinner();
         if self.started {
             println!();
         }
-        if self.interactive && self.bytes > 0 {
-            eprintln!(
-                "\n  {}\n",
-                theme::muted(&format!(
-                    "{}{}",
-                    long_duration(self.started_at.elapsed().as_secs_f64()),
-                    if self.tools == 0 {
-                        String::new()
-                    } else {
-                        format!(" · {} actions", self.tools)
-                    }
-                ))
+        if self.interactive && (self.bytes > 0 || self.tools > 0 || self.turn_output_tokens > 0) {
+            let footer = format_turn_footer(
+                self.started_at.elapsed().as_secs_f64(),
+                self.tools,
+                self.turn_input_tokens,
+                self.turn_output_tokens,
+                self.turn_cached_tokens,
+                self.last_tok_per_sec,
             );
+            eprintln!("\n  {}\n", theme::muted(&footer));
         }
     }
+}
+
+pub(super) fn format_turn_footer(
+    elapsed_secs: f64,
+    tools: usize,
+    input_tokens: u64,
+    output_tokens: u64,
+    cached_tokens: u64,
+    tok_per_sec: Option<f64>,
+) -> String {
+    let mut parts = vec![long_duration(elapsed_secs)];
+    if tools > 0 {
+        parts.push(format!(
+            "{tools} action{}",
+            if tools == 1 { "" } else { "s" }
+        ));
+    }
+    if input_tokens > 0 || output_tokens > 0 {
+        let mut tok = format!(
+            "{} in / {} out",
+            compact_count(input_tokens),
+            compact_count(output_tokens)
+        );
+        if cached_tokens > 0 && input_tokens > 0 {
+            let pct = (cached_tokens.saturating_mul(100) / input_tokens).min(100);
+            tok.push_str(&format!(" ({pct}% cached)"));
+        }
+        parts.push(tok);
+    }
+    if let Some(tps) = tok_per_sec
+        && tps.is_finite()
+        && tps >= 0.1
+    {
+        parts.push(format!("{tps:.1} tok/s"));
+    }
+    parts.join(" · ")
 }
 
 impl Drop for Renderer {

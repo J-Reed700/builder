@@ -1,5 +1,6 @@
-//! Terminal adapter facade. Streaming, panels, and input prompts stay separate.
+//! Terminal adapter facade. Streaming, panels, diffs, and input prompts stay separate.
 mod ansi;
+pub mod diff;
 mod help;
 pub mod markdown;
 pub mod memory;
@@ -13,6 +14,8 @@ use builder_app::agent::ApprovalMode;
 pub use builder_app::short_id;
 pub use help::{HelpRequest, command_detail, find_for_help, help, parse_help_request};
 pub use renderer::{Renderer, compaction_notice, summary_stage};
+use std::io::IsTerminal;
+use std::path::{Path, PathBuf};
 
 pub fn safe(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -40,7 +43,7 @@ pub fn approval_label(mode: ApprovalMode) -> &'static str {
 }
 
 /// Shorten a path under the user's home so panels and the banner stay narrow.
-pub fn short_path(path: &std::path::Path) -> String {
+pub fn short_path(path: &Path) -> String {
     std::env::var_os("HOME")
         .and_then(|home| path.strip_prefix(home).ok())
         .map_or_else(
@@ -49,23 +52,213 @@ pub fn short_path(path: &std::path::Path) -> String {
         )
 }
 
-pub fn banner(profile: &str, model: &str, workspace: &std::path::Path, session: &str, mode: &str) {
+/// Read the active git branch (or short detached HEAD SHA) for `workspace`
+/// directly from `.git/HEAD` without spawning a subprocess.
+pub fn git_branch(workspace: &Path) -> Option<String> {
+    let mut dir = Some(workspace);
+    while let Some(current) = dir {
+        let dot_git = current.join(".git");
+        if dot_git.is_dir() {
+            return read_git_head(&dot_git.join("HEAD"));
+        }
+        if dot_git.is_file() {
+            let content = std::fs::read_to_string(&dot_git).ok()?;
+            let gitdir = content.trim().strip_prefix("gitdir:")?.trim();
+            let resolved = if Path::new(gitdir).is_absolute() {
+                PathBuf::from(gitdir)
+            } else {
+                current.join(gitdir)
+            };
+            return read_git_head(&resolved.join("HEAD"));
+        }
+        dir = current.parent();
+    }
+    None
+}
+
+fn read_git_head(head_path: &Path) -> Option<String> {
+    let head = std::fs::read_to_string(head_path).ok()?;
+    let trimmed = head.trim();
+    if let Some(branch) = trimmed.strip_prefix("ref: refs/heads/") {
+        let clean = safe(branch);
+        return (!clean.is_empty()).then_some(clean);
+    }
+    if let Some(reference) = trimmed.strip_prefix("ref: ") {
+        let clean = safe(reference.rsplit('/').next().unwrap_or(reference));
+        return (!clean.is_empty()).then_some(clean);
+    }
+    if trimmed.len() >= 7 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Some(trimmed[..7].to_owned());
+    }
+    None
+}
+
+/// Width budget for rendered markdown blocks on stdout.
+pub fn markdown_width() -> usize {
+    (console::Term::stdout().size().1 as usize).clamp(16, 100)
+}
+
+/// Render a complete markdown document for stdout (used for restored answers
+/// and `/history` messages) using the detected terminal mode and theme.
+pub fn render_markdown(text: &str, width: usize) -> String {
+    let mode = markdown::Mode::detect(std::io::stdout().is_terminal(), console::colors_enabled());
+    let mut md = markdown::Markdown::new(mode).with_hyperlinks(theme::supports_hyperlinks());
+    let mut out = md.push(text, width);
+    out.push_str(&md.finish(width));
+    out
+}
+
+/// Miniature colored context meter for banners and status lines (e.g. `██░░░░░░ 24%`).
+pub fn mini_context_meter(used: usize, limit: usize) -> String {
+    mini_context_meter_with_theme(used, limit, theme::current(), console::colors_enabled())
+}
+
+pub fn mini_context_meter_with_theme(
+    used: usize,
+    limit: usize,
+    active_theme: theme::Theme,
+    styled: bool,
+) -> String {
+    let percent = used.saturating_mul(100) / limit.max(1);
+    let bar = panel::meter_with_theme(percent, 8, active_theme, styled);
+    format!(
+        "{bar} {}",
+        active_theme.muted_styled(&format!("{percent}%"), styled)
+    )
+}
+
+/// Optional session telemetry displayed in the startup banner.
+#[derive(Default, Clone, Copy, Debug)]
+pub struct BannerMeta<'a> {
+    pub effort: Option<&'a str>,
+    pub context_used: Option<usize>,
+    pub context_limit: Option<usize>,
+}
+
+/// Complete inputs for pure banner formatting.
+#[derive(Clone, Copy, Debug)]
+pub struct BannerSpec<'a> {
+    pub profile: &'a str,
+    pub model: &'a str,
+    pub workspace: &'a Path,
+    pub session: &'a str,
+    pub mode: &'a str,
+    pub meta: BannerMeta<'a>,
+}
+
+pub fn banner(profile: &str, model: &str, workspace: &Path, session: &str, mode: &str) {
+    banner_with_meta(
+        profile,
+        model,
+        workspace,
+        session,
+        mode,
+        &BannerMeta::default(),
+    );
+}
+
+pub fn banner_with_meta(
+    profile: &str,
+    model: &str,
+    workspace: &Path,
+    session: &str,
+    mode: &str,
+    meta: &BannerMeta<'_>,
+) {
     let width = (console::Term::stderr().size().1 as usize)
         .saturating_sub(4)
-        .clamp(1, 76);
-    let fit = |text: &str| crate::terminal::input::layout::clip(&safe(text), width);
-    eprintln!(
-        "\n  {}  {}",
-        theme::accent("builder"),
-        theme::muted(env!("CARGO_PKG_VERSION"))
-    );
-    let profile = if profile.is_empty() { model } else { profile };
-    let session = short_id(session);
-    let workspace = short_path(workspace);
-    eprintln!("  {}", theme::title(&fit(&workspace)));
-    eprintln!("  {}", theme::muted(&fit(&format!("{profile} · {mode}"))));
-    eprintln!("  {}\n", theme::muted(&fit(&format!("session {session}"))));
+        .clamp(24, 92);
+    let spec = BannerSpec {
+        profile,
+        model,
+        workspace,
+        session,
+        mode,
+        meta: *meta,
+    };
+    let rendered = format_banner(&spec, width, theme::current(), console::colors_enabled());
+    eprint!("\n{rendered}\n");
 }
+
+/// Pure banner formatter for deterministic tests.
+pub fn format_banner(
+    spec: &BannerSpec<'_>,
+    width: usize,
+    active_theme: theme::Theme,
+    styled: bool,
+) -> String {
+    let fit = |text: &str| crate::terminal::input::layout::clip(&safe(text), width);
+    let mut out = String::new();
+
+    // Line 1: title + version
+    out.push_str(&format!(
+        "  {}  {}\n",
+        active_theme.accent_styled("builder", styled),
+        active_theme.muted_styled(env!("CARGO_PKG_VERSION"), styled)
+    ));
+
+    // Line 2: workspace path + git branch
+    let ws = short_path(spec.workspace);
+    if let Some(branch) = git_branch(spec.workspace) {
+        let branch_tag = format!("⎇ {branch}");
+        let ws_budget = width.saturating_sub(branch_tag.chars().count() + 2).max(10);
+        let ws_fit = crate::terminal::input::layout::clip(&safe(&ws), ws_budget);
+        out.push_str(&format!(
+            "  {}  {}\n",
+            active_theme.title_styled(&ws_fit, styled),
+            active_theme.accent_styled(&fit(&branch_tag), styled),
+        ));
+    } else {
+        out.push_str(&format!(
+            "  {}\n",
+            active_theme.title_styled(&fit(&ws), styled)
+        ));
+    }
+
+    // Line 3: profile · active model · effort · approval mode
+    let mut parts: Vec<String> = Vec::new();
+    let profile_clean = safe(spec.profile);
+    let model_clean = safe(spec.model);
+    if !profile_clean.is_empty() {
+        parts.push(profile_clean.clone());
+    }
+    if !model_clean.is_empty() && model_clean != profile_clean {
+        parts.push(model_clean);
+    }
+    if let Some(effort) = spec.meta.effort.map(safe).filter(|e| !e.is_empty()) {
+        parts.push(format!("effort: {effort}"));
+    }
+    let mode_clean = safe(spec.mode);
+    if !mode_clean.is_empty() {
+        parts.push(mode_clean);
+    }
+    if !parts.is_empty() {
+        out.push_str(&format!(
+            "  {}\n",
+            active_theme.muted_styled(&fit(&parts.join(" · ")), styled)
+        ));
+    }
+
+    // Line 4: session id + miniature colored context meter (when available)
+    let session_label = format!("session {}", short_id(spec.session));
+    if let (Some(used), Some(limit)) = (spec.meta.context_used, spec.meta.context_limit)
+        && limit > 0
+    {
+        let meter = mini_context_meter_with_theme(used, limit, active_theme, styled);
+        out.push_str(&format!(
+            "  {}  {meter}\n",
+            active_theme.muted_styled(&fit(&session_label), styled)
+        ));
+    } else {
+        out.push_str(&format!(
+            "  {}\n",
+            active_theme.muted_styled(&fit(&session_label), styled)
+        ));
+    }
+
+    out
+}
+
 /// The whole todo board.
 pub fn print_todos(list: &builder_core::domain::todo::List) {
     print_board(todo::board(list, board_width()));
@@ -94,7 +287,6 @@ fn print_board(lines: Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::{Path, PathBuf};
 
     #[test]
     fn safe_strips_terminal_escapes_and_controls_but_keeps_text_layout() {
@@ -135,9 +327,76 @@ mod tests {
     }
 
     #[test]
+    fn git_branch_reads_standard_and_worktree_head_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let git_dir = dir.path().join(".git");
+        std::fs::create_dir(&git_dir).unwrap();
+        std::fs::write(
+            git_dir.join("HEAD"),
+            "ref: refs/heads/feat/terminal-visual-upgrade\n",
+        )
+        .unwrap();
+        let nested = dir.path().join("src/sub");
+        std::fs::create_dir_all(&nested).unwrap();
+        assert_eq!(
+            git_branch(&nested).as_deref(),
+            Some("feat/terminal-visual-upgrade")
+        );
+
+        // Detached HEAD returns 7-char SHA.
+        std::fs::write(
+            git_dir.join("HEAD"),
+            "0123456789abcdef0123456789abcdef01234567\n",
+        )
+        .unwrap();
+        assert_eq!(git_branch(dir.path()).as_deref(), Some("0123456"));
+
+        // Worktree `.git` file pointing to external gitdir.
+        let wt = tempfile::tempdir().unwrap();
+        let target_git = wt.path().join("actual-git");
+        std::fs::create_dir(&target_git).unwrap();
+        std::fs::write(target_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let repo = wt.path().join("worktree");
+        std::fs::create_dir(&repo).unwrap();
+        std::fs::write(repo.join(".git"), "gitdir: ../actual-git\n").unwrap();
+        assert_eq!(git_branch(&repo).as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn banner_displays_model_git_branch_effort_and_colored_context_meter() {
+        let dir = tempfile::tempdir().unwrap();
+        let git_dir = dir.path().join(".git");
+        std::fs::create_dir(&git_dir).unwrap();
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+
+        let meta = BannerMeta {
+            effort: Some("high"),
+            context_used: Some(48_000),
+            context_limit: Some(200_000),
+        };
+        let spec = BannerSpec {
+            profile: "local",
+            model: "qwen3:8b",
+            workspace: dir.path(),
+            session: "0123456789abcdef",
+            mode: "approve changes",
+            meta,
+        };
+        let dark = theme::Theme::dark_truecolor();
+        let out = format_banner(&spec, 80, dark, true);
+        let plain = console::strip_ansi_codes(&out);
+        assert!(plain.contains("⎇ main"), "{plain}");
+        assert!(
+            plain.contains("local · qwen3:8b · effort: high · approve changes"),
+            "{plain}"
+        );
+        assert!(plain.contains("session 01234567"), "{plain}");
+        assert!(plain.contains("24%"), "{plain}");
+        assert!(out.contains(&dark.fg_code(dark.palette.success)), "{out:?}");
+    }
+
+    #[test]
     fn banner_and_todo_board_render_without_a_terminal() {
-        // Both write to stderr only; this checks they tolerate any width and
-        // an empty profile name without panicking.
         banner(
             "",
             "qwen3:8b",

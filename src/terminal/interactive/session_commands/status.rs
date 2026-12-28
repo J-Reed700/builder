@@ -97,14 +97,16 @@ fn context_section(
     vec![
         ui::panel::section("Context"),
         ui::panel::field("Messages", ui::panel::count(messages.len())),
-        ui::panel::field(
+        ui::panel::meter_field(
             "History",
             format!(
-                "{} of {} tokens  {}  {percent}%",
+                "{} of {} tokens",
                 ui::panel::count(used),
                 ui::panel::count(limit),
-                ui::panel::meter(percent, 12)
             ),
+            percent,
+            12,
+            format!("{percent}%"),
         ),
         ui::panel::field(
             "Reserved",
@@ -141,6 +143,11 @@ fn session_section(
     let mut rows = vec![
         ui::panel::section("Session"),
         ui::panel::field("Profile", format_profile_row(agent, state)),
+    ];
+    if let Some(effort) = agent.profile.reasoning_effort {
+        rows.push(ui::panel::field("Effort", effort.to_string()));
+    }
+    rows.extend([
         ui::panel::field(
             "Approval",
             crate::interactive::approval_label(agent.approval),
@@ -152,8 +159,11 @@ fn session_section(
                 .map_or("until done".to_owned(), |rounds| rounds.to_string()),
         ),
         ui::panel::field("Workspace", ui::short_path(agent.workspace.root())),
-        ui::panel::field("Storage", ui::short_path(&state.home)),
-    ];
+    ]);
+    if let Some(branch) = ui::git_branch(agent.workspace.root()) {
+        rows.push(ui::panel::field("Git branch", branch));
+    }
+    rows.push(ui::panel::field("Storage", ui::short_path(&state.home)));
     if state.router.plan_mode() {
         rows.push(ui::panel::field(
             "Mode",

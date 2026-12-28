@@ -98,17 +98,31 @@ impl<'a> Chat<'a> {
         // Where the routing stood and which files the model had seen, as the
         // session was left.
         state.resume_state(store, agent)?;
-        ui::banner(
+        let existing = store.messages(&agent.session)?;
+        let effort = agent
+            .profile
+            .reasoning_effort
+            .map(|level| level.to_string());
+        let banner_meta = ui::BannerMeta {
+            effort: effort.as_deref(),
+            context_used: agent
+                .profile
+                .context_tokens
+                .map(|_| agent.context_used(store, &existing)),
+            context_limit: agent.profile.context_tokens,
+        };
+        ui::banner_with_meta(
             &state.profile_name,
             &agent.profile.model,
             agent.workspace.root(),
             &agent.session,
             approval_label(agent.approval),
+            &banner_meta,
         );
         if let Some(line) = session_routing(state.overrides()) {
-            eprintln!("  {}", style(ui::safe(&line)).dim());
+            eprintln!("  {}", ui::theme::muted(&ui::safe(&line)));
         }
-        show_restored(agent, store)?;
+        show_restored(agent, store, &existing)?;
         let subagents = SubagentManager::new(true);
         // Subagents the last process left running are interrupted, and
         // reports this session never received are queued; they are delivered
@@ -632,12 +646,25 @@ impl<'a> Chat<'a> {
         } else {
             self.store.history_messages(&self.agent.session)?
         };
+        let width = ui::markdown_width();
         for message in history.iter().filter(|m| m.role != Role::System) {
-            println!(
-                "\n{}\n{}",
-                style(&message.role).bold(),
-                ui::safe(message.content.as_deref().unwrap_or("[tool call]"))
-            );
+            let header = match message.role {
+                Role::Assistant => ui::theme::accent("Builder"),
+                Role::User => ui::theme::title("You"),
+                _ => ui::theme::muted(&message.role.to_string()),
+            };
+            match (&message.role, message.content.as_deref()) {
+                (Role::Assistant, Some(content)) if !content.trim().is_empty() => {
+                    let rendered = ui::render_markdown(content, width);
+                    println!("\n  {header}\n{rendered}");
+                }
+                (_, Some(content)) => {
+                    println!("\n  {header}\n  {}", ui::safe(content));
+                }
+                (_, None) => {
+                    println!("\n  {header}\n  {}", ui::theme::muted("[tool call]"));
+                }
+            }
         }
         Ok(())
     }
@@ -767,15 +794,19 @@ impl<'a> Chat<'a> {
 
 /// What the session held when it was left: how many messages, the last
 /// answer, an unfinished todo list and a paused turn.
-fn show_restored(agent: &Agent<Endpoint>, store: &Store) -> Result<()> {
-    let existing = store.messages(&agent.session)?;
+fn show_restored(
+    agent: &Agent<Endpoint>,
+    store: &Store,
+    existing: &[builder_core::domain::protocol::Message],
+) -> Result<()> {
     if existing.len() > 1 {
         eprintln!(
             "  {}",
-            style(format!("Restored {} messages from disk", existing.len())).dim()
+            ui::theme::muted(&format!("Restored {} messages from disk", existing.len()))
         );
-        if let Some(answer) = restored_answer(&existing) {
-            println!("\n{}\n", ui::safe(answer));
+        if let Some(answer) = restored_answer(existing) {
+            let rendered = ui::render_markdown(answer, ui::markdown_width());
+            println!("\n{rendered}\n");
         }
         if let Some(list) = store
             .todos(&agent.session)?
@@ -784,7 +815,7 @@ fn show_restored(agent: &Agent<Endpoint>, store: &Store) -> Result<()> {
             ui::print_todos(&list);
         }
     }
-    if pending(&existing) {
+    if pending(existing) {
         eprintln!("  Paused turn restored. Send a follow-up, /retry, /cancel, or /rewind.");
     }
     Ok(())
