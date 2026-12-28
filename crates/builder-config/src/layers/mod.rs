@@ -179,13 +179,7 @@ impl Stack {
                 project_profile = Some(name.clone());
                 sources.set("default_profile", source());
             }
-            for (role, target) in [
-                ("planner", &config.routing.planner),
-                ("implementer", &config.routing.implementer),
-                ("reviewer", &config.routing.reviewer),
-                ("small", &config.routing.small),
-            ] {
-                let Some(target) = target else { continue };
+            for (role, target) in config.routing.targets() {
                 target
                     .validate(&format!("routing.{role}"))
                     .map_err(|error| refuse(format!("{error:#}")))?;
@@ -277,15 +271,8 @@ impl Stack {
         };
         for file in project {
             let (path, config) = (&file.path, &file.config);
-            for (role, target) in [
-                ("planner", &config.routing.planner),
-                ("implementer", &config.routing.implementer),
-                ("reviewer", &config.routing.reviewer),
-                ("small", &config.routing.small),
-            ] {
-                if let Some(target) = target {
-                    assign(format!("routing.{role}={target}"), path)?;
-                }
+            for (role, target) in config.routing.targets() {
+                assign(format!("routing.{role}={target}"), path)?;
             }
             for (key, value) in &config.pipeline {
                 if let Some(reason) = crate::PipelineSettings::retired_reason(key) {
