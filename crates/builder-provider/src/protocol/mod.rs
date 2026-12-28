@@ -511,7 +511,7 @@ async fn read_events(
     let mut received = 0usize;
     let mut progress = Progress::Streaming;
     while let Some(chunk) = stream.next().await {
-        let bytes = chunk.map_err(|e| Failure::transient(e.without_url().to_string()))?;
+        let bytes = chunk.map_err(Failure::interrupted)?;
         received += bytes.len();
         if received > RESPONSE_LIMIT {
             return Err(Failure::permanent("Response exceeds 16 MiB"));
@@ -558,7 +558,7 @@ async fn read_json(response: reqwest::Response) -> std::result::Result<Value, Fa
     let mut stream = response.bytes_stream();
     let mut bytes = Vec::new();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| Failure::transient(e.without_url().to_string()))?;
+        let chunk = chunk.map_err(Failure::interrupted)?;
         if bytes.len().saturating_add(chunk.len()) > RESPONSE_LIMIT {
             return Err(Failure::permanent("Response exceeds 16 MiB"));
         }
