@@ -6,12 +6,15 @@
 
 use anyhow::Result;
 use builder_tools::{
-    extensions::mcp::{McpManager, McpServerStatus, ToolDefinition, is_mcp_tool_name},
+    extensions::mcp::{
+        McpManager, McpPrompt, McpPromptResult, McpResource, McpResourceContent, McpRoot,
+        McpServerStatus, ToolDefinition, is_mcp_tool_name,
+    },
     extensions::skills::{SkillMetadata, SkillRegistry, SkillWarning, read_skill_tool_definition},
 };
 use serde::Serialize;
 use serde_json::Value;
-use std::{fmt, path::Path};
+use std::{collections::BTreeMap, fmt, path::Path};
 
 /// Diagnostic status snapshot for all configured MCP servers and discovered skills.
 #[derive(Debug, Clone, Serialize)]
@@ -43,9 +46,14 @@ impl ExtensionStatus {
                 } else {
                     "idle"
                 };
+                let endpoint = if let Some(url) = &s.url {
+                    format!("transport={} url={url}", s.transport)
+                } else {
+                    format!("cmd={}", s.command)
+                };
                 let mut detail = format!(
-                    "  - {} [{}] cmd={} timeout={}s tools={}",
-                    s.name, state, s.command, s.timeout_secs, s.tool_count
+                    "  - {} [{}] {} timeout={}s tools={}",
+                    s.name, state, endpoint, s.timeout_secs, s.tool_count
                 );
                 if let Some(err) = &s.last_error {
                     detail.push_str(&format!(" error={err}"));
@@ -191,6 +199,40 @@ impl ExtensionRuntime {
     /// secret-redacted, bounded output.
     pub async fn dispatch_mcp_tool(&self, name: &str, args: Value) -> Result<String> {
         self.mcp.call_namespaced_tool(name, args).await
+    }
+
+    /// Discover MCP resources across all enabled servers.
+    pub async fn mcp_resources(&self) -> (Vec<McpResource>, Vec<(String, String)>) {
+        self.mcp.discover_all_resources().await
+    }
+
+    /// Read a specific MCP resource URI from a named server.
+    pub async fn read_mcp_resource(
+        &self,
+        server: &str,
+        uri: &str,
+    ) -> Result<Vec<McpResourceContent>> {
+        self.mcp.read_resource(server, uri).await
+    }
+
+    /// Discover MCP prompts across all enabled servers.
+    pub async fn mcp_prompts(&self) -> (Vec<McpPrompt>, Vec<(String, String)>) {
+        self.mcp.discover_all_prompts().await
+    }
+
+    /// Render a named MCP prompt with optional arguments.
+    pub async fn get_mcp_prompt(
+        &self,
+        server: &str,
+        prompt_name: &str,
+        arguments: BTreeMap<String, String>,
+    ) -> Result<McpPromptResult> {
+        self.mcp.get_prompt(server, prompt_name, arguments).await
+    }
+
+    /// Workspace roots advertised to connected MCP servers via `roots/list`.
+    pub fn mcp_roots(&self) -> Vec<McpRoot> {
+        self.mcp.roots()
     }
 
     /// Snapshot status of all configured MCP servers and discovered skills for

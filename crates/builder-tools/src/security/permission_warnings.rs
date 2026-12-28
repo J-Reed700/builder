@@ -6,7 +6,10 @@
 //! sample call of every tool in [`crate::definitions`] and asking it, so this
 //! module cannot drift from it.
 
-use crate::{Action, Risk};
+use crate::{
+    Action, Risk,
+    security::permission_rules::{ParsedRuleKind, classify_tool_rule},
+};
 use builder_config::PermissionsConfig;
 use builder_core::domain::protocol::{Function, ToolCall};
 use serde_json::{Value, json};
@@ -117,15 +120,24 @@ pub fn permission_warnings(config: &PermissionsConfig) -> Vec<String> {
         .filter_map(|definition| definition["function"]["name"].as_str().map(str::to_owned))
         .collect();
     for entry in &config.ask_tools {
-        let tool = entry.trim().to_ascii_lowercase();
-        if reads.contains(&tool) {
-            warnings.push(format!(
-                "ask_tools entry `{entry}` has no effect: `{tool}` counts as a read, and a read is never put to you. Use deny_tools to refuse it"
-            ));
-        } else if MIXED_RISK_TOOLS.contains(&tool.as_str()) {
-            warnings.push(format!(
-                "ask_tools entry `{entry}` only asks about the calls of `{tool}` that run commands or change files; its reads are never put to you"
-            ));
+        match classify_tool_rule(entry) {
+            Some(ParsedRuleKind::ScopedFile(scope)) if scope.is_read_only() => {
+                warnings.push(format!(
+                    "ask_tools entry `{entry}` has no effect: `read_file` counts as a read, and a read is never put to you. Use deny_tools to refuse it"
+                ));
+            }
+            Some(ParsedRuleKind::Exact(tool)) => {
+                if reads.contains(&tool) {
+                    warnings.push(format!(
+                        "ask_tools entry `{entry}` has no effect: `{tool}` counts as a read, and a read is never put to you. Use deny_tools to refuse it"
+                    ));
+                } else if MIXED_RISK_TOOLS.contains(&tool.as_str()) {
+                    warnings.push(format!(
+                        "ask_tools entry `{entry}` only asks about the calls of `{tool}` that run commands or change files; its reads are never put to you"
+                    ));
+                }
+            }
+            _ => {}
         }
     }
     for (key, list) in [
@@ -134,8 +146,10 @@ pub fn permission_warnings(config: &PermissionsConfig) -> Vec<String> {
     ] {
         let named: BTreeSet<String> = list
             .iter()
-            .map(|entry| entry.trim().to_ascii_lowercase())
-            .filter(|tool| writers.contains(tool))
+            .filter_map(|entry| match classify_tool_rule(entry) {
+                Some(ParsedRuleKind::Exact(tool)) if writers.contains(&tool) => Some(tool),
+                _ => None,
+            })
             .collect();
         if !named.is_empty() && named != writers {
             let missing: Vec<&str> = writers.difference(&named).map(String::as_str).collect();
@@ -146,23 +160,35 @@ pub fn permission_warnings(config: &PermissionsConfig) -> Vec<String> {
             ));
         }
         for entry in list {
-            let tool = entry.trim().to_ascii_lowercase();
-            if tool.starts_with("mcp__")
-                || tools.iter().any(|(name, ..)| *name == tool)
-                || defined_names.contains(&tool)
-            {
-                continue;
+            match classify_tool_rule(entry) {
+                Some(ParsedRuleKind::McpWildcard | ParsedRuleKind::ScopedFile(_)) => continue,
+                Some(ParsedRuleKind::Exact(tool)) => {
+                    if tool.starts_with("mcp__")
+                        || tools.iter().any(|(name, ..)| *name == tool)
+                        || defined_names.contains(&tool)
+                        || MIXED_RISK_TOOLS.contains(&tool.as_str())
+                    {
+                        continue;
+                    }
+                    let near = crate::text::nearest(
+                        &tool,
+                        tools.iter().map(|(name, ..)| name.as_str()),
+                        2,
+                    );
+                    warnings.push(match near {
+                        Some(near) => format!(
+                            "{key} entry `{entry}` names no tool, so it never matches. Did you mean `{near}`?"
+                        ),
+                        None => format!("{key} entry `{entry}` names no tool, so it never matches"),
+                    });
+                }
+                None => {
+                    let tool = entry.trim().to_ascii_lowercase();
+                    warnings.push(format!(
+                        "{key} entry `{entry}` is not a valid tool rule, so it never matches ({tool})"
+                    ));
+                }
             }
-            if MIXED_RISK_TOOLS.contains(&tool.as_str()) {
-                continue;
-            }
-            let near = crate::text::nearest(&tool, tools.iter().map(|(name, ..)| name.as_str()), 2);
-            warnings.push(match near {
-                Some(near) => format!(
-                    "{key} entry `{entry}` names no tool, so it never matches. Did you mean `{near}`?"
-                ),
-                None => format!("{key} entry `{entry}` names no tool, so it never matches"),
-            });
         }
     }
     warnings
@@ -293,5 +319,16 @@ mod tests {
         ));
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("`shel`") && warnings[0].contains("Did you mean `shell`"));
+    }
+
+    #[test]
+    fn granular_scoped_and_mcp_wildcard_rules_are_recognized_cleanly() {
+        let warnings = permission_warnings(&config(
+            &["Edit(src/**)", "Read(.env*)", "mcp__github__*"],
+            &["Write(secrets/**)", "Read(.env*)", "mcp__prod__*"],
+        ));
+        // Only `ask_tools = ["Read(.env*)"]` should warn (reads are never put to the user).
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("Read(.env*)") && warnings[0].contains("no effect"));
     }
 }
