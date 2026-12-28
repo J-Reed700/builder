@@ -495,6 +495,16 @@ struct ReviewerOutcome {
     parent_host_interrupted: bool,
 }
 
+/// Prepare a profile for an isolated panel reviewer.
+///
+/// Panel reviewers run inside child sessions (`store.create_subagent`), which
+/// cannot nest subagents, and must cite their own primary reads/searches in
+/// `review_report`. Keep `auto_compact` and `todos` enabled for long reviews.
+pub(super) fn reviewer_profile(mut profile: Profile) -> Profile {
+    profile.pipeline.subagents = false;
+    profile
+}
+
 /// Run one reviewer in a fresh session of its own under `agent`'s session.
 ///
 /// Switches `llama-gate` to the reviewer's model before starting, runs under
@@ -550,12 +560,12 @@ async fn run_reviewer(
             &agent.session,
             &run.call_id,
             &run.title,
-            builder_app::agent::SYSTEM,
+            builder_app::agent::SYSTEM_WITHOUT_SUBAGENTS,
         )
         .context("Could not create the review session")?;
     let mut reviewer = Agent::new(
         provider,
-        run.profile,
+        reviewer_profile(run.profile),
         workspace,
         session.clone(),
         run.approval,

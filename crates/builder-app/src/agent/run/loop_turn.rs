@@ -46,6 +46,7 @@ pub(super) struct Turn<'t, 'a, P, S> {
     pub(super) approve: &'t mut dyn FnMut(&Approval<'_>) -> bool,
     pub(super) allowance: &'t mut OutputAllowance,
     pub(super) config: LoopConfig,
+    pub(super) allow_subagents: bool,
     pub(super) include_phase_handoff: bool,
     pub(super) setup: RunSetup,
     pub(super) state: LoopState,
