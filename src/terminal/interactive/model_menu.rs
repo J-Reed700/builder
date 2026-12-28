@@ -11,7 +11,7 @@ use builder::{
     terminal::input::{
         menu::Screen,
         model::{Chosen, Current, Framing, ModelOption, ModelPick, ModelPickerCatalog, choose},
-        review_panel::{self, PanelMember, PanelPick},
+        review_panel::{self, PanelMember, PanelPick, PanelPurpose},
     },
 };
 use builder_config::{Config, Profile};
@@ -156,31 +156,64 @@ pub(crate) async fn pick_with(
     }
 }
 
-/// Interactive multi-model selector for `/review --panel`. Keeps the user's
-/// toggles across profile probes and saves via `on_save`.
+/// Parameters describing one interactive `/review --panel` or `/routing`
+/// multi-model picker session.
+pub(crate) struct PanelPickerRequest<'a> {
+    pub config: &'a Config,
+    pub active: &'a str,
+    pub active_catalog: &'a ModelCatalog,
+    pub current: Current<'a>,
+    pub purpose: PanelPurpose,
+}
+
+/// Interactive multi-model selector for `/review --panel` and `/routing`.
+/// Keeps the user's toggles across profile probes and saves via `on_save`.
 pub(crate) async fn pick_review_panel<F>(
-    config: &Config,
-    active: &str,
-    active_catalog: &ModelCatalog,
-    current: Current<'_>,
+    request: PanelPickerRequest<'_>,
     initial: Vec<PanelMember>,
+    on_save: F,
+) -> Result<Option<Vec<PanelMember>>>
+where
+    F: FnMut(Vec<String>) -> Result<Option<String>>,
+{
+    let mut probed = Probed::new();
+    pick_review_panel_with(request, initial, &mut probed, on_save).await
+}
+
+/// Same as [`pick_review_panel`], sharing a caller's [`Probed`] cache so
+/// switching between `/routing` roles and the review panel never re-queries
+/// servers.
+pub(crate) async fn pick_review_panel_with<F>(
+    request: PanelPickerRequest<'_>,
+    initial: Vec<PanelMember>,
+    probed: &mut Probed,
     mut on_save: F,
 ) -> Result<Option<Vec<PanelMember>>>
 where
     F: FnMut(Vec<String>) -> Result<Option<String>>,
 {
     let _screen = Screen::enter()?;
-    let mut probed = Probed::new();
     let mut selected = initial;
     let mut notice: Option<String> = None;
     loop {
-        let catalog = picker_catalog(config, active, active_catalog, &probed);
-        match review_panel::choose(&catalog, current, &mut selected, notice.as_deref())? {
+        let catalog = picker_catalog(
+            request.config,
+            request.active,
+            request.active_catalog,
+            probed,
+        );
+        match review_panel::choose(
+            &catalog,
+            request.current,
+            &mut selected,
+            request.purpose,
+            notice.as_deref(),
+        )? {
             PanelPick::Probe(name) => {
-                let Some(profile) = config.profiles.get(&name) else {
+                let Some(profile) = request.config.profiles.get(&name) else {
                     continue;
                 };
-                notice = probe(&name, profile, &mut probed).await;
+                notice = probe(&name, profile, probed).await;
             }
             PanelPick::Save(members) => {
                 let keys: Vec<String> = members.iter().map(PanelMember::key).collect();

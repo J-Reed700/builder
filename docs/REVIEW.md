@@ -3,11 +3,34 @@
 `/review` reviews a change the way a careful reviewer would, and it does not let the model skip steps. Builder handles the mechanical parts: gathering the change, checking it out, and listing what has to be checked. The model does the judging, and its report is accepted only after every check is settled and every finding points to evidence.
 
 ```text
-/review                 the uncommitted changes in this checkout
-/review 37              pull request #37 on origin (also #37 or its URL)
-/review feature/picker  a branch, tag or commit, against the default branch
-/review lesson "TEXT"   add TEXT to this project's checklist
+/review                              review uncommitted changes (uses review_panel, else routing.reviewer, else current model)
+/review 37                           pull request #37 on origin (also #37 or its URL)
+/review feature/picker               a branch, tag or commit, against the default branch
+/review --panel [TARGET]             pick models in run order and optionally save as review_panel
+/review --models m1,m2,m3 [TARGET]   run those exact models sequentially in fresh sessions
+/review --current [TARGET]           force an in-place review on the active session model
+/review lesson "TEXT"                add TEXT to this project's checklist
 ```
+
+## Multi-model sequential review panel
+
+Configure an ordered list of reviewers once—either in `/routing` (under **Review panel**), via `/routing panel m1,m2,m3`, via `/review --panel` (press `s` to save), or in `config.toml`:
+
+```toml
+review_panel = [
+  "workstation/muse-glimmer",
+  "workstation/nemotron",
+  "workstation/qwen3.8-27b",
+]
+```
+
+When you run plain `/review`:
+
+1. If `review_panel` is set, Builder runs every model **sequentially in exact order**, each in a fresh isolated session (no implementer conversation bias) over the same diff, checkout, and checklist.
+2. On a `llama-gate` / single-model `llama.cpp` server, Builder automatically switches the loaded model before each reviewer and marks the parent session so your next follow-up message switches back to your session model. A switch waits for background subagents still running on that server, since it would unload their model. Ctrl+C ends the wait.
+3. With 2+ reviewers, Builder synthesizes a **scoreboard**, **consensus findings** (flagged by 2+ models), **unique findings**, and a **side-by-side checklist matrix**, then records the report in your chat so you can immediately follow up (`"fix consensus finding 1"`).
+4. If `review_panel` is empty and `routing.reviewer` is set, plain `/review` runs a single fresh isolated review on `routing.reviewer` (swapping `llama-gate` if needed) instead of the implementer.
+5. If neither is configured—or when you pass `--current`—`/review` runs in place on the active session model.
 
 ## What Builder does before the model starts
 
@@ -54,10 +77,10 @@ If you pause the review with Ctrl+C, or it stops before an accepted report, Buil
 
 While a review runs:
 
-- **File writes are refused** in every approval mode, `--auto` and trusted included. That covers `write_file`, `edit_file`, `delete_file`, patches and write-capable subagents. A review reports what should change; it changes nothing. Shell commands still go through your normal approvals, since reviews need `git` and `rg`.
+- **File writes are refused** in every approval mode, `--auto` and trusted included. That covers `write_file`, `edit_file`, `delete_file`, patches and write-capable subagents. A review reports what should change; it changes nothing. Shell commands still go through your normal approvals, since reviews need `git` and `rg`. In plan mode they are refused too, for every reviewer.
 - **Subagents run inside the turn.** A subagent cannot be sent to the background, where it could outlive the checkout the review removes.
 - **Background upkeep pauses.** Memory and code-index upkeep don't run in the review's checkout, and start again in yours when the review ends. Memory is set aside, so nothing learned in a disposable checkout is saved as project memory.
-- **The model stays the same.** The review runs on the model the session is on. To review with your `routing.reviewer` model, `/escalate` first.
+- **Model selection.** Plain `/review` runs your configured `review_panel` (sequentially, switching `llama-gate` models automatically) or your `routing.reviewer` in a fresh isolated session. Pass `--current` when you explicitly want an in-place review on the active session model.
 
 The accepted report is the tool's result, and the model's last message presents it to you. Findings are sorted by severity, each with its evidence ids and second-check verdict, followed by every checklist item with its status.
 

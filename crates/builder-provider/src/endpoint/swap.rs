@@ -42,6 +42,48 @@ impl Endpoint {
         self.host.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Record that an external swap (for example, an isolated child reviewer
+    /// sharing the same `llama-gate` host) may have moved the server onto a
+    /// different model. The next request on this endpoint verifies and switches
+    /// the host back to its configured model before sending, and treats a
+    /// transient `/gate/status` error as a failure rather than silently sending
+    /// to whichever model happens to be loaded.
+    pub fn mark_host_model_unknown(&self) {
+        self.transport.gate_seen.store(true, Ordering::Relaxed);
+        *self.host_lock() = HostModel::Unknown;
+    }
+
+    /// Whether this endpoint has observed a `llama-gate` on its host.
+    pub fn has_seen_gate(&self) -> bool {
+        self.transport.gate_seen.load(Ordering::Relaxed)
+    }
+
+    /// Canonical key identifying the `llama-gate` host this endpoint talks to
+    /// (scheme + loopback-folded host + effective port + root path without
+    /// `/v1`). Returns `None` for managed local servers or unparseable URLs.
+    pub fn gate_host_key(&self) -> Option<String> {
+        if self.is_managed_local() {
+            return None;
+        }
+        let root = self.effective_root_url().ok()?;
+        let scheme = root.scheme().to_ascii_lowercase();
+        let host = match root.host_str()?.to_ascii_lowercase().as_str() {
+            "127.0.0.1" | "::1" | "[::1]" | "localhost" => "localhost".to_owned(),
+            other => other.to_owned(),
+        };
+        let port = root.port_or_known_default().unwrap_or(0);
+        let path = root.path().trim_end_matches('/');
+        Some(format!("{scheme}://{host}:{port}{path}"))
+    }
+
+    /// Whether two endpoints share the same physical `llama-gate` host.
+    pub fn same_gate_host(&self, other: &Self) -> bool {
+        match (self.gate_host_key(), other.gate_host_key()) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        }
+    }
+
     /// Ask `llama-gate` to serve `model`. A status the gate could not answer is
     /// an error, not "nothing to do": the host's model is then unknown.
     async fn swap_host_model(&self, model: &str) -> Result<Swap> {

@@ -101,6 +101,16 @@ impl Endpoint {
         })
     }
 
+    /// Build an independent endpoint for `profile` that inherits this
+    /// endpoint's managed local-server runtime directory, if any.
+    pub fn child_for_profile(&self, profile: Profile) -> Result<Self> {
+        let mut endpoint = Self::new(profile)?;
+        if let Some(dir) = &self.local_runtime_dir {
+            endpoint = endpoint.with_local_runtime_dir(dir.clone());
+        }
+        Ok(endpoint)
+    }
+
     /// Snapshot of the current request-scoped runtime configuration.
     pub fn runtime(&self) -> SessionRuntimeConfig {
         self.runtime
@@ -222,11 +232,7 @@ impl Provider for Endpoint {
         &self,
         profile: &Profile,
     ) -> Result<Option<Box<dyn crate::DynProvider + Send + Sync>>> {
-        let mut endpoint = Endpoint::new(profile.clone())?;
-        if let Some(dir) = &self.local_runtime_dir {
-            endpoint = endpoint.with_local_runtime_dir(dir.clone());
-        }
-        Ok(Some(Box::new(endpoint)))
+        Ok(Some(Box::new(self.child_for_profile(profile.clone())?)))
     }
 
     async fn gate_status(&self) -> Option<GateStatus> {
@@ -370,5 +376,40 @@ mod tests {
         assert!(effective.validate().is_err());
         let mut endpoint = Endpoint::new(effective.clone()).unwrap();
         assert!(endpoint.reconfigure_in_place(&effective).await.unwrap());
+    }
+
+    #[test]
+    fn mark_host_model_unknown_forces_next_request_to_verify_host_model() {
+        let endpoint = Endpoint::new(Profile {
+            model: "impl-model".into(),
+            ..Profile::default()
+        })
+        .unwrap();
+        assert!(!endpoint.host_lock().needs_swap_for("impl-model"));
+        assert!(!endpoint.has_seen_gate());
+        endpoint.mark_host_model_unknown();
+        assert!(endpoint.host_lock().needs_swap_for("impl-model"));
+        assert!(endpoint.has_seen_gate());
+    }
+
+    #[test]
+    fn same_gate_host_normalizes_ports_loopback_and_v1_suffix() {
+        let make = |url: &str| {
+            Endpoint::new(Profile {
+                base_url: url.into(),
+                model: "m".into(),
+                ..Profile::default()
+            })
+            .unwrap()
+        };
+        assert!(
+            make("https://gate.example.com/v1/")
+                .same_gate_host(&make("HTTPS://GATE.EXAMPLE.COM:443/v1"))
+        );
+        assert!(make("http://127.0.0.1:8080/v1").same_gate_host(&make("http://localhost:8080")));
+        assert!(
+            !make("https://gate.example.com/v1")
+                .same_gate_host(&make("https://api.anthropic.com/v1"))
+        );
     }
 }

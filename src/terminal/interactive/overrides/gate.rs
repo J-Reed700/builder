@@ -15,8 +15,18 @@ pub(crate) async fn await_gate_swap<T>(
     model: &str,
     swap: impl Future<Output = T>,
 ) -> Result<Option<T>> {
+    await_gate_swap_with_label(model, "skip", swap).await
+}
+
+/// Same as [`await_gate_swap`], naming the Ctrl+C action (e.g. `"skip"` for
+/// pre-warm, `"stop"` for a `/review` panel).
+pub(crate) async fn await_gate_swap_with_label<T>(
+    model: &str,
+    cancel_label: &str,
+    swap: impl Future<Output = T>,
+) -> Result<Option<T>> {
     eprintln!(
-        "  Switching llama-gate to {} (~1–2 min; Ctrl+C to skip)…",
+        "  Switching llama-gate to {} (~1–2 min; Ctrl+C to {cancel_label})…",
         ui::safe(model)
     );
     tokio::select! {

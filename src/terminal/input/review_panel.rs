@@ -31,10 +31,21 @@ impl PanelMember {
     }
 }
 
+/// Whether the picker is launching a review immediately (`/review --panel`)
+/// or configuring the saved default panel (`/routing`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelPurpose {
+    /// Enter runs the chosen models; `s` saves them as the default panel.
+    Run,
+    /// Enter or `s` saves the chosen models (or clears when empty) and returns.
+    Configure,
+}
+
 /// Outcome of one interactive pass of the panel selector.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PanelPick {
-    /// Start the review with these models in order.
+    /// Start the review with these models in order (or confirm selection in
+    /// [`PanelPurpose::Configure`] mode).
     Run(Vec<PanelMember>),
     /// Save these models as the default `review_panel` in `config.toml` and
     /// return to the menu.
@@ -168,12 +179,20 @@ pub fn choose(
     catalog: &ModelPickerCatalog,
     current: Current,
     selected: &mut Vec<PanelMember>,
+    purpose: PanelPurpose,
     notice: Option<&str>,
 ) -> Result<PanelPick> {
     let _screen = Screen::enter()?;
     let mut cursor = 0usize;
     let mut scroll = 0usize;
     let mut inline_notice: Option<(String, bool)> = notice.map(|n| (n.to_owned(), false));
+
+    let hint = match purpose {
+        PanelPurpose::Run => {
+            "↑↓ move · Space toggle · Enter run · s save default · c clear · Esc cancel"
+        }
+        PanelPurpose::Configure => "↑↓ move · Space toggle · Enter save · c clear · Esc cancel",
+    };
 
     loop {
         let state = build_state(catalog, current, selected);
@@ -204,7 +223,7 @@ pub fn choose(
             subtitle: &subtitle,
             note,
             alert,
-            hint: "↑↓ move · Space toggle · Enter run · s save default · c clear · Esc cancel",
+            hint,
             rows: &state.rows,
             selected: selected_row,
         };
@@ -217,7 +236,14 @@ pub fn choose(
             continue;
         }
         inline_notice = None;
-        if let Some(outcome) = handle_key(key, catalog, &state.selectable, &mut cursor, selected) {
+        if let Some(outcome) = handle_key(
+            key,
+            catalog,
+            &state.selectable,
+            &mut cursor,
+            selected,
+            purpose,
+        ) {
             match outcome {
                 Step::Continue => {}
                 Step::Alert(msg) => inline_notice = Some((msg, true)),
@@ -240,9 +266,17 @@ fn handle_key(
     selectable: &[(usize, RowTarget)],
     cursor: &mut usize,
     selected: &mut Vec<PanelMember>,
+    purpose: PanelPurpose,
 ) -> Option<Step> {
     if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c')) {
         return Some(Step::Done(PanelPick::Cancelled));
+    }
+    if matches!(key.code, KeyCode::Char(_))
+        && key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+    {
+        return None;
     }
     match key.code {
         KeyCode::Esc | KeyCode::Char('q') => Some(Step::Done(PanelPick::Cancelled)),
@@ -266,20 +300,23 @@ fn handle_key(
             selected.clear();
             Some(Step::Continue)
         }
-        KeyCode::Char('s') => {
-            if selected.is_empty() {
-                return Some(Step::Alert(
-                    "Select at least one model with Space before saving".to_owned(),
-                ));
+        KeyCode::Char('s') => match purpose {
+            PanelPurpose::Run => {
+                if selected.is_empty() {
+                    return Some(Step::Alert(
+                        "Select at least one model with Space before saving".to_owned(),
+                    ));
+                }
+                Some(Step::Done(PanelPick::Save(selected.clone())))
             }
-            Some(Step::Done(PanelPick::Save(selected.clone())))
-        }
+            PanelPurpose::Configure => Some(Step::Done(PanelPick::Run(selected.clone()))),
+        },
         KeyCode::Enter => match &selectable[*cursor].1 {
             RowTarget::Probe(idx) => {
                 Some(Step::Done(PanelPick::Probe(catalog.unprobed[*idx].clone())))
             }
             RowTarget::Model(idx) => {
-                if selected.is_empty() {
+                if selected.is_empty() && purpose == PanelPurpose::Run {
                     toggle_model(&catalog.models[*idx], selected);
                 }
                 Some(Step::Done(PanelPick::Run(selected.clone())))
@@ -346,6 +383,7 @@ mod tests {
             &state.selectable,
             &mut cursor,
             &mut selected,
+            PanelPurpose::Run,
         );
         handle_key(
             key(KeyCode::Down),
@@ -353,6 +391,7 @@ mod tests {
             &state.selectable,
             &mut cursor,
             &mut selected,
+            PanelPurpose::Run,
         );
         handle_key(
             key(KeyCode::Char(' ')),
@@ -360,6 +399,7 @@ mod tests {
             &state.selectable,
             &mut cursor,
             &mut selected,
+            PanelPurpose::Run,
         );
         handle_key(
             key(KeyCode::Down),
@@ -367,6 +407,7 @@ mod tests {
             &state.selectable,
             &mut cursor,
             &mut selected,
+            PanelPurpose::Run,
         );
         handle_key(
             key(KeyCode::Char(' ')),
@@ -374,6 +415,7 @@ mod tests {
             &state.selectable,
             &mut cursor,
             &mut selected,
+            PanelPurpose::Run,
         );
 
         assert_eq!(selected.len(), 3);
@@ -387,6 +429,7 @@ mod tests {
             &state.selectable,
             &mut cursor,
             &mut selected,
+            PanelPurpose::Run,
         );
         assert_eq!(step, Some(Step::Done(PanelPick::Run(selected.clone()))));
     }
@@ -408,6 +451,7 @@ mod tests {
             &state.selectable,
             &mut cursor,
             &mut selected,
+            PanelPurpose::Run,
         );
         assert!(matches!(step, Some(Step::Alert(_))));
 
@@ -419,7 +463,45 @@ mod tests {
             &state.selectable,
             &mut cursor,
             &mut selected,
+            PanelPurpose::Run,
         );
         assert_eq!(step, Some(Step::Done(PanelPick::Probe("cloud".into()))));
+    }
+
+    #[test]
+    fn configure_mode_allows_saving_empty_to_clear_and_ignores_ctrl_letters() {
+        let cat = catalog();
+        let cur = Current {
+            profile: "workstation",
+            model: "muse-glimmer-1.5-30b",
+        };
+        let state = build_state(&cat, cur, &[]);
+        let mut cursor = 0;
+        let mut selected = Vec::new();
+
+        // Ctrl+S / Alt+C are ignored.
+        assert_eq!(
+            handle_key(
+                KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+                &cat,
+                &state.selectable,
+                &mut cursor,
+                &mut selected,
+                PanelPurpose::Configure,
+            ),
+            None
+        );
+        // Enter with empty selection confirms empty (clears saved panel).
+        assert_eq!(
+            handle_key(
+                key(KeyCode::Enter),
+                &cat,
+                &state.selectable,
+                &mut cursor,
+                &mut selected,
+                PanelPurpose::Configure,
+            ),
+            Some(Step::Done(PanelPick::Run(Vec::new())))
+        );
     }
 }

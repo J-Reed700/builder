@@ -5,11 +5,15 @@ use super::{
     tune::tune_role,
     view::{print_table, view_of},
 };
-use crate::interactive::model_menu::{self, Probed};
+use crate::interactive::{
+    model_menu::{self, PanelPickerRequest, Probed},
+    review,
+};
 use anyhow::Result;
 use builder::terminal::input::{
     menu::Screen,
     model::{Current, Framing, ModelPick},
+    review_panel::{PanelMember, PanelPurpose},
     routing::{Command, RoutingMenu, role_label},
 };
 use builder_app::{agent::Agent, session};
@@ -46,6 +50,8 @@ pub(super) async fn edit(
             Command::Unset(role) => change(&[], &[key_of(&role)?], agent, store, state)
                 .await
                 .map(|()| said(format!("{} unset.", role_label(&role)))),
+            Command::ChoosePanel => choose_panel(&mut menu, &mut models, agent, state).await,
+            Command::ClearPanel => clear_panel(state),
             Command::Stall(on) => {
                 let set = [format!("routing.escalate_on_stall={on}")];
                 change(&set, &[], agent, store, state).await.map(|()| {
@@ -103,6 +109,43 @@ struct Models {
     probed: Probed,
 }
 
+impl Models {
+    async fn home_catalog(
+        &mut self,
+        menu: &mut RoutingMenu,
+        agent: &Agent<Endpoint>,
+        state: &session::Session,
+        allow_fallback: bool,
+    ) -> Result<&ModelCatalog> {
+        if self.home.is_none() {
+            menu.busy(
+                &view_of(state),
+                &format!("Asking '{}' which models it serves…", state.profile_name),
+            )?;
+            // The menu lists the session's own profile, whichever profile a
+            // role has the agent on, and credits what it finds to that profile.
+            let discovered = if state.router.is_away_from_home() {
+                match Endpoint::new(state.home_profile()?) {
+                    Ok(endpoint) => endpoint.discover_models().await,
+                    Err(err) => Err(err),
+                }
+            } else {
+                agent.provider.discover_models().await
+            };
+            let catalog = match discovered {
+                Ok(catalog) if !catalog.models.is_empty() || !allow_fallback => catalog,
+                Ok(_) => review::select::fallback_catalog(&state.home_profile()?),
+                Err(_) if allow_fallback => {
+                    review::select::fallback_catalog(&state.home_profile()?)
+                }
+                Err(err) => return Err(err),
+            };
+            self.home = Some(catalog);
+        }
+        Ok(self.home.as_ref().expect("home catalog populated above"))
+    }
+}
+
 /// Choose `role`'s target from the model menu over every configured profile,
 /// opened on the role's current target.
 async fn choose(
@@ -115,24 +158,8 @@ async fn choose(
 ) -> Result<Report> {
     let key = key_of(role)?;
     let label = role_label(role);
-    let catalog = match &mut models.home {
-        Some(listed) => listed,
-        None => {
-            menu.busy(
-                &view_of(state),
-                &format!("Asking '{}' which models it serves…", state.profile_name),
-            )?;
-            // The menu lists the session's own profile, whichever profile a
-            // role has the agent on, and credits what it finds to that profile.
-            models.home.insert(if state.router.is_away_from_home() {
-                Endpoint::new(state.home_profile()?)?
-                    .discover_models()
-                    .await?
-            } else {
-                agent.provider.discover_models().await?
-            })
-        }
-    };
+    let _ = models.home_catalog(menu, agent, state, false).await?;
+    let catalog = models.home.as_ref().expect("home catalog populated");
     let resolved = state
         .router
         .role_table()
@@ -187,6 +214,81 @@ async fn choose(
     };
     change(&[format!("{key}={target}")], &[], agent, store, state).await?;
     Ok(chosen(role, &target, state))
+}
+
+/// Configure `config.review_panel` (ordered sequential reviewers for `/review`)
+/// using the shared multi-select panel picker, reusing cached catalogs.
+async fn choose_panel(
+    menu: &mut RoutingMenu,
+    models: &mut Models,
+    agent: &Agent<Endpoint>,
+    state: &mut session::Session,
+) -> Result<Report> {
+    let _ = models.home_catalog(menu, agent, state, true).await?;
+    let catalog = models.home.as_ref().expect("home catalog populated");
+    let initial = review::saved_panel_members(state);
+    let config_snapshot = state.config.clone();
+    let session_profile = state.profile_name.clone();
+    let active_profile = state.router.active_profile_name().to_owned();
+    let current = Current {
+        profile: &active_profile,
+        model: &agent.profile.model,
+    };
+    let picked = model_menu::pick_review_panel_with(
+        PanelPickerRequest {
+            config: &config_snapshot,
+            active: &session_profile,
+            active_catalog: catalog,
+            current,
+            purpose: PanelPurpose::Configure,
+        },
+        initial,
+        &mut models.probed,
+        |_| Ok(None),
+    )
+    .await?;
+    let Some(members) = picked else {
+        return Ok(said("Review panel unchanged."));
+    };
+    if members.is_empty() {
+        return clear_panel(state);
+    }
+    let _ = review::select::resolve_members(&members, state)?;
+    let keys: Vec<String> = members.iter().map(PanelMember::key).collect();
+    let summary = members
+        .iter()
+        .map(|m| m.model.as_str())
+        .collect::<Vec<_>>()
+        .join(" → ");
+    let warning = state.save_review_panel(keys)?;
+    let note = format!("Review panel → {summary} (saved to config.toml).");
+    Ok(match warning {
+        Some(warning) => (format!("{note} {warning}"), true),
+        None => said(note),
+    })
+}
+
+/// Standalone `/routing panel` picker outside the full `/routing` screen.
+pub(super) async fn choose_panel_standalone(
+    agent: &Agent<Endpoint>,
+    state: &mut session::Session,
+) -> Result<()> {
+    let mut menu = RoutingMenu::default();
+    let mut models = Models::default();
+    let screen = Screen::enter()?;
+    let report = choose_panel(&mut menu, &mut models, agent, state).await?;
+    drop(screen);
+    println!("{}", builder::terminal::ui::safe(&report.0));
+    Ok(())
+}
+
+fn clear_panel(state: &mut session::Session) -> Result<Report> {
+    let warning = state.save_review_panel(Vec::new())?;
+    let note = "Review panel cleared (saved to config.toml).";
+    Ok(match warning {
+        Some(warning) => (format!("{note} {warning}"), true),
+        None => said(note),
+    })
 }
 
 /// The report for `role` set to `target`. A target the router refuses is

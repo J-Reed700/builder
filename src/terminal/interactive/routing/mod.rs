@@ -16,20 +16,20 @@ mod view;
 
 use self::{
     mutate::{Saved, apply, reset, save},
-    screen::edit,
+    screen::{choose_panel_standalone, edit},
     tune::tune_standalone,
     view::print_table,
 };
-use super::{TerminalSession, overrides::split_args};
+use super::{TerminalSession, overrides::split_args, review::select};
 use anyhow::{Result, bail, ensure};
-use builder::terminal::ui;
+use builder::terminal::{input::review_panel::PanelMember, ui};
 use builder_app::{agent::Agent, session};
 use builder_config::ROUTING_ROLES;
 use builder_provider::Endpoint;
 use builder_store::Store;
 use std::io::{self, IsTerminal};
 
-const USAGE: &str = "Usage: /routing [<role> <target>|<role> unset|tune [role]|stall on|off|cycles <1-10>|reset|save] (roles: planner, implementer, reviewer, small)";
+const USAGE: &str = "Usage: /routing [<role> <target>|<role> unset|panel [m1,m2,...|unset]|tune [role]|stall on|off|cycles <1-10>|reset|save] (roles: planner, implementer, reviewer, small)";
 
 pub(super) fn key_of(role: &str) -> Result<String> {
     let role = role.to_ascii_lowercase();
@@ -94,6 +94,42 @@ pub(in crate::interactive) async fn handle_routing_command(
         ["cycles", value] => {
             let set = [format!("routing.max_review_cycles={value}")];
             apply(&set, &[], agent, store, state).await
+        }
+        ["panel" | "reviewers"] => {
+            if !plain && io::stdin().is_terminal() && io::stdout().is_terminal() {
+                choose_panel_standalone(agent, state).await?;
+            }
+            print_table(state);
+            Ok(())
+        }
+        ["panel" | "reviewers", "unset" | "clear"] => {
+            let warning = state.save_review_panel(Vec::new())?;
+            crate::commands::config::report_unflushed(warning);
+            println!("Cleared review_panel in config.toml.");
+            print_table(state);
+            Ok(())
+        }
+        ["panel" | "reviewers", rest @ ..] if !rest.is_empty() => {
+            let mut specs = Vec::new();
+            for token in rest {
+                for part in token.split(',') {
+                    let trimmed = part.trim();
+                    if !trimmed.is_empty() {
+                        specs.push(trimmed.to_owned());
+                    }
+                }
+            }
+            let members = select::parse_member_specs(&specs, state)?;
+            let _ = select::resolve_members(&members, state)?;
+            let keys: Vec<String> = members.iter().map(PanelMember::key).collect();
+            let warning = state.save_review_panel(keys)?;
+            crate::commands::config::report_unflushed(warning);
+            println!(
+                "Saved review_panel ({}) to config.toml.",
+                ui::safe(&state.config.review_panel.join(" → "))
+            );
+            print_table(state);
+            Ok(())
         }
         ["tune"] => tune_standalone(None, plain, agent, state).await,
         ["tune", role] => {

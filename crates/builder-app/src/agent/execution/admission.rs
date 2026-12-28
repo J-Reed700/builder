@@ -313,6 +313,7 @@ impl<P: Provider> Agent<P> {
             Some(Refusal::failed(crate::agent::PLAN_MODE_REFUSAL.to_owned()))
         } else if let Some(refusal) = blocks.write
             && (action.risk() == Risk::Write
+                || action.is_worktree_subagent()
                 || matches!(
                     action,
                     Action::Subagent {

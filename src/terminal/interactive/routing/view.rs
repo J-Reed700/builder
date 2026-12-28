@@ -36,6 +36,12 @@ pub(super) fn print_table(state: &session::Session) {
             println!("    {:<12} tuned: {}", "", ui::safe(&summary));
         }
     }
+    let panel_line = if state.config.review_panel.is_empty() {
+        "(unset)".to_owned()
+    } else {
+        state.config.review_panel.join(" → ")
+    };
+    println!("    {:<12} {}", "panel", ui::safe(&panel_line));
     println!(
         "    {:<12} {}{}",
         "stall",
@@ -151,6 +157,7 @@ pub(super) fn view_of(state: &session::Session) -> RoutingView {
                 }
             })
             .collect(),
+        review_panel: state.config.review_panel.clone(),
         stall: table.escalate_on_stall,
         stall_session: set("routing.escalate_on_stall"),
         cycles: table.max_review_cycles,

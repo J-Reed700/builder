@@ -249,7 +249,7 @@ pub const COMMANDS: &[Command] = &[
         "/routing",
         Configuration,
         "Assign models or profiles to roles",
-        "/routing [role <target|unset>|tune [role]|stall on|off|cycles N|reset|save]",
+        "/routing [role <target|unset>|panel|tune [role]|stall on|off|cycles N|reset|save]",
         true,
         &[
             opt(
@@ -267,6 +267,10 @@ pub const COMMANDS: &[Command] = &[
             opt(
                 "small <target|unset>",
                 "Model or profile/model for compaction and memory",
+            ),
+            opt(
+                "panel [m1,m2,...|unset]",
+                "Ordered models for sequential /review (omit args for picker)",
             ),
             opt(
                 "tune [role]",
@@ -503,17 +507,21 @@ pub const COMMANDS: &[Command] = &[
     row(
         "/review",
         Conversation,
-        "Review a PR, branch, or local changes (single or multi-model panel)",
-        "/review [--panel|--models m1,m2,...] [PR|URL|BRANCH|lesson TEXT]",
+        "Review a PR, branch, or local changes (panel or single reviewer)",
+        "/review [--panel|--models m1,m2,...|--current] [PR|URL|BRANCH|lesson TEXT]",
         false,
         &[
             opt(
                 "--panel",
-                "Pick 2+ models interactively for a side-by-side panel review (alias: panel)",
+                "Pick models interactively in run order for a panel review (alias: panel)",
             ),
             opt(
                 "--models m1,m2,...",
-                "Run a side-by-side review across comma-separated models (profile/model or id)",
+                "Run a sequential review across comma-separated models (profile/model or id)",
+            ),
+            opt(
+                "--current",
+                "Review in place on the active session model (alias: --single)",
             ),
             opt("PR", "PR number like 37 or #37 (omit for uncommitted diff)"),
             opt("URL", "GitHub pull request URL"),

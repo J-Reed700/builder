@@ -361,21 +361,42 @@ impl Session {
             .context("Session overrides could not be saved")
     }
 
-    /// Save the user's default multi-model `/review --panel` selection
-    /// (`profile/model` entries) to `config.toml`.
+    /// Save the user's ordered multi-model `/review` panel (`profile/model`
+    /// entries) to `config.toml`, validating each entry against the latest
+    /// profiles on disk so malformed or unknown targets cannot be persisted.
     pub fn save_review_panel(&mut self, entries: Vec<String>) -> Result<Option<String>> {
         let mut deduped = Vec::new();
         for entry in entries {
             let trimmed = entry.trim().to_owned();
-            if !trimmed.is_empty()
-                && !deduped
-                    .iter()
-                    .any(|existing: &String| existing.eq_ignore_ascii_case(&trimmed))
-            {
-                deduped.push(trimmed);
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Some((profile, model)) = trimmed.split_once('/') else {
+                anyhow::bail!("Review panel entry '{trimmed}' must be in the form profile/model");
+            };
+            let (profile, model) = (profile.trim(), model.trim());
+            anyhow::ensure!(
+                !profile.is_empty() && !model.is_empty(),
+                "Review panel entry '{trimmed}' must be in the form profile/model"
+            );
+            let normalized = format!("{profile}/{model}");
+            if !deduped.iter().any(|existing: &String| {
+                existing
+                    .split_once('/')
+                    .is_some_and(|(ep, em)| ep == profile && em.eq_ignore_ascii_case(model))
+            }) {
+                deduped.push(normalized);
             }
         }
         let ((), warning) = self.config.update(&self.config_home, None, |latest| {
+            for entry in &deduped {
+                if let Some((profile, _)) = entry.split_once('/') {
+                    anyhow::ensure!(
+                        latest.profiles.contains_key(profile),
+                        "Review panel entry '{entry}' names unknown profile '{profile}'"
+                    );
+                }
+            }
             latest.review_panel = deduped.clone();
             Ok(())
         })?;

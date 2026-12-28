@@ -740,4 +740,66 @@ mod tests {
         assert_eq!(escalated.model, "local-reviewer");
         assert!(!escalated.crossed);
     }
+
+    #[test]
+    fn save_review_panel_deduplicates_validates_and_clears_entries() {
+        let home = tempfile::tempdir().unwrap();
+        let local = Profile {
+            base_url: "http://127.0.0.1:8080/v1".into(),
+            model: "local-active".into(),
+            ..Profile::default()
+        };
+        let mut config = Config {
+            default_profile: "local".into(),
+            ..Config::default()
+        };
+        config.profiles.insert("local".into(), local.clone());
+        config.save(home.path()).unwrap();
+        let stack = Stack::open(&config, &[], Some("local")).unwrap();
+        let typed = TypedFlags::for_stack(ProfileOverrides::default(), &stack);
+        let mut session = Session::new(
+            home.path().to_path_buf(),
+            home.path().to_path_buf(),
+            config,
+            stack,
+            typed,
+            ProfileOverrides::default(),
+            &local,
+        );
+
+        session
+            .save_review_panel(vec![
+                "local/muse-glimmer".into(),
+                "local/nemotron".into(),
+                "local/MUSE-GLIMMER".into(),
+            ])
+            .unwrap();
+        let saved = Config::load(home.path()).unwrap().review_panel;
+        assert_eq!(saved, ["local/muse-glimmer", "local/nemotron"]);
+        assert_eq!(session.config.review_panel, saved);
+
+        // Reject malformed, wrong-case profile, and unknown-profile entries
+        // without altering config.
+        assert!(
+            session
+                .save_review_panel(vec!["bare-model".into()])
+                .is_err()
+        );
+        assert!(
+            session
+                .save_review_panel(vec!["LOCAL/muse-glimmer".into()])
+                .is_err()
+        );
+        assert!(
+            session
+                .save_review_panel(vec!["ghost/model".into()])
+                .is_err()
+        );
+        assert_eq!(Config::load(home.path()).unwrap().review_panel, saved);
+
+        // Clearing writes an empty list.
+        session.save_review_panel(Vec::new()).unwrap();
+        assert!(Config::load(home.path()).unwrap().review_panel.is_empty());
+        assert!(session.config.review_panel.is_empty());
+    }
 }
