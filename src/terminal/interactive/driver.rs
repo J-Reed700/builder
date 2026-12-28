@@ -134,8 +134,19 @@ async fn drive_with_options(
         tokio::pin!(task);
         let mut frames = tokio::time::interval(std::time::Duration::from_millis(16));
         frames.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // One listener for the whole turn: with a new one for each frame, a
+        // Ctrl+C that arrived together with a frame was lost.
+        let interrupt = tokio::signal::ctrl_c();
+        tokio::pin!(interrupt);
         loop {
             tokio::select! {
+                // In this order, so Ctrl+C is listened for before the turn starts.
+                biased;
+                signal = &mut interrupt => {
+                    signal?;
+                    interrupted = true;
+                    break Err(Paused.into());
+                }
                 result = &mut task => break result,
                 _ = frames.tick(), if interactive => {
                     renderer.borrow_mut().flush();
@@ -147,11 +158,6 @@ async fn drive_with_options(
                         let allowed = prompt_subagent_approval(&req);
                         let _ = req.respond(allowed);
                     }
-                }
-                signal = tokio::signal::ctrl_c() => {
-                    signal?;
-                    interrupted = true;
-                    break Err(Paused.into());
                 }
             }
         }
