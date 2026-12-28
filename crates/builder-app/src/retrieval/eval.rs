@@ -87,11 +87,14 @@ pub fn score(relevant: &[Region], ranked: &[Region]) -> Result<Metrics> {
         .map(|i| 1.0 / ((i + 2) as f64).log2())
         .sum();
     let count = |spans: &BTreeMap<&str, Vec<(usize, usize)>>| -> Result<usize> {
-        spans.values().flatten().try_fold(0usize, |total, (start, end)| {
-            total
-                .checked_add(end - start)
-                .ok_or_else(|| anyhow::anyhow!("Source coverage overflow"))
-        })
+        spans
+            .values()
+            .flatten()
+            .try_fold(0usize, |total, (start, end)| {
+                total
+                    .checked_add(end - start)
+                    .ok_or_else(|| anyhow::anyhow!("Source coverage overflow"))
+            })
     };
     let expected_lines = count(&expected)?;
     let returned_lines = count(&retrieved)?;
@@ -100,7 +103,9 @@ pub fn score(relevant: &[Region], ranked: &[Region]) -> Result<Metrics> {
         if let Some(found_spans) = retrieved.get(path) {
             for &(exp_start, exp_end) in expected_spans {
                 for &(got_start, got_end) in found_spans {
-                    overlap += exp_end.min(got_end).saturating_sub(exp_start.max(got_start));
+                    overlap += exp_end
+                        .min(got_end)
+                        .saturating_sub(exp_start.max(got_start));
                 }
             }
         }
