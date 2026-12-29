@@ -41,6 +41,23 @@ PRAGMA user_version=4;";
 /// has to stay small, so this ceiling is deliberate rather than a tuned limit.
 const MEMORY_QUERY_ROWS: usize = 64;
 
+/// Finished exchanges of one tool, newest first. CROSS JOIN keeps SQLite from
+/// looking through every tool run of the session for each result.
+pub(crate) const TOOL_EXCHANGES: &str = "WITH requests AS MATERIALIZED (
+        SELECT a.seq AS seq, json_extract(c.value,'$.id') AS call_id, c.value AS call
+        FROM messages a, json_each(a.body,'$.tool_calls') c
+        WHERE a.session_id=?1 AND a.active=1
+          AND json_extract(c.value,'$.function.name')=?2
+     )
+     SELECT r.seq,r.body,q.call FROM messages r
+     CROSS JOIN requests q ON q.call_id=json_extract(r.body,'$.tool_call_id') AND q.seq<r.seq
+     CROSS JOIN tool_runs t ON t.session_id=r.session_id AND t.call_id=q.call_id
+        AND t.state='finished'
+     WHERE r.session_id=?1 AND r.active=1 AND r.seq>?3
+        AND json_extract(r.body,'$.role')='tool'
+        AND (?4 IS NULL OR q.call_id=?4)
+     ORDER BY r.seq DESC LIMIT ?5";
+
 impl Store {
     /// The newest `limit` active, finished exchanges of tool `tool` after
     /// sequence `after`, oldest first, as `(result seq, result, request)`.
@@ -57,22 +74,7 @@ impl Store {
         call_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<(i64, Message, ToolCall)>> {
-        let mut stmt = self.conn.prepare(
-            "WITH requests AS MATERIALIZED (
-                SELECT a.seq AS seq, json_extract(c.value,'$.id') AS call_id, c.value AS call
-                FROM messages a, json_each(a.body,'$.tool_calls') c
-                WHERE a.session_id=?1 AND a.active=1
-                  AND json_extract(c.value,'$.function.name')=?2
-             )
-             SELECT r.seq,r.body,q.call FROM messages r
-             JOIN requests q ON q.call_id=json_extract(r.body,'$.tool_call_id') AND q.seq<r.seq
-             JOIN tool_runs t ON t.session_id=r.session_id AND t.call_id=q.call_id
-                AND t.state='finished'
-             WHERE r.session_id=?1 AND r.active=1 AND r.seq>?3
-                AND json_extract(r.body,'$.role')='tool'
-                AND (?4 IS NULL OR q.call_id=?4)
-             ORDER BY r.seq DESC LIMIT ?5",
-        )?;
+        let mut stmt = self.conn.prepare(TOOL_EXCHANGES)?;
         let mut rows = stmt.query(params![
             session,
             tool,

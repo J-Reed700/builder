@@ -10,6 +10,40 @@ use std::collections::{HashMap, HashSet};
 
 type SessionCallIndex = HashMap<String, HashMap<String, Vec<(Request, serde_json::Value)>>>;
 
+/// Finished `research` calls of a workspace, from one scan of its assistant
+/// messages. CROSS JOIN fixes that order: left to choose, SQLite starts from
+/// `tool_runs` and parses the whole session again for every tool call.
+const FINISHED_CALLS: &str = "SELECT a.session_id, t.call_id, c.value, t.result
+     FROM sessions s
+     CROSS JOIN messages a ON a.session_id=s.id
+     CROSS JOIN json_each(a.body, '$.tool_calls') c
+     CROSS JOIN tool_runs t ON t.session_id=a.session_id
+       AND t.call_id=json_extract(c.value, '$.id')
+     WHERE s.workspace=?1
+       AND a.active=1
+       AND t.state='finished'
+       AND t.result IS NOT NULL
+       AND json_extract(a.body, '$.role')='assistant'
+       AND json_extract(c.value, '$.function.name')='research'";
+
+/// Finished `plan` and `finish` calls of a session, in the same order.
+const FINISHED_PLANS: &str = "SELECT a.seq, t.call_id, c.value, t.result,
+            json_extract(json_extract(c.value,'$.function.arguments'),'$.request.operation')
+     FROM messages a
+     CROSS JOIN json_each(a.body,'$.tool_calls') c
+     CROSS JOIN tool_runs t ON t.session_id=a.session_id
+       AND t.call_id=json_extract(c.value,'$.id')
+     WHERE a.session_id=?1
+       AND a.active=1
+       AND t.state='finished'
+       AND json_extract(a.body,'$.role')='assistant'
+       AND json_extract(c.value,'$.function.name')='research'
+       AND CASE WHEN json_valid(t.result)
+                THEN json_extract(t.result,'$.builder_research')=1
+                ELSE 0 END
+       AND json_extract(json_extract(c.value,'$.function.arguments'),'$.request.operation')
+           IN ('plan', 'finish')";
+
 /// Decode a finished `research` tool call and its raw tool result into a
 /// `(Request, Value)` pair when it represents a valid research record.
 fn decode_research_call(
@@ -86,24 +120,9 @@ impl ResearchRepository for Store {
 
         // Pass 1: index finished `research` calls by `(session_id, call_id)` using
         // a single linear scan of assistant messages joined to the `tool_runs` PK.
-        // Avoiding an unindexed `messages a JOIN messages m` on `json_extract`
-        // keeps total work O(N) instead of O(N^2).
         let mut calls_by_session: SessionCallIndex = HashMap::new();
         {
-            let mut stmt = self.conn.prepare(
-                "SELECT a.session_id, t.call_id, c.value, t.result
-                 FROM sessions s
-                 JOIN messages a ON a.session_id=s.id
-                 JOIN json_each(a.body, '$.tool_calls') c
-                 JOIN tool_runs t ON t.session_id=a.session_id
-                   AND t.call_id=json_extract(c.value, '$.id')
-                 WHERE s.workspace=?1
-                   AND a.active=1
-                   AND t.state='finished'
-                   AND t.result IS NOT NULL
-                   AND json_extract(a.body, '$.role')='assistant'
-                   AND json_extract(c.value, '$.function.name')='research'",
-            )?;
+            let mut stmt = self.conn.prepare(FINISHED_CALLS)?;
             let mut rows = stmt.query([workspace])?;
             while let Some(row) = rows.next()? {
                 let call_json = row.get_ref(2)?.as_str()?;
@@ -243,23 +262,7 @@ impl ResearchRepository for Store {
         let mut plans: HashMap<String, (i64, String, String)> = HashMap::new();
         let mut finishes: HashSet<String> = HashSet::new();
         {
-            let mut stmt = self.conn.prepare(
-                "SELECT a.seq, t.call_id, c.value, t.result,
-                        json_extract(json_extract(c.value,'$.function.arguments'),'$.request.operation')
-                 FROM messages a, json_each(a.body,'$.tool_calls') c
-                 JOIN tool_runs t ON t.session_id=a.session_id
-                   AND t.call_id=json_extract(c.value,'$.id')
-                 WHERE a.session_id=?1
-                   AND a.active=1
-                   AND t.state='finished'
-                   AND json_extract(a.body,'$.role')='assistant'
-                   AND json_extract(c.value,'$.function.name')='research'
-                   AND CASE WHEN json_valid(t.result)
-                            THEN json_extract(t.result,'$.builder_research')=1
-                            ELSE 0 END
-                   AND json_extract(json_extract(c.value,'$.function.arguments'),'$.request.operation')
-                       IN ('plan', 'finish')",
-            )?;
+            let mut stmt = self.conn.prepare(FINISHED_PLANS)?;
             let mut rows = stmt.query([session])?;
             while let Some(row) = rows.next()? {
                 let operation = row.get_ref(4)?.as_str()?;
@@ -343,5 +346,32 @@ impl ResearchRepository for Store {
             },
             turn,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{super::memory::TOOL_EXCHANGES, *};
+
+    #[test]
+    fn tool_runs_are_looked_up_by_call_not_searched_per_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        for sql in [FINISHED_CALLS, FINISHED_PLANS, TOOL_EXCHANGES] {
+            let mut stmt = store
+                .conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap();
+            let mut rows = stmt.raw_query();
+            let mut plan = Vec::new();
+            while let Some(row) = rows.next().unwrap() {
+                plan.push(row.get::<_, String>(3).unwrap());
+            }
+            assert!(
+                plan.iter().any(|step| step.starts_with("SEARCH t ")
+                    && step.contains("(session_id=? AND call_id=?)")),
+                "{plan:#?}\n{sql}"
+            );
+        }
     }
 }
