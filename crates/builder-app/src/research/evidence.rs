@@ -108,14 +108,17 @@ impl<'a> Run<'a> {
     }
 }
 
-/// The record holding the newest run of `check`, a verify record: the latest
-/// recheck of it, or the verify itself.
-fn latest_run_record<'a>(check: &'a Record, records: &'a [Record]) -> &'a Record {
+/// The record holding the newest run of `check`, a verify record, among those
+/// before the sequence number `before`: the latest recheck of it, or the
+/// verify itself.
+fn latest_run_record<'a>(check: &'a Record, records: &'a [Record], before: i64) -> &'a Record {
     let id = identifier(check);
     records
         .iter()
         .filter(|r| {
-            matches!(r.request, Request::Recheck { .. }) && r.result["check"] == id.as_str()
+            r.seq < before
+                && matches!(r.request, Request::Recheck { .. })
+                && r.result["check"] == id.as_str()
         })
         .max_by_key(|r| r.seq)
         .unwrap_or(check)
@@ -123,8 +126,17 @@ fn latest_run_record<'a>(check: &'a Record, records: &'a [Record]) -> &'a Record
 
 /// The newest run of `check`, a verify record: the run it stands on.
 pub(super) fn latest_run<'a>(check: &'a Record, records: &'a [Record]) -> Run<'a> {
+    latest_run_before(check, records, i64::MAX)
+}
+
+/// The run `check`, a verify record, stood on at the sequence number `before`.
+pub(super) fn latest_run_before<'a>(
+    check: &'a Record,
+    records: &'a [Record],
+    before: i64,
+) -> Run<'a> {
     Run {
-        result: &latest_run_record(check, records).result,
+        result: &latest_run_record(check, records, before).result,
     }
 }
 
@@ -140,7 +152,7 @@ pub(super) fn verification_fresh(
     if !matches!(record.request, Request::Verify { .. }) {
         return false;
     }
-    let newest = latest_run_record(record, records);
+    let newest = latest_run_record(record, records, i64::MAX);
     let run = Run {
         result: &newest.result,
     };

@@ -213,7 +213,7 @@ pub(super) fn status_from_records(
         "ready_to_finish_verified": ready,
         "finish_valid": finish_valid,
         "outcome": finished.map(|r| r.result["outcome"].clone()),
-        "meaning": "A fresh passing check covers only its stated criterion and source scope. Review is a model assessment, not proof. A check made stale by an edit is brought current with recheck. A needs_work review is answered by fixing the gap, rechecking and reviewing again. Unavailable evidence requires an explicit unverified/blocked finish."
+        "meaning": "A fresh passing check covers only its stated criterion and source scope. Review is a model assessment, not proof. A check made stale by an edit is brought current with recheck. A needs_work review is answered by fixing what it says is wrong, recording a new verify that prints what it says was not shown, and reviewing again. Unavailable evidence requires an explicit unverified/blocked finish."
     });
     Ok((state, captured_snapshot))
 }

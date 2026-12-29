@@ -572,6 +572,13 @@ async fn verified_finish_requires_fresh_proof_and_cannot_hide_a_later_failure() 
         "failed initial check",
         ToolOutcome::Failed,
     );
+    call(
+        &mut store,
+        &session,
+        "earlier_timeout",
+        "slow check",
+        ToolOutcome::Uncertain,
+    );
     for (id, request) in [
         (
             "plan",
@@ -660,9 +667,17 @@ async fn verified_finish_requires_fresh_proof_and_cannot_hide_a_later_failure() 
         assess(&store, &session, &workspace, &settings).unwrap(),
         Outcome::Verified
     );
+    let mut later = |id, outcome| {
+        call(&mut store, &session, id, id, outcome);
+        store
+            .append(&session, &Message::text(Role::Assistant, "done"))
+            .unwrap();
+        assess(&store, &session, &workspace, &settings).unwrap()
+    };
+    assert_eq!(later("ran", ToolOutcome::Succeeded), Outcome::Verified);
     std::fs::write(dir.path().join("source.txt"), "changed").unwrap();
-    assert_ne!(
-        assess(&store, &session, &workspace, &settings).unwrap(),
-        Outcome::Verified
-    );
+    assert_eq!(later("stale", ToolOutcome::Succeeded), Outcome::Blocked);
+    std::fs::write(dir.path().join("source.txt"), "current").unwrap();
+    assert_eq!(later("fresh", ToolOutcome::Succeeded), Outcome::Verified);
+    assert_eq!(later("timeout", ToolOutcome::Uncertain), Outcome::Blocked);
 }

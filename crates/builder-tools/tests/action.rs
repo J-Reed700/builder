@@ -105,7 +105,7 @@ fn every_tool_name_decodes_to_its_typed_action() {
     ));
     assert!(matches!(
         action("shell_logs", json!({"id":"bg-1","tail_lines":50})),
-        Action::ShellLogs { id, tail_lines: Some(50) } if id == "bg-1"
+        Action::ShellLogs { id, tail_lines: Some(50), wait_secs: None } if id == "bg-1"
     ));
     assert!(matches!(
         action("shell_stop", json!({"id":"bg-1"})),
@@ -864,6 +864,11 @@ fn a_status_line_names_what_each_call_works_on() {
         ("shell", json!({"command":"cargo\n  test"}), "cargo test"),
         ("shell_bg", json!({"command":"npm run dev"}), "npm run dev"),
         ("shell_logs", json!({"id":"bg-1"}), "bg-1"),
+        (
+            "shell_logs",
+            json!({"id":"bg-1","wait_secs":600}),
+            "bg-1 · wait 600s",
+        ),
         ("shell_stop", json!({"id":"bg-1"}), "bg-1"),
         (
             "web_fetch",
@@ -1007,6 +1012,11 @@ fn an_approval_shows_where_and_how_a_call_acts() {
             "shell_logs",
             json!({"id":"bg-1","tail_lines":5}),
             "shell logs · bg-1 (tail 5)",
+        ),
+        (
+            "shell_logs",
+            json!({"id":"bg-1","tail_lines":5,"wait_secs":600}),
+            "shell logs · bg-1 (tail 5) (wait 600s)",
         ),
         ("shell_stop", json!({"id":"bg-1"}), "shell stop · bg-1"),
         ("read_skill", json!({"name":"release"}), "skill · release"),

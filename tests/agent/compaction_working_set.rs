@@ -438,7 +438,8 @@ async fn findings_made_only_in_reasoning_survive_a_checkpoint() {
         let finding = "rate.txt:1 never rounds, a confirmed defect";
         let think = |fixture: &mut Fixture, id: &str| {
             let mut message = call(id, "search", json!({"query":"rate"}));
-            message.reasoning = Some(finding.into());
+            // Long enough to be worth a note.
+            message.reasoning = Some(format!("{finding}. {}", "Read on. ".repeat(1_000)));
             let session = fixture.agent.session.clone();
             fixture.store.append(&session, &message).unwrap();
             fixture.store.claim_tool(&session, id).unwrap();

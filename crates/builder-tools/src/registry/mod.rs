@@ -99,10 +99,11 @@ pub fn definitions_with_pipeline_and_phase(
         ),
         schema(
             "shell_logs",
-            "Inspect status and recent secret-redacted stdout/stderr output from a background job started with shell_bg.",
+            "Inspect status and recent secret-redacted stdout/stderr output from a background job started with shell_bg. To wait for the job to finish, set wait_secs once instead of checking again and again: the call returns as soon as the job ends, or after that many seconds.",
             json!({
                 "id":{"type":"string","minLength":1},
-                "tail_lines":{"type":"integer","minimum":1,"maximum":1000}
+                "tail_lines":{"type":"integer","minimum":1,"maximum":1000},
+                "wait_secs":{"type":"integer","minimum":1,"maximum":crate::workspace::MAX_WAIT_SECS}
             }),
             &["id"],
         ),

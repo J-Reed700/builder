@@ -65,7 +65,11 @@ pub fn call_summary(name: &str, arguments: &str) -> String {
             }
         }
         "shell" | "shell_bg" => field("command").to_owned(),
-        "shell_logs" | "shell_stop" => field("id").to_owned(),
+        "shell_logs" => match args["wait_secs"].as_u64() {
+            Some(secs) => format!("{} · wait {secs}s", field("id")),
+            None => field("id").to_owned(),
+        },
+        "shell_stop" => field("id").to_owned(),
         "web_fetch" => match (field("url"), field("focus")) {
             (url, "") => url.to_owned(),
             (url, focus) => format!("{url} · {focus}"),

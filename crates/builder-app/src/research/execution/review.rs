@@ -1,8 +1,11 @@
 //! Independent model-backed review and bounded map/reduce source analysis.
 use super::super::{
-    evidence::{identifier, latest_run, recorded_check, verification_fresh},
+    evidence::{
+        RecordedCheck, Run, identifier, latest_run, latest_run_before, recorded_check,
+        verification_fresh,
+    },
     measurement,
-    retrieval::{current_work, plan_criteria},
+    retrieval::{current_work, of_work, plan_criteria},
     silence::Silence,
 };
 use super::{ExecutionContext, load_records, text_bound};
@@ -11,7 +14,7 @@ use anyhow::{Context, Result, ensure};
 use builder_config::PipelineSettings;
 use builder_core::domain::{
     protocol::{Message, Role},
-    research::{Artifact, Record, ResearchRepository},
+    research::{Artifact, Record, Request, ResearchRepository},
     session::JournalRepository,
 };
 use builder_provider::Provider;
@@ -26,6 +29,9 @@ use std::time::Duration;
 /// Bytes of each check's output a reviewer is shown at the least, however many
 /// checks share its context.
 const REVIEWED_OUTPUT_FLOOR: usize = 1_500;
+
+/// How a `needs_work` review is answered.
+const ANSWER_NEEDS_WORK: &str = "Fix what the reason says is wrong. For what it says was not shown, record a new verify whose command prints that code or result in full, not a name, a count or a cut excerpt. A recheck runs the same command and shows the same output.";
 
 /// Whether the checks substantiate the request.
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
@@ -83,7 +89,7 @@ pub(super) async fn review_request_with_capture<
     let criteria = plan_criteria(workflow.as_ref());
     let snapshot = capture(ctx.workspace)?;
     let user = ctx.store.evidence_page(ctx.session, since, 0)?;
-    let ask = |evidence: Vec<Value>| {
+    let ask = |shown: &[Shown]| {
         [
             Message::text(
                 Role::System,
@@ -91,29 +97,43 @@ pub(super) async fn review_request_with_capture<
             ),
             Message::text(
                 Role::User,
-                json!({"user_request": user, "criteria": criteria, "checks": evidence}).to_string(),
+                json!({"user_request": user, "criteria": criteria, "checks": shown}).to_string(),
             ),
         ]
     };
     // Whole outputs, or as much of each as fits: a reviewer that is
     // shown a cut one can only ask for the rest again.
-    let mut limit = measurement::OUTPUT_BYTES;
-    let messages = loop {
-        let messages = ask(review_evidence(
-            &records,
-            ctx.session,
-            ctx.workspace,
-            &snapshot,
-            verification_ids,
-            limit,
-        )?);
-        let needed =
-            crate::agent::estimate_tokens(&messages) + 2 * ctx.settings.analysis_output_tokens;
-        if needed <= context_tokens || limit <= REVIEWED_OUTPUT_FLOOR {
-            break messages;
+    let fit = |checks: &[_]| {
+        let mut limit = measurement::OUTPUT_BYTES;
+        loop {
+            let shown = show(checks, limit);
+            let messages = ask(&shown);
+            let needed =
+                crate::agent::estimate_tokens(&messages) + 2 * ctx.settings.analysis_output_tokens;
+            if needed <= context_tokens || limit <= REVIEWED_OUTPUT_FLOOR {
+                break (shown, messages);
+            }
+            limit /= 2;
         }
-        limit /= 2;
     };
+    let checks = current_checks(
+        &records,
+        ctx.session,
+        ctx.workspace,
+        &snapshot,
+        verification_ids,
+    )?;
+    let (shown, messages) = fit(&checks);
+    // Only since the user last spoke: what they said may answer an objection.
+    let said = ctx.store.latest_user_seq(ctx.session)?;
+    for (objection, checks) in objections(&records, ctx.session, said) {
+        let (seen, _) = fit(&checks);
+        ensure!(
+            !shown.iter().all(|new| seen.iter().any(|old| new.same(old))),
+            "An earlier review saw all of this and answered needs_work: {} {ANSWER_NEEDS_WORK}",
+            objection.result["reason"].as_str().unwrap_or_default()
+        );
+    }
     let review = ask_review(provider, &messages, context_tokens, ctx.settings).await?;
     let reason = match review.reason.trim() {
         "" => "The reviewer gave no reason.".to_owned(),
@@ -123,13 +143,17 @@ pub(super) async fn review_request_with_capture<
         capture(ctx.workspace)?.hash == snapshot.hash,
         "Source changed during review; recheck before reviewing"
     );
-    Ok(json!({
+    let mut result = json!({
         "verdict": review.verdict,
         "reason": reason,
         "snapshot": snapshot.summary(),
         "verification_ids": verification_ids,
         "meaning": "Independent model assessment of coverage, not measured proof"
-    }))
+    });
+    if matches!(review.verdict, Verdict::NeedsWork) {
+        result["next"] = ANSWER_NEEDS_WORK.into();
+    }
+    Ok(result)
 }
 
 pub(super) async fn analyze_request<P: Provider, S>(
@@ -191,17 +215,79 @@ pub(super) async fn analyze_request<P: Provider, S>(
     }))
 }
 
-/// What a reviewer is shown of each check in `verification_ids`: the output
-/// of its newest run within `output_bytes`, and the source that run measured.
-/// Each must be a check whose newest run passed on `snapshot`.
-fn review_evidence(
-    records: &[Record],
+/// A check with one run of it.
+type Checked<'a> = (RecordedCheck<'a>, Run<'a>);
+
+/// What a reviewer is shown of a check: the output of one run of it, and the
+/// source that run measured.
+#[derive(Serialize)]
+struct Shown<'a> {
+    id: String,
+    criterion: &'a str,
+    command: &'a str,
+    output: String,
+    observations: &'a Value,
+}
+
+impl Shown<'_> {
+    /// Whether both show a reviewer the same, whichever check they are of.
+    fn same(&self, other: &Shown) -> bool {
+        self.criterion == other.criterion
+            && self.command == other.command
+            && self.output == other.output
+            && self.observations == other.observations
+    }
+}
+
+/// `checks` as a reviewer is shown them, each output within `output_bytes`.
+fn show<'a>(checks: &[Checked<'a>], output_bytes: usize) -> Vec<Shown<'a>> {
+    checks
+        .iter()
+        .map(|(check, run)| Shown {
+            id: identifier(check.record),
+            criterion: check.criterion,
+            command: check.command,
+            output: execution::clip_output(run.output(), output_bytes),
+            observations: run.observations(),
+        })
+        .collect()
+}
+
+/// The `needs_work` reviews of `session` after the sequence number `since`,
+/// newest first, each with the checks it was shown as they stood then.
+fn objections<'a>(
+    records: &'a [Record],
+    session: &'a str,
+    since: i64,
+) -> impl Iterator<Item = (&'a Record, Vec<Checked<'a>>)> {
+    of_work(records, session, since).filter_map(move |review| {
+        let Request::Review { verification_ids } = &review.request else {
+            return None;
+        };
+        if review.result["verdict"] != "needs_work" {
+            return None;
+        }
+        let checks = verification_ids
+            .iter()
+            .filter_map(|id| recorded_check(records, session, id, "Review").ok())
+            .map(|check| {
+                let run = latest_run_before(check.record, records, review.seq);
+                (check, run)
+            })
+            .collect();
+        Some((review, checks))
+    })
+}
+
+/// Each check in `verification_ids` with its newest run, which must have
+/// passed on `snapshot`.
+fn current_checks<'a>(
+    records: &'a [Record],
     session: &str,
     workspace: &Workspace,
     snapshot: &Snapshot,
     verification_ids: &[String],
-    output_bytes: usize,
-) -> Result<Vec<Value>> {
+) -> Result<Vec<Checked<'a>>> {
     verification_ids
         .iter()
         .map(|id| {
@@ -211,13 +297,7 @@ fn review_evidence(
                 "Review requires current passing real-workspace checks; recheck stale ones first"
             );
             let run = latest_run(check.record, records);
-            Ok(json!({
-                "id": identifier(check.record),
-                "criterion": check.criterion,
-                "command": check.command,
-                "output": execution::clip_output(run.output(), output_bytes),
-                "observations": run.observations()
-            }))
+            Ok((check, run))
         })
         .collect()
 }

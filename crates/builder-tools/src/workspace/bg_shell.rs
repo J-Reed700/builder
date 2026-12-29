@@ -22,7 +22,10 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    sync::watch,
+};
 
 const MAX_CONCURRENT_JOBS: usize = 8;
 const MAX_RETAINED_JOBS: usize = 32;
@@ -30,6 +33,9 @@ const RING_BUFFER_BYTES: usize = 256 * 1024;
 const DEFAULT_TAIL_LINES: usize = 100;
 const MAX_TAIL_LINES: usize = 1000;
 const MAX_LOG_RETURN_BYTES: usize = 12 * 1024;
+/// Longest one `shell_logs` call waits for its job, so a job that hangs is
+/// looked at now and then.
+pub(crate) const MAX_WAIT_SECS: u64 = 600;
 /// Bytes of one line retained in the ring after redaction.
 const MAX_SINGLE_LINE: usize = 4096;
 /// Most bytes buffered for a line still awaiting its newline. A child that never
@@ -133,7 +139,7 @@ struct BgJob {
     command: String,
     pid: Option<u32>,
     started_at: Instant,
-    status: Arc<Mutex<BgJobStatus>>,
+    status: watch::Sender<BgJobStatus>,
     logs: Arc<Mutex<LogRing>>,
     stop_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     /// The job's process group id, held until the job is released. While any
@@ -147,8 +153,29 @@ struct BgJob {
 }
 
 impl BgJob {
+    fn status(&self) -> BgJobStatus {
+        *self.status.borrow()
+    }
+
+    /// Record how the job ended. The first ending recorded stands.
+    fn settle(&self, ended: BgJobStatus) {
+        self.status.send_if_modified(|status| {
+            let running = *status == BgJobStatus::Running;
+            if running {
+                *status = ended;
+            }
+            running
+        });
+    }
+
+    /// Wait until the job has ended, for at most `limit`.
+    async fn wait(&self, limit: Duration) {
+        let mut status = self.status.subscribe();
+        let ended = status.wait_for(|status| *status != BgJobStatus::Running);
+        let _ = tokio::time::timeout(limit, ended).await;
+    }
+
     fn info(&self) -> BgJobInfo {
-        let status = *self.status.lock().unwrap_or_else(|e| e.into_inner());
         let total_lines = self
             .logs
             .lock()
@@ -158,7 +185,7 @@ impl BgJob {
             id: self.id.clone(),
             command: self.command.clone(),
             pid: self.pid,
-            status,
+            status: self.status(),
             elapsed_secs: self.started_at.elapsed().as_secs(),
             total_lines,
         }
@@ -210,10 +237,7 @@ impl BgJob {
         self.request_stop();
         #[cfg(unix)]
         self.release_group();
-        let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
-        if *status == BgJobStatus::Running {
-            *status = BgJobStatus::Stopped;
-        }
+        self.settle(BgJobStatus::Stopped);
     }
 }
 
@@ -250,9 +274,7 @@ impl BgShellManager {
         {
             let running = jobs
                 .values()
-                .filter(|j| {
-                    *j.status.lock().unwrap_or_else(|e| e.into_inner()) == BgJobStatus::Running
-                })
+                .filter(|j| j.status() == BgJobStatus::Running)
                 .count();
             ensure!(
                 running < MAX_CONCURRENT_JOBS,
@@ -278,7 +300,6 @@ impl BgShellManager {
 
         let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
         let id = format!("bg-{seq}");
-        let status = Arc::new(Mutex::new(BgJobStatus::Running));
         let logs = Arc::new(Mutex::new(LogRing::new()));
         let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
 
@@ -287,7 +308,7 @@ impl BgShellManager {
             command: command.to_owned(),
             pid,
             started_at: Instant::now(),
-            status: Arc::clone(&status),
+            status: watch::Sender::new(BgJobStatus::Running),
             logs: Arc::clone(&logs),
             stop_tx: Mutex::new(Some(stop_tx)),
             #[cfg(unix)]
@@ -306,7 +327,6 @@ impl BgShellManager {
         let err_task = tokio::spawn(pump_lines(stderr, logs_err));
 
         // Supervise child lifecycle and tear down process group on stop.
-        #[cfg(unix)]
         let supervised = Arc::clone(&job);
         tokio::spawn(async move {
             tokio::select! {
@@ -319,10 +339,7 @@ impl BgShellManager {
                         let _ = err_task.await;
                     }).await;
                     let code = wait_res.ok().and_then(|s| s.code());
-                    let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
-                    if *st == BgJobStatus::Running {
-                        *st = BgJobStatus::Exited(code);
-                    }
+                    supervised.settle(BgJobStatus::Exited(code));
                 }
                 _ = &mut stop_rx => {
                     #[cfg(unix)]
@@ -335,7 +352,7 @@ impl BgShellManager {
                     supervised.release_group();
                     out_task.abort();
                     err_task.abort();
-                    *status.lock().unwrap_or_else(|e| e.into_inner()) = BgJobStatus::Stopped;
+                    supervised.settle(BgJobStatus::Stopped);
                 }
             }
         });
@@ -343,9 +360,18 @@ impl BgShellManager {
         Ok(info)
     }
 
-    /// Return status and tailed, secret-redacted logs for background job `id`.
-    pub fn logs(&self, id: &str, tail_lines: Option<usize>) -> Result<String> {
+    /// Return status and tailed, secret-redacted logs for background job `id`,
+    /// after waiting up to `wait_secs` for it to finish.
+    pub async fn logs(
+        &self,
+        id: &str,
+        tail_lines: Option<usize>,
+        wait_secs: Option<u64>,
+    ) -> Result<String> {
         let job = self.get_job(id)?;
+        if let Some(secs) = wait_secs {
+            job.wait(Duration::from_secs(secs.min(MAX_WAIT_SECS))).await;
+        }
         let info = job.info();
         let requested = tail_lines
             .unwrap_or(DEFAULT_TAIL_LINES)
@@ -360,8 +386,13 @@ impl BgShellManager {
         } else {
             String::new()
         };
+        let hint = if info.status == BgJobStatus::Running && wait_secs.is_none() {
+            "\n[Still running. If you need it to finish, call shell_logs with wait_secs instead of checking again.]"
+        } else {
+            ""
+        };
         Ok(format!(
-            "Job: {} · pid {} · status: {} · elapsed: {}s · total_lines: {}{}\n{}",
+            "Job: {} · pid {} · status: {} · elapsed: {}s · total_lines: {}{}\n{}{hint}",
             info.id,
             pid_str,
             info.status,
@@ -384,12 +415,7 @@ impl BgShellManager {
     pub async fn stop(&self, id: &str) -> Result<String> {
         let job = self.get_job(id)?;
         job.request_stop();
-        let deadline = Instant::now() + STOP_WAIT;
-        while Instant::now() < deadline
-            && *job.status.lock().unwrap_or_else(|e| e.into_inner()) == BgJobStatus::Running
-        {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        job.wait(STOP_WAIT).await;
         job.kill_sync();
         let info = job.info();
         let tail = job.logs.lock().unwrap_or_else(|e| e.into_inner()).tail(20);
@@ -539,8 +565,7 @@ fn prune_finished(jobs: &mut HashMap<String, Arc<BgJob>>) {
     let mut finished: Vec<(String, Instant)> = jobs
         .iter()
         .filter_map(|(id, job)| {
-            let status = *job.status.lock().unwrap_or_else(|e| e.into_inner());
-            if status != BgJobStatus::Running {
+            if job.status() != BgJobStatus::Running {
                 Some((id.clone(), job.started_at))
             } else {
                 None
@@ -577,7 +602,7 @@ mod tests {
         // Poll briefly for log lines to flush.
         let mut logs = String::new();
         for _ in 0..25 {
-            logs = manager.logs(&info.id, Some(10)).unwrap();
+            logs = manager.logs(&info.id, Some(10), None).await.unwrap();
             if logs.contains("line3") {
                 break;
             }
@@ -624,7 +649,7 @@ mod tests {
             .unwrap();
         let mut logs = String::new();
         for _ in 0..100 {
-            logs = manager.logs(&info.id, Some(10)).unwrap();
+            logs = manager.logs(&info.id, Some(10), None).await.unwrap();
             if logs.contains("total_lines: 4") {
                 break;
             }
@@ -697,6 +722,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn logs_can_wait_for_the_job_to_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = BgShellManager::new();
+        let start = |command| {
+            manager
+                .start(dir.path(), command, &SandboxPolicy::default())
+                .unwrap()
+                .id
+        };
+        let short = start("sleep 0.3; echo finished");
+        let waited = Instant::now();
+        let logs = manager.logs(&short, None, Some(60)).await.unwrap();
+        assert!(waited.elapsed() < Duration::from_secs(30));
+        assert!(
+            logs.contains("exited") && logs.contains("finished"),
+            "{logs}"
+        );
+
+        // A job that outlasts the wait is reported as still running.
+        let long = start("sleep 300");
+        let logs = manager.logs(&long, None, Some(1)).await.unwrap();
+        assert!(logs.contains("status: running"), "{logs}");
+        assert!(!logs.contains("wait_secs"), "{logs}");
+        // Only a look that did not wait is told how to.
+        let logs = manager.logs(&long, None, None).await.unwrap();
+        assert!(logs.contains("wait_secs"), "{logs}");
+        manager.stop(&long).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn a_line_of_exactly_the_pending_cap_ends_at_its_newline() {
         let logs = Arc::new(Mutex::new(LogRing::new()));
         let mut data = vec![b'a'; MAX_PENDING_LINE];
@@ -746,7 +801,7 @@ mod tests {
             .unwrap();
         let mut orphan = None;
         for _ in 0..200 {
-            let logs = manager.logs(&info.id, Some(1)).unwrap();
+            let logs = manager.logs(&info.id, Some(1), None).await.unwrap();
             orphan = logs
                 .lines()
                 .last()
