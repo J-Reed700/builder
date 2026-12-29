@@ -126,7 +126,8 @@ struct CallEntry {
 #[derive(Default)]
 struct TurnLedger {
     latest: HashMap<(String, String), CallEntry>,
-    blocked: bool,
+    denied: bool,
+    last_uncertain: Option<usize>,
     last_finish: Option<usize>,
 }
 
@@ -142,8 +143,9 @@ pub fn assess(
 /// Judge the task from its tool record since the latest user message.
 ///
 /// - [`Outcome::Pending`]: calls are still waiting to run.
-/// - [`Outcome::Blocked`]: a call was denied or its outcome is uncertain, or
-///   the research finish says blocked.
+/// - [`Outcome::Blocked`]: a call was denied, or the research finish says
+///   blocked, or a call's outcome is uncertain (it timed out, or was cut off)
+///   and no verified finish was recorded after it.
 /// - [`Outcome::Failed`]: the newest run of a recorded check's command failed,
 ///   whether a verify or a recheck ran it, or a review asked for more work and
 ///   no identical review passed since, or an edit failed and the file was not
@@ -190,14 +192,17 @@ pub fn assess_in_detail(
             );
         }
     }
-    if ledger.blocked {
+    if ledger.denied {
         return Ok(empty_assessment(Outcome::Blocked));
     }
     let research = crate::research::status_with_settings(store, session, workspace, settings)?;
-    if research["finish_valid"] == true && research["outcome"] == "blocked" {
+    let finished = |outcome| research["finish_valid"] == true && research["outcome"] == outcome;
+    let verified = finished("verified");
+    // The finish was judged on the workspace as such a call left it.
+    let settled = verified && ledger.last_finish > ledger.last_uncertain;
+    if finished("blocked") || (ledger.last_uncertain.is_some() && !settled) {
         return Ok(empty_assessment(Outcome::Blocked));
     }
-    let verified = research["finish_valid"] == true && research["outcome"] == "verified";
     Ok(summarize_assessment(
         ledger.latest,
         verified,
@@ -244,7 +249,11 @@ fn record_turn_call(
     if is_mechanical_refusal(outcome, result_text) {
         return;
     }
-    ledger.blocked |= matches!(outcome, ToolOutcome::Denied | ToolOutcome::Uncertain);
+    match outcome {
+        ToolOutcome::Denied => ledger.denied = true,
+        ToolOutcome::Uncertain => ledger.last_uncertain = Some(position),
+        _ => {}
+    }
     let action = Action::from_call(call).ok();
     let call_label = label(&call.function.name, action.as_ref());
     let mut weight = Weight::Other;
