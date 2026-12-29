@@ -100,6 +100,7 @@ pub(super) fn event_update(run: &Run, event: AgentEvent) {
                     }
                 ),
                 AgentEvent::MemoryNotice(text) => text,
+                AgentEvent::ModelLoading { model } => format!("Loading {model}…"),
                 AgentEvent::Model(Event::Activity(activity)) => match activity {
                     Activity::Connected => "Model connected".into(),
                     Activity::Thinking => "Model is thinking".into(),

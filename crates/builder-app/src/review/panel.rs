@@ -120,7 +120,7 @@ pub fn analyze(brief: &Brief, entries: &[PanelEntry]) -> PanelAnalysis {
     for (reviewer_index, entry) in entries.iter().enumerate() {
         if let Some(report) = entry.report() {
             for finding in &report.findings {
-                let loc = parse_location(&finding.location);
+                let loc = finding_location(finding);
                 let tokens = significant_tokens(&format!("{} {}", finding.title, finding.claim));
                 flat.push((reviewer_index, finding, loc, tokens));
             }
@@ -355,6 +355,7 @@ pub fn render_markdown(brief: &Brief, entries: &[PanelEntry]) -> String {
     if analysis.unique.is_empty() {
         out.push_str("- None.\n");
     } else {
+        // Numbered on from the shared findings, so a number names one finding.
         for (idx, item) in analysis.unique.iter().enumerate() {
             let loc = if item.finding.location.is_empty() {
                 String::new()
@@ -363,7 +364,7 @@ pub fn render_markdown(brief: &Brief, entries: &[PanelEntry]) -> String {
             };
             out.push_str(&format!(
                 "{}. **{}** `[{}]` **{}**{}\n   {}\n   *Evidence: {} ({})*\n",
-                idx + 1,
+                analysis.consensus.len() + idx + 1,
                 item.reviewer_label,
                 item.finding.severity.label(),
                 item.finding.title,
@@ -555,6 +556,21 @@ fn parse_location(raw: &str) -> ParsedLocation {
     ParsedLocation { path, line }
 }
 
+/// Where a finding is: its location, or else the first `path:line` its claim
+/// names, which is where a reviewer that leaves the location out puts it.
+fn finding_location(finding: &AcceptedFinding) -> ParsedLocation {
+    let stated = parse_location(&finding.location);
+    if stated.path.is_some() {
+        return stated;
+    }
+    finding
+        .claim
+        .split(|c: char| c.is_whitespace() || matches!(c, '`' | '(' | ')' | ',' | ';' | '\'' | '"'))
+        .map(parse_location)
+        .find(|named| named.path.is_some() && named.line.is_some())
+        .unwrap_or(stated)
+}
+
 fn significant_tokens(text: &str) -> HashSet<String> {
     const STOP: &[&str] = &[
         "the", "and", "for", "with", "that", "this", "from", "when", "does", "not", "into", "only",
@@ -646,6 +662,31 @@ mod tests {
                 },
             ],
         }
+    }
+
+    #[test]
+    fn a_claim_that_names_its_place_matches_without_a_location() {
+        let claim = "`helper_results` (python.rs:557) has only test callers, so production never reaches it.";
+        let other = "helper_results is documented as the verdict path (python.rs:557-565) yet nothing in production calls it; every caller sits in unit tests and finish_run goes elsewhere.";
+        let one = finding(
+            Severity::Major,
+            "helper_results is not called in production",
+            claim,
+            "",
+        );
+        let two = finding(
+            Severity::Minor,
+            "helper_results has no production caller",
+            other,
+            "",
+        );
+        let entries = [("one", one), ("two", two)].map(|(label, finding)| {
+            let report = report("s", vec![finding], Status::Checked, Status::Checked);
+            entry(label, PanelOutcome::Accepted(report), 1)
+        });
+        let analysis = analyze(&brief(), &entries);
+        assert_eq!(analysis.consensus.len(), 1);
+        assert!(analysis.unique.is_empty());
     }
 
     fn finding(severity: Severity, title: &str, claim: &str, location: &str) -> AcceptedFinding {

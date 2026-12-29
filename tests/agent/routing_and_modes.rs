@@ -249,9 +249,9 @@ async fn macro_phase_planner_to_implementer_swaps_once_and_keeps_schemas_static(
             ..
         } => routed_events.push((phase, profile, model, same_endpoint)),
         // Said before the host loads the model, while the run is quiet.
-        AgentEvent::MemoryNotice(text) if text.starts_with("Loading ") => {
+        AgentEvent::ModelLoading { model } => {
             assert!(routed_events.is_empty(), "the load is announced first");
-            loading.push(text);
+            loading.push(model);
         }
         _ => {}
     };
@@ -283,12 +283,7 @@ async fn macro_phase_planner_to_implementer_swaps_once_and_keeps_schemas_static(
         ]
     );
     assert_eq!(recorded.switch_model_calls, vec!["qwen4-35b-a3b"]);
-    assert_eq!(
-        loading,
-        [
-            "Loading qwen4-35b-a3b for the implement phase (a todo list or a change started implementation)…"
-        ]
-    );
+    assert_eq!(loading, ["qwen4-35b-a3b"]);
     // The host swaps its model, then the agent adopts the profile through the
     // same validated swap every profile change uses.
     assert_eq!(recorded.switch_profile_calls, vec!["qwen4-35b-a3b"]);

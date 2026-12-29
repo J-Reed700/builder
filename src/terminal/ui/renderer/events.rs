@@ -2,20 +2,22 @@
 use super::{
     Renderer, SubagentStatus,
     format::{
-        compacted_line, output_limit_line, over_target_line, short_duration, summary_stage,
-        token_count,
+        Retries, compacted_line, output_limit_line, over_target_line, short_duration, short_reason,
+        summary_stage, token_count,
     },
     progress::SUMMARIZING,
     tool_row::{ReadEntry, is_read_only_tool, tool_label},
 };
-use crate::presentation::context_trimmed_line;
-use crate::terminal::ui::{compact_count, print_todo_changes, safe, theme};
-use builder_app::agent::{AgentEvent, SummaryStage, switch_kind};
+use crate::presentation::{context_trimmed_line, retry_line};
+use crate::terminal::ui::{compact_count, paragraph, print_todo_changes, safe, theme};
+use builder_app::agent::{AgentEvent, SummaryStage};
 use builder_core::domain::protocol::Usage;
 use builder_provider::{Activity, Event};
 
 /// Maximum tail length kept for the live thinking preview buffer.
 const THINKING_PREVIEW_CAP: usize = 180;
+/// The smallest share of the context a trim must free to be worth a line.
+const MIN_TRIM_PERCENT: usize = 5;
 
 impl Renderer {
     pub fn event(&mut self, event: AgentEvent) {
@@ -65,14 +67,26 @@ impl Renderer {
                 self.flush_read_group();
                 self.finish_stream();
                 self.clear_spinner();
-                eprintln!("\n  {}", theme::warning(&over_target_line(size, limit)));
+                eprintln!(
+                    "\n{}",
+                    paragraph("  ", "  ", &over_target_line(size, limit), theme::warning)
+                );
             }
             AgentEvent::MemoryNotice(note) => {
                 self.collapse_thinking();
                 self.flush_read_group();
                 self.finish_stream();
                 self.clear_spinner();
-                eprintln!("\n  {}", safe(&note));
+                eprintln!("\n{}", paragraph("  ", "  ", &note, str::to_owned));
+            }
+            AgentEvent::ModelLoading { model } => {
+                self.suspend();
+                let message = format!("Loading {}", safe(&model));
+                if self.interactive {
+                    self.start_spinner(message, false);
+                } else {
+                    eprintln!("  {message}…");
+                }
             }
             AgentEvent::ExplorationRecovery { calls } => {
                 self.collapse_thinking();
@@ -132,29 +146,34 @@ impl Renderer {
                 self.flush_read_group();
                 self.finish_stream();
                 self.clear_spinner();
-                eprintln!("\n  {}", theme::accent(&format!("◐ {}", safe(&message))));
+                eprintln!("\n{}", paragraph("  ◐ ", "    ", &message, theme::accent));
             }
             AgentEvent::TodosUpdated(list) => self.handle_todos_updated(list),
             AgentEvent::PhaseRouted {
-                phase,
                 profile,
                 model,
                 same_endpoint,
                 reason,
+                ..
             } => {
                 self.collapse_thinking();
                 self.flush_read_group();
                 self.finish_stream();
                 self.clear_spinner();
-                let swap_note = switch_kind(same_endpoint);
-                let (phase, reason) = (phase.label(), reason.label());
+                // The same server needs no name; another one does.
+                let place = if same_endpoint {
+                    String::new()
+                } else {
+                    format!(" on {profile}")
+                };
                 eprintln!(
-                    "\n  {}",
-                    theme::accent(&format!(
-                        "⇄ routing [{phase}] → {} · {} ({swap_note}; {reason})",
-                        safe(&profile),
-                        safe(&model)
-                    ))
+                    "\n{}",
+                    paragraph(
+                        "  ⇄ ",
+                        "    ",
+                        &format!("{model}{place} · {}", reason.label()),
+                        theme::accent
+                    )
                 );
             }
             AgentEvent::WorkflowStageChanged {
@@ -168,11 +187,13 @@ impl Renderer {
                 self.finish_stream();
                 self.clear_spinner();
                 eprintln!(
-                    "\n  {}",
-                    theme::accent(&format!(
-                        "▸ workflow [{stage} {cycle}/{max_cycles}] · {}",
-                        safe(&detail)
-                    ))
+                    "\n{}",
+                    paragraph(
+                        "  ▸ ",
+                        "    ",
+                        &format!("{stage} {cycle} of {max_cycles} · {detail}"),
+                        theme::accent
+                    )
                 );
             }
         }
@@ -186,17 +207,34 @@ impl Renderer {
         if !self.interactive || self.compacting || self.summary_bar {
             return;
         }
-        let elapsed = started.elapsed().as_secs_f64();
-        let line = format!(
-            "    {}",
-            theme::muted(&format!("▸ Thought for {}", short_duration(elapsed)))
-        );
-        if let Some(spinner) = &self.spinner {
-            spinner.println(line);
-        } else {
-            eprintln!("{line}");
+        self.thought_secs += started.elapsed().as_secs_f64();
+    }
+
+    /// Print rows that belong to the transcript while a status line may be
+    /// live. Printing over the status line leaves parts of it in the
+    /// scrollback, so it steps aside and redraws below them.
+    pub(super) fn print_rows(&mut self, lines: &[String]) {
+        let print = || {
+            for line in lines {
+                eprintln!("{line}");
+            }
+        };
+        match &self.spinner {
+            Some(spinner) => spinner.suspend(print),
+            None => print(),
         }
         self.after_tool = true;
+    }
+
+    /// Say once, when the server answers, what a run of retries was about.
+    fn settle_retries(&mut self) {
+        let Some(retries) = self.retries.take() else {
+            return;
+        };
+        if self.interactive {
+            let line = self.fit(&retries.settled(), 6);
+            self.print_rows(&[format!("    {}", theme::muted(&format!("↻ {line}")))]);
+        }
     }
 
     pub(super) fn flush_read_group(&mut self) {
@@ -204,19 +242,17 @@ impl Renderer {
             return;
         }
         let entries = std::mem::take(&mut self.read_group);
-        if entries.len() == 1 {
-            let entry = &entries[0];
-            self.print_tool_result(
+        let rows = match entries.as_slice() {
+            [entry] => self.tool_result_rows(
                 &entry.name,
                 &entry.detail,
                 entry.note.as_deref(),
                 false,
                 entry.elapsed,
-            );
-        } else {
-            self.print_read_group(&entries);
-        }
-        self.after_tool = true;
+            ),
+            entries => vec![self.read_group_row(entries)],
+        };
+        self.print_rows(&rows);
     }
 
     fn handle_auto_compact(
@@ -252,6 +288,10 @@ impl Renderer {
         superseded_reads: usize,
         folded_outputs: usize,
     ) {
+        // A long session trims a little before almost every request.
+        if before.saturating_sub(after) * 100 < before * MIN_TRIM_PERCENT {
+            return;
+        }
         self.collapse_thinking();
         self.flush_read_group();
         self.finish_stream();
@@ -281,6 +321,7 @@ impl Renderer {
     }
 
     fn handle_compacted(&mut self, before: usize, after: usize, context_tokens: usize) {
+        self.settle_retries();
         self.clear_spinner();
         self.compacting = false;
         eprintln!("\n  {}", theme::success(&compacted_line(before, after)));
@@ -319,6 +360,7 @@ impl Renderer {
 
     fn handle_tool_started(&mut self, name: String, detail: String) {
         self.collapse_thinking();
+        self.settle_retries();
         self.finish_stream();
         self.clear_spinner();
         if self.interactive {
@@ -333,6 +375,7 @@ impl Renderer {
             if self.running.is_empty() {
                 self.tool_started_at = Some(std::time::Instant::now());
                 self.tool_batch_id = self.tool_batch_id.wrapping_add(1);
+                self.batch_elapsed = None;
             }
             // A question is about to wait on this terminal; a spinner would
             // draw over it.
@@ -379,8 +422,14 @@ impl Renderer {
                 });
             } else {
                 self.flush_read_group();
-                self.print_tool_result(&name, &detail, note.as_deref(), failed, elapsed);
-                self.after_tool = true;
+                // Calls that ran together end together: one row says how long.
+                let shown = self.batch_elapsed.replace(elapsed);
+                let elapsed = match shown {
+                    Some(shown) if elapsed - shown < 1.0 => 0.0,
+                    _ => elapsed,
+                };
+                let rows = self.tool_result_rows(&name, &detail, note.as_deref(), failed, elapsed);
+                self.print_rows(&rows);
             }
         }
         // The rest of a parallel group, often slow subagents, keeps
@@ -462,6 +511,7 @@ impl Renderer {
         if !self.interactive || self.compacting || self.summary_bar {
             return;
         }
+        self.settle_retries();
         if self.thinking_started_at.is_none() {
             self.thinking_started_at = Some(std::time::Instant::now());
         }
@@ -535,24 +585,19 @@ impl Renderer {
         }
         if self.interactive {
             self.clear_spinner();
-            if !self.heading_printed || number > 1 {
+            if !self.heading_printed {
                 self.flush_read_group();
                 // The heading begins with a blank line of its own.
                 self.after_tool = false;
-                eprintln!(
-                    "\n  {}",
-                    theme::accent(&if number == 1 {
-                        "Builder".to_owned()
-                    } else {
-                        format!("Builder · attempt {number}/{maximum}")
-                    })
-                );
+                eprintln!("\n  {}", theme::accent("Builder"));
                 self.heading_printed = true;
             }
             // Summary fragment requests have no `PromptSize` event, so
             // the main request's size would be stale here.
             let message = if self.compacting {
                 SUMMARIZING.to_owned()
+            } else if number > 1 {
+                format!("Sending {} · try {number} of {maximum}", self.prompt_size())
             } else {
                 format!("Sending {}", self.prompt_size())
             };
@@ -565,6 +610,7 @@ impl Renderer {
         if self.interactive {
             self.collapse_thinking();
             self.flush_read_group();
+            self.settle_retries();
             self.clear_spinner();
             if self.stream_started_at.is_none() {
                 self.stream_started_at = Some(std::time::Instant::now());
@@ -582,6 +628,7 @@ impl Renderer {
             return;
         }
         self.collapse_thinking();
+        self.settle_retries();
         let action = if name.is_empty() {
             "an action".to_owned()
         } else {
@@ -617,14 +664,28 @@ impl Renderer {
         self.flush_read_group();
         self.finish_stream();
         self.clear_spinner();
-        eprintln!("\n  {} {}", theme::warning("↻ retrying"), safe(reason));
-        eprintln!(
-            "  {}",
-            theme::muted(&format!(
-                "Retry in {:.1}s · partial output discarded · conversation preserved",
-                delay_ms as f64 / 1000.0
-            ))
+        if !self.interactive {
+            eprintln!("  {}", retry_line(reason, delay_ms));
+            return;
+        }
+        if std::mem::take(&mut self.started) {
+            // Part of this reply is on screen and the next try writes it anew.
+            println!();
+            self.markdown.reset();
+            self.print_rows(&[format!(
+                "    {}",
+                theme::warning("↻ Reply cut off · starting it again")
+            )]);
+        }
+        let retries = self.retries.get_or_insert_with(Retries::new);
+        retries.count += 1;
+        retries.reason = short_reason(&safe(reason));
+        let message = format!(
+            "Retrying in {} · {}",
+            short_duration(delay_ms as f64 / 1000.0),
+            retries.reason
         );
+        self.start_spinner(message, false);
     }
 }
 

@@ -142,7 +142,12 @@ async fn drive_with_options(
     router: Option<&mut MacroPhaseRouter>,
     subagents: Option<Arc<SubagentManager>>,
 ) -> Result<()> {
-    let renderer = std::cell::RefCell::new(ui::Renderer::new(interactive));
+    // Without a router this is a panel's reviewer, under the panel's heading.
+    let renderer = std::cell::RefCell::new(if router.is_some() {
+        ui::Renderer::new(interactive)
+    } else {
+        ui::Renderer::headed(interactive)
+    });
     // The approval callback and the event callback both need the policy; they
     // never run inside one another.
     let permissions = std::cell::RefCell::new(permissions);
@@ -319,7 +324,12 @@ pub(super) fn ensure_complete(
             .unwrap_or_default()
     );
     if let Some(note) = note {
-        eprintln!("\n  {}", ui::theme::warning(&ui::safe(&note)));
+        // The interactive footer has already left a blank line.
+        let gap = if interactive { "" } else { "\n" };
+        eprintln!(
+            "{gap}{}",
+            ui::paragraph("  ! ", "    ", &note, ui::theme::warning)
+        );
     }
     Ok(())
 }

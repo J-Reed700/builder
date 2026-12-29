@@ -11,6 +11,12 @@ use crate::terminal::ui::{
 };
 
 const MAX_SNIPPET_LINES: usize = 4;
+/// Calls quicker than this show no time; it would be noise on every row.
+const MIN_SHOWN_SECS: f64 = 1.0;
+/// The label column, and the space that always follows a label.
+const LABEL_WIDTH: usize = 12;
+/// The most of a name without a label of its own, such as an MCP tool's.
+const MAX_LABEL_WIDTH: usize = 28;
 
 /// A completed read-only tool call buffered for consecutive-read grouping.
 #[derive(Clone, Debug)]
@@ -41,15 +47,14 @@ pub(super) fn is_read_only_tool(name: &str) -> bool {
 }
 
 impl Renderer {
-    pub(super) fn print_tool_result(
+    pub(super) fn tool_result_rows(
         &self,
         name: &str,
         detail: &str,
         note: Option<&str>,
         failed: bool,
         elapsed: f64,
-    ) {
-        let width = (console::Term::stderr().size().1 as usize).clamp(20, 100);
+    ) -> Vec<String> {
         let row = ToolRowInput {
             name,
             detail,
@@ -57,18 +62,26 @@ impl Renderer {
             failed,
             elapsed,
         };
-        for line in
-            format_tool_result_lines(&row, width, theme::current(), console::colors_enabled())
-        {
-            eprintln!("{line}");
-        }
+        format_tool_result_lines(
+            &row,
+            row_width(),
+            theme::current(),
+            console::colors_enabled(),
+        )
     }
 
-    pub(super) fn print_read_group(&self, entries: &[ReadEntry]) {
-        let width = (console::Term::stderr().size().1 as usize).clamp(20, 100);
-        let line = format_read_group(entries, width, theme::current(), console::colors_enabled());
-        eprintln!("{line}");
+    pub(super) fn read_group_row(&self, entries: &[ReadEntry]) -> String {
+        format_read_group(
+            entries,
+            row_width(),
+            theme::current(),
+            console::colors_enabled(),
+        )
     }
+}
+
+fn row_width() -> usize {
+    (console::Term::stderr().size().1 as usize).clamp(20, 100)
 }
 
 pub(super) struct ToolRowInput<'a> {
@@ -86,16 +99,17 @@ pub(super) fn format_tool_result_lines(
     active_theme: Theme,
     styled: bool,
 ) -> Vec<String> {
-    const LABEL_WIDTH: usize = 12;
-    let label = crate::terminal::input::layout::ellipsize(&tool_label(row.name), LABEL_WIDTH);
-    let label = format!(
-        "{}{}",
-        label,
-        " ".repeat(LABEL_WIDTH.saturating_sub(display_width(&label)))
-    );
+    let label = crate::terminal::input::layout::ellipsize(&tool_label(row.name), MAX_LABEL_WIDTH);
+    let label_width = (display_width(&label) + 1).max(LABEL_WIDTH);
+    let label = format!("{label}{}", " ".repeat(label_width - display_width(&label)));
     let exit_failed = row.name == "shell" && row.note.is_some_and(|note| note.starts_with("exit "));
+    let skipped = row
+        .note
+        .is_some_and(|note| note.starts_with(builder_tools::SKIPPED));
     let warning = row.failed || exit_failed;
-    let icon = if warning {
+    let icon = if skipped {
+        active_theme.muted_styled("–", styled)
+    } else if warning {
         active_theme.warning_styled("!", styled)
     } else {
         active_theme.success_styled("✓", styled)
@@ -111,14 +125,14 @@ pub(super) fn format_tool_result_lines(
     if let Some(note) = &inline_note {
         meta_parts.push(active_theme.muted_styled(&safe(note), styled));
     }
-    if row.elapsed >= 0.1 {
+    if row.elapsed >= MIN_SHOWN_SECS {
         meta_parts.push(active_theme.muted_styled(&short_duration(row.elapsed), styled));
     }
     let sep = active_theme.muted_styled(" · ", styled);
     let metadata = meta_parts.join(&sep);
     let metadata_cells = cells(&metadata);
 
-    let fixed = 4 + 2 + LABEL_WIDTH;
+    let fixed = 4 + 2 + label_width;
     let metadata_space = usize::from(metadata_cells > 0) * 2;
     let detail_width = width
         .saturating_sub(fixed + metadata_cells + metadata_space)
@@ -148,7 +162,7 @@ pub(super) fn format_tool_result_lines(
     if !snippet_lines.is_empty() {
         out.extend(format_snippet_lines(
             &snippet_lines,
-            row.failed,
+            row.failed && !skipped,
             width,
             active_theme,
             styled,
@@ -203,7 +217,7 @@ pub(super) fn format_read_group(
 
     let targets = summarize_targets(entries, 3);
     let total_elapsed = read_group_wall_elapsed(entries);
-    let timing = if total_elapsed >= 0.1 {
+    let timing = if total_elapsed >= MIN_SHOWN_SECS {
         short_duration(total_elapsed)
     } else {
         String::new()
@@ -322,6 +336,11 @@ fn split_note(
         return (None, Some(first.to_owned()), Vec::new());
     }
 
+    // A failed command's status is short; the room below is for its output.
+    if first.starts_with("exit ") && display_width(first) <= 28 {
+        return (None, Some(first.to_owned()), rest);
+    }
+
     let mut snippets = Vec::with_capacity(1 + rest.len());
     snippets.push(first.to_owned());
     snippets.extend(rest);
@@ -365,6 +384,17 @@ fn format_snippet_lines(
     styled: bool,
 ) -> Vec<String> {
     let text_width = width.saturating_sub(10).max(12);
+    // Why a call failed must be readable, so it wraps; output is cut instead.
+    let wrapped: Vec<String>;
+    let lines = if failed {
+        wrapped = lines
+            .iter()
+            .flat_map(|line| crate::terminal::input::layout::wrap(&safe(line), text_width))
+            .collect();
+        wrapped.as_slice()
+    } else {
+        lines
+    };
     let branch = active_theme.border_styled("⎿", styled);
     let mut out = Vec::new();
     let shown = lines.len().min(MAX_SNIPPET_LINES);
@@ -405,13 +435,31 @@ fn format_snippet_lines(
 pub(super) fn tool_label(name: &str) -> String {
     match name {
         "read_file" => "Read file".into(),
-        "edit_file" | "multi_edit" => "Edit file".into(),
+        "edit_file" | "multi_edit" | "apply_patch" => "Edit file".into(),
         builder_tools::SUBAGENT_TOOL => "Subagent".into(),
         "write_file" => "Write file".into(),
         "list_files" => "List files".into(),
         "search" => "Search".into(),
+        "code_search" => "Code search".into(),
         "shell" => "Run command".into(),
+        "shell_bg" => "Start job".into(),
+        "shell_logs" => "Job output".into(),
+        "shell_stop" => "Stop job".into(),
+        "web_fetch" => "Fetch page".into(),
+        "web_search" => "Web search".into(),
+        "lsp" => "Code lookup".into(),
+        "read_skill" => "Read skill".into(),
+        builder_tools::REVIEW_TOOL => "Report".into(),
+        builder_tools::ASK_USER_TOOL => "Question".into(),
+        builder_tools::PHASE_HANDOFF_TOOL => "Hand off".into(),
         builder_core::domain::todo::TOOL => "Todo".into(),
-        _ => safe(name).replace('_', " "),
+        _ => {
+            let words = safe(name).replace('_', " ");
+            let mut chars = words.trim().chars();
+            chars
+                .next()
+                .map(|first| first.to_uppercase().chain(chars).collect())
+                .unwrap_or_default()
+        }
     }
 }

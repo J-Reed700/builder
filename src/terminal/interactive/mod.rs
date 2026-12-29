@@ -73,7 +73,7 @@ pub(crate) async fn run(
     let mut chat = chat::Chat::open(agent, store, options)?;
     let start_outcome = chat.run_session_start().await;
     if let Some(ctx) = start_outcome.joined_context() {
-        eprintln!("  {}", ui::safe(&ctx));
+        eprintln!("{}", ui::paragraph("  ", "  ", &ctx, ui::theme::muted));
     }
     if let Some(prompt) = initial_prompt {
         chat.send_initial(&prompt, &initial_images).await;
@@ -306,7 +306,7 @@ fn session_routing(overrides: &builder_config::ProfileOverrides) -> Option<Strin
         .collect::<Vec<_>>();
     (!roles.is_empty()).then(|| {
         format!(
-            "Routing set in this session: {} (/routing shows it, /routing reset drops it)",
+            "Routing in this session: {} (/routing reset drops it)",
             roles.join(" · ")
         )
     })

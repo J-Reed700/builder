@@ -16,32 +16,66 @@ pub(super) fn print_table(state: &session::Session) {
     let session = session_keys(state);
     let origin = |key: &str| {
         if session.iter().any(|set| set == key) {
-            " [session]"
+            "  (this session)"
         } else {
             ""
         }
     };
-    println!("\n  Role routing for '{}'", ui::safe(&state.profile_name));
+    println!(
+        "\n  {} {}",
+        ui::theme::accent("Routing"),
+        ui::theme::muted(&format!("· {}", ui::safe(&state.profile_name)))
+    );
     for row in &table.rows {
         println!(
             "{}",
-            row_line(row, origin(&format!("routing.{}", row.role)))
+            row_line(
+                row,
+                &state.profile_name,
+                origin(&format!("routing.{}", row.role))
+            )
         );
         if let Some(reason) = &row.refusal {
-            println!("    {:<12} refused: {}", "", ui::safe(reason));
+            println!(
+                "{}",
+                ui::paragraph(
+                    COLUMN,
+                    COLUMN,
+                    &format!("refused: {reason}"),
+                    ui::theme::warning
+                )
+            );
         } else if let Some(resolved) = &row.resolved
             && let Some(summary) = model_settings_for(state, &resolved.profile, &resolved.model)
                 .and_then(|s| model_settings::summarize(&s))
         {
-            println!("    {:<12} tuned: {}", "", ui::safe(&summary));
+            println!(
+                "{}",
+                ui::paragraph(
+                    COLUMN,
+                    COLUMN,
+                    &format!("tuned: {summary}"),
+                    ui::theme::muted
+                )
+            );
         }
     }
+    let own = format!("{}/", state.profile_name);
     let panel_line = if state.config.review_panel.is_empty() {
         "(unset)".to_owned()
     } else {
-        state.config.review_panel.join(" → ")
+        state
+            .config
+            .review_panel
+            .iter()
+            .map(|member| member.strip_prefix(&own).unwrap_or(member))
+            .collect::<Vec<_>>()
+            .join(" → ")
     };
-    println!("    {:<12} {}", "panel", ui::safe(&panel_line));
+    println!(
+        "{}",
+        ui::paragraph("    panel        ", COLUMN, &panel_line, str::to_owned)
+    );
     println!(
         "    {:<12} {}{}",
         "stall",
@@ -55,7 +89,7 @@ pub(super) fn print_table(state: &session::Session) {
         origin("routing.max_review_cycles")
     );
     if let Some(note) = plan_mode_note(state) {
-        println!("\n  {note}");
+        println!("\n{}", ui::paragraph("  ", "  ", &note, str::to_owned));
     }
     println!();
 }
@@ -104,23 +138,29 @@ pub(super) fn plan_mode_note(state: &session::Session) -> Option<String> {
     ))
 }
 
+/// The indent of a line under a role's target.
+const COLUMN: &str = "                 ";
+
 /// The table line of one role, with `marker` after its target (or after
-/// `(unset)`, since an unset role can be the session's own change too).
-pub(super) fn row_line(row: &RoleRow, marker: &str) -> String {
+/// `(unset)`, since an unset role can be the session's own change too). It
+/// names the profile and server only when they are not `profile`'s own.
+pub(super) fn row_line(row: &RoleRow, profile: &str, marker: &str) -> String {
     let Some(target) = &row.target else {
         return format!("    {:<12} (unset){marker}", row.role);
     };
     match &row.resolved {
+        Some(resolved) if resolved.profile == profile => {
+            format!("    {:<12} {}{marker}", row.role, ui::safe(&resolved.model))
+        }
         Some(resolved) => format!(
-            "    {:<12} {}{marker} -> {} · {} @ {}",
+            "    {:<12} {} on {} ({}){marker}",
             row.role,
-            ui::safe(target),
-            ui::safe(&resolved.profile),
             ui::safe(&resolved.model),
+            ui::safe(&resolved.profile),
             ui::safe(&resolved.base_url)
         ),
         None => format!(
-            "    {:<12} {}{marker} -> unresolved",
+            "    {:<12} {} (not found){marker}",
             row.role,
             ui::safe(target)
         ),

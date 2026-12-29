@@ -9,10 +9,10 @@ mod tool_row;
 
 pub use format::{compaction_notice, summary_stage};
 
-use self::format::long_duration;
+use self::format::{Retries, long_duration, short_duration};
 use self::progress::ModelActivity;
 use self::tool_row::ReadEntry;
-use super::{compact_count, safe, stream, theme};
+use super::{compact_count, stream, theme};
 use builder_app::agent::SubagentActivity;
 use std::io;
 
@@ -27,8 +27,13 @@ pub struct Renderer {
     /// The spinner slot currently holds the summarization progress bar.
     summary_bar: bool,
     heading_printed: bool,
+    headed: bool,
     tool_started_at: Option<std::time::Instant>,
     tool_batch_id: u64,
+    /// The time last shown on a row of the current parallel group.
+    batch_elapsed: Option<f64>,
+    /// Retries of the request in flight, reported once it is answered.
+    retries: Option<Retries>,
     tools: usize,
     markdown: super::markdown::Markdown,
     /// A tool row was the last thing printed, so the answer needs a gap.
@@ -45,6 +50,8 @@ pub struct Renderer {
     /// Active thinking phase start time & bounded single-line live preview.
     thinking_started_at: Option<std::time::Instant>,
     thinking_preview: String,
+    /// Time spent thinking this turn, for the footer.
+    thought_secs: f64,
     /// Live turn token & speed telemetry from `Event::Usage`.
     turn_input_tokens: u64,
     turn_output_tokens: u64,
@@ -78,8 +85,11 @@ impl Renderer {
             compacting: false,
             summary_bar: false,
             heading_printed: false,
+            headed: false,
             tool_started_at: None,
             tool_batch_id: 0,
+            batch_elapsed: None,
+            retries: None,
             tools: 0,
             markdown: super::markdown::Markdown::new(super::markdown::Mode::detect(
                 std::io::IsTerminal::is_terminal(&io::stdout()),
@@ -94,6 +104,7 @@ impl Renderer {
             todos: None,
             thinking_started_at: None,
             thinking_preview: String::new(),
+            thought_secs: 0.0,
             turn_input_tokens: 0,
             turn_output_tokens: 0,
             turn_cached_tokens: 0,
@@ -103,12 +114,20 @@ impl Renderer {
         }
     }
 
+    /// A turn whose heading the caller has already printed.
+    pub fn headed(interactive: bool) -> Self {
+        let mut renderer = Self::new(interactive);
+        renderer.heading_printed = true;
+        renderer.headed = true;
+        renderer
+    }
+
     /// Print a muted status line without leaving an active progress bar behind.
     pub fn notice(&mut self, line: &str) {
         self.collapse_thinking();
         self.flush_read_group();
         self.clear_spinner();
-        eprintln!("\n  {}", theme::muted(&safe(line)));
+        eprintln!("\n{}", super::paragraph("  ", "  ", line, theme::muted));
     }
 
     /// Leave the terminal to a prompt: nothing redraws until [`Self::resume`]
@@ -132,10 +151,15 @@ impl Renderer {
         if self.started {
             println!();
         }
-        if self.interactive && (self.bytes > 0 || self.tools > 0 || self.turn_output_tokens > 0) {
+        // Under a caller's heading, the caller also says how it ended.
+        if self.interactive
+            && !self.headed
+            && (self.bytes > 0 || self.tools > 0 || self.turn_output_tokens > 0)
+        {
             let footer = format_turn_footer(
                 self.started_at.elapsed().as_secs_f64(),
                 self.tools,
+                self.thought_secs,
                 self.turn_input_tokens,
                 self.turn_output_tokens,
                 self.turn_cached_tokens,
@@ -149,6 +173,7 @@ impl Renderer {
 pub(super) fn format_turn_footer(
     elapsed_secs: f64,
     tools: usize,
+    thought_secs: f64,
     input_tokens: u64,
     output_tokens: u64,
     cached_tokens: u64,
@@ -160,6 +185,9 @@ pub(super) fn format_turn_footer(
             "{tools} action{}",
             if tools == 1 { "" } else { "s" }
         ));
+    }
+    if thought_secs >= 1.0 {
+        parts.push(format!("thought {}", short_duration(thought_secs)));
     }
     if input_tokens > 0 || output_tokens > 0 {
         let mut tok = format!(

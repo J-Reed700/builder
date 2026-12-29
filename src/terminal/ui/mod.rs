@@ -212,6 +212,20 @@ pub fn banner_with_meta(
     eprint!("\n{rendered}\n");
 }
 
+/// `path` cut to `width` from the front: its end says which project this is.
+fn path_tail(path: &str, width: usize) -> String {
+    if stream::cells(path) <= width {
+        return path.to_owned();
+    }
+    let mut tail = path;
+    while stream::cells(tail) >= width {
+        let next = tail.char_indices().nth(1).map_or(tail.len(), |(at, _)| at);
+        tail = &tail[next..];
+    }
+    let whole = tail.find('/').map_or(tail, |at| &tail[at..]);
+    format!("…{whole}")
+}
+
 /// Pure banner formatter for deterministic tests.
 pub fn format_banner(
     spec: &BannerSpec<'_>,
@@ -219,7 +233,7 @@ pub fn format_banner(
     active_theme: theme::Theme,
     styled: bool,
 ) -> String {
-    let fit = |text: &str| crate::terminal::input::layout::clip(&safe(text), width);
+    let fit = |text: &str| crate::terminal::input::layout::ellipsize(&safe(text), width);
     let mut out = String::new();
 
     // Line 1: title + version
@@ -234,7 +248,7 @@ pub fn format_banner(
     if let Some(branch) = git_branch(spec.workspace) {
         let branch_tag = format!("⎇ {branch}");
         let ws_budget = width.saturating_sub(branch_tag.chars().count() + 2).max(10);
-        let ws_fit = crate::terminal::input::layout::clip(&safe(&ws), ws_budget);
+        let ws_fit = path_tail(&safe(&ws), ws_budget);
         out.push_str(&format!(
             "  {}  {}\n",
             active_theme.title_styled(&ws_fit, styled),
@@ -243,7 +257,7 @@ pub fn format_banner(
     } else {
         out.push_str(&format!(
             "  {}\n",
-            active_theme.title_styled(&fit(&ws), styled)
+            active_theme.title_styled(&path_tail(&safe(&ws), width), styled)
         ));
     }
 
@@ -291,6 +305,21 @@ pub fn format_banner(
     out
 }
 
+/// `text` wrapped to the terminal at word breaks: `first` starts the first
+/// line, `rest` the others, and `paint` colors each line. Every message the
+/// terminal prints outside a panel goes through here, so none breaks a word at
+/// the edge or restarts in the first column.
+pub fn paragraph(first: &str, rest: &str, text: &str, paint: impl Fn(&str) -> String) -> String {
+    let indent = stream::cells(first).max(stream::cells(rest));
+    let width = board_width().saturating_sub(indent).max(12);
+    crate::terminal::input::layout::wrap(&safe(text), width)
+        .iter()
+        .enumerate()
+        .map(|(at, line)| format!("{}{}", if at == 0 { first } else { rest }, paint(line)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// The whole todo board.
 pub fn print_todos(list: &builder_core::domain::todo::List) {
     print_board(todo::board(list, board_width()));
@@ -319,6 +348,27 @@ fn print_board(lines: Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_path_keeps_its_end() {
+        assert_eq!(path_tail("~/Code/builder", 20), "~/Code/builder");
+        assert_eq!(
+            path_tail("/private/var/folders/x/project", 14),
+            "…/x/project"
+        );
+        assert_eq!(path_tail("averylongname", 6), "…gname");
+    }
+
+    #[test]
+    fn a_paragraph_wraps_between_words_under_its_indent() {
+        let text = paragraph("  ! ", "    ", &"steady words ".repeat(20), str::to_owned);
+        let mut lines = text.lines();
+        assert!(lines.next().unwrap().starts_with("  ! steady"));
+        for line in text.lines() {
+            assert!(stream::cells(line) <= 100, "{line}");
+        }
+        assert!(lines.all(|line| line.starts_with("    ") && !line.ends_with("stead")));
+    }
 
     #[test]
     fn safe_strips_terminal_escapes_and_controls_but_keeps_text_layout() {
