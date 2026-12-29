@@ -1301,16 +1301,6 @@ async fn a_needs_work_review_can_run_again_after_every_fix() {
     let mut f = Fixture::new();
     let settings = PipelineSettings::default();
     f.run("plan", plan()).await.unwrap();
-    f.run("check", verify("test -f consumer.rs")).await.unwrap();
-    let reviewer = |verdict: &str, reason: &str| {
-        Replies(std::sync::Mutex::new(vec![Message::text(
-            Role::Assistant,
-            json!({"verdict": verdict, "reason": reason}).to_string(),
-        )]))
-    };
-    let review = || Request::Review {
-        verification_ids: vec!["check".into()],
-    };
     // Past the retired budget of two needs_work verdicts, a reviewer still
     // runs each time, so the work can still finish verified.
     for (id, verdict) in [
@@ -1319,18 +1309,86 @@ async fn a_needs_work_review_can_run_again_after_every_fix() {
         ("review3", "needs_work"),
         ("review4", "adequate"),
     ] {
+        let check = format!("check-{id}");
+        f.run(&check, verify(&format!("echo {id}"))).await.unwrap();
         let result = f
-            .run_with(&reviewer(verdict, id), &settings, id, review())
+            .run_with(&reviewer(verdict, id), &settings, id, review(&[&check]))
             .await
             .unwrap();
         assert_eq!(result["verdict"], verdict, "{result}");
         assert_eq!(result["reason"], id, "{result}");
         assert!(result.get("limit_reached").is_none(), "{result}");
+        // Only an objection says how to answer it.
+        assert_eq!(result["next"].is_string(), verdict == "needs_work");
     }
     let status =
         research::status_with_settings(&f.store, &f.session, &f.workspace, &settings).unwrap();
     assert_eq!(status["independent_review_fresh"], true, "{status}");
     assert!(status.get("review_rounds_left").is_none(), "{status}");
+}
+
+/// Gives one review, and no answer to a second.
+fn reviewer(verdict: &str, reason: &str) -> Replies {
+    Replies(std::sync::Mutex::new(vec![Message::text(
+        Role::Assistant,
+        json!({"verdict": verdict, "reason": reason}).to_string(),
+    )]))
+}
+
+fn review(ids: &[&str]) -> Request {
+    Request::Review {
+        verification_ids: ids.iter().map(|id| id.to_string()).collect(),
+    }
+}
+
+#[tokio::test]
+async fn a_reviewer_is_not_asked_again_about_what_it_already_found_lacking() {
+    let mut f = Fixture::new();
+    let settings = PipelineSettings::default();
+    f.run("plan", plan()).await.unwrap();
+    f.run("a", verify("cat consumer.rs")).await.unwrap();
+    f.run("b", verify("echo b")).await.unwrap();
+    let lacking = reviewer("needs_work", "no assertion is shown");
+    f.run_with(&lacking, &settings, "review", review(&["a", "b"]))
+        .await
+        .unwrap();
+
+    // `run` has no model: these are refused before one is asked.
+    f.run("b2", verify("echo b")).await.unwrap();
+    f.run("a2", recheck("a")).await.unwrap();
+    for (id, ids) in [
+        ("reordered", vec!["b", "a"]),
+        ("fewer", vec!["a"]),
+        ("recorded again", vec!["a", "b2"]),
+    ] {
+        let error = f.run(id, review(&ids)).await.unwrap_err().to_string();
+        assert!(
+            error.contains("no assertion is shown") && error.contains("new verify"),
+            "{id}: {error}"
+        );
+    }
+
+    // A check it has not seen, one that now prints something else, or a word
+    // from the user is something new.
+    f.run("c", verify("echo c")).await.unwrap();
+    let ask = |verdict| reviewer(verdict, "still lacking");
+    f.run_with(&ask("needs_work"), &settings, "r2", review(&["a", "c"]))
+        .await
+        .unwrap();
+    std::fs::write(f.root.path().join("consumer.rs"), "// asserted").unwrap();
+    f.run("a3", recheck("a")).await.unwrap();
+    f.run_with(&ask("needs_work"), &settings, "r3", review(&["a"]))
+        .await
+        .unwrap();
+    assert!(f.run("r4", review(&["a"])).await.is_err());
+    f.store
+        .append(&f.session, &Message::text(Role::User, "That is enough"))
+        .unwrap();
+    let result = f
+        .run_with(&ask("adequate"), &settings, "r5", review(&["a"]))
+        .await
+        .unwrap();
+    assert_eq!(result["verdict"], "adequate", "{result}");
 }
 
 /// Answers every review as adequate and keeps the checks it was shown.
