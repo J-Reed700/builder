@@ -122,7 +122,7 @@ impl<'a> Chat<'a> {
             &banner_meta,
         );
         if let Some(line) = session_routing(state.overrides()) {
-            eprintln!("  {}", ui::theme::muted(&ui::safe(&line)));
+            eprintln!("{}", ui::paragraph("  ", "  ", &line, ui::theme::muted));
         }
         show_restored(agent, store, &existing)?;
         let subagents = SubagentManager::new(true);

@@ -21,7 +21,7 @@ use crate::agent::{
 use anyhow::{Result, bail};
 use builder_core::domain::{
     execution::{AttemptOutcome, ToolOutcome},
-    protocol::Message,
+    protocol::{Message, Role},
 };
 use builder_provider::{Event, OutputLimit, Provider, TransientFailure};
 use std::collections::HashMap;
@@ -66,6 +66,14 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
             }
             let handoff = Box::pin(self.recover_tools()).await?;
             if Box::pin(self.hand_off(handoff)).await? == Next::Done {
+                return Ok(());
+            }
+            if let Some(report) = self.panel_report() {
+                let session = self.access.agent().session.clone();
+                self.store
+                    .append(&session, &Message::text(Role::Assistant, report))?;
+                self.run_stop_hook().await;
+                self.access.finish_turn(self.store)?;
                 return Ok(());
             }
             let messages = self.store.messages(&self.access.agent().session)?;
@@ -126,19 +134,7 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
                         ResponseOutcome::Continue => continue,
                         ResponseOutcome::Done => {
                             if self.answered()? == Next::Done {
-                                let _ = self
-                                    .access
-                                    .agent()
-                                    .workspace
-                                    .run_lifecycle_hook(
-                                        builder_tools::HookEvent::Stop,
-                                        None,
-                                        serde_json::json!({
-                                            "session_id": self.access.agent().session,
-                                            "model": self.access.agent().profile.model,
-                                        }),
-                                    )
-                                    .await;
+                                self.run_stop_hook().await;
                                 return Ok(());
                             }
                         }
@@ -166,6 +162,37 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
             "Stopped at the requested limit of {} model rounds. Work remains pending and saved; /retry continues it.",
             self.access.agent().max_rounds.unwrap_or_default()
         )
+    }
+
+    /// The accepted report of a panel's reviewer, which ends its run. The panel
+    /// shows the report itself, so asking the model to repeat it would only
+    /// keep the user waiting. A review in the chat still answers the user.
+    fn panel_report(&self) -> Option<String> {
+        let agent = self.access.agent();
+        if self.allow_subagents || agent.review.is_none() {
+            return None;
+        }
+        agent
+            .review_report
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|report| report.rendered.clone())
+    }
+
+    async fn run_stop_hook(&self) {
+        let agent = self.access.agent();
+        let _ = agent
+            .workspace
+            .run_lifecycle_hook(
+                builder_tools::HookEvent::Stop,
+                None,
+                serde_json::json!({
+                    "session_id": agent.session,
+                    "model": agent.profile.model,
+                }),
+            )
+            .await;
     }
 
     /// Room for the answer and its one larger retry, which may be more than a

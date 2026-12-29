@@ -740,6 +740,40 @@ fn result_note_distinguishes_a_subagent_report_from_returned_evidence() {
 }
 
 #[test]
+fn a_failed_call_always_says_why() {
+    let note = |name, result| builder_tools::failure_note(name, result).unwrap();
+    assert_eq!(
+        note(
+            "shell",
+            "ERROR: Command exited with status 101.\nstdout:\nok\nstderr:\none\ntwo\nthree\nfour\n"
+        ),
+        "exit 101\ntwo\nthree\nfour"
+    );
+    assert_eq!(
+        note(
+            "shell",
+            "ERROR: Command exited with status 1.\nstdout:\n2 tests failed\nstderr:\n"
+        ),
+        "exit 1\n2 tests failed"
+    );
+    assert_eq!(
+        note(
+            "review_report",
+            "ERROR: review_report sent back (2 more times). Fix each:\n- items: no status for B8\n- items: no status for D1"
+        ),
+        "Sent back: items: no status for B8 (+1 more)"
+    );
+    assert_eq!(
+        note("edit_file", "NOT RUN: the implementer edits. Do it now."),
+        "not run: the implementer edits"
+    );
+    assert_eq!(
+        builder_tools::failure_note("research", "{\"passed\":false}"),
+        None
+    );
+}
+
+#[test]
 fn result_note_reports_failure_and_nonzero_exit() {
     // A shell command that ran fine but failed is a successful tool call with a
     // failing result; the exit status must be visible either way.

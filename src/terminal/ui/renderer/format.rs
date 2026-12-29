@@ -83,6 +83,48 @@ pub(super) fn token_count(tokens: usize) -> String {
     format!("{} tokens", compact_count(tokens as u64))
 }
 
+/// The retries of one model request, which the transcript shows as one row.
+pub(super) struct Retries {
+    pub(super) count: usize,
+    pub(super) reason: String,
+    since: std::time::Instant,
+}
+
+impl Retries {
+    pub(super) fn new() -> Self {
+        Self {
+            count: 0,
+            reason: String::new(),
+            since: std::time::Instant::now(),
+        }
+    }
+
+    pub(super) fn settled(&self) -> String {
+        format!(
+            "Answered after {} {} in {} · {}",
+            self.count,
+            if self.count == 1 { "retry" } else { "retries" },
+            long_duration(self.since.elapsed().as_secs_f64()),
+            self.reason
+        )
+    }
+}
+
+/// A retry reason with the server's own words first: "Endpoint returned HTTP
+/// 429 Too Many Requests: busy" becomes "busy (HTTP 429)".
+pub(super) fn short_reason(reason: &str) -> String {
+    let reason = reason.trim();
+    reason
+        .strip_prefix("Endpoint returned HTTP ")
+        .and_then(|rest| rest.split_once(": "))
+        .filter(|(_, said)| !said.trim().is_empty())
+        .and_then(|(status, said)| {
+            let code = status.split(' ').next()?;
+            Some(format!("{} (HTTP {code})", said.trim()))
+        })
+        .unwrap_or_else(|| reason.to_owned())
+}
+
 pub(super) fn short_duration(seconds: f64) -> String {
     if seconds < 10.0 {
         format!("{seconds:.1}s")

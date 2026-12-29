@@ -32,12 +32,9 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
             // A server that hosts one model at a time loads the next before it
             // answers, which can take minutes: say why the run went quiet.
             if transition.same_endpoint {
-                (self.emit)(AgentEvent::MemoryNotice(format!(
-                    "Loading {} for the {} phase ({})…",
-                    transition.to_model,
-                    transition.to_phase,
-                    transition.reason.label()
-                )));
+                (self.emit)(AgentEvent::ModelLoading {
+                    model: transition.to_model.clone(),
+                });
             }
             let applied = Box::pin(agent.apply_transition_gated(
                 transition,

@@ -123,17 +123,22 @@ impl<P: Provider> Agent<P> {
             (_, None) => result,
         };
         store.complete_tool_with_outcome(&self.session, &call.id, &result, outcome)?;
+        let failed = matches!(
+            outcome,
+            ToolOutcome::Failed | ToolOutcome::Denied | ToolOutcome::Uncertain
+        ) || (is_research
+            && serde_json::from_str::<serde_json::Value>(&result)
+                .is_ok_and(|value| value["passed"] == false || value["verdict"] == "needs_work"));
+        let name = call.function.name.clone();
         emit(AgentEvent::ToolFinished {
-            name: call.function.name.clone(),
+            note: if failed {
+                builder_tools::failure_note(&name, &result)
+            } else {
+                builder_tools::result_note(&name, &result)
+            },
+            name,
             detail,
-            note: builder_tools::result_note(&call.function.name, &result),
-            failed: matches!(
-                outcome,
-                ToolOutcome::Failed | ToolOutcome::Denied | ToolOutcome::Uncertain
-            ) || (is_research
-                && serde_json::from_str::<serde_json::Value>(&result).is_ok_and(|value| {
-                    value["passed"] == false || value["verdict"] == "needs_work"
-                })),
+            failed,
         });
         if outcome == ToolOutcome::Succeeded
             && let Ok(Action::TodoWrite { todos }) = action

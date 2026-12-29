@@ -30,7 +30,6 @@ use builder_core::domain::{
 };
 use builder_provider::{Endpoint, Provider, is_model_mismatch};
 use builder_store::Store;
-use console::style;
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -80,10 +79,10 @@ async fn wait_for_subagents(
         }
         if !said {
             said = true;
-            eprintln!(
-                "  Waiting for {running} subagent{} on this server to finish before switching its model (Ctrl+C to stop)…",
+            say(&format!(
+                "Waiting for {running} subagent{} on this server to finish before switching its model (Ctrl+C to stop)…",
                 if running == 1 { "" } else { "s" }
-            );
+            ));
         }
         if let Some(request) = parent.subagents.take_approval(Some(parent.session))
             && !request.is_cancelled()
@@ -209,15 +208,11 @@ pub(super) async fn prepare_reviewer_gate(
         }),
         Some(Ok(moved)) => {
             if moved {
-                eprintln!(
-                    "{}",
-                    style(format!(
-                        "  Switched llama-gate to '{}' in {:.1}s.",
-                        ui::safe(&run_profile.model),
-                        started.elapsed().as_secs_f64()
-                    ))
-                    .dim()
-                );
+                say(&format!(
+                    "Switched llama-gate to '{}' in {:.1}s",
+                    run_profile.model,
+                    started.elapsed().as_secs_f64()
+                ));
             }
             Ok(GatePreparation::Ready {
                 shared_host_model: same_host.then(|| run_profile.model.clone()),
@@ -259,14 +254,12 @@ pub(super) async fn run_panel_review(
 
     maintenance::stop(idle_work).await;
     let prep_msg = if total == 1 {
-        format!(
-            "Preparing an isolated review of {target} on {}…",
-            ui::safe(&resolved[0].1.model)
-        )
+        format!("Reviewing {target} with {}", resolved[0].1.model)
     } else {
-        format!("Preparing a {total}-model review panel of {target}…")
+        format!("Reviewing {target} with {total} models")
     };
-    eprintln!("{}", style(prep_msg).dim());
+    eprintln!();
+    say(&prep_msg);
     let root = agent.workspace.root().to_path_buf();
     let gathered = tokio::task::spawn_blocking(move || intake::prepare(&root, &target)).await??;
     let (brief, prompt) = prepare_brief(&gathered, agent.workspace.root())?;
@@ -282,10 +275,7 @@ pub(super) async fn run_panel_review(
         .map(|d| d.as_millis())
         .unwrap_or(0);
     if total > 1 {
-        eprintln!(
-            "{}",
-            style("ctrl+c stops the panel and compares the reviews that are done.").dim()
-        );
+        say("Ctrl+C stops the panel and compares the reviews that are done");
     }
 
     let mut stopped = false;
@@ -310,9 +300,9 @@ pub(super) async fn run_panel_review(
             continue;
         }
         println!(
-            "\n{} {}",
-            theme::accent(&format!("━━ Reviewer {}/{total}", index + 1)),
-            theme::title(&format!("{} ({profile_name}) ━━", ui::safe(&model_name)))
+            "\n  {}  {}",
+            theme::accent(&format!("Reviewer {} of {total}", index + 1)),
+            theme::title(&ui::safe(&label))
         );
 
         let started = Instant::now();
@@ -362,27 +352,30 @@ pub(super) async fn run_panel_review(
             Err(error) => PanelOutcome::Failed(format!("{error:#}")),
         };
         let elapsed = started.elapsed();
-        let summary_line = match &outcome {
-            PanelOutcome::Accepted(report) => format!(
-                "✓ {} accepted ({} findings) in {}",
-                ui::safe(&label),
-                report.findings.len(),
-                panel::format_duration(elapsed)
+        let time = panel::format_duration(elapsed);
+        let (mark, result) = match &outcome {
+            PanelOutcome::Accepted(report) => (
+                theme::success("✓"),
+                match report.findings.len() {
+                    0 => "no findings".to_owned(),
+                    1 => "1 finding".to_owned(),
+                    count => format!("{count} findings"),
+                },
             ),
-            PanelOutcome::Incomplete(reason) => format!(
-                "! {} incomplete ({}) in {}",
-                ui::safe(&label),
-                ui::safe(reason),
-                panel::format_duration(elapsed)
-            ),
-            PanelOutcome::Failed(reason) => format!(
-                "✗ {} failed ({}) in {}",
-                ui::safe(&label),
-                ui::safe(reason),
-                panel::format_duration(elapsed)
-            ),
+            PanelOutcome::Incomplete(reason) => {
+                (theme::warning("!"), format!("incomplete: {reason}"))
+            }
+            PanelOutcome::Failed(reason) => (theme::danger("✗"), format!("failed: {reason}")),
         };
-        eprintln!("{}", style(summary_line).dim());
+        eprintln!(
+            "\n{}",
+            ui::paragraph(
+                &format!("  {mark} "),
+                "    ",
+                &format!("{label} · {result} · {time}"),
+                theme::muted,
+            )
+        );
 
         entries.push(PanelEntry {
             label,
@@ -400,8 +393,8 @@ pub(super) async fn run_panel_review(
     let recorded = if !any_accepted {
         if stopped {
             eprintln!(
-                "{} The review stopped before any reviewer finished.",
-                style("!").yellow()
+                "  {} The review stopped before any reviewer finished.",
+                theme::warning("!")
             );
         } else {
             let markdown = panel::render_markdown(&brief, &entries);
@@ -434,27 +427,18 @@ pub(super) async fn run_panel_review(
     };
     if parent_host_interrupted {
         agent.provider.mark_host_model_unknown();
-        eprintln!(
-            "{}",
-            style(format!(
-                "Note: llama-gate switch was interrupted; your next message will ensure '{}' is loaded.",
-                ui::safe(&agent.profile.model)
-            ))
-            .dim()
-        );
+        say(&format!(
+            "The llama-gate switch was interrupted; your next message makes sure '{}' is loaded.",
+            agent.profile.model
+        ));
     } else if let Some(served) = last_shared_host_model
         && !served.eq_ignore_ascii_case(&agent.profile.model)
     {
         agent.provider.mark_host_model_unknown();
-        eprintln!(
-            "{}",
-            style(format!(
-                "Note: llama-gate is serving '{}'; your next message will switch back to '{}'.",
-                ui::safe(&served),
-                ui::safe(&agent.profile.model)
-            ))
-            .dim()
-        );
+        say(&format!(
+            "llama-gate is serving '{served}'; your next message switches back to '{}'.",
+            agent.profile.model
+        ));
     }
     if idle_work.is_none() {
         *idle_work = start_idle_work(agent, state);
@@ -630,6 +614,11 @@ async fn run_reviewer(
     })
 }
 
+/// A muted line about the review itself, indented like everything around it.
+fn say(text: &str) {
+    eprintln!("{}", ui::paragraph("  ", "  ", text, theme::muted));
+}
+
 pub(super) fn prepare_brief(
     gathered: &intake::Intake,
     workspace_root: &Path,
@@ -637,27 +626,27 @@ pub(super) fn prepare_brief(
     let mut notices = Vec::new();
     let items = checklist::items(workspace_root, derive::items(&gathered.diff), &mut notices)?;
     for notice in notices {
-        eprintln!("{} {}", style("!").yellow(), ui::safe(&notice));
+        let mark = format!("  {} ", theme::warning("!"));
+        eprintln!("{}", ui::paragraph(&mark, "    ", &notice, str::to_owned));
     }
     let counts = |source| items.iter().filter(|item| item.source == source).count();
-    eprintln!(
-        "{}",
-        style(format!(
-            "Reviewing {} with {} checklist items ({} built in, {} from {}, {} from the diff){}.",
-            ui::safe(&gathered.label),
-            items.len(),
-            counts(review::Source::Builtin),
+    let sources = [
+        (counts(review::Source::Builtin), "built in".to_owned()),
+        (
             counts(review::Source::Project),
-            checklist::PROJECT_FILE,
-            counts(review::Source::Diff),
-            match &gathered.worktree {
-                Some(worktree) =>
-                    format!(" in {}", ui::safe(&worktree.path().display().to_string())),
-                None => String::new(),
-            }
-        ))
-        .dim()
-    );
+            format!("from {}", checklist::PROJECT_FILE),
+        ),
+        (counts(review::Source::Diff), "from the diff".to_owned()),
+    ]
+    .into_iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, source)| format!("{count} {source}"))
+    .collect::<Vec<_>>()
+    .join(", ");
+    say(&format!("Checklist: {} items ({sources})", items.len()));
+    if let Some(worktree) = &gathered.worktree {
+        say(&format!("Checked out in {}", worktree.path().display()));
+    }
     let brief = Brief {
         label: gathered.label.clone(),
         items,

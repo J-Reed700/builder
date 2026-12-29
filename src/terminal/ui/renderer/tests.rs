@@ -98,20 +98,21 @@ mod event_tests {
         assert_eq!(tool_label("search"), "Search");
         assert_eq!(tool_label("shell"), "Run command");
         assert_eq!(tool_label("todo_write"), "Todo");
-        assert_eq!(tool_label("code_search"), "code search");
-        assert_eq!(tool_label("evil\x1b[31m_name"), "evil name");
+        assert_eq!(tool_label("code_search"), "Code search");
+        assert_eq!(tool_label("repo_lookup"), "Repo lookup");
+        assert_eq!(tool_label("evil\x1b[31m_name"), "Evil name");
         assert_eq!(display_width("ab"), 2);
         assert_eq!(display_width("日本"), 4);
     }
 
     #[test]
     fn turn_footer_formats_tokens_cache_and_speed_telemetry() {
-        let footer = format_turn_footer(2.4, 3, 2_000, 420, 1_500, Some(64.5));
+        let footer = format_turn_footer(2.4, 3, 12.0, 2_000, 420, 1_500, Some(64.5));
         assert_eq!(
             footer,
-            "2.4s · 3 actions · 2.0k in / 420 out (75% cached) · 64.5 tok/s"
+            "2.4s · 3 actions · thought 12s · 2.0k in / 420 out (75% cached) · 64.5 tok/s"
         );
-        let minimal = format_turn_footer(0.4, 0, 0, 0, 0, None);
+        let minimal = format_turn_footer(0.4, 0, 0.3, 0, 0, 0, None);
         assert_eq!(minimal, "<1s");
     }
 
@@ -200,28 +201,28 @@ mod event_tests {
                     name: "read_file".into(),
                     detail: "src/a.rs".into(),
                     note: Some("10 lines".into()),
-                    elapsed: 0.1,
+                    elapsed: 1.0,
                     batch_id: 1,
                 },
                 ReadEntry {
                     name: "read_file".into(),
                     detail: "src/b.rs".into(),
                     note: Some("20 lines".into()),
-                    elapsed: 0.2,
+                    elapsed: 2.0,
                     batch_id: 1,
                 },
                 ReadEntry {
                     name: "read_file".into(),
                     detail: "src/c.rs".into(),
                     note: Some("30 lines".into()),
-                    elapsed: 0.3,
+                    elapsed: 3.0,
                     batch_id: 1,
                 },
                 ReadEntry {
                     name: "read_file".into(),
                     detail: "src/d.rs".into(),
                     note: Some("40 lines".into()),
-                    elapsed: 0.1,
+                    elapsed: 1.0,
                     batch_id: 2,
                 },
             ],
@@ -231,8 +232,8 @@ mod event_tests {
         );
         assert!(group.contains("Read 4 files"), "{group}");
         assert!(group.contains("src/a.rs, src/b.rs, src/c.rs +1"), "{group}");
-        // Batch 1 wall time = max(0.1, 0.2, 0.3) = 0.3s + Batch 2 (0.1s) = 0.4s (not 0.7s).
-        assert!(group.contains("0.4s"), "{group}");
+        // Batch 1 wall time = max(1, 2, 3) = 3s + Batch 2 (1s) = 4s (not 7s).
+        assert!(group.contains("4.0s"), "{group}");
 
         // Empty details leave no trailing whitespace.
         let empty_targets = format_read_group(
@@ -257,6 +258,69 @@ mod event_tests {
             false,
         );
         assert_eq!(empty_targets, "    ✓ Listed 2 paths");
+    }
+
+    #[test]
+    fn a_run_of_retries_is_one_row_once_the_server_answers() {
+        let mut renderer = Renderer::new(true);
+        for number in 1..=3 {
+            renderer.event(AgentEvent::Model(Event::Attempt { number, maximum: 5 }));
+            hide(&renderer);
+            renderer.event(AgentEvent::Model(Event::Retry {
+                delay_ms: 5000,
+                reason: "Endpoint returned HTTP 429 Too Many Requests: still loading".into(),
+            }));
+            hide(&renderer);
+        }
+        let retries = renderer.retries.as_ref().expect("retries are counted");
+        assert_eq!(retries.count, 3);
+        assert_eq!(
+            retries.settled(),
+            "Answered after 3 retries in <1s · still loading (HTTP 429)"
+        );
+        renderer.event(AgentEvent::Model(Event::Attempt {
+            number: 4,
+            maximum: 5,
+        }));
+        let message = renderer.spinner.as_ref().unwrap().message();
+        assert!(message.ends_with("· try 4 of 5"), "{message}");
+        hide(&renderer);
+        renderer.event(AgentEvent::Model(Event::Delta("Done.".into())));
+        assert!(renderer.retries.is_none(), "reported once");
+        renderer.finish();
+    }
+
+    #[test]
+    fn a_failed_row_says_why_and_a_held_back_one_is_no_error() {
+        let rows = |name: &str, note: &str| {
+            let row = ToolRowInput {
+                name,
+                detail: "x",
+                note: Some(note),
+                failed: true,
+                elapsed: 0.4,
+            };
+            format_tool_result_lines(&row, 60, Theme::dark_truecolor(), false)
+        };
+        let long = rows(
+            "review_report",
+            &"a reason that must stay readable ".repeat(3),
+        );
+        assert!(long[0].contains("! Report      x"), "{long:?}");
+        assert!(
+            long.len() > 2
+                && long
+                    .iter()
+                    .all(|line| console::measure_text_width(line) <= 60)
+        );
+        assert!(!long.join(" ").contains('…'), "{long:?}");
+
+        let command = rows("shell", "exit 101\nerror: no such crate");
+        assert!(command[0].ends_with("exit 101"), "{command:?}");
+        assert_eq!(command[1].trim(), "⎿  error: no such crate");
+
+        let held = rows("edit_file", "not run: the implementer makes changes");
+        assert!(held[0].contains("– Edit file"), "{held:?}");
     }
 
     #[test]
@@ -526,7 +590,8 @@ mod event_tests {
             delay_ms: 1500,
             reason: "connection reset".into(),
         }));
-        assert!(renderer.spinner.is_none());
+        let waiting = renderer.spinner.as_ref().expect("a live wait").message();
+        assert_eq!(waiting, "Retrying in 1.5s · connection reset");
 
         renderer.event(AgentEvent::ExplorationRecovery { calls: 3 });
         renderer.event(AgentEvent::RepetitionNotice {

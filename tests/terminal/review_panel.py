@@ -107,12 +107,12 @@ max_output_tokens = 1024
             terminal.expect("Ask Builder")
             mark = len(terminal.output)
             terminal.send("/review --models first,second,third\r")
-            after = terminal.expect("first accepted (0 findings)", mark, timeout=20)
+            after = terminal.expect("first · no findings", mark, timeout=20)
             after = terminal.expect("second is still reading", after, timeout=20)
             terminal.send(b"\x03")
-            after = terminal.expect("second incomplete (stopped with ctrl+c)", after)
+            after = terminal.expect("second · incomplete: stopped with ctrl+c", after)
             # The review that finished is still compared, and says who did not.
-            after = terminal.expect("Multi-model review comparison", after)
+            after = terminal.expect("Review comparison", after)
             terminal.expect("Nothing wrong here.", after)
             terminal.expect("not run: the panel was stopped", after)
             terminal.expect("Ask Builder", after)
@@ -141,14 +141,14 @@ max_output_tokens = 1024
             terminal.send(b"\x03")
             after = terminal.expect("stopped before any reviewer finished", after)
             terminal.expect("Ask Builder", after)
-            assert b"Multi-model review comparison" not in terminal.output[mark:]
+            assert b"Review comparison" not in terminal.output[mark:]
             assert not any(request["model"] == "third" for request in Endpoint.requests)
             # The session approves every command, but plan mode refuses them all.
             mark = len(terminal.output)
             terminal.send("/plan on\r")
             after = terminal.expect("PLAN ON", mark)
             terminal.send("/review --models runner\r")
-            after = terminal.expect("runner accepted (0 findings)", after, timeout=20)
+            after = terminal.expect("runner · no findings", after, timeout=20)
             terminal.expect("Ask Builder", after)
             assert not (root / "ran-in-plan-mode.txt").exists(), \
                 "A reviewer ran a command while the session was in plan mode"

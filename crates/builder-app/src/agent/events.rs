@@ -93,6 +93,11 @@ pub enum AgentEvent {
         note: Option<String>,
         failed: bool,
     },
+    /// The server is loading `model` before the next request, which can take
+    /// minutes. [`Self::PhaseRouted`] follows once it is in use.
+    ModelLoading {
+        model: String,
+    },
     /// A todo list was recorded. Emitted after its `ToolFinished`.
     TodosUpdated(builder_core::domain::todo::List),
     /// Swap-minimizing macro-phase router switched active model or profile.

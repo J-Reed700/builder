@@ -23,7 +23,7 @@ pub use registry::action::{
     SUBAGENT_EVIDENCE, SUBAGENT_PROMPT_BYTES, SUBAGENT_TOOL, TOOL_NAMES, UserQuestion,
     UserQuestionAnswer, format_user_answers, validate_user_questions,
 };
-pub use registry::display::{call_summary, result_note};
+pub use registry::display::{SKIPPED, call_summary, failure_note, result_note};
 pub use registry::memory::{
     definitions as memory_definitions, read_definitions as memory_read_definitions,
 };

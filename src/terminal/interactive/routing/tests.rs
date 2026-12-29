@@ -350,7 +350,7 @@ async fn a_session_override_is_marked_on_an_unset_role_too() {
     run(&mut f, "planner unset").await.unwrap();
     let session: Vec<String> = f.state.overrides().iter().map(|(key, _)| key).collect();
     assert_eq!(session, ["routing.planner"]);
-    let line = row_line(&row(&f, "planner"), " [session]");
+    let line = row_line(&row(&f, "planner"), "local", " [session]");
     assert!(line.ends_with("(unset) [session]"), "{line}");
 }
 

@@ -172,7 +172,12 @@ pub fn call_summary(name: &str, arguments: &str) -> String {
 pub fn result_note(name: &str, result: &str) -> Option<String> {
     for prefix in ["ERROR:", "DENIED:"] {
         if let Some(reason) = result.strip_prefix(prefix) {
-            return Some(one_line(reason, 160));
+            let told = if name == super::REVIEW_TOOL {
+                report_problems(reason)
+            } else {
+                failed_command(reason)
+            };
+            return Some(told.unwrap_or_else(|| one_line(reason, 320)));
         }
     }
     let note = match name {
@@ -215,6 +220,65 @@ pub fn result_note(name: &str, result: &str) -> Option<String> {
         _ => return None,
     };
     Some(one_line(&note, 160))
+}
+
+/// How the note of a call that was held back, not tried, begins.
+pub const SKIPPED: &str = "not run: ";
+
+/// The note of a call that failed: [`result_note`], or else how its result
+/// begins, so a failed row always says why. A JSON record is not a reason.
+pub fn failure_note(name: &str, result: &str) -> Option<String> {
+    result_note(name, result).or_else(|| {
+        let reason = result.trim_start();
+        // A call held back for another phase: the rest is for the model.
+        if let Some(why) = reason.strip_prefix("NOT RUN:") {
+            let why = why.split(". ").next().unwrap_or(why);
+            return Some(format!("{SKIPPED}{}", one_line(why, 160)));
+        }
+        (!reason.is_empty() && !reason.starts_with('{')).then(|| one_line(reason, 320))
+    })
+}
+
+/// What was wrong with a report sent back, without the instructions to the
+/// model around it.
+fn report_problems(reason: &str) -> Option<String> {
+    let mut problems = reason
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix("- "));
+    let first = one_line(problems.next()?, 240);
+    Some(match problems.count() {
+        0 => format!("Sent back: {first}"),
+        more => format!("Sent back: {first} (+{more} more)"),
+    })
+}
+
+/// How a command that exited nonzero ended: its status, then the last lines it
+/// wrote, which is where most tools say what went wrong.
+fn failed_command(reason: &str) -> Option<String> {
+    let (status, output) = reason
+        .trim_start()
+        .strip_prefix("Command exited with status ")?
+        .split_once(".\n")?;
+    let (stdout, stderr) = output.rsplit_once("\nstderr:\n").unwrap_or(("", output));
+    let stdout = stdout.strip_prefix("stdout:\n").unwrap_or(stdout);
+    let written = if stderr.trim().is_empty() {
+        stdout
+    } else {
+        stderr
+    };
+    let mut last: Vec<&str> = written
+        .lines()
+        .rev()
+        .filter(|line| !line.trim().is_empty())
+        .take(3)
+        .collect();
+    last.reverse();
+    let mut note = format!("exit {}", one_line(status, 20));
+    for line in last {
+        note.push('\n');
+        note.push_str(&one_line(line, 160));
+    }
+    Some(note)
 }
 
 fn one_line(text: &str, max: usize) -> String {
