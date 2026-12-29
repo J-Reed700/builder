@@ -51,6 +51,28 @@ pub(super) struct PreparedRequest {
     pub max_output_tokens: usize,
 }
 
+/// Reasoning, in bytes, a model may lose before it is told to write a note.
+/// Told every round, it fills its answers with recaps.
+const REASONING_PER_NOTE_BYTES: usize = 8_000;
+/// Text, in bytes, that makes a message a note and not a line of narration.
+const NOTE_BYTES: usize = 200;
+
+/// The reasoning, in bytes, a model lost since its last note.
+fn reasoning_since_note(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .rev()
+        .filter(|m| m.role == Role::Assistant)
+        .take_while(|m| {
+            m.content
+                .as_deref()
+                .is_none_or(|text| text.trim().len() < NOTE_BYTES)
+        })
+        .filter_map(|m| m.reasoning.as_deref())
+        .map(|reasoning| reasoning.trim().len())
+        .sum()
+}
+
 /// Picks one optional packet out of a [`RuntimeBlock`].
 type Slot = fn(&mut RuntimeBlock) -> &mut Option<Message>;
 
@@ -343,8 +365,9 @@ impl<P: Provider> Agent<P> {
                 .is_some_and(|m| {
                     m.provider_state.is_none()
                         && m.reasoning.as_deref().is_some_and(|r| !r.trim().is_empty())
-                }))
-        .then(|| Message::text(Role::System, super::REASONING_DROPPED_NOTICE));
+                })
+            && reasoning_since_note(messages) >= REASONING_PER_NOTE_BYTES)
+            .then(|| Message::text(Role::System, super::REASONING_DROPPED_NOTICE));
         PolicyNotices {
             plan_notice,
             reasoning_notice,
@@ -781,6 +804,11 @@ mod tests {
         // stripped reasoning larger than the verbatim tail budget) so
         // compaction archives that assistant message out of the active window
         // while leaving room for the handoff summary.
+        let reasoned = |text: String, bytes: usize| {
+            let mut message = Message::text(Role::Assistant, text);
+            message.reasoning = Some("r".repeat(bytes));
+            message
+        };
         for idx in 0..8 {
             store
                 .append(
@@ -788,19 +816,14 @@ mod tests {
                     &Message::text(Role::User, format!("Step {idx}: {}", "u".repeat(800))),
                 )
                 .unwrap();
-            let mut assistant =
-                Message::text(Role::Assistant, format!("Done {idx}: {}", "a".repeat(800)));
-            assistant.reasoning = Some(format!("private reasoning for step {idx}"));
-            store.append(&session, &assistant).unwrap();
+            let done = format!("Done {idx}: {}", "a".repeat(800));
+            store.append(&session, &reasoned(done, 40)).unwrap();
         }
-        let mut last_assistant = Message::text(
-            Role::Assistant,
-            format!("Final analysis: {}", "x".repeat(5_000)),
-        );
-        last_assistant.reasoning = Some("private reasoning that will be compacted away".into());
-        store.append(&session, &last_assistant).unwrap();
+        let last = reasoned("Checking.".into(), REASONING_PER_NOTE_BYTES);
+        store.append(&session, &last).unwrap();
+        let next = format!("What is next? {}", "x".repeat(5_000));
         store
-            .append(&session, &Message::text(Role::User, "What is next?"))
+            .append(&session, &Message::text(Role::User, next))
             .unwrap();
 
         let mut profile = Profile {
@@ -824,6 +847,20 @@ mod tests {
         );
 
         let messages = store.messages(&session).unwrap();
+        let notice = |messages: &[Message]| {
+            agent
+                .runtime_policy_notices(messages, None, false)
+                .reasoning_notice
+        };
+        assert!(notice(&messages).is_some());
+        // A note answers it, until as much reasoning is lost again.
+        let mut noted = messages.clone();
+        noted.push(reasoned("n".repeat(NOTE_BYTES), 40));
+        noted.push(reasoned("Checking.".into(), REASONING_PER_NOTE_BYTES / 2));
+        assert!(notice(&noted).is_none());
+        noted.push(reasoned("Checking.".into(), REASONING_PER_NOTE_BYTES / 2));
+        assert!(notice(&noted).is_some());
+
         let history = store.history_messages(&session).unwrap();
         let outcomes = HashMap::new();
         let mut reported = ReportedWarnings::default();
