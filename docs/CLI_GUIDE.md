@@ -354,6 +354,7 @@ and image support.
   since.
 - Long output is cut, and the full text is saved under `.builder/tool-outputs/`.
 - Commands have no time limit unless `pipeline.command_timeout_secs` is set.
+- `shell_logs` can wait for a background command to finish, up to 10 minutes per call.
 - `web_search` uses DuckDuckGo. To use another service, set `TAVILY_API_KEY`,
   `BRAVE_SEARCH_API_KEY`, `BING_SEARCH_API_KEY` or `SEARXNG_URL`.
 

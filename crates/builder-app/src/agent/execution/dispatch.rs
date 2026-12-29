@@ -168,8 +168,15 @@ impl<P: Provider> Agent<P> {
                 Err(error) => Err(error.into()),
             },
             Ok(Action::ReadSkill { name, file }) => self.read_skill(name, file.as_deref()),
-            Ok(Action::ShellLogs { id, tail_lines }) => {
-                self.workspace.bg_shells().logs(id, *tail_lines)
+            Ok(Action::ShellLogs {
+                id,
+                tail_lines,
+                wait_secs,
+            }) => {
+                self.workspace
+                    .bg_shells()
+                    .logs(id, *tail_lines, *wait_secs)
+                    .await
             }
             Ok(Action::WebSearch {
                 query,

@@ -391,6 +391,7 @@ async fn background_shell_tools_start_tail_and_stop_cleanly() {
             .execute(&Action::ShellLogs {
                 id: "bg-1".into(),
                 tail_lines: Some(20),
+                wait_secs: None,
             })
             .await
             .unwrap();
@@ -517,7 +518,8 @@ fn registry_definitions_expose_new_tools_and_risks() {
     assert_eq!(
         Action::ShellLogs {
             id: "bg-1".into(),
-            tail_lines: None
+            tail_lines: None,
+            wait_secs: None,
         }
         .risk(),
         Risk::Read

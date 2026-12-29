@@ -32,6 +32,7 @@ pub use backups::{
     BACKUPS_REL_DIR, BackupPruneStats, BackupRetentionPolicy, DEFAULT_MAX_BACKUP_BYTES,
     DEFAULT_MAX_BACKUP_COUNT, FileMutationRecord, validate_backup_path,
 };
+pub(crate) use bg_shell::MAX_WAIT_SECS;
 pub use bg_shell::{BgJobInfo, BgJobStatus, BgShellManager};
 pub use patch::{FileEdit, MAX_PATCH_EDITS};
 pub(crate) use paths::canonicalize_existing_prefix;
@@ -844,7 +845,7 @@ impl Workspace {
             Action::ShellBg { command } => {
                 let info = self.bg_shells.start(&self.root, command, &self.sandbox)?;
                 format!(
-                    "Started background job {} (pid: {}, command: {}). Use shell_logs(id=\"{}\") to inspect output and shell_stop(id=\"{}\") to terminate it.",
+                    "Started background job {} (pid: {}, command: {}). Use shell_logs(id=\"{}\") to inspect output, with wait_secs to wait for it to finish, and shell_stop(id=\"{}\") to terminate it.",
                     info.id,
                     info.pid.map_or_else(|| "unknown".into(), |p| p.to_string()),
                     redact::redact_secrets(&info.command),
@@ -852,7 +853,11 @@ impl Workspace {
                     info.id,
                 )
             }
-            Action::ShellLogs { id, tail_lines } => self.bg_shells.logs(id, *tail_lines)?,
+            Action::ShellLogs {
+                id,
+                tail_lines,
+                wait_secs,
+            } => self.bg_shells.logs(id, *tail_lines, *wait_secs).await?,
             Action::ShellStop { id } => self.bg_shells.stop(id).await?,
             Action::ReadSkill { .. } | Action::McpTool { .. } => {
                 bail!("Extension tools require the application runtime")

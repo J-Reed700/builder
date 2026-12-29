@@ -215,6 +215,9 @@ pub enum Action {
         id: String,
         #[serde(default)]
         tail_lines: Option<usize>,
+        /// Wait this long for the job to finish before reading its logs.
+        #[serde(default)]
+        wait_secs: Option<u64>,
     },
     ShellStop {
         id: String,
@@ -784,10 +787,15 @@ impl Action {
             }
             Self::Shell { command, .. } => format!("shell · {command}"),
             Self::ShellBg { command } => format!("shell background · {command}"),
-            Self::ShellLogs { id, tail_lines } => match tail_lines {
-                Some(n) => format!("shell logs · {id} (tail {n})"),
-                None => format!("shell logs · {id}"),
-            },
+            Self::ShellLogs {
+                id,
+                tail_lines,
+                wait_secs,
+            } => {
+                let tail = tail_lines.map_or_else(String::new, |n| format!(" (tail {n})"));
+                let wait = wait_secs.map_or_else(String::new, |n| format!(" (wait {n}s)"));
+                format!("shell logs · {id}{tail}{wait}")
+            }
             Self::ShellStop { id } => format!("shell stop · {id}"),
             Self::ReadSkill { name, file } => match file {
                 Some(file) => format!("skill · {name} · {file}"),
