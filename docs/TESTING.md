@@ -16,9 +16,10 @@ npm run test:all
 | Browser client with a real host | `tests/browser/` | `npm run test:browser` |
 | Terminal (Linux, macOS) | `tests/terminal/*.py` | `cargo build --locked && python3 tests/terminal/smoke.py target/debug/builder` |
 | Code search | `eval/retrieval/` | `cargo run --locked --example retrieval_eval -- eval/retrieval/cases.json` |
+| Desktop app | `desktop/`, `tests/desktop/` | `python3 scripts/test.py --desktop` |
 | Gateway in Docker | `tests/remote/container.py` | `python3 scripts/test.py --docker` |
 
-`npm run test:all` runs everything except the Docker test.
+`npm run test:all` runs everything except the desktop app and the Docker test.
 `python3 scripts/test.py --skip-browsers` leaves out Playwright. Tests that need a
 real model are described in [Evaluations](EVALUATIONS.md).
 
@@ -54,7 +55,8 @@ npm run test:coverage:rust    # report in coverage/rust/html/index.html
 
 Checks run on pull requests and on `main`. `scripts/changed_parts.py` looks at the
 changed files: a docs-only change skips the tests, and a change to the browser client
-runs only its own. Anything else runs everything. Windows and macOS each run as two
+runs only its own. The desktop app is tested on all three systems when it changes, and
+on Linux when other Rust code does. Anything else runs everything. Windows and macOS each run as two
 jobs, one for the `builder` package and one for the rest.
 
 ## Writing tests

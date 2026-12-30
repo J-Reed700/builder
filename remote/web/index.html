@@ -52,6 +52,14 @@
 <p class="hint">Find the token in the file printed by <code>builder remote</code>. Remembered tokens stay in this browser until you disconnect.</p>
 </section>
 
+<section id="desktop-error" class="login" hidden>
+<div class="login-intro">
+<h1>This project could not be loaded</h1>
+<p>Fix the problem below, then try again.</p>
+</div>
+<button id="desktop-retry" type="button">Try again</button>
+</section>
+
 <div id="app" class="shell" hidden>
 <aside id="side" data-open="false">
 <div class="side-top" id="side-top">
@@ -130,7 +138,7 @@
 <button id="mc-worktrees-badge" class="mc-pill" type="button" aria-expanded="false" aria-controls="agents-control-center" hidden><span class="pulse-dot"></span><span id="mc-worktrees-count"></span></button>
 <div id="permission" class="badge"></div>
 <details id="chat-tools" class="chat-tools" hidden>
-<summary>Conversation options <svg class="icon chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></summary>
+<summary aria-label="Conversation options"><span><span class="wide-only">Conversation </span>options</span> <svg class="icon chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></summary>
 <div class="chat-actions">
 <button id="rename" class="quiet" type="button">Rename</button>
 <button id="export" class="quiet" type="button">Export transcript</button>
@@ -146,9 +154,13 @@
 <button id="theme-toggle" class="quiet icon-btn" type="button" title="Switch light or dark theme" aria-label="Switch theme">
 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8ZM12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
 </button>
-<button id="inspector-toggle" class="quiet" type="button" aria-expanded="false" aria-controls="inspector">
+<button id="app-preview-toggle" class="quiet" type="button" aria-pressed="false" title="Show your running app next to the chat" aria-label="Preview" hidden>
+<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1ZM13 5v14"/></svg>
+<span class="wide-only">Preview</span>
+</button>
+<button id="inspector-toggle" class="quiet" type="button" title="Activity, files, changes and subagents" aria-label="Activity" aria-expanded="false" aria-controls="inspector">
 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>
-<span>Activity</span>
+<span class="wide-only">Activity</span>
 <span id="inspector-badge" class="count" hidden>0</span>
 </button>
 </div>
@@ -171,7 +183,7 @@
 <section class="conversation" aria-label="Conversation messages">
 <div id="empty">
 <h2>Start with a task.</h2>
-<p>Choose a project folder, then describe what you’d like to do.</p>
+<p id="empty-hint">Choose a project folder, then describe what you’d like to do.</p>
 <div class="suggestions">
 <button type="button" data-prompt="Explain how this repository is organized.">
 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m8 7-5 5 5 5m8-10 5 5-5 5m-3-13-2 16"/></svg>
@@ -228,7 +240,7 @@
 <section id="approval" hidden>
 <div class="eyebrow">YOUR APPROVAL IS REQUIRED</div>
 <div id="approval-source" class="muted" hidden></div>
-<h2>Allow this action on your host?</h2>
+<h2 id="approval-title">Allow this action on your host?</h2>
 <pre id="action"></pre>
 <p>Allow once applies to this action only. Requests expire after 2 minutes.</p>
 <div class="approval-actions">
@@ -257,6 +269,16 @@
 <button id="execute-plan" class="quiet" type="button">Leave plan mode</button>
 </div>
 </div>
+<form id="app-preview" class="app-preview" aria-label="App preview" hidden>
+<label for="app-preview-address">Preview</label>
+<input id="app-preview-address" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Address of your running app, such as localhost:3000">
+<button id="app-preview-open" type="submit">Open</button>
+<button id="app-preview-pick" class="quiet" type="button" aria-pressed="false" title="Click something in your app to add it to the message" hidden>Pick element</button>
+<button id="app-preview-reload" class="quiet" type="button" hidden>Reload</button>
+<button id="app-preview-close" class="quiet icon-btn" type="button" aria-label="Close preview">
+<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+</button>
+</form>
 <div class="composer-wrap">
 <div id="composer-popover" class="composer-popover" role="listbox" aria-label="Suggestions" hidden></div>
 <form id="composer">
@@ -296,9 +318,11 @@
 </form>
 </div>
 <p class="hint">
-<span class="desktop-only">Enter sends · Shift + Enter newline · Esc pauses · </span>Runs continue if you close this tab.</p>
+<span class="desktop-only">Enter sends · Shift + Enter newline · Esc pauses<span class="browser-only"> · </span></span><span class="browser-only">Runs continue if you close this tab.</span></p>
 </footer>
 </main>
+
+<div id="app-preview-divider" role="separator" aria-orientation="vertical" hidden></div>
 
 <aside id="inspector" aria-label="Developer drawer" hidden>
 <div class="panel-head">

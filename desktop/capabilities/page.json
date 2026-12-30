@@ -1,0 +1,17 @@
+{
+  "identifier": "page",
+  "description": "A project's chats, which its host serves on this computer.",
+  "webviews": ["page-*"],
+  "local": false,
+  "remote": { "urls": ["http://127.0.0.1:*"] },
+  "permissions": [
+    "allow-page-ready",
+    "allow-page-theme",
+    "allow-page-activity",
+    "allow-preview-open",
+    "allow-preview-close",
+    "allow-preview-reload",
+    "allow-preview-pick",
+    "allow-preview-split"
+  ]
+}

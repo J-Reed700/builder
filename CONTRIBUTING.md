@@ -19,6 +19,12 @@ npm test
 npm run test:browser
 ```
 
+If you changed a dependency, also update the desktop app's lock file:
+
+```sh
+cargo update --workspace --manifest-path desktop/Cargo.toml
+```
+
 [Testing](docs/TESTING.md) covers the terminal and retrieval tests.
 
 ## Rules

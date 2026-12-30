@@ -292,8 +292,8 @@ header.topbar {
 .badge[data-mode=trust]::before { background: var(--rose); }
 .badge[data-mode=read-only] { border-color: var(--amber-line); background: var(--amber-soft); color: var(--amber); }
 .badge[data-mode=read-only]::before { background: var(--amber); }
-#inspector-toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 500; padding: 5px 10px; }
-#inspector-toggle[aria-expanded="true"] { background: var(--accent-soft); color: var(--accent); }
+#inspector-toggle, #app-preview-toggle:not([hidden]) { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 500; padding: 5px 10px; }
+#inspector-toggle[aria-expanded="true"], #app-preview-toggle[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); }
 
 .conversation { width: 100%; max-width: 920px; margin: 0 auto; padding: 14px 32px 24px; flex: 1; }
 .archive { display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--muted); margin-top: 8px; line-height: 1.5; }
@@ -736,6 +736,20 @@ dialog.wide { width: min(740px, 94%); }
 .palette-item small { color: var(--muted); text-align: right; }
 .palette-item[aria-selected=true] { background: var(--selected); border-color: var(--accent-ring); color: var(--ink); }
 
+/* Desktop App */
+html[data-desktop] .brand-tag, html[data-desktop] .aside-footer, html[data-desktop] .browser-only { display: none; }
+.app-preview {
+  display: flex; align-items: center; gap: 6px; margin-bottom: 8px; padding: 5px 5px 5px 12px;
+  border: 1px solid var(--line); border-radius: 12px; background: var(--surface); font-size: 12px;
+}
+.app-preview label { color: var(--muted); font-weight: 500; }
+.app-preview input { flex: 1; min-width: 60px; padding: 5px 8px; border: 1px solid transparent; border-radius: 8px; background: var(--bg); color: var(--ink); font: 12px var(--mono); }
+.app-preview input:focus { outline: none; border-color: var(--accent); }
+.app-preview button { flex-shrink: 0; padding: 5px 10px; font-size: 12px; }
+.app-preview button[aria-pressed=true] { background: var(--accent-soft); color: var(--accent); }
+#app-preview-divider { position: fixed; z-index: 13; top: 0; right: 0; bottom: 0; width: 7px; border-right: 1px solid var(--line-strong); cursor: col-resize; touch-action: none; }
+#app-preview-divider:hover, #app-preview-divider:active { border-right: 3px solid var(--accent); }
+
 /* Responsive Layouts */
 @media (min-width: 561px) {
   .shell { height: 100vh; height: 100dvh; overflow: hidden; }
@@ -758,7 +772,10 @@ dialog.wide { width: min(740px, 94%); }
 @media (max-width: 800px) {
   .shell { grid-template-columns: 210px minmax(0, 1fr); }
   #side .brand .brand-tag { display: none; }
-  .topbar-meta { display: none; }
+  .topbar-meta, .wide-only { display: none; }
+  .chat-tools > summary { text-transform: capitalize; }
+  .filter-row { gap: 0; }
+  #palette-open { padding-inline: 8px; }
   .conversation { padding: 10px 16px 20px; }
   #approval { width: min(924px, calc(100% - 32px)); }
   footer { padding-inline: 16px; }

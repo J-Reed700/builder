@@ -1,4 +1,5 @@
 // The composer's state and the controls that follow the chat's state: drafts, queued messages, the approval card and the todo board.
+import { desktop } from './desktop.js';
 import { $, el, error, folderLabel, setText } from './dom.js';
 import { icon } from './icons.js';
 import { renderInspector } from './inspector.js';
@@ -24,7 +25,7 @@ export function saveDraft() {
   return true;
 }
 
-// Comments on lines of a diff, waiting to go with the next message of their chat.
+// Comments on lines of a diff, and elements picked in the desktop app's preview, waiting to go with the next message of their chat.
 const diffComments = new Map();
 export const attachedComments = () => diffComments.get(draftKey()) || [];
 
@@ -39,10 +40,25 @@ export function clearDiffComments() {
 }
 
 /** A comment as the agent reads it: which line, of which version of the file. */
-export function commentText({ path, line, removed, text, worktree, comment }) {
+function commentText({ path, line, removed, text, worktree, comment }) {
   const quoted = removed ? ` (removed line, was \`${text.trim().slice(0, 200)}\`)` : '';
   const place = worktree ? ` in the worktree of subagent "${worktree}"` : '';
   return `${path}:${line}${quoted}${place}: ${comment}`;
+}
+
+/** A picked element as the agent reads it: what it is, and where to find it in the code. */
+function elementText({ element, url }) {
+  const { tag, text, component, source, selector, size } = element;
+  const facts = [text && `text "${text}"`, component && `component ${component}`, source && `written in ${source}`, `selector \`${selector}\``, `${size} px`, `on ${url}`];
+  return `\`${tag}\`: ${facts.filter(Boolean).join(', ')}`;
+}
+const elementLabel = ({ element }) => [element.component || element.tag.replace(/[\s>].*/s, '>'), element.text && `“${element.text}”`].filter(Boolean).join(' ');
+
+/** Everything attached to a message, as the text that follows it. */
+export function attachedText(items) {
+  const elements = items.filter(item => item.element), comments = items.filter(item => !item.element);
+  const list = (title, lines) => lines.length ? [`${title}\n${lines.map(line => `- ${line}`).join('\n')}`] : [];
+  return [...list('Inline diff review comments:', comments.map(commentText)), ...list('Elements picked in the preview of the running app:', elements.map(elementText))].join('\n\n');
 }
 
 export function renderDiffComments() {
@@ -52,10 +68,11 @@ export function renderDiffComments() {
     const chip = el('span', 'comment-chip');
     const remove = el('button', 'quiet');
     remove.type = 'button';
-    remove.setAttribute('aria-label', `Remove comment ${item.path}:${item.line}`);
+    remove.setAttribute('aria-label', item.element ? `Remove element ${elementLabel(item)}` : `Remove comment ${item.path}:${item.line}`);
     remove.append(icon('close'));
     remove.onclick = () => setDiffComments(attachedComments().filter(c => c.id !== item.id));
-    chip.append(el('span', '', commentText(item)), remove);
+    chip.append(el('span', '', item.element ? elementLabel(item) : commentText(item)), remove);
+    if (item.element) chip.title = elementText(item);
     return chip;
   }));
 }
@@ -147,7 +164,7 @@ export function controls() {
   $('plan-banner').hidden = !app.planMode;
   $('attach-open').disabled = pending || !!archived;
   const count = app.states.filter(r => active(r) || r.phase === 'maintaining').length;
-  $('running-count').textContent = `${count} of 4 chats running · drafts stay in this tab`;
+  $('running-count').textContent = `${count} of 4 chats running · drafts stay in this ${desktop ? 'window' : 'tab'}`;
   if (app.inspectorOpen) renderInspector();
 }
 

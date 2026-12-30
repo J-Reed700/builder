@@ -32,6 +32,7 @@ async function boot(options = {}) {
   localStorage.clear();
   if (options.remembered) localStorage.setItem('builder-remote-token', options.remembered);
   if (options.theme) localStorage.setItem('builder-remote-theme', options.theme);
+  if (options.desktop) window.builderDesktop = options.desktop;
   const listeners = [];
   const add = document.addEventListener.bind(document);
   jest.spyOn(document, 'addEventListener').mockImplementation((...args) => {

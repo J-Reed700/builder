@@ -1,0 +1,34 @@
+:root {
+  color-scheme: light dark;
+  font: 14px Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --bg: light-dark(#f6f7fb, #0b0d12);
+  --surface: light-dark(#ffffff, #141822);
+  --hover: light-dark(#e6ebf5, #22293a);
+  --ink: light-dark(#111625, #eef2ff);
+  --muted: light-dark(#5a657d, #8b95ad);
+  --line: light-dark(rgba(15, 23, 42, 0.12), rgba(255, 255, 255, 0.1));
+  --accent: light-dark(#4f46e5, #6c8cff);
+  --accent-ink: light-dark(#ffffff, #080b14);
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; height: 100vh; padding: 44px 48px 28px; display: flex; flex-direction: column;
+  background: var(--bg); color: var(--ink); cursor: default; user-select: none; -webkit-user-select: none;
+}
+header { text-align: center; }
+svg { width: 44px; height: 44px; fill: none; stroke: var(--accent); stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+h1 { margin: 8px 0 4px; font-size: 24px; letter-spacing: -0.02em; }
+h2 { margin: 0 0 8px; font-size: 12px; font-weight: 600; color: var(--muted); }
+p { margin: 0; color: var(--muted); }
+button { font: inherit; color: inherit; border: 1px solid transparent; border-radius: 10px; }
+button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#open { margin: 24px auto 0; padding: 10px 20px; font-weight: 600; background: var(--accent); color: var(--accent-ink); }
+#open:hover { filter: brightness(1.08); }
+section { margin-top: 28px; min-height: 0; display: flex; flex-direction: column; }
+[hidden] { display: none !important; }
+ul { margin: 0; padding: 4px; list-style: none; overflow: auto; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
+li button { display: block; width: 100%; padding: 8px 10px; text-align: left; background: transparent; }
+li button:hover { background: var(--hover); }
+li strong, li small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+li strong { font-weight: 600; }
+li small { margin-top: 1px; font-size: 12px; color: var(--muted); }

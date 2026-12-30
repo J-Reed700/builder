@@ -1,4 +1,6 @@
 // What the page knows about the open chat. Every module reads and writes these through the one `app` object, since an imported binding cannot be assigned from another module. State that belongs to one dialog or area lives in that area's module instead.
+import { desktop } from './desktop.js';
+
 export const app = {
   token: '', connection: 0, gatewayMode: false,
   selected: null, states: [], subagents: [], subagentApprovals: [], subagentSlots: [], mcpAppApprovals: [], info: null, epoch: 0,
@@ -21,4 +23,4 @@ export const state = () => app.states.find(s => s.session === app.selected) || {
 export const active = s => ['running', 'awaiting_approval'].includes(s.phase);
 export const busy = () => active(state());
 export const compacting = s => (s.compacting || s.operation === 'compact') && ['running', 'maintaining'].includes(s.phase);
-export const phaseLabel = phase => ({ idle: 'Ready', running: 'Working on your host', awaiting_approval: 'Waiting for approval', maintaining: 'Answer saved · updating memory', complete: 'Answer saved', paused: 'Paused · history saved', failed: 'Stopped · inspect history' })[phase] || 'Ready';
+export const phaseLabel = phase => ({ idle: 'Ready', running: desktop ? 'Working' : 'Working on your host', awaiting_approval: 'Waiting for approval', maintaining: 'Answer saved · updating memory', complete: 'Answer saved', paused: 'Paused · history saved', failed: 'Stopped · inspect history' })[phase] || 'Ready';

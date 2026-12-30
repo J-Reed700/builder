@@ -1,5 +1,6 @@
 .git
 target
+desktop/target
 **/.env
 **/remote-token
 **/remote-gateways

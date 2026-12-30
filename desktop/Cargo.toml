@@ -1,0 +1,44 @@
+[package]
+name = "builder-desktop"
+version = "0.1.0"
+edition = "2024"
+description = "Builder in a native window."
+license = "MIT"
+repository = "https://github.com/J-Reed700/builder"
+rust-version = "1.95"
+
+# A workspace of its own: Tauri needs system packages on Linux and hundreds of
+# crates, which nobody building only the command line should have to install.
+[workspace]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+builder = { path = ".." }
+builder-app = { path = "../crates/builder-app" }
+builder-config = { path = "../crates/builder-config" }
+builder-provider = { path = "../crates/builder-provider" }
+builder-store = { path = "../crates/builder-store" }
+dunce = "1"
+open = "5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# `unstable` is what puts two web views, the chat and the preview, in one window,
+# and `devtools` the web inspector in the preview of a release build.
+tauri = { version = "2.13", features = ["devtools", "unstable"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-single-instance = "2"
+tokio = { version = "1", features = ["net", "sync", "time"] }
+url = "2"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+strip = true

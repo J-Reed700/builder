@@ -12,6 +12,8 @@ categories = ["command-line-utilities", "development-tools"]
 
 [workspace]
 members = ["crates/*"]
+# The desktop app has a workspace of its own; see desktop/Cargo.toml.
+exclude = ["desktop"]
 resolver = "3"
 
 [workspace.package]

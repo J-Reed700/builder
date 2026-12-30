@@ -1,0 +1,8 @@
+{
+  "identifier": "preview",
+  "description": "The user's own app. It may only say which element was picked.",
+  "webviews": ["preview-*"],
+  "local": false,
+  "remote": { "urls": ["http://localhost:*", "https://localhost:*", "http://127.0.0.1:*", "https://127.0.0.1:*"] },
+  "permissions": ["allow-preview-picked", "allow-preview-pick-ended"]
+}

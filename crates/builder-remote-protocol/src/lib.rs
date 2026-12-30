@@ -47,6 +47,11 @@ pub const WEB_CLIENT: &[(&str, &str, &str)] = &[
         include_str!("../../../remote/web/js/areas/connection.js"),
     ),
     (
+        "/js/areas/desktop.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../../../remote/web/js/areas/desktop.js"),
+    ),
+    (
         "/js/areas/doctor.js",
         "text/javascript; charset=utf-8",
         include_str!("../../../remote/web/js/areas/doctor.js"),
@@ -125,6 +130,11 @@ pub const WEB_CLIENT: &[(&str, &str, &str)] = &[
         "/js/core/composer.js",
         "text/javascript; charset=utf-8",
         include_str!("../../../remote/web/js/core/composer.js"),
+    ),
+    (
+        "/js/core/desktop.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../../../remote/web/js/core/desktop.js"),
     ),
     (
         "/js/core/diff.js",

@@ -479,8 +479,14 @@ impl RemoteControl {
     pub fn token_path(&self) -> PathBuf {
         self.shared.options.home.join("remote-token")
     }
-    pub(crate) fn token(&self) -> &str {
+    /// What a client sends to be let in. The desktop app gives it to its page.
+    pub fn token(&self) -> &str {
         &self.shared.token
+    }
+    /// Whether a chat or a subagent runs, which shutting down would stop.
+    pub fn is_working(&self) -> bool {
+        self.shared.worker.available_permits() < MAX_RUNS as usize
+            || self.shared.subagents.active_count(None) > 0
     }
     pub fn router(&self) -> Router {
         subagents::ensure_background_pump(&self.shared);

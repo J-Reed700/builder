@@ -30,6 +30,14 @@ use `@` to attach a file, and choose which parts of an edit to accept.
 what it has changed in its worktree, side-by-side diffs you can comment on, and a
 slider to look back at earlier turns and fork from one.
 
+### Desktop app
+
+The browser interface in a window for each project, next to a preview of the app
+you are building. Click an element in the preview to add it to your message, with
+its component and source file when the page's development build names them.
+
+![Builder's desktop app with a preview](docs/design/screenshots/desktop.png)
+
 ## Install
 
 You need Git and [Rust 1.95+](https://rustup.rs). On Linux, also install a C/C++
@@ -43,6 +51,17 @@ cd builder
 
 This installs `builder` to `~/.local/bin`. Set `BUILDER_INSTALL_DIR` to change
 that. On Windows, run `cargo install --path . --locked` instead.
+
+To build the desktop app you also need Node.js 22+ and
+[Tauri's system packages](https://v2.tauri.app/start/prerequisites/):
+
+```sh
+cd desktop
+npx @tauri-apps/cli@2 build
+```
+
+The app and its installer are then in `desktop/target/release/bundle`. It uses the
+same configuration and chats as `builder`.
 
 ## Connect a model
 
