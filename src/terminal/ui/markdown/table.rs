@@ -3,6 +3,9 @@
 use super::{BASE, Markdown, sp};
 use crate::terminal::ui::stream::{Reflow, cells};
 
+/// What sets columns apart.
+const GAP: &str = "   ";
+
 impl Markdown {
     pub(super) fn end_table(&mut self, width: usize, out: &mut String) {
         let rows = std::mem::take(&mut self.table);
@@ -61,7 +64,7 @@ impl Markdown {
         let mut w: Vec<usize> = (0..n).map(|c| widest(cells, c).max(1)).collect();
         let floors: Vec<usize> = (0..n).map(|c| widest(longest_word, c).max(1)).collect();
         let avail = width.saturating_sub(4);
-        let separators = 3 * (n - 1);
+        let separators = GAP.len() * (n - 1);
         // Shrink the widest column first, never below its longest word.
         while w.iter().sum::<usize>() + separators > avail {
             match (0..n).filter(|&c| w[c] > floors[c]).max_by_key(|&c| w[c]) {
@@ -72,7 +75,6 @@ impl Markdown {
         if w.iter().sum::<usize>() + separators > avail {
             return Some(self.record_lines(&table, width));
         }
-        let border = self.coloured(self.theme.palette.border, " │ ");
         let mut lines = Vec::new();
         for (r, row) in styled.iter().enumerate() {
             let wrapped: Vec<Vec<String>> = (0..n)
@@ -80,8 +82,8 @@ impl Markdown {
                     let mut reflow = Reflow::default();
                     let mut text = reflow.push(&row[c], w[c], "");
                     text.push_str(&reflow.finish(w[c], ""));
-                    // Each line stands alone: its styles end before the padding
-                    // and the border, and begin again on the next line.
+                    // Each line stands alone: its styles end before the padding,
+                    // and begin again on the next line.
                     text.split('\n').map(str::to_owned).collect()
                 })
                 .collect();
@@ -101,20 +103,12 @@ impl Markdown {
                         _ => format!("{cell}{}", sp(gap)),
                     });
                 }
-                lines.push(
-                    format!("{BASE}{}", parts.join(&border))
-                        .trim_end()
-                        .to_owned(),
-                );
+                lines.push(format!("{BASE}{}", parts.join(GAP)).trim_end().to_owned());
             }
             if r == 0 {
-                // Each piece is painted on its own, so none inherits another's end.
-                let rule: Vec<String> = w
-                    .iter()
-                    .map(|&n| self.coloured(self.theme.palette.border, &"─".repeat(n)))
-                    .collect();
-                let joint = self.coloured(self.theme.palette.border, "─┼─");
-                lines.push(format!("{BASE}{}", rule.join(&joint)));
+                let rule = "─".repeat(w.iter().sum::<usize>() + separators);
+                let rule = self.coloured(self.theme.palette.border, &rule);
+                lines.push(format!("{BASE}{rule}"));
             }
         }
         Some(lines)
@@ -174,7 +168,7 @@ mod tests {
             "| Name | Note |\n|:--|--:|\n| a | one two three four five six |\n| bb | x |\nafter\n";
         assert_eq!(
             plain(doc, 26),
-            "    Name │            Note\n    ─────┼────────────────\n    a    │   one two three\n         │   four five six\n    bb   │               x\n    after\n"
+            "    Name              Note\n    ──────────────────────\n    a        one two three\n             four five six\n    bb                   x\n    after\n"
         );
         let narrow = plain(
             "| Name | Note |\n|--|--|\n| al | one two three four |\n",
@@ -188,23 +182,24 @@ mod tests {
     }
 
     #[test]
-    fn styles_close_before_cell_padding_and_borders() {
+    fn a_wrapped_cell_ends_its_styles_on_each_line() {
         let doc = "| head | note |\n|--|--|\n| ~~aaa bbb ccc ddd~~ | **one two three four five** x |\n| [link text here](http://u) | `code here and there` |\n";
-        let dark = Theme::dark_256();
         for width in [24, 30, 40] {
-            let out = render_with_theme(doc, Mode::Styled, dark, false, width, usize::MAX);
-            let border = "\x1b[38;5;240m \u{2502} \x1b[39m";
-            let mut wrapped = false;
+            let out = render_with_theme(
+                doc,
+                Mode::Styled,
+                Theme::dark_256(),
+                false,
+                width,
+                usize::MAX,
+            );
             for line in out.lines() {
-                if !line.contains('\u{2502}') {
-                    continue;
-                }
-                for piece in line.split(border) {
-                    assert!(Sgr::of(piece).is_plain(), "{width}: {piece:?} in {line:?}");
-                }
-                wrapped |= line.contains("\x1b[0m");
+                assert!(Sgr::of(line).is_plain(), "{width}: {line:?}");
+                // The struck cell's padding is not struck.
+                let struck = line.split("\x1b[9m").nth(1);
+                let struck = struck.map(|rest| rest.split('\x1b').next().unwrap());
+                assert!(!struck.unwrap_or("").ends_with(' '), "{width}: {line:?}");
             }
-            assert!(wrapped, "{width}: nothing wrapped\n{out:?}");
             assert!(strip(&out).lines().all(|l| cells(l) <= width), "{width}");
         }
     }
@@ -220,22 +215,5 @@ mod tests {
         let header = out.lines().next().unwrap();
         assert!(header.contains("\x1b[1mKey name\x1b[22m"), "{header:?}");
         assert_eq!(header.matches("\x1b[22m").count(), 2, "{header:?}");
-    }
-
-    #[test]
-    fn the_table_rule_keeps_its_colour_after_every_joint() {
-        let out = render_with_theme(
-            "| a | b |\n|--|--|\n| 1 | 2 |\n",
-            Mode::Styled,
-            Theme::dark_256(),
-            false,
-            40,
-            usize::MAX,
-        );
-        let rule = out.lines().nth(1).unwrap();
-        assert_eq!(
-            rule,
-            "    \x1b[38;5;240m\u{2500}\x1b[39m\x1b[38;5;240m\u{2500}\u{253c}\u{2500}\x1b[39m\x1b[38;5;240m\u{2500}\x1b[39m"
-        );
     }
 }

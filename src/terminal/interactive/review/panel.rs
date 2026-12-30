@@ -79,7 +79,7 @@ async fn wait_for_subagents(
         }
         if !said {
             said = true;
-            say(&format!(
+            ui::aside(&format!(
                 "Waiting for {running} subagent{} on this server to finish before switching its model (Ctrl+C to stop)…",
                 if running == 1 { "" } else { "s" }
             ));
@@ -90,6 +90,7 @@ async fn wait_for_subagents(
             let plain = !std::io::IsTerminal::is_terminal(&std::io::stdout())
                 || std::env::var("TERM").is_ok_and(|term| term == "dumb");
             let mut refusal = Refusal::default();
+            eprintln!();
             let allowed = prompt_subagent_approval(&request, plain, &mut refusal);
             let _ = request.respond(allowed);
             if refusal.pause {
@@ -208,7 +209,7 @@ pub(super) async fn prepare_reviewer_gate(
         }),
         Some(Ok(moved)) => {
             if moved {
-                say(&format!(
+                ui::aside(&format!(
                     "Switched llama-gate to '{}' in {:.1}s",
                     run_profile.model,
                     started.elapsed().as_secs_f64()
@@ -259,7 +260,7 @@ pub(super) async fn run_panel_review(
         format!("Reviewing {target} with {total} models")
     };
     eprintln!();
-    say(&prep_msg);
+    ui::aside(&prep_msg);
     let root = agent.workspace.root().to_path_buf();
     let gathered = tokio::task::spawn_blocking(move || intake::prepare(&root, &target)).await??;
     let (brief, prompt) = prepare_brief(&gathered, agent.workspace.root())?;
@@ -275,7 +276,7 @@ pub(super) async fn run_panel_review(
         .map(|d| d.as_millis())
         .unwrap_or(0);
     if total > 1 {
-        say("Ctrl+C stops the panel and compares the reviews that are done");
+        ui::aside("Ctrl+C stops the panel and compares the reviews that are done");
     }
 
     let mut stopped = false;
@@ -300,9 +301,10 @@ pub(super) async fn run_panel_review(
             continue;
         }
         println!(
-            "\n  {}  {}",
-            theme::accent(&format!("Reviewer {} of {total}", index + 1)),
-            theme::title(&ui::safe(&label))
+            "\n  {} {}  {}",
+            theme::accent("◆"),
+            theme::title(&ui::safe(&label)),
+            theme::muted(&format!("reviewer {} of {total}", index + 1))
         );
 
         let started = Instant::now();
@@ -365,7 +367,7 @@ pub(super) async fn run_panel_review(
             PanelOutcome::Incomplete(reason) => {
                 (theme::warning("!"), format!("incomplete: {reason}"))
             }
-            PanelOutcome::Failed(reason) => (theme::danger("✗"), format!("failed: {reason}")),
+            PanelOutcome::Failed(reason) => (theme::danger("!"), format!("failed: {reason}")),
         };
         eprintln!(
             "\n{}",
@@ -392,10 +394,7 @@ pub(super) async fn run_panel_review(
     let any_accepted = entries.iter().any(|entry| entry.report().is_some());
     let recorded = if !any_accepted {
         if stopped {
-            eprintln!(
-                "  {} The review stopped before any reviewer finished.",
-                theme::warning("!")
-            );
+            ui::warn("The review stopped before any reviewer finished.");
         } else {
             let markdown = panel::render_markdown(&brief, &entries);
             if plain {
@@ -427,7 +426,7 @@ pub(super) async fn run_panel_review(
     };
     if parent_host_interrupted {
         agent.provider.mark_host_model_unknown();
-        say(&format!(
+        ui::aside(&format!(
             "The llama-gate switch was interrupted; your next message makes sure '{}' is loaded.",
             agent.profile.model
         ));
@@ -435,7 +434,7 @@ pub(super) async fn run_panel_review(
         && !served.eq_ignore_ascii_case(&agent.profile.model)
     {
         agent.provider.mark_host_model_unknown();
-        say(&format!(
+        ui::aside(&format!(
             "llama-gate is serving '{served}'; your next message switches back to '{}'.",
             agent.profile.model
         ));
@@ -614,11 +613,6 @@ async fn run_reviewer(
     })
 }
 
-/// A muted line about the review itself, indented like everything around it.
-fn say(text: &str) {
-    eprintln!("{}", ui::paragraph("  ", "  ", text, theme::muted));
-}
-
 pub(super) fn prepare_brief(
     gathered: &intake::Intake,
     workspace_root: &Path,
@@ -626,8 +620,7 @@ pub(super) fn prepare_brief(
     let mut notices = Vec::new();
     let items = checklist::items(workspace_root, derive::items(&gathered.diff), &mut notices)?;
     for notice in notices {
-        let mark = format!("  {} ", theme::warning("!"));
-        eprintln!("{}", ui::paragraph(&mark, "    ", &notice, str::to_owned));
+        ui::warn(&notice);
     }
     let counts = |source| items.iter().filter(|item| item.source == source).count();
     let sources = [
@@ -643,9 +636,9 @@ pub(super) fn prepare_brief(
     .map(|(count, source)| format!("{count} {source}"))
     .collect::<Vec<_>>()
     .join(", ");
-    say(&format!("Checklist: {} items ({sources})", items.len()));
+    ui::aside(&format!("Checklist: {} items ({sources})", items.len()));
     if let Some(worktree) = &gathered.worktree {
-        say(&format!("Checked out in {}", worktree.path().display()));
+        ui::aside(&format!("Checked out in {}", worktree.path().display()));
     }
     let brief = Brief {
         label: gathered.label.clone(),

@@ -12,7 +12,7 @@ pub use format::{compaction_notice, summary_stage};
 use self::format::{Retries, long_duration, short_duration};
 use self::progress::ModelActivity;
 use self::tool_row::ReadEntry;
-pub(in crate::terminal::ui) use self::tool_row::tool_label;
+pub(in crate::terminal) use self::tool_row::tool_label;
 use super::osc_progress::{OscProgressGuard, supports_osc_9_4};
 use super::subagent_dock;
 use super::{compact_count, stream, theme};
@@ -48,6 +48,8 @@ pub struct Renderer {
     monitor_drawn_lines: usize,
     /// The cursor stands within a line of the answer.
     line_open: bool,
+    /// Whether the next call was just shown in a question.
+    asked: bool,
     /// A tool row was the last thing printed, so the answer needs a gap.
     after_tool: bool,
     /// The calibrated size of the latest request, from `AgentEvent::PromptSize`.
@@ -118,6 +120,7 @@ impl Renderer {
             sync_session_monitor: !cfg!(test) && interactive && io::stdout().is_terminal(),
             monitor_drawn_lines: 0,
             line_open: false,
+            asked: false,
             after_tool: false,
             prompt_tokens: 0,
             model_activity: None,
@@ -175,7 +178,7 @@ impl Renderer {
         self.flush_read_group();
         self.clear_monitor_dock();
         self.clear_spinner();
-        eprintln!("\n{}", super::paragraph("  ", "  ", line, theme::muted));
+        eprintln!("\n{}", super::paragraph("    ", "    ", line, theme::muted));
     }
 
     /// Clear any live pinned monitor dock lines below the current cursor row.
@@ -196,9 +199,8 @@ impl Renderer {
         if !self.interactive || !self.sync_session_monitor || (self.started && self.line_open) {
             return;
         }
-        let width = (console::Term::stderr().size().1 as usize).clamp(20, 100);
         let lines = subagent_dock::render_session_dock_lines(
-            width,
+            super::width(),
             theme::current(),
             console::colors_enabled(),
         );
@@ -232,6 +234,21 @@ impl Renderer {
         self.osc_progress.suspend();
     }
 
+    /// Make way for a question about the next call.
+    pub fn ask(&mut self) {
+        self.make_way();
+        self.asked = true;
+    }
+
+    /// Leave the terminal to a prompt, on a row of its own.
+    pub fn make_way(&mut self) {
+        self.suspend();
+        self.pause_progress();
+        self.end_text();
+        self.end_rows();
+        self.after_tool = true;
+    }
+
     /// Show again what was running before [`Self::suspend`].
     pub fn resume(&mut self) {
         if self.interactive && !self.running.is_empty() {
@@ -244,14 +261,18 @@ impl Renderer {
     pub fn finish(&mut self) {
         self.suspend();
         self.osc_progress.finish();
-        if self.started {
+        let worked = self.bytes > 0 || self.tools > 0 || self.turn_output_tokens > 0;
+        if !self.interactive && self.started && self.line_open {
             println!();
         }
+        self.end_text();
+        if !worked && self.heading_printed && !self.after_tool {
+            // Nothing came of the turn, so its empty row is still the last.
+            let _ = console::Term::stderr().move_cursor_up(1);
+        }
         // Under a caller's heading, the caller also says how it ended.
-        if self.interactive
-            && !self.headed
-            && (self.bytes > 0 || self.tools > 0 || self.turn_output_tokens > 0)
-        {
+        if self.interactive && !self.headed && worked {
+            self.end_rows();
             let footer = format_turn_footer(
                 self.started_at.elapsed().as_secs_f64(),
                 self.tools,
@@ -261,7 +282,10 @@ impl Renderer {
                 self.turn_cached_tokens,
                 self.last_tok_per_sec,
             );
-            eprintln!("\n  {}\n", theme::muted(&footer));
+            eprintln!(
+                "{}",
+                super::paragraph("    ", "    ", &footer, theme::muted)
+            );
         }
     }
 }
@@ -301,7 +325,8 @@ pub(super) fn format_turn_footer(
         && tps.is_finite()
         && tps >= 0.1
     {
-        parts.push(format!("{tps:.1} tok/s"));
+        let decimals = usize::from(tps < 100.0);
+        parts.push(format!("{tps:.decimals$} tok/s"));
     }
     parts.join(" · ")
 }

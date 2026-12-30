@@ -164,7 +164,7 @@ pub(super) fn start_compaction(
                     let mut emit = |event| {
                         if let Some(notice) = ui::compaction_notice(&event) {
                             if plain {
-                                eprintln!("\n  {}", ui::theme::muted(&ui::safe(&notice)));
+                                ui::aside(&notice);
                             } else if let Ok(mut notices) = event_state.notices.lock() {
                                 notices.push(notice);
                             }
@@ -271,7 +271,7 @@ pub(super) async fn wait_for_compaction(
         }
     }
     for notice in task.take_notices() {
-        eprintln!("\n  {}", ui::theme::muted(&ui::safe(&notice)));
+        ui::aside(&notice);
     }
     task.finish()
 }

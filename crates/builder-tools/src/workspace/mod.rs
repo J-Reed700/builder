@@ -16,6 +16,7 @@ use std::{
 
 mod backups;
 mod bg_shell;
+mod change;
 pub mod diagnostics;
 mod edit;
 pub mod hashline;
@@ -34,6 +35,7 @@ pub use backups::{
 };
 pub(crate) use bg_shell::MAX_WAIT_SECS;
 pub use bg_shell::{BgJobInfo, BgJobStatus, BgShellManager};
+pub use change::FileChange;
 pub use patch::{FileEdit, MAX_PATCH_EDITS};
 pub(crate) use paths::canonicalize_existing_prefix;
 pub use policy::is_sensitive_path;

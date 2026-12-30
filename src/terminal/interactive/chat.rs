@@ -2,7 +2,7 @@
 //! composer reads between turns, and what each line asks for.
 
 use super::{
-    Attach, SessionOptions, approval_label,
+    Attach, SessionOptions,
     compaction::{CompactionTask, start_compaction, wait_for_compaction},
     composer_status, cost,
     driver::drive_foreground,
@@ -34,7 +34,6 @@ use builder_core::domain::session::{JournalRepository, TurnRepository};
 use builder_core::domain::subagent::SubagentRepository;
 use builder_provider::Endpoint;
 use builder_store::Store;
-use console::style;
 use std::{
     io::{self, IsTerminal},
     sync::Arc,
@@ -101,28 +100,9 @@ impl<'a> Chat<'a> {
         // session was left.
         state.resume_state(store, agent)?;
         let existing = store.messages(&agent.session)?;
-        let effort = agent
-            .profile
-            .reasoning_effort
-            .map(|level| level.to_string());
-        let banner_meta = ui::BannerMeta {
-            effort: effort.as_deref(),
-            context_used: agent
-                .profile
-                .context_tokens
-                .map(|_| agent.context_used(store, &existing)),
-            context_limit: agent.profile.context_tokens,
-        };
-        ui::banner_with_meta(
-            &state.profile_name,
-            &agent.profile.model,
-            agent.workspace.root(),
-            &agent.session,
-            approval_label(agent.approval),
-            &banner_meta,
-        );
+        ui::print_header(agent.workspace.root());
         if let Some(line) = session_routing(state.overrides()) {
-            eprintln!("{}", ui::paragraph("  ", "  ", &line, ui::theme::muted));
+            eprintln!("{}", ui::paragraph("    ", "    ", &line, ui::theme::muted));
         }
         show_restored(agent, store, &existing)?;
         let subagents = SubagentManager::new(true);
@@ -131,10 +111,10 @@ impl<'a> Chat<'a> {
         // as the composer goes idle, like any background report.
         match subagents.recover(store, &agent.session) {
             Ok(0) => {}
-            Ok(waiting) => eprintln!(
-                "  {waiting} subagent report{} from before the restart will be delivered.",
+            Ok(waiting) => ui::say(&format!(
+                "{waiting} subagent report{} from before the restart will be delivered.",
                 if waiting == 1 { "" } else { "s" }
-            ),
+            )),
             Err(error) => report(&error),
         }
         let plain = plain_requested
@@ -175,7 +155,7 @@ impl<'a> Chat<'a> {
     pub(super) fn restore_draft(&mut self) -> Result<()> {
         if let Some(draft) = self.store.composer_draft(&self.agent.session)? {
             self.editor.set_draft(&draft)?;
-            eprintln!("  Previous message restored as a draft; Enter sends it.");
+            ui::say("Previous message restored as a draft; Enter sends it.");
         }
         Ok(())
     }
@@ -204,8 +184,8 @@ impl<'a> Chat<'a> {
             report(&error);
         }
         eprintln!(
-            "\n  {} builder resume {}\n",
-            style("Saved. Continue with").dim(),
+            "\n    {} builder resume {}\n",
+            ui::theme::muted("Saved. Continue with"),
             ui::short_id(&self.agent.session)
         );
     }
@@ -228,7 +208,7 @@ impl<'a> Chat<'a> {
                 self.deliveries_held = false;
                 self.editor.remember_text(&queued);
                 let preview = ui::safe(&queued.split_whitespace().collect::<Vec<_>>().join(" "));
-                eprintln!("\n  {} {}", style("↳ Running queued:").cyan(), preview);
+                eprintln!("\n{}", ui::sent(&preview));
                 queued
             } else {
                 match self.read().await? {
@@ -258,7 +238,7 @@ impl<'a> Chat<'a> {
                     }
                     Input::StopSubagent(call_id) => {
                         if self.subagents.stop(&self.agent.session, &call_id) {
-                            println!("\n  Stopped subagent.");
+                            ui::say("Stopped subagent.");
                         }
                         continue;
                     }
@@ -384,7 +364,7 @@ impl<'a> Chat<'a> {
                     .todos(&self.agent.session)
                     .map(|todos| match todos {
                         Some(list) => ui::print_todos(&list),
-                        None => println!("No todo list yet."),
+                        None => ui::say("No todo list yet."),
                     }),
             ),
             "/cancel" => self.cancel().await,
@@ -512,11 +492,11 @@ impl<'a> Chat<'a> {
                 self.say(args, Attach::Command).await;
             }
             _ if let Some((name, expanded)) = resolve_custom_command(self.agent, line) => {
-                eprintln!("  {} {}", style("command").dim(), ui::safe(&name));
+                ui::aside(&format!("Command {name}"));
                 self.pause_upkeep().await;
                 self.say(&expanded, Attach::Composer).await;
             }
-            _ if let Some(problem) = unknown_command(line) => eprintln!("{problem}"),
+            _ if let Some(problem) = unknown_command(line) => ui::warn(&problem),
             _ => {
                 self.pause_upkeep().await;
                 self.say(prompt, Attach::Composer).await;
@@ -581,6 +561,7 @@ impl<'a> Chat<'a> {
             return false;
         };
         if !request.is_cancelled() {
+            eprintln!();
             let allowed = prompt_subagent_approval(&request, self.plain, &mut Refusal::default());
             let _ = request.respond(allowed);
         }
@@ -596,16 +577,11 @@ impl<'a> Chat<'a> {
         }
         self.pause_upkeep().await;
         let note = format_subagent_completion_prompt(&completed);
-        println!(
-            "\n  {} {}",
-            style("◐").cyan(),
-            style(format!(
-                "{} background subagent{} finished — delivering report…",
-                completed.len(),
-                if completed.len() == 1 { "" } else { "s" }
-            ))
-            .dim()
-        );
+        eprintln!();
+        ui::aside(&match completed.len() {
+            1 => "A subagent finished. Reading its report.".to_owned(),
+            count => format!("{count} subagents finished. Reading their reports."),
+        });
         let ids: Vec<String> = completed
             .iter()
             .map(|item| item.session_id.clone())
@@ -651,16 +627,16 @@ impl<'a> Chat<'a> {
         };
         let queued = !task.finished();
         if queued {
-            println!("\n  Message queued until context compaction finishes.");
+            ui::say("Message queued until context compaction finishes.");
         }
         match wait_for_compaction(&mut self.compaction, self.plain).await {
             Ok(_) if !queued => {}
-            Ok(true) => println!("  Context compacted · sending queued message."),
-            Ok(false) => println!("  Compaction finished · sending queued message."),
+            Ok(true) => ui::say("Context compacted · sending queued message."),
+            Ok(false) => ui::say("Compaction finished · sending queued message."),
             Err(error) => {
                 report(&error);
                 if queued {
-                    eprintln!("  Sending the queued message with the original context.");
+                    ui::say("Sending the queued message with the original context.");
                 }
             }
         }
@@ -685,8 +661,11 @@ impl<'a> Chat<'a> {
             },
         );
         match said {
-            Ok(trust::Granted::Declined) => println!("{}", trust::Granted::Declined.message()),
-            Ok(pinned) => println!("{} It applies at the next start.", pinned.message()),
+            Ok(trust::Granted::Declined) => ui::say(&trust::Granted::Declined.message()),
+            Ok(pinned) => ui::say(&format!(
+                "{} It applies at the next start.",
+                pinned.message()
+            )),
             Err(error) => report(&error),
         }
     }
@@ -699,13 +678,17 @@ impl<'a> Chat<'a> {
         } else {
             self.store.history_messages(&self.agent.session)?
         };
-        let width = ui::markdown_width();
+        let width = ui::width();
         for message in history.iter().filter(|m| m.role != Role::System) {
             let header = match message.role {
-                Role::Assistant => ui::theme::accent("Builder"),
-                Role::User if message.is_from_user() => ui::theme::title("You"),
-                Role::User => ui::theme::muted("note"),
-                _ => ui::theme::muted(&message.role.to_string()),
+                Role::Assistant => {
+                    format!("{} {}", ui::theme::accent("◆"), ui::theme::bold("Builder"))
+                }
+                Role::User if message.is_from_user() => {
+                    format!("{} {}", ui::theme::accent("›"), ui::theme::bold("You"))
+                }
+                Role::User => format!("  {}", ui::theme::muted("Note")),
+                _ => format!("  {}", ui::theme::muted(&message.role.to_string())),
             };
             match (&message.role, message.content.as_deref()) {
                 (Role::Assistant, Some(content)) if !content.trim().is_empty() => {
@@ -713,10 +696,11 @@ impl<'a> Chat<'a> {
                     println!("\n  {header}\n{rendered}");
                 }
                 (_, Some(content)) => {
-                    println!("\n  {header}\n  {}", ui::safe(content));
+                    println!("\n  {header}");
+                    ui::say(content);
                 }
                 (_, None) => {
-                    println!("\n  {header}\n  {}", ui::theme::muted("[tool call]"));
+                    println!("\n  {header}\n    {}", ui::theme::muted("Used a tool"));
                 }
             }
         }
@@ -761,9 +745,9 @@ impl<'a> Chat<'a> {
         self.pause_upkeep().await;
         let cancelled = self.store.interrupt_turn(&self.agent.session, None);
         if let Ok(uncertain) = &cancelled {
-            println!("Pending turn cancelled.");
+            ui::say("Pending turn cancelled.");
             if *uncertain > 0 {
-                eprintln!("{UNCERTAIN_TOOL}");
+                ui::warn(UNCERTAIN_TOOL);
             }
         }
         self.took_back(cancelled.map(|_| ()));
@@ -784,7 +768,7 @@ impl<'a> Chat<'a> {
         match start_compaction(self.agent, &self.state.home, &self.state.config, self.plain) {
             Ok(task) => {
                 self.compaction = Some(task);
-                println!("Compaction started · enter a message to queue it.");
+                ui::say("Compaction started · enter a message to queue it.");
             }
             Err(error) => report(&error),
         }
@@ -813,11 +797,11 @@ impl<'a> Chat<'a> {
             };
             let _ = execute!(io::stdout(), cursor::MoveTo(0, 0), Clear(ClearType::All));
         }
-        println!(
+        ui::say(&format!(
             "Cleared ({archived} messages archived in /history archived). Workspace files unchanged."
-        );
+        ));
         if uncertain > 0 {
-            eprintln!("{UNCERTAIN_TOOL}");
+            ui::warn(UNCERTAIN_TOOL);
         }
     }
 
@@ -857,11 +841,15 @@ fn show_restored(
 ) -> Result<()> {
     if existing.len() > 1 {
         eprintln!(
-            "  {}",
-            ui::theme::muted(&format!("Restored {} messages from disk", existing.len()))
+            "    {}",
+            ui::theme::muted(&format!(
+                "Resumed {} · {} messages",
+                ui::short_id(&agent.session),
+                existing.len()
+            ))
         );
         if let Some(answer) = restored_answer(existing) {
-            let rendered = ui::render_markdown(answer, ui::markdown_width());
+            let rendered = ui::render_markdown(answer, ui::width());
             println!("\n{rendered}\n");
         }
         if let Some(list) = store
@@ -872,7 +860,13 @@ fn show_restored(
         }
     }
     if pending(existing) {
-        eprintln!("  Paused turn restored. Send a follow-up, /retry, /cancel, or /rewind.");
+        eprintln!(
+            "\n{}",
+            ui::note(
+                &ui::theme::warning("!"),
+                "Paused turn restored. Send a follow-up, /retry, /cancel, or /rewind."
+            )
+        );
     }
     Ok(())
 }

@@ -23,13 +23,14 @@ pub mod sessions;
 pub mod subagents;
 pub mod tasks;
 
+pub use crate::terminal::ui::viewport::Status;
 use crate::terminal::ui::{
     image_render::{ImageCapabilities, ImagePreview},
     safe, theme, timeline,
     viewport::PopupRow,
 };
 use buffer::{Buffer, Draft};
-use commands::{MAX_VISIBLE_ROWS, Suggestion, command_suggestions, format_menu};
+use commands::{MAX_VISIBLE_ROWS, Suggestion, command_suggestions, menu_rows};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use file_picker::{FileIndex, FileMatch};
 use fuzzy::fuzzy_score;
@@ -218,7 +219,7 @@ pub trait ComposerPoll {
     fn notices(&mut self) -> Vec<String> {
         Vec::new()
     }
-    fn status_update(&mut self) -> Option<String> {
+    fn status_update(&mut self) -> Option<Status> {
         None
     }
     fn agent_rows(&mut self) -> Option<(u64, Vec<AgentRow>)> {
@@ -247,13 +248,6 @@ pub trait ComposerPoll {
 struct NoopPoll;
 #[cfg(test)]
 impl ComposerPoll for NoopPoll {}
-
-struct StatusOnlyPoll<F>(F);
-impl<F: FnMut() -> Option<String>> ComposerPoll for StatusOnlyPoll<F> {
-    fn status_update(&mut self) -> Option<String> {
-        (self.0)()
-    }
-}
 
 enum Outcome {
     Continue,
@@ -428,27 +422,12 @@ impl Composer {
         Ok(Input::Submit(text))
     }
 
-    pub fn read(&mut self, status: &str) -> io::Result<Input> {
-        self.read_with_status(status, || None)
-    }
-
-    /// Read a draft while allowing the caller to update the status line from
-    /// background work. This is used by long-running context compaction so a
-    /// user can keep composing the next message instead of waiting at a
-    /// blocked prompt.
-    pub fn read_with_status<F>(&mut self, status: &str, status_update: F) -> io::Result<Input>
-    where
-        F: FnMut() -> Option<String>,
-    {
-        self.read_interactive(status, &mut StatusOnlyPoll(status_update))
-    }
-
     /// Read a draft while rendering the live subagent panel below the prompt,
     /// waking immediately on subagent permission prompts or background
     /// completion reports.
     pub fn read_interactive(
         &mut self,
-        status: &str,
+        status: &Status,
         poll: &mut dyn ComposerPoll,
     ) -> io::Result<Input> {
         let mut screen = Screen::enter()?;
@@ -456,7 +435,7 @@ impl Composer {
         if let Err(problem) = self.buffer.insert(&take_typed_ahead(), false) {
             self.note = problem.into();
         }
-        let mut current_status = status.to_owned();
+        let mut current_status = status.clone();
         let mut last_agent_version: Option<u64> = None;
         let mut last_tick = Instant::now();
         if let Some((ver, rows)) = poll.agent_rows() {
@@ -539,26 +518,25 @@ impl Composer {
 
     fn interactive_hint(&mut self, pending_reports: bool) -> String {
         if self.panel.focused {
-            "↑/↓ select agent · enter open transcript · x stop · esc back to prompt".to_owned()
-        } else if pending_reports && !self.buffer.is_empty() {
-            format!("{} · subagent report ready", self.hint())
-        } else if self.panel.is_visible() {
-            format!("{} · ↓ agents · /tasks", self.hint())
-        } else {
-            self.hint()
+            return "↑↓ choose · enter open · x stop · esc back".to_owned();
         }
+        let hint = self.hint();
+        if hint.is_empty() && pending_reports && !self.buffer.is_empty() {
+            return "A subagent report is waiting for the prompt to clear".to_owned();
+        }
+        hint
     }
 
     fn draw_frame(
         &mut self,
         screen: &mut Screen,
-        status: &str,
+        status: &Status,
         pending_reports: bool,
     ) -> io::Result<()> {
         if self.buffer.images() == 0 {
             self.image_previews.clear();
         }
-        let panel_width = screen.width.saturating_sub(4) as usize;
+        let panel_width = crate::terminal::ui::measure(screen.width.into());
         crate::terminal::ui::subagent_dock::sync_slot_summary(&self.slot_summary);
         crate::terminal::ui::subagent_dock::sync_panel_rows(&self.panel.rows);
         let selected_id = if self.panel.focused {
@@ -576,20 +554,14 @@ impl Composer {
                 console::colors_enabled(),
                 selected_id,
             );
-        let mut panel_lines = if self.panel.focused && self.panel.selected == 0 {
-            self.panel.render_lines(panel_width, 6)
-        } else {
-            Vec::new()
-        };
-        panel_lines.extend(timeline::session_timeline_card_lines(
+        let panel_lines = timeline::session_timeline_lines(
             panel_width,
             theme::current(),
             console::colors_enabled(),
-        ));
+        );
         let hint = self.interactive_hint(pending_reports);
         let popup_rows = self.popup_rows();
         let queued = peek_queued_prompts();
-        let (status_label, context_percent) = parse_status_dock(status).unzip();
         screen.draw(&FrameInput {
             buffer: &self.buffer,
             status,
@@ -600,9 +572,6 @@ impl Composer {
             panel_focused: self.panel.focused,
             queued_prompts: &queued,
             image_previews: &self.image_previews,
-            palette_open: self.palette.is_some(),
-            status_label: status_label.as_deref().unwrap_or(""),
-            context_percent,
         })
     }
 
@@ -643,7 +612,7 @@ impl Composer {
         &mut self,
         screen: &mut Screen,
         poll: &mut dyn ComposerPoll,
-        current_status: &mut String,
+        current_status: &mut Status,
         last_agent_version: &mut Option<u64>,
         last_tick: &mut Instant,
     ) -> io::Result<bool> {
@@ -708,7 +677,7 @@ impl Composer {
     fn read_clipboard_into_draft(
         &mut self,
         screen: &mut Screen,
-        status: &str,
+        status: &Status,
         poll: &mut dyn ComposerPoll,
     ) -> io::Result<()> {
         self.note = "Reading clipboard directly…".into();
@@ -751,7 +720,7 @@ impl Composer {
     fn open_external_editor(
         &mut self,
         mut screen: Screen,
-        status: &str,
+        status: &Status,
         poll: &mut dyn ComposerPoll,
     ) -> io::Result<Screen> {
         let original = self.buffer.content();
@@ -851,7 +820,6 @@ impl Composer {
                 }
             ));
         }
-        let label = meta.join(" · ");
         let visible = self
             .buffer
             .draft
@@ -859,27 +827,15 @@ impl Composer {
             .iter()
             .map(|atom| atom.display())
             .collect::<String>();
+        const SHOWN: usize = 6;
         let preview = layout::wrap(&visible, preview_width);
-        println!(
-            "\n  {} {}",
-            theme::accent("›"),
-            theme::title(&if label.is_empty() {
-                "You".into()
-            } else {
-                format!("You · {label}")
-            })
-        );
-        for line in preview.iter().take(6) {
-            println!("    {}", safe(line));
+        let shown = &preview[..preview.len().min(SHOWN)];
+        println!("\n{}", crate::terminal::ui::sent(&shown.join("\n")));
+        if preview.len() > SHOWN {
+            meta.insert(0, format!("{} more lines", preview.len() - SHOWN));
         }
-        if preview.len() > 6 {
-            println!(
-                "    {}",
-                theme::muted(&format!(
-                    "… {} more lines · full prompt saved",
-                    preview.len() - 6
-                ))
-            );
+        if !meta.is_empty() {
+            println!("    {}", theme::muted(&meta.join(" · ")));
         }
         for warning in &expanded.warnings {
             eprintln!("    {}", theme::warning(&safe(warning)));
@@ -971,15 +927,7 @@ impl Composer {
         match self.active_popup() {
             ActivePopup::None => Vec::new(),
             ActivePopup::Commands(options) => {
-                format_menu(&options, self.completion, MAX_VISIBLE_ROWS)
-                    .into_iter()
-                    .map(|text| PopupRow {
-                        selected: text.starts_with('›'),
-                        text,
-                        anchor_hint: None,
-                        match_indices: Vec::new(),
-                    })
-                    .collect()
+                menu_rows(&options, self.completion, MAX_VISIBLE_ROWS)
             }
             ActivePopup::Files { matches, .. } => {
                 let visible = MAX_VISIBLE_ROWS.min(matches.len());
@@ -993,18 +941,12 @@ impl Composer {
                     .enumerate()
                     .map(|(offset, m)| {
                         let is_selected = start + offset == selected;
-                        let prefix = if is_selected { "› @" } else { "  @" };
-                        let text = format!("{prefix}{}", m.path);
-                        let match_indices = m
-                            .match_indices
-                            .iter()
-                            .map(|&idx| idx + prefix.chars().count())
-                            .collect();
                         PopupRow {
-                            text,
+                            label: format!("@{}", m.path),
                             selected: is_selected,
                             anchor_hint: m.line_anchor.as_ref().map(|a| format!("#{a}")),
-                            match_indices,
+                            match_indices: m.match_indices.iter().map(|at| at + 1).collect(),
+                            ..PopupRow::default()
                         }
                     })
                     .collect()
@@ -1015,10 +957,8 @@ impl Composer {
                 };
                 if matches.is_empty() {
                     return vec![PopupRow {
-                        text: format!("  (no history matches for {:?})", safe(&search.query)),
-                        selected: false,
-                        anchor_hint: None,
-                        match_indices: Vec::new(),
+                        detail: format!("Nothing in the history matches {:?}", search.query),
+                        ..PopupRow::default()
                     }];
                 }
                 let selected = search.match_offset % matches.len();
@@ -1033,15 +973,7 @@ impl Composer {
                         }
                     })
                     .collect();
-                format_menu(&items, selected, MAX_VISIBLE_ROWS)
-                    .into_iter()
-                    .map(|text| PopupRow {
-                        selected: text.starts_with('›'),
-                        text,
-                        anchor_hint: None,
-                        match_indices: Vec::new(),
-                    })
-                    .collect()
+                menu_rows(&items, selected, MAX_VISIBLE_ROWS)
             }
         }
     }
@@ -1050,9 +982,10 @@ impl Composer {
     fn menu(&mut self) -> Vec<String> {
         self.popup_rows()
             .into_iter()
-            .map(|row| match row.anchor_hint {
-                Some(anchor) => format!("{}  {anchor}", row.text),
-                None => row.text,
+            .map(|row| {
+                let mark = if row.selected { "›" } else { " " };
+                let anchor = row.anchor_hint.unwrap_or_default();
+                format!("{mark} {}{}  {anchor}", row.label, row.detail)
             })
             .collect()
     }
@@ -1070,7 +1003,7 @@ impl Composer {
                 )
             };
             return format!(
-                "search \"{}\" ({status})  ·  ctrl+r older  ·  enter accept  ·  esc cancel",
+                "Search \"{}\" {status} · ctrl+r older · enter accept · esc cancel",
                 safe(&search.query)
             );
         }
@@ -1087,36 +1020,24 @@ impl Composer {
                     "choose"
                 };
                 format!(
-                    "{}  ·  ↑↓ {}/{}  ·  enter {action}  ·  tab complete  ·  esc close",
-                    suggestions[selected].label,
+                    "↑↓ {}/{} · enter {action} · tab complete · esc close",
                     selected + 1,
                     suggestions.len()
                 )
             }
-            ActivePopup::Files { matches, .. } => {
-                let selected = self.completion % matches.len();
-                format!(
-                    "@{}  ·  ↑↓ {}/{}  ·  enter/tab attach  ·  esc close",
-                    matches[selected].display_token(),
-                    selected + 1,
-                    matches.len()
-                )
-            }
+            ActivePopup::Files { matches, .. } => format!(
+                "↑↓ {}/{} · enter attach · esc close",
+                self.completion % matches.len() + 1,
+                matches.len()
+            ),
             ActivePopup::ReverseSearch(_) => String::new(),
-            ActivePopup::None => {
-                if let Some(index) = self.history_index {
-                    return format!(
-                        "History {}/{}  ·  ↓ newer / restore draft  ·  enter send",
-                        index + 1,
-                        self.history.len()
-                    );
-                }
-                if self.buffer.is_empty() {
-                    "/ commands  ·  @ files  ·  ↑ history  ·  ctrl+r search".into()
-                } else {
-                    "enter send  ·  shift+enter newline  ·  ctrl+g editor".into()
-                }
-            }
+            ActivePopup::None => self.history_index.map_or_else(String::new, |index| {
+                format!(
+                    "History {}/{} · ↓ newer · enter send",
+                    index + 1,
+                    self.history.len()
+                )
+            }),
         }
     }
 
@@ -1431,18 +1352,18 @@ impl Composer {
                 }
             }
             'o' => {
-                self.note = if timeline::toggle_session_collapsed() {
-                    "Tool list collapsed (ctrl+o to expand)".into()
-                } else {
-                    "Tool list expanded (ctrl+o to collapse)".into()
+                self.note = match timeline::toggle_session_list() {
+                    None => "Tools hidden · ctrl+o shows them".into(),
+                    Some(0) => "No tools ran yet · ctrl+o hides the list".into(),
+                    Some(_) => "ctrl+o hides the tools".into(),
                 };
             }
             't' => {
                 let collapsed = crate::terminal::ui::subagent_dock::toggle_session_collapsed();
                 self.note = if collapsed {
-                    "Subagents collapsed (ctrl+t to expand)".into()
+                    "Subagents folded · ctrl+t opens them".into()
                 } else {
-                    "Subagents expanded (ctrl+t to collapse)".into()
+                    "Subagents open · ctrl+t folds them".into()
                 };
             }
             'r' => self.start_reverse_search(),
@@ -1530,19 +1451,6 @@ impl Composer {
             self.note = error.into();
         }
     }
-}
-
-/// What the footer shows of a saved session's status: the profile and approval
-/// mode, and how full the context is. `None` for any other status, which is
-/// shown as it is.
-fn parse_status_dock(status: &str) -> Option<(String, u8)> {
-    let (plan, rest) = match status.strip_prefix("PLAN ON · ") {
-        Some(rest) => ("PLAN ON · ", rest),
-        None => ("", status),
-    };
-    let (label, context) = rest.strip_prefix("Saved · ")?.rsplit_once(" · ")?;
-    let percent = context.strip_suffix("% context")?.parse().ok()?;
-    Some((format!("{plan}{label}"), percent))
 }
 
 fn draft_text(draft: &Draft) -> String {
@@ -2005,7 +1913,7 @@ mod tests {
         editor.insert("stat");
         let rows = editor.popup_rows();
         assert!(rows.len() < all, "typing narrows the list");
-        assert!(rows[0].text.contains("/status"), "{rows:?}");
+        assert!(rows[0].label.contains("/status"), "{rows:?}");
         editor.handle(key(KeyCode::Enter, KeyModifiers::NONE), 80);
         assert_eq!(editor.buffer.content().trim(), "/status");
         editor.handle(key(KeyCode::Esc, KeyModifiers::NONE), 80);
@@ -2043,11 +1951,6 @@ mod tests {
             file_picker::expand_attached_files(ws.path(), &editor.buffer.attached_files());
         assert!(expanded.appendix.contains("line1\nline2"));
         assert!(!expanded.appendix.contains("line3"));
-
-        assert_eq!(
-            parse_status_dock("Saved · local · approve changes · 34% context"),
-            Some(("local · approve changes".into(), 34))
-        );
     }
 
     #[test]

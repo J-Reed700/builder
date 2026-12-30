@@ -92,6 +92,8 @@ pub enum AgentEvent {
         detail: String,
         note: Option<String>,
         failed: bool,
+        /// The change the call made to a file, as it was asked for.
+        change: Option<Box<builder_tools::FileChange>>,
     },
     /// The server is loading `model` before the next request, which can take
     /// minutes. [`Self::PhaseRouted`] follows once it is in use.

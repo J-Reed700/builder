@@ -1,27 +1,26 @@
 # Interface captures
 
-These screenshots show Builder's terminal and browser interfaces at several
-window sizes. They are reference captures rather than generated product assets;
-the terminal keeps the user's font, background, scrollback, and color settings.
+Real windows of Builder's terminal, browser and desktop interfaces, taken with a
+scripted model. The terminal uses your own font, background and colors.
 
 ## Terminal
 
-![Ready prompt](01-ready.png)
+![A turn](screenshots/terminal.png)
 
-![Command menu](02-commands.png)
+![Approving an edit](screenshots/terminal-approval.png)
 
-![Multiline input](04-multiline.png)
+![Command menu](screenshots/terminal-commands.png)
 
-![Settings](05-settings.png)
+![Subagents](screenshots/terminal-subagents.png)
 
-![Response](06-response.png)
+![Light background](screenshots/terminal-light.png)
 
-![Narrow terminal](07-narrow.png)
+![Narrow window](screenshots/terminal-narrow.png)
 
-## Refined layouts
+## Browser
 
-![Terminal](refinement/terminal.png)
+![Browser](screenshots/browser.png)
 
-![Browser](refinement/browser.png)
+## Desktop app
 
-![Mobile browser](refinement/mobile.png)
+![Desktop app](screenshots/desktop.png)

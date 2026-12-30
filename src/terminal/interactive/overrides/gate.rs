@@ -3,7 +3,6 @@
 use anyhow::Result;
 use builder::terminal::ui;
 use builder_provider::{Endpoint, GateStatus, GateSwitchError, Provider};
-use console::style;
 use std::future::Future;
 use std::time::Instant;
 
@@ -25,10 +24,10 @@ pub(crate) async fn await_gate_swap_with_label<T>(
     cancel_label: &str,
     swap: impl Future<Output = T>,
 ) -> Result<Option<T>> {
-    eprintln!(
-        "  Switching llama-gate to {} (~1–2 min; Ctrl+C to {cancel_label})…",
+    ui::say(&format!(
+        "Switching llama-gate to {} (~1–2 min; Ctrl+C to {cancel_label})…",
         ui::safe(model)
-    );
+    ));
     tokio::select! {
         result = swap => Ok(Some(result)),
         signal = tokio::signal::ctrl_c() => {
@@ -52,15 +51,15 @@ pub(crate) async fn prewarm_gate_if_needed(
     let started = Instant::now();
     match await_gate_swap(chosen, endpoint.switch_model(chosen)).await? {
         Some(Ok(true)) => {
-            println!(
-                "  Switched llama-gate to '{}' in {:.1}s.",
+            ui::say(&format!(
+                "Switched llama-gate to '{}' in {:.1}s.",
                 ui::safe(chosen),
                 started.elapsed().as_secs_f64()
-            );
+            ));
             Ok(())
         }
         Some(Ok(false)) => {
-            println!("  Model '{}' is already loaded.", ui::safe(chosen));
+            ui::say(&format!("Model '{}' is already loaded.", ui::safe(chosen)));
             Ok(())
         }
         Some(Err(err)) => {
@@ -70,19 +69,17 @@ pub(crate) async fn prewarm_gate_if_needed(
             ) {
                 Err(err)
             } else {
-                eprintln!(
-                    "  {} llama-gate switch failed: {} (continuing with session selection)",
-                    style("!").yellow(),
-                    ui::safe(&format!("{err:#}"))
-                );
+                ui::warn(&format!(
+                    "llama-gate switch failed: {err:#} (continuing with session selection)"
+                ));
                 Ok(())
             }
         }
         None => {
-            println!(
-                "  Skipped pre-warm; {} will load on next request.",
+            ui::say(&format!(
+                "Skipped pre-warm; {} will load on next request.",
                 ui::safe(chosen)
-            );
+            ));
             Ok(())
         }
     }

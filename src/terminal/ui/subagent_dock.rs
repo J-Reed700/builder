@@ -5,7 +5,7 @@ use super::stream::cells;
 use super::theme::Theme;
 use super::{compact_count, safe};
 use crate::terminal::input::layout::ellipsize;
-use crate::terminal::input::subagents::{AgentRow, AgentRowStatus, SlotSummaryRow, format_context};
+use crate::terminal::input::subagents::{AgentRow, AgentRowStatus, SlotSummaryRow};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -63,7 +63,7 @@ impl MonitorState {
     pub fn label(self) -> &'static str {
         match self {
             Self::Running => "working",
-            Self::WaitingForSlot => "waiting for slot",
+            Self::WaitingForSlot => "waiting for a slot",
             Self::WaitingApproval => "needs approval",
             Self::Done => "done",
             Self::Failed => "failed",
@@ -274,14 +274,7 @@ impl SubagentMonitor {
             .or_else(|| self.unclaimed(&clean_desc))
             .or_else(|| self.entries.iter().position(MonitorEntry::is_unclaimed));
 
-        let step = format_progress_step(
-            &clean_act,
-            actions,
-            round,
-            reporting,
-            context_used,
-            context_window,
-        );
+        let step = format_progress_step(&clean_act, actions, reporting);
 
         let now = Instant::now();
         if let Some(i) = idx {
@@ -500,14 +493,7 @@ impl SubagentMonitor {
             let title = clean_title(MonitorKind::Subagent, &row.description);
             let clean_model = clean_inline(&row.model);
             let clean_act = clean_inline(&row.activity);
-            let step = format_progress_step(
-                &clean_act,
-                row.actions,
-                0,
-                false,
-                row.context_used,
-                row.context_window,
-            );
+            let step = format_progress_step(&clean_act, row.actions, false);
             // Two subagents can share a description, so only the id says which
             // row is whose. A finished one that has no row left stays away.
             let known = self.entries.iter().position(|e| e.id == row.id);
@@ -648,10 +634,11 @@ impl SubagentMonitor {
 
     /// The panel as it is drawn while a turn runs.
     pub fn render_lines(&self, width: usize, active_theme: Theme, styled: bool) -> Vec<String> {
-        self.render(width, active_theme, styled, None, "[^T toggle]")
+        let keys = if self.collapsed { "ctrl+t opens" } else { "" };
+        self.render(width, active_theme, styled, None, keys)
     }
 
-    /// The panel above the composer, where `↓` selects a row.
+    /// The panel above the prompt, where `↓` selects a row.
     pub fn render_lines_at_prompt(
         &self,
         width: usize,
@@ -659,110 +646,114 @@ impl SubagentMonitor {
         styled: bool,
         selected_id: Option<&str>,
     ) -> Vec<String> {
-        let hint = if self.entries.iter().any(|entry| entry.state.is_active()) {
-            "[^T toggle · ↓ inspect · x stop]"
+        let keys = if self.collapsed {
+            "ctrl+t opens"
+        } else if selected_id.is_none() && self.entries.iter().any(|e| e.state.is_active()) {
+            "↓ select · ctrl+t folds"
         } else {
-            "[^T toggle]"
+            ""
         };
-        self.render(width, active_theme, styled, selected_id, hint)
+        self.render(width, active_theme, styled, selected_id, keys)
     }
 
+    /// A title that sums the subagents up, then a row each unless folded.
     fn render(
         &self,
         width: usize,
         active_theme: Theme,
         styled: bool,
         selected_id: Option<&str>,
-        hint: &str,
+        keys: &str,
     ) -> Vec<String> {
         if self.entries.is_empty() || width < 16 {
             return Vec::new();
         }
-        let working = self
-            .entries
-            .iter()
-            .filter(|e| e.state == MonitorState::Running)
-            .count();
-        let waiting = self
-            .entries
-            .iter()
-            .filter(|e| e.state == MonitorState::WaitingForSlot)
-            .count();
-        let approval = self
-            .entries
-            .iter()
-            .filter(|e| e.state == MonitorState::WaitingApproval)
-            .count();
-        let active = working + waiting + approval;
-        let done = self.entries.len().saturating_sub(active);
-        let total_tokens: u64 = self.entries.iter().map(|e| e.total_tokens).sum();
-        let summary = format_header_summary(
-            &self.slot_summary,
-            &self.entries,
-            working,
-            waiting,
-            done,
-            total_tokens,
+        const TITLE: &str = "Subagents";
+        let room = width.saturating_sub(4 + TITLE.len() + 2);
+        let summary = ellipsize(&self.summary(), room);
+        let gap = room.saturating_sub(cells(&summary) + cells(keys));
+        let mut title = format!(
+            "    {}  {}",
+            active_theme.title_styled(TITLE, styled),
+            active_theme.muted_styled(&summary, styled)
         );
-        let title = format!("Subagents · {summary}");
-
-        if self.collapsed {
-            let icon = if working > 0 {
-                active_theme.accent_styled(
-                    SPINNER_FRAMES[self.spinner_frame % SPINNER_FRAMES.len()],
-                    styled,
-                )
-            } else if waiting > 0 || approval > 0 {
-                active_theme.warning_styled("⏳", styled)
-            } else if self.entries.iter().any(|e| e.state == MonitorState::Failed) {
-                active_theme.danger_styled("✕", styled)
-            } else {
-                active_theme.success_styled("✓", styled)
-            };
-            let hint = "[^T expand]";
-            let body = ellipsize(&title, width.saturating_sub(hint.len() + 6).max(8));
-            return vec![format!(
-                "  {icon} {}  {}",
-                active_theme.bold_styled(&body, styled),
-                active_theme.muted_styled(hint, styled)
-            )];
+        if !keys.is_empty() && gap >= 2 {
+            title.push_str(&" ".repeat(gap));
+            title.push_str(&active_theme.border_styled(keys, styled));
         }
-
-        let box_width = width.saturating_sub(4).max(20);
-        let inner = box_width.saturating_sub(2);
-        let mut out = Vec::new();
-        out.push(top_tray_border(&title, hint, inner, active_theme, styled));
+        let mut out = vec![title];
+        if self.collapsed {
+            return out;
+        }
 
         let shown = select_visible_entries(&self.entries, MAX_VISIBLE_ROWS, selected_id);
-        let hidden = self.entries.len().saturating_sub(shown.len());
-        for entry in shown {
-            let is_selected = selected_id.is_some_and(|id| id == entry.id);
-            out.push(render_entry_row(
+        let name_width = shown
+            .iter()
+            .map(|entry| cells(&entry_name(entry)))
+            .max()
+            .unwrap_or(0)
+            .min(width / 3);
+        let hidden = self.entries.len() - shown.len();
+        out.extend(shown.into_iter().map(|entry| {
+            let row = EntryRow {
                 entry,
-                self.spinner_frame,
-                inner,
-                active_theme,
-                styled,
-                is_selected,
-            ));
-        }
+                spinner_frame: self.spinner_frame,
+                name_width,
+                selected: selected_id == Some(entry.id.as_str()),
+            };
+            row.render(width, active_theme, styled)
+        }));
         if hidden > 0 {
-            let more = format!("… +{hidden} more");
-            let clipped = ellipsize(&more, inner.saturating_sub(2));
-            let pad = inner.saturating_sub(cells(&clipped) + 2);
-            out.push(format!(
-                "  {} {}{} {}",
-                active_theme.border_styled("│", styled),
-                active_theme.muted_styled(&clipped, styled),
-                " ".repeat(pad),
-                active_theme.border_styled("│", styled)
-            ));
+            let more = format!("    … {hidden} more");
+            out.push(active_theme.muted_styled(&more, styled));
         }
-        out.push(format!(
-            "  {}",
-            active_theme.border_styled(&format!("╰{}╯", "─".repeat(inner)), styled)
-        ));
         out
+    }
+
+    fn summary(&self) -> String {
+        let count = |state| self.entries.iter().filter(|e| e.state == state).count();
+        let starting = self
+            .entries
+            .iter()
+            .filter(|e| e.state == MonitorState::Running && e.is_unclaimed())
+            .count();
+        let working = count(MonitorState::Running) - starting;
+        let approval = count(MonitorState::WaitingApproval);
+        let queued: usize = self.slot_summary.iter().map(|s| s.queued).sum();
+        let waiting = count(MonitorState::WaitingForSlot).max(queued);
+        let failed = count(MonitorState::Failed);
+        let done = count(MonitorState::Done);
+        let mut parts: Vec<String> = [
+            (approval, "to approve"),
+            (working, "working"),
+            (starting, "starting"),
+            (waiting, "waiting"),
+            (failed, "failed"),
+            (done, "done"),
+        ]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, state)| format!("{count} {state}"))
+        .collect();
+        let slots = if self.slot_summary.is_empty() {
+            self.entries
+                .iter()
+                .find_map(|entry| entry.slot_in_use.zip(entry.slot_limit))
+        } else {
+            let in_use = self.slot_summary.iter().map(|s| s.in_use).sum();
+            Some((in_use, self.slot_summary.iter().map(|s| s.limit).sum()))
+        };
+        // Which slots are taken matters only to those waiting for one.
+        if waiting > 0
+            && let Some((in_use, limit)) = slots.filter(|(_, limit)| *limit > 0)
+        {
+            parts.push(format!("{in_use} of {limit} slots busy"));
+        }
+        let tokens: u64 = self.entries.iter().map(|entry| entry.total_tokens).sum();
+        if tokens > 0 {
+            parts.push(format!("{} tokens", compact_count(tokens)));
+        }
+        parts.join(" · ")
     }
 }
 
@@ -802,190 +793,77 @@ fn select_visible_entries<'a>(
     selected
 }
 
-fn top_tray_border(
-    title: &str,
-    hint: &str,
-    inner: usize,
-    active_theme: Theme,
-    styled: bool,
-) -> String {
-    let clean_title = clean_inline(title);
-    let clean_hint = clean_inline(hint);
-    let title_cells = cells(&clean_title);
-    let hint_cells = cells(&clean_hint);
-    if inner > title_cells + hint_cells + 6 {
-        let fill = inner.saturating_sub(title_cells + hint_cells + 6);
-        format!(
-            "  {}{} {} {} {}",
-            active_theme.border_styled("╭─ ", styled),
-            active_theme.accent_styled(&clean_title, styled),
-            active_theme.border_styled(&"─".repeat(fill), styled),
-            active_theme.muted_styled(&clean_hint, styled),
-            active_theme.border_styled("─╮", styled),
-        )
-    } else {
-        let clipped = ellipsize(&clean_title, inner.saturating_sub(3).max(4));
-        let fill = inner.saturating_sub(cells(&clipped) + 3);
-        format!(
-            "  {}{} {}{}",
-            active_theme.border_styled("╭─ ", styled),
-            active_theme.accent_styled(&clipped, styled),
-            active_theme.border_styled(&"─".repeat(fill), styled),
-            active_theme.border_styled("╮", styled)
-        )
+/// What a row is about; a research run says it is one.
+fn entry_name(entry: &MonitorEntry) -> String {
+    let title = clean_inline(&entry.title);
+    match entry.kind {
+        MonitorKind::Subagent => title,
+        MonitorKind::Research => format!("Research {title}"),
     }
 }
 
-fn render_entry_row(
-    entry: &MonitorEntry,
+struct EntryRow<'a> {
+    entry: &'a MonitorEntry,
     spinner_frame: usize,
-    inner: usize,
-    active_theme: Theme,
-    styled: bool,
+    name_width: usize,
     selected: bool,
-) -> String {
-    let border = active_theme.border_styled("│", styled);
-    let glyph = match entry.state {
-        MonitorState::Running => {
-            active_theme.accent_styled(SPINNER_FRAMES[spinner_frame % SPINNER_FRAMES.len()], styled)
-        }
-        MonitorState::WaitingForSlot => active_theme.warning_styled("⏳", styled),
-        MonitorState::WaitingApproval => active_theme.warning_styled("⏸", styled),
-        MonitorState::Done => active_theme.success_styled("✓", styled),
-        MonitorState::Failed => active_theme.danger_styled("✕", styled),
-        MonitorState::Cancelled => active_theme.muted_styled("■", styled),
-    };
-    let kind_label = entry.kind.label();
-    let kind_painted = match entry.kind {
-        MonitorKind::Subagent => {
-            active_theme.paint_fg(active_theme.palette.heading_h3, kind_label, styled)
-        }
-        MonitorKind::Research => {
-            active_theme.paint_fg(active_theme.palette.link, kind_label, styled)
-        }
-    };
-    let timing_text = if entry.state == MonitorState::WaitingForSlot {
-        if entry.wait_elapsed_ms > 0 {
-            format!("wait {}", format_elapsed_ms(entry.wait_elapsed_ms))
-        } else {
-            "queued".to_owned()
-        }
-    } else {
-        format_elapsed_ms(entry.elapsed_ms)
-    };
-    let timing_cells = cells(&timing_text);
-
-    let focus_mark = if selected { "›" } else { " " };
-    let row_inner = inner.saturating_sub(1);
-    let left_fixed =
-        1 + cells(match entry.state {
-            MonitorState::Running => SPINNER_FRAMES[spinner_frame % SPINNER_FRAMES.len()],
-            MonitorState::WaitingForSlot => "⏳",
-            MonitorState::WaitingApproval => "⏸",
-            MonitorState::Done => "✓",
-            MonitorState::Failed => "✕",
-            MonitorState::Cancelled => "■",
-        }) + 1
-            + cells(kind_label)
-            + 2;
-    let right_space = if timing_cells > 0 {
-        timing_cells + 2
-    } else {
-        0
-    };
-    let body_budget = row_inner.saturating_sub(left_fixed + right_space).max(6);
-
-    let title_plain = clean_inline(&entry.title);
-    let mut meta: Vec<String> = Vec::new();
-    meta.push(entry.state.label().to_owned());
-    let model_plain = clean_inline(&entry.model);
-    if !model_plain.is_empty() {
-        meta.push(model_plain);
-    }
-    if entry.total_tokens > 0 {
-        meta.push(format!("{} tok", compact_count(entry.total_tokens)));
-    }
-    let act_plain = clean_inline(&entry.activity);
-    if !act_plain.is_empty() {
-        meta.push(act_plain);
-    }
-    let combined = format!("{title_plain} · {}", meta.join(" · "));
-    let clipped = ellipsize(&combined, body_budget);
-    let clipped_cells = cells(&clipped);
-    let body_painted = if let Some((t, a)) = clipped.split_once(" · ") {
-        format!(
-            "{} {}",
-            active_theme.title_styled(t, styled),
-            active_theme.muted_styled(&format!("· {a}"), styled)
-        )
-    } else {
-        active_theme.title_styled(&clipped, styled)
-    };
-
-    let used_cells = left_fixed + clipped_cells + timing_cells;
-    let gap = row_inner.saturating_sub(used_cells);
-    let timing = if entry.state == MonitorState::WaitingForSlot {
-        active_theme.warning_styled(&timing_text, styled)
-    } else {
-        active_theme.muted_styled(&timing_text, styled)
-    };
-    let lead = if selected {
-        active_theme.accent_styled(focus_mark, styled)
-    } else {
-        " ".to_owned()
-    };
-    format!(
-        "  {border}{lead}{glyph} {kind_painted}  {body_painted}{}{timing} {border}",
-        " ".repeat(gap)
-    )
 }
 
-fn format_header_summary(
-    slots: &[SlotSummaryRow],
-    entries: &[MonitorEntry],
-    working: usize,
-    waiting: usize,
-    done: usize,
-    total_tokens: u64,
-) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    let total_in_use: usize = slots.iter().map(|s| s.in_use).sum();
-    let total_limit: usize = slots.iter().map(|s| s.limit).sum();
-    let total_queued: usize = slots.iter().map(|s| s.queued).sum();
+impl EntryRow<'_> {
+    fn render(&self, width: usize, theme: Theme, styled: bool) -> String {
+        let entry = self.entry;
+        let mark = match entry.state {
+            _ if self.selected => theme.accent_styled("›", styled),
+            MonitorState::Running => {
+                let frame = SPINNER_FRAMES[self.spinner_frame % SPINNER_FRAMES.len()];
+                theme.accent_styled(frame, styled)
+            }
+            MonitorState::WaitingForSlot => theme.muted_styled("○", styled),
+            MonitorState::WaitingApproval => theme.warning_styled("?", styled),
+            MonitorState::Done => theme.muted_styled("✓", styled),
+            MonitorState::Failed => theme.warning_styled("!", styled),
+            MonitorState::Cancelled => theme.muted_styled("–", styled),
+        };
+        let time = format_elapsed_ms(if entry.state == MonitorState::WaitingForSlot {
+            entry.wait_elapsed_ms
+        } else {
+            entry.elapsed_ms
+        });
+        let name = ellipsize(&entry_name(entry), self.name_width);
+        let pad = " ".repeat(self.name_width - cells(&name) + 2);
+        let room = width.saturating_sub(4 + self.name_width + 2 + cells(&time) + 2);
 
-    if total_limit > 0 {
-        parts.push(format!("{total_in_use}/{total_limit} slots busy"));
-        let w = waiting.max(total_queued);
-        if w > 0 {
-            parts.push(format!("{w} waiting"));
-        }
-    } else if let Some((in_use, limit)) = entries
-        .iter()
-        .find_map(|e| e.slot_in_use.zip(e.slot_limit))
-        .filter(|&(_, l)| l > 0)
-    {
-        parts.push(format!("{in_use}/{limit} slots busy"));
-        if waiting > 0 {
-            parts.push(format!("{waiting} waiting"));
-        }
-    } else {
-        if working > 0 {
-            parts.push(format!("{working} working"));
-        }
-        if waiting > 0 {
-            parts.push(format!("{waiting} waiting"));
-        }
+        // The spinner already says that it works, and its activity on what.
+        let state = match entry.state {
+            MonitorState::Running if !entry.activity.is_empty() => "",
+            state => state.label(),
+        };
+        let activity = match entry.state {
+            MonitorState::WaitingForSlot => String::new(),
+            _ => shown_activity(&clean_inline(&entry.activity), state),
+        };
+        let tokens = match entry.total_tokens {
+            0 => String::new(),
+            tokens => format!("{} tokens", compact_count(tokens)),
+        };
+        let detail = [state, &activity, &tokens, &clean_inline(&entry.model)]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let detail = ellipsize(&detail, room);
+        let gap = " ".repeat(room + 2 - cells(&detail));
+        let name = if self.selected {
+            theme.accent_styled(&name, styled)
+        } else {
+            name
+        };
+        format!(
+            "  {mark} {name}{pad}{}{gap}{}",
+            theme.muted_styled(&detail, styled),
+            theme.muted_styled(&time, styled)
+        )
     }
-    if done > 0 && (working + waiting == 0 || total_limit == 0) {
-        parts.push(format!("{done} done"));
-    }
-    if parts.is_empty() {
-        parts.push(format!("{} total", entries.len()));
-    }
-    if total_tokens > 0 {
-        parts.push(format!("{} tok", compact_count(total_tokens)));
-    }
-    parts.join(" · ")
 }
 
 fn clean_inline(raw: &str) -> String {
@@ -1001,33 +879,37 @@ fn clean_title(kind: MonitorKind, raw: &str) -> String {
     }
 }
 
-fn format_progress_step(
-    activity: &str,
-    actions: usize,
-    round: usize,
-    reporting: bool,
-    context_used: usize,
-    context_window: Option<usize>,
-) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if round > 0 {
-        if reporting {
-            parts.push("reporting".to_owned());
-        } else {
-            parts.push(format!("round {round}"));
-        }
-    }
-    if actions > 0 {
-        parts.push(format!(
-            "{actions} action{}",
-            if actions == 1 { "" } else { "s" }
-        ));
-    }
-    if let Some(ctx) = format_context(context_used, context_window) {
-        parts.push(format!("{ctx} ctx"));
+/// An activity without what its row's `state` already says, and with a report's
+/// count of calls worded like a running subagent's.
+fn shown_activity(activity: &str, state: &str) -> String {
+    let parts: Vec<String> = activity
+        .split(" · ")
+        .filter(|part| *part != state && *part != "completed")
+        .filter_map(|part| match part.strip_suffix(" tool calls") {
+            Some("0") => None,
+            Some(count) => Some(count_actions(count.parse().ok()?)),
+            None => Some(part.to_owned()),
+        })
+        .collect();
+    parts.join(" · ")
+}
+
+fn count_actions(actions: usize) -> String {
+    let plural = if actions == 1 { "" } else { "s" };
+    format!("{actions} action{plural}")
+}
+
+/// What a subagent is doing, and how much it has done.
+fn format_progress_step(activity: &str, actions: usize, reporting: bool) -> String {
+    let mut parts = Vec::new();
+    if reporting {
+        parts.push("reporting".to_owned());
     }
     if !activity.is_empty() {
         parts.push(activity.to_owned());
+    }
+    if actions > 0 {
+        parts.push(count_actions(actions));
     }
     parts.join(" · ")
 }
@@ -1168,22 +1050,20 @@ mod tests {
         assert_eq!(mon.entries()[1].state, MonitorState::Running);
         assert_eq!(mon.entries()[1].model, "sonnet-4");
         assert_eq!(mon.entries()[1].total_tokens, 4_500);
-        assert!(mon.entries()[1].activity.contains("round 2"));
-        assert!(mon.entries()[1].activity.contains("reading auth.rs"));
+        assert_eq!(mon.entries()[1].activity, "reading auth.rs · 3 actions");
 
         let dark = Theme::dark_truecolor();
-        let expanded = mon.render_lines(110, dark, false);
-        assert!(expanded.len() >= 4, "{expanded:?}");
-        assert!(
-            expanded[0].contains("Subagents · 2 working · 4.5k tok"),
-            "{expanded:?}"
+        assert_eq!(
+            mon.render_lines(110, dark, false)
+                .iter()
+                .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+                .collect::<Vec<_>>(),
+            [
+                "Subagents 2 working · 4.5k tokens",
+                "⠙ Research plan running",
+                "⠙ Diagnose helper verdict forgery reading auth.rs · 3 actions · 4.5k tokens · sonnet-4 1.4s",
+            ]
         );
-        assert!(expanded[1].contains("Research"), "{expanded:?}");
-        assert!(expanded[2].contains("Subagent"), "{expanded:?}");
-        assert!(expanded[2].contains("working"), "{expanded:?}");
-        assert!(expanded[2].contains("sonnet-4"), "{expanded:?}");
-        assert!(expanded[2].contains("4.5k tok"), "{expanded:?}");
-        assert!(expanded[2].contains("1.4s"), "{expanded:?}");
 
         mon.record_tool_finished("research", "plan", Some("3 findings"), false, 420);
         mon.record_tool_finished(
@@ -1197,14 +1077,14 @@ mod tests {
         assert_eq!(mon.entries()[1].state, MonitorState::Failed);
 
         let updated = mon.render_lines(110, dark, false);
-        assert!(updated[0].contains("Subagents · 2 done"), "{updated:?}");
-        assert!(updated[1].contains("✓ Research"), "{updated:?}");
-        assert!(updated[2].contains("✕ Subagent"), "{updated:?}");
+        assert!(updated[0].contains("1 failed · 1 done"), "{updated:?}");
+        assert!(updated[1].contains("✓ Research plan"), "{updated:?}");
+        assert!(updated[2].contains("! Diagnose"), "{updated:?}");
 
         assert!(mon.toggle_collapsed());
         let collapsed = mon.render_lines(110, dark, false);
         assert_eq!(collapsed.len(), 1);
-        assert!(collapsed[0].contains("[^T expand]"), "{collapsed:?}");
+        assert!(collapsed[0].ends_with("ctrl+t opens"), "{collapsed:?}");
         assert!(!mon.toggle_collapsed());
     }
 
@@ -1257,24 +1137,17 @@ mod tests {
         let lines = mon.render_lines_at_prompt(110, Theme::dark_truecolor(), false, Some("c_wait"));
         let joined = lines.join("\n");
         assert!(
-            joined.contains("Subagents · 1/1 slots busy · 1 waiting · 12.4k tok"),
-            "{joined}"
-        );
-        assert!(
-            joined.contains("working · sonnet-4 · 12.4k tok"),
+            joined.contains("1 working · 1 waiting · 1 of 1 slots busy · 12.4k tokens"),
             "{joined}"
         );
         assert!(joined.contains("11.2s"), "{joined}");
-        assert!(
-            joined.contains("⏳ Subagent") && joined.contains("waiting for slot"),
-            "{joined}"
-        );
         assert!(!joined.contains("10.0s"), "{joined}");
-        assert!(joined.contains("›⏳"), "{joined}");
+        assert!(lines[2].starts_with("  › Inspect billing"), "{joined}");
+        assert!(lines[2].contains("waiting for a slot"), "{joined}");
     }
 
     #[test]
-    fn control_center_sanitizes_controls_and_aligns_borders_to_exact_width() {
+    fn control_center_sanitizes_controls_and_keeps_times_at_the_edge() {
         let mut mon = SubagentMonitor::new();
         mon.sync_slot_summary(&[SlotSummaryRow {
             endpoint_key: "local".into(),
@@ -1314,24 +1187,18 @@ mod tests {
         });
 
         let width = 100usize;
-        let expected_cells = width.saturating_sub(4).max(20) + 2; // `  ` indent + box width
         let lines = mon.render_lines(width, Theme::dark_truecolor(), false);
-        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert_eq!(lines.len(), 3, "{lines:?}");
         for (i, line) in lines.iter().enumerate() {
             assert!(!line.contains('\n'), "line {i} contained newline: {line:?}");
             assert!(!line.contains('\r'), "line {i} contained CR: {line:?}");
             assert!(!line.contains('\t'), "line {i} contained tab: {line:?}");
             assert!(!line.contains('\x1b'), "line {i} contained ESC: {line:?}");
             assert!(!line.contains('\x07'), "line {i} contained BEL: {line:?}");
-            assert_eq!(
-                cells(line),
-                expected_cells,
-                "line {i} width mismatch: {:?} ({} != {})",
-                line,
-                cells(line),
-                expected_cells
-            );
+            assert!(cells(line) <= width, "line {i} is too wide: {line:?}");
         }
+        assert!(lines[1].ends_with("1.5s"), "{lines:?}");
+        assert_eq!(cells(&lines[1]), width);
     }
 
     #[test]
@@ -1529,6 +1396,6 @@ mod tests {
         };
         assert!(!shown("c0").contains("job 8"));
         let last = shown("c8");
-        assert!(last.contains("job 8") && last.contains("+3 more"), "{last}");
+        assert!(last.contains("job 8") && last.contains("3 more"), "{last}");
     }
 }

@@ -8,7 +8,7 @@ use builder_core::domain::{
     session::{FileCheckpointRepository, JournalRepository, TurnFileCheckpointInput},
 };
 use builder_provider::Provider;
-use builder_tools::{Action, FileMutationRecord, Workspace};
+use builder_tools::{Action, FileChange, FileMutationRecord, Workspace};
 
 /// One file edit to record as an undo checkpoint.
 pub(super) struct FileEdit<'a> {
@@ -130,6 +130,12 @@ impl<P: Provider> Agent<P> {
             && serde_json::from_str::<serde_json::Value>(&result)
                 .is_ok_and(|value| value["passed"] == false || value["verdict"] == "needs_work"));
         let name = call.function.name.clone();
+        let change = action
+            .as_ref()
+            .ok()
+            .filter(|_| !failed)
+            .and_then(|action| FileChange::after(action, &self.workspace))
+            .map(Box::new);
         emit(AgentEvent::ToolFinished {
             note: if failed {
                 builder_tools::failure_note(&name, &result)
@@ -139,6 +145,7 @@ impl<P: Provider> Agent<P> {
             name,
             detail,
             failed,
+            change,
         });
         if outcome == ToolOutcome::Succeeded
             && let Ok(Action::TodoWrite { todos }) = action

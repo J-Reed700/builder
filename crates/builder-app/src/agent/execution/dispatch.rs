@@ -407,7 +407,7 @@ impl<P: Provider> Agent<P> {
         ask_reason: Option<&str>,
         approve: &mut dyn FnMut(&Approval<'_>) -> bool,
     ) -> std::result::Result<(Option<UserApproval>, Option<Action>), String> {
-        let approval = Approval::new(action, ask_reason);
+        let approval = Approval::new(action, ask_reason).in_workspace(&self.workspace);
         let allowed = match (action.risk(), self.approval) {
             (Risk::Read, _) => true,
             (_, ApprovalMode::ReadOnly) => false,

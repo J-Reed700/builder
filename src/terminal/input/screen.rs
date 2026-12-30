@@ -3,13 +3,15 @@
 //! [`crate::terminal::ui::viewport`].
 use super::{
     buffer::{self, AtomKind, Buffer},
-    commands::MAX_VISIBLE_ROWS,
     layout::{Layout, wrap},
 };
 use crate::terminal::ui::{
     image_render::ImagePreview,
     safe, theme,
-    viewport::{EditorSegment, PopupRow, SegmentKind, ViewportFrame, render_inline_viewport},
+    viewport::{
+        EditorSegment, PopupRow, SegmentKind, Status, ViewportFrame, editor_width,
+        render_inline_viewport,
+    },
 };
 use crossterm::{
     cursor,
@@ -24,7 +26,7 @@ use std::io::{self, Write};
 
 pub(super) struct FrameInput<'a> {
     pub(super) buffer: &'a Buffer,
-    pub(super) status: &'a str,
+    pub(super) status: &'a Status,
     pub(super) hint: &'a str,
     pub(super) popup_rows: &'a [PopupRow],
     pub(super) subagent_dock_lines: &'a [String],
@@ -32,9 +34,6 @@ pub(super) struct FrameInput<'a> {
     pub(super) panel_focused: bool,
     pub(super) queued_prompts: &'a [String],
     pub(super) image_previews: &'a [ImagePreview],
-    pub(super) palette_open: bool,
-    pub(super) status_label: &'a str,
-    pub(super) context_percent: Option<u8>,
 }
 
 pub(super) struct Screen {
@@ -69,7 +68,7 @@ impl Screen {
         .is_ok();
         let (width, height) = terminal::size()?;
         screen.width = width.max(1);
-        screen.content_width = content_width(width, height);
+        screen.content_width = editor_width(width, height);
         screen.rows = height.saturating_sub(1).clamp(1, 8);
         for _ in 0..screen.rows {
             write!(io::stdout(), "\r\n")?;
@@ -112,36 +111,10 @@ impl Screen {
     pub(super) fn draw(&mut self, frame: &FrameInput<'_>) -> io::Result<()> {
         let (width, height) = terminal::size()?;
         self.width = width.max(1);
-        self.content_width = content_width(width, height);
+        self.content_width = editor_width(width, height);
 
         let content_width = self.content_width;
         let layout = Layout::new(frame.buffer, content_width);
-        let available_rows = (height as usize).saturating_sub(1).max(1);
-        let reserved_dock = frame.subagent_dock_lines.len().min(8);
-        let menu_budget =
-            available_rows.saturating_sub(5 + reserved_dock + frame.panel_lines.len().min(6));
-        let visible_cap = if !frame.popup_rows.is_empty() {
-            6
-        } else {
-            ((height as usize) / 3).clamp(6, 10)
-        };
-        let visible = layout
-            .lines
-            .len()
-            .min(
-                available_rows.saturating_sub(
-                    4 + reserved_dock
-                        + frame
-                            .popup_rows
-                            .len()
-                            .min(MAX_VISIBLE_ROWS)
-                            .min(menu_budget),
-                ),
-            )
-            .min(visible_cap)
-            .max(1);
-        let offset = layout.cursor.0.saturating_sub(visible - 1);
-
         let editor_lines: Vec<Vec<EditorSegment>> = layout
             .styled_lines
             .iter()
@@ -165,31 +138,20 @@ impl Screen {
             subagent_dock_lines: frame.subagent_dock_lines.to_vec(),
             queued_prompts: frame.queued_prompts.to_vec(),
             editor_lines,
-            editor_line_widths: layout.line_widths.clone(),
             is_empty: frame.buffer.is_empty(),
             cursor_line: layout.cursor.0,
             cursor_col: layout.cursor.1,
-            palette_open: frame.palette_open,
-            detail_label: frame_detail(frame.buffer, &layout, offset, visible),
+            detail_label: frame_detail(frame.buffer, &layout),
             popup_rows: frame.popup_rows.to_vec(),
             panel_lines: frame.panel_lines.to_vec(),
-            panel_focused: frame.panel_focused,
             image_previews: frame.image_previews.to_vec(),
             hint: frame.hint.to_owned(),
-            status: frame.status.to_owned(),
-            status_label: frame.status_label.to_owned(),
-            context_percent: frame.context_percent,
+            status: frame.status.clone(),
         };
 
         let styled = console::colors_enabled();
-        let active_theme = theme::current();
-        let rendered = render_inline_viewport(
-            &viewport_frame,
-            self.width,
-            height.max(1),
-            active_theme,
-            styled,
-        );
+        let rendered =
+            render_inline_viewport(&viewport_frame, self.width, height, theme::current());
 
         let lines = rendered.buffer.to_ansi_lines(styled);
         self.rows = lines.len().max(1) as u16;
@@ -231,18 +193,17 @@ impl Screen {
     }
 }
 
-fn content_width(width: u16, height: u16) -> usize {
-    let inset = if width < 24 || height < 7 { 3 } else { 10 };
-    (width as usize).saturating_sub(inset).max(1)
-}
+/// The most draft lines that go without a line count.
+const SHORT_DRAFT: usize = 6;
 
-fn frame_detail(buffer: &Buffer, layout: &Layout, offset: usize, visible: usize) -> String {
+/// What the rule under the draft says about it.
+fn frame_detail(buffer: &Buffer, layout: &Layout) -> String {
     let mut parts = Vec::new();
-    if layout.lines.len() > visible {
+    let long = layout.lines.len() > SHORT_DRAFT;
+    if long {
         parts.push(format!(
-            "lines {}–{} of {}",
-            offset + 1,
-            (offset + visible).min(layout.lines.len()),
+            "line {} of {}",
+            layout.cursor.0 + 1,
             layout.lines.len()
         ));
     }
@@ -260,7 +221,7 @@ fn frame_detail(buffer: &Buffer, layout: &Layout, offset: usize, visible: usize)
             if images == 1 { "image" } else { "images" }
         ));
     }
-    if buffer.pastes() > 0 || buffer.draft.bytes >= 1024 || layout.lines.len() > visible {
+    if buffer.pastes() > 0 || buffer.draft.bytes >= 1024 || long {
         parts.push(buffer::size(buffer.draft.bytes));
     }
     if parts.is_empty() {
@@ -283,17 +244,5 @@ impl Drop for Screen {
             DisableBracketedPaste
         );
         let _ = terminal::disable_raw_mode();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn responsive_content_width_scales_past_100_columns() {
-        assert_eq!(content_width(100, 32), 90);
-        assert_eq!(content_width(160, 40), 150);
-        assert_eq!(content_width(20, 5), 17);
     }
 }

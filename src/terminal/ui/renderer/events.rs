@@ -9,10 +9,11 @@ use super::{
     tool_row::{ReadEntry, is_read_only_tool, tool_label},
 };
 use crate::presentation::{context_trimmed_line, retry_line};
-use crate::terminal::ui::{compact_count, paragraph, print_todo_changes, safe, theme};
+use crate::terminal::ui::{compact_count, note, paragraph, safe, theme, todo, width};
 use builder_app::agent::{AgentEvent, SummaryStage};
 use builder_core::domain::protocol::Usage;
 use builder_provider::{Activity, Event};
+use builder_tools::FileChange;
 
 /// Maximum tail length kept for the live thinking preview buffer.
 const THINKING_PREVIEW_CAP: usize = 180;
@@ -63,21 +64,12 @@ impl Renderer {
                 stage,
             } => self.handle_compaction_progress(fraction, fragment, stage),
             AgentEvent::SummaryRecovery { size, limit } => {
-                self.collapse_thinking();
-                self.flush_read_group();
-                self.finish_stream();
-                self.clear_spinner();
-                eprintln!(
-                    "\n{}",
-                    paragraph("  ", "  ", &over_target_line(size, limit), theme::warning)
-                );
+                self.step_aside();
+                self.warn(&over_target_line(size, limit));
             }
             AgentEvent::MemoryNotice(note) => {
-                self.collapse_thinking();
-                self.flush_read_group();
-                self.finish_stream();
-                self.clear_spinner();
-                eprintln!("\n{}", paragraph("  ", "  ", &note, str::to_owned));
+                self.step_aside();
+                self.remark(&note);
             }
             AgentEvent::ModelLoading { model } => {
                 self.suspend();
@@ -89,28 +81,16 @@ impl Renderer {
                 }
             }
             AgentEvent::ExplorationRecovery { calls } => {
-                self.collapse_thinking();
-                self.flush_read_group();
-                self.finish_stream();
-                self.clear_spinner();
-                eprintln!(
-                    "\n  {}",
-                    theme::muted(&format!("Recovering after {calls} failed calls"))
-                );
+                self.step_aside();
+                self.remark(&format!("Recovering after {calls} failed calls"));
             }
             AgentEvent::OutputRecovery { budget } => self.handle_output_recovery(budget),
             AgentEvent::RepetitionNotice { name, count, limit } => {
-                self.collapse_thinking();
-                self.flush_read_group();
-                self.finish_stream();
-                self.clear_spinner();
-                eprintln!(
-                    "\n  {}",
-                    theme::warning(&format!(
-                        "↺ repeated {} {count}x · nudging model (limit {limit})",
-                        tool_label(&name).to_lowercase()
-                    ))
-                );
+                self.step_aside();
+                self.warn(&format!(
+                    "Repeated {} {count}x · nudging model (limit {limit})",
+                    tool_label(&name).to_lowercase()
+                ));
             }
             AgentEvent::ToolStarted { name, detail } => self.handle_tool_started(name, detail),
             AgentEvent::ToolFinished {
@@ -118,7 +98,8 @@ impl Renderer {
                 detail,
                 note,
                 failed,
-            } => self.handle_tool_finished(name, detail, note, failed),
+                change,
+            } => self.handle_tool_finished(name, detail, note, failed, change),
             AgentEvent::SubagentProgress {
                 call_id,
                 description,
@@ -148,11 +129,8 @@ impl Renderer {
                 },
             ),
             AgentEvent::SubagentNotice(message) => {
-                self.collapse_thinking();
-                self.flush_read_group();
-                self.finish_stream();
-                self.clear_spinner();
-                eprintln!("\n{}", paragraph("  ◐ ", "    ", &message, theme::accent));
+                self.step_aside();
+                self.remark(&message);
             }
             AgentEvent::TodosUpdated(list) => self.handle_todos_updated(list),
             AgentEvent::PhaseRouted {
@@ -162,25 +140,14 @@ impl Renderer {
                 reason,
                 ..
             } => {
-                self.collapse_thinking();
-                self.flush_read_group();
-                self.finish_stream();
-                self.clear_spinner();
+                self.step_aside();
                 // The same server needs no name; another one does.
                 let place = if same_endpoint {
                     String::new()
                 } else {
                     format!(" on {profile}")
                 };
-                eprintln!(
-                    "\n{}",
-                    paragraph(
-                        "  ⇄ ",
-                        "    ",
-                        &format!("{model}{place} · {}", reason.label()),
-                        theme::accent
-                    )
-                );
+                self.remark(&format!("{model}{place} · {}", reason.label()));
             }
             AgentEvent::WorkflowStageChanged {
                 stage,
@@ -188,19 +155,8 @@ impl Renderer {
                 max_cycles,
                 detail,
             } => {
-                self.collapse_thinking();
-                self.flush_read_group();
-                self.finish_stream();
-                self.clear_spinner();
-                eprintln!(
-                    "\n{}",
-                    paragraph(
-                        "  ▸ ",
-                        "    ",
-                        &format!("{stage} {cycle} of {max_cycles} · {detail}"),
-                        theme::accent
-                    )
-                );
+                self.step_aside();
+                self.remark(&format!("{stage} {cycle} of {max_cycles} · {detail}"));
             }
         }
     }
@@ -214,6 +170,52 @@ impl Renderer {
             return;
         }
         self.thought_secs += started.elapsed().as_secs_f64();
+    }
+
+    /// Finish what is being shown, so a line about the turn can follow it.
+    fn step_aside(&mut self) {
+        self.collapse_thinking();
+        self.flush_read_group();
+        self.finish_stream();
+        self.clear_spinner();
+        self.end_text();
+    }
+
+    /// Set what comes next off from the text before it.
+    pub(super) fn end_text(&mut self) {
+        if !self.interactive || !std::mem::take(&mut self.started) {
+            return;
+        }
+        if std::mem::take(&mut self.line_open) {
+            println!();
+        }
+        eprintln!();
+        self.after_tool = false;
+        self.markdown.reset();
+    }
+
+    /// A line about the turn, set off from its rows.
+    fn remark(&mut self, text: &str) {
+        let mark = format!("  {} ", theme::muted("·"));
+        self.say(&paragraph(&mark, "    ", text, theme::muted));
+    }
+
+    /// [`Self::remark`] on something that did not go as it should.
+    fn warn(&mut self, text: &str) {
+        self.say(&note(&theme::warning("!"), text));
+    }
+
+    fn say(&mut self, line: &str) {
+        self.end_rows();
+        eprintln!("{line}");
+        self.after_tool = true;
+    }
+
+    /// Set what comes next off from the row before it.
+    pub(super) fn end_rows(&mut self) {
+        if std::mem::take(&mut self.after_tool) {
+            eprintln!();
+        }
     }
 
     /// Print rows that belong to the transcript while a status line may be
@@ -240,7 +242,8 @@ impl Renderer {
         };
         if self.interactive {
             let line = self.fit(&retries.settled(), 6);
-            self.print_rows(&[format!("    {}", theme::muted(&format!("↻ {line}")))]);
+            let row = format!("  {} {}", theme::muted("·"), theme::muted(&line));
+            self.print_rows(&[row]);
         }
     }
 
@@ -254,6 +257,7 @@ impl Renderer {
                 &entry.name,
                 &entry.detail,
                 entry.note.as_deref(),
+                None,
                 false,
                 entry.elapsed,
             ),
@@ -270,21 +274,15 @@ impl Renderer {
         threshold: usize,
         context_tokens: usize,
     ) {
-        self.collapse_thinking();
-        self.flush_read_group();
-        self.finish_stream();
-        self.clear_spinner();
+        self.step_aside();
         let total = conversation + overhead + reserved;
         let percent = total * 100 / context_tokens.max(1);
-        eprintln!(
-            "\n  {}",
-            theme::muted(&format!(
-                "Context {percent}% full · compacting ({} chat + {} tools + {} reserve)",
-                token_count(conversation),
-                token_count(overhead),
-                token_count(reserved)
-            ))
-        );
+        self.remark(&format!(
+            "Context {percent}% full · compacting ({} chat + {} tools + {} reserve)",
+            token_count(conversation),
+            token_count(overhead),
+            token_count(reserved)
+        ));
         debug_assert!(total >= threshold);
     }
 
@@ -299,31 +297,19 @@ impl Renderer {
         if before.saturating_sub(after) * 100 < before * MIN_TRIM_PERCENT {
             return;
         }
-        self.collapse_thinking();
-        self.flush_read_group();
-        self.finish_stream();
-        self.clear_spinner();
-        eprintln!(
-            "\n  {}",
-            theme::muted(&context_trimmed_line(
-                before,
-                after,
-                superseded_reads,
-                folded_outputs
-            ))
-        );
+        self.step_aside();
+        self.remark(&context_trimmed_line(
+            before,
+            after,
+            superseded_reads,
+            folded_outputs,
+        ));
     }
 
     fn handle_compacting(&mut self, before: usize, context_tokens: usize) {
-        self.collapse_thinking();
-        self.flush_read_group();
-        self.finish_stream();
-        self.clear_spinner();
+        self.step_aside();
         self.compacting = true;
-        eprintln!(
-            "\n  {}",
-            theme::muted(&format!("Summarizing {}", token_count(before)))
-        );
+        self.remark(&format!("Summarizing {}", token_count(before)));
         let _ = context_tokens;
     }
 
@@ -331,7 +317,7 @@ impl Renderer {
         self.settle_retries();
         self.clear_spinner();
         self.compacting = false;
-        eprintln!("\n  {}", theme::success(&compacted_line(before, after)));
+        self.remark(&compacted_line(before, after));
         let _ = context_tokens;
     }
 
@@ -352,19 +338,13 @@ impl Renderer {
     }
 
     fn handle_output_recovery(&mut self, budget: usize) {
-        self.collapse_thinking();
-        self.flush_read_group();
-        self.finish_stream();
-        self.clear_spinner();
+        self.step_aside();
         let operation = if self.compacting {
             "Summary"
         } else {
             "Response"
         };
-        eprintln!(
-            "\n  {}",
-            theme::warning(&output_limit_line(operation, budget))
-        );
+        self.warn(&output_limit_line(operation, budget));
     }
 
     fn handle_tool_started(&mut self, name: String, detail: String) {
@@ -376,11 +356,7 @@ impl Renderer {
             super::subagent_dock::record_tool_started(&name, &detail);
         }
         if self.interactive {
-            if self.started {
-                println!();
-                self.started = false;
-                self.markdown.reset();
-            }
+            self.end_text();
             if !is_read_only_tool(&name) {
                 self.flush_read_group();
             }
@@ -392,6 +368,9 @@ impl Renderer {
             // A question is about to wait on this terminal; a spinner would
             // draw over it.
             let asks = name == "ask_user";
+            if asks {
+                self.make_way();
+            }
             self.running.push((name, detail));
             if !asks {
                 self.start_running_spinner();
@@ -405,10 +384,13 @@ impl Renderer {
         detail: String,
         note: Option<String>,
         failed: bool,
+        change: Option<Box<FileChange>>,
     ) {
         if !self.interactive {
             return;
         }
+        // The question about a change has just shown it.
+        let asked = std::mem::take(&mut self.asked);
         self.clear_spinner();
         self.tools += 1;
         if let Some(index) = self.running.iter().position(|(n, _)| *n == name) {
@@ -418,21 +400,15 @@ impl Renderer {
         let elapsed = self
             .tool_started_at
             .map_or(0.0, |time| time.elapsed().as_secs_f64());
-        let parallel = !self.running.is_empty();
         let wall_ms = (elapsed * 1000.0).round() as u64;
         if self.sync_session_timeline {
-            crate::terminal::ui::timeline::record_session_entry(
-                self.tool_batch_id,
-                crate::terminal::ui::timeline::TimelineEntry {
-                    name: name.clone(),
-                    detail: detail.clone(),
-                    note: note.clone(),
-                    failed,
-                    elapsed_ms: wall_ms,
-                },
-                wall_ms,
-                parallel,
-            );
+            let entry = crate::terminal::ui::timeline::TimelineEntry {
+                name: name.clone(),
+                detail: detail.clone(),
+                failed,
+                elapsed_ms: wall_ms,
+            };
+            crate::terminal::ui::timeline::record_session_entry(entry);
         }
         let monitored = is_monitored_tool(&name);
         if self.sync_session_monitor && monitored {
@@ -456,7 +432,8 @@ impl Renderer {
         // dedicated monitor tray below chat rather than static scrollback rows.
         if monitored && self.sync_session_monitor {
             if failed {
-                let rows = self.tool_result_rows(&name, &detail, note.as_deref(), true, elapsed);
+                let rows =
+                    self.tool_result_rows(&name, &detail, note.as_deref(), None, true, elapsed);
                 self.print_rows(&rows);
             }
         } else if failed || name != builder_core::domain::todo::TOOL {
@@ -476,7 +453,9 @@ impl Renderer {
                     Some(shown) if elapsed - shown < 1.0 => 0.0,
                     _ => elapsed,
                 };
-                let rows = self.tool_result_rows(&name, &detail, note.as_deref(), failed, elapsed);
+                let change = change.as_deref().filter(|_| !asked);
+                let rows =
+                    self.tool_result_rows(&name, &detail, note.as_deref(), change, failed, elapsed);
                 self.print_rows(&rows);
             }
         }
@@ -532,11 +511,13 @@ impl Renderer {
 
     fn handle_todos_updated(&mut self, list: builder_core::domain::todo::List) {
         if self.interactive {
-            self.collapse_thinking();
-            self.flush_read_group();
-            self.finish_stream();
-            self.clear_spinner();
-            print_todo_changes(self.todos.as_ref(), &list);
+            self.step_aside();
+            let board = todo::changes(self.todos.as_ref(), &list, width());
+            if !board.is_empty() {
+                self.end_rows();
+                self.print_rows(&board);
+                self.end_rows();
+            }
             self.todos = Some(list);
         }
     }
@@ -658,6 +639,7 @@ impl Renderer {
     fn handle_model_attempt(&mut self, number: u32, maximum: u32) {
         self.collapse_thinking();
         self.finish_stream();
+        self.end_text();
         self.started = false;
         self.stream_started_at = Some(std::time::Instant::now());
         self.markdown.reset();
@@ -670,16 +652,9 @@ impl Renderer {
             self.clear_spinner();
             if !self.heading_printed {
                 self.flush_read_group();
-                // The heading begins with a blank line of its own.
+                // One empty row sets the turn off from the prompt it answers.
                 self.after_tool = false;
-                let rule_len = (console::Term::stderr().size().1 as usize)
-                    .saturating_sub(16)
-                    .clamp(12, 64);
-                eprintln!(
-                    "\n  {} {}",
-                    theme::accent("◆ Builder"),
-                    theme::border(&"─".repeat(rule_len))
-                );
+                eprintln!();
                 self.heading_printed = true;
             }
             // Summary fragment requests have no `PromptSize` event, so
@@ -737,11 +712,7 @@ impl Renderer {
             // Streamed prose cleared the spinner. A large edit can take
             // minutes to generate, so show that the response continues.
             self.finish_stream();
-            if self.started {
-                println!();
-                self.started = false;
-                self.markdown.reset();
-            }
+            self.end_text();
             self.start_spinner(message, true);
         } else if let Some(spinner) = &self.spinner {
             spinner.set_message(self.spinner_fit(&message));
@@ -750,22 +721,19 @@ impl Renderer {
     }
 
     fn handle_model_retry(&mut self, delay_ms: u64, reason: &str) {
-        self.collapse_thinking();
-        self.flush_read_group();
         self.finish_stream();
-        self.clear_spinner();
+        let cut_off = self.started;
+        self.step_aside();
         if !self.interactive {
             eprintln!("  {}", retry_line(reason, delay_ms));
             return;
         }
         self.osc_progress.set_error(None);
-        if std::mem::take(&mut self.started) {
+        if cut_off {
             // Part of this reply is on screen and the next try writes it anew.
-            println!();
-            self.markdown.reset();
             self.print_rows(&[format!(
-                "    {}",
-                theme::warning("↻ Reply cut off · starting it again")
+                "  {} Reply cut off · starting it again",
+                theme::warning("!")
             )]);
         }
         let retries = self.retries.get_or_insert_with(Retries::new);

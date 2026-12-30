@@ -700,6 +700,7 @@ impl<W: Write> NdjsonEmitter<W> {
                 detail,
                 note,
                 failed,
+                change: _,
             } => {
                 self.emit_frame(&json!({
                     "type": "tool_end",
@@ -955,6 +956,7 @@ mod tests {
                     detail: "a.rs".into(),
                     note: None,
                     failed: false,
+                    change: None,
                 },
             );
             emitter.emit_agent_event(

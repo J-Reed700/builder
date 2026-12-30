@@ -36,7 +36,7 @@ pub use security::sandbox::SandboxPolicy;
 pub use text::nearest;
 pub use workspace::{
     BACKUPS_REL_DIR, BackupPruneStats, BackupRetentionPolicy, BgJobInfo, BgJobStatus,
-    BgShellManager, DEFAULT_MAX_BACKUP_BYTES, DEFAULT_MAX_BACKUP_COUNT, FileEdit,
+    BgShellManager, DEFAULT_MAX_BACKUP_BYTES, DEFAULT_MAX_BACKUP_COUNT, FileChange, FileEdit,
     FileMutationRecord, MAX_FILE, MAX_PATCH_EDITS, PreToolEffect, Recorded, SPILL_THRESHOLD_BYTES,
     ShellFailure, ShellFailureKind, SpilledOutput, Workspace, WorkspacePolicy, diagnostics,
     hashline, is_sensitive_path, validate_backup_path,

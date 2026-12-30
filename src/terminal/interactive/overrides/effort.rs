@@ -88,15 +88,14 @@ async fn print_effort(agent: &Agent<Endpoint>) {
         &profile.extra_body,
     )
     .iter()
-    .map(|note| format!("  Not sent: {}\n", ui::safe(note)))
+    .map(|note| format!("Not sent: {note}\n"))
     .collect();
-    println!(
-        "\n  Reasoning effort on {} · {}: {}\n{notes}  Usage: /effort [{}|unset]\n",
+    ui::say(&format!(
+        "Reasoning effort on {} · {}: {effect}\n{notes}Usage: /effort [{}|unset]",
         agent.profile.api.as_str(),
-        ui::safe(&agent.profile.model),
-        ui::safe(&effect),
+        agent.profile.model,
         effort_levels()
-    );
+    ));
 }
 
 #[cfg(test)]

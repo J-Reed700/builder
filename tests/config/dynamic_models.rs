@@ -774,11 +774,12 @@ async fn context_fit_unratchets_when_switching_from_small_to_large_model() {
     assert!(status.success(), "output:\n{output}");
 
     // Before switch: fitted down from 262,144 to 32,768.
-    assert!(output.contains("32,768 tokens"), "output:\n{output}");
+    assert!(output.contains("of 32,768 tokens"), "output:\n{output}");
     // After switching to qwen4: un-ratcheted back up to 260,096 instead of staying at 32,768.
-    assert!(output.contains("260,096 tokens"), "output:\n{output}");
+    assert!(output.contains("of 260,096 tokens"), "output:\n{output}");
     assert!(
-        output.contains("260,096 ctx (server-fitted)"),
+        // The line can wrap between the two.
+        output.contains("260,096 ctx") && output.contains("(server-fitted)"),
         "output:\n{output}"
     );
 }

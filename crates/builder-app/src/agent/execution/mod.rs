@@ -104,6 +104,8 @@ impl ToolRunPolicy<'_> {
 pub struct Approval<'a> {
     pub action: &'a Action,
     pub ask_reason: Option<&'a str>,
+    /// The change `action` would make to a file, for a diff.
+    pub change: Option<builder_tools::FileChange>,
     /// What the user said while refusing, for the model.
     feedback: std::cell::OnceCell<String>,
     /// Optional partial action (e.g. hunk-level diff subset) approved by the UI.
@@ -115,9 +117,21 @@ impl<'a> Approval<'a> {
         Self {
             action,
             ask_reason,
+            change: None,
             feedback: std::cell::OnceCell::new(),
             approved_action: std::cell::OnceCell::new(),
         }
+    }
+
+    /// Say what the call would change in `workspace`.
+    pub fn in_workspace(mut self, workspace: &builder_tools::Workspace) -> Self {
+        self.change = builder_tools::FileChange::before(self.action, workspace);
+        self
+    }
+
+    /// The line each edit of the call starts at, where that is known.
+    pub fn lines(&self) -> &[Option<usize>] {
+        self.change.as_ref().map_or(&[], |change| &change.lines)
     }
 
     /// Pass on why the user is about to refuse, in their words.

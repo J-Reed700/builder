@@ -25,7 +25,10 @@ pub(crate) use sdk::{Failure, Reported, RunSdkOptions};
 use self::compaction::CompactionTask;
 use crate::commands;
 use anyhow::{Context, Result, ensure};
-use builder::terminal::{input::file_picker::ATTACHED_FILE, ui};
+use builder::terminal::{
+    input::{Status, file_picker::ATTACHED_FILE},
+    ui,
+};
 use builder_app::maintenance::{self, IdleWorker};
 use builder_app::{
     agent::{Agent, pending},
@@ -35,7 +38,6 @@ use builder_config::{self as config, Config, ProfileOverrides, Stack, TypedFlags
 use builder_core::domain::protocol::{Message, Role};
 use builder_provider::Endpoint;
 use builder_store::Store;
-use console::style;
 use std::path::PathBuf;
 
 pub(crate) struct SessionOptions {
@@ -73,7 +75,7 @@ pub(crate) async fn run(
     let mut chat = chat::Chat::open(agent, store, options)?;
     let start_outcome = chat.run_session_start().await;
     if let Some(ctx) = start_outcome.joined_context() {
-        eprintln!("{}", ui::paragraph("  ", "  ", &ctx, ui::theme::muted));
+        ui::aside(&ctx);
     }
     if let Some(prompt) = initial_prompt {
         chat.send_initial(&prompt, &initial_images).await;
@@ -92,9 +94,9 @@ fn print_help_request(request: ui::HelpRequest) {
         ui::HelpRequest::Detail(command) => {
             println!("\n{}", ui::command_detail(command, ui::panel::width()))
         }
-        ui::HelpRequest::Unknown(name) => {
-            println!("Unknown command {name:?}. Type /help for the full list.")
-        }
+        ui::HelpRequest::Unknown(name) => ui::say(&format!(
+            "Unknown command {name:?}. Type /help for the full list."
+        )),
     }
 }
 
@@ -109,6 +111,7 @@ fn start_idle_work(agent: &Agent<Endpoint>, state: &session::Session) -> Option<
     })
 }
 
+/// What the line under the prompt says of the session.
 fn composer_status(
     agent: &Agent<Endpoint>,
     state: &session::Session,
@@ -116,26 +119,42 @@ fn composer_status(
     window: usize,
     messages: &[Message],
     compaction_task: Option<&CompactionTask>,
-) -> String {
+) -> Status {
     if let Some(task) = compaction_task {
-        return task.status();
+        return Status {
+            note: task.status(),
+            ..Status::default()
+        };
     }
-    let percent = used.saturating_mul(100) / window.max(1);
-    let state_label = if pending(messages) {
-        "Paused: send a follow-up or /retry"
-    } else {
-        "Saved"
-    };
-    let mode_prefix = if state.router.plan_mode() {
-        "PLAN ON · "
-    } else {
-        ""
-    };
-    format!(
-        "{mode_prefix}{state_label} · {} · {} · {percent}% context",
-        state.profile_name,
-        approval_label(agent.approval),
-    )
+    let notes = [
+        (state.router.plan_mode(), "plan"),
+        (pending(messages), "paused"),
+    ];
+    // A model named by its path goes by the last part.
+    let model = agent.profile.model.trim_end_matches('/');
+    let model = model.rsplit('/').next().unwrap_or(model);
+    let effort = agent
+        .profile
+        .reasoning_effort
+        .map(|level| level.to_string());
+    let session = [
+        Some(model),
+        effort.as_deref(),
+        Some(approval_label(agent.approval)),
+    ];
+    Status {
+        note: join(
+            notes
+                .into_iter()
+                .filter_map(|(on, note)| on.then_some(note)),
+        ),
+        session: join(session.into_iter().flatten()),
+        context_percent: Some(used.saturating_mul(100) / window.max(1)),
+    }
+}
+
+fn join<'a>(parts: impl Iterator<Item = &'a str>) -> String {
+    parts.collect::<Vec<_>>().join(" · ")
 }
 
 async fn handle_memory_command(
@@ -170,7 +189,7 @@ async fn handle_memory_command(
         counts,
         plain,
     ) {
-        Ok(None) => return println!("Memory settings unchanged."),
+        Ok(None) => return ui::say("Memory settings unchanged."),
         Err(error) => return report(&anyhow::anyhow!("{error}")),
         Ok(Some(Choice::Browse)) => {
             let mut notes = StoreMemories::new(store, &agent.workspace);
@@ -224,7 +243,7 @@ async fn handle_memory_command(
         })?;
         commands::config::report_unflushed(warning);
         agent.memory = memory;
-        println!("Memory settings saved and applied to this session.");
+        ui::say("Memory settings saved and applied to this session.");
         Ok::<_, anyhow::Error>(())
     }
     .await;
@@ -279,12 +298,12 @@ async fn handle_settings_command(
                 .apply_pipeline(settings, agent, store)
                 .await
                 .context("Pipeline settings were saved but could not be applied to this session")?;
-            println!(
+            ui::say(&format!(
                 "Pipeline settings saved for {} and applied to this session.",
                 ui::safe(&state.profile_name)
-            );
+            ));
         }
-        Ok(None) => println!("Settings unchanged."),
+        Ok(None) => ui::say("Settings unchanged."),
         Err(error) => return Err(error.into()),
     }
     Ok(())
@@ -344,7 +363,7 @@ impl TerminalSession for session::Session {
     fn tell(&mut self) {
         for notice in self.take_notices() {
             match notice {
-                Notice::Note(note) => eprintln!("  {}", ui::safe(&note)),
+                Notice::Note(note) => ui::aside(&note),
                 Notice::Problem(error) => report(&error),
             }
         }
@@ -375,11 +394,8 @@ pub(crate) fn session_for_tests(
 }
 
 fn report(error: &anyhow::Error) {
-    eprintln!(
-        "\n{} {}\n",
-        style("!").yellow(),
-        ui::safe(&format!("{error:#}"))
-    );
+    eprintln!();
+    ui::warn(&format!("{error:#}"));
 }
 
 /// How a message's pictures are found.
@@ -436,11 +452,7 @@ pub(crate) fn submit_prepared_with_context<P: builder_provider::Provider>(
         context,
     )?;
     for image in &prepared.images {
-        eprintln!(
-            "  {} {}",
-            style("attached").dim(),
-            ui::safe(&image.summary())
-        );
+        ui::aside(&format!("Attached {}", image.summary()));
         eprintln!(
             "{}",
             images::render_attachment_preview(

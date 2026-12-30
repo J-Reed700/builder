@@ -14,6 +14,7 @@ mod progress_tests {
             detail: detail.into(),
             note: None,
             failed: false,
+            change: None,
         }
     }
 

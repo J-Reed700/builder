@@ -2,10 +2,9 @@
 
 use super::permissions::{Line, read_answer};
 use anyhow::{Result, bail};
-use builder::terminal::ui;
+use builder::terminal::ui::{self, theme};
 use builder_app::agent::UserQuestionHandler;
 use builder_tools::{UserQuestion, UserQuestionAnswer};
-use console::style;
 use std::io::{self, BufRead, IsTerminal, Write};
 
 /// Terminal implementation of [`UserQuestionHandler`] for interactive REPL sessions.
@@ -49,7 +48,7 @@ struct Cooked<R>(R);
 
 impl<R: BufRead> Answers for Cooked<R> {
     fn line(&mut self, prompt: &str, output: &mut dyn Write) -> Result<String> {
-        write!(output, "  {prompt} ")?;
+        write!(output, "    {prompt} ")?;
         output.flush()?;
         let mut line = String::new();
         if self.0.read_line(&mut line)? == 0 {
@@ -78,12 +77,7 @@ fn prompt_questions(
     output: &mut dyn Write,
 ) -> Result<Vec<UserQuestionAnswer>> {
     // Clear any in-progress spinner line before rendering the prompt block.
-    let _ = write!(output, "\r\x1b[2K\n");
-    writeln!(
-        output,
-        "  {}",
-        style("? clarification requested").cyan().bold()
-    )?;
+    let _ = write!(output, "\r\x1b[2K");
 
     let mut answers = Vec::with_capacity(questions.len());
     for (idx, q) in questions.iter().enumerate() {
@@ -103,30 +97,37 @@ fn prompt_one(
     output: &mut dyn Write,
 ) -> Result<UserQuestionAnswer> {
     let prefix = if total > 1 {
-        format!("[{index}/{total}] ")
+        format!("{index} of {total}  ")
     } else {
         String::new()
     };
-    writeln!(
-        output,
-        "\n  {}{}",
-        style(&prefix).dim(),
-        style(ui::safe(q.question.trim())).bold()
-    )?;
+    let question = ui::paragraph(
+        &format!("  {} {}", theme::accent("?"), theme::muted(&prefix)),
+        "    ",
+        q.question.trim(),
+        theme::bold,
+    );
+    if index > 1 {
+        writeln!(output)?;
+    }
+    writeln!(output, "{question}\n")?;
     for (i, option) in q.options.iter().enumerate() {
-        writeln!(output, "    {}. {}", i + 1, ui::safe(option.trim()))?;
+        let key = format!("    {}  ", theme::accent(&(i + 1).to_string()));
+        let option = ui::paragraph(&key, "       ", option.trim(), str::to_owned);
+        writeln!(output, "{option}")?;
     }
     if q.allow_other {
-        writeln!(output, "    o. Other (enter custom answer)")?;
+        writeln!(output, "    {}  Something else", theme::accent("o"))?;
     }
 
+    writeln!(output)?;
     let hint = match (q.multi_select, q.allow_other) {
         (true, true) => format!(
-            "Choose one or more (e.g. 1,2), or 'o' for custom [1-{}]:",
+            "Choose one or more of 1-{} (like 1,2), or o:",
             q.options.len()
         ),
-        (true, false) => format!("Choose one or more (e.g. 1,2) [1-{}]:", q.options.len()),
-        (false, true) => format!("Choose 1-{} or 'o' for custom answer:", q.options.len()),
+        (true, false) => format!("Choose one or more of 1-{} (like 1,2):", q.options.len()),
+        (false, true) => format!("Choose 1-{} or o:", q.options.len()),
         (false, false) => format!("Choose 1-{}:", q.options.len()),
     };
 
@@ -138,10 +139,10 @@ fn prompt_one(
                 needs_other,
             }) => {
                 let other = if needs_other {
-                    let custom = input.line("Enter custom answer:", output)?;
+                    let custom = input.line("Your answer:", output)?;
                     let trimmed = custom.trim().to_owned();
                     if trimmed.is_empty() && selected.is_empty() {
-                        writeln!(output, "  Please enter a non-empty answer.")?;
+                        writeln!(output, "    Please enter an answer.")?;
                         continue;
                     }
                     (!trimmed.is_empty()).then_some(trimmed)
@@ -162,7 +163,7 @@ fn prompt_one(
                 });
             }
             Err(msg) => {
-                writeln!(output, "  {msg}")?;
+                writeln!(output, "    {msg}")?;
             }
         }
     }

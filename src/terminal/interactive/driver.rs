@@ -88,7 +88,7 @@ pub(super) struct Paused;
 
 impl std::fmt::Display for Paused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Paused. Send a follow-up to change direction, /retry to continue, /cancel to end the response, or /rewind to edit your previous message.")
+        f.write_str("Paused. Send a follow-up to change direction, or /retry to carry on. /cancel ends the turn and /rewind takes it back.")
     }
 }
 
@@ -194,8 +194,7 @@ async fn drive_with_options(
             }
             let prompts = will_prompt(&permissions.borrow(), approval_mode, approval);
             if prompts {
-                renderer.borrow_mut().suspend();
-                renderer.borrow_mut().pause_progress();
+                renderer.borrow_mut().ask();
                 esc_guard
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -208,7 +207,8 @@ async fn drive_with_options(
                 |permissions, _action, reason| {
                     // The prompt that follows shows the call; this says why it
                     // is being asked about.
-                    eprintln!("{}", ui::reveal(&format!("Asking because {reason}.")));
+                    eprintln!();
+                    ui::aside(&ui::reveal(&format!("Asking because {reason}.")));
                     permissions.ask_interactive_approval(approval, plain, &mut refusal.borrow_mut())
                 },
                 |permissions, _action| {
@@ -306,8 +306,7 @@ async fn drive_with_options(
                         && let Some(req) = manager.take_approval(Some(&parent_session))
                         && !req.is_cancelled()
                     {
-                        renderer.borrow_mut().suspend();
-                        renderer.borrow_mut().pause_progress();
+                        renderer.borrow_mut().make_way();
                         esc_guard.lock().unwrap_or_else(|e| e.into_inner()).suspend();
                         let mut refusal = Refusal::default();
                         let allowed = prompt_subagent_approval(&req, plain, &mut refusal);
@@ -377,7 +376,7 @@ pub(super) fn ensure_complete(
         let gap = if interactive { "" } else { "\n" };
         eprintln!(
             "{gap}{}",
-            ui::paragraph("  ! ", "    ", &note, ui::theme::warning)
+            ui::note(&ui::theme::warning("!"), &note.replace('`', ""))
         );
     }
     Ok(())

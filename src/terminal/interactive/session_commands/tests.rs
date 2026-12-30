@@ -2081,18 +2081,15 @@ fn plan_transition_notice_explains_current_state_and_toggle_direction() {
         reason: TransitionReason::PlanModeExited,
     };
     let toggle_off = super::modes::plan_transition_notice(true, false, true, &to_implementer);
-    assert!(toggle_off.contains("Plan mode ON → OFF"), "{toggle_off}");
+    assert!(toggle_off.contains("Leaving plan mode"), "{toggle_off}");
     assert!(toggle_off.contains("impl-model"), "{toggle_off}");
     assert!(
-        toggle_off.contains("Ctrl+C keeps plan mode ON"),
+        toggle_off.contains("Ctrl+C stays in plan mode"),
         "{toggle_off}"
     );
 
     let explicit_off = super::modes::plan_transition_notice(true, false, false, &to_implementer);
-    assert!(
-        explicit_off.contains("Plan mode ON → OFF"),
-        "{explicit_off}"
-    );
+    assert!(explicit_off.contains("Leaving plan mode"), "{explicit_off}");
     assert!(explicit_off.contains("impl-model"), "{explicit_off}");
 
     let to_planner = RouteTransition {
@@ -2107,11 +2104,11 @@ fn plan_transition_notice_explains_current_state_and_toggle_direction() {
         reason: TransitionReason::PlanModeEntered,
     };
     let toggle_on = super::modes::plan_transition_notice(false, true, true, &to_planner);
-    assert!(toggle_on.contains("Plan mode OFF → ON"), "{toggle_on}");
+    assert!(toggle_on.contains("Entering plan mode"), "{toggle_on}");
     assert!(toggle_on.contains("planner-model"), "{toggle_on}");
 
     let stay_on = super::modes::plan_transition_notice(true, true, false, &to_planner);
-    assert!(stay_on.contains("Plan mode ON"), "{stay_on}");
+    assert!(stay_on.contains("Still in plan mode"), "{stay_on}");
     assert!(stay_on.contains("planner-model"), "{stay_on}");
 }
 

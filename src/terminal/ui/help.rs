@@ -86,12 +86,9 @@ pub fn help(width: usize) -> String {
             COMMANDS
                 .iter()
                 .filter(|command| command.group == group)
-                .map(|command| panel::field(command.usage, command.summary)),
+                .map(|command| panel::field(command.name, command.summary)),
         );
     }
-    rows.push(panel::note(
-        "Run /help <command> or `<command> --help` for full options.",
-    ));
     rows.extend([
         panel::section("Editing"),
         panel::field("enter", "Send message"),
@@ -104,7 +101,8 @@ pub fn help(width: usize) -> String {
         panel::field("ctrl+p ctrl+n", "Browse history"),
         panel::field("/", "Command menu (tab/enter picks, esc closes)"),
         panel::field("ctrl+c", "Pause response (send a follow-up to redirect)"),
-        panel::section("Notes"),
+        panel::section("Good to know"),
+        panel::note("/help <command> shows what a command accepts."),
         panel::note("Edits and commands ask for approval unless --auto is set."),
         panel::note("Large pastes fold in the box; full text is sent on enter."),
         panel::note("All messages save automatically; rewound turns stay in /history archived."),
@@ -325,7 +323,7 @@ mod tests {
         for command in COMMANDS {
             let line = panel
                 .lines()
-                .find(|line| line.contains(command.usage))
+                .find(|line| line.trim_start().split(' ').next() == Some(command.name))
                 .unwrap_or_else(|| panic!("{} is missing from /help:\n{panel}", command.name));
             assert!(line.contains(command.summary), "{line}");
         }

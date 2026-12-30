@@ -34,15 +34,15 @@ pub(in crate::interactive) fn handle_approval_command(
     let args = split_args(arg_str)?;
     ensure!(args.len() <= 1, "{usage}");
     let Some(arg) = args.first() else {
-        println!(
-            "\n  Approval mode: {}{}\n  {usage}\n",
+        ui::say(&format!(
+            "Approval mode: {}{}\n{usage}",
             ui::approval_label(agent.approval),
             if state.approval_ceiling.is_some() {
                 " (locked: this session started read-only)"
             } else {
                 ""
             }
-        );
+        ));
         return Ok(());
     };
     let mode: ApprovalMode = arg
@@ -59,10 +59,10 @@ pub(in crate::interactive) fn handle_approval_command(
         agent.approval = previous;
         return Err(error);
     }
-    println!(
-        "\n  Approval mode: {}\n",
+    ui::say(&format!(
+        "Approval mode: {}",
         ui::approval_label(agent.approval)
-    );
+    ));
     Ok(())
 }
 
@@ -172,7 +172,7 @@ fn parse_max_cycles(raw: &str) -> Result<u8> {
 }
 
 fn print_plan_status(agent: &Agent<Endpoint>, state: &session::Session) {
-    println!(
+    ui::say(&format!(
         "Plan mode is {} (active: {} · {}).",
         if state.router.plan_mode() {
             "ON"
@@ -180,8 +180,8 @@ fn print_plan_status(agent: &Agent<Endpoint>, state: &session::Session) {
             "OFF"
         },
         ui::safe(&state.profile_name),
-        ui::safe(&agent.profile.model),
-    );
+        ui::safe(&agent.profile.model)
+    ));
 }
 
 fn build_auto_execute_plan(
@@ -195,19 +195,19 @@ fn build_auto_execute_plan(
     let reviewer_target = state.router.routing().reviewer.as_ref();
     let has_reviewer = reviewer_target.is_some();
     if let Some(reviewer) = reviewer_target {
-        println!(
-            "\n  Auto-executing plan: {} · {} → reviewer {}, max {max_cycles} cycle{}.\n",
+        ui::say(&format!(
+            "Auto-executing plan: {} · {} → reviewer {}, max {max_cycles} cycle{}.",
             ui::safe(&state.profile_name),
             ui::safe(&agent.profile.model),
             ui::safe(&reviewer.to_string()),
-            if max_cycles == 1 { "" } else { "s" },
-        );
+            if max_cycles == 1 { "" } else { "s" }
+        ));
     } else {
-        println!(
-            "\n  Auto-executing plan: {} · {} (no reviewer configured).\n",
+        ui::say(&format!(
+            "Auto-executing plan: {} · {} (no reviewer configured).",
             ui::safe(&state.profile_name),
-            ui::safe(&agent.profile.model),
-        );
+            ui::safe(&agent.profile.model)
+        ));
     }
     let prompt = if opts.instructions.trim().is_empty() {
         "Execute the approved plan cleanly and verify your changes.".to_owned()
@@ -225,17 +225,17 @@ fn build_auto_execute_plan(
 
 fn print_plan_mode_banner(agent: &Agent<Endpoint>, state: &session::Session) {
     if state.router.plan_mode() {
-        println!(
-            "\n  Plan mode ON — read-only until /plan off ({} · {}).\n",
+        ui::say(&format!(
+            "Plan mode is on: Builder reads but changes nothing until /plan off ({} · {}).",
             ui::safe(&state.profile_name),
-            ui::safe(&agent.profile.model),
-        );
+            ui::safe(&agent.profile.model)
+        ));
     } else {
-        println!(
-            "\n  Plan mode OFF — edits and commands enabled ({} · {}).\n",
+        ui::say(&format!(
+            "Plan mode is off: edits and commands are allowed again ({} · {}).",
             ui::safe(&state.profile_name),
-            ui::safe(&agent.profile.model),
-        );
+            ui::safe(&agent.profile.model)
+        ));
     }
 }
 
@@ -272,10 +272,12 @@ pub(in crate::interactive) async fn handle_plan_command(
         state.router.propose_plan_mode(next_enabled)?
     };
     if let Some(transition) = proposal.transition() {
-        println!(
-            "\n  {}\n",
-            plan_transition_notice(was_enabled, next_enabled, toggled, transition)
-        );
+        ui::say(&plan_transition_notice(
+            was_enabled,
+            next_enabled,
+            toggled,
+            transition,
+        ));
     }
     carry_out(agent, store, state, proposal).await?;
 
@@ -300,19 +302,19 @@ pub(in crate::interactive) async fn handle_escalate_command(
     let explicit_profile = args.first().map(String::as_str);
     let proposal = state.router.propose_escalation(explicit_profile)?;
     let Some(transition) = carry_out(agent, store, state, proposal).await? else {
-        println!(
-            "\n  Already on the reviewer: {} · {}\n",
+        ui::say(&format!(
+            "Already on the reviewer: {} · {}",
             ui::safe(&state.profile_name),
-            ui::safe(&agent.profile.model),
-        );
+            ui::safe(&agent.profile.model)
+        ));
         return Ok(());
     };
-    println!(
-        "\n  Escalated to reviewer: {} · {} ({}) · conversation preserved\n  It stays on the reviewer until you move it; /plan execute goes to the implementer.\n",
+    ui::say(&format!(
+        "Escalated to reviewer: {} · {} ({}) · conversation preserved\nIt stays on the reviewer until you move it; /plan execute goes to the implementer.",
         ui::safe(&state.profile_name),
         ui::safe(&agent.profile.model),
         switch_kind(transition.same_endpoint),
-    );
+    ));
     Ok(())
 }
 
@@ -332,15 +334,14 @@ pub(super) fn plan_transition_notice(
     );
     match (was_enabled, next_enabled, toggled) {
         (true, false, true) => format!(
-            "Plan mode ON → OFF · switching to implementer ({target}; Ctrl+C keeps plan mode ON)."
+            "Leaving plan mode: switching to the implementer ({target}). Ctrl+C stays in plan mode."
         ),
         (true, false, false) => {
-            format!("Plan mode ON → OFF · switching to implementer ({target}).")
+            format!("Leaving plan mode: switching to the implementer ({target}).")
         }
-        (false, true, true) => format!("Plan mode OFF → ON · switching to planner ({target})."),
-        (false, true, false) => format!("Plan mode OFF → ON · switching to planner ({target})."),
-        (true, true, _) => format!("Plan mode ON · switching to planner ({target})."),
-        (false, false, _) => format!("Plan mode OFF · switching to implementer ({target})."),
+        (false, true, _) => format!("Entering plan mode: switching to the planner ({target})."),
+        (true, true, _) => format!("Still in plan mode: switching to the planner ({target})."),
+        (false, false, _) => format!("Switching to the implementer ({target})."),
     }
 }
 

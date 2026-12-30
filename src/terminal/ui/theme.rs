@@ -58,7 +58,6 @@ impl Color {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Palette {
     pub accent: Color,
-    pub title: Color,
     pub border: Color,
     pub muted: Color,
     pub success: Color,
@@ -66,13 +65,6 @@ pub struct Palette {
     pub danger: Color,
     pub code: Color,
     pub link: Color,
-    pub heading_h1: Color,
-    pub heading_h2: Color,
-    pub heading_h3: Color,
-    pub paste_fg: Color,
-    pub paste_bg: Color,
-    pub selected_fg: Color,
-    pub selected_bg: Color,
 
     // Unified diff surfaces
     pub diff_add_fg: Color,
@@ -97,24 +89,17 @@ pub struct Palette {
     pub syn_tag: Color,
 }
 
-/// High-contrast Obsidian / Tokyo Night dark terminal palette.
+/// The palette on a dark background. Text itself keeps the terminal's own
+/// foreground: only what has to stand out, or step back, is coloured.
 pub const DARK_PALETTE: Palette = Palette {
-    accent: Color::new(125, 207, 255, 117), // #7dcfff
-    title: Color::new(238, 242, 255, 153),  // #eef2ff
-    border: Color::new(92, 104, 130, 240),  // hairline slate
+    accent: Color::new(138, 164, 255, 111), // #8aa4ff
+    border: Color::new(84, 93, 114, 240),   // #545d72
     muted: Color::new(139, 149, 173, 245),  // #8b95ad
     success: Color::new(52, 211, 153, 114), // #34d399
     warning: Color::new(251, 191, 36, 215), // #fbbf24
     danger: Color::new(251, 113, 133, 203), // #fb7185
-    code: Color::new(229, 192, 123, 180),
-    link: Color::new(108, 140, 255, 75),        // #6c8cff
-    heading_h1: Color::new(125, 207, 255, 117), // #7dcfff
-    heading_h2: Color::new(238, 242, 255, 153), // #eef2ff
-    heading_h3: Color::new(167, 139, 250, 183), // #a78bfa
-    paste_fg: Color::new(251, 191, 36, 222),
-    paste_bg: Color::new(26, 32, 46, 236), // #1a202e
-    selected_fg: Color::new(238, 242, 255, 159),
-    selected_bg: Color::new(31, 39, 59, 237), // #1f273b
+    code: Color::new(169, 190, 255, 147),   // #a9beff
+    link: Color::new(138, 164, 255, 111),   // #8aa4ff
 
     diff_add_fg: Color::new(52, 211, 153, 114), // #34d399
     diff_add_bg: Color::new(16, 41, 32, 22),
@@ -137,24 +122,16 @@ pub const DARK_PALETTE: Palette = Palette {
     syn_tag: Color::new(251, 113, 133, 203),
 };
 
-/// Crisp light terminal palette (high contrast on white/cream backgrounds).
+/// The palette on a light background.
 pub const LIGHT_PALETTE: Palette = Palette {
-    accent: Color::new(18, 97, 181, 25),
-    title: Color::new(27, 68, 138, 24),
-    border: Color::new(148, 156, 170, 246),
+    accent: Color::new(52, 88, 212, 26), // #3458d4
+    border: Color::new(178, 184, 196, 249),
     muted: Color::new(100, 109, 125, 243),
     success: Color::new(30, 125, 62, 28),
     warning: Color::new(166, 98, 12, 136),
     danger: Color::new(192, 38, 63, 160),
-    code: Color::new(142, 74, 24, 130),
-    link: Color::new(9, 105, 218, 26),
-    heading_h1: Color::new(18, 97, 181, 25),
-    heading_h2: Color::new(27, 68, 138, 24),
-    heading_h3: Color::new(112, 54, 168, 91),
-    paste_fg: Color::new(124, 68, 8, 94),
-    paste_bg: Color::new(244, 236, 216, 254),
-    selected_fg: Color::new(14, 62, 122, 18),
-    selected_bg: Color::new(219, 234, 254, 253),
+    code: Color::new(58, 78, 158, 61), // #3a4e9e
+    link: Color::new(52, 88, 212, 26),
 
     diff_add_fg: Color::new(22, 108, 52, 28),
     diff_add_bg: Color::new(226, 246, 232, 194),
@@ -256,28 +233,12 @@ impl Theme {
         self.paint(&format!("1;{}", self.fg_code(color)), text, styled)
     }
 
-    pub fn paint_fg_bg(
-        &self,
-        fg: Color,
-        bg: Color,
-        bold: bool,
-        text: &str,
-        styled: bool,
-    ) -> String {
-        let prefix = if bold { "1;" } else { "" };
-        self.paint(
-            &format!("{prefix}{};{}", self.fg_code(fg), self.bg_code(bg)),
-            text,
-            styled,
-        )
-    }
-
     pub fn accent_styled(&self, text: &str, styled: bool) -> String {
         self.paint_fg_bold(self.palette.accent, text, styled)
     }
 
     pub fn title_styled(&self, text: &str, styled: bool) -> String {
-        self.paint_fg_bold(self.palette.title, text, styled)
+        self.bold_styled(text, styled)
     }
 
     pub fn border_styled(&self, text: &str, styled: bool) -> String {
@@ -292,8 +253,8 @@ impl Theme {
         self.paint("1", text, styled)
     }
 
-    pub fn dim_strike_styled(&self, text: &str, styled: bool) -> String {
-        self.paint("2;9", text, styled)
+    pub fn dim_styled(&self, text: &str, styled: bool) -> String {
+        self.paint("2", text, styled)
     }
 
     pub fn italic_dim_styled(&self, text: &str, styled: bool) -> String {
@@ -320,24 +281,10 @@ impl Theme {
         self.paint_fg(self.palette.code, text, styled)
     }
 
-    pub fn paste_styled(&self, text: &str, styled: bool) -> String {
-        self.paint_fg_bg(
-            self.palette.paste_fg,
-            self.palette.paste_bg,
-            false,
-            text,
-            styled,
-        )
-    }
-
+    /// The row a menu is on. It says so without a background: a painted one
+    /// has to guess the terminal's own.
     pub fn selected_styled(&self, text: &str, styled: bool) -> String {
-        self.paint_fg_bg(
-            self.palette.selected_fg,
-            self.palette.selected_bg,
-            true,
-            text,
-            styled,
-        )
+        self.accent_styled(text, styled)
     }
 }
 
@@ -452,10 +399,6 @@ fn colors_on() -> bool {
     console::colors_enabled()
 }
 
-pub fn paste(text: &str) -> String {
-    current().paste_styled(text, colors_on())
-}
-
 pub fn accent(text: &str) -> String {
     current().accent_styled(text, colors_on())
 }
@@ -468,8 +411,8 @@ pub fn bold(text: &str) -> String {
     current().bold_styled(text, colors_on())
 }
 
-pub fn dim_strike(text: &str) -> String {
-    current().dim_strike_styled(text, colors_on())
+pub fn dim(text: &str) -> String {
+    current().dim_styled(text, colors_on())
 }
 
 pub fn italic_dim(text: &str) -> String {
@@ -506,19 +449,6 @@ pub fn danger(text: &str) -> String {
 
 pub fn code(text: &str) -> String {
     current().code_styled(text, colors_on())
-}
-
-/// Legacy 256-colour palette constants retained for compatibility with
-/// existing callers.
-pub const BORDER: u8 = DARK_PALETTE.border.ansi256;
-pub const ACCENT: u8 = DARK_PALETTE.accent.ansi256;
-pub const TITLE: u8 = DARK_PALETTE.title.ansi256;
-pub const CODE: u8 = DARK_PALETTE.code.ansi256;
-pub const LINK: u8 = DARK_PALETTE.link.ansi256;
-
-/// The SGR parameters that set the foreground to 256-palette entry `color`.
-pub fn fg(color: u8) -> String {
-    format!("38;5;{color}")
 }
 
 #[cfg(test)]
@@ -595,8 +525,8 @@ mod tests {
         let dark_256 = Theme::dark_256();
         let light_tc = Theme::light_truecolor();
 
-        assert_eq!(dark_tc.fg_code(dark_tc.palette.accent), "38;2;125;207;255");
-        assert_eq!(dark_256.fg_code(dark_256.palette.accent), "38;5;117");
+        assert_eq!(dark_tc.fg_code(dark_tc.palette.accent), "38;2;138;164;255");
+        assert_eq!(dark_256.fg_code(dark_256.palette.accent), "38;5;111");
         assert_ne!(
             dark_tc.palette.accent.rgb, light_tc.palette.accent.rgb,
             "dark and light palettes must differ"
@@ -611,14 +541,8 @@ mod tests {
         assert!(
             dark_256
                 .accent_styled("hello", true)
-                .contains("\x1b[1;38;5;117m")
+                .contains("\x1b[1;38;5;111m")
         );
-        assert_eq!(DARK_PALETTE.accent.rgb, (125, 207, 255));
-        assert_eq!(DARK_PALETTE.link.rgb, (108, 140, 255));
-        assert_eq!(DARK_PALETTE.success.rgb, (52, 211, 153));
-        assert_eq!(DARK_PALETTE.warning.rgb, (251, 191, 36));
-        assert_eq!(DARK_PALETTE.danger.rgb, (251, 113, 133));
-        assert_eq!(DARK_PALETTE.heading_h3.rgb, (167, 139, 250));
     }
 
     #[test]

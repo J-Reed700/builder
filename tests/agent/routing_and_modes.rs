@@ -1284,10 +1284,10 @@ sys.exit(proc.wait())
         "{output}"
     );
     // 2) /plan on blocked shell execution
-    assert!(output.contains("Plan mode ON"), "{output}");
+    assert!(output.contains("Plan mode is on"), "{output}");
     assert!(!ws.path().join("blocked_in_plan").exists());
     // 3) /plan off transitioned to implementer with a model swap
-    assert!(output.contains("Plan mode OFF"), "{output}");
+    assert!(output.contains("Plan mode is off"), "{output}");
     assert!(output.contains("qwen4-35b-a3b"), "{output}");
     // 4) /escalate switched to the cloud profile and preserved history!
     assert!(output.contains("Escalated to reviewer"), "{output}");
@@ -1450,15 +1450,15 @@ sys.exit(proc.wait())
     let output = reader.await.unwrap();
     assert!(status.success(), "PTY exit failed:\n{output}");
     assert!(
-        output.contains("[p] Prefix (`printf` with any arguments)"),
+        output.contains("p always `printf` with any arguments"),
         "expected granular prefix prompt:\n{output}"
     );
     assert!(
-        !output.contains("[a] Always"),
-        "a shell command never offers [a] Always:\n{output}"
+        !output.contains("a always"),
+        "a shell command never offers to allow every command:\n{output}"
     );
     assert_eq!(
-        output.matches("Approval required").count(),
+        output.matches("Type a letter, then Enter").count(),
         1,
         "second printf must be auto-approved by session prefix:\n{output}"
     );

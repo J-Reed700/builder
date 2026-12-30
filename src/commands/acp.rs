@@ -772,7 +772,7 @@ fn permission_tool_call(
     let options = DiffOptions::with_theme(120, ui::theme::Theme::dark_256(), false);
     let body = match action {
         Action::Shell { command, .. } | Action::ShellBg { command } => ui::reveal(command),
-        _ => match render_action(action, &options) {
+        _ => match render_action(action, approval.lines(), &options) {
             Some(diff) => diff.lines.join("\n"),
             None => serde_json::to_string_pretty(&arguments).unwrap_or_default(),
         },
@@ -893,6 +893,7 @@ fn agent_event_to_acp_update(
             detail,
             note,
             failed,
+            change: _,
         } => {
             let call_id = active_tools
                 .iter()

@@ -57,9 +57,9 @@ const INDENT: &str = "    ";
 /// Columns between the label and value columns.
 const GAP: usize = 2;
 
-/// Panels share the banner's width budget so a session reads as one surface.
+/// The width of a panel, which is that of everything around it.
 pub fn width() -> usize {
-    (console::Term::stdout().size().1 as usize).clamp(32, 96)
+    super::measure(console::Term::stdout().size().1 as usize)
 }
 
 /// Group a count into thousands so long token and file totals stay readable.
@@ -120,7 +120,7 @@ pub fn render_with_theme(
     active_theme: theme::Theme,
     styled: bool,
 ) -> String {
-    let inner = width.saturating_sub(MARGIN.len() * 2).max(16);
+    let inner = width.saturating_sub(MARGIN.len()).max(16);
     let labels = rows
         .iter()
         .filter_map(|row| match row {
@@ -141,7 +141,7 @@ pub fn render_with_theme(
         .saturating_sub(heading.width() + trailing.width())
         .max(1);
     out.push_str(MARGIN);
-    out.push_str(&active_theme.accent_styled(&heading, styled));
+    out.push_str(&active_theme.title_styled(&heading, styled));
     if !trailing.is_empty() {
         out.push_str(&" ".repeat(spacing));
         out.push_str(&active_theme.muted_styled(&trailing, styled));
@@ -234,6 +234,7 @@ pub fn render_with_theme(
             }
         }
     }
+    out.truncate(out.trim_end_matches('\n').len());
     out
 }
 
@@ -256,8 +257,8 @@ mod tests {
             field("Estimated context", "42000 / 200000"),
         ];
         let lines = plain(&render("Session", "a1b2c3d4", &rows, 48));
-        assert_eq!(lines[0], "  Session                             a1b2c3d4");
-        assert_eq!(lines[1], format!("  {}", "─".repeat(44)));
+        assert_eq!(lines[0], "  Session                               a1b2c3d4");
+        assert_eq!(lines[1], format!("  {}", "─".repeat(46)));
         assert_eq!(lines[3], "  Conversation");
         assert_eq!(lines[4], "    Messages           128");
         assert_eq!(lines[5], "    Estimated context  42000 / 200000");

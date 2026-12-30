@@ -38,14 +38,13 @@ builder-remote-protocol = { path = "crates/builder-remote-protocol" }
 builder-store = { path = "crates/builder-store" }
 builder-tools = { path = "crates/builder-tools" }
 anyhow = "1"
+chrono = "0.4"
 clap = { version = "4", features = ["derive", "env"] }
 dunce = "1"
 shell-words = "1"
 console = "0.16"
 indicatif = "0.18"
 crossterm = "0.29"
-ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29", "std", "underline-color"] }
-tachyonfx = { version = "0.25", default-features = false, features = ["std"] }
 unicode-width = "0.2"
 unicode-segmentation = "1"
 serde_json = "1"
@@ -75,7 +74,6 @@ tempfile = "3"
 image = { version = "0.25", default-features = false, features = ["png"] }
 rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
-chrono = "0.4"
 
 # The hard-link count of an open file, which Windows keeps with its handle.
 [target.'cfg(windows)'.dependencies]

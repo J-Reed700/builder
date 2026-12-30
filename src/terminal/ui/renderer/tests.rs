@@ -92,16 +92,16 @@ mod event_tests {
         assert_eq!(long_duration(3599.4), "59m 59s");
         assert_eq!(long_duration(3600.0), "1h 00m");
         assert_eq!(long_duration(7384.0), "2h 03m");
-        assert_eq!(tool_label("read_file"), "Read file");
-        assert_eq!(tool_label("edit_file"), "Edit file");
-        assert_eq!(tool_label("multi_edit"), "Edit file");
-        assert_eq!(tool_label("subagent"), "Subagent");
-        assert_eq!(tool_label("write_file"), "Write file");
-        assert_eq!(tool_label("list_files"), "List files");
+        assert_eq!(tool_label("read_file"), "Read");
+        assert_eq!(tool_label("edit_file"), "Edit");
+        assert_eq!(tool_label("multi_edit"), "Edit");
+        assert_eq!(tool_label("subagent"), "Agent");
+        assert_eq!(tool_label("write_file"), "Write");
+        assert_eq!(tool_label("list_files"), "List");
         assert_eq!(tool_label("search"), "Search");
-        assert_eq!(tool_label("shell"), "Run command");
+        assert_eq!(tool_label("shell"), "Run");
         assert_eq!(tool_label("todo_write"), "Todo");
-        assert_eq!(tool_label("code_search"), "Code search");
+        assert_eq!(tool_label("code_search"), "Search");
         assert_eq!(tool_label("repo_lookup"), "Repo lookup");
         assert_eq!(tool_label("evil\x1b[31m_name"), "Evil name");
         assert_eq!(display_width("ab"), 2);
@@ -171,11 +171,23 @@ mod event_tests {
     #[test]
     fn tool_row_renders_delta_badges_snippets_and_grouped_reads() {
         let dark = Theme::dark_truecolor();
+        let change = builder_tools::FileChange {
+            action: builder_tools::Action::EditFile {
+                path: "src/lib.rs".into(),
+                old: "let old = 1;".into(),
+                new: "let new = 2;".into(),
+                replace_all: None,
+                start_anchor: None,
+                end_anchor: None,
+            },
+            lines: vec![Some(41)],
+        };
         let edit_lines = format_tool_result_lines(
             &ToolRowInput {
                 name: "edit_file",
                 detail: "src/lib.rs",
-                note: Some("+4 -2\n-let old = 1;\n+let new = 2;"),
+                note: None,
+                change: Some(&change),
                 failed: false,
                 elapsed: 0.2,
             },
@@ -191,10 +203,10 @@ mod event_tests {
             edit_lines[0]
         );
         let plain_first = console::strip_ansi_codes(&edit_lines[0]);
-        assert!(plain_first.contains("+4 -2"), "{plain_first}");
+        assert!(plain_first.contains("+1 -1"), "{plain_first}");
         let plain_snippet = console::strip_ansi_codes(&edit_lines[1]);
         assert!(
-            plain_snippet.contains("⎿  -let old = 1;"),
+            plain_snippet.starts_with("      41 - let old = 1;"),
             "{plain_snippet}"
         );
 
@@ -233,7 +245,7 @@ mod event_tests {
             dark,
             false,
         );
-        assert!(group.contains("Read 4 files"), "{group}");
+        assert!(group.contains("Read    4 files"), "{group}");
         assert!(group.contains("src/a.rs, src/b.rs, src/c.rs +1"), "{group}");
         // Batch 1 wall time = max(1, 2, 3) = 3s + Batch 2 (1s) = 4s (not 7s).
         assert!(group.contains("4.0s"), "{group}");
@@ -260,7 +272,7 @@ mod event_tests {
             dark,
             false,
         );
-        assert_eq!(empty_targets, "    ✓ Listed 2 paths");
+        assert_eq!(empty_targets, "  ✓ List    2 folders");
     }
 
     #[test]
@@ -300,6 +312,7 @@ mod event_tests {
                 name,
                 detail: "x",
                 note: Some(note),
+                change: None,
                 failed: true,
                 elapsed: 0.4,
             };
@@ -309,7 +322,7 @@ mod event_tests {
             "review_report",
             &"a reason that must stay readable ".repeat(3),
         );
-        assert!(long[0].contains("! Report      x"), "{long:?}");
+        assert!(long[0].contains("! Report  x"), "{long:?}");
         assert!(
             long.len() > 2
                 && long
@@ -320,10 +333,10 @@ mod event_tests {
 
         let command = rows("shell", "exit 101\nerror: no such crate");
         assert!(command[0].ends_with("exit 101"), "{command:?}");
-        assert_eq!(command[1].trim(), "⎿  error: no such crate");
+        assert_eq!(command[1].trim(), "error: no such crate");
 
         let held = rows("edit_file", "not run: the implementer makes changes");
-        assert!(held[0].contains("– Edit file"), "{held:?}");
+        assert!(held[0].contains("– Edit"), "{held:?}");
     }
 
     #[test]
@@ -396,9 +409,9 @@ mod event_tests {
         assert_eq!(renderer.prompt_size(), "a ~150k-token prompt");
 
         renderer.running = vec![running("read_file", "src/main.rs")];
-        assert_eq!(renderer.running_message(), "Read file  src/main.rs");
+        assert_eq!(renderer.running_message(), "Read  src/main.rs");
         renderer.running = vec![running("shell", "")];
-        assert_eq!(renderer.running_message(), "Run command");
+        assert_eq!(renderer.running_message(), "Run");
         renderer.running = vec![running("read_file", "a"), running("search", "b")];
         assert_eq!(renderer.running_message(), "Running 2 actions in parallel");
         renderer.running = vec![running("subagent", "map")];
@@ -540,6 +553,7 @@ mod event_tests {
             detail: "a.rs".into(),
             note: Some("12 lines".into()),
             failed: false,
+            change: None,
         });
         hide(&renderer);
         assert_eq!(renderer.tools, 1);
@@ -553,6 +567,7 @@ mod event_tests {
             detail: "map".into(),
             note: Some("report · 44 tool calls\nsecond line of the note".into()),
             failed: false,
+            change: None,
         });
         assert!(renderer.running.is_empty());
         assert!(renderer.subagents.is_empty());
@@ -569,6 +584,7 @@ mod event_tests {
             detail: "cargo test".into(),
             note: Some("exit 101".into()),
             failed: false,
+            change: None,
         });
         renderer.event(AgentEvent::ToolStarted {
             name: "edit_file".into(),
@@ -580,6 +596,7 @@ mod event_tests {
             detail: "a.rs".into(),
             note: Some("ERROR: no match".into()),
             failed: true,
+            change: None,
         });
         assert_eq!(renderer.tools, 4);
 
@@ -599,6 +616,7 @@ mod event_tests {
             detail: "1 item".into(),
             note: None,
             failed: false,
+            change: None,
         });
         renderer.event(AgentEvent::TodosUpdated(list));
 
@@ -743,6 +761,7 @@ mod event_tests {
                 detail: "a.rs".into(),
                 note: None,
                 failed: false,
+                change: None,
             },
             AgentEvent::SubagentProgress {
                 call_id: "c1".into(),
@@ -829,6 +848,7 @@ mod spacing_tests {
                 name: "edit_file",
                 detail: "src/lib.rs",
                 note: Some("+1 -1"),
+                change: None,
                 failed: false,
                 elapsed: 0.1,
             },
@@ -850,6 +870,7 @@ mod spacing_tests {
                 name: "read_file",
                 detail: "crates/very/deep/nested/directory/auth_module.rs",
                 note: None,
+                change: None,
                 failed: false,
                 elapsed: 0.1,
             },
@@ -898,6 +919,7 @@ mod spacing_tests {
             detail: "src/lib.rs".into(),
             note: Some("10 lines".into()),
             failed: false,
+            change: None,
         });
         renderer.pause_progress();
         renderer.finish();
@@ -958,12 +980,14 @@ mod spacing_tests {
             detail: "inspect-auth".into(),
             note: Some("verified".into()),
             failed: false,
+            change: None,
         });
         renderer.event(AgentEvent::ToolFinished {
             name: crate::terminal::ui::subagent_dock::RESEARCH_TOOL.into(),
             detail: "find token usage".into(),
             note: Some("3 matches".into()),
             failed: false,
+            change: None,
         });
 
         assert!(renderer.read_group.is_empty());
@@ -974,7 +998,7 @@ mod spacing_tests {
             false,
         );
         let joined = dock_lines.join("\n");
-        assert!(joined.contains("Subagents · 2 done"), "{joined}");
+        assert!(joined.contains("Subagents  2 done"), "{joined}");
         assert!(joined.contains("4.0k tok"), "{joined}");
         assert!(joined.contains("Subagent"), "{joined}");
         assert!(joined.contains("Research"), "{joined}");
@@ -1004,10 +1028,10 @@ mod spacing_tests {
         )
         .join("\n");
         assert!(
-            wait_lines.contains("1/1 slots busy · 1 waiting"),
+            wait_lines.contains("1 waiting · 2 done · 1 of 1 slots busy"),
             "{wait_lines}"
         );
-        assert!(wait_lines.contains("waiting for slot"), "{wait_lines}");
+        assert!(wait_lines.contains("waiting for a slot"), "{wait_lines}");
 
         // Drawing the panel would put the cursor back at the start of a line
         // of the answer that is still being written.

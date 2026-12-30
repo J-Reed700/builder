@@ -2,7 +2,7 @@
 //! rows with an aligned value column, a footer that explains the highlighted
 //! row, and the bounded line reader used by the plain-terminal fallbacks.
 use super::layout::{clip, ellipsize, wrap};
-use crate::terminal::ui::{safe, theme};
+use crate::terminal::ui::{measure, safe, theme};
 use crossterm::{
     cursor, execute, queue,
     terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
@@ -82,7 +82,7 @@ impl Value {
         match self {
             Self::On => theme::success(text),
             Self::Off => theme::muted(text),
-            Self::Number(_) => theme::title(text),
+            Self::Number(_) => text.to_owned(),
             Self::Text(_) => theme::muted(text),
             Self::Action => text.to_owned(),
         }
@@ -115,35 +115,44 @@ pub struct View<'a> {
 /// two-row margin. `scroll` is owned by the caller so resizing cannot jump.
 pub fn draw(view: &View<'_>, scroll: &mut usize) -> io::Result<()> {
     let (columns, rows) = terminal::size()?;
-    let width = (columns.clamp(24, 110) as usize).saturating_sub(4).max(16);
+    let width = measure(usize::from(columns)).saturating_sub(2).max(16);
     let height = rows.max(6) as usize;
     let note = wrap(&safe(view.note), width);
     let note = &note[..note.len().min(2)];
     // Short menus hug the top rather than stretching the footer to the bottom.
     let body = height
-        .saturating_sub(4 + note.len())
+        .saturating_sub(5 + note.len())
         .max(1)
         .min(view.rows.len().max(1));
 
     *scroll = clamp_scroll(*scroll, view.selected, view.rows.len(), body);
 
     let mut lines = Vec::with_capacity(height);
+    lines.push(String::new());
     let title = ellipsize(&safe(view.title), width);
     let subtitle = safe(view.subtitle);
     let gap = width.saturating_sub(title.width() + subtitle.width());
     lines.push(if gap > 0 && !subtitle.is_empty() {
         format!(
             "{}{}{}",
-            theme::accent(&title),
+            theme::title(&title),
             " ".repeat(gap),
             theme::muted(&subtitle)
         )
     } else {
-        theme::accent(&title)
+        theme::title(&title)
     });
     lines.push(theme::border(&"─".repeat(width)));
+    let column = value_column(view.rows, width);
+    // Groups stand apart where the whole menu still fits.
+    let is_group = |row: &Row| matches!(row, Row::Heading(_));
+    let gaps = view.rows.iter().skip(1).filter(|row| is_group(row)).count();
+    let roomy = view.rows.len() + gaps + 5 + note.len() <= height;
     for (index, row) in view.rows.iter().enumerate().skip(*scroll).take(body) {
-        lines.push(paint_row(row, index == view.selected, width));
+        if roomy && index > 0 && is_group(row) {
+            lines.push(String::new());
+        }
+        lines.push(paint_row(row, index == view.selected, width, column));
     }
     lines.push(theme::border(&"─".repeat(width)));
     for line in note {
@@ -181,32 +190,56 @@ fn clamp_scroll(scroll: usize, selected: usize, len: usize, body: usize) -> usiz
     scroll.clamp(lowest, highest).min(len.saturating_sub(body))
 }
 /// Columns between the label and value columns.
-const GAP: usize = 2;
+const GAP: usize = 4;
 
-fn paint_row(row: &Row, selected: bool, width: usize) -> String {
+/// Where the values start: beside the longest label, unless that leaves the
+/// longest value no room.
+fn value_column(rows: &[Row], width: usize) -> usize {
+    let widest = |cells: fn(&str, &Value) -> usize| {
+        rows.iter()
+            .filter_map(|row| match row {
+                Row::Heading(_) => None,
+                Row::Item { label, value } => Some(cells(label, value)),
+            })
+            .max()
+            .unwrap_or(0)
+    };
+    let labels = widest(|label, value| match value {
+        Value::Action => 0,
+        _ => safe(label).width(),
+    });
+    let values = widest(|_, value| safe(value.text()).width());
+    (2 + labels + GAP).min(width.saturating_sub(values).max(width / 2))
+}
+
+/// One row, its value at `column`.
+fn paint_row(row: &Row, selected: bool, width: usize, column: usize) -> String {
     let (label, value) = match row {
         Row::Heading(title) => {
-            return theme::title(&ellipsize(&safe(title), width));
+            return theme::muted(&ellipsize(&safe(title), width));
         }
         Row::Item { label, value } => (safe(label), value),
     };
-    let text = safe(value.text());
-    let label = ellipsize(&label, width.saturating_sub(text.width() + GAP + 2).max(1));
-    let pad = width
-        .saturating_sub(2 + label.width() + text.width())
-        .max(GAP);
-    if selected {
-        theme::selected(&format!("› {label}{}{text}", " ".repeat(pad)))
+    let text = ellipsize(&safe(value.text()), width.saturating_sub(column));
+    let room = if text.is_empty() {
+        width.saturating_sub(2)
     } else {
+        column.saturating_sub(3)
+    };
+    let label = ellipsize(&label, room);
+    let gap = if text.is_empty() {
+        String::new()
+    } else {
+        " ".repeat(column.saturating_sub(2 + label.width()))
+    };
+    if selected {
         format!(
-            "  {label}{}{}",
-            " ".repeat(pad),
-            if text.is_empty() {
-                String::new()
-            } else {
-                value.paint(&text)
-            }
+            "{}{gap}{}",
+            theme::selected(&format!("› {label}")),
+            theme::bold(&text)
         )
+    } else {
+        format!("  {label}{gap}{}", value.paint(&text))
     }
 }
 
@@ -296,35 +329,43 @@ pub(super) fn read_choice_from(input: &mut impl BufRead) -> io::Result<Option<St
 mod tests {
     use super::*;
 
-    fn plain(row: &Row, selected: bool, width: usize) -> String {
-        console::strip_ansi_codes(&paint_row(row, selected, width))
-            .trim_end()
-            .to_owned()
+    fn plain(row: &Row, selected: bool, width: usize, column: usize) -> String {
+        console::strip_ansi_codes(&paint_row(row, selected, width, column)).into_owned()
     }
 
     #[test]
-    fn values_align_to_the_right_edge_and_selection_marks_the_row() {
-        let row = item("Research pipeline", Value::On);
-        assert_eq!(plain(&row, false, 30), "  Research pipeline         On");
-        assert_eq!(plain(&row, true, 30), "› Research pipeline         On");
+    fn values_stand_in_one_column_beside_the_longest_label() {
+        let rows = [
+            heading("Research"),
+            item("Research pipeline", Value::On),
+            item("Agent rounds per run", Value::Number("100".into())),
+            item("Save and close, which has no value", Value::Action),
+        ];
+        let column = value_column(&rows, 60);
+        let lines: Vec<String> = rows
+            .iter()
+            .enumerate()
+            .map(|(at, row)| plain(row, at == 1, 60, column))
+            .collect();
         assert_eq!(
-            plain(
-                &item("Agent rounds per run", Value::Number("100".into())),
-                false,
-                30
-            ),
-            "  Agent rounds per run     100"
+            lines,
+            [
+                "Research",
+                "› Research pipeline       On",
+                "  Agent rounds per run    100",
+                "  Save and close, which has no value",
+            ]
         );
-        assert_eq!(plain(&heading("Research"), false, 30), "Research");
     }
 
     #[test]
     fn narrow_rows_keep_the_value_visible_by_clipping_the_label() {
         let row = item("Semantic candidate pool", Value::Number("120".into()));
-        let line = plain(&row, false, 16);
+        let column = value_column(std::slice::from_ref(&row), 16);
+        let line = plain(&row, false, 16, column);
         assert!(line.ends_with("120"), "{line:?}");
         assert!(line.contains('…'), "{line:?}");
-        assert!(console::strip_ansi_codes(&paint_row(&row, false, 16)).width() <= 16);
+        assert!(line.width() <= 16, "{line:?}");
     }
 
     #[test]

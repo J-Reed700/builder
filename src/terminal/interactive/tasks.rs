@@ -3,10 +3,11 @@
 use super::compaction::CompactionTask;
 use anyhow::Result;
 use builder::terminal::input::{
-    ComposerPoll,
+    ComposerPoll, Status,
     subagents::{AgentRow, AgentRowStatus, SlotSummaryRow},
     tasks::{
-        TaskEntry, TasksOutcome, TranscriptOutcome, TranscriptView, browse_tasks, view_transcript,
+        TaskEntry, TasksOutcome, TranscriptEntry, TranscriptOutcome, TranscriptView, browse_tasks,
+        view_transcript,
     },
 };
 use builder_app::agent::{Agent, FollowupSubagentRequest, SubagentManager, SubagentSnapshot};
@@ -40,8 +41,11 @@ impl ComposerPoll for InteractivePoll<'_> {
             .unwrap_or_default()
     }
 
-    fn status_update(&mut self) -> Option<String> {
-        self.compaction.as_deref().map(CompactionTask::status)
+    fn status_update(&mut self) -> Option<Status> {
+        self.compaction.as_deref().map(|task| Status {
+            note: task.status(),
+            ..Status::default()
+        })
     }
 
     fn agent_rows(&mut self) -> Option<(u64, Vec<AgentRow>)> {
@@ -219,7 +223,7 @@ pub(super) fn handle_tasks_command(
         TasksOutcome::Close => Ok(()),
         TasksOutcome::Stop(id) => {
             if subagents.stop(&agent.session, &id) {
-                println!("\n  Stopped subagent.");
+                builder::terminal::ui::say("Stopped subagent.");
             }
             Ok(())
         }
@@ -239,31 +243,23 @@ pub(super) fn inspect_subagent_transcript(
     let entries = build_task_entries(store, subagents, &agent.session)?;
     let meta = entries.into_iter().find(|e| e.session_id == session_id);
     let history = store.history_messages(session_id)?;
-    let messages: Vec<(String, String)> = history
-        .into_iter()
-        .filter(|m| m.role != Role::System)
-        .map(|m| {
-            let role = match m.role {
-                Role::User => "User".to_owned(),
-                Role::Assistant => "Assistant".to_owned(),
-                Role::Tool => format!("Tool {}", m.tool_call_id.as_deref().unwrap_or("")),
-                Role::System => "System".to_owned(),
-            };
-            let mut body = m.content.unwrap_or_default();
-            if !m.tool_calls.is_empty() {
-                let calls: Vec<String> = m
-                    .tool_calls
-                    .iter()
-                    .map(|c| format!("{}({})", c.function.name, c.function.arguments))
-                    .collect();
-                if !body.is_empty() {
-                    body.push('\n');
-                }
-                body.push_str(&calls.join("\n"));
+    let mut messages = Vec::new();
+    for message in history {
+        let text = message.content.filter(|content| !content.trim().is_empty());
+        messages.extend(match message.role {
+            Role::System => None,
+            Role::User => text.map(TranscriptEntry::Sent),
+            Role::Assistant => text.map(TranscriptEntry::Said),
+            Role::Tool => text.map(TranscriptEntry::Returned),
+        });
+        messages.extend(message.tool_calls.into_iter().map(|call| {
+            let function = call.function;
+            TranscriptEntry::Called {
+                detail: builder_tools::call_summary(&function.name, &function.arguments),
+                name: function.name,
             }
-            (role, body)
-        })
-        .collect();
+        }));
+    }
 
     let (
         call_id,
@@ -322,7 +318,7 @@ pub(super) fn inspect_subagent_transcript(
         TranscriptOutcome::Close => Ok(()),
         TranscriptOutcome::Stop(id) => {
             if subagents.stop(&agent.session, &id) {
-                println!("\n  Stopped subagent.");
+                builder::terminal::ui::say("Stopped subagent.");
             }
             Ok(())
         }
@@ -358,7 +354,9 @@ pub(super) fn inspect_subagent_transcript(
                         gate_active,
                     },
                 )?;
-                println!("\n  Sent follow-up message to subagent (running in background).");
+                builder::terminal::ui::say(
+                    "Sent follow-up message to subagent (running in background).",
+                );
             }
             Ok(())
         }

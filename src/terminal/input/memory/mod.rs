@@ -741,7 +741,7 @@ mod tests {
         let mut state = loaded(&notes);
         let last = |state: &ManagerState| {
             let lines = render_manager(state, 100, 24);
-            console::strip_ansi_codes(&lines[lines.len() - 2]).into_owned()
+            console::strip_ansi_codes(&lines[lines.len() - 1]).into_owned()
         };
         assert!(last(&state).contains("consolidate"));
         state.handle_key(key(KeyCode::Char('d')), &mut notes);

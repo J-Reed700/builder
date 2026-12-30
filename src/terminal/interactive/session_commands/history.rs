@@ -39,8 +39,8 @@ pub(super) fn parse_undo_args(command: &str) -> Result<usize> {
 /// with no path to put back: name the pictures of every message that went.
 fn name_pictures(pictures: &[String]) {
     if !pictures.is_empty() {
-        eprintln!(
-            "  The rewound {} had {} attached ({}); {} not restored. Attach again with /image PATH or by naming the path.",
+        ui::say(&format!(
+            "The rewound {} had {} attached ({}); {} not restored. Attach again with /image PATH or by naming the path.",
             if pictures.len() == 1 {
                 "message"
             } else {
@@ -56,8 +56,8 @@ fn name_pictures(pictures: &[String]) {
                 "it is"
             } else {
                 "they are"
-            },
-        );
+            }
+        ));
     }
 }
 
@@ -80,22 +80,22 @@ pub(in crate::interactive) fn handle_rewind_command(
     agent.clear_mask_watermark();
     editor.set_draft(&outcome.prompt)?;
     if keep_files {
-        println!("Rewound last turn (files kept). Edit and press Enter to resend.");
+        ui::say("Rewound last turn (files kept). Edit and press Enter to resend.");
     } else if outcome.files.is_empty() {
-        println!("Rewound last turn. Edit and press Enter to resend.");
+        ui::say("Rewound last turn. Edit and press Enter to resend.");
     } else {
-        println!(
+        ui::say(&format!(
             "Rewound last turn. {} Edit and press Enter to resend.",
             outcome.files.format_summary()
-        );
+        ));
     }
     name_pictures(&outcome.pictures);
     for warning in &outcome.files.warnings {
-        eprintln!("  Warning: {}", ui::safe(warning));
+        ui::warn(warning);
     }
     if outcome.uncertain > 0 {
-        eprintln!(
-            "An interrupted tool had an uncertain outcome — check the workspace before resending."
+        ui::warn(
+            "An interrupted tool had an uncertain outcome — check the workspace before resending.",
         );
     }
     Ok(())
@@ -117,14 +117,17 @@ pub(in crate::interactive) fn handle_undo_command(
     } else {
         format!("last {} turns", outcome.turns_undone)
     };
-    println!("Undid {label}. {}", outcome.files.format_summary());
+    ui::say(&format!(
+        "Undid {label}. {}",
+        outcome.files.format_summary()
+    ));
     name_pictures(&outcome.pictures);
     for warning in &outcome.files.warnings {
-        eprintln!("  Warning: {}", ui::safe(warning));
+        ui::warn(warning);
     }
     if outcome.uncertain > 0 {
-        eprintln!(
-            "An interrupted tool has an uncertain outcome. Inspect the workspace before continuing."
+        ui::warn(
+            "An interrupted tool has an uncertain outcome. Inspect the workspace before continuing.",
         );
     }
     Ok(())

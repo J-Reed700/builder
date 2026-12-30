@@ -215,7 +215,7 @@ mod tests {
         }
         // Wrapped, the link text is still one styled run.
         let out = render("[a [b] c d e](http://u)\n", Mode::Styled, 80, 1);
-        assert!(out.contains("\x1b[38;5;75ma [b] c d e\x1b[39m"), "{out:?}");
+        assert!(out.contains("\x1b[38;5;111ma [b] c d e\x1b[39m"), "{out:?}");
     }
 
     #[test]
@@ -233,10 +233,10 @@ mod tests {
         let doc = "[x](http://a/`b) and *more* text `code` here\n";
         for chunk in [usize::MAX, 1, 3] {
             let out = render(doc, Mode::Styled, 80, chunk);
-            assert!(out.contains("\x1b[38;5;75mx\x1b[39m"), "{chunk}: {out:?}");
+            assert!(out.contains("\x1b[38;5;111mx\x1b[39m"), "{chunk}: {out:?}");
             assert!(out.contains("\x1b[3mmore\x1b[23m"), "{chunk}: {out:?}");
             assert!(
-                out.contains("\x1b[38;5;180mcode\x1b[39m"),
+                out.contains("\x1b[38;5;147mcode\x1b[39m"),
                 "{chunk}: {out:?}"
             );
         }

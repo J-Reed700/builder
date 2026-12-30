@@ -14,7 +14,6 @@ use builder_app::{
 use builder_core::domain::session::{JournalRepository, TurnRepository};
 use builder_provider::Endpoint;
 use builder_store::Store;
-use console::style;
 
 pub(super) async fn run_single_review(
     raw_arguments: &str,
@@ -30,14 +29,7 @@ pub(super) async fn run_single_review(
         "/review needs tools, and this profile has them off"
     );
     maintenance::stop(idle_work).await;
-    eprintln!(
-        "{}",
-        style(format!(
-            "Preparing a review of {}…",
-            ui::safe(&target.to_string())
-        ))
-        .dim()
-    );
+    ui::aside(&format!("Preparing a review of {target}…"));
     let root = agent.workspace.root().to_path_buf();
     let gathered = tokio::task::spawn_blocking(move || intake::prepare(&root, &target)).await??;
     let (brief, prompt) = prepare_brief(&gathered, agent.workspace.root())?;
@@ -71,16 +63,14 @@ pub(super) async fn run_single_review(
         } else {
             format!("/review {raw_arguments}")
         };
-        eprintln!(
-            "{} The review stopped before its report{}. Run {} again to restart it.",
-            style("!").yellow(),
+        ui::warn(&format!(
+            "The review stopped before its report{}. Run {command} again to restart it.",
             if had_checkout {
                 ", and its checkout is removed"
             } else {
                 ""
-            },
-            ui::safe(&command)
-        );
+            }
+        ));
     }
     if idle_work.is_none() {
         *idle_work = start_idle_work(agent, state);

@@ -284,14 +284,12 @@ subagent_parallel = 1
         threading.Thread(target=endpoint.serve_forever, daemon=True).start()
         try:
             terminal.expect("Ask Builder")
-            terminal.expect("● local ·")
-            terminal.expect("^K Palette")
+            terminal.expect("nextgen-test")
 
             # 1. Ctrl+K opens the palette over the draft; Esc gives the draft back
             terminal.send("half a thought")
             mark = len(terminal.output)
             terminal.send(b"\x0b")
-            terminal.expect("Command Palette", mark)
             terminal.expect("/help", mark)
             mark = len(terminal.output)
             terminal.send(b"\x1b")
@@ -313,7 +311,7 @@ subagent_parallel = 1
             terminal.send("follow up queued\r")
             terminal.expect("↳ Queued: follow up queued", mark)
             terminal.expect("Reply #1 ok.", mark)
-            terminal.expect("Running queued:", mark)
+            terminal.expect("› follow up queued", mark)
             after = terminal.expect("Reply #3 ok.", mark)
             terminal.expect("Ask Builder", after)
 
@@ -333,16 +331,15 @@ subagent_parallel = 1
             mark = len(terminal.output)
             terminal.send("read both files\r")
             after = terminal.expect("Reply #5 ok.", mark)
-            terminal.expect("2 tools completed", after)
-            terminal.expect("[^O expand]", after)
+            terminal.expect("Ask Builder", after)
             expand_mark = len(terminal.output)
             terminal.send(b"\x0f")
-            terminal.expect("[^O collapse]", expand_mark)
-            terminal.expect("├─ Read file src/auth.rs", expand_mark)
-            terminal.expect("└─ Read file src/lib.rs", expand_mark)
+            terminal.expect("ctrl+o hides the tools", expand_mark)
+            terminal.expect("src/auth.rs", expand_mark)
+            terminal.expect("src/lib.rs", expand_mark)
             collapse_mark = len(terminal.output)
             terminal.send(b"\x0f")
-            terminal.expect("[^O expand]", collapse_mark)
+            terminal.expect("Tools hidden", collapse_mark)
 
             # 4. A paste during a turn is one draft, and Ctrl+C gives back what
             #    was queued instead of sending it.
@@ -371,35 +368,33 @@ subagent_parallel = 1
             # 5. The subagent panel: working, waiting for a slot, folded with Ctrl+T
             mark = len(terminal.output)
             terminal.send("delegate parallel work\r")
-            terminal.expect("Subagents ·", mark, timeout=12)
+            terminal.expect("Subagents  ", mark, timeout=12)
             after = terminal.expect("Delegation summary ok.", mark, timeout=12)
             terminal.expect("Ask Builder", after)
-            terminal.expect("Subagents ·", after)
-            terminal.expect("1/1 slots busy", after)
-            terminal.expect("waiting for slot", after)
+            terminal.expect("Subagents  ", after)
+            terminal.expect("1 of 1 slots busy", after)
+            terminal.expect("waiting for a slot", after)
             terminal.expect("working", after)
             terminal.expect("tok", after)
-            terminal.expect("Subagent", after)
             terminal.expect("Research", after)
-            terminal.expect("^T Agents", after)
 
             clean_seg = ANSI_RE.sub(
                 "", terminal.output[mark:].decode("utf-8", errors="replace")
             )
             clean_lines = [ln for ln in clean_seg.splitlines() if ln.strip()]
-            assert not any("✓ Subagent" in ln and "│" not in ln for ln in clean_lines), (
+            assert not any("✓ Agent" in ln for ln in clean_lines), (
                 f"Static inline ✓ Subagent leaked into chat scrollback:\n{clean_seg}"
             )
-            assert not any("✓ Research" in ln and "│" not in ln for ln in clean_lines), (
+            assert not any("✓ Research" in ln and "observe" not in ln for ln in clean_lines), (
                 f"Static inline ✓ Research leaked into chat scrollback:\n{clean_seg}"
             )
 
             toggle_mark = len(terminal.output)
             terminal.send(b"\x14")
-            terminal.expect("[^T expand]", toggle_mark)
+            terminal.expect("ctrl+t opens", toggle_mark)
             expand_mark = len(terminal.output)
             terminal.send(b"\x14")
-            terminal.expect("[^T toggle", expand_mark)
+            terminal.expect("inspect-lib", expand_mark)
             Endpoint.panel_seen.set()
 
             # 6. Two foreground subagents share one slot: the second waits, and its
@@ -411,7 +406,7 @@ subagent_parallel = 1
 
             fg_mark = len(terminal.output)
             terminal.send("delegate foreground work\r")
-            terminal.expect("waiting for slot", fg_mark, timeout=12)
+            terminal.expect("waiting for a slot", fg_mark, timeout=12)
             Endpoint.wait_seen.set()
             fg_done = terminal.expect("Foreground delegation ok.", fg_mark, timeout=15)
             terminal.expect("Ask Builder", fg_done)
@@ -421,9 +416,9 @@ subagent_parallel = 1
             fg_turn_clean = ANSI_RE.sub(
                 "", terminal.output[fg_mark:fg_done].decode("utf-8", errors="replace")
             )
-            assert "1/1 slots busy" in fg_turn_clean, fg_turn_clean
+            assert "1 of 1 slots busy" in fg_turn_clean, fg_turn_clean
             assert "working" in fg_turn_clean, fg_turn_clean
-            assert "waiting for slot" in fg_turn_clean, fg_turn_clean
+            assert "waiting for a slot" in fg_turn_clean, fg_turn_clean
             assert "2 working" not in fg_turn_clean, (
                 f"Queued foreground agent falsely reported as working:\n{fg_turn_clean}"
             )
@@ -431,12 +426,7 @@ subagent_parallel = 1
             fg_final_clean = ANSI_RE.sub(
                 "", terminal.output[fg_done:].decode("utf-8", errors="replace")
             )
-            # The tool list names the subagents too, on "├─" and "└─" rows.
-            panel_lines = [
-                ln
-                for ln in fg_final_clean.splitlines()
-                if "│" in ln and "├─" not in ln and "└─" not in ln
-            ]
+            panel_lines = fg_final_clean.splitlines()
             slow_lines = [ln for ln in panel_lines if "fg-slow" in ln]
             fast_lines = [ln for ln in panel_lines if "fg-fast" in ln]
             assert slow_lines and fast_lines, fg_final_clean
@@ -446,7 +436,7 @@ subagent_parallel = 1
             assert "done" in fast_line and "tok" in fast_line, fast_line
 
             def parse_secs(row_line):
-                m = re.search(r"(\d+(?:\.\d+)?)(ms|s)\s*│", row_line)
+                m = re.search(r"(\d+(?:\.\d+)?)(ms|s)\s*$", row_line)
                 assert m, f"Missing active duration in row: {row_line}"
                 val = float(m.group(1))
                 return val / 1000.0 if m.group(2) == "ms" else val

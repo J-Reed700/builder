@@ -99,10 +99,7 @@ impl Markdown {
             Kind::Inline(Open {
                 quotes,
                 ..Open::new(
-                    format!(
-                        "{lead}{} ",
-                        this.coloured(this.theme.palette.accent, marker)
-                    ),
+                    format!("{lead}{} ", this.coloured(this.theme.palette.muted, marker)),
                     format!("{lead}{}", sp(cells(marker) + 1)),
                     start,
                 )
@@ -140,7 +137,7 @@ impl Markdown {
             }
         }
         if matches!(first, '-' | '*' | '+') && it[1..].starts_with(' ') {
-            return item(self, &first.to_string(), at + 2);
+            return item(self, "•", at + 2);
         }
         let tt = it.trim_end();
         if matches!(first, '-' | '*' | '_') && tt.chars().all(|c| c == first) {
@@ -182,7 +179,7 @@ mod tests {
     use crate::terminal::ui::theme::Theme;
 
     #[test]
-    fn headings_lose_their_hashes_and_have_distinct_hierarchy() {
+    fn headings_lose_their_hashes_and_the_deeper_ones_step_back() {
         let text = plain(
             "# Title\n\n### Sub *head*\n\none two three four five six seven\n",
             24,
@@ -195,22 +192,20 @@ mod tests {
         let h1 = render_with_theme("# One\n", Mode::Styled, dark, false, 40, usize::MAX);
         let h2 = render_with_theme("## Two\n", Mode::Styled, dark, false, 40, usize::MAX);
         let h3 = render_with_theme("### Three\n", Mode::Styled, dark, false, 40, usize::MAX);
-        assert_eq!(h1, "    \x1b[1;4;38;5;117mOne\x1b[0m\n");
-        assert_eq!(h2, "    \x1b[1;38;5;153mTwo\x1b[0m\n");
-        assert_eq!(h3, "    \x1b[1;38;5;183mThree\x1b[0m\n");
-        assert_ne!(h1, h2);
-        assert_ne!(h2, h3);
+        assert_eq!(h1, "    \x1b[1mOne\x1b[0m\n");
+        assert_eq!(h2, "    \x1b[1mTwo\x1b[0m\n");
+        assert_eq!(h3, "    \x1b[1;38;5;245mThree\x1b[0m\n");
     }
 
     #[test]
-    fn lists_keep_markers_and_hang_wrapped_lines() {
+    fn lists_hang_their_wrapped_lines() {
         let text = plain(
             "- alpha beta gamma delta\n  - nested item that wraps around\n10. ten ten ten ten ten\n",
             22,
         );
         assert_eq!(
             text,
-            "    - alpha beta gamma\n      delta\n      - nested item\n        that wraps\n        around\n    10. ten ten ten\n        ten ten\n"
+            "    • alpha beta gamma\n      delta\n      • nested item\n        that wraps\n        around\n    10. ten ten ten\n        ten ten\n"
         );
     }
 
@@ -221,18 +216,16 @@ mod tests {
             "    │ quoted text\n    │ │ deeper\n"
         );
         assert_eq!(plain("---\n", 20), format!("    {}\n", "─".repeat(16)));
-        assert_eq!(plain("a - b\n- - -\n", 40), "    a - b\n    - - -\n");
+        assert_eq!(plain("a - b\n- - -\n", 40), "    a - b\n    • - -\n");
     }
 
     #[test]
-    fn fenced_code_preserves_language_frame_and_highlights_tokens() {
+    fn fenced_code_is_set_in_and_highlighted() {
         let doc = "```rust\nlet  **x** = `a`;   // a long trailing comment here\n  indented\n```\nafter\n";
         let text = plain(doc, 32);
         let lines: Vec<&str> = text.lines().collect();
-        assert!(lines[0].starts_with("    ╭─ rust ─"), "{lines:?}");
-        assert!(lines[1].starts_with("    │ let  **x** = `a`;"), "{lines:?}");
-        assert!(lines.contains(&"    │   indented"), "{lines:?}");
-        assert!(lines.iter().any(|l| l.starts_with("    ╰─")), "{lines:?}");
+        assert!(lines[0].starts_with("      let  **x** = `a`;"), "{lines:?}");
+        assert!(lines.contains(&"        indented"), "{lines:?}");
         assert_eq!(*lines.last().unwrap(), "    after");
         assert!(!text.contains("```"));
 
@@ -250,11 +243,12 @@ mod tests {
             let doc = format!("  ```\n{wide}x\n  {wide}y\n    z\n  ```\n");
             let text = plain(&doc, 40);
             let lines: Vec<&str> = text.lines().collect();
-            assert!(lines[0].starts_with("      ╭─"), "{wide:?}: {lines:?}");
-            assert_eq!(lines[1], format!("      │ {wide}x"), "{wide:?}");
-            assert_eq!(lines[2], format!("      │ {wide}y"), "{wide:?}");
-            assert_eq!(lines[3], "      │   z", "{wide:?}");
-            assert!(lines[4].starts_with("      ╰─"), "{wide:?}: {lines:?}");
+            let code = [format!("{wide}x"), format!("{wide}y"), "  z".into()];
+            assert_eq!(
+                lines,
+                code.map(|line| format!("        {line}")),
+                "{wide:?}"
+            );
         }
     }
 }

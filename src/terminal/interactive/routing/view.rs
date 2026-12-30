@@ -22,9 +22,9 @@ pub(super) fn print_table(state: &session::Session) {
         }
     };
     println!(
-        "\n  {} {}",
-        ui::theme::accent("Routing"),
-        ui::theme::muted(&format!("· {}", ui::safe(&state.profile_name)))
+        "\n    {}  {}",
+        ui::theme::title("Routing"),
+        ui::theme::muted(&ui::safe(&state.profile_name))
     );
     for row in &table.rows {
         println!(
@@ -76,20 +76,21 @@ pub(super) fn print_table(state: &session::Session) {
         "{}",
         ui::paragraph("    panel        ", COLUMN, &panel_line, str::to_owned)
     );
-    println!(
-        "    {:<12} {}{}",
+    ui::say(&format!(
+        "{:<12} {}{}",
         "stall",
         if table.escalate_on_stall { "on" } else { "off" },
         origin("routing.escalate_on_stall")
-    );
-    println!(
-        "    {:<12} {}{}",
+    ));
+    ui::say(&format!(
+        "{:<12} {}{}",
         "cycles",
         table.max_review_cycles,
         origin("routing.max_review_cycles")
-    );
+    ));
     if let Some(note) = plan_mode_note(state) {
-        println!("\n{}", ui::paragraph("  ", "  ", &note, str::to_owned));
+        println!();
+        ui::say(&note);
     }
     println!();
 }

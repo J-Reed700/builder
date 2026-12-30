@@ -3,7 +3,6 @@
 use super::image_render::ImagePreview;
 use super::safe;
 use super::theme::{Color, ColorDepth, Theme};
-use std::fmt::Write as _;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -373,36 +372,47 @@ pub struct EditorSegment {
 }
 
 /// Row inside the inline `@` file / `/` command / reverse search popup.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PopupRow {
-    pub text: String,
+    pub label: String,
+    /// What the label does, already padded to its column.
+    pub detail: String,
     pub selected: bool,
     /// Optional line anchor hint (e.g. `#42-55`) rendered right-aligned.
     pub anchor_hint: Option<String>,
-    /// Character indices inside `text` matched by fuzzy query for highlighting.
+    /// Character indices inside `label` matched by fuzzy query.
     pub match_indices: Vec<usize>,
+}
+
+/// The line under the prompt: the session on the left, how full its context is
+/// on the right.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Status {
+    /// What is out of the ordinary: plan mode, a paused turn, a compaction.
+    pub note: String,
+    /// The model, its effort and the approval mode.
+    pub session: String,
+    pub context_percent: Option<usize>,
 }
 
 /// Complete view-model rendered by [`render_inline_viewport`].
 #[derive(Clone, Debug, Default)]
 pub struct ViewportFrame {
+    /// Lines above the prompt, with their own margin and colours.
     pub subagent_dock_lines: Vec<String>,
     pub queued_prompts: Vec<String>,
     pub editor_lines: Vec<Vec<EditorSegment>>,
-    pub editor_line_widths: Vec<usize>,
     pub is_empty: bool,
     pub cursor_line: usize,
     pub cursor_col: usize,
-    pub palette_open: bool,
     pub detail_label: String,
     pub popup_rows: Vec<PopupRow>,
+    /// Lines below the prompt, with their own margin and colours.
     pub panel_lines: Vec<String>,
-    pub panel_focused: bool,
     pub image_previews: Vec<ImagePreview>,
+    /// What the keys do right now. It takes the place of the status.
     pub hint: String,
-    pub status: String,
-    pub status_label: String,
-    pub context_percent: Option<u8>,
+    pub status: Status,
 }
 
 /// Output of [`render_inline_viewport`].
@@ -410,515 +420,294 @@ pub struct ViewportFrame {
 pub struct RenderedViewport {
     pub buffer: Buffer,
     pub cursor: (u16, u16),
-    pub status_area: Option<Rect>,
-    pub editor_area: Rect,
-    pub image_area: Option<Rect>,
+}
+
+/// The column marks stand in, and the one text starts in.
+const GUTTER: u16 = 2;
+const TEXT: u16 = 4;
+const PLACEHOLDER: &str = "Ask Builder…";
+const PLACEHOLDER_KEYS: &str = "   / commands   @ files";
+
+/// A window too small for the rules around the prompt.
+pub fn is_compact(width: u16, height: u16) -> bool {
+    width < 24 || height < 7
+}
+
+/// The cells a line of the draft may take.
+pub fn editor_width(width: u16, height: u16) -> usize {
+    if is_compact(width, height) {
+        usize::from(width).saturating_sub(3).max(1)
+    } else {
+        super::measure(usize::from(width)) - usize::from(TEXT)
+    }
+}
+
+/// The styles of the prompt area. Text and background are the terminal's own.
+struct Styles {
+    accent: Style,
+    mark: Style,
+    muted: Style,
+    rule: Style,
+    warning: Style,
+    danger: Style,
+}
+
+impl Styles {
+    fn new(theme: Theme) -> Self {
+        let fg = |color: Color| Style::default().fg(theme.to_cell_color(color));
+        Self {
+            accent: fg(theme.palette.accent),
+            mark: fg(theme.palette.accent).bold(),
+            muted: fg(theme.palette.muted),
+            rule: fg(theme.palette.border),
+            warning: fg(theme.palette.warning),
+            danger: fg(theme.palette.danger),
+        }
+    }
 }
 
 /// Render [`ViewportFrame`] into an inline cell-grid [`Buffer`] sized to `width`
-/// and capped at `max_height` rows. Supports full framed layout and compact
-/// (`width < 24 || height < 7`) fallback without overflowing cells.
+/// and capped at `max_height` rows.
 pub fn render_inline_viewport(
     frame: &ViewportFrame,
     width: u16,
     max_height: u16,
     active_theme: Theme,
-    styled: bool,
 ) -> RenderedViewport {
     let width = width.max(1);
     let max_height = max_height.max(1);
-    let depth = active_theme.depth;
-    let c = |color: Color| CellColor::from_theme_color(color, depth);
-
-    if width < 24 || max_height < 7 {
-        return render_compact_viewport(frame, width, max_height, active_theme);
+    let styles = Styles::new(active_theme);
+    if is_compact(width, max_height) {
+        return render_compact_viewport(frame, width, max_height, &styles);
     }
 
-    let available_rows = usize::from(max_height.saturating_sub(1)).max(1);
-    let queued_rows = frame.queued_prompts.len().min(3);
-    // A menu the person opened comes before what is only for looking at.
-    let popup_rows = frame
-        .popup_rows
-        .len()
-        .min(9)
-        .min(available_rows.saturating_sub(5 + queued_rows));
-    let dock_rows = frame
-        .subagent_dock_lines
-        .len()
-        .min(10)
-        .min(available_rows.saturating_sub(5 + queued_rows + popup_rows));
-    let image_rows = if frame.image_previews.is_empty() || available_rows < 10 {
-        0
-    } else {
-        3.min(available_rows.saturating_sub(7 + dock_rows + queued_rows + popup_rows))
+    // An empty row above, two rules, one line of draft and the status always
+    // show.
+    const FIXED: usize = 5;
+    let available = usize::from(max_height - 1);
+    let mut room = available - FIXED;
+    let mut take = |wanted: usize, most: usize| {
+        let rows = wanted.min(most).min(room);
+        room -= rows;
+        rows
     };
-    let panel_rows =
-        frame.panel_lines.len().min(10).min(
-            available_rows.saturating_sub(5 + dock_rows + queued_rows + image_rows + popup_rows),
-        );
-    let body_budget = available_rows
-        .saturating_sub(4 + dock_rows + popup_rows + panel_rows + queued_rows + image_rows)
-        .max(1);
+    let queued_rows = take(frame.queued_prompts.len(), 3);
+    // A menu the person opened comes before what is only for looking at.
+    let popup_rows = take(frame.popup_rows.len(), 9);
     let body_cap = if popup_rows > 0 {
         6
     } else {
         (usize::from(max_height) / 3).clamp(6, 10)
     };
-    let visible = frame
-        .editor_lines
-        .len()
-        .max(1)
-        .min(body_budget)
-        .min(body_cap)
-        .max(1);
+    let visible = 1 + take(frame.editor_lines.len().saturating_sub(1), body_cap - 1);
+    // The dock is set off from the prompt by an empty row.
+    let dock_rows = match frame.subagent_dock_lines.len() {
+        0 => 0,
+        lines => take(lines + 1, 11).saturating_sub(1),
+    };
+    let image_rows = if frame.image_previews.is_empty() || available < 10 {
+        0
+    } else {
+        take(3, 3)
+    };
+    let panel_rows = take(frame.panel_lines.len(), 10);
     let offset = frame.cursor_line.saturating_sub(visible - 1);
+    let dock_gap = usize::from(dock_rows > 0);
+    let total = dock_rows + dock_gap + queued_rows + FIXED - 1
+        + visible
+        + image_rows
+        + popup_rows
+        + panel_rows;
 
-    let total_rows = (dock_rows + queued_rows + 4 + visible + image_rows + popup_rows + panel_rows)
-        .min(available_rows)
-        .max(1);
-    let mut buf = Buffer::empty(Rect::new(0, 0, width, total_rows as u16));
+    let mut buf = Buffer::empty(Rect::new(0, 0, width, total as u16));
+    let right = super::measure(usize::from(width));
+    let across = right - usize::from(GUTTER);
+    let text_width = right - usize::from(TEXT);
+    let mut y: u16 = 1;
 
-    let card_bg = match (active_theme.polarity, depth) {
-        (super::theme::Polarity::Dark, ColorDepth::TrueColor) => Some(CellColor::Rgb(20, 24, 34)),
-        (super::theme::Polarity::Dark, ColorDepth::Color256) => Some(CellColor::Indexed(234)),
-        (super::theme::Polarity::Light, ColorDepth::TrueColor) => {
-            Some(CellColor::Rgb(246, 247, 251))
-        }
-        (super::theme::Polarity::Light, ColorDepth::Color256) => Some(CellColor::Indexed(255)),
-    };
-    let dock_bg = match (active_theme.polarity, depth) {
-        (super::theme::Polarity::Dark, ColorDepth::TrueColor) => Some(CellColor::Rgb(15, 19, 29)),
-        (super::theme::Polarity::Dark, ColorDepth::Color256) => Some(CellColor::Indexed(233)),
-        (super::theme::Polarity::Light, ColorDepth::TrueColor) => {
-            Some(CellColor::Rgb(240, 243, 249))
-        }
-        (super::theme::Polarity::Light, ColorDepth::Color256) => Some(CellColor::Indexed(254)),
-    };
-    let pill_bg = Some(c(active_theme.palette.selected_bg));
-    let on_bg = |mut s: Style, bg: Option<CellColor>| -> Style {
-        if styled && let Some(bg_c) = bg {
-            s.bg = Some(bg_c);
-        }
-        s
-    };
-
-    let border_style = on_bg(Style::default().fg(c(active_theme.palette.link)), card_bg);
-    let dock_border_style = on_bg(Style::default().fg(c(active_theme.palette.link)), dock_bg);
-    let accent_style = on_bg(
-        Style::default().fg(c(active_theme.palette.accent)).bold(),
-        card_bg,
-    );
-    let muted_style = Style::default().fg(c(active_theme.palette.muted));
-    let card_muted_style = on_bg(muted_style, card_bg);
-    let text_style = Style::default().fg(c(active_theme.palette.title));
-    let card_text_style = on_bg(text_style, card_bg);
-    let warning_style = Style::default().fg(c(active_theme.palette.warning)).bold();
-    let success_style = Style::default().fg(c(active_theme.palette.success));
-    let danger_style = Style::default().fg(c(active_theme.palette.danger));
-    let selected_style = Style::default()
-        .fg(c(active_theme.palette.selected_fg))
-        .bg(c(active_theme.palette.selected_bg))
-        .bold();
-    let paste_style = Style::default()
-        .fg(c(active_theme.palette.paste_fg))
-        .bg(c(active_theme.palette.paste_bg));
-
-    let box_x = 2u16;
-    let box_w = usize::from(width).saturating_sub(4).max(4);
-    let inner_w = box_w.saturating_sub(2);
-    let content_w = usize::from(width).saturating_sub(10).max(1);
-
-    let fill_row_bg = |buf: &mut Buffer, row_y: u16, x0: u16, w: usize, bg: Option<CellColor>| {
-        if styled && let Some(bg_c) = bg {
-            let s = Style::default().bg(bg_c);
-            for dx in 0..w {
-                let x = x0.saturating_add(dx as u16);
-                if let Some(cell) = buf.cell_mut(x, row_y) {
-                    cell.style = s;
-                }
-            }
-        }
-    };
-
-    let mut y: u16 = 0;
-
-    // 0. Subagent panel above the composer
     for line in frame.subagent_dock_lines.iter().take(dock_rows) {
-        if y >= total_rows as u16 {
-            break;
-        }
-        fill_row_bg(&mut buf, y, box_x, box_w, dock_bg);
-        let stripped = console::strip_ansi_codes(line);
-        // The panel is drawn with its own margin; here it lines up with the
-        // composer.
-        let row = safe(stripped.strip_prefix("  ").unwrap_or(&stripped));
-        let clipped = clip_str(&row, box_w.max(1));
-        let style = if clipped.starts_with("╭") || clipped.starts_with("╰") {
-            dock_border_style
-        } else if clipped.contains("✕") {
-            on_bg(danger_style, dock_bg)
-        } else if clipped.contains("■") {
-            on_bg(muted_style, dock_bg)
-        } else if clipped.contains("⏸")
-            || clipped.contains("⏳")
-            || clipped.contains("waiting for slot")
-        {
-            on_bg(warning_style, dock_bg)
-        } else if clipped.contains("✓") {
-            on_bg(success_style, dock_bg)
-        } else if clipped.contains("⠋")
-            || clipped.contains("⠙")
-            || clipped.contains("⠹")
-            || clipped.contains("⠸")
-            || clipped.contains("⠼")
-            || clipped.contains("⠴")
-            || clipped.contains("⠦")
-            || clipped.contains("⠧")
-            || clipped.contains("⠇")
-            || clipped.contains("⠏")
-        {
-            on_bg(
-                Style::default().fg(c(active_theme.palette.accent)).bold(),
-                dock_bg,
-            )
-        } else {
-            on_bg(text_style, dock_bg)
-        };
-        buf.set_string(box_x, y, &clipped, style);
+        set_ansi_string(&mut buf, 0, y, line, Style::default());
         y += 1;
     }
+    y += dock_gap as u16;
 
-    // 1. Queued prompt rows above composer
     for queued in frame.queued_prompts.iter().take(queued_rows) {
-        if y >= total_rows as u16 {
-            break;
-        }
-        fill_row_bg(&mut buf, y, box_x, box_w, pill_bg);
-        let clean = safe(queued);
-        let right_tag = "next turn";
-        let max_left = box_w.saturating_sub(14 + right_tag.len());
-        let preview = clip_str(&clean, max_left);
-        buf.set_string(
-            box_x + 1,
-            y,
-            "↳ Queued: ",
-            on_bg(
-                Style::default().fg(c(active_theme.palette.accent)).bold(),
-                pill_bg,
-            ),
-        );
-        buf.set_string(box_x + 11, y, &preview, on_bg(text_style, pill_bg));
-        let rx = box_x + box_w.saturating_sub(right_tag.len() + 1) as u16;
-        if rx > box_x + 11 {
-            buf.set_string(rx, y, right_tag, on_bg(muted_style, pill_bg));
-        }
+        const NEXT: &str = "Next  ";
+        let x = buf.set_string(GUTTER, y, "↳ ", styles.accent);
+        let x = buf.set_string(x, y, NEXT, styles.muted);
+        let preview = clip_str(&safe(queued), text_width.saturating_sub(NEXT.len()));
+        buf.set_string(x, y, &preview, Style::default());
         y += 1;
     }
 
-    // 2. Top rounded border
-    let editor_top_y = y;
-    if y < total_rows as u16 {
-        fill_row_bg(&mut buf, y, box_x, box_w, card_bg);
-        let title = if frame.palette_open {
-            "Command Palette"
-        } else {
-            "Message"
-        };
-        let label = clip_str(title, inner_w.saturating_sub(3));
-        let label_cells = label.width();
-        if inner_w < label_cells + 3 {
-            let line = format!("╭{}╮", "─".repeat(inner_w));
-            buf.set_string(box_x, y, &line, border_style);
-        } else {
-            let fill = inner_w.saturating_sub(label_cells + 3);
-            let mut cx = buf.set_string(box_x, y, "╭─ ", border_style);
-            cx = buf.set_string(cx, y, &label, accent_style);
-            let tail = format!(" {}╮", "─".repeat(fill));
-            buf.set_string(cx, y, &tail, border_style);
+    let rule = "─".repeat(across);
+    buf.set_string(GUTTER, y, &rule, styles.rule);
+    y += 1;
+    let editor_top = y;
+    for row in 0..visible {
+        if row == 0 {
+            buf.set_string(GUTTER, y, "›", styles.mark);
         }
-        y += 1;
-    }
-
-    // 3. Editor body lines
-    for row_idx in 0..visible {
-        if y >= total_rows as u16 {
-            break;
-        }
-        fill_row_bg(&mut buf, y, box_x, box_w, card_bg);
-        let line_idx = offset + row_idx;
-        buf.set_string(box_x, y, "│ ", border_style);
-        let prompt_str = if line_idx == frame.cursor_line {
-            "› "
-        } else {
-            "  "
-        };
-        let mut cx = buf.set_string(box_x + 2, y, prompt_str, accent_style);
-
-        if frame.is_empty && row_idx == 0 {
-            let placeholder = clip_str("Ask Builder…", content_w);
-            buf.set_string(cx, y, &placeholder, card_muted_style);
-        } else if let Some(segments) = frame.editor_lines.get(line_idx) {
-            for seg in segments {
-                let seg_style = match seg.kind {
-                    SegmentKind::Text => card_text_style,
-                    SegmentKind::Paste => paste_style,
-                    SegmentKind::File => accent_style,
-                    SegmentKind::Image => on_bg(success_style, card_bg),
+        if frame.is_empty {
+            // Clear of the cursor, which would hide its first letter.
+            let x = TEXT + 1;
+            let room = text_width - 1;
+            let mut text = PLACEHOLDER.to_owned();
+            if PLACEHOLDER.width() + PLACEHOLDER_KEYS.width() <= room {
+                text.push_str(PLACEHOLDER_KEYS);
+            }
+            buf.set_string(x, y, &clip_str(&text, room), styles.muted);
+        } else if let Some(segments) = frame.editor_lines.get(offset + row) {
+            let mut x = TEXT;
+            for segment in segments {
+                let style = match segment.kind {
+                    SegmentKind::Text => Style::default(),
+                    SegmentKind::Paste | SegmentKind::File | SegmentKind::Image => styles.accent,
                 };
-                cx = buf.set_string(cx, y, &safe(&seg.text), seg_style);
+                x = buf.set_string(x, y, &safe(&segment.text), style);
             }
         }
-        let right_border_x = box_x + box_w as u16 - 1;
-        buf.set_string(right_border_x, y, "│", border_style);
         y += 1;
     }
-
-    // 4. Bottom rounded border with optional line/file/image detail
-    if y < total_rows as u16 {
-        fill_row_bg(&mut buf, y, box_x, box_w, card_bg);
-        if frame.detail_label.is_empty() {
-            let line = format!("╰{}╯", "─".repeat(inner_w));
-            buf.set_string(box_x, y, &line, border_style);
-        } else {
-            let detail = clip_str(&safe(&frame.detail_label), inner_w.saturating_sub(2));
-            let detail_cells = detail.width();
-            let left_fill = inner_w.saturating_sub(detail_cells + 1);
-            let mut cx = buf.set_string(
-                box_x,
-                y,
-                &format!("╰{}", "─".repeat(left_fill)),
-                border_style,
-            );
-            cx = buf.set_string(cx, y, &detail, card_muted_style);
-            buf.set_string(cx, y, "─╯", border_style);
-        }
-        y += 1;
+    buf.set_string(GUTTER, y, &rule, styles.rule);
+    if !frame.detail_label.is_empty() {
+        let detail = clip_str(&safe(&frame.detail_label), across.saturating_sub(4));
+        let x = right.saturating_sub(detail.width() + 2) as u16;
+        buf.set_string(x, y, &detail, styles.muted);
     }
-    let editor_area = Rect::new(
-        box_x,
-        editor_top_y,
-        box_w as u16,
-        y.saturating_sub(editor_top_y),
-    );
+    y += 1;
 
-    // 5. Inline image preview (latest attached image)
-    let image_area = if image_rows > 0
+    if image_rows > 0
         && let Some(preview) = frame.image_previews.last()
-        && y < total_rows as u16
     {
-        let rect = Rect::new(
-            box_x,
-            y,
-            (box_w as u16).min(36),
-            (image_rows as u16).min(total_rows as u16 - y),
-        );
-        preview.render_to_buffer(rect, &mut buf);
-        y += rect.height;
-        Some(rect)
-    } else {
-        None
-    };
+        let area = Rect::new(TEXT, y, (text_width as u16).min(36), image_rows as u16);
+        preview.render_to_buffer(area, &mut buf);
+        y += area.height;
+    }
 
-    // 6. Popup rows (command menu / @ fuzzy picker / reverse search)
     for row in frame.popup_rows.iter().take(popup_rows) {
-        if y >= total_rows as u16 {
-            break;
-        }
-        let clean_text = safe(&row.text);
-        let anchor = row.anchor_hint.as_deref().map(safe).unwrap_or_default();
-        let anchor_space = if anchor.is_empty() {
-            0
-        } else {
-            anchor.width() + 2
-        };
-        let avail = box_w.saturating_sub(anchor_space);
-        let clipped = clip_str(&clean_text, avail);
-        let base_style = if row.selected {
-            selected_style
-        } else {
-            muted_style
-        };
-        if row.selected {
-            let padded = format!(
-                "{clipped}{}",
-                " ".repeat(box_w.saturating_sub(clipped.width()))
-            );
-            buf.set_string(box_x, y, &padded, selected_style);
-        } else {
-            buf.set_string(box_x, y, &clipped, base_style);
-        }
-        if !row.match_indices.is_empty() && !row.selected {
-            // Highlight matched characters inside the path text with accent color.
-            let mut char_x = box_x;
-            for (ci, g) in clipped.graphemes(true).enumerate() {
-                let gw = g.width() as u16;
-                if row.match_indices.contains(&ci) {
-                    buf.set_string(char_x, y, g, accent_style);
-                }
-                char_x = char_x.saturating_add(gw);
-            }
-        }
-        if !anchor.is_empty() {
-            let ax = box_x + box_w.saturating_sub(anchor.width()) as u16;
-            buf.set_string(ax, y, &anchor, accent_style);
-        }
+        draw_popup_row(&mut buf, y, row, right, &styles);
         y += 1;
     }
 
-    // 6. Collapsible tool / subagent panel rows
-    // Where they do not all fit, the newest are shown.
-    for (line, in_card) in fit_panel_lines(&frame.panel_lines, panel_rows) {
-        if y >= total_rows as u16 {
-            break;
-        }
-        if in_card {
-            // A card says what each of its cells means, so its own colors are kept.
-            fill_row_bg(&mut buf, y, box_x, box_w, card_bg);
-            set_ansi_string(&mut buf, box_x, y, &line, on_bg(Style::default(), card_bg));
-            y += 1;
-            continue;
-        }
-        let clipped = clip_str(&safe(&console::strip_ansi_codes(&line)), usize::from(width));
-        let style = if clipped.contains("◇") {
-            warning_style
-        } else if clipped.contains("✗") || clipped.contains("■") {
-            danger_style
-        } else if clipped.contains("◐") || clipped.contains("✓") {
-            success_style
-        } else {
-            muted_style
-        };
-        buf.set_string(0, y, &clipped, style);
+    for line in fit_panel_lines(&frame.panel_lines, panel_rows) {
+        set_ansi_string(&mut buf, 0, y, line, Style::default());
         y += 1;
     }
 
-    // 7. Hint row
-    if y < total_rows as u16 {
-        let clipped = clip_str(&safe(&frame.hint), box_w);
-        buf.set_string(box_x, y, &clipped, muted_style);
-        y += 1;
-    }
+    draw_status(&mut buf, GUTTER, y, right, frame, &styles);
 
-    // 8. Status footer (`● profile · approval · pct% ctx` + shortcut hints)
-    let status_area = if y < total_rows as u16 {
-        let dock_rect = Rect::new(box_x, y, box_w as u16, 1);
-        let right_hints = "^T Agents · ^K Palette · Shift+⏎ Newline";
-        let dock_left = build_status_dock_left(frame);
-        let left_clean = safe(&dock_left);
-        if box_w > left_clean.width() + right_hints.width() + 4 && !frame.status_label.is_empty() {
-            let mut cx = box_x;
-            cx = buf.set_string(cx, y, "● ", success_style);
-            let rest = left_clean.strip_prefix("● ").unwrap_or(&left_clean);
-            buf.set_string(cx, y, rest, muted_style);
-            let rx = box_x + (box_w - right_hints.width()) as u16;
-            buf.set_string(rx, y, right_hints, muted_style);
-        } else {
-            let clipped = clip_str(&safe(&frame.status), box_w);
-            let status_style = if clipped.starts_with("Paused") {
-                warning_style
-            } else if clipped.starts_with("Saved") {
-                success_style
-            } else {
-                muted_style
-            };
-            buf.set_string(box_x, y, &clipped, status_style);
-        }
-        Some(dock_rect)
-    } else {
-        None
-    };
-
-    let _ = styled;
-    let cursor_row =
-        (dock_rows + queued_rows + 1 + frame.cursor_line.saturating_sub(offset)) as u16;
-    let cursor_col = ((frame.cursor_col + 6) as u16).min(width.saturating_sub(1));
-
+    let cursor_row = editor_top + frame.cursor_line.saturating_sub(offset) as u16;
     RenderedViewport {
         buffer: buf,
-        cursor: (
-            cursor_col,
-            cursor_row.min(total_rows.saturating_sub(1) as u16),
-        ),
-        status_area,
-        editor_area,
-        image_area,
+        cursor: ((TEXT + frame.cursor_col as u16).min(width - 1), cursor_row),
     }
 }
 
+fn draw_popup_row(buf: &mut Buffer, y: u16, row: &PopupRow, right: usize, styles: &Styles) {
+    let anchor = row.anchor_hint.as_deref().map(safe).unwrap_or_default();
+    let taken = if anchor.is_empty() {
+        0
+    } else {
+        anchor.width() + 2
+    };
+    let room = right.saturating_sub(usize::from(TEXT) + taken);
+    let label = clip_str(&safe(&row.label), room);
+    let label_style = if row.selected {
+        buf.set_string(GUTTER, y, "›", styles.mark);
+        styles.mark
+    } else {
+        Style::default()
+    };
+    let mut x = TEXT;
+    for (at, grapheme) in label.graphemes(true).enumerate() {
+        let style = if row.match_indices.contains(&at) {
+            styles.mark
+        } else {
+            label_style
+        };
+        x = buf.set_string(x, y, grapheme, style);
+    }
+    let detail = clip_str(&safe(&row.detail), room.saturating_sub(label.width()));
+    buf.set_string(x, y, &detail, styles.muted);
+    if !anchor.is_empty() {
+        let x = right.saturating_sub(anchor.width()) as u16;
+        buf.set_string(x, y, &anchor, styles.accent);
+    }
+}
+
+/// One row: what the keys do when that matters, the session otherwise, and how
+/// full the context is at the right edge.
+fn draw_status(
+    buf: &mut Buffer,
+    left: u16,
+    y: u16,
+    right: usize,
+    frame: &ViewportFrame,
+    styles: &Styles,
+) {
+    let status = &frame.status;
+    let (context, context_style) = match status.context_percent {
+        None => (String::new(), styles.muted),
+        Some(percent @ 0..80) => (format!("{percent}% context"), styles.muted),
+        Some(percent @ 80..100) => (format!("{percent}% context"), styles.warning),
+        Some(_) => ("context full".into(), styles.danger),
+    };
+    let room = right.saturating_sub(usize::from(left));
+    let context_fits = !context.is_empty() && room >= context.width() + 12;
+    let room = if context_fits {
+        buf.set_string((right - context.width()) as u16, y, &context, context_style);
+        room - context.width() - 2
+    } else {
+        room
+    };
+    if !frame.hint.is_empty() {
+        buf.set_string(left, y, &clip_str(&safe(&frame.hint), room), styles.muted);
+        return;
+    }
+    let note = clip_str(&safe(&status.note), room);
+    let mut x = buf.set_string(left, y, &note, styles.warning);
+    let mut room = room.saturating_sub(note.width());
+    if !note.is_empty() && !status.session.is_empty() {
+        x = buf.set_string(x, y, &clip_str(" · ", room), styles.muted);
+        room = room.saturating_sub(3);
+    }
+    buf.set_string(x, y, &clip_str(&safe(&status.session), room), styles.muted);
+}
+
+/// The prompt without its rules, for a window with no room for them.
 fn render_compact_viewport(
     frame: &ViewportFrame,
     width: u16,
     max_height: u16,
-    active_theme: Theme,
+    styles: &Styles,
 ) -> RenderedViewport {
-    let depth = active_theme.depth;
-    let c = |color: Color| CellColor::from_theme_color(color, depth);
-    let accent_style = Style::default().fg(c(active_theme.palette.accent)).bold();
-    let muted_style = Style::default().fg(c(active_theme.palette.muted));
-
-    let rows = usize::from(max_height.saturating_sub(1)).clamp(1, 3);
-    let mut buf = Buffer::empty(Rect::new(0, 0, width, rows as u16));
-    let content_w = usize::from(width).saturating_sub(3).max(1);
-
-    let mut cx = buf.set_string(0, 0, "› ", accent_style);
+    let rows = (max_height - 1).clamp(1, 2);
+    let mut buf = Buffer::empty(Rect::new(0, 0, width, rows));
+    let mut x = buf.set_string(0, 0, "› ", styles.mark);
     if frame.is_empty {
-        buf.set_string(cx, 0, &clip_str("Ask Builder…", content_w), muted_style);
+        let room = usize::from(width).saturating_sub(4);
+        buf.set_string(x + 1, 0, &clip_str(PLACEHOLDER, room), styles.muted);
     } else if let Some(segments) = frame.editor_lines.get(frame.cursor_line) {
-        for seg in segments {
-            cx = buf.set_string(cx, 0, &safe(&seg.text), Style::default());
+        for segment in segments {
+            x = buf.set_string(x, 0, &safe(&segment.text), Style::default());
         }
     }
-    if rows >= 2 {
-        buf.set_string(
-            0,
-            1,
-            &clip_str(&safe(&frame.hint), usize::from(width).saturating_sub(1)),
-            muted_style,
-        );
+    if rows > 1 {
+        draw_status(&mut buf, 0, 1, usize::from(width) - 1, frame, styles);
     }
-    if rows >= 3 {
-        buf.set_string(
-            0,
-            2,
-            &clip_str(&safe(&frame.status), usize::from(width).saturating_sub(1)),
-            muted_style,
-        );
-    }
-    let cursor_col = ((frame.cursor_col + 2) as u16).min(width.saturating_sub(1));
     RenderedViewport {
         buffer: buf,
-        cursor: (cursor_col, 0),
-        status_area: (rows >= 3).then_some(Rect::new(0, 2, width, 1)),
-        editor_area: Rect::new(0, 0, width, 1),
-        image_area: None,
+        cursor: ((frame.cursor_col as u16 + 2).min(width - 1), 0),
     }
 }
 
-/// The panel lines that fit in `rows`, each with whether it belongs to a card.
-/// The newest stay, but a card always keeps its header: it holds the count, the
-/// failure mark and the key that closes it. A single row shows it unframed.
-fn fit_panel_lines(lines: &[String], rows: usize) -> Vec<(String, bool)> {
-    let top = lines
-        .iter()
-        .position(|line| console::strip_ansi_codes(line).starts_with('╭'))
-        .unwrap_or(lines.len());
-    let (before, card) = lines.split_at(top);
-    let mut shown: Vec<(String, bool)> = before
-        .iter()
-        .skip((before.len() + card.len()).saturating_sub(rows))
-        .map(|line| (line.clone(), false))
-        .collect();
-    let room = rows.min(card.len());
-    match room {
-        0 => {}
-        1 => shown.push((card[0].replace(['╭', '─', '╮'], " "), true)),
-        _ => {
-            shown.push((card[0].clone(), true));
-            let rest = &card[card.len() - (room - 1)..];
-            shown.extend(rest.iter().map(|line| (line.clone(), true)));
-        }
-    }
-    shown
+/// The panel lines that fit in `rows`: the first, which says what the panel is,
+/// and the newest of the others.
+fn fit_panel_lines(lines: &[String], rows: usize) -> impl Iterator<Item = &String> {
+    let (head, rest) = lines.split_at(lines.len().min(1).min(rows));
+    let skip = rest.len() - rest.len().min(rows - head.len());
+    head.iter().chain(rest.iter().skip(skip))
 }
 
 /// Write `text` with the colors its SGR codes give it, over `base`.
@@ -970,17 +759,6 @@ fn apply_sgr(code: &str, mut style: Style, base: Style) -> Style {
     style
 }
 
-fn build_status_dock_left(frame: &ViewportFrame) -> String {
-    if frame.status_label.is_empty() {
-        return frame.status.clone();
-    }
-    let mut out = format!("● {}", frame.status_label);
-    if let Some(pct) = frame.context_percent {
-        let _ = write!(out, " · {pct}% ctx");
-    }
-    out
-}
-
 fn clip_str(text: &str, max_cells: usize) -> String {
     if text.width() <= max_cells {
         return text.to_owned();
@@ -1007,161 +785,167 @@ fn clip_str(text: &str, max_cells: usize) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn renders_framed_viewport_with_queue_picker_and_status_dock() {
-        let frame = ViewportFrame {
-            subagent_dock_lines: vec![
-                "╭─ Subagents · 1/1 slots busy · 1 waiting · 12.4k tok ─ [^T toggle · ↓ inspect] ─╮".into(),
-                "│ ⠋ Subagent  inspect-auth · working · sonnet-4 · 12.4k tok · reading src/auth.rs          2.4s │".into(),
-                "╰───────────────────────────────────────────────────────────────────────────────────────────────╯".into(),
-            ],
-            queued_prompts: vec!["run cargo test".into()],
-            editor_lines: vec![vec![EditorSegment {
-                text: "check @auth.rs".into(),
-                kind: SegmentKind::Text,
-            }]],
-            editor_line_widths: vec![14],
-            is_empty: false,
-            cursor_line: 0,
-            cursor_col: 14,
-            palette_open: false,
-            detail_label: " 1 file ".into(),
-            popup_rows: vec![PopupRow {
-                text: "› @src/auth.rs".into(),
-                selected: true,
-                anchor_hint: Some("#42-55".into()),
-                match_indices: vec![6, 7, 8, 9],
-            }],
-            panel_lines: vec!["✓ 3 tools completed (0.4s · parallel)".into()],
-            panel_focused: false,
-            image_previews: Vec::new(),
-            hint: "enter send".into(),
-            status: "Saved · local · approve changes · 34% context".into(),
-            status_label: "local · approve changes".into(),
-            context_percent: Some(34),
-        };
+    fn draw(frame: &ViewportFrame, width: u16, height: u16) -> Buffer {
+        render_inline_viewport(frame, width, height, Theme::dark_truecolor()).buffer
+    }
 
-        let rendered = render_inline_viewport(&frame, 100, 24, Theme::dark_truecolor(), true);
-        let text = rendered.buffer.plain_text();
-        let dock_pos = text.find("Subagents").expect("dock header rendered");
-        let queued_pos = text
-            .find("↳ Queued: run cargo test")
-            .expect("queued prompt rendered");
-        let composer_pos = text.find("╭─ Message").expect("composer rendered");
-        let timeline_pos = text
-            .find("✓ 3 tools completed")
-            .expect("tool timeline rendered");
-        assert!(dock_pos < queued_pos && queued_pos < composer_pos);
-        assert!(composer_pos < timeline_pos);
-        assert!(text.contains("1 file"), "{text}");
-        assert!(text.contains("#42-55"), "{text}");
-        assert!(
-            text.contains("● local · approve changes · 34% ctx"),
-            "{text}"
-        );
-        assert!(
-            text.contains("^T Agents · ^K Palette · Shift+⏎ Newline"),
-            "{text}"
-        );
+    fn typed(text: &str) -> Vec<Vec<EditorSegment>> {
+        vec![vec![EditorSegment {
+            text: text.into(),
+            kind: SegmentKind::Text,
+        }]]
     }
 
     #[test]
-    fn compact_viewport_handles_sub_24x7_terminals_without_overflow() {
+    fn everything_around_the_prompt_shares_its_margins() {
+        let frame = ViewportFrame {
+            subagent_dock_lines: vec!["  Subagents  1 working".into()],
+            queued_prompts: vec!["run cargo test".into()],
+            editor_lines: typed("check @auth.rs"),
+            cursor_col: 14,
+            detail_label: " 1 file ".into(),
+            popup_rows: vec![PopupRow {
+                label: "@src/auth.rs".into(),
+                selected: true,
+                anchor_hint: Some("#42-55".into()),
+                match_indices: vec![5, 6, 7, 8],
+                ..PopupRow::default()
+            }],
+            panel_lines: vec!["  3 tools".into()],
+            status: Status {
+                note: "plan".into(),
+                session: "qwen3 · asks first".into(),
+                context_percent: Some(34),
+            },
+            ..ViewportFrame::default()
+        };
+        let rendered = render_inline_viewport(&frame, 62, 24, Theme::dark_truecolor());
+        assert_eq!(
+            rendered
+                .buffer
+                .plain_text()
+                .lines()
+                .map(str::trim_end)
+                .collect::<Vec<_>>(),
+            [
+                "",
+                "  Subagents  1 working",
+                "",
+                "  ↳ Next  run cargo test",
+                "  ──────────────────────────────────────────────────────────",
+                "  › check @auth.rs",
+                "  ──────────────────────────────────────────────── 1 file ──",
+                "  › @src/auth.rs                                      #42-55",
+                "  3 tools",
+                "  plan · qwen3 · asks first                      34% context",
+            ]
+        );
+        assert_eq!(rendered.cursor, (18, 5));
+    }
+
+    #[test]
+    fn an_empty_prompt_says_what_can_be_typed_without_hiding_under_the_cursor() {
         let frame = ViewportFrame {
             is_empty: true,
-            hint: "hint".into(),
-            status: "Saved".into(),
-            ..Default::default()
+            ..ViewportFrame::default()
         };
-        let rendered = render_inline_viewport(&frame, 20, 5, Theme::dark_256(), true);
-        assert!(rendered.buffer.area.width <= 20);
-        assert!(rendered.buffer.area.height <= 4);
-        let text = rendered.buffer.plain_text();
-        assert!(text.contains("Ask Builder"), "{text}");
-        for y in 0..rendered.buffer.area.height {
-            assert!(rendered.buffer.row_text(y).width() <= 20);
+        let rendered = render_inline_viewport(&frame, 80, 24, Theme::dark_truecolor());
+        assert_eq!(rendered.cursor, (4, 2));
+        let row = rendered.buffer.row_text(2);
+        assert_eq!(row.trim_end(), "  ›  Ask Builder…   / commands   @ files");
+    }
+
+    #[test]
+    fn a_hint_takes_the_place_of_the_session_and_a_full_context_says_so() {
+        let mut frame = ViewportFrame {
+            hint: "esc cancel".into(),
+            status: Status {
+                session: "qwen3".into(),
+                context_percent: Some(260),
+                ..Status::default()
+            },
+            ..ViewportFrame::default()
+        };
+        let text = draw(&frame, 80, 24).plain_text();
+        assert!(
+            text.contains("esc cancel") && !text.contains("qwen3"),
+            "{text}"
+        );
+        assert!(text.contains("context full"), "{text}");
+        frame.hint.clear();
+        assert!(draw(&frame, 80, 24).plain_text().contains("qwen3"));
+    }
+
+    #[test]
+    fn no_window_is_too_small_and_no_row_too_long() {
+        let row = |i: usize| PopupRow {
+            label: format!("/command{i}"),
+            detail: "  what it does, at length".into(),
+            ..PopupRow::default()
+        };
+        let frame = ViewportFrame {
+            subagent_dock_lines: (0..8).map(|i| format!("  agent {i}")).collect(),
+            queued_prompts: vec!["next".into(); 5],
+            editor_lines: vec![typed("words").remove(0); 20],
+            cursor_line: 19,
+            popup_rows: (0..12).map(row).collect(),
+            panel_lines: (0..30).map(|i| format!("  tool {i}")).collect(),
+            status: Status {
+                note: "paused".into(),
+                session: "a-long-model-name · high · asks first".into(),
+                context_percent: Some(85),
+            },
+            ..ViewportFrame::default()
+        };
+        for width in 1..60 {
+            for height in 1..40 {
+                let out = render_inline_viewport(&frame, width, height, Theme::dark_256());
+                assert!(out.buffer.area.height < height.max(2), "{width}x{height}");
+                assert!(out.cursor.1 < out.buffer.area.height);
+                for y in 0..out.buffer.area.height {
+                    assert!(out.buffer.row_text(y).width() <= usize::from(width));
+                }
+            }
         }
     }
 
     #[test]
-    fn ansi_roundtrip_renders_cleanly() {
-        let frame = ViewportFrame {
-            editor_lines: vec![vec![EditorSegment {
-                text: "!cargo test".into(),
-                kind: SegmentKind::Text,
-            }]],
-            editor_line_widths: vec![11],
-            ..Default::default()
-        };
-        let rendered = render_inline_viewport(&frame, 80, 16, Theme::dark_truecolor(), true);
-        let ansi_lines = rendered.buffer.to_ansi_lines(true);
-        assert!(ansi_lines.iter().any(|l| l.contains("\x1b[")));
-        let stripped: Vec<String> = ansi_lines
-            .iter()
-            .map(|l| console::strip_ansi_codes(l).into_owned())
-            .collect();
-        assert!(stripped.join("\n").contains("!cargo test"));
-    }
-
-    #[test]
-    fn a_card_keeps_its_header_and_its_own_colors() {
-        let red = "\x1b[38;2;250;1;2;48;2;20;24;34m";
-        let mut card = vec![format!("{red}╭ ! 12 tools ── [^O collapse] ╮\x1b[0m")];
-        card.extend((0..12).map(|i| format!("│ ├─ Read file failed_{i}.rs │")));
-        card.push("╰──────╯".into());
-        let frame = ViewportFrame {
-            is_empty: true,
-            panel_lines: card,
-            ..Default::default()
-        };
-        let draw = |height| {
-            render_inline_viewport(&frame, 80, height, Theme::dark_truecolor(), true).buffer
-        };
-
-        let tall = draw(30);
-        let text = tall.plain_text();
-        assert!(text.contains("! 12 tools") && text.contains("[^O collapse]"));
-        assert!(text.contains("failed_11.rs") && !text.contains("failed_0.rs"));
-        let find = |needle: &str| {
-            (0..tall.area.height)
-                .find(|y| tall.row_text(*y).contains(needle))
-                .unwrap()
-        };
-        let red = Some(CellColor::Rgb(250, 1, 2));
-        assert_eq!(tall.cell(4, find("! 12 tools")).unwrap().style.fg, red);
-        assert_eq!(tall.cell(4, find("failed_11.rs")).unwrap().style.fg, None);
-
-        let short = draw(7).plain_text();
-        assert!(short.contains("! 12 tools"), "{short}");
-        assert!(!short.contains("╰──────╯"), "{short}");
-    }
-
-    #[test]
-    fn an_open_menu_comes_first_and_the_newest_tools_stay() {
-        let row = |i: usize| PopupRow {
-            text: format!("  /command{i}"),
-            selected: i == 7,
-            anchor_hint: None,
-            match_indices: Vec::new(),
-        };
+    fn an_open_menu_comes_first_and_a_panel_keeps_its_title_and_newest_rows() {
         let mut frame = ViewportFrame {
             is_empty: true,
-            subagent_dock_lines: (0..8).map(|i| format!("agent {i}")).collect(),
-            panel_lines: (0..30).map(|i| format!("tool {i}")).collect(),
-            ..Default::default()
+            panel_lines: (0..30).map(|i| format!("  tool {i}")).collect(),
+            ..ViewportFrame::default()
         };
-        let draw = |frame: &ViewportFrame| {
-            render_inline_viewport(frame, 80, 24, Theme::dark_truecolor(), true)
-                .buffer
-                .plain_text()
-        };
-        let idle = draw(&frame);
+        let idle = draw(&frame, 80, 24).plain_text();
         assert!(
-            idle.contains("tool 29") && !idle.contains("tool 0"),
+            idle.contains("tool 0") && idle.contains("tool 29"),
             "{idle}"
         );
-        frame.popup_rows = (0..8).map(row).collect();
-        let open = draw(&frame);
-        assert!(open.contains("/command7"), "{open}");
+        assert!(!idle.contains("tool 20"), "{idle}");
+        frame.popup_rows = (0..9)
+            .map(|i| PopupRow {
+                label: format!("/command{i}"),
+                ..PopupRow::default()
+            })
+            .collect();
+        let open = draw(&frame, 80, 16).plain_text();
+        assert!(open.contains("/command8"), "{open}");
+    }
+
+    #[test]
+    fn a_line_with_its_own_colours_keeps_them() {
+        let frame = ViewportFrame {
+            panel_lines: vec!["  \x1b[38;2;250;1;2m!\x1b[0m 12 tools".into()],
+            ..ViewportFrame::default()
+        };
+        let buffer = draw(&frame, 80, 24);
+        let y = (0..buffer.area.height)
+            .find(|y| buffer.row_text(*y).contains("12 tools"))
+            .unwrap();
+        let red = Some(CellColor::Rgb(250, 1, 2));
+        assert_eq!(buffer.cell(2, y).unwrap().style.fg, red);
+        assert_eq!(buffer.cell(4, y).unwrap().style.fg, None);
+        assert!(buffer.to_ansi_lines(true).join("").contains("\x1b["));
+        assert!(!buffer.to_ansi_lines(false).join("").contains('\x1b'));
     }
 }

@@ -3,12 +3,8 @@ use super::Renderer;
 use std::io::{self, Write};
 
 impl Renderer {
-    fn text_width() -> usize {
-        (console::Term::stdout().size().1 as usize).clamp(16, 100)
-    }
-
     pub fn flush(&mut self) {
-        let width = Self::text_width();
+        let width = crate::terminal::ui::width();
         let mut text = if self.pending.is_empty() {
             String::new()
         } else {
@@ -21,7 +17,7 @@ impl Renderer {
 
     pub(super) fn finish_stream(&mut self) {
         self.flush();
-        let text = self.markdown.finish(Self::text_width());
+        let text = self.markdown.finish(crate::terminal::ui::width());
         self.write_stream(&text);
     }
 

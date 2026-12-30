@@ -1,5 +1,5 @@
-//! The terminal side of the shared permission policy: a framed approval card
-//! that shows the whole action, and the answer typed below it. The policy
+//! The terminal side of the shared permission policy: an approval card that
+//! shows the whole action, and the answer typed below it. The policy
 //! itself lives in [`builder_app::agent::permissions`].
 
 use builder::terminal::{
@@ -101,10 +101,6 @@ impl Drop for RawModeGuard {
     }
 }
 
-fn card_width() -> usize {
-    (console::Term::stderr().size().1 as usize).clamp(40, 96)
-}
-
 /// Ask about `approval`; an edit of more than one hunk can be allowed in part.
 fn prompt_terminal(
     approval: &Approval<'_>,
@@ -118,13 +114,14 @@ fn prompt_terminal(
     let action = approval.action;
     let card = render_approval_card(
         action,
+        approval.lines(),
         grant,
-        card_width(),
+        ui::width(),
         theme::current(),
         console::colors_enabled(),
         theme::supports_hyperlinks(),
     );
-    eprint!("\n{card}");
+    eprint!("{card}");
     let offered = Offered {
         always: offers_always(action),
         prefix: grant.is_some(),
@@ -217,11 +214,11 @@ pub(crate) fn prompt_subagent_approval(
     }
     let card = render_subagent_card(
         req,
-        card_width(),
+        ui::width(),
         theme::current(),
         console::colors_enabled(),
     );
-    eprint!("\n{card}");
+    eprint!("{card}");
     let answer = read_decision(Offered::default(), plain, None);
     settle(answer, None, plain, refusal) == ApprovalChoice::Yes
 }
@@ -239,7 +236,7 @@ fn read_decision(offered: Offered, plain: bool, mut picker: Option<&mut HunkPick
                 Some(answer) => return answer,
                 // Likely the end of something typed before the card came up.
                 None if !plain => eprintln!(
-                    "  {}",
+                    "    {}",
                     theme::muted(&format!(
                         "`{}` is not one of the choices",
                         ui::reveal(&text)
@@ -299,9 +296,9 @@ fn settle(
             |g| format!("✓ Allowed prefix ({})", ui::reveal(&g.label())),
         )),
         ApprovalChoice::No if refusal.feedback.is_some() => {
-            theme::danger("✗ Denied · your reason goes to the model")
+            theme::danger("! Denied · your reason goes to the model")
         }
-        ApprovalChoice::No => theme::danger("✗ Denied"),
+        ApprovalChoice::No => theme::danger("! Denied"),
     };
     eprintln!("  {said}");
     choice
@@ -329,7 +326,7 @@ fn read_line(prompt: &str, plain: bool, picker: Option<&mut HunkPicker>) -> Line
     if !plain && let Ok(line) = read_line_raw(prompt, picker) {
         return line;
     }
-    eprint!("  {} ", theme::muted(prompt));
+    eprint!("    {} ", theme::muted(prompt));
     let _ = io::stderr().flush();
     let mut text = String::new();
     match io::stdin().read_line(&mut text) {
@@ -348,8 +345,8 @@ fn read_line_raw(prompt: &str, mut picker: Option<&mut HunkPicker>) -> io::Resul
     let line = loop {
         if let Some(picker) = &picker {
             let width = console::Term::stderr().size().1 as usize;
-            let status = picker.status_line(width.saturating_sub(3).max(1));
-            eprint!("\r\x1b[2K  {}\r\n", theme::accent(&status));
+            let status = picker.status_line(width.saturating_sub(5).max(1));
+            eprint!("\r\x1b[2K    {}\r\n", theme::accent(&status));
         }
         draw_answer(prompt, &typed);
         if let Event::Key(key) = event::read()?
@@ -397,93 +394,81 @@ fn press(typed: &mut String, key: KeyEvent) -> Option<Line> {
 
 fn draw_answer(prompt: &str, typed: &str) {
     let width = console::Term::stderr().size().1 as usize;
-    let room = width.saturating_sub(prompt.chars().count() + 5).max(1);
+    let room = width.saturating_sub(prompt.chars().count() + 7).max(1);
     // One row: the end of a longer line is what is being typed.
     let shown = ui::reveal(typed).replace('\t', " ");
     let mut from = 0;
     while ui::stream::cells(&shown[from..]) > room {
         from += shown[from..].chars().next().map_or(1, char::len_utf8);
     }
-    eprint!("\r\x1b[2K  {} {}", theme::muted(prompt), &shown[from..]);
+    eprint!("\r\x1b[2K    {} {}", theme::muted(prompt), &shown[from..]);
     let _ = io::stderr().flush();
 }
 
 fn render_approval_card(
     action: &Action,
+    lines: &[Option<usize>],
     grant: Option<&ShellGrant>,
     width: usize,
     active_theme: theme::Theme,
     styled: bool,
     hyperlinks: bool,
 ) -> String {
-    let inner = width.saturating_sub(4).max(24);
+    let mark = active_theme.warning_bold_styled("!", styled);
+    let room = card_room(width);
+    let options =
+        diff::DiffOptions::with_theme(room, active_theme, styled).with_hyperlinks(hyperlinks);
     let mut out = String::new();
-
-    // Top rounded border with Obsidian accent
-    let title = "◇ Approval required";
-    let rule_len = inner.saturating_sub(title.chars().count() + 5).max(2);
-    let border_color = active_theme.palette.link;
-    let border_paint = |s: &str| active_theme.paint_fg(border_color, s, styled);
-    out.push_str(&format!(
-        "  {}{} {}{}\n",
-        border_paint("╭─ "),
-        active_theme.warning_bold_styled(title, styled),
-        border_paint(&"─".repeat(rule_len)),
-        border_paint("╮")
-    ));
-
-    let gutter = border_paint("│");
-    let diff_width = inner.saturating_sub(4);
-    let diff_opts =
-        diff::DiffOptions::with_theme(diff_width, active_theme, styled).with_hyperlinks(hyperlinks);
-
-    if let Some(rendered) = diff::render_action(action, &diff_opts) {
-        let target_raw = action.target_path().map(ui::reveal).unwrap_or_default();
-        let target = ui::file_hyperlink(None, &target_raw, None, styled, hyperlinks);
-        let badge =
-            diff::format_delta_badge(rendered.added, rendered.removed, active_theme, styled);
-        let verb = action_verb(action);
+    if let Some(rendered) = diff::render_action(action, lines, &options) {
+        let target = action.target_path().map(ui::reveal).unwrap_or_default();
+        let target = ui::file_hyperlink(None, &target, None, styled, hyperlinks);
         out.push_str(&format!(
-            "  {gutter}  {}  {}  {badge}\n",
-            active_theme.title_styled(verb, styled),
-            active_theme.bold_styled(&target, styled)
+            "  {mark} {}  {}\n\n",
+            active_theme.title_styled(&format!("{} {target}", action_verb(action)), styled),
+            diff::format_delta_badge(rendered.added, rendered.removed, active_theme, styled),
         ));
         for line in rendered.lines {
-            out.push_str(&format!("  {gutter}  {line}\n"));
+            out.push_str(&format!("    {line}\n"));
         }
     } else {
-        let description = ui::reveal(&action.description());
-        for (idx, line) in body_lines(&description, inner).enumerate() {
-            let painted = if idx == 0 {
-                active_theme.title_styled(&line, styled)
+        // Worded like the row the command gets once it has run.
+        let description = match action {
+            Action::Shell { command, .. } => format!("Run {command}"),
+            _ => action.description(),
+        };
+        let description = ui::reveal(&description);
+        for (index, line) in body_lines(&description, room).enumerate() {
+            if index == 0 {
+                let title = active_theme.title_styled(&line, styled);
+                out.push_str(&format!("  {mark} {title}\n"));
             } else {
-                active_theme.code_styled(&line, styled)
-            };
-            out.push_str(&format!("  {gutter}  {painted}\n"));
+                let code = active_theme.code_styled(&line, styled);
+                out.push_str(&format!("    {code}\n"));
+            }
         }
     }
-
-    // Bottom border + wrapped choices
-    append_hint_footer(
-        &mut out,
-        &HintOptions {
-            allow_always: offers_always(action),
-            allow_feedback: true,
-            tool_name: action.tool_name(),
-            grant,
-            inner,
-            active_theme,
-            styled,
-        },
-    );
+    let mut keys = vec![("y", "yes".to_owned())];
+    if offers_always(action) {
+        keys.push(("a", format!("always {}", ui::reveal(action.tool_name()))));
+    }
+    if let Some(grant) = grant {
+        keys.push(("p", format!("always {}", ui::reveal(&grant.label()))));
+    }
+    keys.push(("n", "no".to_owned()));
+    keys.push(("r", "no, and say why".to_owned()));
+    push_keys(&mut out, &keys, room, active_theme, styled);
     out
 }
 
+/// The cells a card has beside its mark.
+fn card_room(width: usize) -> usize {
+    width.saturating_sub(4).max(16)
+}
+
 /// All of `text`: what is approved is what runs, so none of it is left out.
-fn body_lines(text: &str, inner: usize) -> impl Iterator<Item = String> + '_ {
-    let width = inner.saturating_sub(4).max(16);
+fn body_lines(text: &str, room: usize) -> impl Iterator<Item = String> + '_ {
     text.split('\n')
-        .flat_map(move |line| layout::wrap(line, width))
+        .flat_map(move |line| layout::wrap(line, room))
 }
 
 fn render_subagent_card(
@@ -492,131 +477,70 @@ fn render_subagent_card(
     active_theme: theme::Theme,
     styled: bool,
 ) -> String {
-    let inner = width.saturating_sub(4).max(24);
-    let mut out = String::new();
-    let sub_name = ui::reveal(&req.subagent_description).replace('\n', " ");
-    let header_title = format!("◇ Subagent approval · {sub_name}");
-    let rule_len = inner
-        .saturating_sub(header_title.chars().count() + 4)
-        .max(2);
-    out.push_str(&format!(
-        "  {}{}{}\n",
-        active_theme.border_styled("╭─ ", styled),
-        active_theme.warning_bold_styled(&header_title, styled),
-        active_theme.border_styled(&format!(" {}", "─".repeat(rule_len)), styled),
-    ));
-
-    let gutter = active_theme.border_styled("│", styled);
+    let room = card_room(width);
+    let name = ui::reveal(&req.subagent_description).replace('\n', " ");
+    let mut out = format!(
+        "  {} {}\n",
+        active_theme.warning_bold_styled("!", styled),
+        active_theme.title_styled(
+            &layout::ellipsize(&format!("Subagent · {name}"), room),
+            styled
+        ),
+    );
     if let Some(reason) = &req.ask_reason {
         let reason = ui::reveal(&format!("Asking because {reason}."));
-        for line in body_lines(&reason, inner) {
-            out.push_str(&format!(
-                "  {gutter}  {}\n",
-                active_theme.muted_styled(&line, styled)
-            ));
+        for line in body_lines(&reason, room) {
+            let line = active_theme.muted_styled(&line, styled);
+            out.push_str(&format!("    {line}\n"));
         }
     }
-    for line in body_lines(&ui::reveal(&req.description), inner) {
-        out.push_str(&format!("  {gutter}  {line}\n"));
+    for line in body_lines(&ui::reveal(&req.description), room) {
+        out.push_str(&format!("    {line}\n"));
     }
-    append_hint_footer(
-        &mut out,
-        &HintOptions {
-            allow_always: false,
-            allow_feedback: false,
-            tool_name: "",
-            grant: None,
-            inner,
-            active_theme,
-            styled,
-        },
-    );
+    let keys = [("y", "yes".to_owned()), ("n", "no".to_owned())];
+    push_keys(&mut out, &keys, room, active_theme, styled);
     out
 }
 
-struct HintOptions<'a> {
-    allow_always: bool,
-    allow_feedback: bool,
-    tool_name: &'a str,
-    grant: Option<&'a ShellGrant>,
-    inner: usize,
+/// The answers a card takes, on as many rows as they need.
+fn push_keys(
+    out: &mut String,
+    keys: &[(&str, String)],
+    room: usize,
     active_theme: theme::Theme,
     styled: bool,
-}
-
-fn append_hint_footer(out: &mut String, opts: &HintOptions<'_>) {
-    let hint_budget = opts.inner.saturating_sub(3).max(16);
-    let mut items: Vec<String> = vec![format!(
-        "{} Allow",
-        opts.active_theme.success_styled("[y]", opts.styled)
-    )];
-    if opts.allow_always {
-        let label = format!("Always ({})", ui::reveal(opts.tool_name));
-        let clipped = layout::ellipsize(&label, hint_budget.saturating_sub(4).max(8));
-        items.push(format!(
-            "{} {clipped}",
-            opts.active_theme.accent_styled("[a]", opts.styled)
-        ));
-    }
-    if let Some(grant) = opts.grant {
-        let label = format!("Prefix ({})", ui::reveal(&grant.label()));
-        let clipped = layout::ellipsize(&label, hint_budget.saturating_sub(4).max(8));
-        items.push(format!(
-            "{} {clipped}",
-            opts.active_theme.accent_styled("[p]", opts.styled)
-        ));
-    }
-    items.push(format!(
-        "{} Deny",
-        opts.active_theme.danger_styled("[n]", opts.styled)
-    ));
-    if opts.allow_feedback {
-        items.push(format!(
-            "{} Deny and say why",
-            opts.active_theme.warning_styled("[r]", opts.styled)
-        ));
-    }
-
-    let sep = opts.active_theme.muted_styled(" · ", opts.styled);
-    let sep_cells = 3;
-    let mut lines: Vec<String> = Vec::new();
-    let mut current = String::new();
-    let mut current_cells = 0usize;
-
-    for item in items {
-        let item_cells = ui::stream::cells(&item);
-        if !current.is_empty() && current_cells + sep_cells + item_cells > hint_budget {
-            lines.push(std::mem::take(&mut current));
-            current_cells = 0;
-        }
-        if !current.is_empty() {
-            current.push_str(&sep);
-            current_cells += sep_cells;
-        }
-        current.push_str(&item);
-        current_cells += item_cells;
-    }
-    if !current.is_empty() {
-        lines.push(current);
-    }
-
-    let last = lines.len().saturating_sub(1);
-    for (idx, line) in lines.into_iter().enumerate() {
-        let lead = if idx == last {
-            opts.active_theme.border_styled("╰─", opts.styled)
+) {
+    const GAP: usize = 3;
+    let mut used = 0;
+    out.push('\n');
+    for (key, label) in keys {
+        let label = layout::ellipsize(label, room.saturating_sub(2));
+        let cells = 2 + ui::stream::cells(&label);
+        let lead = if used == 0 {
+            used = cells;
+            "    ".to_owned()
+        } else if used + GAP + cells <= room {
+            used += GAP + cells;
+            " ".repeat(GAP)
         } else {
-            opts.active_theme.border_styled("│ ", opts.styled)
+            used = cells;
+            "\n    ".to_owned()
         };
-        out.push_str(&format!("  {lead} {line}\n"));
+        out.push_str(&format!(
+            "{lead}{} {}",
+            active_theme.paint_fg_bold(active_theme.palette.accent, key, styled),
+            active_theme.muted_styled(&label, styled)
+        ));
     }
+    out.push('\n');
 }
 
 fn action_verb(action: &Action) -> &'static str {
     match action {
-        Action::EditFile { .. } | Action::MultiEdit { .. } => "Edit file",
-        Action::ApplyPatch { .. } => "Apply patch",
-        Action::WriteFile { .. } => "Write file",
-        _ => "Action",
+        Action::EditFile { .. } | Action::MultiEdit { .. } => "Edit",
+        Action::ApplyPatch { .. } => "Patch",
+        Action::WriteFile { .. } => "Write",
+        _ => "Change",
     }
 }
 
@@ -683,7 +607,7 @@ mod tests {
             command: lines.join("\n"),
             timeout_secs: None,
         };
-        let card = render_approval_card(&shell, None, 60, Theme::dark_256(), false, false);
+        let card = render_approval_card(&shell, &[], None, 60, Theme::dark_256(), false, false);
         for n in 1..=60 {
             assert!(card.contains(&format!("echo line-{n}")), "line {n}: {card}");
         }
@@ -704,32 +628,46 @@ mod tests {
             start_anchor: Some("10:ab12".into()),
             end_anchor: None,
         };
-        let card = render_approval_card(&edit, None, 80, Theme::dark_truecolor(), true, false);
+        let card = render_approval_card(&edit, &[], None, 80, Theme::dark_truecolor(), true, false);
         let plain = console::strip_ansi_codes(&card);
-        assert!(plain.contains("Approval required"), "{plain}");
-        assert!(plain.contains("Edit file  src/lib.rs  +1 -1"), "{plain}");
-        assert!(plain.contains("10    │ - let old = 1;"), "{plain}");
-        assert!(plain.contains("   10 │ + let new = 2;"), "{plain}");
-        assert!(plain.contains("[y] Allow"), "{plain}");
-        assert!(plain.contains("[a] Always (edit_file)"), "{plain}");
-        assert!(plain.contains("[r] Deny and say why"), "{plain}");
+        assert!(plain.starts_with("  ! Edit src/lib.rs  +1 -1\n"), "{plain}");
+        assert!(plain.contains("10 - let old = 1;"), "{plain}");
+        assert!(plain.contains("10 + let new = 2;"), "{plain}");
+        assert!(
+            plain.ends_with("\n\n    y yes   a always edit_file   n no   r no, and say why\n"),
+            "{plain}"
+        );
 
         let shell = Action::Shell {
             command: "cargo test --workspace".into(),
             timeout_secs: None,
         };
         let grant = ShellGrant::Prefix("cargo test".into());
-        let shell_card =
-            render_approval_card(&shell, Some(&grant), 80, Theme::dark_256(), false, false);
-        assert!(!shell_card.contains("[a] Always"), "{shell_card}");
+        let shell_card = render_approval_card(
+            &shell,
+            &[],
+            Some(&grant),
+            80,
+            Theme::dark_256(),
+            false,
+            false,
+        );
+        assert!(!shell_card.contains("a always"), "{shell_card}");
         assert!(
-            shell_card.contains("[p] Prefix (`cargo test` with any arguments)"),
+            shell_card.contains("p always `cargo test` with any arguments"),
             "{shell_card}"
         );
 
         // Narrow terminal wraps key hints across footer lines without overflowing.
-        let narrow =
-            render_approval_card(&shell, Some(&grant), 44, Theme::dark_256(), false, false);
+        let narrow = render_approval_card(
+            &shell,
+            &[],
+            Some(&grant),
+            44,
+            Theme::dark_256(),
+            false,
+            false,
+        );
         for line in narrow.lines() {
             assert!(
                 ui::stream::cells(line) <= 44,
@@ -737,7 +675,7 @@ mod tests {
                 ui::stream::cells(line)
             );
         }
-        assert!(narrow.contains("[r] Deny and say why"), "{narrow}");
+        assert!(narrow.contains("r no, and say why"), "{narrow}");
     }
 
     #[test]

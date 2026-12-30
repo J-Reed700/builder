@@ -1,7 +1,7 @@
 //! Pure view-model and formatter for the live subagent panel rendered directly
 //! below the interactive composer prompt. Has no dependency on providers, HTTP,
 //! or SQLite (`tests/architecture/main.rs`).
-use crate::terminal::ui::{safe, theme};
+
 use crossterm::event::{KeyCode, KeyModifiers};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,7 +90,7 @@ impl AgentPanel {
                 PanelAction::ReturnToPrompt
             }
             (KeyCode::Up, _) | (KeyCode::Char('k'), KeyModifiers::NONE) => {
-                if self.selected == 0 {
+                if self.rows[..self.selected].iter().all(|row| row.is_main) {
                     self.focused = false;
                     PanelAction::ReturnToPrompt
                 } else {
@@ -132,109 +132,6 @@ impl AgentPanel {
             }
             _ => PanelAction::None,
         }
-    }
-
-    /// Render the visible agent rows for `Screen::draw`, capped to `max_rows`.
-    pub fn render_lines(&self, width: usize, max_rows: usize) -> Vec<String> {
-        if self.rows.is_empty() || max_rows == 0 {
-            return Vec::new();
-        }
-        let visible = self.rows.len().min(max_rows);
-        let start = self.selected.saturating_sub(visible.saturating_sub(1));
-        let subagent_total = self.rows.iter().filter(|r| !r.is_main).count();
-        let mut subagent_seen = self.rows.iter().take(start).filter(|r| !r.is_main).count();
-
-        let mut out = Vec::with_capacity(visible);
-        for (offset, row) in self.rows.iter().skip(start).take(visible).enumerate() {
-            let idx = start + offset;
-            let is_selected = self.focused && idx == self.selected;
-            let prefix = if row.is_main {
-                "● "
-            } else {
-                subagent_seen += 1;
-                if subagent_seen == subagent_total {
-                    "└─ "
-                } else {
-                    "├─ "
-                }
-            };
-            let plain = format_row_plain(prefix, row);
-            let clipped = super::layout::ellipsize(&safe(&plain), width);
-            let styled = if is_selected {
-                let pad =
-                    width.saturating_sub(unicode_width::UnicodeWidthStr::width(clipped.as_str()));
-                theme::selected(&format!("{clipped}{}", " ".repeat(pad)))
-            } else {
-                match row.status {
-                    AgentRowStatus::WaitingApproval | AgentRowStatus::WaitingForSlot => {
-                        theme::warning(&clipped)
-                    }
-                    AgentRowStatus::Failed | AgentRowStatus::Stopped => theme::danger(&clipped),
-                    AgentRowStatus::Running => theme::accent(&clipped),
-                    AgentRowStatus::Idle => theme::muted(&clipped),
-                }
-            };
-            out.push(format!("  {styled}"));
-        }
-        out
-    }
-}
-
-pub fn format_row_plain(prefix: &str, row: &AgentRow) -> String {
-    let icon = match row.status {
-        AgentRowStatus::Idle => "",
-        AgentRowStatus::WaitingForSlot => "⏳ ",
-        AgentRowStatus::Running => "◐ ",
-        AgentRowStatus::WaitingApproval => "◇ ",
-        AgentRowStatus::Failed => "✗ ",
-        AgentRowStatus::Stopped => "■ ",
-    };
-    let mut parts = Vec::new();
-    if !row.is_main {
-        let state_label = match row.status {
-            AgentRowStatus::WaitingForSlot => "waiting for slot",
-            AgentRowStatus::Running => "working",
-            AgentRowStatus::WaitingApproval => "needs approval",
-            AgentRowStatus::Failed => "failed",
-            AgentRowStatus::Stopped => "cancelled",
-            AgentRowStatus::Idle => "done",
-        };
-        parts.push(state_label.to_owned());
-    }
-    if !row.model.is_empty() && !row.is_main {
-        parts.push(row.model.clone());
-    }
-    if !row.activity.is_empty() {
-        parts.push(row.activity.clone());
-    }
-    if !row.is_main && row.actions > 0 {
-        parts.push(format!(
-            "{} {}",
-            row.actions,
-            if row.actions == 1 {
-                "action"
-            } else {
-                "actions"
-            }
-        ));
-    }
-    if row.total_tokens > 0 && !row.is_main {
-        parts.push(format!("{} tok", compact_tokens(row.total_tokens as usize)));
-    }
-    if let Some(ctx) = format_context(row.context_used, row.context_window) {
-        parts.push(ctx);
-    }
-    if !row.is_main {
-        if row.status == AgentRowStatus::WaitingForSlot && row.wait_elapsed_ms > 0 {
-            parts.push(format!("wait {}", format_elapsed(row.wait_elapsed_ms)));
-        } else if row.elapsed_ms > 0 {
-            parts.push(format_elapsed(row.elapsed_ms));
-        }
-    }
-    if parts.is_empty() {
-        format!("{prefix}{icon}{}", row.description)
-    } else {
-        format!("{prefix}{icon}{} · {}", row.description, parts.join(" · "))
     }
 }
 
@@ -335,25 +232,6 @@ mod tests {
     }
 
     #[test]
-    fn formatting_includes_context_actions_and_elapsed() {
-        let rows = sample_rows();
-        let line = format_row_plain("├─ ", &rows[1]);
-        assert!(line.contains("Explore auth"), "{line}");
-        assert!(line.contains("working"), "{line}");
-        assert!(line.contains("sonnet-4"), "{line}");
-        assert!(line.contains("read_file src/auth.rs"), "{line}");
-        assert!(line.contains("5 actions"), "{line}");
-        assert!(line.contains("12k tok"), "{line}");
-        assert!(line.contains("18k/64k"), "{line}");
-        assert!(line.contains("1m 12s"), "{line}");
-
-        let waiting_line = format_row_plain("└─ ", &rows[2]);
-        assert!(waiting_line.contains("Verify tests"), "{waiting_line}");
-        assert!(waiting_line.contains("waiting for slot"), "{waiting_line}");
-        assert!(waiting_line.contains("wait 4s"), "{waiting_line}");
-    }
-
-    #[test]
     fn panel_navigation_inspects_stops_and_returns_to_prompt() {
         let mut panel = AgentPanel::default();
         panel.update(sample_rows());
@@ -381,11 +259,6 @@ mod tests {
         assert!(!panel.focused);
 
         panel.focus_first_subagent();
-        assert_eq!(
-            panel.handle_key(KeyCode::Up, KeyModifiers::NONE),
-            PanelAction::None
-        );
-        assert_eq!(panel.selected, 0);
         assert_eq!(
             panel.handle_key(KeyCode::Up, KeyModifiers::NONE),
             PanelAction::ReturnToPrompt

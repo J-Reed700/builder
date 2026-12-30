@@ -4,11 +4,11 @@
 //! (`tests/architecture/main.rs`).
 use crate::terminal::input::{
     buffer::Buffer,
-    layout::Layout,
+    layout::{Layout, ellipsize, wrap},
     menu::{self, Row, Screen, Value, View},
     subagents::{compact_tokens, format_context, format_elapsed},
 };
-use crate::terminal::ui::{safe, short_id, theme};
+use crate::terminal::ui::{measure, safe, theme, tool_label};
 use crossterm::{
     cursor,
     event::{
@@ -19,7 +19,6 @@ use crossterm::{
     terminal::{self, Clear, ClearType},
 };
 use std::io::{self, Write};
-use unicode_width::UnicodeWidthStr;
 
 #[derive(Debug, Clone)]
 pub struct TaskEntry {
@@ -45,6 +44,15 @@ pub enum TasksOutcome {
     Stop(String),
 }
 
+/// One thing that happened in a subagent's session.
+#[derive(Debug, Clone)]
+pub enum TranscriptEntry {
+    Sent(String),
+    Said(String),
+    Called { name: String, detail: String },
+    Returned(String),
+}
+
 #[derive(Debug, Clone)]
 pub struct TranscriptView {
     pub session_id: String,
@@ -58,7 +66,7 @@ pub struct TranscriptView {
     pub context_window: Option<usize>,
     pub total_tokens: u64,
     pub elapsed_ms: u64,
-    pub messages: Vec<(String, String)>,
+    pub messages: Vec<TranscriptEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -334,8 +342,8 @@ pub fn view_transcript(view: &TranscriptView, plain: bool) -> io::Result<Transcr
             safe(&view.description),
             safe(&view.status_label)
         );
-        for (role, body) in &view.messages {
-            println!("\n  [{}]\n{}", safe(role), safe(body));
+        for line in build_transcript_lines(&view.messages, crate::terminal::ui::width()) {
+            println!("{line}");
         }
         return Ok(TranscriptOutcome::Close);
     }
@@ -348,9 +356,9 @@ pub fn view_transcript(view: &TranscriptView, plain: bool) -> io::Result<Transcr
 
     loop {
         let (cols, rows) = terminal::size()?;
-        let width = (cols as usize).clamp(24, 140);
-        let body_lines = build_transcript_lines(&view.messages, width.saturating_sub(4));
-        let header_rows = 3usize;
+        let width = measure(usize::from(cols));
+        let body_lines = build_transcript_lines(&view.messages, width);
+        let header_rows = 4usize;
         let footer_rows = if composing { 3usize } else { 2usize };
         let viewport = (rows as usize)
             .saturating_sub(header_rows + footer_rows)
@@ -413,27 +421,52 @@ pub fn view_transcript(view: &TranscriptView, plain: bool) -> io::Result<Transcr
     }
 }
 
-fn build_transcript_lines(messages: &[(String, String)], width: usize) -> Vec<String> {
+/// The session set like the main transcript, in `width` columns: messages in
+/// bold, answers beside them, and what the tools did in between.
+fn build_transcript_lines(entries: &[TranscriptEntry], width: usize) -> Vec<String> {
+    const TEXT: &str = "    ";
+    const NESTED: &str = "      ";
+    let set = |indent: &str, text: &str, paint: fn(&str) -> String| -> Vec<String> {
+        let room = width.saturating_sub(indent.len()).max(8);
+        text.trim_end()
+            .lines()
+            .flat_map(|line| wrap(&safe(line), room))
+            .map(|line| match line.is_empty() {
+                true => line,
+                false => format!("{indent}{}", paint(&line)),
+            })
+            .collect()
+    };
     let mut out = Vec::new();
-    for (role, body) in messages {
-        out.push(format!(
-            "  {}",
-            theme::accent(&format!("── {} ──", safe(role)))
-        ));
-        for raw in body.lines() {
-            let cleaned = safe(raw);
-            if cleaned.is_empty() {
+    for entry in entries {
+        match entry {
+            TranscriptEntry::Sent(text) => {
                 out.push(String::new());
-                continue;
+                let mut lines = set(TEXT, text, theme::bold);
+                if let Some(first) = lines.first_mut() {
+                    first.replace_range(..TEXT.len(), &format!("  {} ", theme::accent("›")));
+                }
+                out.append(&mut lines);
             }
-            for chunk in super::layout::wrap(&cleaned, width.max(8)) {
-                out.push(format!("  {chunk}"));
+            TranscriptEntry::Said(text) => {
+                out.push(String::new());
+                out.append(&mut set(TEXT, text, str::to_owned));
             }
+            TranscriptEntry::Called { name, detail } => {
+                let call = format!("{}  {detail}", tool_label(name));
+                out.push(String::new());
+                let mut lines = set(TEXT, &call, str::to_owned);
+                if let Some(first) = lines.first_mut() {
+                    first.replace_range(..TEXT.len(), &format!("  {} ", theme::muted("·")));
+                }
+                out.append(&mut lines);
+            }
+            TranscriptEntry::Returned(text) => out.append(&mut set(NESTED, text, theme::muted)),
         }
-        out.push(String::new());
     }
     if out.is_empty() {
-        out.push(format!("  {}", theme::muted("(No messages yet)")));
+        out.push(String::new());
+        out.push(format!("{TEXT}{}", theme::muted("No messages yet")));
     }
     out
 }
@@ -465,39 +498,34 @@ fn draw_transcript(
         view.actions,
         format_elapsed(view.elapsed_ms)
     );
+    let room = width.saturating_sub(2);
+    let rule = theme::border(&"─".repeat(room));
     write!(
         out,
-        "  {} {}\r\n  {}\r\n  {}\r\n",
-        theme::title(&safe(&view.description)),
-        theme::muted(&format!("({})", safe(short_id(&view.session_id)))),
-        theme::muted(&safe(&meta)),
-        theme::border(&"─".repeat(width.saturating_sub(4)))
+        "\r\n  {}\r\n  {}\r\n  {rule}\r\n",
+        theme::title(&ellipsize(&safe(&view.description), room)),
+        theme::muted(&ellipsize(&safe(&meta), room)),
     )?;
     let mut printed_body = 0usize;
     for line in body_lines.iter().skip(scroll).take(viewport) {
         write!(out, "{line}\r\n")?;
         printed_body += 1;
     }
-    write!(
-        out,
-        "  {}\r\n",
-        theme::border(&"─".repeat(width.saturating_sub(4)))
-    )?;
+    write!(out, "  {rule}\r\n")?;
     if composing {
-        let prompt_label = "Message agent ›";
-        let prefix_cells = 2 + prompt_label.width() + 1;
+        let prefix_cells = 4;
         let input_width = width.saturating_sub(prefix_cells + 1).max(8);
         let layout = Layout::new(draft, input_width);
         let cursor_row = layout.cursor.0;
         let visible_line = layout.lines.get(cursor_row).map_or("", String::as_str);
-        let prompt_screen_row = (3 + printed_body + 1) as u16;
+        let prompt_screen_row = (4 + printed_body + 1) as u16;
         let cursor_col = (prefix_cells + layout.cursor.1).min(width.saturating_sub(1)) as u16;
         write!(
             out,
-            "  {} {}\r\n  {}",
-            theme::accent(prompt_label),
+            "  {} {}\r\n    {}",
+            theme::accent("›"),
             safe(visible_line),
-            theme::muted("enter send · ←/→ edit · ctrl+z undo · esc cancel")
+            theme::muted("enter send · esc cancel")
         )?;
         queue!(
             out,
@@ -509,9 +537,7 @@ fn draw_transcript(
         write!(
             out,
             "  {}",
-            theme::muted(&format!(
-                "↑/↓ scroll · m message agent{stop_hint} · esc back"
-            ))
+            theme::muted(&format!("↑↓ scroll · m message{stop_hint} · esc back"))
         )?;
     }
     queue!(out, terminal::EndSynchronizedUpdate)?;
@@ -555,16 +581,19 @@ mod tests {
     #[test]
     fn transcript_lines_sanitize_escape_sequences_in_roles_and_bodies() {
         let lines = build_transcript_lines(
-            &[(
-                "Tool \u{1b}[31mcall_1\u{1b}[0m".into(),
-                "hello \u{1b}]0;evil\u{7}world".into(),
-            )],
+            &[
+                TranscriptEntry::Called {
+                    name: "read_file".into(),
+                    detail: "src/\u{1b}[31mauth.rs\u{1b}[0m".into(),
+                },
+                TranscriptEntry::Returned("hello \u{1b}]0;evil\u{7}world".into()),
+            ],
             80,
         );
         let joined = console::strip_ansi_codes(&lines.join("\n")).into_owned();
         assert!(!joined.contains("evil"), "{joined:?}");
         assert!(!joined.contains('\u{1b}'), "{joined:?}");
-        assert!(joined.contains("call_1"), "{joined:?}");
+        assert!(joined.contains("auth.rs"), "{joined:?}");
         assert!(joined.contains("world"), "{joined:?}");
     }
 

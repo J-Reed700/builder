@@ -1,4 +1,4 @@
-//! Completed tool-call row rendering, `+N -M` edit delta badges, compact `⎿`
+//! Completed tool-call row rendering, `+N -M` edit delta badges, short
 //! diff/stdout snippets, and grouped read-only summaries.
 use super::{
     Renderer,
@@ -8,13 +8,21 @@ use crate::terminal::ui::{
     ansi, diff, safe,
     stream::cells,
     theme::{self, Theme},
+    width,
 };
+use builder_tools::FileChange;
 
 const MAX_SNIPPET_LINES: usize = 4;
+/// The most of a change that is shown; `git diff` has the rest.
+const MAX_DIFF_LINES: usize = 12;
 /// Calls quicker than this show no time; it would be noise on every row.
 const MIN_SHOWN_SECS: f64 = 1.0;
+/// Where a row's label starts, after the mark in the margin.
+const LABEL_COLUMN: usize = 4;
+/// What belongs to the row above starts here.
+const NESTED: &str = "      ";
 /// The label column, and the space that always follows a label.
-const LABEL_WIDTH: usize = 12;
+const LABEL_WIDTH: usize = 8;
 /// The most of a name without a label of its own, such as an MCP tool's.
 const MAX_LABEL_WIDTH: usize = 28;
 
@@ -52,6 +60,7 @@ impl Renderer {
         name: &str,
         detail: &str,
         note: Option<&str>,
+        change: Option<&FileChange>,
         failed: bool,
         elapsed: f64,
     ) -> Vec<String> {
@@ -59,12 +68,13 @@ impl Renderer {
             name,
             detail,
             note,
+            change,
             failed,
             elapsed,
         };
         format_tool_result_lines_with_links(
             &row,
-            row_width(),
+            width(),
             theme::current(),
             console::colors_enabled(),
             self.hyperlinks,
@@ -74,26 +84,24 @@ impl Renderer {
     pub(super) fn read_group_row(&self, entries: &[ReadEntry]) -> String {
         format_read_group(
             entries,
-            row_width(),
+            width(),
             theme::current(),
             console::colors_enabled(),
         )
     }
 }
 
-fn row_width() -> usize {
-    (console::Term::stderr().size().1 as usize).clamp(20, 100)
-}
-
 pub(super) struct ToolRowInput<'a> {
     pub(super) name: &'a str,
     pub(super) detail: &'a str,
     pub(super) note: Option<&'a str>,
+    /// What the call changed, shown under its row.
+    pub(super) change: Option<&'a FileChange>,
     pub(super) failed: bool,
     pub(super) elapsed: f64,
 }
 
-/// Format a completed tool row plus any compact `⎿` diff/stdout/error snippets.
+/// Format a completed tool row plus any short diff/stdout/error snippets.
 #[cfg(test)]
 pub(super) fn format_tool_result_lines(
     row: &ToolRowInput<'_>,
@@ -124,15 +132,24 @@ pub(super) fn format_tool_result_lines_with_links(
     } else if warning {
         active_theme.warning_styled("!", styled)
     } else {
-        active_theme.success_styled("✓", styled)
+        active_theme.muted_styled("✓", styled)
     };
 
-    let (delta_badge, inline_note, snippet_lines) =
-        split_note(row.note, row.failed, active_theme, styled);
+    let (inline_note, snippet_lines) = split_note(row.note, row.failed);
+    let changed = row.change.and_then(|change| {
+        let room = width.saturating_sub(NESTED.len());
+        let options = diff::DiffOptions::with_theme(room, active_theme, styled);
+        diff::render_action(&change.action, &change.lines, &options)
+    });
 
     let mut meta_parts: Vec<String> = Vec::new();
-    if let Some(badge) = &delta_badge {
-        meta_parts.push(badge.clone());
+    if let Some(changed) = &changed {
+        meta_parts.push(diff::format_delta_badge(
+            changed.added,
+            changed.removed,
+            active_theme,
+            styled,
+        ));
     }
     if let Some(note) = &inline_note {
         meta_parts.push(active_theme.muted_styled(&safe(note), styled));
@@ -144,7 +161,7 @@ pub(super) fn format_tool_result_lines_with_links(
     let metadata = meta_parts.join(&sep);
     let metadata_cells = cells(&metadata);
 
-    let fixed = 4 + 2 + label_width;
+    let fixed = LABEL_COLUMN + label_width;
     let metadata_space = usize::from(metadata_cells > 0) * 2;
     let detail_width = width
         .saturating_sub(fixed + metadata_cells + metadata_space)
@@ -178,16 +195,26 @@ pub(super) fn format_tool_result_lines_with_links(
                 .max(2)
         };
         out.push(format!(
-            "    {icon} {label}{detail}{}{metadata}",
+            "  {icon} {label}{}{}{metadata}",
+            active_theme.muted_styled(&detail, styled),
             " ".repeat(gap)
         ));
     } else {
-        out.push(format!("    {icon} {}  {detail}", label.trim_end()));
+        out.push(format!(
+            "  {icon} {label}{}",
+            active_theme.muted_styled(&detail, styled)
+        ));
         if metadata_cells > 0 {
-            out.push(format!("        {metadata}"));
+            out.push(format!("{NESTED}{metadata}"));
         }
     }
 
+    if let Some(changed) = changed {
+        let hidden = changed.lines.len().saturating_sub(MAX_DIFF_LINES);
+        let lines = changed.lines.iter().take(MAX_DIFF_LINES);
+        out.extend(lines.map(|line| format!("{NESTED}{line}")));
+        out.extend(more_lines(hidden, active_theme, styled));
+    }
     if !snippet_lines.is_empty() {
         out.extend(format_snippet_lines(
             &snippet_lines,
@@ -200,109 +227,53 @@ pub(super) fn format_tool_result_lines_with_links(
     out
 }
 
-/// Format a grouped summary line for 2+ consecutive read-only tool calls.
+/// Format a grouped summary line for 2+ consecutive read-only tool calls: the
+/// row of one call that took several targets.
 pub(super) fn format_read_group(
     entries: &[ReadEntry],
     width: usize,
     active_theme: Theme,
     styled: bool,
 ) -> String {
-    let icon = active_theme.success_styled("✓", styled);
     let total = entries.len();
-    let all_reads = entries.iter().all(|e| e.name == "read_file");
-    let all_searches = entries
-        .iter()
-        .all(|e| matches!(e.name.as_str(), "search" | "code_search"));
-    let all_lists = entries.iter().all(|e| e.name == "list_files");
-
-    let summary = if all_reads {
-        format!("Read {total} files")
-    } else if all_searches {
-        format!("Ran {total} searches")
-    } else if all_lists {
-        format!("Listed {total} paths")
+    let every = |names: &[&str]| entries.iter().all(|e| names.contains(&e.name.as_str()));
+    let (label, count) = if every(&["read_file"]) {
+        ("Read", format!("{total} files"))
+    } else if every(&["search", "code_search"]) {
+        ("Search", format!("{total} queries"))
+    } else if every(&["list_files"]) {
+        ("List", format!("{total} folders"))
     } else {
-        let reads = entries.iter().filter(|e| e.name == "read_file").count();
-        let searches = entries
-            .iter()
-            .filter(|e| matches!(e.name.as_str(), "search" | "code_search"))
-            .count();
-        let other = total.saturating_sub(reads + searches);
-        let mut breakdown = Vec::new();
-        if reads > 0 {
-            breakdown.push(format!("{reads} read{}", if reads == 1 { "" } else { "s" }));
-        }
-        if searches > 0 {
-            breakdown.push(format!(
-                "{searches} search{}",
-                if searches == 1 { "" } else { "es" }
-            ));
-        }
-        if other > 0 {
-            breakdown.push(format!("{other} inspect"));
-        }
-        format!("Inspected {total} ({})", breakdown.join(", "))
+        ("Look", format!("{total} places"))
     };
-
-    let targets = summarize_targets(entries, 3);
-    let total_elapsed = read_group_wall_elapsed(entries);
-    let timing = if total_elapsed >= MIN_SHOWN_SECS {
-        short_duration(total_elapsed)
+    let elapsed = read_group_wall_elapsed(entries);
+    let timing = if elapsed >= MIN_SHOWN_SECS {
+        short_duration(elapsed)
     } else {
         String::new()
     };
-
-    let has_targets = !targets.is_empty();
-    let fixed = 6 + display_width(&summary) + if has_targets { 2 } else { 0 };
-    let timing_space = if timing.is_empty() {
-        0
+    let room = width.saturating_sub(LABEL_COLUMN + LABEL_WIDTH + timing.len() + 2);
+    let targets = safe(&summarize_targets(entries, 3));
+    let detail = if targets.is_empty() {
+        count
     } else {
-        timing.len() + 2
+        format!("{count}  {targets}")
     };
-    let target_budget = width.saturating_sub(fixed + timing_space).max(8);
-    let fitted_targets = if has_targets {
-        crate::terminal::input::layout::ellipsize(&safe(&targets), target_budget)
-    } else {
-        String::new()
-    };
-
-    match (fitted_targets.is_empty(), timing.is_empty()) {
-        (true, true) => format!("    {icon} {summary}"),
-        (true, false) if width >= 52 => {
-            let gap = width
-                .saturating_sub(6 + display_width(&summary) + timing.len())
-                .max(2);
-            format!(
-                "    {icon} {summary}{}{}",
-                " ".repeat(gap),
-                active_theme.muted_styled(&timing, styled),
-            )
-        }
-        (true, false) => format!(
-            "    {icon} {summary}  {}",
-            active_theme.muted_styled(&timing, styled)
-        ),
-        (false, true) => format!(
-            "    {icon} {summary}  {}",
-            active_theme.muted_styled(&fitted_targets, styled)
-        ),
-        (false, false) if width >= 52 => {
-            let gap = width
-                .saturating_sub(fixed + display_width(&fitted_targets) + timing.len())
-                .max(2);
-            format!(
-                "    {icon} {summary}  {}{}{}",
-                active_theme.muted_styled(&fitted_targets, styled),
-                " ".repeat(gap),
-                active_theme.muted_styled(&timing, styled),
-            )
-        }
-        (false, false) => format!(
-            "    {icon} {summary}  {}  {}",
-            active_theme.muted_styled(&fitted_targets, styled),
-            active_theme.muted_styled(&timing, styled)
-        ),
+    let detail = crate::terminal::input::layout::ellipsize(&detail, room);
+    let row = format!(
+        "  {} {label:LABEL_WIDTH$}{}",
+        active_theme.muted_styled("✓", styled),
+        active_theme.muted_styled(&detail, styled),
+    );
+    if timing.is_empty() {
+        return row;
     }
+    let gap = room + 2 - display_width(&detail);
+    format!(
+        "{row}{}{}",
+        " ".repeat(gap),
+        active_theme.muted_styled(&timing, styled)
+    )
 }
 
 /// Sum wall-clock elapsed duration across distinct batches, taking the max
@@ -337,74 +308,24 @@ fn summarize_targets(entries: &[ReadEntry], limit: usize) -> String {
     }
 }
 
-/// Separate a tool's optional note into:
-/// 1. an optional colored `+N -M` delta badge (when the first line carries one),
-/// 2. an optional short inline metadata string, and
-/// 3. secondary / multiline / failure snippet lines rendered beneath with `⎿`.
-fn split_note(
-    note: Option<&str>,
-    failed: bool,
-    active_theme: Theme,
-    styled: bool,
-) -> (Option<String>, Option<String>, Vec<String>) {
-    let Some(raw) = note.filter(|s| !s.trim().is_empty()) else {
-        return (None, None, Vec::new());
+/// Separate a tool's note into what fits on its row and the lines beneath.
+fn split_note(note: Option<&str>, failed: bool) -> (Option<String>, Vec<String>) {
+    const SHORT: usize = 28;
+    let Some(note) = note.filter(|note| !note.trim().is_empty()) else {
+        return (None, Vec::new());
     };
-    let mut lines = raw.lines();
-    let first = lines.next().unwrap_or("").trim();
-    let rest: Vec<String> = lines.map(str::to_owned).collect();
-
-    if !failed && let Some((added, removed, remainder)) = parse_delta_prefix(first) {
-        let badge = diff::format_delta_badge(added, removed, active_theme, styled);
-        let inline =
-            (!remainder.is_empty() && display_width(remainder) <= 28).then(|| remainder.to_owned());
-        return (Some(badge), inline, rest);
-    }
-
-    if !failed && rest.is_empty() && display_width(first) <= 28 {
-        return (None, Some(first.to_owned()), Vec::new());
-    }
-
+    let mut lines: Vec<String> = note.lines().map(str::to_owned).collect();
+    let first = lines[0].trim().to_owned();
     // A failed command's status is short; the room below is for its output.
-    if first.starts_with("exit ") && display_width(first) <= 28 {
-        return (None, Some(first.to_owned()), rest);
+    let on_the_row = first.starts_with("exit ") || (!failed && lines.len() == 1);
+    if on_the_row && display_width(&first) <= SHORT {
+        lines.remove(0);
+        return (Some(first), lines);
     }
-
-    let mut snippets = Vec::with_capacity(1 + rest.len());
-    snippets.push(first.to_owned());
-    snippets.extend(rest);
-    (None, None, snippets)
+    (None, lines)
 }
 
-/// Parse a leading `+N -M`, `+N`, or `-M` edit delta badge from a note line.
-fn parse_delta_prefix(line: &str) -> Option<(usize, usize, &str)> {
-    let mut rest = line.trim_start();
-    let mut added = None;
-    let mut removed = None;
-
-    if let Some(after_plus) = rest.strip_prefix('+') {
-        let digits = after_plus.bytes().take_while(u8::is_ascii_digit).count();
-        if digits > 0 {
-            added = after_plus[..digits].parse::<usize>().ok();
-            rest = after_plus[digits..].trim_start();
-        }
-    }
-    if let Some(after_minus) = rest.strip_prefix('-') {
-        let digits = after_minus.bytes().take_while(u8::is_ascii_digit).count();
-        if digits > 0 {
-            removed = after_minus[..digits].parse::<usize>().ok();
-            rest = after_minus[digits..].trim_start();
-        }
-    }
-    if added.is_none() && removed.is_none() {
-        return None;
-    }
-    let remainder = rest.strip_prefix('·').map_or(rest, str::trim_start);
-    Some((added.unwrap_or(0), removed.unwrap_or(0), remainder))
-}
-
-/// Render compact `⎿` snippet lines (diff lines get green/red coloring; errors
-/// get danger tint; ordinary output stays muted).
+/// Render the lines under a row, muted: the mark says whether the call failed.
 fn format_snippet_lines(
     lines: &[String],
     failed: bool,
@@ -412,7 +333,7 @@ fn format_snippet_lines(
     active_theme: Theme,
     styled: bool,
 ) -> Vec<String> {
-    let text_width = width.saturating_sub(10).max(12);
+    let text_width = width.saturating_sub(NESTED.len()).max(12);
     // Why a call failed must be readable, so it wraps; output is cut instead.
     let wrapped: Vec<String>;
     let lines = if failed {
@@ -424,41 +345,29 @@ fn format_snippet_lines(
     } else {
         lines
     };
-    let branch = active_theme.border_styled("⎿", styled);
     let mut out = Vec::new();
     let shown = lines.len().min(MAX_SNIPPET_LINES);
 
-    for (idx, raw) in lines.iter().take(shown).enumerate() {
+    for raw in lines.iter().take(shown) {
         let clean = safe(raw);
         let clipped = crate::terminal::input::layout::ellipsize(&clean, text_width);
-        let painted = if failed {
-            active_theme.danger_styled(&clipped, styled)
-        } else if clipped.starts_with('+') && !clipped.starts_with("+++") {
-            active_theme.paint_fg(active_theme.palette.diff_add_fg, &clipped, styled)
-        } else if clipped.starts_with('-') && !clipped.starts_with("---") {
-            active_theme.paint_fg(active_theme.palette.diff_del_fg, &clipped, styled)
-        } else {
-            active_theme.muted_styled(&clipped, styled)
-        };
-        let lead = if idx == 0 {
-            format!("      {branch}  ")
-        } else {
-            "         ".to_owned()
-        };
-        out.push(format!("{lead}{painted}"));
-    }
-
-    if lines.len() > MAX_SNIPPET_LINES {
-        let more = lines.len() - MAX_SNIPPET_LINES;
         out.push(format!(
-            "         {}",
-            active_theme.muted_styled(
-                &format!("… +{more} more line{}", if more == 1 { "" } else { "s" }),
-                styled
-            )
+            "{NESTED}{}",
+            active_theme.muted_styled(&clipped, styled)
         ));
     }
+    let hidden = lines.len().saturating_sub(MAX_SNIPPET_LINES);
+    out.extend(more_lines(hidden, active_theme, styled));
     out
+}
+
+/// Says that `hidden` lines are left out; nothing when none are.
+fn more_lines(hidden: usize, active_theme: Theme, styled: bool) -> Option<String> {
+    let lines = if hidden == 1 { "line" } else { "lines" };
+    (hidden > 0).then(|| {
+        let more = active_theme.muted_styled(&format!("… {hidden} more {lines}"), styled);
+        format!("{NESTED}{more}")
+    })
 }
 
 fn is_path_tool(name: &str) -> bool {
@@ -468,25 +377,24 @@ fn is_path_tool(name: &str) -> bool {
     )
 }
 
-pub(in crate::terminal::ui) fn tool_label(name: &str) -> String {
+pub(in crate::terminal) fn tool_label(name: &str) -> String {
     match name {
-        "read_file" => "Read file".into(),
-        "edit_file" | "multi_edit" | "apply_patch" => "Edit file".into(),
-        builder_tools::SUBAGENT_TOOL => "Subagent".into(),
-        "write_file" => "Write file".into(),
-        "list_files" => "List files".into(),
-        "search" => "Search".into(),
-        "code_search" => "Code search".into(),
-        "shell" => "Run command".into(),
-        "shell_bg" => "Start job".into(),
-        "shell_logs" => "Job output".into(),
-        "shell_stop" => "Stop job".into(),
-        "web_fetch" => "Fetch page".into(),
-        "web_search" => "Web search".into(),
-        "lsp" => "Code lookup".into(),
-        "read_skill" => "Read skill".into(),
+        "read_file" => "Read".into(),
+        "edit_file" | "multi_edit" | "apply_patch" => "Edit".into(),
+        builder_tools::SUBAGENT_TOOL => "Agent".into(),
+        "write_file" => "Write".into(),
+        "list_files" => "List".into(),
+        "search" | "code_search" => "Search".into(),
+        "shell" => "Run".into(),
+        "shell_bg" => "Start".into(),
+        "shell_logs" => "Logs".into(),
+        "shell_stop" => "Stop".into(),
+        "web_fetch" => "Fetch".into(),
+        "web_search" => "Web".into(),
+        "lsp" => "Lookup".into(),
+        "read_skill" => "Skill".into(),
         builder_tools::REVIEW_TOOL => "Report".into(),
-        builder_tools::ASK_USER_TOOL => "Question".into(),
+        builder_tools::ASK_USER_TOOL => "Ask".into(),
         builder_tools::PHASE_HANDOFF_TOOL => "Hand off".into(),
         builder_core::domain::todo::TOOL => "Todo".into(),
         _ => {

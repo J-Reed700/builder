@@ -3,8 +3,6 @@ use super::{safe, theme};
 use builder_core::domain::todo::{Item, List, Status};
 
 const INDENT: &str = "    ";
-/// Marker column plus a space, after `INDENT`.
-const ITEM_INDENT: &str = "      ";
 
 /// Styled board lines, each already indented, wrapped to `width` columns.
 pub fn board(list: &List, width: usize) -> Vec<String> {
@@ -49,23 +47,22 @@ fn header(list: &List) -> String {
     let total = list.items.len();
     let progress = match total {
         0 => "cleared".to_owned(),
-        _ if list.is_finished() => format!("all {total} done"),
-        _ => format!("{} of {total} done", list.completed()),
+        _ => format!("{} of {total}", list.completed()),
     };
     format!(
         "{INDENT}{}  {}",
-        theme::accent("Todo"),
+        theme::title("Todo"),
         theme::muted(&progress)
     )
 }
 
 /// One item's lines: its status marker, then its text wrapped beneath.
 fn item_lines(item: &Item, width: usize) -> Vec<String> {
-    let text_width = width.saturating_sub(ITEM_INDENT.len() + 2).max(12);
+    let text_width = width.saturating_sub(INDENT.len() + 2).max(12);
     let (marker, paint): (String, fn(&str) -> String) = match item.status {
-        Status::Completed => (theme::success("✓"), done),
-        Status::InProgress => (theme::accent("▸"), active),
-        Status::Pending => (theme::muted("○"), plain),
+        Status::Completed => (theme::muted("✓"), theme::dim),
+        Status::InProgress => (theme::accent("▸"), theme::bold),
+        Status::Pending => (theme::muted("○"), str::to_owned),
     };
     let wrapped = crate::terminal::input::layout::wrap(&safe(item.content.trim()), text_width);
     wrapped
@@ -73,19 +70,9 @@ fn item_lines(item: &Item, width: usize) -> Vec<String> {
         .enumerate()
         .map(|(index, line)| {
             let lead = if index == 0 { &marker } else { " " };
-            format!("{ITEM_INDENT}{lead} {}", paint(line))
+            format!("{INDENT}{lead} {}", paint(line))
         })
         .collect()
-}
-
-fn done(text: &str) -> String {
-    theme::dim_strike(text)
-}
-fn active(text: &str) -> String {
-    theme::bold(text)
-}
-fn plain(text: &str) -> String {
-    text.to_owned()
 }
 
 #[cfg(test)]
@@ -120,10 +107,10 @@ mod tests {
         assert_eq!(
             plain_lines(&list, 80),
             [
-                "    Todo  1 of 3 done",
-                "      ✓ Read the composer",
-                "      ▸ Add the /compact command",
-                "      ○ Render the divider",
+                "    Todo  1 of 3",
+                "    ✓ Read the composer",
+                "    ▸ Add the /compact command",
+                "    ○ Render the divider",
             ]
         );
     }
@@ -139,7 +126,7 @@ mod tests {
         };
         let lines = plain_lines(&list, 34);
         assert!(lines.len() > 2, "{lines:?}");
-        assert!(lines[2].starts_with("        "), "{lines:?}");
+        assert!(lines[2].starts_with("      "), "{lines:?}");
         assert!(lines.iter().all(|line| !line.contains("[31m")), "{lines:?}");
     }
 
@@ -169,7 +156,7 @@ mod tests {
         let after = list(&[("read", Completed), ("edit", InProgress), ("test", Pending)]);
         assert_eq!(
             stripped(changes(Some(&before), &after, 80)),
-            ["    Todo  1 of 3 done", "      ✓ read", "      ▸ edit"]
+            ["    Todo  1 of 3", "    ✓ read", "    ▸ edit"]
         );
         assert!(changes(Some(&after), &after, 80).is_empty());
     }
@@ -195,6 +182,6 @@ mod tests {
                 status: Status::Completed,
             }],
         };
-        assert_eq!(plain_lines(&finished, 80)[0], "    Todo  all 1 done");
+        assert_eq!(plain_lines(&finished, 80)[0], "    Todo  1 of 1");
     }
 }

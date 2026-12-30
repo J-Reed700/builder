@@ -19,7 +19,6 @@ use builder_app::{agent::Agent, session};
 use builder_config::{ModelChoice, Profile};
 use builder_provider::{Endpoint, GateStatus, ModelCatalog};
 use builder_store::Store;
-use console::style;
 use std::io::{self, Write};
 
 pub(crate) fn print_model_catalog(catalog: &ModelCatalog, current_model: &str) {
@@ -127,7 +126,7 @@ pub(crate) async fn handle_model_command(
     .await?;
     // Said once the session is there: a refused switch is not announced.
     if let Some(notice) = notice {
-        eprintln!("  {}", ui::safe(&notice));
+        ui::aside(&notice);
     }
     Ok(())
 }
@@ -174,7 +173,10 @@ async fn show_or_pick_model(
                 reset_model_override(agent, store, state).await?;
             }
             ModelPick::Cancelled => {
-                println!("Model unchanged ({}).", ui::safe(&agent.profile.model));
+                ui::say(&format!(
+                    "Model unchanged ({}).",
+                    ui::safe(&agent.profile.model)
+                ));
             }
         }
     } else {
@@ -193,11 +195,11 @@ fn save_current_model(
     commands::config::report_unflushed(state.save_model_to_config(&target_model)?);
     let _ = state.overrides_mut().reset_key("model");
     state.save_record(store, &agent.session)?;
-    println!(
+    ui::say(&format!(
         "Saved model '{}' for profile '{}' to config.toml.",
         ui::safe(&state.stack.base().model),
         ui::safe(&state.profile_name)
-    );
+    ));
     Ok(())
 }
 
@@ -288,11 +290,11 @@ fn print_other_profile_models(state: &session::Session) {
             profile
                 .known_models()
                 .into_iter()
-                .map(move |model| format!("  {}/{}", ui::safe(name), ui::safe(&model)))
+                .map(move |model| format!("{name}/{model}"))
         })
         .collect();
     if !others.is_empty() {
-        println!("  Other profiles:\n{}\n", others.join("\n"));
+        ui::say(&format!("Other profiles\n{}", others.join("\n")));
     }
 }
 
@@ -334,11 +336,9 @@ async fn apply_model_selection(
                 saved_label = "saved to config.toml";
             }
             Err(err) => {
-                eprintln!(
-                    "  {} Model active for session, but could not save to config.toml: {}",
-                    style("!").yellow(),
-                    ui::safe(&format!("{err:#}"))
-                );
+                ui::warn(&format!(
+                    "The model is active for this session but could not be saved to config.toml: {err:#}"
+                ));
             }
         }
     }
@@ -358,10 +358,10 @@ async fn apply_model_selection(
             .iter()
             .any(|m| m.eq_ignore_ascii_case(chosen))
     {
-        println!(
-            "  note: '{}' is not in llama-gate's switcher list; requests will run on whichever model is currently loaded\n",
+        ui::say(&format!(
+            "note: '{}' is not in llama-gate's switcher list; requests will run on whichever model is currently loaded",
             ui::safe(chosen)
-        );
+        ));
     }
     Ok(())
 }
@@ -374,10 +374,10 @@ async fn reset_model_override(
     let mut candidate = state.overrides().clone();
     let changed = candidate.reset_key("model")?;
     if !changed {
-        println!(
+        ui::say(&format!(
             "Model is already using config.toml ({}).",
             ui::safe(&state.stack.base().model)
-        );
+        ));
         return Ok(());
     }
     let effective = candidate.apply_to(state.stack.base())?;
@@ -404,24 +404,22 @@ async fn print_model_switch_summary(
 ) {
     let fitted_note = if fitted { " (server-fitted)" } else { "" };
     let window = agent.effective_context().await;
-    println!(
-        "\n  Model: {} ({origin_label}) · {} ctx{fitted_note} · {} max output",
+    ui::say(&format!(
+        "Model: {} ({origin_label}) · {} ctx{fitted_note} · {} max output",
         ui::safe(&agent.profile.model),
         ui::panel::count(window),
-        ui::panel::count(agent.fitted_output(window)),
-    );
+        ui::panel::count(agent.fitted_output(window))
+    ));
     if has_pinned_completion(&agent.profile) {
-        println!("  Tip: /set completion=auto to use model server defaults");
+        ui::say("Tip: /set completion=auto to use model server defaults");
     }
     if gate.is_some_and(|g| !g.switcher_models.is_empty()) && agent.profile.idle_timeout_secs < 240
     {
-        println!(
-            "  {} idle_timeout_secs is {}s; llama-gate swaps can take 50–125s+. Tip: /set idle_timeout_secs=300",
-            style("!").yellow(),
+        ui::warn(&format!(
+            "idle_timeout_secs is {}s; llama-gate swaps can take 50–125s+. Tip: /set idle_timeout_secs=300",
             agent.profile.idle_timeout_secs
-        );
+        ));
     }
-    println!();
 }
 
 fn has_pinned_completion(profile: &Profile) -> bool {

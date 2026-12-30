@@ -26,12 +26,12 @@ pub(in crate::interactive) fn handle_fork_command(
         utility.session = forked.child_id.clone();
     }
     agent.clear_mask_watermark();
-    println!(
+    ui::say(&format!(
         "Forked session {} → {} ({}, {} messages). Continuing in the forked session.",
         ui::short_id(&forked.parent_id),
         ui::short_id(&forked.child_id),
         ui::safe(&forked.title),
-        forked.messages_copied,
-    );
+        forked.messages_copied
+    ));
     Ok(guard)
 }

@@ -181,8 +181,8 @@ impl Renderer {
 
     /// Clip untrusted tool text to the remaining terminal width.
     pub(super) fn fit(&self, text: &str, used: usize) -> String {
-        let width = (console::Term::stderr().size().1 as usize).saturating_sub(used);
-        crate::terminal::input::layout::ellipsize(&safe(text), width.clamp(12, 88))
+        let width = crate::terminal::ui::width().saturating_sub(used).max(12);
+        crate::terminal::input::layout::ellipsize(&safe(text), width)
     }
 
     pub(super) fn clear_spinner(&mut self) {

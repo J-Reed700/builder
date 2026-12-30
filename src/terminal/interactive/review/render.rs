@@ -23,7 +23,7 @@ fn comparison(brief: &Brief, entries: &[PanelEntry]) -> Vec<String> {
     };
     out.push(format!(
         "  {} {}",
-        theme::accent(title),
+        theme::title(title),
         theme::muted(&format!("· {}", ui::safe(&brief.label)))
     ));
     out.push(String::new());
@@ -119,7 +119,7 @@ fn scoreboard_line(entry: &PanelEntry, names: usize) -> String {
             (theme::success("✓"), result)
         }
         PanelOutcome::Incomplete(_) => (theme::warning("!"), "incomplete".to_owned()),
-        PanelOutcome::Failed(_) => (theme::danger("✗"), "failed".to_owned()),
+        PanelOutcome::Failed(_) => (theme::danger("!"), "failed".to_owned()),
     };
     let name = ui::safe(&entry.label);
     let gap = " ".repeat(names.saturating_sub(cells(&name)) + 2);

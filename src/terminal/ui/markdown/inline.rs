@@ -244,7 +244,7 @@ mod tests {
         );
         assert!(text.contains("\x1b[1mb\x1b[22m"));
         assert!(text.contains("\x1b[3mi\x1b[23m"));
-        assert!(text.contains("\x1b[38;5;180mc *x*\x1b[39m"));
+        assert!(text.contains("\x1b[38;5;147mc *x*\x1b[39m"));
         let flat = strip(&text);
         assert!(
             flat.contains("snake_case_words 2 * 3 * 4 *lit* t (http://u) http://a.b s"),

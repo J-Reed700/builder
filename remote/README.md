@@ -2,7 +2,7 @@
 <h1 align="center">Builder Remote</h1>
 <p align="center">Use Builder on your computer from any browser.</p>
 
-![Builder in a browser](../docs/design/refinement/browser.png)
+![Builder in a browser](../docs/design/screenshots/browser.png)
 
 ## On the same computer
 

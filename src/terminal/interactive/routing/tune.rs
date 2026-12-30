@@ -63,25 +63,25 @@ pub(super) async fn tune_standalone(
     if plain || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         let current = model_settings_for(state, &profile_name, &model).unwrap_or_default();
         match model_settings::summarize(&current) {
-            Some(summary) => println!(
-                "\n  Model settings for '{}' on '{}': {}\n",
+            Some(summary) => ui::say(&format!(
+                "Model settings for '{}' on '{}': {}",
                 ui::safe(&model),
                 ui::safe(&profile_name),
                 ui::safe(&summary)
-            ),
-            None => println!(
-                "\n  Model '{}' on '{}' inherits all profile defaults (open `/routing` in an interactive terminal to tune).\n",
+            )),
+            None => ui::say(&format!(
+                "Model '{}' on '{}' inherits all profile defaults (open `/routing` in an interactive terminal to tune).",
                 ui::safe(&model),
                 ui::safe(&profile_name)
-            ),
+            )),
         }
         return Ok(());
     }
     let (note, alert) = run_tune_editor(&profile_name, &model, agent, state).await?;
     if alert {
-        println!("\n  Warning: {}\n", ui::safe(&note));
+        ui::warn(&note);
     } else {
-        println!("\n  {}\n", ui::safe(&note));
+        ui::say(&note);
     }
     print_table(state);
     Ok(())

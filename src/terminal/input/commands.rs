@@ -2,6 +2,7 @@
 //! 8–10 visible rows, and subcommand/argument completion for key commands.
 use super::fuzzy::fuzzy_score;
 use crate::presentation::command_table::COMMANDS;
+use crate::terminal::ui::viewport::PopupRow;
 use unicode_width::UnicodeWidthStr;
 
 /// Maximum visible rows shown in the composer autocomplete popup.
@@ -70,18 +71,17 @@ pub fn command_suggestions(input: &str) -> Vec<Suggestion> {
     ranked.into_iter().map(|(_, _, item)| item).collect()
 }
 
-/// Render up to `max_rows` (capped to [`MAX_VISIBLE_ROWS`]) formatted menu rows
-/// with dynamic column widths aligned to the visible entries.
-pub fn format_menu(suggestions: &[Suggestion], selected: usize, max_rows: usize) -> Vec<String> {
+/// Up to `max_rows` (capped to [`MAX_VISIBLE_ROWS`]) menu rows around the
+/// selected one, their descriptions in one column.
+pub fn menu_rows(suggestions: &[Suggestion], selected: usize, max_rows: usize) -> Vec<PopupRow> {
     if suggestions.is_empty() || max_rows == 0 {
         return Vec::new();
     }
     let visible = max_rows.min(MAX_VISIBLE_ROWS).min(suggestions.len());
     let selected = selected % suggestions.len();
-    let half = visible / 2;
     let start = selected
-        .saturating_sub(half)
-        .min(suggestions.len().saturating_sub(visible));
+        .saturating_sub(visible / 2)
+        .min(suggestions.len() - visible);
     let slice = &suggestions[start..start + visible];
     let col_width = slice
         .iter()
@@ -94,21 +94,15 @@ pub fn format_menu(suggestions: &[Suggestion], selected: usize, max_rows: usize)
         .iter()
         .enumerate()
         .map(|(offset, item)| {
-            let marker = if start + offset == selected {
-                "›"
-            } else {
-                " "
-            };
             let pad = col_width.saturating_sub(item.label.width()) + 2;
-            if item.description.is_empty() {
-                format!("{marker} {}", item.label)
-            } else {
-                format!(
-                    "{marker} {}{}{}",
-                    item.label,
-                    " ".repeat(pad),
-                    item.description
-                )
+            PopupRow {
+                label: item.label.clone(),
+                detail: match item.description {
+                    "" => String::new(),
+                    description => format!("{}{description}", " ".repeat(pad)),
+                },
+                selected: start + offset == selected,
+                ..PopupRow::default()
             }
         })
         .collect()
@@ -252,10 +246,10 @@ mod tests {
         assert_eq!(items[1].label, "/status");
         assert_eq!(items[2].label, "/cost");
 
-        let menu = format_menu(&items, 0, MAX_VISIBLE_ROWS);
+        let menu = menu_rows(&items, 0, MAX_VISIBLE_ROWS);
         assert_eq!(menu.len(), MAX_VISIBLE_ROWS);
-        assert!(menu[0].starts_with("› /help"));
-        assert!(menu.iter().any(|l| l.contains("/cost")));
+        assert!(menu[0].selected && menu[0].label == "/help");
+        assert!(menu.iter().any(|l| l.label == "/cost"));
     }
 
     #[test]
@@ -292,13 +286,13 @@ mod tests {
     #[test]
     fn dynamic_column_width_aligns_long_labels_cleanly() {
         let items = command_suggestions("/plan ");
-        let menu = format_menu(&items, 0, MAX_VISIBLE_ROWS);
+        let menu = menu_rows(&items, 0, MAX_VISIBLE_ROWS);
         // Every row's description should start at the same column (past longest label).
         let longest = items.iter().map(|s| s.label.width()).max().unwrap();
-        let expected_desc_start = 2 + longest.clamp(MIN_COL_WIDTH, MAX_COL_WIDTH) + 2;
+        let expected_desc_start = longest.clamp(MIN_COL_WIDTH, MAX_COL_WIDTH) + 2;
         for (row, item) in menu.iter().zip(items.iter()) {
-            let desc_at = row.find(item.description).unwrap();
-            let prefix_width = row[..desc_at].width();
+            let row = format!("{}{}", row.label, row.detail);
+            let prefix_width = row[..row.find(item.description).unwrap()].width();
             assert_eq!(prefix_width, expected_desc_start, "row={row:?}");
         }
     }

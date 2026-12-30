@@ -273,7 +273,7 @@ fn code_index_section(
                     "{} · {} skipped · refreshed {}",
                     ui::safe(&status.status),
                     status.skipped,
-                    ui::safe(&status.completed_at)
+                    local_time(&status.completed_at)
                 ),
             ));
             rows.push(ui::panel::field("Updates", ui::safe(update_mode)));
@@ -290,6 +290,17 @@ fn code_index_section(
         }
     }
     rows
+}
+
+/// A stored time as the person's clock shows it.
+fn local_time(stored: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(stored).map_or_else(
+        |_| ui::safe(stored),
+        |time| {
+            let time = time.with_timezone(&chrono::Local);
+            time.format("%-d %b %H:%M").to_string()
+        },
+    )
 }
 
 fn memory_section(memory_status: &str) -> Vec<ui::panel::Row> {
