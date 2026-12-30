@@ -33,7 +33,8 @@ describe('the turns of a chat', () => {
         {
           turn_index: 2,
           user_seq: 3,
-          end_seq: 4,
+          // It was still running when the turns were loaded.
+          end_seq: 3,
           label: 'Second prompt',
           tool_count: 2,
           checkpoint_files: ['src/auth.rs'],
@@ -54,6 +55,9 @@ describe('the turns of a chat', () => {
     expect(app.get('fg-read').style.width).toBe('30%');
     expect(app.get('fg-reason').style.width).toBe('20%');
     expect(app.get('fg-out').style.width).toBe('30%');
+    // What the last turn says as it runs is not dimmed.
+    expect(app.get('messages').querySelector('article[data-seq="4"]')).not.toBeNull();
+    expect(app.get('messages').querySelector('.tt-future')).toBeNull();
 
     // Scrub back to turn 1 -> dims messages with seq > 2 and scrolls turn 1 user article.
     const firstUserArticle = app.get('messages').querySelector('article[data-seq="1"]');
