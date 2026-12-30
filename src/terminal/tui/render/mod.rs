@@ -1,5 +1,6 @@
 //! Top-level full-screen Ratatui layout orchestrator and TachyonFX shader pass.
 
+pub mod cache;
 pub mod composer;
 pub mod modals;
 pub mod sidebar;
@@ -15,6 +16,7 @@ use ratatui::style::{Color as RColor, Modifier, Style as RStyle};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
 use tachyonfx::{Duration as FxDuration, EffectRenderer, Interpolation, fx};
+use transcript::TranscriptView;
 use unicode_width::UnicodeWidthStr;
 
 /// Minimum terminal width required to show the right-hand Mission Control sidebar.
@@ -26,9 +28,7 @@ pub const SIDEBAR_WIDTH: u16 = 36;
 #[derive(Debug, Default)]
 pub struct FrameOutput {
     pub cursor: Option<(u16, u16)>,
-    pub total_transcript_lines: usize,
-    pub transcript_viewport_height: usize,
-    pub effective_scroll_from_bottom: usize,
+    pub transcript: TranscriptView,
     pub hit_regions: Vec<HitRegion>,
 }
 
@@ -55,9 +55,10 @@ pub fn render_workspace(state: &TuiState, buf: &mut Buffer, styled: bool) -> Fra
         let cursor = composer::render_compact(state, area, buf, theme, styled);
         return FrameOutput {
             cursor,
-            total_transcript_lines: 0,
-            transcript_viewport_height: 1,
-            effective_scroll_from_bottom: 0,
+            transcript: TranscriptView {
+                height: 1,
+                ..TranscriptView::default()
+            },
             hit_regions,
         };
     }
@@ -96,13 +97,15 @@ pub fn render_workspace(state: &TuiState, buf: &mut Buffer, styled: bool) -> Fra
         (body_area, None)
     };
 
-    let (total_transcript_lines, transcript_viewport_height, effective_scroll_from_bottom) =
-        if state.transcript.is_empty() {
-            welcome::render_welcome(state, main_area, buf, theme, styled);
-            (0, usize::from(main_area.height).max(1), 0)
-        } else {
-            transcript::render_transcript(state, main_area, buf, theme, styled, &mut hit_regions)
-        };
+    let transcript = if state.transcript.is_empty() {
+        welcome::render_welcome(state, main_area, buf, theme, styled);
+        TranscriptView {
+            height: usize::from(main_area.height).max(1),
+            ..TranscriptView::default()
+        }
+    } else {
+        transcript::render_transcript(state, main_area, buf, theme, styled, &mut hit_regions)
+    };
 
     if let Some(sb_area) = sidebar_area {
         sidebar::render_sidebar(state, sb_area, buf, theme, styled);
@@ -122,9 +125,7 @@ pub fn render_workspace(state: &TuiState, buf: &mut Buffer, styled: bool) -> Fra
 
     FrameOutput {
         cursor: modal_cursor.or(composer_cursor),
-        total_transcript_lines,
-        transcript_viewport_height,
-        effective_scroll_from_bottom,
+        transcript,
         hit_regions,
     }
 }

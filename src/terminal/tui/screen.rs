@@ -11,15 +11,20 @@ use crate::terminal::ui::fx::buffer_to_ansi_lines;
 use crossterm::{
     cursor,
     event::{
-        DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-        KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+        DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, KeyboardEnhancementFlags,
+        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute, queue,
+    style::Print,
     terminal::{self, Clear, ClearType, DisableLineWrap, EnableLineWrap},
 };
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use std::io::{self, Write};
+
+/// Mouse reports for the wheel and buttons only. crossterm's own command also
+/// asks for every movement of the pointer, which nothing here uses.
+const WHEEL_AND_CLICKS: &str = "\x1b[?1000h\x1b[?1006h";
 
 /// Active full-screen alternate-screen terminal guard and frame flusher.
 pub struct TuiScreen {
@@ -57,7 +62,7 @@ impl TuiScreen {
             Clear(ClearType::All),
             cursor::MoveTo(0, 0)
         )?;
-        self.mouse_enabled = execute!(io::stdout(), EnableMouseCapture).is_ok();
+        self.mouse_enabled = execute!(io::stdout(), Print(WHEEL_AND_CLICKS)).is_ok();
         self.kitty_keyboard = execute!(
             io::stdout(),
             PushKeyboardEnhancementFlags(

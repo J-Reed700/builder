@@ -1,0 +1,125 @@
+//! Terminal events for the full-screen workspace, without the pieces of mouse
+//! reports that a terminal sends when its input queue overflows. Cut short,
+//! `ESC [ < 65 ; 194 ; 12 M` reads as an Esc key or as typed text.
+
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use std::collections::VecDeque;
+use std::io;
+use std::sync::Mutex;
+use std::time::Duration;
+
+/// Events read ahead while looking for the rest of a mouse report.
+static WAITING: Mutex<VecDeque<Event>> = Mutex::new(VecDeque::new());
+
+fn waiting() -> std::sync::MutexGuard<'static, VecDeque<Event>> {
+    WAITING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether [`read`] would return within `wait`, or skip a broken report.
+pub fn poll(wait: Duration) -> io::Result<bool> {
+    if !waiting().is_empty() {
+        return Ok(true);
+    }
+    event::poll(wait)
+}
+
+/// The next event, or `None` for the remains of a mouse report.
+pub fn read() -> io::Result<Option<Event>> {
+    let first = take()?;
+    let mut ahead = Vec::new();
+    let broken = is_broken_report(&first, || {
+        // Only what has already arrived: nobody types this fast.
+        let next = poll(Duration::ZERO).ok()?.then(|| take().ok())??;
+        ahead.push(next.clone());
+        Some(next)
+    });
+    if broken {
+        // The event that ended the search belongs to whatever comes next,
+        // unless it is the report's own last letter.
+        if let Some(last) = ahead.pop()
+            && !matches!(typed(&last), Some('0'..='9' | ';' | '<' | 'M' | 'm'))
+        {
+            waiting().push_front(last);
+        }
+        return Ok(None);
+    }
+    let mut waiting = waiting();
+    for event in ahead.into_iter().rev() {
+        waiting.push_front(event);
+    }
+    Ok(Some(first))
+}
+
+fn take() -> io::Result<Event> {
+    if let Some(event) = waiting().pop_front() {
+        return Ok(event);
+    }
+    event::read()
+}
+
+/// Whether `first` starts `[<` and a number, with or without its Esc.
+/// Reads on until the report ends or something else begins.
+fn is_broken_report(first: &Event, mut next: impl FnMut() -> Option<Event>) -> bool {
+    let mut next = || next().as_ref().and_then(typed);
+    let opened = match typed(first) {
+        Some('\x1b') => next() == Some('['),
+        Some('[') => true,
+        _ => false,
+    };
+    if !opened || next() != Some('<') || !next().is_some_and(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    while next().is_some_and(|c| c.is_ascii_digit() || c == ';') {}
+    true
+}
+
+fn typed(event: &Event) -> Option<char> {
+    match event {
+        Event::Key(key)
+            if key.kind != KeyEventKind::Release
+                && (key.modifiers - KeyModifiers::SHIFT).is_empty() =>
+        {
+            match key.code {
+                KeyCode::Esc => Some('\x1b'),
+                KeyCode::Char(c) => Some(c),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyEvent;
+
+    fn keys(text: &str) -> VecDeque<Event> {
+        text.chars()
+            .map(|c| match c {
+                '\x1b' => KeyCode::Esc,
+                c => KeyCode::Char(c),
+            })
+            .map(|code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE)))
+            .collect()
+    }
+
+    /// Whether `text` starts with a broken report, and what follows it.
+    fn check(text: &str) -> (bool, usize) {
+        let mut events = keys(text);
+        let first = events.pop_front().unwrap();
+        let broken = is_broken_report(&first, || events.pop_front());
+        (broken, events.len())
+    }
+
+    #[test]
+    fn pieces_of_mouse_reports_are_told_from_typing() {
+        assert_eq!(check("[<65;194;12M"), (true, 0));
+        assert_eq!(check("\x1b[<64;143;23m"), (true, 0));
+        assert_eq!(check("[<64;186;31dasd"), (true, 3));
+        assert_eq!(check("[<64;1"), (true, 0));
+        for typed in ["\x1b", "[", "[x]", "[<T>", "\x1b[", "a[<65"] {
+            assert!(!check(typed).0, "{typed:?}");
+        }
+    }
+}

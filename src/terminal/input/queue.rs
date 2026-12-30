@@ -123,6 +123,15 @@ impl PromptQueue {
             .collect()
     }
 
+    /// What is being typed but not queued yet, on one line.
+    pub fn draft_preview(&self) -> String {
+        self.draft
+            .split('\n')
+            .map(safe)
+            .collect::<Vec<_>>()
+            .join(" ⏎ ")
+    }
+
     /// Put the queued prompts back into the draft, ahead of what is still being
     /// typed: the turn they waited for stopped, so they are not sent unseen.
     pub fn recall(&mut self) {

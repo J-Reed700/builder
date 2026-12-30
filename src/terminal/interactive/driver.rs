@@ -6,7 +6,7 @@ use super::{
 };
 use anyhow::{Result, ensure};
 use builder::terminal::{
-    input::{peek_queued_prompts, type_ahead},
+    input::{peek_queued_prompts, type_ahead, typed_ahead_preview},
     tui, ui,
 };
 use builder_app::maintenance::{self, IdleWorker};
@@ -314,7 +314,7 @@ async fn drive_with_options(
                             tui::out::notice(format!("↳ Queued: {preview} · next turn"));
                         }
                         if polled.typeahead_changed {
-                            tui::sync_turn_typeahead(String::new(), peek_queued_prompts());
+                            tui::sync_turn_typeahead(typed_ahead_preview(), peek_queued_prompts());
                         }
                         if polled.toggle_panel {
                             ui::subagent_dock::toggle_session_collapsed();
@@ -458,13 +458,17 @@ struct TuiTurnPoll {
 /// pause, and type-ahead prompt queueing).
 fn poll_tui_turn_events() -> TuiTurnPoll {
     let mut out = TuiTurnPoll::default();
-    while event::poll(Duration::ZERO).unwrap_or(false) {
-        let Ok(ev) = event::read() else {
-            break;
+    let mut repaint = false;
+    while tui::events::poll(Duration::ZERO).unwrap_or(false) {
+        let ev = match tui::events::read() {
+            Ok(Some(ev)) => ev,
+            Ok(None) => continue,
+            Err(_) => break,
         };
         match &ev {
             Event::Mouse(mouse) => {
                 tui::handle_mouse(*mouse);
+                repaint = true;
             }
             Event::Resize(_, _) => {
                 tui::force_redraw();
@@ -480,8 +484,14 @@ fn poll_tui_turn_events() -> TuiTurnPoll {
                         out.interrupt = true;
                         break;
                     }
-                    KeyCode::PageUp => tui::scroll_up(10),
-                    KeyCode::PageDown => tui::scroll_down(10),
+                    KeyCode::PageUp => {
+                        tui::scroll_up(10);
+                        repaint = true;
+                    }
+                    KeyCode::PageDown => {
+                        tui::scroll_down(10);
+                        repaint = true;
+                    }
                     KeyCode::Char('b' | 'B') if ctrl => tui::toggle_sidebar(),
                     KeyCode::Char('t' | 'T') if ctrl => out.toggle_panel = true,
                     KeyCode::Char('o' | 'O') if ctrl => {
@@ -504,6 +514,9 @@ fn poll_tui_turn_events() -> TuiTurnPoll {
             }
             _ => {}
         }
+    }
+    if repaint {
+        tui::redraw();
     }
     out
 }

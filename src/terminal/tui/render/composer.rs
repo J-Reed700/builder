@@ -3,7 +3,7 @@
 //! left-accented multiline editor, collapsible tool timeline, and status/keymap bar.
 
 use super::{SIDEBAR_MIN_COLS, fill_rect_bg};
-use crate::terminal::tui::markdown_lines::{ansi_to_ratatui_line, fit_cells, rcolor};
+use crate::terminal::tui::markdown_lines::{ansi_to_ratatui_line, fit_cells, fit_tail, rcolor};
 use crate::terminal::tui::state::{ClickTarget, HitRegion, TuiState, format_duration};
 use crate::terminal::ui::{
     safe,
@@ -298,6 +298,9 @@ pub fn render_dock(
 
     // 7. Pinned Elevated Multiline Composer Body (Surface 2 `card_bg` + left accent bar `▌`).
     let editor_top_y = y;
+    // The end of a long draft is what is being typed, so that is what shows.
+    let turn_draft = (!state.composer_active && !state.live_turn_input.is_empty())
+        .then(|| fit_tail(&state.live_turn_input, w.saturating_sub(8)));
     let accent_bar_color = composer_accent_color(state, theme);
     for row_idx in 0..visible_editor {
         if y >= area.bottom() {
@@ -318,18 +321,13 @@ pub fn render_dock(
             Span::styled(prompt, s(accent_bar_color, card_bg, true)),
         ];
 
-        if !state.composer_active && state.working.is_some() {
-            if state.live_turn_input.is_empty() {
-                spans.push(Span::styled(
-                    "Type to queue next prompt · Esc or ^C to pause…",
-                    s(muted_fg, card_bg, false),
-                ));
-            } else {
-                spans.push(Span::styled(
-                    fit_cells(&state.live_turn_input, w.saturating_sub(8)),
-                    s(primary_fg, card_bg, false),
-                ));
-            }
+        if let Some(draft) = &turn_draft {
+            spans.push(Span::styled(draft.clone(), s(primary_fg, card_bg, false)));
+        } else if !state.composer_active && state.working.is_some() {
+            spans.push(Span::styled(
+                "Type to queue next prompt · Esc or ^C to pause…",
+                s(muted_fg, card_bg, false),
+            ));
         } else if f.is_empty && row_idx == 0 {
             spans.push(Span::styled("Ask Builder…", s(muted_fg, card_bg, false)));
         } else if let Some(segments) = f.editor_lines.get(line_idx) {
@@ -462,7 +460,7 @@ pub fn render_dock(
             cy.min(area.bottom().saturating_sub(1)),
         ))
     } else {
-        None
+        turn_draft.map(|draft| (area.x + 5 + draft.width() as u16, editor_top_y))
     };
 
     (cursor_pos, working_rect)

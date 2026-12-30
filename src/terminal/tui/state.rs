@@ -2,6 +2,7 @@
 //! Ratatui workspace. Every UI region (top bar, transcript, sidebar, pinned
 //! composer, and floating modals) reads from [`TuiState`].
 
+use super::render::{cache::RenderCache, transcript::TranscriptView};
 use crate::terminal::ui::{
     compact_count, safe,
     stream::StreamBuffer,
@@ -13,6 +14,7 @@ use crate::terminal::ui::{
 use builder_app::agent::{AgentEvent, ApprovalMode, SubagentActivity};
 use builder_core::domain::todo::List as TodoList;
 use builder_provider::{Activity, Event as ModelEvent};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -117,7 +119,7 @@ pub struct DiffCardLine {
 }
 
 /// One completed non-grouped tool call card in an assistant turn.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ToolCard {
     pub name: String,
     pub label: String,
@@ -133,7 +135,7 @@ pub struct ToolCard {
 }
 
 /// One entry in a collapsed read-only inspection group.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ReadGroupItem {
     pub name: String,
     pub detail: String,
@@ -142,7 +144,7 @@ pub struct ReadGroupItem {
 }
 
 /// Collapsible reasoning block captured during an assistant turn.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ThinkingBlock {
     pub preview: String,
     pub duration_secs: f64,
@@ -150,7 +152,7 @@ pub struct ThinkingBlock {
 }
 
 /// Turn-level token/speed telemetry printed in the assistant turn footer.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct TurnTelemetry {
     pub elapsed_secs: f64,
     pub thought_secs: f64,
@@ -162,7 +164,7 @@ pub struct TurnTelemetry {
 }
 
 /// Ordered segments inside one assistant response turn.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum AssistantSegment {
     Markdown(String),
     ReadGroup(Vec<ReadGroupItem>),
@@ -176,7 +178,7 @@ pub enum AssistantSegment {
 }
 
 /// One complete (or in-flight) assistant turn in the transcript.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AssistantBlock {
     pub model: String,
     pub thinking: Option<ThinkingBlock>,
@@ -186,7 +188,7 @@ pub struct AssistantBlock {
 }
 
 /// One top-level entry in the conversation transcript.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum TranscriptEntry {
     User {
         text: String,
@@ -341,10 +343,10 @@ pub struct TuiState {
     /// When a tall system card (`/status`, `/help`, `/history`) is pushed,
     /// align the viewport to its top row if the card exceeds the viewport height.
     pub snap_to_entry_top: Option<usize>,
-    /// Total rendered transcript lines from the most recent frame.
-    pub last_total_lines: usize,
-    /// Height of the transcript viewport from the most recent frame.
-    pub last_viewport_height: usize,
+    /// The transcript as the most recent frame showed it.
+    pub last_view: TranscriptView,
+    /// Transcript blocks rendered for earlier frames.
+    pub rendered: RefCell<RenderCache>,
     pub started_at: Instant,
     pub tick: u64,
     pub hit_regions: Vec<HitRegion>,
@@ -377,8 +379,11 @@ impl TuiState {
             sidebar_open: true,
             scroll_from_bottom: 0,
             snap_to_entry_top: None,
-            last_total_lines: 0,
-            last_viewport_height: 1,
+            last_view: TranscriptView {
+                height: 1,
+                ..TranscriptView::default()
+            },
+            rendered: RefCell::default(),
             started_at: Instant::now(),
             tick: 0,
             hit_regions: Vec::new(),
@@ -402,8 +407,9 @@ impl TuiState {
     pub fn scroll_up(&mut self, lines: usize) {
         self.snap_to_entry_top = None;
         let max_scroll = self
-            .last_total_lines
-            .saturating_sub(self.last_viewport_height);
+            .last_view
+            .total_lines
+            .saturating_sub(self.last_view.height);
         self.scroll_from_bottom = self
             .scroll_from_bottom
             .saturating_add(lines)
@@ -415,6 +421,18 @@ impl TuiState {
         self.scroll_from_bottom = self.scroll_from_bottom.saturating_sub(lines);
     }
 
+    /// How far up to stay once the transcript has `total` lines, so that what
+    /// arrives below does not move the lines being read. Lines wrapped at
+    /// another width do not compare.
+    pub fn held_scroll(&self, total: usize, width: usize) -> usize {
+        if self.scroll_from_bottom == 0 || width != self.last_view.width {
+            return self.scroll_from_bottom;
+        }
+        (self.scroll_from_bottom + total)
+            .saturating_sub(self.last_view.total_lines)
+            .max(1)
+    }
+
     pub fn scroll_to_bottom(&mut self) {
         self.snap_to_entry_top = None;
         self.scroll_from_bottom = 0;
@@ -424,6 +442,7 @@ impl TuiState {
         self.transcript.clear();
         self.todos = None;
         self.modified_files.clear();
+        self.rendered.take();
         self.scroll_from_bottom = 0;
         self.snap_to_entry_top = None;
         self.active_turn = None;
@@ -515,8 +534,6 @@ impl TuiState {
                     text: line,
                 });
             }
-            self.snap_to_entry_top = None;
-            self.scroll_from_bottom = 0;
             return;
         }
         let idx = self.transcript.len();

@@ -23,6 +23,7 @@ pub mod sessions;
 pub mod subagents;
 pub mod tasks;
 
+use crate::terminal::tui::events;
 use crate::terminal::ui::{
     image_render::{ImageCapabilities, ImagePreview},
     safe, theme, timeline,
@@ -30,7 +31,7 @@ use crate::terminal::ui::{
 };
 use buffer::{Buffer, Draft};
 use commands::{MAX_VISIBLE_ROWS, Suggestion, command_suggestions, format_menu};
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use file_picker::{FileIndex, FileMatch};
 use fuzzy::fuzzy_score;
 use history::HistoryStore;
@@ -122,6 +123,12 @@ pub fn pop_queued_prompt() -> Option<String> {
 pub fn peek_queued_prompts() -> Vec<String> {
     let queue = prompt_queue().lock().unwrap_or_else(|e| e.into_inner());
     queue.previews()
+}
+
+/// What has been typed during the turn and not queued yet.
+pub fn typed_ahead_preview() -> String {
+    let queue = prompt_queue().lock().unwrap_or_else(|e| e.into_inner());
+    queue.draft_preview()
 }
 
 /// Put the queued prompts back into the draft the next composer opens with.
@@ -481,10 +488,13 @@ impl Composer {
             }
             // Poll briefly so a background operation can refresh the status
             // line or subagent panel even when the user has not pressed a key.
-            if !event::poll(Duration::from_millis(80))? {
+            if !events::poll(Duration::from_millis(80))? {
                 continue;
             }
-            let outcome = self.drain_input_burst(event::read()?, screen.content_width, poll)?;
+            let Some(first) = events::read()? else {
+                continue;
+            };
+            let outcome = self.drain_input_burst(first, screen.content_width, poll)?;
             match outcome {
                 Outcome::Clipboard => {
                     self.read_clipboard_into_draft(&mut screen, &current_status, poll)?;
@@ -700,9 +710,11 @@ impl Composer {
         // keystroke. A bracketed paste is one insertion and one repaint.
         while matches!(outcome, Outcome::Continue)
             && start.elapsed() < Duration::from_millis(8)
-            && event::poll(Duration::ZERO)?
+            && events::poll(Duration::ZERO)?
         {
-            outcome = self.handle_with(event::read()?, width, poll);
+            if let Some(event) = events::read()? {
+                outcome = self.handle_with(event, width, poll);
+            }
         }
         Ok(outcome)
     }

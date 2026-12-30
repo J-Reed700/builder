@@ -6,6 +6,7 @@
 //! shell output snippets, todo cards, telemetry footers), system cards, a sleek
 //! vertical scrollbar, and a floating `↓ Jump to latest` pill when scrolled up.
 
+use super::cache::Block;
 use crate::terminal::input::layout::wrap;
 use crate::terminal::tui::markdown_lines::{
     ansi_to_ratatui_line, fit_cells, rcolor, render_markdown_lines,
@@ -22,10 +23,21 @@ use ratatui::style::{Color as RColor, Modifier, Style as RStyle};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use unicode_width::UnicodeWidthStr;
 
 const MAX_INLINE_DIFF_LINES: usize = 14;
 const MAX_SNIPPET_LINES: usize = 5;
+
+/// Where the transcript stands after a frame, for the next one to start from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TranscriptView {
+    pub total_lines: usize,
+    pub height: usize,
+    pub width: usize,
+    /// Lines between the bottom of the view and the newest line.
+    pub scroll_from_bottom: usize,
+}
 
 pub fn render_transcript(
     state: &TuiState,
@@ -34,9 +46,12 @@ pub fn render_transcript(
     theme: Theme,
     styled: bool,
     hit_regions: &mut Vec<HitRegion>,
-) -> (usize, usize, usize) {
+) -> TranscriptView {
     if area.width < 10 || area.height == 0 {
-        return (0, 1, 0);
+        return TranscriptView {
+            height: 1,
+            ..TranscriptView::default()
+        };
     }
 
     let surfaces = theme.surfaces();
@@ -50,39 +65,61 @@ pub fn render_transcript(
         .saturating_sub(pad_left + pad_right + scrollbar_col)
         .max(12) as usize;
 
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    lines.push(empty_canvas_line(canvas_bg, styled));
+    let mut cache = state.rendered.borrow_mut();
+    cache.prepare(content_w, theme, styled);
+    let blank: Block = Arc::new(vec![empty_canvas_line(canvas_bg, styled)]);
+    let mut blocks: Vec<Block> = vec![Arc::clone(&blank)];
     let mut entry_starts: Vec<usize> = Vec::with_capacity(state.transcript.len());
+    let mut total = 1;
 
-    for entry in &state.transcript {
-        entry_starts.push(lines.len());
+    for (index, entry) in state.transcript.iter().enumerate() {
+        entry_starts.push(total);
+        let first = blocks.len();
         match entry {
             TranscriptEntry::User { text } => {
-                render_user_entry(text, content_w, theme, styled, &mut lines);
+                blocks.push(cache.entries.get(index, entry, |out| {
+                    render_user_entry(text, content_w, theme, styled, out);
+                }));
             }
             TranscriptEntry::Assistant(block) => {
-                render_assistant_entry(block, content_w, theme, styled, &mut lines);
+                let mut header = Vec::new();
+                render_assistant_header(block, content_w, theme, styled, &mut header);
+                blocks.push(Arc::new(header));
+                let body_w = content_w.saturating_sub(2).max(16);
+                for (position, segment) in block.segments.iter().enumerate() {
+                    if position > 0 {
+                        blocks.push(Arc::clone(&blank));
+                    }
+                    blocks.push(cache.segments.get((index, position), segment, |out| {
+                        render_segment(segment, body_w, theme, styled, out);
+                    }));
+                }
+                let mut footer = Vec::new();
+                render_turn_footer(block, theme, styled, &mut footer);
+                blocks.push(Arc::new(footer));
             }
             TranscriptEntry::SystemCard {
                 title,
                 tone,
                 lines: body,
             } => {
-                render_system_card(
-                    title.as_deref(),
-                    *tone,
-                    body,
-                    content_w,
-                    theme,
-                    styled,
-                    &mut lines,
-                );
+                blocks.push(cache.entries.get(index, entry, |out| {
+                    render_system_card(
+                        title.as_deref(),
+                        *tone,
+                        body,
+                        content_w,
+                        theme,
+                        styled,
+                        out,
+                    );
+                }));
             }
         }
-        lines.push(empty_canvas_line(canvas_bg, styled));
+        blocks.push(Arc::clone(&blank));
+        total += blocks[first..].iter().map(|b| b.len()).sum::<usize>();
     }
 
-    let total = lines.len();
     let viewport_h = usize::from(area.height).max(1);
     let max_scroll = total.saturating_sub(viewport_h);
     let top_index = if let Some(target_entry) = state.snap_to_entry_top
@@ -91,11 +128,10 @@ pub fn render_transcript(
     {
         entry_start.min(max_scroll)
     } else {
-        let scroll_from_bottom = state.scroll_from_bottom.min(max_scroll);
+        let scroll_from_bottom = state.held_scroll(total, content_w).min(max_scroll);
         max_scroll.saturating_sub(scroll_from_bottom)
     };
     let scroll_from_bottom = max_scroll.saturating_sub(top_index);
-    let end_index = (top_index + viewport_h).min(total);
 
     let text_rect = Rect::new(
         content_x,
@@ -103,7 +139,13 @@ pub fn render_transcript(
         area.width.saturating_sub(pad_left + scrollbar_col),
         area.height,
     );
-    let visible: Vec<Line<'static>> = lines[top_index..end_index].to_vec();
+    let visible: Vec<Line<'static>> = blocks
+        .iter()
+        .flat_map(|block| block.iter())
+        .skip(top_index)
+        .take(viewport_h)
+        .cloned()
+        .collect();
     Paragraph::new(visible).render(text_rect, buf);
 
     // Draw sleek thin vertical scrollbar on the right edge when scrollable.
@@ -138,7 +180,12 @@ pub fn render_transcript(
         }
     }
 
-    (total, viewport_h, scroll_from_bottom)
+    TranscriptView {
+        total_lines: total,
+        height: viewport_h,
+        width: content_w,
+        scroll_from_bottom,
+    }
 }
 
 fn render_user_entry(
@@ -190,7 +237,7 @@ fn render_user_entry(
     }
 }
 
-fn render_assistant_entry(
+fn render_assistant_header(
     block: &AssistantBlock,
     width: usize,
     theme: Theme,
@@ -272,40 +319,54 @@ fn render_assistant_entry(
             Span::styled(preview, italic_muted),
         ]));
     }
+}
 
-    // Body segments.
-    let body_w = width.saturating_sub(2).max(16);
-    for (idx, seg) in block.segments.iter().enumerate() {
-        if idx > 0 {
-            out.push(empty_canvas_line(canvas_bg, styled));
+fn render_segment(
+    segment: &AssistantSegment,
+    body_w: usize,
+    theme: Theme,
+    styled: bool,
+    out: &mut Vec<Line<'static>>,
+) {
+    let surfaces = theme.surfaces();
+    let canvas_bg = rcolor(surfaces.canvas_bg, theme);
+    let muted_fg = rcolor(surfaces.text_muted, theme);
+    match segment {
+        AssistantSegment::Markdown(md) => {
+            let md_lines = render_markdown_lines(md, body_w, theme, styled);
+            for mut line in md_lines {
+                line.spans.insert(
+                    0,
+                    Span::styled("  ", style_fg_bg(muted_fg, canvas_bg, false, styled)),
+                );
+                out.push(line);
+            }
         }
-        match seg {
-            AssistantSegment::Markdown(md) => {
-                let md_lines = render_markdown_lines(md, body_w, theme, styled);
-                for mut line in md_lines {
-                    line.spans.insert(
-                        0,
-                        Span::styled("  ", style_fg_bg(muted_fg, canvas_bg, false, styled)),
-                    );
-                    out.push(line);
-                }
-            }
-            AssistantSegment::ReadGroup(entries) => {
-                render_read_group(entries, body_w, theme, styled, out);
-            }
-            AssistantSegment::Tool(card) => {
-                render_tool_card(card, body_w, theme, styled, out);
-            }
-            AssistantSegment::Todos(list) => {
-                render_todo_card(list, body_w, theme, styled, out);
-            }
-            AssistantSegment::Notice { icon, tone, text } => {
-                render_inline_notice(icon, *tone, text, body_w, theme, styled, out);
-            }
+        AssistantSegment::ReadGroup(entries) => {
+            render_read_group(entries, body_w, theme, styled, out);
+        }
+        AssistantSegment::Tool(card) => {
+            render_tool_card(card, body_w, theme, styled, out);
+        }
+        AssistantSegment::Todos(list) => {
+            render_todo_card(list, body_w, theme, styled, out);
+        }
+        AssistantSegment::Notice { icon, tone, text } => {
+            render_inline_notice(icon, *tone, text, body_w, theme, styled, out);
         }
     }
+}
 
-    // Turn telemetry footer: `2.3s · 4 actions · 79.0k in / 1.7k out · 336 tok/s`
+/// Turn telemetry footer: `2.3s · 4 actions · 79.0k in / 1.7k out · 336 tok/s`
+fn render_turn_footer(
+    block: &AssistantBlock,
+    theme: Theme,
+    styled: bool,
+    out: &mut Vec<Line<'static>>,
+) {
+    let surfaces = theme.surfaces();
+    let canvas_bg = rcolor(surfaces.canvas_bg, theme);
+    let muted_fg = rcolor(surfaces.text_muted, theme);
     if let Some(tel) = &block.telemetry {
         let mut parts: Vec<String> = Vec::new();
         parts.push(format_duration(tel.elapsed_secs));

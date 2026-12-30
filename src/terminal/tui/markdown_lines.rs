@@ -10,7 +10,7 @@ use crate::terminal::ui::{
 };
 use ratatui::style::{Color as RColor, Modifier, Style as RStyle};
 use ratatui::text::{Line, Span};
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Convert a Markdown document into styled Ratatui lines fitted to `width`,
 /// preserving the active `canvas_bg` while giving fenced code blocks their own
@@ -288,6 +288,29 @@ pub fn fit_cells(text: &str, max_cells: usize) -> String {
     crate::terminal::input::layout::ellipsize(&clean, max_cells)
 }
 
+/// The end of `text`, marked with `…` when it does not all fit.
+pub fn fit_tail(text: &str, max_cells: usize) -> String {
+    let tail = tail_within(text, max_cells);
+    if tail.len() == text.len() {
+        return text.to_owned();
+    }
+    format!("…{}", tail_within(text, max_cells.saturating_sub(1)))
+}
+
+fn tail_within(text: &str, max_cells: usize) -> &str {
+    let mut cells = 0;
+    let start = text
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| {
+            cells += c.width().unwrap_or(0);
+            cells <= max_cells
+        })
+        .last()
+        .map_or(text.len(), |(at, _)| at);
+    &text[start..]
+}
+
 /// Keep the trailing project components of a path when it exceeds `max_cells`
 /// (e.g. `…/acme` instead of `/private/var/folders/qc/w86…`).
 pub fn fit_path_tail(path: &str, max_cells: usize) -> String {
@@ -298,11 +321,20 @@ pub fn fit_path_tail(path: &str, max_cells: usize) -> String {
     if clean.width() <= max_cells {
         return clean;
     }
-    let mut tail = clean.as_str();
-    while tail.width() >= max_cells {
-        let next = tail.char_indices().nth(1).map_or(tail.len(), |(i, _)| i);
-        tail = &tail[next..];
-    }
+    let tail = tail_within(&clean, max_cells - 1);
     let whole = tail.find('/').map_or(tail, |at| &tail[at..]);
     format!("…{whole}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_draft_shows_its_end() {
+        assert_eq!(fit_tail("short", 8), "short");
+        assert_eq!(fit_tail("a longer draft", 8), "…r draft");
+        assert_eq!(fit_tail("日本語の文", 6), "…の文");
+        assert_eq!(fit_tail("text", 0), "…");
+    }
 }

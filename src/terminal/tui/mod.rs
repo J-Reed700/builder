@@ -5,6 +5,7 @@
 //! full-screen session is active (`--plain`, piped I/O, headless `builder run`,
 //! or unit tests), every hook degrades cleanly to a no-op or standard stdio.
 
+pub mod events;
 pub mod markdown_lines;
 pub mod out;
 pub mod render;
@@ -18,6 +19,7 @@ use crate::terminal::ui::{
     viewport::ViewportFrame,
 };
 use builder_app::agent::AgentEvent;
+use builder_provider::Event as ModelEvent;
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -28,10 +30,15 @@ use state::{
 };
 use std::io;
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+/// Streamed text arriving faster than this shares a repaint.
+const FRAME: Duration = Duration::from_millis(16);
 
 struct ActiveTui {
     state: TuiState,
     screen: TuiScreen,
+    painted_at: Instant,
 }
 
 static ACTIVE: OnceLock<Mutex<Option<ActiveTui>>> = OnceLock::new();
@@ -52,7 +59,11 @@ impl TuiSession {
         let state = TuiState::new(meta);
         {
             let mut guard = slot().lock().unwrap_or_else(|e| e.into_inner());
-            *guard = Some(ActiveTui { state, screen });
+            *guard = Some(ActiveTui {
+                state,
+                screen,
+                painted_at: Instant::now(),
+            });
         }
         let session = Self { active: true };
         redraw();
@@ -224,12 +235,19 @@ pub fn start_turn() {
     });
 }
 
-/// Deliver a streaming [`AgentEvent`] into the TUI state and repaint.
+/// Deliver a streaming [`AgentEvent`] into the TUI state and repaint. Text
+/// that streams in right after a frame waits for the next, or [`tick_turn`].
 pub fn on_agent_event(event: AgentEvent) {
     with_active(|active| {
+        let text = matches!(
+            event,
+            AgentEvent::Model(ModelEvent::Delta(_) | ModelEvent::Reasoning(_))
+        );
         active.state.apply_agent_event(event);
-        sync_live_subagent_dock(active);
-        flush_locked(active);
+        if !text || active.painted_at.elapsed() >= FRAME {
+            sync_live_subagent_dock(active);
+            flush_locked(active);
+        }
     });
 }
 
@@ -308,20 +326,15 @@ pub fn toggle_sidebar() {
     });
 }
 
-/// Scroll the transcript upward by `lines`.
+/// Scroll the transcript upward by `lines`. The caller repaints, once for all
+/// the input that is waiting.
 pub fn scroll_up(lines: usize) {
-    with_active(|active| {
-        active.state.scroll_up(lines);
-        flush_locked(active);
-    });
+    with_active(|active| active.state.scroll_up(lines));
 }
 
-/// Scroll the transcript downward by `lines`.
+/// Scroll the transcript downward by `lines`; the caller repaints.
 pub fn scroll_down(lines: usize) {
-    with_active(|active| {
-        active.state.scroll_down(lines);
-        flush_locked(active);
-    });
+    with_active(|active| active.state.scroll_down(lines));
 }
 
 /// Snap the transcript back to the bottom (auto-follow mode).
@@ -332,20 +345,16 @@ pub fn scroll_to_bottom() {
     });
 }
 
-/// Handle a mouse wheel or click event on the full-screen workspace.
-/// Returns `true` if the event was handled and triggered a UI update.
-pub fn handle_mouse(ev: MouseEvent) -> bool {
-    let mut handled = false;
+/// Handle a mouse wheel or click event on the full-screen workspace. The
+/// caller repaints: a trackpad sends far more events than there are frames,
+/// and painting each one leaves the view trailing behind the fingers.
+pub fn handle_mouse(ev: MouseEvent) {
     with_active(|active| match ev.kind {
         MouseEventKind::ScrollUp => {
             active.state.scroll_up(3);
-            flush_locked(active);
-            handled = true;
         }
         MouseEventKind::ScrollDown => {
             active.state.scroll_down(3);
-            flush_locked(active);
-            handled = true;
         }
         MouseEventKind::Down(MouseButton::Left) => {
             let target = active
@@ -371,13 +380,10 @@ pub fn handle_mouse(ev: MouseEvent) -> bool {
                         active.screen.invalidate();
                     }
                 }
-                flush_locked(active);
-                handled = true;
             }
         }
         _ => {}
     });
-    handled
 }
 
 /// Switch active terminal theme preset and immediately redraw the workspace.
@@ -440,12 +446,12 @@ fn flush_locked(active: &mut ActiveTui) {
     let mut buf = Buffer::empty(area);
     let styled = console::colors_enabled();
     let out = render::render_workspace(&active.state, &mut buf, styled);
-    active.state.last_total_lines = out.total_transcript_lines;
-    active.state.last_viewport_height = out.transcript_viewport_height;
-    active.state.scroll_from_bottom = out.effective_scroll_from_bottom;
+    active.state.last_view = out.transcript;
+    active.state.scroll_from_bottom = out.transcript.scroll_from_bottom;
     active.state.snap_to_entry_top = None;
     active.state.hit_regions = out.hit_regions;
     let _ = active.screen.flush(&buf, out.cursor, styled);
+    active.painted_at = Instant::now();
 }
 
 #[cfg(test)]
@@ -599,5 +605,40 @@ mod tests {
             let _ = render_workspace(&state, &mut buf, false);
         }
         assert!(ThemePreset::parse("tokyonight").is_some());
+    }
+
+    #[test]
+    fn a_scrolled_up_view_stays_on_its_lines_while_an_answer_streams_in() {
+        let mut state = TuiState::new(sample_meta());
+        state.push_user_message("explain");
+        state.start_turn();
+        let frame = |state: &mut TuiState| {
+            let mut buf = Buffer::empty(Rect::new(0, 0, 140, 30));
+            let out = render_workspace(state, &mut buf, true);
+            state.last_view = out.transcript;
+            state.scroll_from_bottom = out.transcript.scroll_from_bottom;
+            let text = buffer_plain_text(&buf);
+            let first = text.lines().find_map(|l| l.split("step ").nth(1));
+            first.map(|l| l.split_whitespace().next().unwrap_or("").to_owned())
+        };
+        let say = |state: &mut TuiState, steps: std::ops::Range<usize>| {
+            for step in steps {
+                let line = format!("- step {step}\n");
+                state.apply_agent_event(AgentEvent::Model(ModelEvent::Delta(line)));
+            }
+        };
+        say(&mut state, 0..80);
+        frame(&mut state);
+        state.scroll_up(20);
+        let reading = frame(&mut state);
+        assert!(reading.is_some());
+
+        say(&mut state, 80..120);
+        state.push_output_text("Queued: next", SystemTone::Info);
+        assert_eq!(frame(&mut state), reading);
+
+        state.scroll_to_bottom();
+        assert_ne!(frame(&mut state), reading);
+        assert_eq!(state.scroll_from_bottom, 0);
     }
 }
