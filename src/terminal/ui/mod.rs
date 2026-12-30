@@ -207,7 +207,7 @@ pub fn banner_with_meta(
 ) {
     let width = (console::Term::stderr().size().1 as usize)
         .saturating_sub(4)
-        .clamp(24, 92);
+        .clamp(12, 92);
     let spec = BannerSpec {
         profile,
         model,
@@ -234,7 +234,11 @@ fn path_tail(path: &str, width: usize) -> String {
     format!("…{whole}")
 }
 
-/// Pure banner formatter for deterministic tests.
+/// The narrowest banner drawn as a card; below it the lines go unframed.
+const MIN_BANNER_CARD: usize = 32;
+
+/// Pure banner formatter for deterministic tests. No line is wider than
+/// `width` and its two-cell indent.
 pub fn format_banner(
     spec: &BannerSpec<'_>,
     width: usize,
@@ -243,8 +247,8 @@ pub fn format_banner(
 ) -> String {
     use ratatui::text::Line;
 
-    let card_w = width.clamp(32, 92);
-    let inner_w = card_w.saturating_sub(4).max(16);
+    let card_w = width.min(92);
+    let inner_w = card_w.saturating_sub(4).max(8);
     let fit = |text: &str| crate::terminal::input::layout::ellipsize(&safe(text), inner_w);
     let surfaces = fx::CardSurfaces::for_theme(active_theme);
     let bg = Some(surfaces.card_bg);
@@ -270,8 +274,11 @@ pub fn format_banner(
 
     let branch_opt = git_branch(spec.workspace);
     let title_right = branch_opt.as_ref().map(|branch| {
-        let tag =
-            crate::terminal::input::layout::ellipsize(&safe(&format!("⎇ {branch}")), inner_w / 2);
+        let room = card_w.saturating_sub(title_left.width() + 4);
+        let tag = crate::terminal::input::layout::ellipsize(
+            &safe(&format!("⎇ {branch}")),
+            room.min(inner_w / 2),
+        );
         Line::from(vec![fx::styled_span(
             format!(" {tag} "),
             accent_c,
@@ -372,6 +379,17 @@ pub fn format_banner(
             fx::styled_span("^O", accent_c, bg, true, styled),
             fx::styled_span(" tools", muted_c, bg, false, styled),
         ]));
+    }
+
+    if card_w < MIN_BANNER_CARD {
+        return std::iter::once(&title_left)
+            .chain(&body)
+            .map(|line| {
+                let text = line.to_string();
+                let text = crate::terminal::input::layout::ellipsize(text.trim(), card_w);
+                format!("  {text}\n")
+            })
+            .collect();
     }
 
     let lines = fx::render_card(
@@ -563,6 +581,15 @@ mod tests {
         assert!(plain.contains("session 01234567"), "{plain}");
         assert!(plain.contains("24%"), "{plain}");
         assert!(out.contains(&dark.fg_code(dark.palette.success)), "{out:?}");
+
+        for width in [12, 26, 31, 32, 40, 92] {
+            let out = format_banner(&spec, width, dark, true);
+            let plain = console::strip_ansi_codes(&out);
+            assert_eq!(plain.contains('╭'), width >= MIN_BANNER_CARD, "{plain}");
+            for line in plain.lines() {
+                assert!(stream::cells(line) <= width + 2, "{width}: {line}");
+            }
+        }
     }
 
     #[test]

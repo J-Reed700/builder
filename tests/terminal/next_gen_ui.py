@@ -431,8 +431,14 @@ subagent_parallel = 1
             fg_final_clean = ANSI_RE.sub(
                 "", terminal.output[fg_done:].decode("utf-8", errors="replace")
             )
-            slow_lines = [ln for ln in fg_final_clean.splitlines() if "fg-slow" in ln and "│" in ln]
-            fast_lines = [ln for ln in fg_final_clean.splitlines() if "fg-fast" in ln and "│" in ln]
+            # The tool list names the subagents too, on "├─" and "└─" rows.
+            panel_lines = [
+                ln
+                for ln in fg_final_clean.splitlines()
+                if "│" in ln and "├─" not in ln and "└─" not in ln
+            ]
+            slow_lines = [ln for ln in panel_lines if "fg-slow" in ln]
+            fast_lines = [ln for ln in panel_lines if "fg-fast" in ln]
             assert slow_lines and fast_lines, fg_final_clean
             slow_line = slow_lines[-1]
             fast_line = fast_lines[-1]

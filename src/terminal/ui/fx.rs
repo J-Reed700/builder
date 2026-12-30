@@ -130,6 +130,9 @@ pub fn render_card<'a>(
         RStyle::default()
     };
 
+    // Titles that do not both fit would be drawn over each other.
+    let title_right =
+        title_right.filter(|right| title_left.width() + right.width() + 2 <= usize::from(w));
     let mut block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)

@@ -767,48 +767,28 @@ pub fn render_inline_viewport(
 
     // 6. Collapsible tool / subagent panel rows
     // Where they do not all fit, the newest are shown.
-    let older = frame.panel_lines.len() - panel_rows;
-    for line in frame.panel_lines.iter().skip(older) {
+    for (line, in_card) in fit_panel_lines(&frame.panel_lines, panel_rows) {
         if y >= total_rows as u16 {
             break;
         }
-        // Panel lines may carry ANSI from AgentPanel or Ratatui timeline cards;
-        // tint card rows with the Obsidian surface so rounded cards pop.
-        let stripped = console::strip_ansi_codes(line);
-        let trimmed = stripped.strip_prefix("  ").unwrap_or(&stripped);
-        let is_card_row =
-            trimmed.starts_with('╭') || trimmed.starts_with('│') || trimmed.starts_with('╰');
-        if is_card_row {
+        if in_card {
+            // A card says what each of its cells means, so its own colors are kept.
             fill_row_bg(&mut buf, y, box_x, box_w, card_bg);
+            set_ansi_string(&mut buf, box_x, y, &line, on_bg(Style::default(), card_bg));
+            y += 1;
+            continue;
         }
-        let clipped = clip_str(
-            &safe(if is_card_row { trimmed } else { &stripped }),
-            if is_card_row {
-                box_w
-            } else {
-                usize::from(width)
-            },
-        );
-        let style = if is_card_row && (clipped.starts_with('╭') || clipped.starts_with('╰')) {
-            border_style
-        } else if clipped.contains("◇") {
-            on_bg(warning_style, if is_card_row { card_bg } else { None })
-        } else if clipped.contains("✗") || clipped.contains("■") || clipped.contains("failed") {
-            on_bg(
-                Style::default().fg(c(active_theme.palette.danger)),
-                if is_card_row { card_bg } else { None },
-            )
+        let clipped = clip_str(&safe(&console::strip_ansi_codes(&line)), usize::from(width));
+        let style = if clipped.contains("◇") {
+            warning_style
+        } else if clipped.contains("✗") || clipped.contains("■") {
+            danger_style
         } else if clipped.contains("◐") || clipped.contains("✓") {
-            on_bg(
-                Style::default().fg(c(active_theme.palette.success)),
-                if is_card_row { card_bg } else { None },
-            )
-        } else if clipped.contains("├─") || clipped.contains("└─") {
-            on_bg(card_text_style, if is_card_row { card_bg } else { None })
+            success_style
         } else {
-            on_bg(muted_style, if is_card_row { card_bg } else { None })
+            muted_style
         };
-        buf.set_string(if is_card_row { box_x } else { 0 }, y, &clipped, style);
+        buf.set_string(0, y, &clipped, style);
         y += 1;
     }
 
@@ -912,6 +892,82 @@ fn render_compact_viewport(
         editor_area: Rect::new(0, 0, width, 1),
         image_area: None,
     }
+}
+
+/// The panel lines that fit in `rows`, each with whether it belongs to a card.
+/// The newest stay, but a card always keeps its header: it holds the count, the
+/// failure mark and the key that closes it. A single row shows it unframed.
+fn fit_panel_lines(lines: &[String], rows: usize) -> Vec<(String, bool)> {
+    let top = lines
+        .iter()
+        .position(|line| console::strip_ansi_codes(line).starts_with('╭'))
+        .unwrap_or(lines.len());
+    let (before, card) = lines.split_at(top);
+    let mut shown: Vec<(String, bool)> = before
+        .iter()
+        .skip((before.len() + card.len()).saturating_sub(rows))
+        .map(|line| (line.clone(), false))
+        .collect();
+    let room = rows.min(card.len());
+    match room {
+        0 => {}
+        1 => shown.push((card[0].replace(['╭', '─', '╮'], " "), true)),
+        _ => {
+            shown.push((card[0].clone(), true));
+            let rest = &card[card.len() - (room - 1)..];
+            shown.extend(rest.iter().map(|line| (line.clone(), true)));
+        }
+    }
+    shown
+}
+
+/// Write `text` with the colors its SGR codes give it, over `base`.
+fn set_ansi_string(buf: &mut Buffer, x: u16, y: u16, text: &str, base: Style) {
+    let mut style = base;
+    let mut cx = x;
+    for (part, is_code) in console::AnsiCodeIterator::new(text) {
+        if is_code {
+            style = apply_sgr(part, style, base);
+        } else {
+            cx = buf.set_string(cx, y, part, style);
+        }
+    }
+}
+
+/// `style` after an SGR sequence; a reset returns to `base`. Reads what
+/// `fx::render_card` writes: attributes and 256-color or RGB colors.
+fn apply_sgr(code: &str, mut style: Style, base: Style) -> Style {
+    let Some(params) = code
+        .strip_prefix("\x1b[")
+        .and_then(|rest| rest.strip_suffix('m'))
+    else {
+        return style;
+    };
+    let mut params = params.split(';').map(|p| p.parse::<u8>().unwrap_or(0));
+    while let Some(param) = params.next() {
+        match param {
+            0 => style = base,
+            1 => style.bold = true,
+            2 => style.dim = true,
+            3 => style.italic = true,
+            4 => style.underline = true,
+            38 | 48 => {
+                let mut next = || params.next().unwrap_or(0);
+                let color = if next() == 2 {
+                    CellColor::Rgb(next(), next(), next())
+                } else {
+                    CellColor::Indexed(next())
+                };
+                if param == 38 {
+                    style.fg = Some(color);
+                } else {
+                    style.bg = Some(color);
+                }
+            }
+            _ => {}
+        }
+    }
+    style
 }
 
 fn build_status_dock_left(frame: &ViewportFrame) -> String {
@@ -1045,6 +1101,39 @@ mod tests {
             .map(|l| console::strip_ansi_codes(l).into_owned())
             .collect();
         assert!(stripped.join("\n").contains("!cargo test"));
+    }
+
+    #[test]
+    fn a_card_keeps_its_header_and_its_own_colors() {
+        let red = "\x1b[38;2;250;1;2;48;2;20;24;34m";
+        let mut card = vec![format!("{red}╭ ! 12 tools ── [^O collapse] ╮\x1b[0m")];
+        card.extend((0..12).map(|i| format!("│ ├─ Read file failed_{i}.rs │")));
+        card.push("╰──────╯".into());
+        let frame = ViewportFrame {
+            is_empty: true,
+            panel_lines: card,
+            ..Default::default()
+        };
+        let draw = |height| {
+            render_inline_viewport(&frame, 80, height, Theme::dark_truecolor(), true).buffer
+        };
+
+        let tall = draw(30);
+        let text = tall.plain_text();
+        assert!(text.contains("! 12 tools") && text.contains("[^O collapse]"));
+        assert!(text.contains("failed_11.rs") && !text.contains("failed_0.rs"));
+        let find = |needle: &str| {
+            (0..tall.area.height)
+                .find(|y| tall.row_text(*y).contains(needle))
+                .unwrap()
+        };
+        let red = Some(CellColor::Rgb(250, 1, 2));
+        assert_eq!(tall.cell(4, find("! 12 tools")).unwrap().style.fg, red);
+        assert_eq!(tall.cell(4, find("failed_11.rs")).unwrap().style.fg, None);
+
+        let short = draw(7).plain_text();
+        assert!(short.contains("! 12 tools"), "{short}");
+        assert!(!short.contains("╰──────╯"), "{short}");
     }
 
     #[test]
