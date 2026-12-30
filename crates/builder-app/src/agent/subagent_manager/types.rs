@@ -99,7 +99,6 @@ pub struct FollowupSubagentRequest {
     pub profile: Profile,
     pub workspace: Workspace,
     pub provider: Box<dyn DynProvider + Send + Sync>,
-    pub parallel_capacity: Option<usize>,
     pub gate_active: bool,
 }
 

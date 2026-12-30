@@ -472,7 +472,7 @@ async fn props_clamps_to_gate_per_slot_and_guards_model_mismatch() {
         ..Profile::default()
     })
     .unwrap();
-    assert_eq!(mismatch_ep.parallel_capacity().await, None);
+    assert_eq!(mismatch_ep.parallel_capacity().await, Some(1));
     assert_eq!(mismatch_ep.context_capacity().await, None);
     assert!(
         !saw_switch.load(Ordering::SeqCst),
@@ -547,9 +547,9 @@ async fn lazy_swap_does_not_poison_props_and_reprobes_automatically_after_swap()
     .unwrap();
 
     // Before swap: 27B (64K) is active while profile targets 35B-A3B (260K).
-    // Must return None instead of caching 64K!
+    // Must return None instead of caching 64K, and take one request at a time!
     assert_eq!(ep.context_capacity().await, None);
-    assert_eq!(ep.parallel_capacity().await, None);
+    assert_eq!(ep.parallel_capacity().await, Some(1));
 
     // Once lazy swap finishes on the server, the SAME Endpoint re-probes and gets 260K / 2 slots!
     swapped.store(true, Ordering::SeqCst);

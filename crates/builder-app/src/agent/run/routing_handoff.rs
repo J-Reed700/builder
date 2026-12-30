@@ -67,6 +67,7 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
             agent,
             self.allow_subagents,
             self.include_phase_handoff,
+            self.config.subagents.is_some(),
         ))
         .await;
         *self.allowance = OutputAllowance::new(agent.profile.max_output_tokens);

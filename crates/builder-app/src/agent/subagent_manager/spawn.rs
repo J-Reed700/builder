@@ -345,7 +345,6 @@ impl SubagentManager {
         let (detach_tx, detach_rx) = watch::channel(true);
         let started_at = Instant::now();
         let call_id = format!("followup-{}", &uuid::Uuid::new_v4().to_string()[..8]);
-        let slot_budget = Self::background_slot_budget(&req.profile, req.parallel_capacity);
 
         {
             let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
@@ -438,7 +437,6 @@ impl SubagentManager {
                             workspace: &req.workspace,
                             provider: req.provider,
                             endpoint_key: &endpoint_key,
-                            slot_budget,
                             cancel_rx,
                         },
                     );

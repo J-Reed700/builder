@@ -39,6 +39,10 @@ impl ScriptedDynProvider {
 }
 
 impl Provider for ScriptedDynProvider {
+    async fn parallel_capacity(&self) -> Option<usize> {
+        Some(2)
+    }
+
     async fn context_capacity_for(&self, _model: &str) -> Option<usize> {
         Some(131_072)
     }
@@ -911,7 +915,6 @@ fn followup_message_runs_in_background_and_delivers_report() {
                 profile: Profile::default(),
                 workspace: ws,
                 provider: ScriptedDynProvider::reply("Follow-up answer."),
-                parallel_capacity: Some(4),
                 gate_active: false,
             },
         )
@@ -929,6 +932,51 @@ fn followup_message_runs_in_background_and_delivers_report() {
         completions[0].report,
         store.history_messages(&sid).unwrap()
     );
+}
+
+#[test]
+fn a_followup_waits_for_the_one_slot_a_two_slot_server_leaves_subagents() {
+    let (_dir, mut store, parent, ws) = test_env();
+    let manager = SubagentManager::new(true);
+    let child = store
+        .create_subagent(&parent, "call-w1", "explore", "system")
+        .unwrap();
+    let endpoint_key = Profile::default().endpoint_key();
+    let (_cancel, mut cancel_rx) = watch::channel(false);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let running = rt
+        .block_on(
+            manager
+                .endpoints
+                .acquire_slot(&endpoint_key, 1, &mut cancel_rx),
+        )
+        .unwrap();
+
+    manager
+        .send_followup_message(
+            store.reopen().unwrap(),
+            FollowupSubagentRequest {
+                parent_session: parent.clone(),
+                child_session: child,
+                description: "explore".into(),
+                message: "follow up question".into(),
+                profile: Profile::default(),
+                workspace: ws,
+                provider: ScriptedDynProvider::reply("Follow-up answer."),
+                gate_active: false,
+            },
+        )
+        .unwrap();
+    assert!(!wait_until(Duration::from_millis(300), || {
+        manager.has_pending_completions(Some(&parent))
+    }));
+
+    drop(running);
+    assert!(wait_until(Duration::from_secs(5), || {
+        manager.has_pending_completions(Some(&parent))
+    }));
 }
 
 #[test]

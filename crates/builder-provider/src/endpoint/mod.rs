@@ -23,7 +23,7 @@ use builder_core::domain::{
     protocol::Message,
 };
 use local::LocalServerBinding;
-use probes::PropsCache;
+use probes::{ProbeOutcome, PropsCache};
 use serde_json::Value;
 use std::sync::{
     Mutex as StdMutex, PoisonError, RwLock as StdRwLock,
@@ -234,7 +234,13 @@ impl Provider for Endpoint {
     }
 
     async fn parallel_capacity(&self) -> Option<usize> {
-        self.props().await.and_then(|props| props.slots)
+        let model = self.runtime().model;
+        match self.probe_props(&model).await {
+            ProbeOutcome::Resolved(props) => props.and_then(|props| props.slots),
+            ProbeOutcome::Transient(props) => {
+                Some(props.and_then(|props| props.slots).unwrap_or(1))
+            }
+        }
     }
 
     fn background_provider(

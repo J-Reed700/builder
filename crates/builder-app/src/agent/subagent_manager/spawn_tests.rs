@@ -99,7 +99,6 @@ fn spawn_thread_failure_leaves_no_fake_crash_or_orphaned_running_row() {
                 profile,
                 workspace,
                 provider: Box::new(DummyProvider),
-                parallel_capacity: None,
                 gate_active: false,
             },
             |_, _| Err(std::io::Error::other("simulated thread exhaustion")),

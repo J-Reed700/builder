@@ -132,3 +132,32 @@ async fn context_is_unknown_when_the_slot_count_is_invalid() {
     assert_eq!(provider.parallel_capacity().await, None);
     server.abort();
 }
+
+#[tokio::test]
+async fn a_server_that_cannot_answer_now_takes_one_request_until_it_can() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let count = hits.clone();
+    let app = Router::new().route(
+        "/props",
+        get(move || {
+            let first = count.fetch_add(1, Ordering::SeqCst) == 0;
+            async move {
+                if first {
+                    (StatusCode::SERVICE_UNAVAILABLE, "")
+                } else {
+                    (StatusCode::OK, r#"{"total_slots":4}"#)
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let profile = Profile {
+        base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
+        ..Profile::default()
+    };
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let provider = Endpoint::new(profile).unwrap();
+    assert_eq!(provider.parallel_capacity().await, Some(1));
+    assert_eq!(provider.parallel_capacity().await, Some(4));
+    server.abort();
+}
