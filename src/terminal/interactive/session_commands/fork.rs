@@ -26,7 +26,7 @@ pub(in crate::interactive) fn handle_fork_command(
         utility.session = forked.child_id.clone();
     }
     agent.clear_mask_watermark();
-    println!(
+    tui_println!(
         "Forked session {} → {} ({}, {} messages). Continuing in the forked session.",
         ui::short_id(&forked.parent_id),
         ui::short_id(&forked.child_id),

@@ -134,7 +134,12 @@ impl<P: Provider> Agent<P> {
             note: if failed {
                 builder_tools::failure_note(&name, &result)
             } else {
-                builder_tools::result_note(&name, &result)
+                builder_tools::result_note(&name, &result).or_else(|| {
+                    action
+                        .as_ref()
+                        .ok()
+                        .and_then(builder_tools::action_diff_note)
+                })
             },
             name,
             detail,

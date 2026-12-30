@@ -41,18 +41,32 @@ pub(super) struct Screen {
     row: u16,
     rows: u16,
     kitty_keyboard: bool,
+    tui_mode: bool,
     pub(super) width: u16,
     pub(super) content_width: usize,
 }
 
 impl Screen {
     pub(super) fn enter() -> io::Result<Self> {
+        if crate::terminal::tui::is_active() {
+            crate::terminal::tui::invalidate_composer();
+            let (width, height) = crate::terminal::tui::terminal_size();
+            return Ok(Self {
+                row: 0,
+                rows: 0,
+                kitty_keyboard: false,
+                tui_mode: true,
+                width: width.max(1),
+                content_width: content_width(width, height),
+            });
+        }
         terminal::enable_raw_mode()?;
         // Construct the guard before fallible setup, so errors restore raw mode.
         let mut screen = Self {
             row: 0,
             rows: 0,
             kitty_keyboard: false,
+            tui_mode: false,
             width: 80,
             content_width: 70,
         };
@@ -83,6 +97,9 @@ impl Screen {
     }
 
     pub(super) fn clear(&mut self) -> io::Result<()> {
+        if self.tui_mode {
+            return Ok(());
+        }
         let mut out = io::stdout().lock();
         queue!(out, cursor::MoveToColumn(0))?;
         if self.row > 0 {
@@ -96,6 +113,12 @@ impl Screen {
     /// Leave `lines` in the scrollback where the composer was; the next
     /// [`Self::draw`] puts it below them.
     pub(super) fn print_above(&mut self, lines: &[String]) -> io::Result<()> {
+        if self.tui_mode {
+            for line in lines {
+                crate::terminal::tui::out::notice(line);
+            }
+            return Ok(());
+        }
         self.clear()?;
         let mut out = io::stdout().lock();
         for line in lines {
@@ -180,6 +203,11 @@ impl Screen {
             status_label: frame.status_label.to_owned(),
             context_percent: frame.context_percent,
         };
+
+        if self.tui_mode {
+            crate::terminal::tui::draw_composer(viewport_frame);
+            return Ok(());
+        }
 
         let styled = console::colors_enabled();
         let active_theme = theme::current();
@@ -272,6 +300,9 @@ fn frame_detail(buffer: &Buffer, layout: &Layout, offset: usize, visible: usize)
 
 impl Drop for Screen {
     fn drop(&mut self) {
+        if self.tui_mode {
+            return;
+        }
         if self.kitty_keyboard {
             let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
         }

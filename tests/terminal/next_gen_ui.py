@@ -429,7 +429,12 @@ subagent_parallel = 1
             )
 
             fg_final_clean = ANSI_RE.sub(
-                "", terminal.output[fg_done:].decode("utf-8", errors="replace")
+                "",
+                re.sub(
+                    r"\x1b\[\d+;\d+H",
+                    "\n",
+                    terminal.output[fg_done:].decode("utf-8", errors="replace"),
+                ),
             )
             # The tool list names the subagents too, on "├─" and "└─" rows.
             panel_lines = [

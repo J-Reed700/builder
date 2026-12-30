@@ -1,3 +1,27 @@
+/// Print a line into the full-screen TUI transcript when active, or stdout otherwise.
+macro_rules! tui_println {
+    () => {
+        if !builder::terminal::tui::is_active() {
+            println!();
+        }
+    };
+    ($($arg:tt)*) => {
+        builder::terminal::tui::out::println(format!($($arg)*))
+    };
+}
+
+/// Print a diagnostic/status line into the full-screen TUI transcript when active, or stderr otherwise.
+macro_rules! tui_eprintln {
+    () => {
+        if !builder::terminal::tui::is_active() {
+            eprintln!();
+        }
+    };
+    ($($arg:tt)*) => {
+        builder::terminal::tui::out::eprintln(format!($($arg)*))
+    };
+}
+
 mod ask_user;
 mod chat;
 mod compaction;
@@ -25,7 +49,7 @@ pub(crate) use sdk::{Failure, Reported, RunSdkOptions};
 use self::compaction::CompactionTask;
 use crate::commands;
 use anyhow::{Context, Result, ensure};
-use builder::terminal::{input::file_picker::ATTACHED_FILE, ui};
+use builder::terminal::{input::file_picker::ATTACHED_FILE, tui, ui};
 use builder_app::maintenance::{self, IdleWorker};
 use builder_app::{
     agent::{Agent, pending},
@@ -73,7 +97,7 @@ pub(crate) async fn run(
     let mut chat = chat::Chat::open(agent, store, options)?;
     let start_outcome = chat.run_session_start().await;
     if let Some(ctx) = start_outcome.joined_context() {
-        eprintln!("{}", ui::paragraph("  ", "  ", &ctx, ui::theme::muted));
+        tui::out::notice(&ctx);
     }
     if let Some(prompt) = initial_prompt {
         chat.send_initial(&prompt, &initial_images).await;
@@ -87,13 +111,26 @@ pub(crate) async fn run(
 }
 
 fn print_help_request(request: ui::HelpRequest) {
+    let w = if tui::is_active() {
+        (usize::from(tui::terminal_size().0).saturating_sub(8)).clamp(32, 92)
+    } else {
+        ui::panel::width()
+    };
     match request {
-        ui::HelpRequest::Overview => println!("\n{}", ui::help(ui::panel::width())),
+        ui::HelpRequest::Overview => {
+            tui::out::card("Help", tui::state::SystemTone::Accent, &ui::help(w));
+        }
         ui::HelpRequest::Detail(command) => {
-            println!("\n{}", ui::command_detail(command, ui::panel::width()))
+            tui::out::card(
+                format!("Help · {}", command.name),
+                tui::state::SystemTone::Accent,
+                &ui::command_detail(command, w),
+            );
         }
         ui::HelpRequest::Unknown(name) => {
-            println!("Unknown command {name:?}. Type /help for the full list.")
+            tui::out::warning(format!(
+                "Unknown command {name:?}. Type /help for the full list."
+            ));
         }
     }
 }
@@ -170,7 +207,7 @@ async fn handle_memory_command(
         counts,
         plain,
     ) {
-        Ok(None) => return println!("Memory settings unchanged."),
+        Ok(None) => return tui::out::println("Memory settings unchanged."),
         Err(error) => return report(&anyhow::anyhow!("{error}")),
         Ok(Some(Choice::Browse)) => {
             let mut notes = StoreMemories::new(store, &agent.workspace);
@@ -224,7 +261,7 @@ async fn handle_memory_command(
         })?;
         commands::config::report_unflushed(warning);
         agent.memory = memory;
-        println!("Memory settings saved and applied to this session.");
+        tui::out::println("Memory settings saved and applied to this session.");
         Ok::<_, anyhow::Error>(())
     }
     .await;
@@ -279,12 +316,12 @@ async fn handle_settings_command(
                 .apply_pipeline(settings, agent, store)
                 .await
                 .context("Pipeline settings were saved but could not be applied to this session")?;
-            println!(
+            tui::out::println(format!(
                 "Pipeline settings saved for {} and applied to this session.",
                 ui::safe(&state.profile_name)
-            );
+            ));
         }
-        Ok(None) => println!("Settings unchanged."),
+        Ok(None) => tui::out::println("Settings unchanged."),
         Err(error) => return Err(error.into()),
     }
     Ok(())
@@ -344,7 +381,7 @@ impl TerminalSession for session::Session {
     fn tell(&mut self) {
         for notice in self.take_notices() {
             match notice {
-                Notice::Note(note) => eprintln!("  {}", ui::safe(&note)),
+                Notice::Note(note) => tui::out::eprintln(format!("  {}", ui::safe(&note))),
                 Notice::Problem(error) => report(&error),
             }
         }
@@ -375,11 +412,15 @@ pub(crate) fn session_for_tests(
 }
 
 fn report(error: &anyhow::Error) {
-    eprintln!(
-        "\n{} {}\n",
-        style("!").yellow(),
-        ui::safe(&format!("{error:#}"))
-    );
+    if tui::is_active() {
+        tui::out::warning(format!("! {}", ui::safe(&format!("{error:#}"))));
+    } else {
+        eprintln!(
+            "\n{} {}\n",
+            style("!").yellow(),
+            ui::safe(&format!("{error:#}"))
+        );
+    }
 }
 
 /// How a message's pictures are found.

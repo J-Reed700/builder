@@ -244,6 +244,8 @@ max_output_tokens = 1024
             mark = len(terminal.output)
             terminal.send("/set -h\r")
             terminal.expect("Supported keys", mark)
+            # Scroll down through the long /set help card in the full-screen viewport.
+            terminal.send("\x1b[6~\x1b[6~")
             terminal.expect("completion.temperature", mark)
             terminal.expect("Ask Builder", mark)
             mark = len(terminal.output)

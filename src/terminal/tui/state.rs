@@ -1,0 +1,1507 @@
+//! Pure, I/O-free state model and [`AgentEvent`] reducer for the full-screen
+//! Ratatui workspace. Every UI region (top bar, transcript, sidebar, pinned
+//! composer, and floating modals) reads from [`TuiState`].
+
+use crate::terminal::ui::{
+    compact_count, safe,
+    stream::StreamBuffer,
+    subagent_dock,
+    theme::{self, Theme},
+    timeline,
+    viewport::ViewportFrame,
+};
+use builder_app::agent::{AgentEvent, ApprovalMode, SubagentActivity};
+use builder_core::domain::todo::List as TodoList;
+use builder_provider::{Activity, Event as ModelEvent};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::Instant;
+
+/// Maximum characters kept in the live single-line thinking preview.
+const THINKING_PREVIEW_CAP: usize = 200;
+/// Minimum context share freed before emitting a trim notice.
+const MIN_TRIM_PERCENT: usize = 5;
+
+/// Semantic tone for system notices and cards in the transcript.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SystemTone {
+    Info,
+    Accent,
+    Success,
+    Warning,
+    Danger,
+}
+
+/// Snapshot of session metadata displayed in the top chrome bar and Mission
+/// Control sidebar.
+#[derive(Clone, Debug, Default)]
+pub struct SessionMeta {
+    pub profile: String,
+    pub model: String,
+    pub effort: Option<String>,
+    pub workspace: PathBuf,
+    pub workspace_short: String,
+    pub branch: Option<String>,
+    pub session_id: String,
+    pub approval: Option<ApprovalMode>,
+    pub approval_label: String,
+    pub plan_mode: bool,
+    pub paused: bool,
+    pub context_used: usize,
+    pub context_limit: Option<usize>,
+    pub routing_summary: Vec<(String, String)>,
+}
+
+/// Live progress indicator shown above the composer during an active turn.
+#[derive(Clone, Debug)]
+pub struct WorkingBanner {
+    pub label: String,
+    pub detail: Option<String>,
+    pub started_at: Instant,
+    pub last_activity_at: Option<Instant>,
+    pub tracks_activity: bool,
+    pub progress_fraction: Option<f32>,
+}
+
+impl WorkingBanner {
+    pub fn new(label: impl Into<String>, tracks_activity: bool) -> Self {
+        Self {
+            label: label.into(),
+            detail: None,
+            started_at: Instant::now(),
+            last_activity_at: None,
+            tracks_activity,
+            progress_fraction: None,
+        }
+    }
+
+    pub fn activity_label(&self) -> Option<String> {
+        if !self.tracks_activity {
+            return None;
+        }
+        let Some(last) = self.last_activity_at else {
+            return Some("waiting for response".to_owned());
+        };
+        let quiet = last.elapsed().as_secs_f64();
+        if quiet < 2.0 {
+            Some("receiving now".to_owned())
+        } else {
+            Some(format!("no data for {}", format_duration(quiet)))
+        }
+    }
+}
+
+/// A file modified by `edit_file`, `write_file`, `multi_edit`, or `apply_patch`
+/// during the current session, shown in the Mission Control sidebar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModifiedFile {
+    pub path: String,
+    pub added: usize,
+    pub removed: usize,
+    pub edits: usize,
+}
+
+/// One line inside a compact inline diff card in the transcript.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DiffLineKind {
+    Hunk,
+    Add,
+    Del,
+    Context,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffCardLine {
+    pub kind: DiffLineKind,
+    pub text: String,
+}
+
+/// One completed non-grouped tool call card in an assistant turn.
+#[derive(Clone, Debug)]
+pub struct ToolCard {
+    pub name: String,
+    pub label: String,
+    pub detail: String,
+    pub added: Option<usize>,
+    pub removed: Option<usize>,
+    pub inline_note: Option<String>,
+    pub diff_lines: Vec<DiffCardLine>,
+    pub snippet_lines: Vec<String>,
+    pub failed: bool,
+    pub skipped: bool,
+    pub elapsed_secs: f64,
+}
+
+/// One entry in a collapsed read-only inspection group.
+#[derive(Clone, Debug)]
+pub struct ReadGroupItem {
+    pub name: String,
+    pub detail: String,
+    pub elapsed_secs: f64,
+    pub batch_id: u64,
+}
+
+/// Collapsible reasoning block captured during an assistant turn.
+#[derive(Clone, Debug, Default)]
+pub struct ThinkingBlock {
+    pub preview: String,
+    pub duration_secs: f64,
+    pub active: bool,
+}
+
+/// Turn-level token/speed telemetry printed in the assistant turn footer.
+#[derive(Clone, Debug, Default)]
+pub struct TurnTelemetry {
+    pub elapsed_secs: f64,
+    pub thought_secs: f64,
+    pub actions: usize,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_tokens: u64,
+    pub tok_per_sec: Option<f64>,
+}
+
+/// Ordered segments inside one assistant response turn.
+#[derive(Clone, Debug)]
+pub enum AssistantSegment {
+    Markdown(String),
+    ReadGroup(Vec<ReadGroupItem>),
+    Tool(ToolCard),
+    Todos(TodoList),
+    Notice {
+        icon: String,
+        tone: SystemTone,
+        text: String,
+    },
+}
+
+/// One complete (or in-flight) assistant turn in the transcript.
+#[derive(Clone, Debug)]
+pub struct AssistantBlock {
+    pub model: String,
+    pub thinking: Option<ThinkingBlock>,
+    pub segments: Vec<AssistantSegment>,
+    pub telemetry: Option<TurnTelemetry>,
+    pub streaming: bool,
+}
+
+/// One top-level entry in the conversation transcript.
+#[derive(Clone, Debug)]
+pub enum TranscriptEntry {
+    User {
+        text: String,
+    },
+    Assistant(AssistantBlock),
+    SystemCard {
+        title: Option<String>,
+        tone: SystemTone,
+        lines: Vec<String>,
+    },
+}
+
+/// Interactive permission approval modal rendered over the dimmed canvas.
+#[derive(Clone, Debug)]
+pub struct ApprovalModalState {
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub body_lines: Vec<String>,
+    pub choices_hint: String,
+    pub hunk_status: Option<String>,
+    pub prompt: String,
+    pub typed: String,
+    pub feedback_mode: bool,
+    pub error_note: Option<String>,
+    pub opened_at: Instant,
+}
+
+/// Interactive `ask_user` structured question modal rendered over the dimmed canvas.
+#[derive(Clone, Debug)]
+pub struct AskUserModalState {
+    pub progress: Option<String>,
+    pub question: String,
+    pub options: Vec<String>,
+    pub allow_other: bool,
+    pub multi_select: bool,
+    pub selected_idx: usize,
+    pub hint: String,
+    pub typed: String,
+    pub custom_prompt: Option<String>,
+    pub error_note: Option<String>,
+    pub opened_at: Instant,
+}
+
+/// Active floating modal layered above the workspace canvas.
+#[derive(Clone, Debug)]
+pub enum ModalState {
+    Approval(ApprovalModalState),
+    AskUser(AskUserModalState),
+}
+
+/// Interactive clickable hit region computed during the latest frame layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClickTarget {
+    ToggleSidebar,
+    ToggleTools,
+    ToggleAgents,
+    JumpLatest,
+    CycleTheme,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HitRegion {
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+    pub target: ClickTarget,
+}
+
+impl HitRegion {
+    pub fn contains(self, col: u16, row: u16) -> bool {
+        col >= self.x
+            && col < self.x.saturating_add(self.width)
+            && row >= self.y
+            && row < self.y.saturating_add(self.height)
+    }
+}
+
+/// Turn-scoped ephemeral metrics tracked while [`AgentEvent`]s stream in.
+struct ActiveTurn {
+    started_at: Instant,
+    stream_started_at: Option<Instant>,
+    thinking_started_at: Option<Instant>,
+    thought_secs: f64,
+    tool_started_at: Option<Instant>,
+    tool_batch_id: u64,
+    running_tools: Vec<(String, String)>,
+    subagent_live: BTreeMap<String, SubagentLive>,
+    actions: usize,
+    prompt_tokens: usize,
+    input_tokens: u64,
+    output_tokens: u64,
+    cached_tokens: u64,
+    last_tok_per_sec: Option<f64>,
+    compacting: bool,
+    retry_count: usize,
+    retry_reason: Option<String>,
+    pending_stream: StreamBuffer,
+    pending_reads: Vec<ReadGroupItem>,
+}
+
+#[derive(Clone, Debug)]
+struct SubagentLive {
+    description: String,
+    actions: usize,
+    round: usize,
+    reporting: bool,
+    total_tokens: u64,
+    activity: SubagentActivity,
+}
+
+impl Default for ActiveTurn {
+    fn default() -> Self {
+        Self {
+            started_at: Instant::now(),
+            stream_started_at: None,
+            thinking_started_at: None,
+            thought_secs: 0.0,
+            tool_started_at: None,
+            tool_batch_id: 0,
+            running_tools: Vec::new(),
+            subagent_live: BTreeMap::new(),
+            actions: 0,
+            prompt_tokens: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            cached_tokens: 0,
+            last_tok_per_sec: None,
+            compacting: false,
+            retry_count: 0,
+            retry_reason: None,
+            pending_stream: StreamBuffer::default(),
+            pending_reads: Vec::new(),
+        }
+    }
+}
+
+/// Complete state of the full-screen Ratatui workspace.
+pub struct TuiState {
+    pub meta: SessionMeta,
+    pub transcript: Vec<TranscriptEntry>,
+    pub todos: Option<TodoList>,
+    pub modified_files: Vec<ModifiedFile>,
+    pub last_telemetry: Option<TurnTelemetry>,
+    pub working: Option<WorkingBanner>,
+    pub composer: ViewportFrame,
+    pub composer_active: bool,
+    pub modal: Option<ModalState>,
+    pub sidebar_open: bool,
+    /// Lines scrolled upward from the bottom (`0` = auto-follow latest).
+    pub scroll_from_bottom: usize,
+    /// When a tall system card (`/status`, `/help`, `/history`) is pushed,
+    /// align the viewport to its top row if the card exceeds the viewport height.
+    pub snap_to_entry_top: Option<usize>,
+    /// Total rendered transcript lines from the most recent frame.
+    pub last_total_lines: usize,
+    /// Height of the transcript viewport from the most recent frame.
+    pub last_viewport_height: usize,
+    pub started_at: Instant,
+    pub tick: u64,
+    pub hit_regions: Vec<HitRegion>,
+    pub live_turn_input: String,
+    active_turn: Option<ActiveTurn>,
+}
+
+impl Default for TuiState {
+    fn default() -> Self {
+        Self::new(SessionMeta::default())
+    }
+}
+
+impl TuiState {
+    pub fn new(meta: SessionMeta) -> Self {
+        Self {
+            meta,
+            transcript: Vec::new(),
+            todos: None,
+            modified_files: Vec::new(),
+            last_telemetry: None,
+            working: None,
+            composer: ViewportFrame {
+                is_empty: true,
+                hint: "/ commands · @ files · ↑ history · ctrl+r search".to_owned(),
+                ..ViewportFrame::default()
+            },
+            composer_active: false,
+            modal: None,
+            sidebar_open: true,
+            scroll_from_bottom: 0,
+            snap_to_entry_top: None,
+            last_total_lines: 0,
+            last_viewport_height: 1,
+            started_at: Instant::now(),
+            tick: 0,
+            hit_regions: Vec::new(),
+            live_turn_input: String::new(),
+            active_turn: None,
+        }
+    }
+
+    pub fn theme(&self) -> Theme {
+        theme::current()
+    }
+
+    pub fn elapsed_ms(&self) -> u32 {
+        (self.started_at.elapsed().as_millis() % u128::from(u32::MAX)) as u32
+    }
+
+    pub fn toggle_sidebar(&mut self) {
+        self.sidebar_open = !self.sidebar_open;
+    }
+
+    pub fn scroll_up(&mut self, lines: usize) {
+        self.snap_to_entry_top = None;
+        let max_scroll = self
+            .last_total_lines
+            .saturating_sub(self.last_viewport_height);
+        self.scroll_from_bottom = self
+            .scroll_from_bottom
+            .saturating_add(lines)
+            .min(max_scroll);
+    }
+
+    pub fn scroll_down(&mut self, lines: usize) {
+        self.snap_to_entry_top = None;
+        self.scroll_from_bottom = self.scroll_from_bottom.saturating_sub(lines);
+    }
+
+    pub fn scroll_to_bottom(&mut self) {
+        self.snap_to_entry_top = None;
+        self.scroll_from_bottom = 0;
+    }
+
+    pub fn clear_transcript(&mut self) {
+        self.transcript.clear();
+        self.todos = None;
+        self.modified_files.clear();
+        self.scroll_from_bottom = 0;
+        self.snap_to_entry_top = None;
+        self.active_turn = None;
+        self.working = None;
+    }
+
+    /// Remove the trailing cancelled partial assistant turn (and any paused
+    /// notice appended right after it) when `/cancel` discards a pending turn.
+    pub fn discard_cancelled_turn(&mut self) {
+        while matches!(
+            self.transcript.last(),
+            Some(TranscriptEntry::SystemCard { .. })
+        ) {
+            self.transcript.pop();
+        }
+        if matches!(self.transcript.last(), Some(TranscriptEntry::Assistant(_))) {
+            self.transcript.pop();
+        }
+        self.meta.paused = false;
+        self.working = None;
+        self.scroll_from_bottom = 0;
+        self.snap_to_entry_top = None;
+    }
+
+    pub fn push_user_message(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        if text.trim().is_empty() {
+            return;
+        }
+        self.transcript.push(TranscriptEntry::User { text });
+        self.snap_to_entry_top = None;
+        self.scroll_from_bottom = 0;
+    }
+
+    pub fn push_restored_assistant(&mut self, markdown: impl Into<String>) {
+        let content = markdown.into();
+        if content.trim().is_empty() {
+            return;
+        }
+        self.transcript
+            .push(TranscriptEntry::Assistant(AssistantBlock {
+                model: self.meta.model.clone(),
+                thinking: None,
+                segments: vec![AssistantSegment::Markdown(content)],
+                telemetry: None,
+                streaming: false,
+            }));
+        self.snap_to_entry_top = None;
+        self.scroll_from_bottom = 0;
+    }
+
+    pub fn push_system_card(
+        &mut self,
+        title: Option<String>,
+        tone: SystemTone,
+        lines: Vec<String>,
+    ) {
+        if title.is_none() && lines.iter().all(|l| l.trim().is_empty()) {
+            return;
+        }
+        let idx = self.transcript.len();
+        self.transcript
+            .push(TranscriptEntry::SystemCard { title, tone, lines });
+        self.scroll_from_bottom = 0;
+        self.snap_to_entry_top = Some(idx);
+    }
+
+    pub fn push_output_text(&mut self, text: &str, tone: SystemTone) {
+        let raw_lines: Vec<String> = text.lines().map(str::to_owned).collect();
+        if raw_lines.is_empty() || raw_lines.iter().all(|l| l.trim().is_empty()) {
+            return;
+        }
+        let trimmed: Vec<String> = raw_lines
+            .into_iter()
+            .skip_while(|l| l.trim().is_empty())
+            .collect();
+        if trimmed.is_empty() {
+            return;
+        }
+        // Keep mid-turn notices inside the active assistant block so streaming
+        // deltas keep appending cleanly to the same assistant turn.
+        if self.active_turn.is_some()
+            && let Some(block) = active_assistant_mut(&mut self.transcript)
+        {
+            for line in trimmed {
+                block.segments.push(AssistantSegment::Notice {
+                    icon: "·".to_owned(),
+                    tone,
+                    text: line,
+                });
+            }
+            self.snap_to_entry_top = None;
+            self.scroll_from_bottom = 0;
+            return;
+        }
+        let idx = self.transcript.len();
+        self.transcript.push(TranscriptEntry::SystemCard {
+            title: None,
+            tone,
+            lines: trimmed,
+        });
+        self.scroll_from_bottom = 0;
+        self.snap_to_entry_top = Some(idx);
+    }
+
+    pub fn start_turn(&mut self) {
+        self.active_turn = Some(ActiveTurn::default());
+        self.working = Some(WorkingBanner::new("Starting turn…", false));
+        self.transcript
+            .push(TranscriptEntry::Assistant(AssistantBlock {
+                model: self.meta.model.clone(),
+                thinking: None,
+                segments: Vec::new(),
+                telemetry: None,
+                streaming: true,
+            }));
+        self.snap_to_entry_top = None;
+        self.scroll_from_bottom = 0;
+        self.meta.paused = false;
+    }
+
+    pub fn finish_turn(&mut self, interrupted: bool) {
+        self.flush_pending_reads();
+        self.flush_pending_stream();
+        self.collapse_active_thinking();
+        let Some(turn) = self.active_turn.take() else {
+            self.working = None;
+            return;
+        };
+        let elapsed_secs = turn.started_at.elapsed().as_secs_f64();
+        let telemetry = TurnTelemetry {
+            elapsed_secs,
+            thought_secs: turn.thought_secs,
+            actions: turn.actions,
+            input_tokens: turn.input_tokens,
+            output_tokens: turn.output_tokens,
+            cached_tokens: turn.cached_tokens,
+            tok_per_sec: turn.last_tok_per_sec,
+        };
+        if let Some(block) = active_assistant_mut(&mut self.transcript) {
+            block.streaming = false;
+            if let Some(thinking) = block.thinking.as_mut() {
+                thinking.active = false;
+            }
+            if !interrupted
+                && (turn.actions > 0 || turn.output_tokens > 0 || !block.segments.is_empty())
+            {
+                block.telemetry = Some(telemetry.clone());
+            }
+        }
+        if turn.input_tokens > 0 || turn.output_tokens > 0 {
+            self.last_telemetry = Some(telemetry);
+        }
+        self.working = None;
+        self.meta.paused = interrupted;
+        subagent_dock::end_calls();
+    }
+
+    /// Feed a live [`AgentEvent`] into the TUI transcript, working banner,
+    /// tool timeline, subagent monitor, and Mission Control sidebar.
+    pub fn apply_agent_event(&mut self, event: AgentEvent) {
+        if self.active_turn.is_none() {
+            self.start_turn();
+        }
+        match event {
+            AgentEvent::Model(model_event) => self.apply_model_event(model_event),
+            AgentEvent::PromptSize { tokens } => {
+                if let Some(turn) = self.active_turn.as_mut() {
+                    turn.compacting = false;
+                    turn.prompt_tokens = tokens;
+                }
+            }
+            AgentEvent::AutoCompact {
+                conversation,
+                overhead,
+                reserved,
+                threshold,
+                context_tokens,
+            } => {
+                let effective = context_tokens.saturating_sub(reserved).max(1);
+                let percent = ((conversation + overhead) * 100) / effective;
+                let text = format!(
+                    "Context at {percent}% (auto-compact at {threshold}%) · compacting older turns…"
+                );
+                self.push_assistant_notice("⟳", SystemTone::Info, text);
+            }
+            AgentEvent::ContextTrimmed {
+                before,
+                after,
+                superseded_reads,
+                folded_outputs,
+            } => {
+                let freed = before.saturating_sub(after);
+                let percent = freed.saturating_mul(100) / before.max(1);
+                if percent >= MIN_TRIM_PERCENT {
+                    let line = crate::presentation::context_trimmed_line(
+                        before,
+                        after,
+                        superseded_reads,
+                        folded_outputs,
+                    );
+                    self.push_assistant_notice("✂", SystemTone::Info, line);
+                }
+            }
+            AgentEvent::Compacting {
+                before,
+                context_tokens,
+            } => {
+                if let Some(turn) = self.active_turn.as_mut() {
+                    turn.compacting = true;
+                }
+                let pct = before.saturating_mul(100) / context_tokens.max(1);
+                let mut banner = WorkingBanner::new("Summarizing context", false);
+                banner.detail = Some(format!("from {pct}%"));
+                banner.progress_fraction = Some(0.0);
+                self.working = Some(banner);
+            }
+            AgentEvent::Compacted {
+                before,
+                after,
+                context_tokens,
+            } => {
+                if let Some(turn) = self.active_turn.as_mut() {
+                    turn.compacting = false;
+                }
+                let before_pct = before.saturating_mul(100) / context_tokens.max(1);
+                let after_pct = after.saturating_mul(100) / context_tokens.max(1);
+                self.working = None;
+                self.push_assistant_notice(
+                    "✓",
+                    SystemTone::Success,
+                    format!(
+                        "Compacted · {} → {} tokens ({before_pct}% → {after_pct}%)",
+                        compact_count(before as u64),
+                        compact_count(after as u64)
+                    ),
+                );
+            }
+            AgentEvent::CompactionProgress {
+                fraction,
+                fragment,
+                stage,
+            } => {
+                let stage_text = crate::terminal::ui::summary_stage(fragment, stage);
+                let label = format!("Summarizing context · {stage_text}");
+                let mut banner = WorkingBanner::new(label, false);
+                banner.progress_fraction = Some((fraction as f32).clamp(0.0, 1.0));
+                self.working = Some(banner);
+            }
+            AgentEvent::SummaryRecovery { size, limit } => {
+                self.push_assistant_notice(
+                    "!",
+                    SystemTone::Warning,
+                    format!(
+                        "Summary over target ({} vs {} token limit) · condensing again",
+                        compact_count(size as u64),
+                        compact_count(limit as u64)
+                    ),
+                );
+            }
+            AgentEvent::MemoryNotice(note) => {
+                self.push_assistant_notice("◈", SystemTone::Info, safe(&note));
+            }
+            AgentEvent::ModelLoading { model } => {
+                self.working = Some(WorkingBanner::new(
+                    format!("Loading {}", safe(&model)),
+                    false,
+                ));
+            }
+            AgentEvent::ExplorationRecovery { calls } => {
+                self.push_assistant_notice(
+                    "↺",
+                    SystemTone::Warning,
+                    format!("Recovering after {calls} failed calls"),
+                );
+            }
+            AgentEvent::OutputRecovery { budget } => {
+                self.push_assistant_notice(
+                    "↺",
+                    SystemTone::Warning,
+                    format!(
+                        "Summary hit output limit · retrying with {} tokens",
+                        compact_count(budget as u64)
+                    ),
+                );
+            }
+            AgentEvent::RepetitionNotice { name, count, limit } => {
+                self.push_assistant_notice(
+                    "↺",
+                    SystemTone::Warning,
+                    format!("Repeated {name} {count}× · nudging model (limit {limit})"),
+                );
+            }
+            AgentEvent::ToolStarted { name, detail } => {
+                self.collapse_active_thinking();
+                self.flush_pending_stream();
+                if subagent_dock::MonitorKind::from_tool_name(&name).is_some() {
+                    subagent_dock::record_tool_started(&name, &detail);
+                }
+                let is_subagent = name == builder_tools::SUBAGENT_TOOL;
+                if let Some(turn) = self.active_turn.as_mut() {
+                    if turn.running_tools.is_empty() {
+                        turn.tool_started_at = Some(Instant::now());
+                        turn.tool_batch_id = turn.tool_batch_id.wrapping_add(1);
+                    }
+                    turn.running_tools.push((name.clone(), detail.clone()));
+                    let msg = format_running_tools(turn);
+                    self.working = Some(WorkingBanner::new(msg, is_subagent));
+                }
+            }
+            AgentEvent::ToolFinished {
+                name,
+                detail,
+                note,
+                failed,
+            } => {
+                self.handle_tool_finished(name, detail, note, failed);
+            }
+            AgentEvent::SubagentProgress {
+                call_id,
+                description,
+                model,
+                actions,
+                round,
+                reporting,
+                context_used,
+                context_window,
+                total_tokens,
+                elapsed_ms,
+                activity,
+                ..
+            } => {
+                let waiting_approval = false;
+                let slot_wait = match activity {
+                    SubagentActivity::WaitingForSlot {
+                        in_use,
+                        limit,
+                        queue_position,
+                    } => Some((in_use, limit, queue_position)),
+                    _ => None,
+                };
+                let activity_text = crate::presentation::subagent_activity(&activity);
+                subagent_dock::record_subagent_progress(subagent_dock::SubagentProgressInput {
+                    call_id: &call_id,
+                    description: &description,
+                    model: &model,
+                    activity: &activity_text,
+                    actions,
+                    round,
+                    reporting,
+                    context_used,
+                    context_window,
+                    total_tokens,
+                    elapsed_ms,
+                    waiting_approval,
+                    slot_wait,
+                });
+                if let Some(turn) = self.active_turn.as_mut() {
+                    turn.subagent_live.insert(
+                        call_id,
+                        SubagentLive {
+                            description,
+                            actions,
+                            round,
+                            reporting,
+                            total_tokens,
+                            activity,
+                        },
+                    );
+                    let msg = format_running_tools(turn);
+                    let mut banner = WorkingBanner::new(msg, true);
+                    banner.last_activity_at = Some(Instant::now());
+                    self.working = Some(banner);
+                }
+            }
+            AgentEvent::SubagentNotice(message) => {
+                self.push_assistant_notice("◐", SystemTone::Accent, safe(&message));
+            }
+            AgentEvent::TodosUpdated(list) => {
+                self.todos = Some(list.clone());
+                self.flush_pending_reads();
+                self.flush_pending_stream();
+                if let Some(TranscriptEntry::Assistant(block)) = self.transcript.last_mut() {
+                    // Replace latest trailing todo card if consecutive, else append.
+                    if let Some(AssistantSegment::Todos(prev)) = block.segments.last_mut() {
+                        *prev = list;
+                    } else {
+                        block.segments.push(AssistantSegment::Todos(list));
+                    }
+                }
+            }
+            AgentEvent::PhaseRouted {
+                profile,
+                model,
+                same_endpoint,
+                reason,
+                ..
+            } => {
+                self.meta.model = model.clone();
+                if !same_endpoint {
+                    self.meta.profile = profile.clone();
+                }
+                let place = if same_endpoint {
+                    String::new()
+                } else {
+                    format!(" on {profile}")
+                };
+                self.push_assistant_notice(
+                    "⇄",
+                    SystemTone::Accent,
+                    format!("{model}{place} · {}", reason.label()),
+                );
+            }
+            AgentEvent::WorkflowStageChanged {
+                stage,
+                cycle,
+                max_cycles,
+                detail,
+            } => {
+                self.push_assistant_notice(
+                    "▸",
+                    SystemTone::Accent,
+                    format!("{stage} {cycle} of {max_cycles} · {detail}"),
+                );
+            }
+        }
+    }
+
+    fn apply_model_event(&mut self, event: ModelEvent) {
+        match event {
+            ModelEvent::Prompt { .. } => {}
+            ModelEvent::Attempt { number, maximum } => {
+                self.collapse_active_thinking();
+                self.flush_pending_stream();
+                if let Some(turn) = self.active_turn.as_mut() {
+                    turn.stream_started_at = Some(Instant::now());
+                    turn.pending_stream.reset();
+                }
+                let prompt_desc = self
+                    .active_turn
+                    .as_ref()
+                    .map(prompt_size_label)
+                    .unwrap_or_else(|| "the conversation".to_owned());
+                let label = if self.active_turn.as_ref().is_some_and(|t| t.compacting) {
+                    "Summarizing context".to_owned()
+                } else if number > 1 {
+                    format!("Sending {prompt_desc} · try {number} of {maximum}")
+                } else {
+                    format!("Waiting on {prompt_desc}")
+                };
+                self.working = Some(WorkingBanner::new(label, true));
+            }
+            ModelEvent::PromptProgress { processed, total } => {
+                let now = Instant::now();
+                let mut banner = WorkingBanner::new(
+                    format!(
+                        "Reading {} of {} prompt tokens",
+                        compact_count(processed),
+                        compact_count(total)
+                    ),
+                    true,
+                );
+                banner.last_activity_at = Some(now);
+                if total > 0 {
+                    banner.progress_fraction =
+                        Some((processed as f32 / total as f32).clamp(0.0, 1.0));
+                }
+                self.working = Some(banner);
+            }
+            ModelEvent::Activity(act) => {
+                let now = Instant::now();
+                let prompt_desc = self
+                    .active_turn
+                    .as_ref()
+                    .map(prompt_size_label)
+                    .unwrap_or_else(|| "the conversation".to_owned());
+                if matches!(act, Activity::PreparingTools) {
+                    self.collapse_active_thinking();
+                }
+                let label = if self.active_turn.as_ref().is_some_and(|t| t.compacting) {
+                    "Summarizing context".to_owned()
+                } else {
+                    match act {
+                        Activity::Connected => format!("Waiting on {prompt_desc}"),
+                        Activity::Thinking => "Thinking".to_owned(),
+                        Activity::PreparingTools => "Preparing actions".to_owned(),
+                    }
+                };
+                if let Some(banner) = self.working.as_mut() {
+                    if !matches!(act, Activity::Connected) {
+                        banner.last_activity_at = Some(now);
+                    }
+                    banner.label = label;
+                } else {
+                    let mut banner = WorkingBanner::new(label, true);
+                    if !matches!(act, Activity::Connected) {
+                        banner.last_activity_at = Some(now);
+                    }
+                    self.working = Some(banner);
+                }
+            }
+            ModelEvent::Reasoning(chunk) => {
+                self.settle_retries();
+                let now = Instant::now();
+                if let Some(turn) = self.active_turn.as_mut()
+                    && turn.thinking_started_at.is_none()
+                {
+                    turn.thinking_started_at = Some(now);
+                }
+                let clean_chunk = safe(&chunk);
+                if let Some(TranscriptEntry::Assistant(block)) = self.transcript.last_mut() {
+                    let thinking = block.thinking.get_or_insert_with(|| ThinkingBlock {
+                        preview: String::new(),
+                        duration_secs: 0.0,
+                        active: true,
+                    });
+                    thinking.active = true;
+                    append_thinking_preview(&mut thinking.preview, &clean_chunk);
+                }
+                let preview = self
+                    .transcript
+                    .last()
+                    .and_then(|e| match e {
+                        TranscriptEntry::Assistant(b) => {
+                            b.thinking.as_ref().map(|t| t.preview.clone())
+                        }
+                        _ => None,
+                    })
+                    .filter(|p| !p.is_empty());
+                let mut banner = WorkingBanner::new("Thinking", true);
+                banner.last_activity_at = Some(now);
+                banner.detail = preview;
+                if let Some(turn) = self.active_turn.as_ref()
+                    && let Some(started) = turn.thinking_started_at
+                {
+                    banner.started_at = started;
+                }
+                self.working = Some(banner);
+            }
+            ModelEvent::Delta(chunk) => {
+                self.settle_retries();
+                self.collapse_active_thinking();
+                self.flush_pending_reads();
+                let now = Instant::now();
+                if let Some(turn) = self.active_turn.as_mut() {
+                    if turn.stream_started_at.is_none() {
+                        turn.stream_started_at = Some(now);
+                    }
+                    turn.pending_stream.push(&chunk);
+                    let out = turn.pending_stream.take();
+                    if !out.is_empty() {
+                        append_assistant_markdown(&mut self.transcript, &out);
+                    }
+                }
+                if let Some(banner) = self.working.as_mut() {
+                    banner.label = "Streaming response".to_owned();
+                    banner.detail = None;
+                    banner.last_activity_at = Some(now);
+                }
+            }
+            ModelEvent::ToolProgress { name, calls, bytes } => {
+                self.settle_retries();
+                let now = Instant::now();
+                let detail = if calls > 1 {
+                    format!("{calls} tool calls · {bytes} B")
+                } else {
+                    format!("{} · {bytes} B", tool_display_label(&name))
+                };
+                if let Some(banner) = self.working.as_mut() {
+                    banner.last_activity_at = Some(now);
+                    banner.label = "Preparing actions".to_owned();
+                    banner.detail = Some(detail);
+                }
+            }
+            ModelEvent::Usage(usage) => {
+                if let Some(turn) = self.active_turn.as_mut() {
+                    if let Some(prompt) = usage.prompt_tokens {
+                        turn.input_tokens = turn.input_tokens.saturating_add(prompt);
+                    }
+                    if let Some(completion) = usage.completion_tokens {
+                        turn.output_tokens = turn.output_tokens.saturating_add(completion);
+                    }
+                    if let Some(cached) = usage.cached_tokens {
+                        turn.cached_tokens = turn.cached_tokens.saturating_add(cached);
+                    }
+                    if let Some(tps) = usage.timings.and_then(|t| t.predicted_per_second)
+                        && tps.is_finite()
+                        && tps > 0.0
+                    {
+                        turn.last_tok_per_sec = Some(tps);
+                    } else if let (Some(completion), Some(started)) =
+                        (usage.completion_tokens, turn.stream_started_at)
+                    {
+                        let secs = started.elapsed().as_secs_f64();
+                        if secs >= 0.05 && completion > 0 {
+                            turn.last_tok_per_sec = Some(completion as f64 / secs);
+                        }
+                    }
+                }
+                if let Some(prompt) = usage.prompt_tokens
+                    && prompt > 0
+                {
+                    self.meta.context_used = prompt as usize;
+                }
+            }
+            ModelEvent::Retry { delay_ms, reason } => {
+                let reason_text = crate::presentation::retry_line(&reason, delay_ms);
+                if let Some(turn) = self.active_turn.as_mut() {
+                    turn.retry_count += 1;
+                    turn.retry_reason = Some(reason_text.clone());
+                }
+                self.working = Some(WorkingBanner::new(format!("↻ {reason_text}"), false));
+            }
+        }
+    }
+
+    fn handle_tool_finished(
+        &mut self,
+        name: String,
+        detail: String,
+        note: Option<String>,
+        failed: bool,
+    ) {
+        let mut elapsed_secs = 0.0;
+        let mut batch_id = 0;
+        let mut parallel = false;
+
+        if let Some(turn) = self.active_turn.as_mut() {
+            turn.actions += 1;
+            batch_id = turn.tool_batch_id;
+            parallel = turn.running_tools.len() > 1;
+            if let Some(pos) = turn
+                .running_tools
+                .iter()
+                .position(|(n, d)| n == &name && d == &detail)
+            {
+                turn.running_tools.remove(pos);
+            } else if !turn.running_tools.is_empty() {
+                turn.running_tools.remove(0);
+            }
+            elapsed_secs = turn
+                .tool_started_at
+                .map_or(0.0, |t| t.elapsed().as_secs_f64());
+            if turn.running_tools.is_empty() {
+                turn.tool_started_at = None;
+                turn.subagent_live.clear();
+                self.working = None;
+            } else {
+                let msg = format_running_tools(turn);
+                let has_sub = turn
+                    .running_tools
+                    .iter()
+                    .any(|(n, _)| n == builder_tools::SUBAGENT_TOOL);
+                self.working = Some(WorkingBanner::new(msg, has_sub));
+            }
+        }
+
+        let elapsed_ms = (elapsed_secs * 1000.0).round() as u64;
+        timeline::record_session_entry(
+            batch_id,
+            timeline::TimelineEntry {
+                name: name.clone(),
+                detail: detail.clone(),
+                note: note.clone(),
+                failed,
+                elapsed_ms,
+            },
+            elapsed_ms,
+            parallel,
+        );
+
+        // Subagents & research stay in the dedicated monitor panel (and sidebar),
+        // never cluttering the main transcript with static completion rows.
+        if subagent_dock::MonitorKind::from_tool_name(&name).is_some() {
+            subagent_dock::record_tool_finished(
+                &name,
+                &detail,
+                note.as_deref(),
+                failed,
+                elapsed_ms,
+            );
+            return;
+        }
+
+        // Successful `todo_write` is rendered directly via the dedicated `TodosUpdated` board.
+        if !failed && name == builder_core::domain::todo::TOOL {
+            return;
+        }
+
+        // Pure read-only calls collapse into a grouped summary card.
+        if !failed && is_read_only_tool(&name) {
+            if let Some(turn) = self.active_turn.as_mut() {
+                turn.pending_reads.push(ReadGroupItem {
+                    name,
+                    detail,
+                    elapsed_secs,
+                    batch_id,
+                });
+            }
+            return;
+        }
+
+        self.flush_pending_reads();
+
+        let (added, removed, inline_note, diff_lines, snippet_lines) =
+            parse_tool_note(note.as_deref(), failed);
+        let skipped = note
+            .as_deref()
+            .is_some_and(|n| n.starts_with(builder_tools::SKIPPED));
+        let exit_failed =
+            name == "shell" && note.as_deref().is_some_and(|n| n.starts_with("exit "));
+
+        // Track modified files in the Mission Control sidebar.
+        if !failed
+            && !skipped
+            && matches!(
+                name.as_str(),
+                "edit_file" | "write_file" | "multi_edit" | "apply_patch"
+            )
+        {
+            let file_path = detail
+                .split_once(" · ")
+                .map_or(detail.as_str(), |(p, _)| p)
+                .trim();
+            if !file_path.is_empty() {
+                self.record_modified_file(file_path, added.unwrap_or(0), removed.unwrap_or(0));
+            }
+        }
+
+        let card = ToolCard {
+            label: tool_display_label(&name),
+            name,
+            detail,
+            added,
+            removed,
+            inline_note,
+            diff_lines,
+            snippet_lines,
+            failed: failed || exit_failed,
+            skipped,
+            elapsed_secs,
+        };
+        if let Some(TranscriptEntry::Assistant(block)) = self.transcript.last_mut() {
+            block.segments.push(AssistantSegment::Tool(card));
+        }
+    }
+
+    fn record_modified_file(&mut self, path: &str, added: usize, removed: usize) {
+        if let Some(existing) = self.modified_files.iter_mut().find(|f| f.path == path) {
+            existing.added = existing.added.saturating_add(added);
+            existing.removed = existing.removed.saturating_add(removed);
+            existing.edits += 1;
+        } else {
+            self.modified_files.push(ModifiedFile {
+                path: path.to_owned(),
+                added,
+                removed,
+                edits: 1,
+            });
+        }
+    }
+
+    fn collapse_active_thinking(&mut self) {
+        let elapsed = self
+            .active_turn
+            .as_mut()
+            .and_then(|t| t.thinking_started_at.take())
+            .map(|started| started.elapsed().as_secs_f64());
+        if let Some(secs) = elapsed {
+            if let Some(turn) = self.active_turn.as_mut() {
+                turn.thought_secs += secs;
+            }
+            if let Some(TranscriptEntry::Assistant(block)) = self.transcript.last_mut()
+                && let Some(thinking) = block.thinking.as_mut()
+            {
+                thinking.duration_secs += secs;
+                thinking.active = false;
+            }
+        }
+    }
+
+    fn flush_pending_stream(&mut self) {
+        let tail = self
+            .active_turn
+            .as_mut()
+            .map(|turn| turn.pending_stream.take());
+        if let Some(text) = tail
+            && !text.is_empty()
+        {
+            append_assistant_markdown(&mut self.transcript, &text);
+        }
+    }
+
+    fn flush_pending_reads(&mut self) {
+        let reads = self
+            .active_turn
+            .as_mut()
+            .map(|turn| std::mem::take(&mut turn.pending_reads))
+            .unwrap_or_default();
+        if reads.is_empty() {
+            return;
+        }
+        if let Some(TranscriptEntry::Assistant(block)) = self.transcript.last_mut() {
+            block.segments.push(AssistantSegment::ReadGroup(reads));
+        }
+    }
+
+    fn settle_retries(&mut self) {
+        let settled = self.active_turn.as_mut().and_then(|turn| {
+            if turn.retry_count == 0 {
+                return None;
+            }
+            let count = turn.retry_count;
+            let reason = turn.retry_reason.take().unwrap_or_default();
+            turn.retry_count = 0;
+            Some((count, reason))
+        });
+        if let Some((count, reason)) = settled {
+            let summary = if count == 1 {
+                format!("Recovered after 1 retry ({reason})")
+            } else {
+                format!("Recovered after {count} retries ({reason})")
+            };
+            self.push_assistant_notice("↻", SystemTone::Info, summary);
+        }
+    }
+
+    fn push_assistant_notice(&mut self, icon: &str, tone: SystemTone, text: String) {
+        self.flush_pending_reads();
+        self.flush_pending_stream();
+        if let Some(TranscriptEntry::Assistant(block)) = self.transcript.last_mut() {
+            block.segments.push(AssistantSegment::Notice {
+                icon: icon.to_owned(),
+                tone,
+                text,
+            });
+        } else {
+            self.push_system_card(None, tone, vec![format!("{icon} {text}")]);
+        }
+    }
+}
+
+fn active_assistant_mut(transcript: &mut [TranscriptEntry]) -> Option<&mut AssistantBlock> {
+    transcript.iter_mut().rev().find_map(|entry| match entry {
+        TranscriptEntry::Assistant(block) if block.streaming => Some(block),
+        _ => None,
+    })
+}
+
+fn append_assistant_markdown(transcript: &mut [TranscriptEntry], text: &str) {
+    if let Some(block) = active_assistant_mut(transcript) {
+        if let Some(AssistantSegment::Markdown(existing)) = block.segments.last_mut() {
+            existing.push_str(text);
+        } else {
+            block
+                .segments
+                .push(AssistantSegment::Markdown(text.to_owned()));
+        }
+    }
+}
+
+fn append_thinking_preview(buf: &mut String, chunk: &str) {
+    for ch in chunk.chars() {
+        if ch.is_control() {
+            if !buf.ends_with(' ') && !buf.is_empty() {
+                buf.push(' ');
+            }
+            continue;
+        }
+        buf.push(ch);
+    }
+    if buf.chars().count() > THINKING_PREVIEW_CAP {
+        let keep = THINKING_PREVIEW_CAP - 1;
+        let tail: String = buf
+            .chars()
+            .rev()
+            .take(keep)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        *buf = format!("…{tail}");
+    }
+}
+
+fn prompt_size_label(turn: &ActiveTurn) -> String {
+    match turn.prompt_tokens {
+        0 => "the conversation".to_owned(),
+        n if n < 1000 => format!("a ~{n}-token prompt"),
+        n => format!("a ~{}k-token prompt", n / 1000),
+    }
+}
+
+fn format_running_tools(turn: &ActiveTurn) -> String {
+    let subagents = turn
+        .running_tools
+        .iter()
+        .filter(|(n, _)| n == builder_tools::SUBAGENT_TOOL)
+        .count();
+    let latest = turn.subagent_live.values().max_by_key(|s| s.actions);
+    match (turn.running_tools.as_slice(), latest) {
+        ([(name, detail)], None) => {
+            let label = tool_display_label(name);
+            let clean = safe(detail);
+            if clean.is_empty() {
+                label
+            } else {
+                format!("{label}  {clean}")
+            }
+        }
+        ([_], Some(st)) => {
+            let stage = if matches!(st.activity, SubagentActivity::WaitingForSlot { .. }) {
+                "waiting for slot".to_owned()
+            } else {
+                crate::presentation::subagent_round(st.round, st.reporting)
+            };
+            format!(
+                "Subagent  {} · {stage} · {} actions · {}",
+                st.description,
+                st.actions,
+                crate::presentation::subagent_activity(&st.activity)
+            )
+        }
+        (running, Some(st)) => {
+            let waiting = turn
+                .subagent_live
+                .values()
+                .filter(|s| matches!(s.activity, SubagentActivity::WaitingForSlot { .. }))
+                .count();
+            let total_tok: u64 = turn.subagent_live.values().map(|s| s.total_tokens).sum();
+            let tok = if total_tok > 0 {
+                format!(" · {} tok", compact_count(total_tok))
+            } else {
+                String::new()
+            };
+            let wait_note = if waiting > 0 {
+                format!(", {waiting} waiting for slot")
+            } else {
+                String::new()
+            };
+            format!(
+                "{} running ({subagents} subagents{wait_note}){tok} · {}: {}",
+                running.len(),
+                st.description,
+                crate::presentation::subagent_activity(&st.activity)
+            )
+        }
+        (running, None) => format!("Running {} actions in parallel", running.len()),
+    }
+}
+
+pub fn format_duration(secs: f64) -> String {
+    if secs < 0.1 {
+        format!("{}ms", (secs * 1000.0).round() as u64)
+    } else if secs < 60.0 {
+        format!("{secs:.1}s")
+    } else {
+        let mins = (secs / 60.0).floor() as u64;
+        let rem = (secs % 60.0).round() as u64;
+        format!("{mins}m {rem}s")
+    }
+}
+
+fn is_read_only_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "read_file"
+            | "list_files"
+            | "search"
+            | "code_search"
+            | "memory_search"
+            | "memory_get"
+            | "read_skill"
+            | "shell_logs"
+    )
+}
+
+pub fn tool_display_label(name: &str) -> String {
+    match name {
+        "read_file" => "Read".into(),
+        "edit_file" | "multi_edit" | "apply_patch" => "Edit".into(),
+        "write_file" => "Write".into(),
+        "list_files" => "List".into(),
+        "search" => "Search".into(),
+        "code_search" => "Code search".into(),
+        "shell" => "Run".into(),
+        "shell_bg" => "Start job".into(),
+        "shell_logs" => "Job logs".into(),
+        "shell_stop" => "Stop job".into(),
+        "web_fetch" => "Fetch".into(),
+        "web_search" => "Web search".into(),
+        "lsp" => "LSP".into(),
+        "read_skill" => "Skill".into(),
+        builder_tools::SUBAGENT_TOOL => "Subagent".into(),
+        builder_tools::REVIEW_TOOL => "Review".into(),
+        builder_tools::ASK_USER_TOOL => "Question".into(),
+        builder_tools::PHASE_HANDOFF_TOOL => "Handoff".into(),
+        builder_core::domain::todo::TOOL => "Todo".into(),
+        _ => {
+            let words = safe(name).replace('_', " ");
+            let mut chars = words.trim().chars();
+            chars
+                .next()
+                .map(|first| first.to_uppercase().chain(chars).collect())
+                .unwrap_or_default()
+        }
+    }
+}
+
+type ParsedToolNote = (
+    Option<usize>,
+    Option<usize>,
+    Option<String>,
+    Vec<DiffCardLine>,
+    Vec<String>,
+);
+
+fn parse_tool_note(note: Option<&str>, failed: bool) -> ParsedToolNote {
+    let Some(raw) = note.filter(|s| !s.trim().is_empty()) else {
+        return (None, None, None, Vec::new(), Vec::new());
+    };
+    let mut lines = raw.lines();
+    let first = lines.next().unwrap_or("").trim();
+    let rest: Vec<String> = lines.map(str::to_owned).collect();
+
+    if !failed && let Some((added, removed, rem)) = parse_delta_prefix(first) {
+        let inline = (!rem.is_empty()).then(|| rem.to_owned());
+        let mut diff_lines = Vec::new();
+        for line in rest {
+            let kind = if line.starts_with("@@") {
+                DiffLineKind::Hunk
+            } else if line.starts_with('+') && !line.starts_with("+++") {
+                DiffLineKind::Add
+            } else if line.starts_with('-') && !line.starts_with("---") {
+                DiffLineKind::Del
+            } else {
+                DiffLineKind::Context
+            };
+            diff_lines.push(DiffCardLine { kind, text: line });
+        }
+        return (Some(added), Some(removed), inline, diff_lines, Vec::new());
+    }
+
+    if first.starts_with("exit ") && first.len() <= 28 {
+        return (None, None, Some(first.to_owned()), Vec::new(), rest);
+    }
+
+    if !failed && rest.is_empty() && first.len() <= 36 {
+        return (None, None, Some(first.to_owned()), Vec::new(), Vec::new());
+    }
+
+    let mut snippets = Vec::with_capacity(1 + rest.len());
+    snippets.push(first.to_owned());
+    snippets.extend(rest);
+    (None, None, None, Vec::new(), snippets)
+}
+
+fn parse_delta_prefix(line: &str) -> Option<(usize, usize, &str)> {
+    let mut rest = line.trim_start();
+    let mut added = None;
+    let mut removed = None;
+    if let Some(after) = rest.strip_prefix('+') {
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 {
+            added = after[..digits].parse::<usize>().ok();
+            rest = after[digits..].trim_start();
+        }
+    }
+    if let Some(after) = rest.strip_prefix('-') {
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 {
+            removed = after[..digits].parse::<usize>().ok();
+            rest = after[digits..].trim_start();
+        }
+    }
+    if added.is_none() && removed.is_none() {
+        return None;
+    }
+    let rem = rest.strip_prefix('·').map_or(rest, str::trim_start);
+    Some((added.unwrap_or(0), removed.unwrap_or(0), rem))
+}

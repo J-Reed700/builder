@@ -1136,6 +1136,24 @@ pub fn render_session_dock_lines_at_prompt(
     )
 }
 
+/// Owned snapshot of monitored entries and slot usage for the TUI sidebar.
+#[derive(Clone, Debug, Default)]
+pub struct SessionSnapshot {
+    pub entries: Vec<MonitorEntry>,
+    pub slots: Vec<SlotSummaryRow>,
+}
+
+/// Snapshot the current session monitor state for read-only rendering.
+pub fn session_snapshot() -> SessionSnapshot {
+    session_monitor_slot().lock().map_or_else(
+        |_| SessionSnapshot::default(),
+        |mon| SessionSnapshot {
+            entries: mon.entries().to_vec(),
+            slots: mon.slot_summary().to_vec(),
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

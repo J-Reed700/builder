@@ -39,7 +39,7 @@ pub(super) fn parse_undo_args(command: &str) -> Result<usize> {
 /// with no path to put back: name the pictures of every message that went.
 fn name_pictures(pictures: &[String]) {
     if !pictures.is_empty() {
-        eprintln!(
+        tui_eprintln!(
             "  The rewound {} had {} attached ({}); {} not restored. Attach again with /image PATH or by naming the path.",
             if pictures.len() == 1 {
                 "message"
@@ -80,21 +80,21 @@ pub(in crate::interactive) fn handle_rewind_command(
     agent.clear_mask_watermark();
     editor.set_draft(&outcome.prompt)?;
     if keep_files {
-        println!("Rewound last turn (files kept). Edit and press Enter to resend.");
+        tui_println!("Rewound last turn (files kept). Edit and press Enter to resend.");
     } else if outcome.files.is_empty() {
-        println!("Rewound last turn. Edit and press Enter to resend.");
+        tui_println!("Rewound last turn. Edit and press Enter to resend.");
     } else {
-        println!(
+        tui_println!(
             "Rewound last turn. {} Edit and press Enter to resend.",
             outcome.files.format_summary()
         );
     }
     name_pictures(&outcome.pictures);
     for warning in &outcome.files.warnings {
-        eprintln!("  Warning: {}", ui::safe(warning));
+        tui_eprintln!("  Warning: {}", ui::safe(warning));
     }
     if outcome.uncertain > 0 {
-        eprintln!(
+        tui_eprintln!(
             "An interrupted tool had an uncertain outcome — check the workspace before resending."
         );
     }
@@ -117,13 +117,13 @@ pub(in crate::interactive) fn handle_undo_command(
     } else {
         format!("last {} turns", outcome.turns_undone)
     };
-    println!("Undid {label}. {}", outcome.files.format_summary());
+    tui_println!("Undid {label}. {}", outcome.files.format_summary());
     name_pictures(&outcome.pictures);
     for warning in &outcome.files.warnings {
-        eprintln!("  Warning: {}", ui::safe(warning));
+        tui_eprintln!("  Warning: {}", ui::safe(warning));
     }
     if outcome.uncertain > 0 {
-        eprintln!(
+        tui_eprintln!(
             "An interrupted tool has an uncertain outcome. Inspect the workspace before continuing."
         );
     }

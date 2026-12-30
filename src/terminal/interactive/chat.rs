@@ -22,7 +22,7 @@ use super::{
 use anyhow::Result;
 use builder::terminal::{
     input::{Composer, Input, unknown_command},
-    ui,
+    tui, ui,
 };
 use builder_app::{
     agent::{Agent, SubagentManager, format_subagent_completion_prompt, in_journal, pending},
@@ -62,6 +62,8 @@ pub(super) struct Chat<'a> {
     deliveries_held: bool,
     /// Session locks acquired for sessions created via `/fork` during this chat.
     fork_locks: Vec<builder_store::SessionGuard>,
+    /// Full-screen Ratatui + TachyonFX workspace guard (active whenever `!plain`).
+    tui_session: Option<tui::TuiSession>,
 }
 
 /// Whether the chat goes on after a line.
@@ -105,24 +107,48 @@ impl<'a> Chat<'a> {
             .profile
             .reasoning_effort
             .map(|level| level.to_string());
-        let banner_meta = ui::BannerMeta {
-            effort: effort.as_deref(),
-            context_used: agent
-                .profile
-                .context_tokens
-                .map(|_| agent.context_used(store, &existing)),
-            context_limit: agent.profile.context_tokens,
+        let plain = plain_requested
+            || std::env::var("TERM").is_ok_and(|term| term == "dumb")
+            || !io::stdout().is_terminal()
+            || !io::stdin().is_terminal();
+
+        let tui_session = if !plain {
+            let meta = build_session_meta(
+                agent,
+                &state,
+                agent.context_used(store, &existing),
+                agent.profile.context_tokens,
+                pending(&existing),
+            );
+            tui::TuiSession::enter(meta).ok()
+        } else {
+            None
         };
-        ui::banner_with_meta(
-            &state.profile_name,
-            &agent.profile.model,
-            agent.workspace.root(),
-            &agent.session,
-            approval_label(agent.approval),
-            &banner_meta,
-        );
+
+        if tui_session.is_none() {
+            let banner_meta = ui::BannerMeta {
+                effort: effort.as_deref(),
+                context_used: agent
+                    .profile
+                    .context_tokens
+                    .map(|_| agent.context_used(store, &existing)),
+                context_limit: agent.profile.context_tokens,
+            };
+            ui::banner_with_meta(
+                &state.profile_name,
+                &agent.profile.model,
+                agent.workspace.root(),
+                &agent.session,
+                approval_label(agent.approval),
+                &banner_meta,
+            );
+        }
         if let Some(line) = session_routing(state.overrides()) {
-            eprintln!("{}", ui::paragraph("  ", "  ", &line, ui::theme::muted));
+            if tui_session.is_some() {
+                tui::out::notice(&line);
+            } else {
+                eprintln!("{}", ui::paragraph("  ", "  ", &line, ui::theme::muted));
+            }
         }
         show_restored(agent, store, &existing)?;
         let subagents = SubagentManager::new(true);
@@ -131,15 +157,12 @@ impl<'a> Chat<'a> {
         // as the composer goes idle, like any background report.
         match subagents.recover(store, &agent.session) {
             Ok(0) => {}
-            Ok(waiting) => eprintln!(
+            Ok(waiting) => tui::out::eprintln(format!(
                 "  {waiting} subagent report{} from before the restart will be delivered.",
                 if waiting == 1 { "" } else { "s" }
-            ),
+            )),
             Err(error) => report(&error),
         }
-        let plain = plain_requested
-            || std::env::var("TERM").is_ok_and(|term| term == "dumb")
-            || !io::stdout().is_terminal();
         if io::stdin().is_terminal() {
             agent.set_question_handler(Some(Arc::new(super::ask_user::TerminalQuestionHandler {
                 plain,
@@ -156,6 +179,7 @@ impl<'a> Chat<'a> {
             plain,
             deliveries_held: false,
             fork_locks: Vec::new(),
+            tui_session,
         })
     }
 
@@ -175,7 +199,7 @@ impl<'a> Chat<'a> {
     pub(super) fn restore_draft(&mut self) -> Result<()> {
         if let Some(draft) = self.store.composer_draft(&self.agent.session)? {
             self.editor.set_draft(&draft)?;
-            eprintln!("  Previous message restored as a draft; Enter sends it.");
+            tui::out::eprintln("  Previous message restored as a draft; Enter sends it.");
         }
         Ok(())
     }
@@ -203,6 +227,9 @@ impl<'a> Chat<'a> {
         if let Err(error) = self.state.save_state(self.store, self.agent) {
             report(&error);
         }
+        if let Some(session) = self.tui_session.take() {
+            session.leave();
+        }
         eprintln!(
             "\n  {} builder resume {}\n",
             style("Saved. Continue with").dim(),
@@ -228,7 +255,12 @@ impl<'a> Chat<'a> {
                 self.deliveries_held = false;
                 self.editor.remember_text(&queued);
                 let preview = ui::safe(&queued.split_whitespace().collect::<Vec<_>>().join(" "));
-                eprintln!("\n  {} {}", style("↳ Running queued:").cyan(), preview);
+                if tui::is_active() {
+                    tui::out::notice(format!("↳ Running queued: {preview}"));
+                    tui::push_user_message(&queued);
+                } else {
+                    eprintln!("\n  {} {}", style("↳ Running queued:").cyan(), preview);
+                }
                 queued
             } else {
                 match self.read().await? {
@@ -245,6 +277,7 @@ impl<'a> Chat<'a> {
                         continue;
                     }
                     Input::InspectSubagent(session_id) => {
+                        let _sub = tui::suspend_for_subscreen();
                         if let Err(error) = inspect_subagent_transcript(
                             self.agent,
                             self.store,
@@ -258,7 +291,7 @@ impl<'a> Chat<'a> {
                     }
                     Input::StopSubagent(call_id) => {
                         if self.subagents.stop(&self.agent.session, &call_id) {
-                            println!("\n  Stopped subagent.");
+                            tui::out::println("  Stopped subagent.");
                         }
                         continue;
                     }
@@ -322,6 +355,15 @@ impl<'a> Chat<'a> {
             }
             let window = self.agent.effective_context().await;
             let used = self.agent.context_used(&*self.store, &messages);
+            if self.tui_session.is_some() {
+                tui::sync_meta(build_session_meta(
+                    self.agent,
+                    &self.state,
+                    used,
+                    Some(window),
+                    pending(&messages),
+                ));
+            }
             let status = composer_status(
                 self.agent,
                 &self.state,
@@ -358,15 +400,22 @@ impl<'a> Chat<'a> {
         let line = prompt.trim();
         match line {
             "/exit" | "/quit" => return Ok(Flow::Leave),
-            "/tasks" => reported(handle_tasks_command(
-                self.agent,
-                self.store,
-                &self.subagents,
-                self.plain,
-            )),
-            "/trust" => self.trust(),
+            "/tasks" => {
+                let _sub = tui::suspend_for_subscreen();
+                reported(handle_tasks_command(
+                    self.agent,
+                    self.store,
+                    &self.subagents,
+                    self.plain,
+                ));
+            }
+            "/trust" => {
+                let _ext = tui::suspend_for_external();
+                self.trust();
+            }
             "/settings" | "/pipeline" => {
                 self.pause_upkeep().await;
+                let _sub = tui::suspend_for_subscreen();
                 reported(
                     handle_settings_command(self.agent, self.store, &mut self.state, self.plain)
                         .await,
@@ -383,8 +432,31 @@ impl<'a> Chat<'a> {
                 self.store
                     .todos(&self.agent.session)
                     .map(|todos| match todos {
-                        Some(list) => ui::print_todos(&list),
-                        None => println!("No todo list yet."),
+                        Some(list) => {
+                            if tui::is_active() {
+                                tui::set_todos(Some(list.clone()));
+                                let rows: Vec<String> = list
+                                    .items
+                                    .iter()
+                                    .map(|item| {
+                                        let g = match item.status {
+                                            builder_core::domain::todo::Status::Completed => "✓",
+                                            builder_core::domain::todo::Status::InProgress => "▸",
+                                            builder_core::domain::todo::Status::Pending => "○",
+                                        };
+                                        format!("{g} {}", ui::safe(&item.content))
+                                    })
+                                    .collect();
+                                tui::push_system_card(
+                                    Some(format!("Tasks ({})", list.items.len())),
+                                    tui::state::SystemTone::Accent,
+                                    rows,
+                                );
+                            } else {
+                                ui::print_todos(&list);
+                            }
+                        }
+                        None => tui::out::println("No todo list yet."),
                     }),
             ),
             "/cancel" => self.cancel().await,
@@ -406,6 +478,11 @@ impl<'a> Chat<'a> {
             }
             _ if let Some(args) = arguments(line, "/memory") => {
                 self.pause_upkeep().await;
+                let _sub = if args.trim().is_empty() {
+                    Some(tui::suspend_for_subscreen())
+                } else {
+                    None
+                };
                 handle_memory_command(
                     args.trim(),
                     self.agent,
@@ -417,6 +494,11 @@ impl<'a> Chat<'a> {
             }
             _ if let Some(args) = arguments(line, "/model") => {
                 self.pause_upkeep().await;
+                let _sub = if args.trim().is_empty() {
+                    Some(tui::suspend_for_subscreen())
+                } else {
+                    None
+                };
                 let before = self.agent.profile.model.clone();
                 let chosen =
                     handle_model_command(args, self.plain, self.agent, self.store, &mut self.state)
@@ -462,6 +544,11 @@ impl<'a> Chat<'a> {
             }
             _ if let Some(args) = arguments(line, "/routing") => {
                 self.pause_upkeep().await;
+                let _sub = if args.trim().is_empty() {
+                    Some(tui::suspend_for_subscreen())
+                } else {
+                    None
+                };
                 reported(
                     handle_routing_command(
                         args,
@@ -472,6 +559,9 @@ impl<'a> Chat<'a> {
                     )
                     .await,
                 );
+            }
+            _ if let Some(args) = arguments(line, "/theme") => {
+                self.handle_theme_command(args);
             }
             _ if arguments(line, "/rewind").is_some() => {
                 self.pause_upkeep().await;
@@ -512,11 +602,11 @@ impl<'a> Chat<'a> {
                 self.say(args, Attach::Command).await;
             }
             _ if let Some((name, expanded)) = resolve_custom_command(self.agent, line) => {
-                eprintln!("  {} {}", style("command").dim(), ui::safe(&name));
+                tui::out::notice(format!("command {}", ui::safe(&name)));
                 self.pause_upkeep().await;
                 self.say(&expanded, Attach::Composer).await;
             }
-            _ if let Some(problem) = unknown_command(line) => eprintln!("{problem}"),
+            _ if let Some(problem) = unknown_command(line) => tui::out::warning(&problem),
             _ => {
                 self.pause_upkeep().await;
                 self.say(prompt, Attach::Composer).await;
@@ -596,16 +686,11 @@ impl<'a> Chat<'a> {
         }
         self.pause_upkeep().await;
         let note = format_subagent_completion_prompt(&completed);
-        println!(
-            "\n  {} {}",
-            style("◐").cyan(),
-            style(format!(
-                "{} background subagent{} finished — delivering report…",
-                completed.len(),
-                if completed.len() == 1 { "" } else { "s" }
-            ))
-            .dim()
-        );
+        tui::out::notice(format!(
+            "{} background subagent{} finished — delivering report…",
+            completed.len(),
+            if completed.len() == 1 { "" } else { "s" }
+        ));
         let ids: Vec<String> = completed
             .iter()
             .map(|item| item.session_id.clone())
@@ -651,16 +736,16 @@ impl<'a> Chat<'a> {
         };
         let queued = !task.finished();
         if queued {
-            println!("\n  Message queued until context compaction finishes.");
+            tui::out::println("  Message queued until context compaction finishes.");
         }
         match wait_for_compaction(&mut self.compaction, self.plain).await {
             Ok(_) if !queued => {}
-            Ok(true) => println!("  Context compacted · sending queued message."),
-            Ok(false) => println!("  Compaction finished · sending queued message."),
+            Ok(true) => tui::out::println("  Context compacted · sending queued message."),
+            Ok(false) => tui::out::println("  Compaction finished · sending queued message."),
             Err(error) => {
                 report(&error);
                 if queued {
-                    eprintln!("  Sending the queued message with the original context.");
+                    tui::out::eprintln("  Sending the queued message with the original context.");
                 }
             }
         }
@@ -685,8 +770,11 @@ impl<'a> Chat<'a> {
             },
         );
         match said {
-            Ok(trust::Granted::Declined) => println!("{}", trust::Granted::Declined.message()),
-            Ok(pinned) => println!("{} It applies at the next start.", pinned.message()),
+            Ok(trust::Granted::Declined) => tui::out::println(trust::Granted::Declined.message()),
+            Ok(pinned) => tui::out::println(format!(
+                "{} It applies at the next start.",
+                pinned.message()
+            )),
             Err(error) => report(&error),
         }
     }
@@ -700,6 +788,7 @@ impl<'a> Chat<'a> {
             self.store.history_messages(&self.agent.session)?
         };
         let width = ui::markdown_width();
+        let mut collected = Vec::new();
         for message in history.iter().filter(|m| m.role != Role::System) {
             let header = match message.role {
                 Role::Assistant => ui::theme::accent("Builder"),
@@ -710,15 +799,44 @@ impl<'a> Chat<'a> {
             match (&message.role, message.content.as_deref()) {
                 (Role::Assistant, Some(content)) if !content.trim().is_empty() => {
                     let rendered = ui::render_markdown(content, width);
-                    println!("\n  {header}\n{rendered}");
+                    if tui::is_active() {
+                        collected.push(header);
+                        collected.extend(rendered.lines().map(str::to_owned));
+                        collected.push(String::new());
+                    } else {
+                        println!("\n  {header}\n{rendered}");
+                    }
                 }
                 (_, Some(content)) => {
-                    println!("\n  {header}\n  {}", ui::safe(content));
+                    if tui::is_active() {
+                        collected.push(format!("{header}: {}", ui::safe(content)));
+                    } else {
+                        println!("\n  {header}\n  {}", ui::safe(content));
+                    }
                 }
                 (_, None) => {
-                    println!("\n  {header}\n  {}", ui::theme::muted("[tool call]"));
+                    if tui::is_active() {
+                        collected.push(format!("{header}: [tool call]"));
+                    } else {
+                        println!("\n  {header}\n  {}", ui::theme::muted("[tool call]"));
+                    }
                 }
             }
+        }
+        if tui::is_active() {
+            let title = if archived {
+                "Archived history"
+            } else {
+                "History"
+            };
+            if collected.is_empty() {
+                collected.push("No messages yet.".to_owned());
+            }
+            tui::push_system_card(
+                Some(title.to_owned()),
+                tui::state::SystemTone::Info,
+                collected,
+            );
         }
         Ok(())
     }
@@ -761,9 +879,12 @@ impl<'a> Chat<'a> {
         self.pause_upkeep().await;
         let cancelled = self.store.interrupt_turn(&self.agent.session, None);
         if let Ok(uncertain) = &cancelled {
-            println!("Pending turn cancelled.");
+            if tui::is_active() {
+                tui::discard_cancelled_turn();
+            }
+            tui::out::println("Pending turn cancelled.");
             if *uncertain > 0 {
-                eprintln!("{UNCERTAIN_TOOL}");
+                tui::out::warning(UNCERTAIN_TOOL);
             }
         }
         self.took_back(cancelled.map(|_| ()));
@@ -784,7 +905,7 @@ impl<'a> Chat<'a> {
         match start_compaction(self.agent, &self.state.home, &self.state.config, self.plain) {
             Ok(task) => {
                 self.compaction = Some(task);
-                println!("Compaction started · enter a message to queue it.");
+                tui::out::println("Compaction started · enter a message to queue it.");
             }
             Err(error) => report(&error),
         }
@@ -806,18 +927,20 @@ impl<'a> Chat<'a> {
         // The new conversation's model has seen no file.
         self.agent.workspace.restore_observed(Default::default());
         self.agent.clear_mask_watermark();
-        if !self.plain {
+        if tui::is_active() {
+            tui::clear_transcript();
+        } else if !self.plain {
             use crossterm::{
                 cursor, execute,
                 terminal::{Clear, ClearType},
             };
             let _ = execute!(io::stdout(), cursor::MoveTo(0, 0), Clear(ClearType::All));
         }
-        println!(
+        tui::out::println(format!(
             "Cleared ({archived} messages archived in /history archived). Workspace files unchanged."
-        );
+        ));
         if uncertain > 0 {
-            eprintln!("{UNCERTAIN_TOOL}");
+            tui::out::warning(UNCERTAIN_TOOL);
         }
     }
 
@@ -846,6 +969,97 @@ impl<'a> Chat<'a> {
         let sent = self.agent.submit(self.store, &text);
         self.send(sent).await;
     }
+
+    fn handle_theme_command(&self, args: &str) {
+        let name = args.trim();
+        if name.is_empty() {
+            let active = ui::theme::current_preset();
+            let list: Vec<String> = ui::theme::ThemePreset::ALL
+                .iter()
+                .map(|p| {
+                    let mark = if *p == active { "●" } else { "○" };
+                    format!("{mark} {:<12} {}", p.name(), p.label())
+                })
+                .collect();
+            if tui::is_active() {
+                tui::push_system_card(
+                    Some(format!(
+                        "Themes (active: {}) · /theme <name>",
+                        active.label()
+                    )),
+                    tui::state::SystemTone::Accent,
+                    list,
+                );
+            } else {
+                println!(
+                    "Active theme: {} ({})\n{}",
+                    active.name(),
+                    active.label(),
+                    list.join("\n")
+                );
+            }
+            return;
+        }
+        match ui::theme::ThemePreset::parse(name) {
+            Some(preset) => {
+                tui::set_theme_preset(preset);
+                tui::out::notice(format!(
+                    "Theme switched to {} ({}).",
+                    preset.label(),
+                    preset.name()
+                ));
+            }
+            None => {
+                tui::out::warning(format!(
+                    "Unknown theme {name:?}. Available: obsidian, tokyonight, catppuccin, nord, daylight."
+                ));
+            }
+        }
+    }
+}
+
+fn build_session_meta(
+    agent: &Agent<Endpoint>,
+    state: &session::Session,
+    context_used: usize,
+    context_limit: Option<usize>,
+    paused: bool,
+) -> tui::state::SessionMeta {
+    let routing_summary = state
+        .overrides()
+        .iter()
+        .filter_map(|(key, action)| {
+            let role = key.strip_prefix("routing.")?;
+            let short = match role {
+                "planner" => "Plan",
+                "implementer" => "Impl",
+                "reviewer" => "Rev",
+                "small" => "Small",
+                other => other,
+            };
+            let val = match action {
+                builder_config::OverrideAction::Set(v) => v.clone(),
+                builder_config::OverrideAction::Unset => "unset".into(),
+            };
+            Some((short.to_owned(), val))
+        })
+        .collect();
+    tui::state::SessionMeta {
+        profile: state.profile_name.clone(),
+        model: agent.profile.model.clone(),
+        effort: agent.profile.reasoning_effort.map(|e| e.to_string()),
+        workspace: agent.workspace.root().to_path_buf(),
+        workspace_short: ui::short_path(agent.workspace.root()),
+        branch: ui::git_branch(agent.workspace.root()),
+        session_id: agent.session.clone(),
+        approval: Some(agent.approval),
+        approval_label: approval_label(agent.approval).to_owned(),
+        plan_mode: state.router.plan_mode(),
+        paused,
+        context_used,
+        context_limit,
+        routing_summary,
+    }
 }
 
 /// What the session held when it was left: how many messages, the last
@@ -856,23 +1070,36 @@ fn show_restored(
     existing: &[builder_core::domain::protocol::Message],
 ) -> Result<()> {
     if existing.len() > 1 {
-        eprintln!(
-            "  {}",
-            ui::theme::muted(&format!("Restored {} messages from disk", existing.len()))
-        );
-        if let Some(answer) = restored_answer(existing) {
-            let rendered = ui::render_markdown(answer, ui::markdown_width());
-            println!("\n{rendered}\n");
-        }
-        if let Some(list) = store
-            .todos(&agent.session)?
-            .filter(|list| !list.is_finished())
-        {
-            ui::print_todos(&list);
+        if tui::is_active() {
+            tui::out::notice(format!("Restored {} messages from disk", existing.len()));
+            if let Some(answer) = restored_answer(existing) {
+                tui::push_restored_assistant(answer);
+            }
+            if let Some(list) = store
+                .todos(&agent.session)?
+                .filter(|list| !list.is_finished())
+            {
+                tui::set_todos(Some(list));
+            }
+        } else {
+            eprintln!(
+                "  {}",
+                ui::theme::muted(&format!("Restored {} messages from disk", existing.len()))
+            );
+            if let Some(answer) = restored_answer(existing) {
+                let rendered = ui::render_markdown(answer, ui::markdown_width());
+                println!("\n{rendered}\n");
+            }
+            if let Some(list) = store
+                .todos(&agent.session)?
+                .filter(|list| !list.is_finished())
+            {
+                ui::print_todos(&list);
+            }
         }
     }
     if pending(existing) {
-        eprintln!("  Paused turn restored. Send a follow-up, /retry, /cancel, or /rewind.");
+        tui::out::warning("Paused turn restored. Send a follow-up, /retry, /cancel, or /rewind.");
     }
     Ok(())
 }

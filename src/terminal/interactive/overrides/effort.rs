@@ -90,7 +90,7 @@ async fn print_effort(agent: &Agent<Endpoint>) {
     .iter()
     .map(|note| format!("  Not sent: {}\n", ui::safe(note)))
     .collect();
-    println!(
+    tui_println!(
         "\n  Reasoning effort on {} · {}: {}\n{notes}  Usage: /effort [{}|unset]\n",
         agent.profile.api.as_str(),
         ui::safe(&agent.profile.model),

@@ -1,0 +1,603 @@
+//! Full-screen Ratatui + TachyonFX workspace controller.
+//!
+//! Coordinates [`TuiState`], [`TuiScreen`], and the modular render pipeline
+//! (`render::*`) behind a clean session-scoped handle. When no interactive
+//! full-screen session is active (`--plain`, piped I/O, headless `builder run`,
+//! or unit tests), every hook degrades cleanly to a no-op or standard stdio.
+
+pub mod markdown_lines;
+pub mod out;
+pub mod render;
+pub mod screen;
+pub mod state;
+
+use crate::terminal::ui::{
+    subagent_dock,
+    theme::{self, ThemePreset},
+    timeline,
+    viewport::ViewportFrame,
+};
+use builder_app::agent::AgentEvent;
+use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use screen::TuiScreen;
+use state::{
+    ApprovalModalState, AskUserModalState, ClickTarget, ModalState, SessionMeta, SystemTone,
+    TuiState,
+};
+use std::io;
+use std::sync::{Mutex, OnceLock};
+
+struct ActiveTui {
+    state: TuiState,
+    screen: TuiScreen,
+}
+
+static ACTIVE: OnceLock<Mutex<Option<ActiveTui>>> = OnceLock::new();
+
+fn slot() -> &'static Mutex<Option<ActiveTui>> {
+    ACTIVE.get_or_init(|| Mutex::new(None))
+}
+
+/// RAII guard owning the full-screen Ratatui workspace for one interactive chat.
+pub struct TuiSession {
+    active: bool,
+}
+
+impl TuiSession {
+    /// Enter full-screen alternate-screen mode and render the initial frame.
+    pub fn enter(meta: SessionMeta) -> io::Result<Self> {
+        let screen = TuiScreen::enter()?;
+        let state = TuiState::new(meta);
+        {
+            let mut guard = slot().lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(ActiveTui { state, screen });
+        }
+        let session = Self { active: true };
+        redraw();
+        Ok(session)
+    }
+
+    /// Close the full-screen workspace explicitly before printing the final
+    /// `Saved. Continue with <id>` summary on the normal shell screen.
+    pub fn leave(mut self) {
+        self.close_inner();
+    }
+
+    fn close_inner(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let mut guard = slot().lock().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+    }
+}
+
+impl Drop for TuiSession {
+    fn drop(&mut self) {
+        self.close_inner();
+    }
+}
+
+/// RAII guard suspending the TUI while an in-process alternate-screen subscreen
+/// (`/settings`, `/routing`, `/memory`, `/model`, `/tasks`) runs.
+pub struct SubscreenGuard {
+    was_active: bool,
+}
+
+impl Drop for SubscreenGuard {
+    fn drop(&mut self) {
+        if !self.was_active {
+            return;
+        }
+        let mut guard = slot().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = guard.as_mut() {
+            let _ = active.screen.resume_from_subscreen();
+            flush_locked(active);
+        }
+    }
+}
+
+/// Suspend the TUI for an in-process alternate-screen menu without leaving alt-screen.
+pub fn suspend_for_subscreen() -> SubscreenGuard {
+    let mut guard = slot().lock().unwrap_or_else(|e| e.into_inner());
+    let was_active = if let Some(active) = guard.as_mut() {
+        active.screen.suspend_for_subscreen();
+        true
+    } else {
+        false
+    };
+    SubscreenGuard { was_active }
+}
+
+/// RAII guard suspending the TUI completely (leaving alt-screen and raw mode)
+/// for an external terminal program such as `$EDITOR` (`Ctrl+G`) or cooked prompts.
+pub struct ExternalGuard {
+    was_active: bool,
+}
+
+impl Drop for ExternalGuard {
+    fn drop(&mut self) {
+        if !self.was_active {
+            return;
+        }
+        let mut guard = slot().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = guard.as_mut() {
+            let _ = active.screen.resume_from_external();
+            flush_locked(active);
+        }
+    }
+}
+
+/// Leave alternate screen & raw mode temporarily for an external program.
+pub fn suspend_for_external() -> ExternalGuard {
+    let mut guard = slot().lock().unwrap_or_else(|e| e.into_inner());
+    let was_active = if let Some(active) = guard.as_mut() {
+        active.screen.suspend_for_external();
+        true
+    } else {
+        false
+    };
+    ExternalGuard { was_active }
+}
+
+/// Whether the full-screen Ratatui workspace is currently active.
+pub fn is_active() -> bool {
+    slot().lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
+/// Update top-bar and Mission Control sidebar session metadata.
+pub fn sync_meta(meta: SessionMeta) {
+    with_active(|active| {
+        active.state.meta = meta;
+    });
+}
+
+/// Record the active todo list (e.g. restored from disk on `resume`).
+pub fn set_todos(todos: Option<builder_core::domain::todo::List>) {
+    with_active(|active| {
+        active.state.todos = todos;
+    });
+}
+
+/// Append a user message card to the transcript and repaint.
+pub fn push_user_message(text: impl Into<String>) {
+    let text = text.into();
+    with_active(|active| {
+        active.state.push_user_message(text);
+        flush_locked(active);
+    });
+}
+
+/// Append a restored assistant answer from disk (used on `builder resume`).
+pub fn push_restored_assistant(markdown: impl Into<String>) {
+    let markdown = markdown.into();
+    with_active(|active| {
+        active.state.push_restored_assistant(markdown);
+    });
+}
+
+/// Append a titled system card to the transcript and repaint.
+pub fn push_system_card(title: Option<String>, tone: SystemTone, lines: Vec<String>) {
+    with_active(|active| {
+        active.state.push_system_card(title, tone, lines);
+        flush_locked(active);
+    });
+}
+
+/// Append plain or ANSI-styled command output to the transcript and repaint.
+pub fn push_output_text(text: &str, tone: SystemTone) {
+    with_active(|active| {
+        active.state.push_output_text(text, tone);
+        flush_locked(active);
+    });
+}
+
+/// Clear the conversation transcript (`/clear`) and force a clean repaint.
+pub fn clear_transcript() {
+    with_active(|active| {
+        active.state.clear_transcript();
+        active.screen.invalidate();
+        flush_locked(active);
+    });
+}
+
+/// Remove a cancelled pending turn from the TUI transcript (`/cancel`).
+pub fn discard_cancelled_turn() {
+    with_active(|active| {
+        active.state.discard_cancelled_turn();
+        flush_locked(active);
+    });
+}
+
+/// Mark the start of a new agent turn.
+pub fn start_turn() {
+    with_active(|active| {
+        active.state.composer_active = false;
+        active.state.live_turn_input.clear();
+        active.state.composer.subagent_dock_lines.clear();
+        active.state.composer.panel_lines.clear();
+        active.state.start_turn();
+        flush_locked(active);
+    });
+}
+
+/// Deliver a streaming [`AgentEvent`] into the TUI state and repaint.
+pub fn on_agent_event(event: AgentEvent) {
+    with_active(|active| {
+        active.state.apply_agent_event(event);
+        sync_live_subagent_dock(active);
+        flush_locked(active);
+    });
+}
+
+/// Update live turn type-ahead input & queued prompt previews while a turn runs.
+pub fn sync_turn_typeahead(draft_preview: String, queued: Vec<String>) {
+    with_active(|active| {
+        active.state.live_turn_input = draft_preview;
+        active.state.composer.queued_prompts = queued;
+        flush_locked(active);
+    });
+}
+
+/// Advance spinner / TachyonFX animation clock and refresh live subagent dock during a turn.
+pub fn tick_turn() {
+    with_active(|active| {
+        active.state.tick = active.state.tick.wrapping_add(1);
+        sync_live_subagent_dock(active);
+        flush_locked(active);
+    });
+}
+
+/// Mark the current agent turn finished.
+pub fn finish_turn(interrupted: bool) {
+    with_active(|active| {
+        active.state.finish_turn(interrupted);
+        active.state.live_turn_input.clear();
+        sync_live_subagent_dock(active);
+        flush_locked(active);
+    });
+}
+
+/// Update the pinned composer frame and repaint the entire full-screen workspace.
+pub fn draw_composer(frame: ViewportFrame) {
+    with_active(|active| {
+        active.state.composer = frame;
+        active.state.composer_active = true;
+        active.state.tick = active.state.tick.wrapping_add(1);
+        flush_locked(active);
+    });
+}
+
+/// Trigger a full repaint (e.g. after resize, `/theme`, or scroll).
+pub fn redraw() {
+    with_active(|active| {
+        flush_locked(active);
+    });
+}
+
+/// Mark the next flush to redraw all rows without emitting an extra frame now.
+pub fn invalidate() {
+    with_active(|active| {
+        active.screen.invalidate();
+    });
+}
+
+/// Mark only the pinned bottom composer and docked panels dirty for the next flush.
+pub fn invalidate_composer() {
+    with_active(|active| {
+        active.screen.invalidate_bottom(16);
+    });
+}
+
+/// Force a complete repaint of all rows (e.g. after theme switch or turn resize).
+pub fn force_redraw() {
+    with_active(|active| {
+        active.screen.invalidate();
+        flush_locked(active);
+    });
+}
+
+/// Toggle visibility of the right-hand Mission Control sidebar (`Ctrl+B`).
+pub fn toggle_sidebar() {
+    with_active(|active| {
+        active.state.toggle_sidebar();
+        flush_locked(active);
+    });
+}
+
+/// Scroll the transcript upward by `lines`.
+pub fn scroll_up(lines: usize) {
+    with_active(|active| {
+        active.state.scroll_up(lines);
+        flush_locked(active);
+    });
+}
+
+/// Scroll the transcript downward by `lines`.
+pub fn scroll_down(lines: usize) {
+    with_active(|active| {
+        active.state.scroll_down(lines);
+        flush_locked(active);
+    });
+}
+
+/// Snap the transcript back to the bottom (auto-follow mode).
+pub fn scroll_to_bottom() {
+    with_active(|active| {
+        active.state.scroll_to_bottom();
+        flush_locked(active);
+    });
+}
+
+/// Handle a mouse wheel or click event on the full-screen workspace.
+/// Returns `true` if the event was handled and triggered a UI update.
+pub fn handle_mouse(ev: MouseEvent) -> bool {
+    let mut handled = false;
+    with_active(|active| match ev.kind {
+        MouseEventKind::ScrollUp => {
+            active.state.scroll_up(3);
+            flush_locked(active);
+            handled = true;
+        }
+        MouseEventKind::ScrollDown => {
+            active.state.scroll_down(3);
+            flush_locked(active);
+            handled = true;
+        }
+        MouseEventKind::Down(MouseButton::Left) => {
+            let target = active
+                .state
+                .hit_regions
+                .iter()
+                .find(|r| r.contains(ev.column, ev.row))
+                .map(|r| r.target);
+            if let Some(target) = target {
+                match target {
+                    ClickTarget::ToggleSidebar => active.state.toggle_sidebar(),
+                    ClickTarget::ToggleTools => {
+                        timeline::toggle_session_collapsed();
+                    }
+                    ClickTarget::ToggleAgents => {
+                        subagent_dock::toggle_session_collapsed();
+                    }
+                    ClickTarget::JumpLatest => active.state.scroll_to_bottom(),
+                    ClickTarget::CycleTheme => {
+                        let cur = theme::current_preset();
+                        let next_idx = (cur as usize + 1) % ThemePreset::ALL.len();
+                        theme::set_preset(ThemePreset::ALL[next_idx]);
+                        active.screen.invalidate();
+                    }
+                }
+                flush_locked(active);
+                handled = true;
+            }
+        }
+        _ => {}
+    });
+    handled
+}
+
+/// Switch active terminal theme preset and immediately redraw the workspace.
+pub fn set_theme_preset(preset: ThemePreset) {
+    theme::set_preset(preset);
+    force_redraw();
+}
+
+/// Open or update the floating Permission Approval modal and repaint.
+pub fn set_approval_modal(modal: Option<ApprovalModalState>) {
+    with_active(|active| {
+        active.state.modal = modal.map(ModalState::Approval);
+        if active.state.modal.is_none() {
+            active.screen.invalidate();
+        }
+        flush_locked(active);
+    });
+}
+
+/// Open or update the floating `ask_user` modal and repaint.
+pub fn set_ask_user_modal(modal: Option<AskUserModalState>) {
+    with_active(|active| {
+        active.state.modal = modal.map(ModalState::AskUser);
+        if active.state.modal.is_none() {
+            active.screen.invalidate();
+        }
+        flush_locked(active);
+    });
+}
+
+/// Current terminal width for formatting cards/panels inside TUI mode.
+pub fn terminal_size() -> (u16, u16) {
+    let guard = slot().lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .as_ref()
+        .map_or((100, 32), |active| active.screen.size())
+}
+
+fn with_active(f: impl FnOnce(&mut ActiveTui)) {
+    let mut guard = slot().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(active) = guard.as_mut() {
+        f(active);
+    }
+}
+
+fn sync_live_subagent_dock(active: &mut ActiveTui) {
+    let (w, _) = active.screen.size();
+    let styled = console::colors_enabled();
+    let theme = active.state.theme();
+    active.state.composer.subagent_dock_lines = subagent_dock::render_session_dock_lines(
+        usize::from(w).saturating_sub(4).max(20),
+        theme,
+        styled,
+    );
+}
+
+fn flush_locked(active: &mut ActiveTui) {
+    let (width, height) = active.screen.size();
+    let area = Rect::new(0, 0, width, height);
+    let mut buf = Buffer::empty(area);
+    let styled = console::colors_enabled();
+    let out = render::render_workspace(&active.state, &mut buf, styled);
+    active.state.last_total_lines = out.total_transcript_lines;
+    active.state.last_viewport_height = out.transcript_viewport_height;
+    active.state.scroll_from_bottom = out.effective_scroll_from_bottom;
+    active.state.snap_to_entry_top = None;
+    active.state.hit_regions = out.hit_regions;
+    let _ = active.screen.flush(&buf, out.cursor, styled);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::render::render_workspace;
+    use super::state::{ApprovalModalState, SessionMeta, SystemTone, TuiState};
+    use crate::terminal::ui::theme::ThemePreset;
+    use builder_app::agent::{AgentEvent, ApprovalMode};
+    use builder_core::domain::protocol::Usage;
+    use builder_provider::Event as ModelEvent;
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+    use std::path::PathBuf;
+    use std::time::Instant;
+
+    fn sample_meta() -> SessionMeta {
+        SessionMeta {
+            profile: "qwen".into(),
+            model: "qwen3-coder".into(),
+            effort: Some("high".into()),
+            workspace: PathBuf::from("/tmp/acme"),
+            workspace_short: "~/acme".into(),
+            branch: Some("main".into()),
+            session_id: "04a938db1234".into(),
+            approval: Some(ApprovalMode::Trust),
+            approval_label: "auto · all tools approved".into(),
+            plan_mode: false,
+            paused: false,
+            context_used: 18_400,
+            context_limit: Some(131_072),
+            routing_summary: vec![
+                ("Plan".into(), "muse-glimmer-30b".into()),
+                ("Impl".into(), "qwen4-35b".into()),
+            ],
+        }
+    }
+
+    fn buffer_plain_text(buf: &Buffer) -> String {
+        let area = *buf.area();
+        let mut out = String::new();
+        for y in area.top()..area.bottom() {
+            let mut row = String::new();
+            for x in area.left()..area.right() {
+                if let Some(cell) = buf.cell((x, y)) {
+                    row.push_str(cell.symbol());
+                }
+            }
+            out.push_str(row.trim_end());
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn renders_welcome_hero_and_mission_control_sidebar_on_wide_terminal() {
+        let state = TuiState::new(sample_meta());
+        let mut buf = Buffer::empty(Rect::new(0, 0, 140, 40));
+        let out = render_workspace(&state, &mut buf, true);
+        let text = buffer_plain_text(&buf);
+        assert!(text.contains("BUILDER"));
+        assert!(text.contains("Workspace"));
+        assert!(text.contains("SESSION"));
+        assert!(text.contains("CONTEXT"));
+        assert!(text.contains("ROUTING"));
+        assert!(text.contains("Ask Builder"));
+        assert!(!out.hit_regions.is_empty());
+    }
+
+    #[test]
+    fn streams_turn_with_inline_diff_card_and_tracks_modified_files_in_sidebar() {
+        let mut state = TuiState::new(sample_meta());
+        state.push_user_message("fix the token expiry bug");
+        state.start_turn();
+        state.apply_agent_event(AgentEvent::Model(ModelEvent::Reasoning(
+            "Checking strict greater-than boundary".into(),
+        )));
+        state.apply_agent_event(AgentEvent::Model(ModelEvent::Delta(
+            "I will fix `is_expired`.".into(),
+        )));
+        state.apply_agent_event(AgentEvent::ToolStarted {
+            name: "edit_file".into(),
+            detail: "src/auth.rs".into(),
+        });
+        state.apply_agent_event(AgentEvent::ToolFinished {
+            name: "edit_file".into(),
+            detail: "src/auth.rs".into(),
+            note: Some("+1 -1\n-    age > TOKEN_TTL\n+    age >= TOKEN_TTL".into()),
+            failed: false,
+        });
+        state.apply_agent_event(AgentEvent::Model(ModelEvent::Usage(Usage {
+            prompt_tokens: Some(18_400),
+            completion_tokens: Some(420),
+            cached_tokens: Some(8_000),
+            cache_creation_tokens: None,
+            timings: None,
+        })));
+        state.finish_turn(false);
+
+        assert_eq!(state.modified_files.len(), 1);
+        assert_eq!(state.modified_files[0].path, "src/auth.rs");
+        assert_eq!(state.modified_files[0].added, 1);
+        assert_eq!(state.modified_files[0].removed, 1);
+
+        let mut buf = Buffer::empty(Rect::new(0, 0, 140, 42));
+        render_workspace(&state, &mut buf, true);
+        let text = buffer_plain_text(&buf);
+        assert!(text.contains("fix the token expiry bug"));
+        assert!(text.contains("MODIFIED FILES"));
+        assert!(text.contains("src/auth.rs"));
+        assert!(text.contains("age >= TOKEN_TTL"));
+    }
+
+    #[test]
+    fn renders_floating_approval_modal_over_dimmed_canvas() {
+        let mut state = TuiState::new(sample_meta());
+        state.push_system_card(
+            Some("Status".into()),
+            SystemTone::Accent,
+            vec!["Ready".into()],
+        );
+        state.modal = Some(super::state::ModalState::Approval(ApprovalModalState {
+            title: "Approval required".into(),
+            subtitle: Some("Edit file  src/auth.rs  +1 -1".into()),
+            body_lines: vec![
+                "-    age > TOKEN_TTL".into(),
+                "+    age >= TOKEN_TTL".into(),
+            ],
+            choices_hint: "[y] Allow · [a] Always · [n] Deny · [r] Deny and say why".into(),
+            hunk_status: Some("Hunk 1/2 ✓ · 2 of 2 go in · ↑↓ choose · Space on/off".into()),
+            prompt: "Type a letter, then Enter [n]:".into(),
+            typed: "y".into(),
+            feedback_mode: false,
+            error_note: None,
+            opened_at: Instant::now(),
+        }));
+        let mut buf = Buffer::empty(Rect::new(0, 0, 120, 36));
+        let out = render_workspace(&state, &mut buf, true);
+        let text = buffer_plain_text(&buf);
+        assert!(text.contains("Approval required"));
+        assert!(text.contains("Hunk 1/2"));
+        assert!(text.contains("Type a letter, then Enter [n]: y"));
+        assert!(out.cursor.is_some());
+    }
+
+    #[test]
+    fn handles_tiny_terminals_without_panicking() {
+        let state = TuiState::new(sample_meta());
+        for (w, h) in [(1, 1), (12, 4), (20, 5), (44, 18), (80, 24), (200, 52)] {
+            let mut buf = Buffer::empty(Rect::new(0, 0, w, h));
+            let _ = render_workspace(&state, &mut buf, true);
+            let _ = render_workspace(&state, &mut buf, false);
+        }
+        assert!(ThemePreset::parse("tokyonight").is_some());
+    }
+}

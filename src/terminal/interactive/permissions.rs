@@ -4,6 +4,7 @@
 
 use builder::terminal::{
     input::layout,
+    tui,
     ui::{self, diff, theme},
 };
 use builder_app::agent::{Approval, ApprovalMode};
@@ -116,15 +117,6 @@ fn prompt_terminal(
         return ApprovalChoice::No;
     }
     let action = approval.action;
-    let card = render_approval_card(
-        action,
-        grant,
-        card_width(),
-        theme::current(),
-        console::colors_enabled(),
-        theme::supports_hyperlinks(),
-    );
-    eprint!("\n{card}");
     let offered = Offered {
         always: offers_always(action),
         prefix: grant.is_some(),
@@ -135,6 +127,27 @@ fn prompt_terminal(
     } else {
         HunkPicker::new(diff::split_action_hunks(action))
     };
+
+    if !plain && tui::is_active() {
+        let answer = prompt_tui_modal(action, grant, offered, picker.as_mut());
+        if let (Some(picker), Answer::Choice(choice)) = (picker, answer)
+            && choice != ApprovalChoice::No
+            && !picker.narrow(approval)
+        {
+            return settle_tui(Answer::Choice(ApprovalChoice::No), grant, refusal);
+        }
+        return settle_tui(answer, grant, refusal);
+    }
+
+    let card = render_approval_card(
+        action,
+        grant,
+        card_width(),
+        theme::current(),
+        console::colors_enabled(),
+        theme::supports_hyperlinks(),
+    );
+    eprint!("\n{card}");
     let mut answer = read_decision(offered, plain, picker.as_mut());
     if let (Some(picker), Answer::Choice(choice)) = (picker, answer)
         && choice != ApprovalChoice::No
@@ -215,6 +228,30 @@ pub(crate) fn prompt_subagent_approval(
     if !io::stdin().is_terminal() {
         return false;
     }
+    if !plain && tui::is_active() {
+        let sub_name = ui::reveal(&req.subagent_description).replace('\n', " ");
+        let mut body = Vec::new();
+        if let Some(reason) = &req.ask_reason {
+            body.push(ui::reveal(&format!("Asking because {reason}.")));
+        }
+        body.extend(body_lines(&ui::reveal(&req.description), 84));
+        let choices = format_modal_choices(
+            Offered::default(),
+            "",
+            None,
+            theme::current(),
+            console::colors_enabled(),
+        );
+        let answer = run_approval_modal_loop(
+            format!("Subagent approval · {sub_name}"),
+            None,
+            body,
+            choices,
+            Offered::default(),
+            None,
+        );
+        return settle_tui(answer, None, refusal) == ApprovalChoice::Yes;
+    }
     let card = render_subagent_card(
         req,
         card_width(),
@@ -224,6 +261,216 @@ pub(crate) fn prompt_subagent_approval(
     eprint!("\n{card}");
     let answer = read_decision(Offered::default(), plain, None);
     settle(answer, None, plain, refusal) == ApprovalChoice::Yes
+}
+
+fn prompt_tui_modal(
+    action: &Action,
+    grant: Option<&ShellGrant>,
+    offered: Offered,
+    picker: Option<&mut HunkPicker>,
+) -> Answer {
+    let active_theme = theme::current();
+    let styled = console::colors_enabled();
+    let (tw, _) = tui::terminal_size();
+    let modal_inner = usize::from(tw).saturating_sub(10).clamp(36, 98);
+    let diff_opts =
+        diff::DiffOptions::with_theme(modal_inner.saturating_sub(2), active_theme, styled);
+
+    let (subtitle, body) = if let Some(rendered) = diff::render_action(action, &diff_opts) {
+        let target_raw = action.target_path().map(ui::reveal).unwrap_or_default();
+        let badge = diff::format_delta_badge(rendered.added, rendered.removed, active_theme, false);
+        let verb = action_verb(action);
+        (
+            Some(format!("{verb}  {target_raw}  {badge}")),
+            rendered.lines,
+        )
+    } else {
+        let description = ui::reveal(&action.description());
+        let lines: Vec<String> = body_lines(&description, modal_inner).collect();
+        (None, lines)
+    };
+    let choices = format_modal_choices(offered, action.tool_name(), grant, active_theme, styled);
+    run_approval_modal_loop(
+        "Approval required".to_owned(),
+        subtitle,
+        body,
+        choices,
+        offered,
+        picker,
+    )
+}
+
+fn format_modal_choices(
+    offered: Offered,
+    tool_name: &str,
+    grant: Option<&ShellGrant>,
+    active_theme: theme::Theme,
+    styled: bool,
+) -> String {
+    let mut items = vec![format!(
+        "{} Allow",
+        active_theme.success_styled("[y]", styled)
+    )];
+    if offered.always {
+        items.push(format!(
+            "{} Always ({})",
+            active_theme.accent_styled("[a]", styled),
+            ui::reveal(tool_name)
+        ));
+    }
+    if let Some(grant) = grant {
+        items.push(format!(
+            "{} Prefix ({})",
+            active_theme.accent_styled("[p]", styled),
+            ui::reveal(&grant.label())
+        ));
+    }
+    items.push(format!(
+        "{} Deny",
+        active_theme.danger_styled("[n]", styled)
+    ));
+    if offered.feedback {
+        items.push(format!(
+            "{} Deny and say why",
+            active_theme.warning_styled("[r]", styled)
+        ));
+    }
+    items.join(&active_theme.muted_styled(" · ", styled))
+}
+
+fn run_approval_modal_loop(
+    title: String,
+    subtitle: Option<String>,
+    body_lines: Vec<String>,
+    choices_hint: String,
+    offered: Offered,
+    mut picker: Option<&mut HunkPicker>,
+) -> Answer {
+    // Discard any stale keys typed before the approval dialog opened.
+    while event::poll(Duration::ZERO).unwrap_or(false) {
+        let _ = event::read();
+    }
+    let prompt = "Type a letter, then Enter [n]:".to_owned();
+    let opened_at = std::time::Instant::now();
+    let mut typed = String::new();
+    let mut error_note: Option<String> = None;
+
+    let answer = loop {
+        let (tw, _) = tui::terminal_size();
+        let hunk_status = picker
+            .as_ref()
+            .map(|p| p.status_line(usize::from(tw).saturating_sub(12).max(20)));
+        tui::set_approval_modal(Some(tui::state::ApprovalModalState {
+            title: title.clone(),
+            subtitle: subtitle.clone(),
+            body_lines: body_lines.clone(),
+            choices_hint: choices_hint.clone(),
+            hunk_status,
+            prompt: prompt.clone(),
+            typed: typed.clone(),
+            feedback_mode: false,
+            error_note: error_note.clone(),
+            opened_at,
+        }));
+        match event::read() {
+            Ok(Event::Resize(_, _)) => tui::force_redraw(),
+            Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => {
+                error_note = None;
+                if picker.as_mut().is_some_and(|p| p.press(&typed, key)) {
+                    continue;
+                }
+                if let Some(line) = press(&mut typed, key) {
+                    match line {
+                        Line::Text(text) => match parse_answer(&text, offered) {
+                            Some(ans) => break ans,
+                            None => {
+                                error_note = Some(format!(
+                                    "`{}` is not one of the choices",
+                                    ui::reveal(&text)
+                                ));
+                            }
+                        },
+                        Line::Cancelled => break Answer::Choice(ApprovalChoice::No),
+                        Line::Interrupted => break Answer::Pause,
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(_) => break Answer::Choice(ApprovalChoice::No),
+        }
+    };
+    tui::set_approval_modal(None);
+    answer
+}
+
+fn settle_tui(answer: Answer, grant: Option<&ShellGrant>, refusal: &mut Refusal) -> ApprovalChoice {
+    let choice = match answer {
+        Answer::Choice(choice) => choice,
+        Answer::DenyWithFeedback => {
+            let prompt = "What should it do instead? (Enter to skip):".to_owned();
+            let opened_at = std::time::Instant::now();
+            let mut typed = String::new();
+            let line = loop {
+                tui::set_approval_modal(Some(tui::state::ApprovalModalState {
+                    title: "Refusal feedback".to_owned(),
+                    subtitle: Some("Tell Builder what to do instead.".to_owned()),
+                    body_lines: Vec::new(),
+                    choices_hint: "Enter submit · Esc skip · ^C pause".to_owned(),
+                    hunk_status: None,
+                    prompt: prompt.clone(),
+                    typed: typed.clone(),
+                    feedback_mode: true,
+                    error_note: None,
+                    opened_at,
+                }));
+                match event::read() {
+                    Ok(Event::Resize(_, _)) => tui::force_redraw(),
+                    Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => {
+                        if let Some(line) = press(&mut typed, key) {
+                            break line;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => break Line::Cancelled,
+                }
+            };
+            tui::set_approval_modal(None);
+            match line {
+                Line::Text(text) => {
+                    let trimmed = text.trim();
+                    refusal.feedback = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                }
+                Line::Cancelled => {}
+                Line::Interrupted => refusal.pause = true,
+            }
+            ApprovalChoice::No
+        }
+        Answer::Pause => {
+            refusal.pause = true;
+            ApprovalChoice::No
+        }
+    };
+    let (tone, text) = match choice {
+        ApprovalChoice::Yes => (tui::state::SystemTone::Success, "✓ Allowed".to_owned()),
+        ApprovalChoice::Always => (
+            tui::state::SystemTone::Success,
+            "✓ Allowed for this session".to_owned(),
+        ),
+        ApprovalChoice::Prefix => (
+            tui::state::SystemTone::Success,
+            grant.map_or_else(
+                || "✓ Allowed prefix".to_owned(),
+                |g| format!("✓ Allowed prefix ({})", ui::reveal(&g.label())),
+            ),
+        ),
+        ApprovalChoice::No if refusal.feedback.is_some() => (
+            tui::state::SystemTone::Danger,
+            "✗ Denied · your reason goes to the model".to_owned(),
+        ),
+        ApprovalChoice::No => (tui::state::SystemTone::Danger, "✗ Denied".to_owned()),
+    };
+    tui::push_output_text(&text, tone);
+    choice
 }
 
 /// A shell command is approved one at a time, or by its prefix.

@@ -1,6 +1,6 @@
 //! `/cost`: what the session has used of each model, from the store's ledger.
 use anyhow::Result;
-use builder::terminal::ui;
+use builder::terminal::{tui, ui};
 use builder_app::agent::Agent;
 use builder_core::domain::usage::UsageRepository;
 use builder_provider::Endpoint;
@@ -9,18 +9,21 @@ use builder_store::{ModelUsage, Store};
 pub(super) fn print_cost_panel(agent: &Agent<Endpoint>, store: &Store) -> Result<()> {
     let usage = store.session_usage(&agent.session)?;
     let rows = usage_rows(&usage);
-    println!(
-        "\n{}",
-        ui::panel::render(
-            "Usage",
-            &format!(
-                "session {}",
-                agent.session.chars().take(8).collect::<String>()
-            ),
-            &rows,
-            ui::panel::width()
-        )
+    let w = if tui::is_active() {
+        (usize::from(tui::terminal_size().0).saturating_sub(8)).clamp(32, 92)
+    } else {
+        ui::panel::width()
+    };
+    let rendered = ui::panel::render(
+        "Usage",
+        &format!(
+            "session {}",
+            agent.session.chars().take(8).collect::<String>()
+        ),
+        &rows,
+        w,
     );
+    tui::out::card("Usage", tui::state::SystemTone::Accent, &rendered);
     Ok(())
 }
 
