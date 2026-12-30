@@ -110,7 +110,11 @@ fn prompt_queue() -> &'static Mutex<PromptQueue> {
 /// partial draft for the next prompt.
 pub fn type_ahead(event: &Event) -> Option<String> {
     let mut queue = prompt_queue().lock().unwrap_or_else(|e| e.into_inner());
-    queue.feed_event(event)
+    if crate::terminal::tui::is_active() {
+        queue.feed_shown(event)
+    } else {
+        queue.feed_event(event)
+    }
 }
 
 /// Pop the oldest queued mid-stream prompt in FIFO order.
@@ -125,17 +129,12 @@ pub fn peek_queued_prompts() -> Vec<String> {
     queue.previews()
 }
 
-/// What has been typed during the turn and not queued yet.
-pub fn typed_ahead_preview() -> String {
+/// What has been typed during the turn and not queued yet, the cell its cursor
+/// is in, and the commands that match it.
+pub fn typed_ahead() -> (String, usize, Vec<PopupRow>) {
     let queue = prompt_queue().lock().unwrap_or_else(|e| e.into_inner());
-    queue.draft_preview()
-}
-
-/// What has been typed during the turn and not queued yet, plus the cursor
-/// column in terminal cells.
-pub fn typed_ahead_preview_with_cursor() -> (String, usize) {
-    let queue = prompt_queue().lock().unwrap_or_else(|e| e.into_inner());
-    queue.draft_preview_with_cursor()
+    let (preview, cursor) = queue.draft_preview();
+    (preview, cursor, queue.menu())
 }
 
 /// Put the queued prompts back into the draft the next composer opens with.
@@ -1457,6 +1456,20 @@ impl Composer {
                     Outcome::Submit
                 }
             }
+            ActivePopup::None if self.palette.is_some() => {
+                // The palette runs commands: anything else is not a message.
+                let content = self.buffer.content();
+                let line = format!("/{}", content.trim().trim_start_matches('/'));
+                let name = line.split_whitespace().next().unwrap_or_default();
+                if crate::terminal::ui::find_for_help(name).is_none() {
+                    return Outcome::Continue;
+                }
+                if line != content {
+                    self.buffer.clear();
+                    self.insert(&line);
+                }
+                Outcome::Submit
+            }
             ActivePopup::ReverseSearch(_) | ActivePopup::None => Outcome::Submit,
         }
     }
@@ -2109,6 +2122,18 @@ mod tests {
         assert!(rows[0].text.contains("/routing"), "{rows:?}");
         editor.handle(key(KeyCode::Enter, KeyModifiers::NONE), 80);
         assert_eq!(editor.buffer.content().trim(), "/routing");
+        // What names no command is not sent, with or without the `/`.
+        editor.buffer.clear();
+        editor.insert("zzqqxx");
+        let enter = key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(
+            editor.handle(enter.clone(), 80),
+            Outcome::Continue
+        ));
+        editor.buffer.clear();
+        editor.insert("fork the parser work");
+        assert!(matches!(editor.handle(enter, 80), Outcome::Submit));
+        assert_eq!(editor.buffer.content(), "/fork the parser work");
         editor.handle(key(KeyCode::Esc, KeyModifiers::NONE), 80);
         assert_eq!(editor.buffer.content(), "fix the parser");
 

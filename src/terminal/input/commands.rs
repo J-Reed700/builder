@@ -130,12 +130,6 @@ pub fn format_popup_rows(options: &[Suggestion], selected: usize) -> Vec<PopupRo
         .collect()
 }
 
-/// Compute formatted slash-command popup rows directly from a raw input string.
-pub fn command_popup_rows(input: &str, selected: usize) -> Vec<PopupRow> {
-    let options = command_suggestions(input);
-    format_popup_rows(&options, selected)
-}
-
 struct SubcommandSpec {
     /// Text appended after `<cmd> `.
     arg: &'static str,

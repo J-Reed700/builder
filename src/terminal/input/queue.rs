@@ -6,9 +6,12 @@
 //! sequentially without cancelling the running turn. Unsubmitted partial text
 //! drains back into `Composer::buffer` once the turn ends or pauses.
 
+use super::commands::{command_suggestions, format_popup_rows};
 use crate::terminal::ui::safe;
-use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+use crate::terminal::ui::viewport::PopupRow;
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::collections::VecDeque;
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 pub const MAX_QUEUE_ENTRIES: usize = 16;
@@ -18,7 +21,10 @@ pub const MAX_QUEUE_BYTES: usize = 64 * 1024;
 pub struct PromptQueue {
     entries: VecDeque<String>,
     draft: String,
+    /// Where in `draft` the next character goes, in bytes.
     cursor: usize,
+    /// The command chosen in the menu, counted from its first.
+    completion: usize,
     queued_bytes: usize,
 }
 
@@ -38,122 +44,102 @@ impl PromptQueue {
                 None
             }
             Event::Key(key) if key.kind != KeyEventKind::Release => {
-                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-                let alt = key.modifiers.contains(KeyModifiers::ALT);
-                match key.code {
-                    KeyCode::Char('j' | 'J') if ctrl => {
-                        self.insert_draft_str("\n");
-                        None
-                    }
-                    KeyCode::Enter
-                        if key
-                            .modifiers
-                            .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
-                    {
-                        self.insert_draft_str("\n");
-                        None
-                    }
-                    KeyCode::Enter => self.commit_draft(),
-                    KeyCode::Up if self.draft.is_empty() => {
-                        self.pop_back_to_draft();
-                        None
-                    }
-                    KeyCode::Tab => {
-                        if !self.draft.contains('\n')
-                            && let Some(top) =
-                                super::commands::command_suggestions(&self.draft).first()
-                        {
-                            self.draft = top.insert.clone();
-                            self.cursor = self.draft.len();
-                        }
-                        None
-                    }
-                    KeyCode::Char('u' | 'U') if ctrl => {
-                        self.draft.clear();
-                        self.cursor = 0;
-                        None
-                    }
-                    KeyCode::Char('k' | 'K') if ctrl => {
-                        self.draft.truncate(self.cursor);
-                        None
-                    }
-                    KeyCode::Char('a' | 'A') if ctrl => {
-                        self.cursor = 0;
-                        None
-                    }
-                    KeyCode::Char('e' | 'E') if ctrl => {
-                        self.cursor = self.draft.len();
-                        None
-                    }
-                    KeyCode::Char('w' | 'W') if ctrl => {
-                        self.delete_word_back();
-                        None
-                    }
-                    KeyCode::Home => {
-                        self.cursor = 0;
-                        None
-                    }
-                    KeyCode::End => {
-                        self.cursor = self.draft.len();
-                        None
-                    }
-                    KeyCode::Left if alt || ctrl => {
-                        self.cursor = self.prev_word_boundary();
-                        None
-                    }
-                    KeyCode::Right if alt || ctrl => {
-                        self.cursor = self.next_word_boundary();
-                        None
-                    }
-                    KeyCode::Char('b' | 'B') if alt => {
-                        self.cursor = self.prev_word_boundary();
-                        None
-                    }
-                    KeyCode::Char('f' | 'F') if alt => {
-                        self.cursor = self.next_word_boundary();
-                        None
-                    }
-                    KeyCode::Left => {
-                        self.cursor = self.prev_char_boundary();
-                        None
-                    }
-                    KeyCode::Right => {
-                        self.cursor = self.next_char_boundary();
-                        None
-                    }
-                    KeyCode::Backspace if alt => {
-                        self.delete_word_back();
-                        None
-                    }
-                    KeyCode::Backspace => {
-                        if self.cursor > 0 {
-                            let prev = self.prev_char_boundary();
-                            self.draft.drain(prev..self.cursor);
-                            self.cursor = prev;
-                        }
-                        None
-                    }
-                    KeyCode::Delete => {
-                        if self.cursor < self.draft.len() {
-                            let next = self.next_char_boundary();
-                            self.draft.drain(self.cursor..next);
-                        }
-                        None
-                    }
-                    KeyCode::Char(c) if !ctrl && !alt => {
-                        let mut buf = [0u8; 4];
-                        self.insert_draft_str(c.encode_utf8(&mut buf));
-                        None
-                    }
-                    _ => None,
+                if key.code == KeyCode::Enter
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
+                {
+                    return self.commit_draft();
                 }
+                self.edit(key);
+                None
             }
             _ => None,
         }
     }
 
+    /// [`feed_event`](Self::feed_event) where the draft and its menu are on the
+    /// screen: Up and Down choose a command or, with nothing typed, Up takes
+    /// back the last queued prompt. Tab and Enter complete as in the composer.
+    pub fn feed_shown(&mut self, event: &Event) -> Option<String> {
+        if let Event::Key(key) = event
+            && key.kind != KeyEventKind::Release
+        {
+            let options = command_suggestions(&self.draft);
+            let count = options.len();
+            match key.code {
+                KeyCode::Up if self.draft.is_empty() => {
+                    self.take_back_last();
+                    return None;
+                }
+                KeyCode::Up if count > 0 => {
+                    self.completion = (self.completion + count - 1) % count;
+                    return None;
+                }
+                KeyCode::Down if count > 0 => {
+                    self.completion = (self.completion + 1) % count;
+                    return None;
+                }
+                KeyCode::Tab | KeyCode::Enter if count > 0 && key.modifiers.is_empty() => {
+                    let chosen = &options[self.completion % count].insert;
+                    if key.code == KeyCode::Tab || self.draft != *chosen {
+                        self.draft.clone_from(chosen);
+                        self.cursor = self.draft.len();
+                        self.completion = 0;
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.completion = 0;
+        self.feed_event(event)
+    }
+
+    fn edit(&mut self, key: &KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Enter => self.insert_draft_str("\n"),
+            KeyCode::Char(c) if ctrl => match c.to_ascii_lowercase() {
+                'j' => self.insert_draft_str("\n"),
+                'a' => self.cursor = self.line_start(),
+                'e' => self.cursor = self.line_end(),
+                'k' => {
+                    // At the end of a line, the line break is what goes.
+                    let end = match self.line_end() {
+                        end if end == self.cursor => self.next_boundary(),
+                        end => end,
+                    };
+                    self.draft.drain(self.cursor..end);
+                }
+                'u' => {
+                    self.draft.clear();
+                    self.cursor = 0;
+                }
+                'w' => self.delete_back_to(self.word_left()),
+                _ => {}
+            },
+            KeyCode::Char('b' | 'B') if alt => self.cursor = self.word_left(),
+            KeyCode::Char('f' | 'F') if alt => self.cursor = self.word_right(),
+            KeyCode::Char(c) if !alt => self.insert_draft_str(c.encode_utf8(&mut [0; 4])),
+            KeyCode::Left if alt || ctrl => self.cursor = self.word_left(),
+            KeyCode::Right if alt || ctrl => self.cursor = self.word_right(),
+            KeyCode::Left => self.cursor = self.previous_boundary(),
+            KeyCode::Right => self.cursor = self.next_boundary(),
+            KeyCode::Home => self.cursor = self.line_start(),
+            KeyCode::End => self.cursor = self.line_end(),
+            KeyCode::Backspace if alt => self.delete_back_to(self.word_left()),
+            KeyCode::Backspace => self.delete_back_to(self.previous_boundary()),
+            KeyCode::Delete => {
+                self.draft.drain(self.cursor..self.next_boundary());
+            }
+            _ => {}
+        }
+    }
+
     /// Pull the most recently queued prompt back into the editable draft.
-    fn pop_back_to_draft(&mut self) {
+    fn take_back_last(&mut self) {
         if let Some(entry) = self.entries.pop_back() {
             self.queued_bytes = self.queued_bytes.saturating_sub(entry.len());
             self.cursor = entry.len();
@@ -161,72 +147,51 @@ impl PromptQueue {
         }
     }
 
-    fn prev_char_boundary(&self) -> usize {
+    /// Where the character before the cursor starts, as a person counts
+    /// characters: an accent or a joined emoji belongs to what it is on.
+    fn previous_boundary(&self) -> usize {
         self.draft[..self.cursor]
-            .char_indices()
+            .grapheme_indices(true)
             .next_back()
-            .map_or(0, |(idx, _)| idx)
+            .map_or(0, |(at, _)| at)
     }
 
-    fn next_char_boundary(&self) -> usize {
+    fn next_boundary(&self) -> usize {
+        self.cursor
+            + self.draft[self.cursor..]
+                .graphemes(true)
+                .next()
+                .map_or(0, str::len)
+    }
+
+    fn line_start(&self) -> usize {
+        self.draft[..self.cursor].rfind('\n').map_or(0, |at| at + 1)
+    }
+
+    fn line_end(&self) -> usize {
         self.draft[self.cursor..]
-            .chars()
-            .next()
-            .map_or(self.draft.len(), |c| self.cursor + c.len_utf8())
+            .find('\n')
+            .map_or(self.draft.len(), |at| self.cursor + at)
     }
 
-    fn prev_word_boundary(&self) -> usize {
-        let mut idx = self.cursor;
-        while idx > 0 {
-            let Some((prev, c)) = self.draft[..idx].char_indices().next_back() else {
-                break;
-            };
-            if !c.is_whitespace() {
-                break;
-            }
-            idx = prev;
-        }
-        while idx > 0 {
-            let Some((prev, c)) = self.draft[..idx].char_indices().next_back() else {
-                break;
-            };
-            if c.is_whitespace() {
-                break;
-            }
-            idx = prev;
-        }
-        idx
+    fn word_left(&self) -> usize {
+        let words = self.draft[..self.cursor].trim_end();
+        words
+            .char_indices()
+            .rfind(|(_, c)| c.is_whitespace())
+            .map_or(0, |(at, c)| at + c.len_utf8())
     }
 
-    fn next_word_boundary(&self) -> usize {
-        let mut idx = self.cursor;
-        while idx < self.draft.len() {
-            let Some(c) = self.draft[idx..].chars().next() else {
-                break;
-            };
-            if !c.is_whitespace() {
-                break;
-            }
-            idx += c.len_utf8();
-        }
-        while idx < self.draft.len() {
-            let Some(c) = self.draft[idx..].chars().next() else {
-                break;
-            };
-            if c.is_whitespace() {
-                break;
-            }
-            idx += c.len_utf8();
-        }
-        idx
+    fn word_right(&self) -> usize {
+        let rest = &self.draft[self.cursor..];
+        let word = rest.trim_start();
+        let length = word.find(char::is_whitespace).unwrap_or(word.len());
+        self.cursor + rest.len() - word.len() + length
     }
 
-    fn delete_word_back(&mut self) {
-        let start = self.prev_word_boundary();
-        if start < self.cursor {
-            self.draft.drain(start..self.cursor);
-            self.cursor = start;
-        }
+    fn delete_back_to(&mut self, start: usize) {
+        self.draft.drain(start..self.cursor);
+        self.cursor = start;
     }
 
     fn insert_draft_str(&mut self, text: &str) {
@@ -243,9 +208,8 @@ impl PromptQueue {
             }
             &text[..end]
         };
-        let pos = self.cursor.min(self.draft.len());
-        self.draft.insert_str(pos, slice);
-        self.cursor = pos + slice.len();
+        self.draft.insert_str(self.cursor, slice);
+        self.cursor += slice.len();
     }
 
     /// Commit the current non-empty partial `draft` to the FIFO queue.
@@ -290,18 +254,16 @@ impl PromptQueue {
             .collect()
     }
 
-    /// What is being typed but not queued yet, on one line.
-    pub fn draft_preview(&self) -> String {
-        format_single_line(&self.draft)
+    /// What is being typed but not queued yet, on one line, and how many cells
+    /// in the cursor is.
+    pub fn draft_preview(&self) -> (String, usize) {
+        let before = format_single_line(&self.draft[..self.cursor]);
+        (format_single_line(&self.draft), before.width())
     }
 
-    /// Single-line preview of the type-ahead draft together with the cursor
-    /// display column (in terminal cells).
-    pub fn draft_preview_with_cursor(&self) -> (String, usize) {
-        let preview = format_single_line(&self.draft);
-        let cursor = self.cursor.min(self.draft.len());
-        let before = format_single_line(&self.draft[..cursor]);
-        (preview, before.width())
+    /// The commands that match the draft.
+    pub fn menu(&self) -> Vec<PopupRow> {
+        format_popup_rows(&command_suggestions(&self.draft), self.completion)
     }
 
     /// Put the queued prompts back into the draft, ahead of what is still being
@@ -417,57 +379,95 @@ mod tests {
         assert_eq!(queue.take_draft(), "one\n/clear\ntwo\nthree\nhalf");
     }
 
-    #[test]
-    fn type_ahead_tab_completes_slash_commands_and_ctrl_u_clears() {
-        let mut queue = PromptQueue::default();
-        for c in "/rou".chars() {
-            queue.feed_event(&key(KeyCode::Char(c), KeyModifiers::NONE));
-        }
-        queue.feed_event(&key(KeyCode::Tab, KeyModifiers::NONE));
-        assert_eq!(queue.draft_preview(), "/routing");
-        queue.feed_event(&key(KeyCode::Char('u'), KeyModifiers::CONTROL));
-        assert_eq!(queue.draft_preview(), "");
+    fn press(queue: &mut PromptQueue, code: KeyCode) -> Option<String> {
+        queue.feed_shown(&key(code, KeyModifiers::NONE))
+    }
+
+    fn draft(text: &str, cells: usize) -> (String, usize) {
+        (text.to_owned(), cells)
     }
 
     #[test]
-    fn up_arrow_pulls_back_queued_prompt_for_cursor_editing() {
-        let enter = key(KeyCode::Enter, KeyModifiers::NONE);
-        let up = key(KeyCode::Up, KeyModifiers::NONE);
-        let left = key(KeyCode::Left, KeyModifiers::NONE);
+    fn a_shown_menu_completes_and_chooses_as_in_the_composer() {
         let mut queue = PromptQueue::default();
-
-        queue.feed_event(&Event::Paste("first".into()));
-        queue.feed_event(&enter);
-        queue.feed_event(&Event::Paste("what next".into()));
-        queue.feed_event(&enter);
-        assert_eq!(queue.previews(), vec!["first", "what next"]);
-
-        // Up on empty draft recalls the most recently queued message.
-        queue.feed_event(&up);
-        assert_eq!(queue.previews(), vec!["first"]);
-        assert_eq!(queue.draft_preview_with_cursor(), ("what next".into(), 9));
-
-        // Up on non-empty draft does not clobber what is being edited.
-        queue.feed_event(&up);
-        assert_eq!(queue.previews(), vec!["first"]);
-
-        // Move left 4 chars (before "next") and insert "is ".
-        for _ in 0..4 {
-            queue.feed_event(&left);
-        }
-        assert_eq!(queue.draft_preview_with_cursor(), ("what next".into(), 5));
-        for c in "is ".chars() {
-            queue.feed_event(&key(KeyCode::Char(c), KeyModifiers::NONE));
-        }
+        queue.feed_shown(&Event::Paste("/rou".into()));
         assert_eq!(
-            queue.draft_preview_with_cursor(),
-            ("what is next".into(), 8)
+            press(&mut queue, KeyCode::Enter),
+            None,
+            "it completes first"
+        );
+        assert_eq!(queue.draft_preview(), draft("/routing", 8));
+        assert_eq!(
+            press(&mut queue, KeyCode::Enter).as_deref(),
+            Some("/routing")
         );
 
-        // Re-queue preserves FIFO order ahead of it.
-        assert_eq!(queue.feed_event(&enter).as_deref(), Some("what is next"));
-        assert_eq!(queue.pop_front().as_deref(), Some("first"));
-        assert_eq!(queue.pop_front().as_deref(), Some("what is next"));
-        assert_eq!(queue.pop_front(), None);
+        queue.feed_shown(&Event::Paste("/mo".into()));
+        press(&mut queue, KeyCode::Down);
+        let second = queue.menu()[1].clone();
+        assert!(second.selected);
+        press(&mut queue, KeyCode::Tab);
+        assert_eq!(
+            second.text.split_whitespace().nth(1),
+            Some(queue.draft_preview().0.trim())
+        );
+        queue.feed_shown(&key(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(queue.draft_preview(), draft("", 0));
+
+        for whole in ["/exit", "/quit", "/usr/bin is missing"] {
+            queue.feed_shown(&Event::Paste(whole.into()));
+            assert_eq!(press(&mut queue, KeyCode::Enter).as_deref(), Some(whole));
+        }
+    }
+
+    #[test]
+    fn up_takes_back_the_last_queued_prompt_only_where_it_shows() {
+        let mut queue = PromptQueue::default();
+        for text in ["first", "what next"] {
+            queue.feed_shown(&Event::Paste(text.into()));
+            press(&mut queue, KeyCode::Enter);
+        }
+        queue.feed_event(&key(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(queue.previews(), ["first", "what next"]);
+
+        press(&mut queue, KeyCode::Up);
+        press(&mut queue, KeyCode::Up);
+        assert_eq!(queue.previews(), ["first"]);
+        assert_eq!(queue.draft_preview(), draft("what next", 9));
+        for _ in 0..4 {
+            press(&mut queue, KeyCode::Left);
+        }
+        for c in "is ".chars() {
+            press(&mut queue, KeyCode::Char(c));
+        }
+        assert_eq!(queue.draft_preview(), draft("what is next", 8));
+        press(&mut queue, KeyCode::Enter);
+        assert_eq!(queue.previews(), ["first", "what is next"]);
+    }
+
+    #[test]
+    fn the_cursor_moves_by_character_word_and_line() {
+        let ctrl = |c| key(KeyCode::Char(c), KeyModifiers::CONTROL);
+        let mut queue = PromptQueue::default();
+        queue.feed_shown(&Event::Paste("one two\ncafe\u{301} 👩‍💻".into()));
+        press(&mut queue, KeyCode::Backspace);
+        press(&mut queue, KeyCode::Backspace);
+        press(&mut queue, KeyCode::Backspace);
+        assert_eq!(queue.draft_preview(), draft("one two ⏎ caf", 13));
+        press(&mut queue, KeyCode::Home);
+        press(&mut queue, KeyCode::Char('x'));
+        assert_eq!(queue.draft_preview(), draft("one two ⏎ xcaf", 11));
+        press(&mut queue, KeyCode::Home);
+        press(&mut queue, KeyCode::Left);
+        queue.feed_shown(&ctrl('w'));
+        assert_eq!(queue.draft_preview(), draft("one  ⏎ xcaf", 4));
+        queue.feed_shown(&ctrl('k'));
+        assert_eq!(queue.draft_preview(), draft("one xcaf", 4));
+        queue.feed_shown(&ctrl('k'));
+        assert_eq!(queue.draft_preview(), draft("one ", 4));
+        queue.feed_shown(&key(KeyCode::Left, KeyModifiers::ALT));
+        press(&mut queue, KeyCode::Delete);
+        queue.feed_shown(&key(KeyCode::Right, KeyModifiers::ALT));
+        assert_eq!(queue.draft_preview(), draft("ne ", 2));
     }
 }

@@ -5,10 +5,7 @@ use super::{
     start_idle_work,
 };
 use anyhow::{Result, ensure};
-use builder::terminal::{
-    input::{peek_queued_prompts, type_ahead, typed_ahead_preview_with_cursor},
-    tui, ui,
-};
+use builder::terminal::{input::type_ahead, tui, ui};
 use builder_app::maintenance::{self, IdleWorker};
 use builder_app::{
     agent::{
@@ -524,8 +521,7 @@ fn poll_tui_turn_events() -> TuiTurnPoll {
         tui::out::notice(format!("↳ Queued: {preview} · next turn"));
     }
     if out.typeahead_changed {
-        let (preview, cursor_col) = typed_ahead_preview_with_cursor();
-        tui::sync_turn_typeahead(preview, cursor_col, peek_queued_prompts());
+        tui::sync_turn_typeahead();
     }
     if repaint {
         tui::redraw();

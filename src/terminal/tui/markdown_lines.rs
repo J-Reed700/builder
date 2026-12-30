@@ -12,6 +12,7 @@ use crate::terminal::ui::{
 };
 use ratatui::style::{Color as RColor, Modifier, Style as RStyle};
 use ratatui::text::{Line, Span};
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Convert a Markdown document into styled Ratatui lines fitted to `width`,
@@ -402,6 +403,27 @@ pub fn fit_tail(text: &str, max_cells: usize) -> String {
     format!("…{}", tail_within(text, max_cells.saturating_sub(1)))
 }
 
+/// The part of `text` around the cell `cursor`, and the cell it is in there.
+/// The end shows for as long as the cursor is in it.
+pub fn fit_around(text: &str, cursor: usize, max_cells: usize) -> (String, usize) {
+    let tail = fit_tail(text, max_cells);
+    let hidden = text.width().saturating_sub(tail.width());
+    if hidden == 0 || cursor > hidden {
+        return (tail, cursor.saturating_sub(hidden));
+    }
+    let (mut skipped, mut start) = (0, 0);
+    for grapheme in text.graphemes(true) {
+        if skipped + max_cells / 2 >= cursor {
+            break;
+        }
+        skipped += grapheme.width();
+        start += grapheme.len();
+    }
+    let mark = if start > 0 { "…" } else { "" };
+    let shown = fit_cells(&text[start..], max_cells.saturating_sub(mark.width()));
+    (format!("{mark}{shown}"), cursor + mark.width() - skipped)
+}
+
 fn tail_within(text: &str, max_cells: usize) -> &str {
     let mut cells = 0;
     let start = text
@@ -441,5 +463,10 @@ mod tests {
         assert_eq!(fit_tail("a longer draft", 8), "…r draft");
         assert_eq!(fit_tail("日本語の文", 6), "…の文");
         assert_eq!(fit_tail("text", 0), "…");
+
+        assert_eq!(fit_around("short", 2, 8), ("short".into(), 2));
+        assert_eq!(fit_around("a longer draft", 14, 8), ("…r draft".into(), 8));
+        assert_eq!(fit_around("a longer draft", 0, 8), ("a longe…".into(), 0));
+        assert_eq!(fit_around("a longer draft", 6, 8), ("…longer…".into(), 5));
     }
 }

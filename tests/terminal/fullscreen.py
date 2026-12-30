@@ -310,6 +310,48 @@ def streaming(start):
     app.shows("Answer to what is next.", 8)
 
 
+def queueing(start):
+    """A draft typed during a turn completes, scrolls and outlives the turn."""
+    app = start(size=(80, 24)).ready()
+    app.ask("trickle")
+    app.shows("row 5005", 8)
+    app.press("/rou")
+    app.shows("› /routing")
+    app.press("\r")
+    app.until("Enter completing", lambda: app.box() == "/routing")
+    app.press(CTRL_U + "/mo")
+    app.shows("› /model")
+    app.press("\x1b[B")
+    app.hides("› /model")
+    app.press(CTRL_U)
+
+    app.press("start " + "word " * 30 + "end")
+    app.until("the end of a long draft", lambda: app.box().endswith("end"))
+    app.press("\x1b[H" + "re")
+    app.until("its start", lambda: app.box().startswith("restart word"))
+    app.press(CTRL_U)
+
+    # The first of two starts while the second is taken back to be edited.
+    app.press("trickle\r")
+    app.shows("Queued: trickle")
+    app.press("second\r")
+    app.shows("Queued: second")
+    app.press("\x1b[A")
+    app.until("taking back", lambda: app.box() == "second")
+    asked = len(Endpoint.prompts)
+    while len(Endpoint.prompts) == asked:
+        Endpoint.release.set()
+        Endpoint.release.clear()
+        app.look()
+    app.shows("Running queued: trickle")
+    app.shows("TYPE AHEAD")
+    app.hides("Queued: trickle")
+    assert app.box() == "second", app.screen.text()
+    app.press("\r")
+    Endpoint.release.set()
+    app.shows("Answer to second.", 8)
+
+
 def pausing(start):
     """Esc and Ctrl+C stop a turn, and what was typed is kept."""
     app = start().ready()
@@ -363,6 +405,12 @@ def panels(start):
         app.shows("Command Palette")
         app.press("/rou")
         app.shows("/routing")
+        app.press(CTRL_U)
+        app.press("nothing like it")
+        app.shows("No matching commands")
+        app.press("\r")
+        app.watch(0.2)
+        app.shows("Command Palette")
         app.press(CTRL_U)
         app.press("theme")
         app.shows("/theme")
@@ -601,7 +649,7 @@ def resizing(start):
 
 
 SCENARIOS = {f.__name__: f for f in (
-    scroll, streaming, pausing, broken_mouse, panels, tools, approving, long_approval,
+    scroll, streaming, queueing, pausing, broken_mouse, panels, tools, approving, long_approval,
     dialogs, questions, compacting, resuming, resizing,
 )}
 

@@ -4,7 +4,7 @@
 //! Linear/OpenCode-style status & keymap bar.
 
 use super::{SIDEBAR_MIN_COLS, fill_rect_bg, tint_surface};
-use crate::terminal::tui::markdown_lines::{ansi_to_ratatui_line, fit_cells, fit_tail, rcolor};
+use crate::terminal::tui::markdown_lines::{ansi_to_ratatui_line, fit_around, fit_cells, rcolor};
 use crate::terminal::tui::state::{ClickTarget, HitRegion, TuiState, format_duration};
 use crate::terminal::ui::{
     safe,
@@ -293,24 +293,12 @@ pub fn render_dock(
 
     // 7. Pinned Elevated Multiline Composer Body (`card_bg` + electric left accent rail `▌`).
     let editor_top_y = y;
-    // Show a window around the cursor when editing a long type-ahead draft.
-    let turn_avail = w.saturating_sub(8);
     let turn_draft = (!state.composer_active && !state.live_turn_input.is_empty()).then(|| {
-        let total_w = state.live_turn_input.width();
-        if total_w <= turn_avail {
-            (
-                state.live_turn_input.clone(),
-                state.live_turn_cursor.min(total_w),
-            )
-        } else {
-            let tail = fit_tail(&state.live_turn_input, turn_avail);
-            let hidden = total_w.saturating_sub(tail.width());
-            let cursor_in_tail = state
-                .live_turn_cursor
-                .saturating_sub(hidden)
-                .min(tail.width());
-            (tail, cursor_in_tail)
-        }
+        fit_around(
+            &state.live_turn_input,
+            state.live_turn_cursor,
+            w.saturating_sub(8),
+        )
     });
     for row_idx in 0..visible_editor {
         if y >= area.bottom() {

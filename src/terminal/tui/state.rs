@@ -725,11 +725,17 @@ impl TuiState {
         subagent_dock::end_calls();
     }
 
+    /// The composer takes over what was typed ahead.
+    pub fn clear_typeahead(&mut self) {
+        self.live_turn_input.clear();
+        self.live_turn_cursor = 0;
+        self.composer.popup_rows.clear();
+    }
+
     /// How far a compaction outside a turn has got; `None` once it ended.
     pub fn set_compaction(&mut self, progress: Option<(String, f64)>) {
         if progress.is_none() {
-            self.live_turn_input.clear();
-            self.live_turn_cursor = 0;
+            self.clear_typeahead();
         }
         let started = self.working.as_ref().map(|banner| banner.started_at);
         self.working = progress.map(|(stage, fraction)| {
