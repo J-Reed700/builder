@@ -124,6 +124,10 @@ impl Desktop {
         locked(&self.saved).project(workspace)?.preview.clone()
     }
 
+    pub fn checks_for_updates(&self) -> bool {
+        !locked(&self.saved).no_update_checks
+    }
+
     pub fn save(&self, change: impl FnOnce(&mut Saved)) {
         let mut saved = locked(&self.saved);
         change(&mut saved);
@@ -174,6 +178,13 @@ pub fn tell(app: &AppHandle, id: u32, message: serde_json::Value) {
         let _ = page.eval(format!(
             "window.dispatchEvent(new CustomEvent('desktop', {{ detail: {message} }}))"
         ));
+    }
+}
+
+/// Tell every project's page.
+pub fn tell_all(app: &AppHandle, message: serde_json::Value) {
+    for project in app.state::<Desktop>().all() {
+        tell(app, project.id, message.clone());
     }
 }
 
@@ -476,19 +487,21 @@ fn confirm_stop(window: &Window, name: &str, stop: &str, then: impl FnOnce() + S
         });
 }
 
-/// Quit, after asking when a run would stop.
-pub fn quit(app: &AppHandle) {
+/// Do `then`, which ends the app, after asking when a run would stop.
+pub fn when_idle(app: &AppHandle, stop: &str, then: impl FnOnce() + Send + 'static) {
     let mut working = app.state::<Desktop>().all();
     working.retain(|project| project.control.is_working());
-    let handle = app.clone();
     let Some(window) = working.first().and_then(|p| window_of(app, p.id)) else {
-        return handle.exit(0);
+        return then();
     };
     let names: Vec<_> = working.iter().map(|project| project.name()).collect();
     focus(&window);
-    confirm_stop(&window, &names.join(" and "), "Stop and Quit", move || {
-        handle.exit(0);
-    });
+    confirm_stop(&window, &names.join(" and "), stop, then);
+}
+
+pub fn quit(app: &AppHandle) {
+    let handle = app.clone();
+    when_idle(app, "Stop and Quit", move || handle.exit(0));
 }
 
 /// Stop every host before the process ends, so that no run is cut off while it

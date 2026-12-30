@@ -15,6 +15,8 @@ pub struct Saved {
     pub window: Option<(f64, f64)>,
     /// The theme chosen last. Without one, the system's is used.
     pub light: Option<bool>,
+    /// The user does not want the app to look for new versions by itself.
+    pub no_update_checks: bool,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]

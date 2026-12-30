@@ -4,6 +4,7 @@
 use crate::{
     preview::{self, Element},
     projects::{self, Desktop, Project, id_of, note_activity, page_of, tell, window_of},
+    updates::{self, Updates},
 };
 use serde::Serialize;
 use serde_json::json;
@@ -60,6 +61,8 @@ pub struct Ready {
     preview: Option<String>,
     /// The address it last had in this project.
     last_preview: Option<String>,
+    /// The new version that is ready to install.
+    update: Option<String>,
 }
 
 /// The page has started. It may have been reloaded beside an open preview.
@@ -70,6 +73,7 @@ pub fn page_ready(webview: Webview, desktop: State<'_, Desktop>) -> Answer<Ready
     Ok(Ready {
         preview: preview::showing(webview.app_handle(), project.id),
         last_preview: desktop.last_preview(&project.workspace),
+        update: webview.state::<Updates>().version(),
     })
 }
 
@@ -107,6 +111,12 @@ pub fn show_waiting(app: &AppHandle) {
     if let Some(window) = app.windows().into_values().next() {
         let _ = window.set_badge_count((waiting > 0).then_some(waiting as i64));
     }
+}
+
+/// Restart into the new version.
+#[tauri::command]
+pub fn update_install(app: AppHandle) {
+    updates::install(&app);
 }
 
 #[tauri::command]

@@ -294,6 +294,8 @@ header.topbar {
 .badge[data-mode=read-only] { border-color: var(--amber-line); background: var(--amber-soft); color: var(--amber); }
 .badge[data-mode=read-only]::before { background: var(--amber); }
 #inspector-toggle, #app-preview-toggle:not([hidden]) { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 500; padding: 5px 10px; }
+#app-update { font-size: 12px; font-weight: 600; padding: 5px 12px; border-color: transparent; background: var(--accent); color: var(--accent-ink); }
+#app-update:hover { background: var(--accent-hover); }
 #inspector-toggle[aria-expanded="true"], #app-preview-toggle[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); }
 
 .conversation { width: 100%; max-width: 920px; margin: 0 auto; padding: 14px 32px 24px; flex: 1; }

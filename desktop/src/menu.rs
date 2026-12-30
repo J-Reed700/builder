@@ -1,10 +1,13 @@
 //! The menu bar. Commands about a chat go to the page of the project in front.
 
-use crate::projects::{self, Desktop, Project, in_front, locked, open_outside, page_of, tell};
+use crate::{
+    projects::{self, Desktop, Project, in_front, locked, open_outside, page_of, tell},
+    updates,
+};
 use serde_json::json;
 use tauri::{
     AppHandle, Manager,
-    menu::{Menu, MenuBuilder, MenuItemBuilder, SubmenuBuilder},
+    menu::{CheckMenuItemBuilder, Menu, MenuBuilder, MenuItemBuilder, SubmenuBuilder},
 };
 use url::Url;
 
@@ -52,8 +55,18 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         .minimize()
         .maximize()
         .build()?;
+    let checks = app
+        .try_state::<Desktop>()
+        .is_none_or(|desktop| desktop.checks_for_updates());
     let help = SubmenuBuilder::new(app, "Help")
         .text("documentation", "Buildog Documentation")
+        .separator()
+        .text("update-check", "Check for Updates…")
+        .item(
+            &CheckMenuItemBuilder::with_id("update-checks", "Check Automatically")
+                .checked(checks)
+                .build(app)?,
+        )
         .build()?;
 
     let menu = MenuBuilder::new(app);
@@ -104,6 +117,12 @@ pub fn chosen(app: &AppHandle, id: &str) {
     match id {
         "open" => return projects::choose(app),
         "quit" => return projects::quit(app),
+        "update-check" => return updates::check(app),
+        "update-checks" => {
+            return app
+                .state::<Desktop>()
+                .save(|saved| saved.no_update_checks = !saved.no_update_checks);
+        }
         "documentation" => {
             return open_outside(&Url::parse(DOCUMENTATION).expect("a valid address"));
         }

@@ -10,6 +10,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: The tag matches the version
+        if: github.ref_type == 'tag'
+        run: python3 scripts/release.py check "$GITHUB_REF_NAME"
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -79,24 +82,73 @@ jobs:
           path: |
             buildog-*.tar.gz*
             buildog-*.zip*
+  desktop:
+    needs: quality
+    strategy:
+      matrix:
+        os: [macos-14, windows-latest, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: System packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes libwebkit2gtk-4.1-dev librsvg2-dev libxdo-dev xdg-utils
+      # Tauri takes an empty certificate for a broken one, so only what is set is passed on.
+      - name: Apple certificate
+        if: runner.os == 'macOS' && env.APPLE_CERTIFICATE != ''
+        run: |
+          for name in ${!APPLE_*}; do
+            if [ -n "${!name}" ]; then echo "$name=${!name}" >> "$GITHUB_ENV"; fi
+          done
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      - run: npx --yes @tauri-apps/cli@2.13.1 build --ci --config tauri.release.json -- --locked
+        shell: bash
+        working-directory: desktop
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
+      - run: python3 scripts/release.py collect desktop/target/release/bundle release
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        with:
+          name: buildog-desktop-${{ runner.os }}
+          path: release/*
   github-release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [quality, binary]
+    needs: [quality, binary, desktop]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           pattern: buildog-*
           path: release-assets
           merge-multiple: true
+      - run: python3 scripts/release.py manifest "$GITHUB_REF_NAME" release-assets
       - uses: softprops/action-gh-release@v2
         with:
           files: release-assets/*
           generate_release_notes: true
           fail_on_unmatched_files: true
   gateway-image:
+    if: github.ref_type == 'tag'
     needs: quality
     runs-on: ubuntu-latest
     permissions:

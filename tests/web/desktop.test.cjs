@@ -56,6 +56,22 @@ test('in a browser there is no preview', async () => {
   expect(document.documentElement.dataset.desktop).toBeUndefined();
 });
 
+test('a new version waits behind a button until the user restarts', async () => {
+  await open();
+  expect(app.get('app-update').hidden).toBe(true);
+  await app.tell({ type: 'update', version: '1.2.3' });
+  expect(app.get('app-update').hidden).toBe(false);
+  expect(app.get('app-update').title).toBe('Builder 1.2.3 is ready');
+  expect(app.asked('update_install')).toHaveLength(0);
+  await app.click('app-update');
+  expect(app.asked('update_install')).toHaveLength(1);
+});
+
+test('a page that opens later still offers the new version', async () => {
+  await open({ page_ready: { preview: null, last_preview: null, update: '1.2.3' } });
+  expect(app.get('app-update').hidden).toBe(false);
+});
+
 test('the preview opens beside the chat, takes the room of the chat list, and gives it back', async () => {
   await open();
   await app.click('app-preview-toggle');

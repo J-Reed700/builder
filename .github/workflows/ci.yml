@@ -81,7 +81,7 @@ jobs:
       - name: Changed-part and coverage gate regressions
         if: matrix.rest
         shell: bash
-        run: python tests/coverage/test_coverage_gate.py && python tests/ci/test_changed_parts.py
+        run: python tests/coverage/test_coverage_gate.py && python tests/ci/test_changed_parts.py && python tests/ci/test_release.py
       - name: Browser draft recovery regression
         if: matrix.rest
         run: node tests/web/remote_web.cjs
