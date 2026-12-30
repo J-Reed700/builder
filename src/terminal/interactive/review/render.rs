@@ -9,7 +9,7 @@ use builder_app::review::{
 };
 
 pub(super) fn print_styled_comparison(brief: &Brief, entries: &[PanelEntry]) {
-    println!("\n{}\n", comparison(brief, entries).join("\n"));
+    tui_println!("\n{}\n", comparison(brief, entries).join("\n"));
 }
 
 /// The report as lines that fit the terminal. Findings are numbered through

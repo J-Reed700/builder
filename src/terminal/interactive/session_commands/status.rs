@@ -1,7 +1,7 @@
 //! `/status`: the session panel.
 
 use anyhow::Result;
-use builder::terminal::ui;
+use builder::terminal::{tui, ui};
 use builder_app::maintenance::{IdleWorker, configured_index_update_mode};
 use builder_app::{
     agent::{Agent, pending},
@@ -23,18 +23,21 @@ pub(in crate::interactive) async fn print_status_panel(
     idle_work: Option<&IdleWorker>,
 ) -> Result<()> {
     let rows = build_status_rows(agent, store, state, idle_work).await?;
-    println!(
-        "\n{}",
-        ui::panel::render(
-            "Status",
-            &format!(
-                "session {}",
-                agent.session.chars().take(8).collect::<String>()
-            ),
-            &rows,
-            ui::panel::width()
-        )
+    let w = if tui::is_active() {
+        (usize::from(tui::terminal_size().0).saturating_sub(8)).clamp(32, 92)
+    } else {
+        ui::panel::width()
+    };
+    let rendered = ui::panel::render(
+        "Status",
+        &format!(
+            "session {}",
+            agent.session.chars().take(8).collect::<String>()
+        ),
+        &rows,
+        w,
     );
+    tui::out::card("Status", tui::state::SystemTone::Accent, &rendered);
     Ok(())
 }
 

@@ -22,8 +22,11 @@ function renderTurn(index) {
   setPct('fg-read', tokens.file_reads, tokens.total);
   setPct('fg-reason', tokens.reasoning, tokens.total);
   setPct('fg-out', tokens.output, tokens.total);
+  // Nothing comes after the last turn: while it runs, its messages go past the
+  // end that was loaded.
+  const last = selectedIndex === turns.length - 1;
   for (const article of $('messages').querySelectorAll('article[data-seq]')) {
-    article.classList.toggle('tt-future', Number(article.dataset.seq) > turn.end_seq);
+    article.classList.toggle('tt-future', !last && Number(article.dataset.seq) > turn.end_seq);
   }
 }
 

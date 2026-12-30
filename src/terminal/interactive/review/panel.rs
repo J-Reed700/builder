@@ -258,7 +258,7 @@ pub(super) async fn run_panel_review(
     } else {
         format!("Reviewing {target} with {total} models")
     };
-    eprintln!();
+    tui_eprintln!();
     say(&prep_msg);
     let root = agent.workspace.root().to_path_buf();
     let gathered = tokio::task::spawn_blocking(move || intake::prepare(&root, &target)).await??;
@@ -299,7 +299,7 @@ pub(super) async fn run_panel_review(
             });
             continue;
         }
-        println!(
+        tui_println!(
             "\n  {}  {}",
             theme::accent(&format!("Reviewer {} of {total}", index + 1)),
             theme::title(&ui::safe(&label))
@@ -367,7 +367,7 @@ pub(super) async fn run_panel_review(
             }
             PanelOutcome::Failed(reason) => (theme::danger("✗"), format!("failed: {reason}")),
         };
-        eprintln!(
+        tui_eprintln!(
             "\n{}",
             ui::paragraph(
                 &format!("  {mark} "),
@@ -392,14 +392,14 @@ pub(super) async fn run_panel_review(
     let any_accepted = entries.iter().any(|entry| entry.report().is_some());
     let recorded = if !any_accepted {
         if stopped {
-            eprintln!(
+            tui_eprintln!(
                 "  {} The review stopped before any reviewer finished.",
                 theme::warning("!")
             );
         } else {
             let markdown = panel::render_markdown(&brief, &entries);
             if plain {
-                println!("\n{markdown}");
+                tui_println!("\n{markdown}");
             } else {
                 print_styled_comparison(&brief, &entries);
             }
@@ -408,7 +408,7 @@ pub(super) async fn run_panel_review(
     } else {
         let markdown = panel::render_markdown(&brief, &entries);
         if plain {
-            println!("\n{markdown}");
+            tui_println!("\n{markdown}");
         } else {
             print_styled_comparison(&brief, &entries);
         }
@@ -616,7 +616,7 @@ async fn run_reviewer(
 
 /// A muted line about the review itself, indented like everything around it.
 fn say(text: &str) {
-    eprintln!("{}", ui::paragraph("  ", "  ", text, theme::muted));
+    tui_eprintln!("{}", ui::paragraph("  ", "  ", text, theme::muted));
 }
 
 pub(super) fn prepare_brief(
@@ -627,7 +627,7 @@ pub(super) fn prepare_brief(
     let items = checklist::items(workspace_root, derive::items(&gathered.diff), &mut notices)?;
     for notice in notices {
         let mark = format!("  {} ", theme::warning("!"));
-        eprintln!("{}", ui::paragraph(&mark, "    ", &notice, str::to_owned));
+        tui_eprintln!("{}", ui::paragraph(&mark, "    ", &notice, str::to_owned));
     }
     let counts = |source| items.iter().filter(|item| item.source == source).count();
     let sources = [

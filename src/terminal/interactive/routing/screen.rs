@@ -278,7 +278,7 @@ pub(super) async fn choose_panel_standalone(
     let screen = Screen::enter()?;
     let report = choose_panel(&mut menu, &mut models, agent, state).await?;
     drop(screen);
-    println!("{}", builder::terminal::ui::safe(&report.0));
+    tui_println!("{}", builder::terminal::ui::safe(&report.0));
     Ok(())
 }
 

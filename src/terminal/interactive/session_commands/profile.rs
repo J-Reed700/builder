@@ -63,12 +63,12 @@ pub(in crate::interactive) async fn switch_profile_and_model(
         ui::panel::count(output),
     );
     if previous_name == state.profile_name {
-        println!(
+        tui_println!(
             "\n  Profile: {} ({summary}) · conversation preserved\n",
             ui::safe(&state.profile_name)
         );
     } else {
-        println!(
+        tui_println!(
             "\n  Switched profile: {} → {} ({summary}) · conversation preserved\n",
             ui::safe(&previous_name),
             ui::safe(&state.profile_name)
@@ -78,7 +78,7 @@ pub(in crate::interactive) async fn switch_profile_and_model(
 }
 
 fn print_profile_list(state: &session::Session, agent: &Agent<Endpoint>) {
-    println!();
+    tui_println!();
     for (name, profile) in &state.config.profiles {
         let mut badges = Vec::new();
         if name == &state.profile_name {
@@ -105,14 +105,14 @@ fn print_profile_list(state: &session::Session, agent: &Agent<Endpoint>) {
         } else {
             profile.model.as_str()
         };
-        println!(
+        tui_println!(
             "  {marker} {:<16} {} · {}{badge_text}",
             ui::safe(name),
             profile.api.as_str(),
             ui::safe(shown_model),
         );
     }
-    println!("\n  Usage: /profile <name>\n");
+    tui_println!("\n  Usage: /profile <name>\n");
 }
 
 /// Handle `/connect [preset [name]]`: list the built-in presets, or add one
@@ -133,7 +133,7 @@ pub(in crate::interactive) fn handle_connect_command(
     })?;
     commands::config::report_unflushed(warning);
     state.refresh_config_from_disk();
-    println!(
+    tui_println!(
         "\n  {}\n  Switch to it with /profile {}\n",
         commands::config::connect_report(preset, &name),
         ui::safe(&name)

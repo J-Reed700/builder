@@ -1,5 +1,6 @@
+use super::driver::poll_full_screen;
 use anyhow::{Context, Result};
-use builder::terminal::ui;
+use builder::terminal::{tui, ui};
 use builder_app::agent::{Agent, AgentEvent, SummaryStage};
 use builder_config::Config;
 use builder_core::domain::execution::ExecutionRepository;
@@ -225,7 +226,9 @@ pub(super) async fn wait_for_compaction(
     let mut task = task
         .take()
         .context("Compaction task disappeared before it finished")?;
-    if !task.finished() {
+    if tui::is_active() {
+        wait_full_screen(&mut task).await;
+    } else if !task.finished() {
         let mut renderer = (!plain).then(|| ui::Renderer::new(true));
         let mut shown = None;
         let interrupt = tokio::signal::ctrl_c();
@@ -271,9 +274,32 @@ pub(super) async fn wait_for_compaction(
         }
     }
     for notice in task.take_notices() {
-        eprintln!("\n  {}", ui::theme::muted(&ui::safe(&notice)));
+        if tui::is_active() {
+            tui::out::notice(ui::safe(&notice));
+        } else {
+            eprintln!("\n  {}", ui::theme::muted(&ui::safe(&notice)));
+        }
     }
     task.finish()
+}
+
+/// The full screen has the keyboard, so Ctrl+C arrives as a key there. What is
+/// typed meanwhile is kept, as it is during a turn.
+async fn wait_full_screen(task: &mut CompactionTask) {
+    while !task.finished() {
+        for notice in task.take_notices() {
+            tui::out::notice(ui::safe(&notice));
+        }
+        tui::set_compaction(task.progress().map(|progress| {
+            let stage = ui::summary_stage(progress.fragment, progress.stage);
+            (stage, progress.fraction)
+        }));
+        if poll_full_screen() {
+            task.cancel();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    }
+    tui::set_compaction(None);
 }
 
 #[cfg(test)]

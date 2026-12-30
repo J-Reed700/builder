@@ -1,11 +1,12 @@
 //! Interactive terminal handler for the structured `ask_user` tool.
 
-use super::permissions::{Line, read_answer};
+use super::permissions::{Line, next_for_modal, one_line, read_answer};
 use anyhow::{Result, bail};
-use builder::terminal::ui;
+use builder::terminal::{tui, ui};
 use builder_app::agent::UserQuestionHandler;
 use builder_tools::{UserQuestion, UserQuestionAnswer};
 use console::style;
+use crossterm::event::{Event, KeyCode, KeyModifiers};
 use std::io::{self, BufRead, IsTerminal, Write};
 
 /// Terminal implementation of [`UserQuestionHandler`] for interactive REPL sessions.
@@ -29,6 +30,9 @@ impl UserQuestionHandler for TerminalQuestionHandler {
     fn ask_user(&self, questions: &[UserQuestion]) -> Result<Vec<UserQuestionAnswer>> {
         if !io::stdin().is_terminal() {
             bail!("ask_user requires an interactive terminal; stdin is not a TTY");
+        }
+        if !self.plain && tui::is_active() {
+            return prompt_questions_tui(questions);
         }
         let mut output = io::stderr();
         if self.plain {
@@ -68,6 +72,174 @@ impl Answers for Edited {
             Line::Text(line) => Ok(line),
             Line::Cancelled => bail!("The user closed the question without answering it"),
             Line::Interrupted => Err(QuestionInterrupted.into()),
+        }
+    }
+}
+
+fn prompt_questions_tui(questions: &[UserQuestion]) -> Result<Vec<UserQuestionAnswer>> {
+    tui::events::discard_waiting();
+    let mut answers = Vec::with_capacity(questions.len());
+    for (idx, q) in questions.iter().enumerate() {
+        let progress = (questions.len() > 1).then(|| format!("[{}/{}]", idx + 1, questions.len()));
+        let answer = prompt_one_tui(progress, q)?;
+        answers.push(answer);
+    }
+    tui::set_ask_user_modal(None);
+    Ok(answers)
+}
+
+fn prompt_one_tui(progress: Option<String>, q: &UserQuestion) -> Result<UserQuestionAnswer> {
+    let hint = match (q.multi_select, q.allow_other) {
+        (true, true) => format!("Choose (e.g. 1,2) or 'o' [1-{}]:", q.options.len()),
+        (true, false) => format!("Choose (e.g. 1,2) [1-{}]:", q.options.len()),
+        (false, true) => format!("↑↓ + Enter, 1-{}, or 'o':", q.options.len()),
+        (false, false) => format!("↑↓ + Enter or 1-{}:", q.options.len()),
+    };
+    let options: Vec<String> = q.options.iter().map(|o| o.trim().to_owned()).collect();
+    let mut selected_idx = 0usize;
+    let mut typed = String::new();
+    let mut error_note: Option<String> = None;
+
+    let view = AskView {
+        progress: &progress,
+        q,
+        options: &options,
+        hint: &hint,
+    };
+
+    for _attempt in 0..5 {
+        let raw = read_tui_question_input(&view, None, &mut selected_idx, &mut typed, &error_note)?;
+        let effective = if raw.trim().is_empty() && !options.is_empty() {
+            (selected_idx + 1).to_string()
+        } else {
+            raw
+        };
+        match parse_selection(effective.trim(), q) {
+            Ok(Selection::Chosen {
+                selected,
+                needs_other,
+            }) => {
+                let other = if needs_other {
+                    let mut custom_typed = String::new();
+                    let custom = read_tui_question_input(
+                        &view,
+                        Some("Enter custom answer:"),
+                        &mut selected_idx,
+                        &mut custom_typed,
+                        &None,
+                    )?;
+                    let trimmed = custom.trim().to_owned();
+                    if trimmed.is_empty() && selected.is_empty() {
+                        error_note = Some("Please enter a non-empty answer.".into());
+                        continue;
+                    }
+                    (!trimmed.is_empty()).then_some(trimmed)
+                } else {
+                    None
+                };
+                tui::set_ask_user_modal(None);
+                return Ok(UserQuestionAnswer {
+                    question: q.question.clone(),
+                    selected,
+                    other,
+                });
+            }
+            Ok(Selection::InlineOther(text)) => {
+                tui::set_ask_user_modal(None);
+                return Ok(UserQuestionAnswer {
+                    question: q.question.clone(),
+                    selected: Vec::new(),
+                    other: Some(text),
+                });
+            }
+            Err(msg) => {
+                error_note = Some(msg);
+            }
+        }
+    }
+    tui::set_ask_user_modal(None);
+    bail!("Too many invalid responses to clarification prompt")
+}
+
+struct AskView<'a> {
+    progress: &'a Option<String>,
+    q: &'a UserQuestion,
+    options: &'a [String],
+    hint: &'a str,
+}
+
+fn read_tui_question_input(
+    view: &AskView<'_>,
+    custom_prompt: Option<&str>,
+    selected_idx: &mut usize,
+    typed: &mut String,
+    error_note: &Option<String>,
+) -> Result<String> {
+    let mut modal = tui::state::AskUserModalState {
+        progress: view.progress.clone(),
+        question: view.q.question.trim().to_owned(),
+        options: view.options.to_vec(),
+        allow_other: view.q.allow_other,
+        selected_idx: *selected_idx,
+        scroll: Some(0),
+        hint: view.hint.to_owned(),
+        typed: typed.clone(),
+        custom_prompt: custom_prompt.map(str::to_owned),
+        error_note: error_note.clone(),
+    };
+    loop {
+        modal.selected_idx = *selected_idx;
+        modal.typed.clone_from(typed);
+        let event = next_for_modal(|| tui::set_ask_user_modal(Some(modal.clone())))?;
+        if let Some(lines) = tui::events::scrolls(&event) {
+            let (columns, height) = tui::terminal_size();
+            let rows = modal.rows(tui::state::AskUserModalState::inner_width(columns));
+            let (start, visible) = modal.window(&rows, height);
+            let last = rows.len() - visible;
+            modal.scroll = Some(start.saturating_add_signed(lines).min(last));
+            continue;
+        }
+        match event {
+            Event::Paste(text) => typed.push_str(&one_line(&text)),
+            Event::Key(key) => {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                if ctrl {
+                    match key.code {
+                        KeyCode::Char('c' | 'C') => {
+                            tui::set_ask_user_modal(None);
+                            return Err(QuestionInterrupted.into());
+                        }
+                        KeyCode::Char('d' | 'D') => {
+                            tui::set_ask_user_modal(None);
+                            bail!("The user closed the question without answering it");
+                        }
+                        KeyCode::Char('u' | 'U') => typed.clear(),
+                        _ => {}
+                    }
+                    continue;
+                }
+                match key.code {
+                    KeyCode::Esc => {
+                        tui::set_ask_user_modal(None);
+                        bail!("The user closed the question without answering it");
+                    }
+                    KeyCode::Up if custom_prompt.is_none() && !view.options.is_empty() => {
+                        *selected_idx = selected_idx.saturating_sub(1);
+                        modal.scroll = None;
+                    }
+                    KeyCode::Down if custom_prompt.is_none() && !view.options.is_empty() => {
+                        *selected_idx = (*selected_idx + 1).min(view.options.len() - 1);
+                        modal.scroll = None;
+                    }
+                    KeyCode::Enter => return Ok(std::mem::take(typed)),
+                    KeyCode::Backspace => {
+                        typed.pop();
+                    }
+                    KeyCode::Char(c) => typed.push(c),
+                    _ => {}
+                }
+            }
+            _ => {}
         }
     }
 }

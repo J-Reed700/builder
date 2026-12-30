@@ -34,7 +34,7 @@ pub(in crate::interactive) fn handle_approval_command(
     let args = split_args(arg_str)?;
     ensure!(args.len() <= 1, "{usage}");
     let Some(arg) = args.first() else {
-        println!(
+        tui_println!(
             "\n  Approval mode: {}{}\n  {usage}\n",
             ui::approval_label(agent.approval),
             if state.approval_ceiling.is_some() {
@@ -59,7 +59,7 @@ pub(in crate::interactive) fn handle_approval_command(
         agent.approval = previous;
         return Err(error);
     }
-    println!(
+    tui_println!(
         "\n  Approval mode: {}\n",
         ui::approval_label(agent.approval)
     );
@@ -172,7 +172,7 @@ fn parse_max_cycles(raw: &str) -> Result<u8> {
 }
 
 fn print_plan_status(agent: &Agent<Endpoint>, state: &session::Session) {
-    println!(
+    tui_println!(
         "Plan mode is {} (active: {} · {}).",
         if state.router.plan_mode() {
             "ON"
@@ -195,7 +195,7 @@ fn build_auto_execute_plan(
     let reviewer_target = state.router.routing().reviewer.as_ref();
     let has_reviewer = reviewer_target.is_some();
     if let Some(reviewer) = reviewer_target {
-        println!(
+        tui_println!(
             "\n  Auto-executing plan: {} · {} → reviewer {}, max {max_cycles} cycle{}.\n",
             ui::safe(&state.profile_name),
             ui::safe(&agent.profile.model),
@@ -203,7 +203,7 @@ fn build_auto_execute_plan(
             if max_cycles == 1 { "" } else { "s" },
         );
     } else {
-        println!(
+        tui_println!(
             "\n  Auto-executing plan: {} · {} (no reviewer configured).\n",
             ui::safe(&state.profile_name),
             ui::safe(&agent.profile.model),
@@ -225,13 +225,13 @@ fn build_auto_execute_plan(
 
 fn print_plan_mode_banner(agent: &Agent<Endpoint>, state: &session::Session) {
     if state.router.plan_mode() {
-        println!(
+        tui_println!(
             "\n  Plan mode ON — read-only until /plan off ({} · {}).\n",
             ui::safe(&state.profile_name),
             ui::safe(&agent.profile.model),
         );
     } else {
-        println!(
+        tui_println!(
             "\n  Plan mode OFF — edits and commands enabled ({} · {}).\n",
             ui::safe(&state.profile_name),
             ui::safe(&agent.profile.model),
@@ -272,7 +272,7 @@ pub(in crate::interactive) async fn handle_plan_command(
         state.router.propose_plan_mode(next_enabled)?
     };
     if let Some(transition) = proposal.transition() {
-        println!(
+        tui_println!(
             "\n  {}\n",
             plan_transition_notice(was_enabled, next_enabled, toggled, transition)
         );
@@ -300,14 +300,14 @@ pub(in crate::interactive) async fn handle_escalate_command(
     let explicit_profile = args.first().map(String::as_str);
     let proposal = state.router.propose_escalation(explicit_profile)?;
     let Some(transition) = carry_out(agent, store, state, proposal).await? else {
-        println!(
+        tui_println!(
             "\n  Already on the reviewer: {} · {}\n",
             ui::safe(&state.profile_name),
             ui::safe(&agent.profile.model),
         );
         return Ok(());
     };
-    println!(
+    tui_println!(
         "\n  Escalated to reviewer: {} · {} ({}) · conversation preserved\n  It stays on the reviewer until you move it; /plan execute goes to the implementer.\n",
         ui::safe(&state.profile_name),
         ui::safe(&agent.profile.model),

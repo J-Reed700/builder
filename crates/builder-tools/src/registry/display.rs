@@ -1,4 +1,4 @@
-use crate::{ASK_USER_TOOL, PHASE_HANDOFF_TOOL, SUBAGENT_EVIDENCE, SUBAGENT_TOOL};
+use crate::{ASK_USER_TOOL, Action, PHASE_HANDOFF_TOOL, SUBAGENT_EVIDENCE, SUBAGENT_TOOL};
 use serde_json::Value;
 
 /// One bounded, single-line description of a requested call, for status display.
@@ -220,6 +220,163 @@ pub fn result_note(name: &str, result: &str) -> Option<String> {
         _ => return None,
     };
     Some(one_line(&note, 160))
+}
+
+/// Compact `+N -M` delta header and diff preview lines for a successful
+/// file-mutating [`Action`], rendered inline by the terminal transcript and
+/// tracked in the modified-files sidebar.
+pub fn action_diff_note(action: &Action) -> Option<String> {
+    const MAX_PREVIEW_LINES: usize = 32;
+    const MAX_PREVIEW_CHARS: usize = 400;
+    let mut added: usize = 0;
+    let mut removed: usize = 0;
+    let mut preview: Vec<String> = Vec::new();
+
+    match action {
+        Action::EditFile { old, new, .. } => {
+            collect_pair_diff(
+                old,
+                new,
+                &mut added,
+                &mut removed,
+                &mut preview,
+                MAX_PREVIEW_LINES,
+            );
+        }
+        Action::MultiEdit { edits, .. } => {
+            for edit in edits {
+                collect_pair_diff(
+                    edit.old.as_deref().unwrap_or(""),
+                    &edit.new,
+                    &mut added,
+                    &mut removed,
+                    &mut preview,
+                    MAX_PREVIEW_LINES,
+                );
+            }
+        }
+        Action::WriteFile { content, .. } => {
+            let lines: Vec<&str> = content.lines().collect();
+            added = lines.len();
+            for line in lines.iter().take(MAX_PREVIEW_LINES) {
+                preview.push(format!("+{line}"));
+            }
+        }
+        Action::ApplyPatch { patch, edits, .. } => {
+            if let Some(patch_str) = patch {
+                let mut in_hunk = false;
+                for raw in patch_str.lines() {
+                    in_hunk |= raw.starts_with("@@");
+                    if !in_hunk {
+                        continue;
+                    }
+                    if raw.starts_with('+') {
+                        added += 1;
+                        if preview.len() < MAX_PREVIEW_LINES {
+                            preview.push(raw.to_owned());
+                        }
+                    } else if raw.starts_with('-') {
+                        removed += 1;
+                        if preview.len() < MAX_PREVIEW_LINES {
+                            preview.push(raw.to_owned());
+                        }
+                    } else if (raw.starts_with("@@") || raw.starts_with(' '))
+                        && preview.len() < MAX_PREVIEW_LINES
+                    {
+                        preview.push(raw.to_owned());
+                    }
+                }
+            }
+            if let Some(edit_list) = edits {
+                for edit in edit_list {
+                    collect_pair_diff(
+                        edit.old.as_deref().unwrap_or(""),
+                        &edit.new,
+                        &mut added,
+                        &mut removed,
+                        &mut preview,
+                        MAX_PREVIEW_LINES,
+                    );
+                }
+            }
+        }
+        _ => return None,
+    }
+
+    if added == 0 && removed == 0 {
+        return None;
+    }
+    let header = match (added, removed) {
+        (a, 0) => format!("+{a}"),
+        (0, r) => format!("-{r}"),
+        (a, r) => format!("+{a} -{r}"),
+    };
+    if preview.is_empty() {
+        Some(header)
+    } else {
+        // A line of a minified file can be as long as the file.
+        let lines: Vec<String> = preview
+            .iter()
+            .map(|line| line.chars().take(MAX_PREVIEW_CHARS).collect())
+            .collect();
+        Some(format!("{header}\n{}", lines.join("\n")))
+    }
+}
+
+fn collect_pair_diff(
+    old: &str,
+    new: &str,
+    added: &mut usize,
+    removed: &mut usize,
+    preview: &mut Vec<String>,
+    cap: usize,
+) {
+    let old_lines: Vec<&str> = old.lines().collect();
+    let new_lines: Vec<&str> = new.lines().collect();
+    // Trim matching prefix and suffix so single-line edits inside multi-line
+    // anchors produce tight, clean inline diffs.
+    let mut prefix = 0;
+    while prefix < old_lines.len()
+        && prefix < new_lines.len()
+        && old_lines[prefix] == new_lines[prefix]
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < old_lines.len().saturating_sub(prefix)
+        && suffix < new_lines.len().saturating_sub(prefix)
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let old_mid = &old_lines[prefix..old_lines.len() - suffix];
+    let new_mid = &new_lines[prefix..new_lines.len() - suffix];
+    *removed += old_mid.len();
+    *added += new_mid.len();
+
+    let ctx_before = prefix.saturating_sub(1);
+    for line in &old_lines[ctx_before..prefix] {
+        if preview.len() < cap {
+            preview.push(format!(" {line}"));
+        }
+    }
+    for line in old_mid {
+        if preview.len() < cap {
+            preview.push(format!("-{line}"));
+        }
+    }
+    for line in new_mid {
+        if preview.len() < cap {
+            preview.push(format!("+{line}"));
+        }
+    }
+    let ctx_after_start = new_lines.len() - suffix;
+    let ctx_after_end = (ctx_after_start + 1).min(new_lines.len());
+    for line in &new_lines[ctx_after_start..ctx_after_end] {
+        if preview.len() < cap {
+            preview.push(format!(" {line}"));
+        }
+    }
 }
 
 /// How the note of a call that was held back, not tried, begins.

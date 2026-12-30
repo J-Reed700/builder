@@ -1,0 +1,564 @@
+#!/usr/bin/env python3
+"""Uses the full-screen interface as a person does, and checks what is on the
+screen and how soon it is there.
+
+Run after cargo build: python3 tests/terminal/fullscreen.py [path/to/builder] [scenario...]
+Every scenario is a process of its own, and they run side by side.
+"""
+import http.server
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from screen import Screen
+from smoke import Terminal
+
+# What a person would call at once, with room for a busy CI machine.
+PROMPT = 1.5
+WHEEL_UP, WHEEL_DOWN = 64, 65
+LINES_PER_TICK = 3
+CTRL_B, CTRL_C, CTRL_K, CTRL_O, CTRL_T, CTRL_U = "\x02", "\x03", "\x0b", "\x0f", "\x14", "\x15"
+ESC, PAGE_UP, PAGE_DOWN = "\x1b", "\x1b[5~", "\x1b[6~"
+JUMP = "↓ Jump to latest"
+SOURCE = "fn limit() -> u32 {\n    10\n}\n"
+
+
+class Endpoint(http.server.BaseHTTPRequestHandler):
+    """A model that does what the last message asks."""
+
+    release = threading.Event()
+    prompts = []
+
+    def log_message(self, *_):
+        pass
+
+    def do_POST(self):
+        value = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        messages = [
+            m for m in value["messages"]
+            if m["role"] != "system" and not str(m.get("content") or "").startswith("[Builder runtime")
+        ]
+        asked = max(i for i, m in enumerate(messages) if m["role"] == "user")
+        prompt = str(messages[asked]["content"])
+        self.prompts.append(prompt)
+        if str(value["messages"][0]["content"]).startswith("Write a concise factual handoff"):
+            self.release.wait(20)
+        try:
+            self.answer(prompt, called=sum(bool(m.get("tool_calls")) for m in messages[asked:]))
+            self.wfile.write(b"data: [DONE]\n\n")
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def answer(self, prompt, called):
+        command, _, rest = prompt.partition(" ")
+        if command == "rows":
+            first, last = map(int, rest.split())
+            for start in range(first, last + 1, 20):
+                self.say("".join(row(n) for n in range(start, min(start + 20, last + 1))))
+        elif command == "trickle":
+            for n in range(5001, 6000):
+                if self.release.wait(0.02):
+                    break
+                self.say(row(n))
+            self.say("\nTrickle ended.")
+        elif called < len(calls := self.calls(command, rest)):
+            name, arguments = calls[called]
+            self.send({"tool_calls": [{
+                "index": 0, "id": f"call_{len(self.prompts)}", "type": "function",
+                "function": {"name": name, "arguments": json.dumps(arguments)},
+            }]})
+            return self.send({}, "tool_calls")
+        elif calls:
+            self.say(f"{command.capitalize()} answered.")
+        else:
+            self.say(f"Answer to {prompt}.")
+        self.send({}, "stop")
+
+    def calls(self, command, rest):
+        """The tools to call for `command`, one after the other."""
+        if command == "edit":
+            return [
+                ("read_file", {"path": "limit.rs"}),
+                ("edit_file", {"path": "limit.rs", "old": "    10", "new": f"    {rest}"}),
+            ]
+        if command == "script":
+            lines = [f"echo line {n:03}" for n in range(1, int(rest))]
+            return [("shell", {"command": "\n".join([*lines, "echo the-end > ran.txt"])})]
+        if command == "choose":
+            options = [f"Option {n:02} " + "with a long reason " * 6 + f"end{n:02}"
+                       for n in range(1, int(rest) + 1)]
+            return [("ask_user", {"questions": [{"question": "Which one?", "options": options}]})]
+        return []
+
+    def say(self, text):
+        self.send({"content": text})
+
+    def send(self, delta, finish=None):
+        event = {"choices": [{"delta": delta, "finish_reason": finish}]}
+        self.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
+        self.wfile.flush()
+
+
+def row(n):
+    # Formatted, since formatting is what makes a line cost something to draw.
+    return f"- row {n:04} calls `limit()` in **src/limit.rs**\n"
+
+
+class App:
+    """The running app, with a person's hands and eyes."""
+
+    def __init__(self, binary, root, port, args=("--auto",), size=(140, 40)):
+        self.terminal = Terminal(binary, root / "home", root / "work", color=True, args=args)
+        self.terminal.resize(*size)
+        self.screen = Screen(*size)
+        self.seen = 0
+
+    # Eyes
+
+    def look(self, wait=0.01):
+        self.terminal.drain(wait)
+        new = bytes(self.terminal.output[self.seen:])
+        self.seen += len(new)
+        self.screen.feed(new)
+        return bool(new)
+
+    def watch(self, seconds):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            self.look()
+
+    def until(self, what, seen, within=PROMPT):
+        """Wait for `seen()` to hold, and return how long that took."""
+        started = time.monotonic()
+        while not seen():
+            took = time.monotonic() - started
+            assert took < within, f"{what}: not after {within}s. The screen:\n{self.screen.text()}"
+            self.look()
+        return time.monotonic() - started
+
+    def shows(self, text, within=PROMPT):
+        return self.until(f"expected {text!r}", lambda: self.screen.find(text), within)
+
+    def hides(self, text, within=PROMPT):
+        return self.until(f"expected no {text!r}", lambda: not self.screen.find(text), within)
+
+    def rows(self):
+        """The numbers of the transcript rows on the screen, top to bottom."""
+        return [int(n) for n in re.findall(r"• row (\d{4})|- row (\d{4})", self.screen.text())
+                for n in n if n]
+
+    def top(self):
+        rows = self.rows()
+        return rows[0] if rows else None
+
+    def box(self):
+        """What the message box holds."""
+        found = self.screen.find(" › ")
+        assert found, f"no message box:\n{self.screen.text()}"
+        return self.screen.lines()[found[1] - 1].split("› ", 1)[1].strip()
+
+    # Hands
+
+    def press(self, keys):
+        self.terminal.send(keys)
+
+    def ask(self, prompt):
+        self.press(prompt)
+        self.until(f"typed {prompt!r}", lambda: self.box() == prompt)
+        self.press("\r")
+
+    def wheel(self, button, ticks=1):
+        self.press(f"\x1b[<{button};30;12M" * ticks)
+
+    def click(self, text):
+        found = self.screen.find(text)
+        assert found, f"nothing to click at {text!r}:\n{self.screen.text()}"
+        x, y = found[0] + 1, found[1]
+        self.press(f"\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m")
+
+    def leave(self):
+        self.press("/exit\r")
+        return self.terminal.expect("Saved. Continue with", timeout=8)
+
+    # Things several scenarios start with
+
+    def ready(self):
+        self.shows("Ask Builder", 20)
+        return self
+
+    def fill(self, first, last):
+        self.ask(f"rows {first} {last}")
+        self.shows(f"row {last:04}", 20)
+        self.shows("Ask Builder", 8)
+
+
+def moved(app, before, lines, what):
+    """The view goes exactly `lines` from `before`, and stays there."""
+    app.until(what, lambda: app.top() == before + lines)
+    app.watch(0.4)
+    assert app.top() == before + lines, f"{what}: it went on to {app.top()} afterwards"
+
+
+def scroll(start):
+    """A long chat follows the wheel, the page keys and the jump button."""
+    app = start().ready()
+    for n in range(4):
+        app.fill(n * 300 + 1, n * 300 + 300)
+    bottom = app.top()
+    app.wheel(WHEEL_UP)
+    moved(app, bottom, -LINES_PER_TICK, "one tick up")
+    app.wheel(WHEEL_UP, 40)
+    moved(app, bottom, -41 * LINES_PER_TICK, "a flick up")
+    app.wheel(WHEEL_DOWN, 20)
+    moved(app, bottom, -21 * LINES_PER_TICK, "a flick down")
+    app.press(PAGE_UP)
+    moved(app, bottom, -21 * LINES_PER_TICK - 10, "Page Up")
+    app.press(PAGE_DOWN)
+    moved(app, bottom, -21 * LINES_PER_TICK, "Page Down")
+
+    app.click(JUMP)
+    app.hides(JUMP)
+    assert app.top() == bottom, "the button did not go to the end"
+
+    # Two seconds on the trackpad while the pointer moves, then typing.
+    for tick in range(240):
+        app.press(f"\x1b[<{WHEEL_UP};30;12M\x1b[<35;{30 + tick % 9};12M")
+        app.look(1 / 120)
+    app.press("still here")
+    app.until("typing after scrolling", lambda: app.box() == "still here")
+    place = app.top()
+    app.watch(0.6)
+    assert app.top() == place, "the view went on moving after the scrolling stopped"
+
+    app.wheel(WHEEL_UP, 500)
+    app.shows("rows 1 300")
+    app.wheel(WHEEL_DOWN, 700)
+    app.shows("row 1200")
+    app.hides(JUMP)
+    assert app.box() == "still here"
+
+
+def streaming(start):
+    """While an answer arrives, the reader keeps their place and can type."""
+    app = start().ready()
+    app.fill(1, 200)
+    app.ask("trickle")
+    app.shows("row 5010", 8)
+    app.wheel(WHEEL_UP, 30)
+    app.until("scrolling up", lambda: (app.top() or 9999) <= 200)
+    app.watch(0.3)
+    place = app.rows()
+    app.watch(1.2)
+    assert app.rows() == place, f"the text moved while being read: {place[:1]} to {app.rows()[:1]}"
+
+    app.press("what next")
+    app.until("typing during an answer", lambda: app.box() == "what next")
+    app.press("\r")
+    app.shows("Queued: what next")
+    app.press("x")
+    app.until("the box after queueing", lambda: app.box() == "x")
+    app.press("\x7f")
+
+    app.click(JUMP)
+    app.hides(JUMP)
+    newest = app.rows()[-1]
+    app.until("following the answer again", lambda: app.rows() and app.rows()[-1] > newest)
+    Endpoint.release.set()
+    app.shows("Answer to what next.", 8)
+
+
+def pausing(start):
+    """Esc and Ctrl+C stop a turn, and what was typed is kept."""
+    app = start().ready()
+    for key in (ESC, CTRL_C):
+        app.ask("trickle")
+        app.shows("row 5010", 8)
+        app.press("a thought")
+        app.until("typing during an answer", lambda: app.box() == "a thought")
+        app.press(key)
+        app.shows("PAUSED", 4)
+        app.until("the draft after a pause", lambda: app.box() == "a thought")
+        app.press(CTRL_U)
+        app.shows("Ask Builder")
+        app.press("/cancel\r")
+        app.shows("Pending turn cancelled")
+
+
+def broken_mouse(start):
+    """Pieces of mouse reports are neither typed nor taken for Esc."""
+    pieces = "[<65;194;12M[<64;186;31\x1b[<64;143;23M[<64;180;50M"
+    app = start().ready()
+    assert 1003 not in app.screen.modes, "asks for every movement of the pointer"
+    app.press(pieces)
+    app.watch(0.2)
+    app.press("a[b] text")
+    app.until("typing after broken reports", lambda: app.box() == "a[b] text")
+    app.press(CTRL_U)
+    app.ask("trickle")
+    app.shows("row 5010", 8)
+    app.press(pieces)
+    app.watch(0.5)
+    assert "[<" not in app.screen.text(), app.screen.text()
+    assert not app.screen.find("PAUSED"), "a broken report paused the turn"
+    Endpoint.release.set()
+    app.shows("Trickle ended.", 8)
+
+
+def panels(start):
+    """The sidebar, palette, menus and themes open, close and leave the draft."""
+    app = start().ready()
+    app.fill(1, 60)
+    app.press("draft")
+    app.shows("SESSION")
+    for toggle in (lambda: app.press(CTRL_B), lambda: app.click("^B")):
+        toggle()
+        app.hides("SESSION")
+        toggle()
+        app.shows("SESSION")
+    app.press(CTRL_K)
+    app.shows("Command Palette")
+    app.press("theme")
+    app.shows("/theme")
+    app.press(ESC)
+    app.hides("Command Palette")
+    app.press(CTRL_U)
+    app.shows("Ask Builder")
+
+    app.press("/mod")
+    app.shows("/model")
+    app.press(CTRL_U)
+    app.shows("Ask Builder")
+    for command, shown in (("/help", "/compact"), ("/status", "Compaction")):
+        app.press(command + "\r")
+        app.shows(shown)
+        app.press("ok")
+        app.until(f"typing after {command}", lambda: app.box() == "ok")
+        app.press(CTRL_U)
+    for name in ("daylight", "nord", "obsidian"):
+        app.press(f"/theme {name}\r")
+        app.shows("Ask Builder")
+        app.shows("SESSION")
+    # A screen of its own, and back.
+    app.press("/settings\r")
+    app.hides("SESSION")
+    app.press(ESC)
+    app.shows("SESSION")
+    app.shows("Ask Builder")
+    app.wheel(WHEEL_UP, 5)
+    app.shows(JUMP)
+
+
+def tools(start):
+    """Ctrl+O and Ctrl+T answer at once and leave the draft alone."""
+    app = start().ready()
+    app.ask("edit 20")
+    app.shows("Edit answered.", 8)
+    app.shows("Ask Builder")
+    app.shows("+1")
+    app.press("draft")
+    app.until("typing", lambda: app.box() == "draft")
+    for key in (CTRL_O, CTRL_O, CTRL_T, CTRL_T):
+        app.press(key)
+        app.watch(0.2)
+        assert app.box() == "draft", app.screen.text()
+
+
+def approving(start, work):
+    """An edit waits for an answer: no leaves the file, yes changes it."""
+    app = start(args=()).ready()
+    target = work / "limit.rs"
+    app.ask("edit 20")
+    app.shows("Type a letter, then Enter", 8)
+    app.shows("limit.rs")
+    assert target.read_text() == SOURCE, "edited before it was allowed"
+    app.press("n\r")
+    app.shows("Edit answered.", 8)
+    app.shows("Ask Builder")
+    assert target.read_text() == SOURCE, "edited after a no"
+
+    app.ask("edit 30")
+    app.shows("Type a letter, then Enter", 8)
+    app.press("q\r")
+    app.shows("is not one of the choices")
+    app.press("y\r")
+    app.until("the edit", lambda: "30" in target.read_text(), 8)
+    app.hides("Type a letter, then Enter")
+    app.shows("Ask Builder", 8)
+    app.press("after")
+    app.until("typing after an approval", lambda: app.box() == "after")
+
+
+def long_approval(start, work):
+    """A script longer than the screen can be read to its end before it is allowed."""
+    app = start(args=()).ready()
+    app.ask("script 120")
+    app.shows("Type a letter, then Enter", 8)
+    app.shows("echo line 001")
+    app.shows("more below")
+    app.shows("Deny")
+    assert not app.screen.find("the-end")
+    app.wheel(WHEEL_DOWN, 4)
+    app.hides("echo line 001")
+    app.press(PAGE_DOWN * 15)
+    app.shows("echo the-end > ran.txt")
+    app.shows("more above")
+    app.press(PAGE_UP * 15)
+    app.shows("echo line 001")
+    # A short screen still shows the answers and says that there is more.
+    app.terminal.resize(60, 14)
+    app.screen.resize(60, 14)
+    app.shows("more below")
+    app.shows("Deny")
+    app.shows("Type a letter, then Enter")
+    assert not (work / "ran.txt").exists(), "ran before it was allowed"
+    app.press("y\r")
+    app.until("the script", lambda: (work / "ran.txt").exists(), 8)
+
+
+def questions(start):
+    """Long options are readable, and neither a paste nor the mouse breaks an answer."""
+    app = start(size=(100, 24)).ready()
+    app.ask("choose 10")
+    app.shows("Which one?", 8)
+    app.shows("end01")
+    app.shows("more below")
+    app.press("\x1b[B" * 9)
+    app.shows("Option 10")
+    app.shows("end10")
+    app.press("\x1b[<65;30;12\x1b[<65;30;12M")
+    app.watch(0.3)
+    app.shows("end10")
+    app.press("o\r")
+    app.shows("Enter custom answer:")
+    app.press("\x1b[200~pasted " + "words " * 20 + "last\x1b[201~")
+    app.shows("words last")
+    app.press("\r")
+    app.shows("Choose answered.", 8)
+
+
+def compacting(start):
+    """Ctrl+C stops a compaction that a message is waiting for."""
+    app = start().ready()
+    app.fill(1, 400)
+    app.fill(401, 800)
+    app.press("/compact\r")
+    app.shows("Compacting", 8)
+    app.ask("hello")
+    app.shows("Summarizing context", 8)
+    app.press("later")
+    app.shows("later")
+    app.press(CTRL_C)
+    app.shows("Answer to hello.", 8)
+    app.until("the typed words", lambda: app.box() == "later", 8)
+
+
+def resuming(start):
+    """A chat left with /exit opens again, scrolls, and goes on."""
+    app = start().ready()
+    app.fill(1, 200)
+    app.leave()
+    for mode in (1000, 1006, 1049, 2004):
+        app.until(f"mode {mode} is off after leaving", lambda: mode not in app.screen.modes)
+    session = re.search(rb"resume (\w+)", bytes(app.terminal.output)).group(1).decode()
+    app = start(args=("resume", session, "--auto")).ready()
+    app.shows("row 0200")
+    bottom = app.top()
+    app.wheel(WHEEL_UP, 10)
+    moved(app, bottom, -10 * LINES_PER_TICK, "scrolling a resumed chat")
+    app.ask("hello")
+    app.shows("Answer to hello.", 8)
+
+
+def resizing(start):
+    """The layout fits any window, and the chat is still there afterwards."""
+    app = start().ready()
+    app.fill(1, 200)
+    app.press("draft")
+    for size in ((80, 24), (54, 20), (244, 59), (108, 30), (140, 40)):
+        app.look()
+        app.screen.resize(*size)
+        app.terminal.resize(*size)
+        app.until(f"the draft at {size}", lambda: app.screen.find(" › ") and app.box() == "draft")
+        app.shows("row 0200")
+        if size[0] >= 120:
+            app.shows("SESSION")
+        elif size[0] < 108:
+            app.hides("SESSION")
+    app.wheel(WHEEL_UP, 3)
+    app.shows(JUMP)
+
+
+SCENARIOS = {f.__name__: f for f in (
+    scroll, streaming, pausing, broken_mouse, panels, tools, approving, long_approval,
+    questions, compacting, resuming, resizing,
+)}
+
+
+def run(binary, name):
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Endpoint)
+    server.daemon_threads = True
+    apps = []
+    with tempfile.TemporaryDirectory(prefix="builder-screen-") as directory:
+        root = Path(directory).resolve()
+        (root / "home").mkdir()
+        (root / "work").mkdir()
+        (root / "work/limit.rs").write_text(SOURCE)
+        (root / "home/config.toml").write_text(f'''default_profile = "local"
+[profiles.local]
+base_url = "http://127.0.0.1:{server.server_port}/v1"
+model = "screen-test"
+context_tokens = 400000
+max_output_tokens = 4096
+''')
+
+        def start(**options):
+            for app in apps:
+                app.terminal.close()
+            apps[:] = [App(binary, root, server.server_port, **options)]
+            return apps[0]
+
+        # The fork comes first; Python threads do not survive one.
+        threading.Timer(0.3, server.serve_forever).start()
+        scenario = SCENARIOS[name]
+        try:
+            scenario(start, root / "work") if "approv" in name else scenario(start)
+        finally:
+            Endpoint.release.set()
+            for app in apps:
+                app.terminal.close()
+            server.shutdown()
+
+
+def main():
+    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/builder").resolve())
+    names = sys.argv[2:] or list(SCENARIOS)
+    if len(names) == 1:
+        run(binary, names[0])
+        return
+    # The first start of a new binary can be slow, so nobody is timed on it.
+    subprocess.run([binary, "--version"], check=True, stdout=subprocess.DEVNULL)
+    failed = []
+    for at in range(0, len(names), 3):
+        group = [(n, subprocess.Popen([sys.executable, "-W", "ignore", __file__, binary, n],
+                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True))
+                 for n in names[at:at + 3]]
+        for name, process in group:
+            output = process.communicate()[0]
+            if process.returncode:
+                failed.append(name)
+                print(f"FAIL: {name}\n{output}")
+            else:
+                print(f"PASS: {SCENARIOS[name].__doc__.splitlines()[0]}")
+    if failed:
+        sys.exit(f"Failed: {', '.join(failed)}")
+
+
+if __name__ == "__main__":
+    main()
