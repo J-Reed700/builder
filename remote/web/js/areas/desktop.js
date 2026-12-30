@@ -54,7 +54,7 @@ function addElement({ element, url }) {
 
 function showUpdate(version) {
   $('app-update').hidden = !version;
-  $('app-update').title = `Builder ${version} is ready`;
+  $('app-update').title = `Buildog ${version} is ready`;
 }
 
 // What the app tells the page, by type: the menu's commands and the preview's news.

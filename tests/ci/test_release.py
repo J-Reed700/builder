@@ -11,11 +11,11 @@ release = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(release)
 
 BUILT = [
-    "dmg/Builder_1.2.3_aarch64.dmg",
-    "macos/Builder.app.tar.gz",
-    "nsis/Builder_1.2.3_x64-setup.exe",
-    "appimage/Builder_1.2.3_amd64.AppImage",
-    "deb/Builder_1.2.3_amd64.deb",
+    "dmg/Buildog_1.2.3_aarch64.dmg",
+    "macos/Buildog.app.tar.gz",
+    "nsis/Buildog_1.2.3_x64-setup.exe",
+    "appimage/Buildog_1.2.3_amd64.AppImage",
+    "deb/Buildog_1.2.3_amd64.deb",
 ]
 
 
@@ -49,7 +49,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_a_missing_signature_stops_the_release(self):
         out = self.build()
-        (out / "Builder-Windows.exe.sig").unlink()
+        (out / "Buildog-Windows.exe.sig").unlink()
         with self.assertRaises(FileNotFoundError):
             release.manifest("v1.2.3", out, "owner/project")
 

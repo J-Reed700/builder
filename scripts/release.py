@@ -17,18 +17,18 @@ MANIFESTS = [ROOT / "Cargo.toml", ROOT / "desktop/Cargo.toml"]
 
 # What `tauri build` leaves in its bundle folder, and what a release calls it.
 FILES = {
-    "dmg/*.dmg": "Builder-macOS.dmg",
-    "macos/*.app.tar.gz": "Builder-macOS.app.tar.gz",
-    "nsis/*-setup.exe": "Builder-Windows.exe",
-    "appimage/*.AppImage": "Builder-Linux.AppImage",
-    "deb/*.deb": "Builder-Linux.deb",
+    "dmg/*.dmg": "Buildog-macOS.dmg",
+    "macos/*.app.tar.gz": "Buildog-macOS.app.tar.gz",
+    "nsis/*-setup.exe": "Buildog-Windows.exe",
+    "appimage/*.AppImage": "Buildog-Linux.AppImage",
+    "deb/*.deb": "Buildog-Linux.deb",
 }
 # The file each kind of installed app updates from.
 UPDATES = {
-    "darwin-aarch64": "Builder-macOS.app.tar.gz",
-    "windows-x86_64": "Builder-Windows.exe",
-    "linux-x86_64": "Builder-Linux.AppImage",
-    "linux-x86_64-deb": "Builder-Linux.deb",
+    "darwin-aarch64": "Buildog-macOS.app.tar.gz",
+    "windows-x86_64": "Buildog-Windows.exe",
+    "linux-x86_64": "Buildog-Linux.AppImage",
+    "linux-x86_64-deb": "Buildog-Linux.deb",
 }
 
 

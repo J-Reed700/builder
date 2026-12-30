@@ -77,7 +77,7 @@ pub fn check(app: &AppHandle) {
             Ok(Some(version)) => return offer(&app, &version),
             Ok(None) => (
                 MessageDialogKind::Info,
-                "Builder is up to date",
+                "Buildog is up to date",
                 format!("You have version {}.", app.package_info().version),
             ),
             Err(error) => (
@@ -97,8 +97,8 @@ pub fn check(app: &AppHandle) {
 fn offer(app: &AppHandle, version: &str) {
     let handle = app.clone();
     app.dialog()
-        .message("Restart Builder to finish the update.")
-        .title(format!("Builder {version} is ready"))
+        .message("Restart Buildog to finish the update.")
+        .title(format!("Buildog {version} is ready"))
         .buttons(MessageDialogButtons::OkCancelCustom(
             "Restart".into(),
             "Later".into(),

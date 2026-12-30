@@ -61,7 +61,7 @@ test('a new version waits behind a button until the user restarts', async () => 
   expect(app.get('app-update').hidden).toBe(true);
   await app.tell({ type: 'update', version: '1.2.3' });
   expect(app.get('app-update').hidden).toBe(false);
-  expect(app.get('app-update').title).toBe('Builder 1.2.3 is ready');
+  expect(app.get('app-update').title).toBe('Buildog 1.2.3 is ready');
   expect(app.asked('update_install')).toHaveLength(0);
   await app.click('app-update');
   expect(app.asked('update_install')).toHaveLength(1);
