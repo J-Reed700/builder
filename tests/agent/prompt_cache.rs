@@ -37,7 +37,7 @@ fn history() -> Vec<Message> {
     let mut call = Message::text(Role::Assistant, "Writing it now.");
     call.reasoning = Some("The user wants the file first.".into());
     vec![
-        Message::text(Role::System, "You are Builder."),
+        Message::text(Role::System, "You are Buildog."),
         Message::text(Role::User, "Write it."),
         call,
         Message::text(Role::User, "Thanks."),

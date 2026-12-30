@@ -71,7 +71,7 @@ impl<'de> Deserialize<'de> for TrustedWorkspace {
                 let Some(fingerprint) = fingerprint else {
                     return Err(A::Error::custom(format!(
                         "the trusted_workspaces entry for {} is missing `fingerprint`; \
-                         write the path alone to trust it by path, or run `builder trust` \
+                         write the path alone to trust it by path, or run `buildog trust` \
                          to pin it",
                         path.display()
                     )));

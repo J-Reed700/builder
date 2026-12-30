@@ -285,7 +285,7 @@ impl Config {
         profile.validate()?;
         ensure!(
             !self.profiles.contains_key(name),
-            "Profile '{name}' already exists. Change it with `builder config set -p {name} KEY=VALUE`, or remove it first with `builder config remove {name}`"
+            "Profile '{name}' already exists. Change it with `buildog config set -p {name} KEY=VALUE`, or remove it first with `buildog config remove {name}`"
         );
         self.profiles.insert(name.to_owned(), profile);
         if make_default {
@@ -328,7 +328,7 @@ impl Config {
             None => {
                 let known = self.profiles.keys().cloned().collect::<Vec<_>>().join(", ");
                 bail!(
-                    "Unknown profile '{name}'. Available profiles: {known}. Use builder config add."
+                    "Unknown profile '{name}'. Available profiles: {known}. Use buildog config add."
                 )
             }
         }

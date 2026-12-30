@@ -262,7 +262,7 @@ pub fn format_banner(
 
     let title_left = Line::from(vec![
         fx::styled_span(" ◆ ", accent_c, bg, true, styled),
-        fx::styled_span("builder ", title_c, bg, true, styled),
+        fx::styled_span("buildog ", title_c, bg, true, styled),
         fx::styled_span(
             format!("v{} ", env!("CARGO_PKG_VERSION")),
             muted_c,

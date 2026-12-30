@@ -116,7 +116,7 @@ fn print_profile_list(state: &session::Session, agent: &Agent<Endpoint>) {
 }
 
 /// Handle `/connect [preset [name]]`: list the built-in presets, or add one
-/// as a profile through the same function `builder config connect` uses. It
+/// as a profile through the same function `buildog config connect` uses. It
 /// does not switch to the new profile; `/profile` does.
 pub(in crate::interactive) fn handle_connect_command(
     arg_str: &str,

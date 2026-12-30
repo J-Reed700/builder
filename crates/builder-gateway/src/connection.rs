@@ -128,7 +128,7 @@ async fn host_socket(shared: Arc<Shared>, mut socket: WebSocket, mut slot: Preau
     }) = hello
     else {
         return slot
-            .refuse(socket, "Expected a Builder host hello message")
+            .refuse(socket, "Expected a Buildog host hello message")
             .await;
     };
     if protocol != PROTOCOL_VERSION
@@ -137,7 +137,7 @@ async fn host_socket(shared: Arc<Shared>, mut socket: WebSocket, mut slot: Preau
         || device_name.len() > 128
     {
         return slot
-            .refuse(socket, "Unsupported or invalid Builder host identity")
+            .refuse(socket, "Unsupported or invalid Buildog host identity")
             .await;
     }
     let authenticated = match authenticate_host(&shared, &device_id, &device_name, credential).await

@@ -7,7 +7,7 @@ use std::io::{self, IsTerminal};
 pub(crate) fn list(store: &Store) -> Result<()> {
     let sessions = store.sessions()?;
     if sessions.is_empty() {
-        println!("No sessions yet. Run builder to start one.");
+        println!("No sessions yet. Run buildog to start one.");
         return Ok(());
     }
     for session in &sessions {

@@ -271,7 +271,7 @@ impl Workspace {
 
     pub(super) fn write_lock(&self) -> Result<std::fs::File> {
         let metadata = self.root.join(".builder");
-        managed_dir::ensure_not_symlink(&metadata, "Builder metadata cannot be a symlink")?;
+        managed_dir::ensure_not_symlink(&metadata, "Buildog metadata cannot be a symlink")?;
         std::fs::create_dir_all(&metadata)?;
         let lock_path = metadata.join("write.lock");
         managed_dir::ensure_not_symlink(&lock_path, "Write lock cannot be a symlink")?;

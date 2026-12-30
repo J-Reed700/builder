@@ -1,5 +1,5 @@
 //! What the app remembers between starts: the projects opened before, in
-//! `desktop.json` next to Builder's own data.
+//! `desktop.json` next to Buildog's own data.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};

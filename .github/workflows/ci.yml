@@ -130,7 +130,7 @@ jobs:
         run: python3 tests/terminal/fullscreen.py
       - name: Docker remote-to-host regression
         if: runner.os == 'Linux'
-        run: python3 tests/remote/container.py target/debug/builder
+        run: python3 tests/remote/container.py target/debug/buildog
       - uses: actions/upload-artifact@v4
         if: always() && matrix.rest
         with:

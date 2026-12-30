@@ -82,7 +82,7 @@ def git(root, *arguments):
 
 
 def main():
-    binary = Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/builder").resolve()
+    binary = Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/buildog").resolve()
     endpoint = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Endpoint)
     with tempfile.TemporaryDirectory(prefix="builder-panel-") as directory:
         home = Path(directory) / "home"
@@ -104,7 +104,7 @@ max_output_tokens = 1024
         terminal = Terminal(binary, home, root, args=("--approval", "trust"))
         threading.Thread(target=endpoint.serve_forever, daemon=True).start()
         try:
-            terminal.expect("Ask Builder")
+            terminal.expect("Ask Buildog")
             mark = len(terminal.output)
             terminal.send("/review --models first,second,third\r")
             after = terminal.expect("first · no findings", mark, timeout=20)
@@ -115,14 +115,14 @@ max_output_tokens = 1024
             after = terminal.expect("Review comparison", after)
             terminal.expect("Nothing wrong here.", after)
             terminal.expect("not run: the panel was stopped", after)
-            terminal.expect("Ask Builder", after)
+            terminal.expect("Ask Buildog", after)
             assert not any(request["model"] == "third" for request in Endpoint.requests), \
                 "Ctrl+C only skipped to the next reviewer"
 
             mark = len(terminal.output)
             terminal.send("what did they find?\r")
             after = terminal.expect("Follow-up answered.", mark)
-            terminal.expect("Ask Builder", after)
+            terminal.expect("Ask Buildog", after)
             context = Endpoint.requests[-1]["messages"]
             assert any("Nothing wrong here." in (m.get("content") or "") for m in context), \
                 "The comparison is not part of the conversation"
@@ -140,7 +140,7 @@ max_output_tokens = 1024
             after = terminal.expect("second is still reading", mark, timeout=20)
             terminal.send(b"\x03")
             after = terminal.expect("stopped before any reviewer finished", after)
-            terminal.expect("Ask Builder", after)
+            terminal.expect("Ask Buildog", after)
             assert b"Review comparison" not in terminal.output[mark:]
             assert not any(request["model"] == "third" for request in Endpoint.requests)
             # The session approves every command, but plan mode refuses them all.
@@ -149,7 +149,7 @@ max_output_tokens = 1024
             after = terminal.expect("PLAN ON", mark)
             terminal.send("/review --models runner\r")
             after = terminal.expect("runner · no findings", after, timeout=20)
-            terminal.expect("Ask Builder", after)
+            terminal.expect("Ask Buildog", after)
             assert not (root / "ran-in-plan-mode.txt").exists(), \
                 "A reviewer ran a command while the session was in plan mode"
 

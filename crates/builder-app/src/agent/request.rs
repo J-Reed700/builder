@@ -797,7 +797,7 @@ mod tests {
         let workspace = Workspace::unenforced(dir.path()).unwrap();
         let mut store = Store::open(dir.path()).unwrap();
         let session = store
-            .create("s", "local", workspace.root(), "You are Builder.")
+            .create("s", "local", workspace.root(), "You are Buildog.")
             .unwrap();
 
         // Populate enough older turns (including an assistant message with

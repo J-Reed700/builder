@@ -199,7 +199,7 @@ impl SubagentRepository for Store {
                     id,
                     SubagentStatus::Failed.as_str(),
                     finished,
-                    "Interrupted: Builder stopped before this subagent finished",
+                    "Interrupted: Buildog stopped before this subagent finished",
                     INTERRUPTED_REPORT,
                     SubagentMode::Background.as_str(),
                     SubagentStatus::Running.as_str(),

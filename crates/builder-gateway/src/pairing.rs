@@ -88,7 +88,7 @@ pub(super) async fn create_invitation(
         },
     );
     let command = format!(
-        "builder remote connect \"{}\" --code {}",
+        "buildog remote connect \"{}\" --code {}",
         shared.origin, code
     );
     Json(json!({
@@ -199,7 +199,7 @@ pub(super) async fn authenticate_host(
             ensure!(is_hex_secret(&token), "Device credential was rejected");
             let device = locked(&shared.device)
                 .clone()
-                .context("Pair this computer from the Builder dashboard")?;
+                .context("Pair this computer from the Buildog dashboard")?;
             ensure!(device.id == device_id, "Device credential was rejected");
             ensure!(
                 constant_time_equal(&device.token_hash, &hash(&token)),

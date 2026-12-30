@@ -103,10 +103,10 @@ fn classify_upgrade_response(response: &Response<Option<Vec<u8>>>) -> Failure {
             "Gateway WebSocket returned HTTP {status}. The proxy requires a login on /api/gateway/connect; exempt only that path from its authentication"
         )),
         404 => Failure::misconfigured(anyhow!(
-            "Gateway WebSocket returned HTTP 404. Check that the proxy routes this hostname to Builder Gateway"
+            "Gateway WebSocket returned HTTP 404. Check that the proxy routes this hostname to Buildog Gateway"
         )),
         _ => Failure::misconfigured(anyhow!(
-            "Gateway WebSocket returned HTTP {status}. Check that the proxy forwards WebSocket upgrades to Builder Gateway"
+            "Gateway WebSocket returned HTTP {status}. Check that the proxy forwards WebSocket upgrades to Buildog Gateway"
         )),
     }
 }

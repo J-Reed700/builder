@@ -194,7 +194,7 @@ pub(crate) fn resolve_chat_folder(
             && resolved.starts_with(&excluded)
         {
             return Err(FolderError::Forbidden(
-                "Folders inside Builder's configuration or data directory cannot be selected remotely"
+                "Folders inside Buildog's configuration or data directory cannot be selected remotely"
                     .into(),
             ));
         }

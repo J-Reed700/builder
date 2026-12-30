@@ -290,7 +290,7 @@ impl Profile {
         };
         ensure!(
             launch.model.eq_ignore_ascii_case(model),
-            "This profile runs one local model, '{}', so it cannot run '{model}'. Use a profile that has '{model}', or set one up from its .gguf file with `builder --profile NAME local setup /path/to/model.gguf`",
+            "This profile runs one local model, '{}', so it cannot run '{model}'. Use a profile that has '{model}', or set one up from its .gguf file with `buildog --profile NAME local setup /path/to/model.gguf`",
             launch.model
         );
         Ok(())

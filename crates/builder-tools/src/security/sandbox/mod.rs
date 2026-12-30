@@ -499,7 +499,7 @@ pub(crate) fn ensure_workspace_outside_hidden(
     for hidden in hidden_dirs {
         ensure!(
             !workspace.starts_with(hidden),
-            "The workspace {} is inside {}, which the shell sandbox hides because it holds credentials or Builder's configuration. Refusing to run the command; run Builder from another directory or unset BUILDER_SANDBOX.",
+            "The workspace {} is inside {}, which the shell sandbox hides because it holds credentials or Buildog's configuration. Refusing to run the command; run Buildog from another directory or unset BUILDER_SANDBOX.",
             workspace.display(),
             hidden.display()
         );

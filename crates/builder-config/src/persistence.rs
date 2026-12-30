@@ -21,7 +21,7 @@ impl Config {
                 Err(error) if crate::files::lockfile::lock_contended(&error) => {
                     ensure!(
                         std::time::Instant::now() < deadline,
-                        "Another Builder process is updating config.toml; retry the command"
+                        "Another Buildog process is updating config.toml; retry the command"
                     );
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }

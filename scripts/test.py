@@ -33,13 +33,13 @@ def main():
     run(sys.executable, "tests/coverage/test_coverage_gate.py")
     run(sys.executable, "tests/ci/test_changed_parts.py")
     run("node", "tests/web/remote_web.cjs")
-    run("cargo", "build", "--locked", "--bin", "builder")
+    run("cargo", "build", "--locked", "--bin", "buildog")
     run("cargo", "run", "--locked", "--example", "retrieval_eval", "--", "eval/retrieval/cases.json")
     run("cargo", "test", "--locked", "--example", "retrieval_eval")
     target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve()
     suffix = ".exe" if os.name == "nt" else ""
     run(sys.executable, "tests/memory/retrieval_eval_cli.py", str(target / "debug/examples" / ("retrieval_eval" + suffix)))
-    binary = str(target / "debug" / ("builder" + suffix))
+    binary = str(target / "debug" / ("buildog" + suffix))
     if os.name == "nt":
         print("Unix PTY tests are unavailable on Windows; CI runs them on Linux and macOS.")
     else:

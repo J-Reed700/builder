@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(
-    name = "builder",
+    name = "buildog",
     version,
     about = "A terminal coding agent for OpenAI-compatible model servers."
 )]
@@ -115,7 +115,7 @@ pub enum Command {
         #[arg(long, value_enum, conflicts_with = "once")]
         service: Option<crate::commands::service::ServiceFormat>,
     },
-    /// Serve this workspace in a browser or connect to Builder Gateway.
+    /// Serve this workspace in a browser or connect to Buildog Gateway.
     Remote {
         #[command(subcommand)]
         command: Option<RemoteCommand>,
@@ -210,7 +210,7 @@ pub enum Command {
         #[arg(long)]
         all: bool,
     },
-    /// Manage Builder's shared local llama-server daemon and local GGUF profiles.
+    /// Manage Buildog's shared local llama-server daemon and local GGUF profiles.
     Local {
         #[command(subcommand)]
         command: Option<LocalCommand>,
@@ -264,7 +264,7 @@ pub struct LocalSetupArgs {
     /// Keep f16 KV cache instead of default q8_0 quantization.
     #[arg(long)]
     pub no_kv_quant: bool,
-    /// Fixed loopback port on 127.0.0.1 (omit it and Builder picks a free one).
+    /// Fixed loopback port on 127.0.0.1 (omit it and Buildog picks a free one).
     #[arg(long)]
     pub port: Option<u16>,
     /// Set this profile as default_profile in config.toml.
@@ -274,7 +274,7 @@ pub struct LocalSetupArgs {
 
 #[derive(Subcommand)]
 pub enum RemoteCommand {
-    /// Pair and connect this workspace to a Builder Gateway.
+    /// Pair and connect this workspace to a Buildog Gateway.
     Connect {
         /// Gateway origin (e.g. https://builder.example.com).
         gateway: String,
@@ -464,27 +464,27 @@ mod tests {
     #[test]
     fn auto_is_global_and_maps_to_trust_without_changing_the_default() {
         assert_eq!(
-            Cli::try_parse_from(["builder"]).unwrap().approval_mode(),
+            Cli::try_parse_from(["buildog"]).unwrap().approval_mode(),
             ApprovalMode::Ask
         );
         for args in [
-            vec!["builder", "--auto"],
-            vec!["builder", "run", "hello", "--auto"],
-            vec!["builder", "resume", "--auto"],
+            vec!["buildog", "--auto"],
+            vec!["buildog", "run", "hello", "--auto"],
+            vec!["buildog", "resume", "--auto"],
         ] {
             assert_eq!(
                 Cli::try_parse_from(args).unwrap().approval_mode(),
                 ApprovalMode::Trust
             );
         }
-        assert!(Cli::try_parse_from(["builder", "--auto", "--approval", "read-only"]).is_err());
+        assert!(Cli::try_parse_from(["buildog", "--auto", "--approval", "read-only"]).is_err());
     }
 
     #[test]
     fn local_setup_takes_a_model_file_beside_the_global_flags() {
         for argv in [
-            ["builder", "--profile", "mine", "local", "setup", "/x.gguf"],
-            ["builder", "local", "setup", "/x.gguf", "--profile", "mine"],
+            ["buildog", "--profile", "mine", "local", "setup", "/x.gguf"],
+            ["buildog", "local", "setup", "/x.gguf", "--profile", "mine"],
         ] {
             let cli = Cli::try_parse_from(argv).unwrap();
             assert_eq!(cli.profile.as_deref(), Some("mine"));
@@ -502,11 +502,11 @@ mod tests {
     #[test]
     fn memory_json_is_one_global_flag_accepted_before_or_after_any_subcommand() {
         for argv in [
-            ["builder", "memory", "--json", "status"].as_slice(),
-            &["builder", "memory", "status", "--json"],
-            &["builder", "memory", "list", "--user", "--json"],
-            &["builder", "memory", "forget", "k", "--user", "--json"],
-            &["builder", "memory", "consolidate", "--json"],
+            ["buildog", "memory", "--json", "status"].as_slice(),
+            &["buildog", "memory", "status", "--json"],
+            &["buildog", "memory", "list", "--user", "--json"],
+            &["buildog", "memory", "forget", "k", "--user", "--json"],
+            &["buildog", "memory", "consolidate", "--json"],
         ] {
             let cli = Cli::try_parse_from(argv).unwrap();
             let Some(Command::Memory { json, .. }) = cli.command else {
@@ -514,13 +514,13 @@ mod tests {
             };
             assert!(json, "{argv:?}");
         }
-        let cli = Cli::try_parse_from(["builder", "memory", "list"]).unwrap();
+        let cli = Cli::try_parse_from(["buildog", "memory", "list"]).unwrap();
         assert!(matches!(
             cli.command,
             Some(Command::Memory { json: false, .. })
         ));
         let cli =
-            Cli::try_parse_from(["builder", "memory", "remember", "k", "two", "words"]).unwrap();
+            Cli::try_parse_from(["buildog", "memory", "remember", "k", "two", "words"]).unwrap();
         let Some(Command::Memory {
             command: MemoryCommand::Remember { text, .. },
             ..
@@ -534,7 +534,7 @@ mod tests {
     #[test]
     fn only_a_conversation_is_interactive() {
         let interactive = |args: &[&str]| {
-            let mut argv = vec!["builder"];
+            let mut argv = vec!["buildog"];
             argv.extend_from_slice(args);
             Cli::try_parse_from(argv).unwrap().is_interactive()
         };
@@ -557,13 +557,13 @@ mod tests {
 
     #[test]
     fn remote_keeps_direct_mode_and_adds_gateway_pairing() {
-        let direct = Cli::try_parse_from(["builder", "remote"]).unwrap();
+        let direct = Cli::try_parse_from(["buildog", "remote"]).unwrap();
         assert!(matches!(
             direct.command,
             Some(Command::Remote { command: None, .. })
         ));
         let connected = Cli::try_parse_from([
-            "builder",
+            "buildog",
             "-C",
             "project",
             "remote",
@@ -584,7 +584,7 @@ mod tests {
 
     #[test]
     fn effort_flag_is_a_reasoning_override_and_rejects_unknown_levels() {
-        let cli = Cli::try_parse_from(["builder", "--effort", "xhigh", "run", "hi"]).unwrap();
+        let cli = Cli::try_parse_from(["buildog", "--effort", "xhigh", "run", "hi"]).unwrap();
         let overrides = cli.profile_overrides().unwrap();
         let profile = overrides
             .apply_to(&builder_config::Profile::default())
@@ -593,7 +593,7 @@ mod tests {
             profile.reasoning_effort,
             Some(builder_config::ReasoningEffort::Xhigh)
         );
-        let error = Cli::try_parse_from(["builder", "--effort", "turbo", "run", "hi"])
+        let error = Cli::try_parse_from(["buildog", "--effort", "turbo", "run", "hi"])
             .err()
             .unwrap()
             .to_string();
@@ -603,7 +603,7 @@ mod tests {
     #[test]
     fn runtime_override_flags_parse_with_short_model_and_repeatable_set() {
         let cli = Cli::try_parse_from([
-            "builder",
+            "buildog",
             "-m",
             "qwen4",
             "--base-url",
@@ -626,7 +626,7 @@ mod tests {
     #[test]
     fn headless_sdk_flags_fork_and_acp_parse_cleanly() {
         let sdk = Cli::try_parse_from([
-            "builder",
+            "buildog",
             "run",
             "summarize",
             "--output-format",
@@ -667,7 +667,7 @@ mod tests {
         assert_eq!(append_system_prompt.as_deref(), Some("Be brief."));
         assert_eq!(max_budget_usd, Some(1.5));
 
-        let fork = Cli::try_parse_from(["builder", "resume", "--fork", "abc123"]).unwrap();
+        let fork = Cli::try_parse_from(["buildog", "resume", "--fork", "abc123"]).unwrap();
         assert!(fork.is_interactive());
         assert!(matches!(
             fork.command,
@@ -677,7 +677,7 @@ mod tests {
             })
         ));
 
-        let acp = Cli::try_parse_from(["builder", "acp"]).unwrap();
+        let acp = Cli::try_parse_from(["buildog", "acp"]).unwrap();
         assert!(!acp.is_interactive());
         assert!(matches!(acp.command, Some(Command::Acp)));
     }

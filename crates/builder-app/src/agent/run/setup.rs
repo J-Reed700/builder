@@ -132,7 +132,7 @@ fn build_parallel_notice(
                 |n| format!("The current model server takes {n} requests at once"),
             );
             text.push_str(&format!(
-                "\n\nSubagent capacity: {source}. Builder can run up to {slots} research subagents concurrently with the current settings. {main_agent} {delegate}; only their reports return. Give each a bounded question and required evidence, then use the reports to continue the task. Avoid delegation for trivial reads or dependent work. Slots are shared with other server clients and are not guaranteed to be idle."
+                "\n\nSubagent capacity: {source}. Buildog can run up to {slots} research subagents concurrently with the current settings. {main_agent} {delegate}; only their reports return. Give each a bounded question and required evidence, then use the reports to continue the task. Avoid delegation for trivial reads or dependent work. Slots are shared with other server clients and are not guaranteed to be idle."
             ));
         }
         Message::text(Role::System, text)

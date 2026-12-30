@@ -1,21 +1,21 @@
-<p align="center"><img src="../docs/assets/builder-mark.svg" width="72" alt="Builder logo"></p>
-<h1 align="center">Builder Remote</h1>
-<p align="center">Use Builder on your computer from any browser.</p>
+<p align="center"><img src="../docs/assets/buildog-mark.svg" width="72" alt="Buildog logo"></p>
+<h1 align="center">Buildog Remote</h1>
+<p align="center">Use Buildog on your computer from any browser.</p>
 
-![Builder in a browser](../docs/design/refinement/browser.png)
+![Buildog in a browser](../docs/design/refinement/browser.png)
 
 ## On the same computer
 
 ```sh
 cd /path/to/project
-builder remote
+buildog remote
 ```
 
 Open `http://127.0.0.1:7432` and paste the token from the file it names.
 
 ## From anywhere
 
-Builder Gateway runs next to your HTTPS proxy or tunnel. Your computer connects out to
+Buildog Gateway runs next to your HTTPS proxy or tunnel. Your computer connects out to
 it, so your files, model keys and sessions stay where they are.
 
 You need Docker Compose where the gateway runs, and a proxy that signs users in, such as
@@ -58,7 +58,7 @@ Open your gateway's address, sign in and click **Generate connect command**. Run
 command in your project's directory:
 
 ```sh
-builder remote connect https://builder.example.com --code CODE
+buildog remote connect https://builder.example.com --code CODE
 ```
 
 The code works for 10 minutes. After that, leave out `--code`.

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Real Unix PTY regression: atomic large paste, exact payload, resize, cleanup.
 
-Run after cargo build: python3 tests/terminal/smoke.py [path/to/builder]
+Run after cargo build: python3 tests/terminal/smoke.py [path/to/buildog]
 No third-party Python packages, model server, or credentials needed.
 """
 import errno
@@ -134,7 +134,7 @@ class Terminal:
 
 
 def main():
-    binary = Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/builder").resolve()
+    binary = Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/buildog").resolve()
     clipboard = "--clipboard" in sys.argv[2:]
     if clipboard:
         assert sys.platform == "darwin", "Direct clipboard test requires macOS"
@@ -161,7 +161,7 @@ max_output_tokens = 1024
         terminal = Terminal(binary, home, root)
         threading.Thread(target=endpoint.serve_forever, daemon=True).start()
         try:
-            terminal.expect("Ask Builder")
+            terminal.expect("Ask Buildog")
             print(f"Process start → ready composer: {(time.monotonic() - started) * 1000:.1f} ms")
             if clipboard and not clipboard_text:
                 mark = len(terminal.output)
@@ -201,7 +201,7 @@ max_output_tokens = 1024
             terminal.expect("Thinking", mark)
             terminal.expect("receiving now", mark)
             after = terminal.expect("Terminal paste verified.", mark)
-            terminal.expect("Ask Builder", after)
+            terminal.expect("Ask Buildog", after)
             assert Endpoint.requests[0]["messages"][-1]["content"] == paste + " explain", "Paste bytes or whitespace changed"
 
             mark = len(terminal.output)
@@ -228,7 +228,7 @@ max_output_tokens = 1024
             terminal.send("\x15")
             terminal.send("/sta\t\r")
             after = terminal.expect("output tokens", mark)
-            terminal.expect("Ask Builder", after)
+            terminal.expect("Ask Buildog", after)
             # Per-command help: `<command> help|--help|-h` and `/help <name>` render
             # every documented option, flag, and dynamic catalog from the command table.
             mark = len(terminal.output)
@@ -236,29 +236,29 @@ max_output_tokens = 1024
             terminal.expect("Show saved messages", mark)
             terminal.expect("archived", mark)
             assert len(Endpoint.requests) == 1, "A help request ran the command"
-            terminal.expect("Ask Builder", mark)
+            terminal.expect("Ask Buildog", mark)
             mark = len(terminal.output)
             terminal.send("/plan --help\r")
             terminal.expect("--max-cycles N", mark)
-            terminal.expect("Ask Builder", mark)
+            terminal.expect("Ask Buildog", mark)
             mark = len(terminal.output)
             terminal.send("/set -h\r")
             terminal.expect("Supported keys", mark)
             # Scroll down through the long /set help card in the full-screen viewport.
             terminal.send("\x1b[6~\x1b[6~")
             terminal.expect("completion.temperature", mark)
-            terminal.expect("Ask Builder", mark)
+            terminal.expect("Ask Buildog", mark)
             mark = len(terminal.output)
             terminal.send("/help /routing\r")
             terminal.expect("planner <target|unset>", mark)
-            terminal.expect("Ask Builder", mark)
+            terminal.expect("Ask Buildog", mark)
             # /clear wipes the visible screen, not just the stored context.
             mark = len(terminal.output)
             terminal.send("/clear\r")
             after = terminal.expect("Cleared (", mark)
             assert b"\x1b[2J" in terminal.output[mark:], \
                 "/clear did not clear the visible screen"
-            terminal.expect("Ask Builder", after)
+            terminal.expect("Ask Buildog", after)
             mark = len(terminal.output)
             terminal.send("\x04")
             terminal.expect("Saved. Continue with", mark)

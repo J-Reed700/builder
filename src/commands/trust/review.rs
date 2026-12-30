@@ -103,12 +103,12 @@ impl Review {
         if self.rows() > MAX_ROWS {
             bail!(
                 "This workspace's configuration has {} entries, too many to review here. \
-                 Read {files} yourself; then `builder trust --yes` trusts them as they are.",
+                 Read {files} yourself; then `buildog trust --yes` trusts them as they are.",
                 self.rows()
             );
         }
         let mut out = format!(
-            "\nThis workspace has Builder configuration you have not trusted:\n  {}\n",
+            "\nThis workspace has Buildog configuration you have not trusted:\n  {}\n",
             self.root
         );
         if let Some(note) = &self.note {
@@ -160,7 +160,7 @@ impl Review {
         if lines > MAX_LINES {
             bail!(
                 "This workspace's configuration is too long to review here ({lines} lines). \
-                 Read {files} yourself; then `builder trust --yes` trusts them as they are."
+                 Read {files} yourself; then `buildog trust --yes` trusts them as they are."
             );
         }
         if !self.skill_dirs.is_empty() {

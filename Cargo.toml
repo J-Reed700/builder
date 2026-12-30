@@ -1,14 +1,19 @@
 [package]
 name = "builder"
+default-run = "buildog"
 version.workspace = true
 edition.workspace = true
-description = "A terminal coding agent for OpenAI-compatible model servers."
+description = "Buildog — a terminal coding agent for local models and hosted APIs."
 license.workspace = true
-repository = "https://github.com/J-Reed700/builder"
+repository = "https://github.com/J-Reed700/buildog"
 readme = "README.md"
 rust-version.workspace = true
 keywords = ["agent", "cli", "coding", "llm"]
 categories = ["command-line-utilities", "development-tools"]
+
+[[bin]]
+name = "buildog"
+path = "src/main.rs"
 
 [workspace]
 members = ["crates/*"]

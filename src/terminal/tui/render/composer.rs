@@ -329,7 +329,7 @@ pub fn render_dock(
                 s(muted_fg, card_bg, false),
             ));
         } else if f.is_empty && row_idx == 0 {
-            spans.push(Span::styled("Ask Builder…", s(muted_fg, card_bg, false)));
+            spans.push(Span::styled("Ask Buildog…", s(muted_fg, card_bg, false)));
         } else if let Some(segments) = f.editor_lines.get(line_idx) {
             for seg in segments {
                 let st = match seg.kind {
@@ -494,7 +494,7 @@ pub fn render_compact(
     )];
     if f.is_empty {
         spans.push(Span::styled(
-            fit_cells("Ask Builder…", usize::from(area.width).saturating_sub(2)),
+            fit_cells("Ask Buildog…", usize::from(area.width).saturating_sub(2)),
             if styled {
                 RStyle::default().fg(muted).bg(bg)
             } else {

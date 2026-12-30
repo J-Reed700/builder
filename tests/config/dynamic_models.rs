@@ -374,7 +374,7 @@ fn write_config(
 }
 
 async fn run_cli(home: &Path, workspace: &Path, args: &[&str]) -> Output {
-    tokio::process::Command::new(env!("CARGO_BIN_EXE_builder"))
+    tokio::process::Command::new(env!("CARGO_BIN_EXE_buildog"))
         .env_remove("BUILDER_HOME")
         .arg("--home")
         .arg(home)
@@ -404,7 +404,7 @@ impl PtySession {
             .arg("-u")
             .arg("-c")
             .arg(PTY_BRIDGE_PY)
-            .arg(env!("CARGO_BIN_EXE_builder"))
+            .arg(env!("CARGO_BIN_EXE_buildog"))
             .arg("--home")
             .arg(home)
             .arg("-C")
@@ -429,7 +429,7 @@ impl PtySession {
     }
 
     async fn wait_for_next_prompt(&mut self) {
-        let marker = "builder › ";
+        let marker = "buildog › ";
         let target_count = self.prompt_count + 1;
         let mut buf = [0u8; 4096];
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);

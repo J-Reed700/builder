@@ -326,7 +326,7 @@ fn convert_opencode(mut config: OpenCode) -> Result<Imported> {
             }
             if model.limit.input.is_some() {
                 notes.push(
-                    "OpenCode limit.input is not imported; Builder budgets against limit.context"
+                    "OpenCode limit.input is not imported; Buildog budgets against limit.context"
                         .into(),
                 );
             }

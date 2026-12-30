@@ -1454,7 +1454,7 @@ async fn a_reviewer_sees_whole_outputs_and_both_ends_of_ones_that_do_not_fit() {
             output.contains("FIRST") && output.contains("LAST"),
             "{output}"
         );
-        assert!(output.contains("[middle left out by Builder]"), "{output}");
+        assert!(output.contains("[middle left out by Buildog]"), "{output}");
     }
 }
 

@@ -35,7 +35,7 @@ async fn run() -> Result<()> {
     }
     let listener = tokio::net::TcpListener::bind(listen).await?;
     eprintln!(
-        "Builder Gateway listening on http://{}",
+        "Buildog Gateway listening on http://{}",
         listener.local_addr()?
     );
     axum::serve(

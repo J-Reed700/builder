@@ -10,7 +10,7 @@ from smoke import Terminal, Endpoint
 
 
 def main():
-    binary = Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/builder").resolve()
+    binary = Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/buildog").resolve()
     endpoint = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Endpoint)
     with tempfile.TemporaryDirectory(prefix="builder-settings-") as directory:
         root = Path(directory)
@@ -28,7 +28,7 @@ max_output_tokens = 1024
         terminal = Terminal(binary, home, root)
         threading.Thread(target=endpoint.serve_forever, daemon=True).start()
         try:
-            terminal.expect("Ask Builder")
+            terminal.expect("Ask Buildog")
             # Browse the existing slash menu, without typing a settings command.
             mark = len(terminal.output)
             terminal.send("/")
@@ -45,7 +45,7 @@ max_output_tokens = 1024
             terminal.expect_row("Research pipeline", "Off", mark)
             terminal.send(b"\x1b")
             terminal.expect("Settings unchanged", mark)
-            terminal.expect("Ask Builder", terminal.output.find(b"Settings unchanged", mark) + len(b"Settings unchanged"))
+            terminal.expect("Ask Buildog", terminal.output.find(b"Settings unchanged", mark) + len(b"Settings unchanged"))
             assert path.read_bytes() == original, "Cancel wrote configuration"
             assert not Endpoint.requests, "Opening menu contacted model"
             # Reopen, toggle and save using the menu's End shortcut.
@@ -54,12 +54,12 @@ max_output_tokens = 1024
             terminal.expect_row("Research pipeline", "On", mark)
             terminal.send(b" \x1b[F\r")
             terminal.expect("Pipeline settings saved for local and applied to this session", mark)
-            terminal.expect("Ask Builder", terminal.output.find(b"applied to this session", mark) + len(b"applied to this session"))
+            terminal.expect("Ask Buildog", terminal.output.find(b"applied to this session", mark) + len(b"applied to this session"))
             assert not tomllib.loads(path.read_text())["profiles"]["local"]["pipeline"]["enabled"]
             terminal.send("hello after settings\r")
             terminal.expect("Terminal paste verified", mark)
             ready_start = terminal.output.find(b"Terminal paste verified", mark) + len(b"Terminal paste verified")
-            terminal.expect("Ask Builder", ready_start)
+            terminal.expect("Ask Buildog", ready_start)
             assert len(Endpoint.requests) == 1
             assert all(t["function"]["name"] != "research" for t in Endpoint.requests[0]["tools"]), "Live session kept old settings"
             # Numeric edit validation; unsaved invalid input never reaches disk.
@@ -78,7 +78,7 @@ max_output_tokens = 1024
             terminal.expect("Pipeline settings saved", mark)
             assert tomllib.loads(path.read_text())["profiles"]["local"]["pipeline"]["failure_check_calls"] == 5
             assert len(Endpoint.requests) == 1
-            terminal.expect("Ask Builder", terminal.output.find(b"applied to this session", mark) + len(b"applied to this session"))
+            terminal.expect("Ask Buildog", terminal.output.find(b"applied to this session", mark) + len(b"applied to this session"))
             mark = len(terminal.output)
             terminal.send("/settings\r")
             terminal.expect_row("Research pipeline", "Off", mark)
@@ -92,7 +92,7 @@ max_output_tokens = 1024
             assert not tomllib.loads(path.read_text())["profiles"]["local"]["pipeline"]["enabled"]
             terminal.send(b"\x1b")
             terminal.expect("Settings unchanged", mark)
-            terminal.expect("Ask Builder", terminal.output.find(b"Settings unchanged", mark) + len(b"Settings unchanged"))
+            terminal.expect("Ask Buildog", terminal.output.find(b"Settings unchanged", mark) + len(b"Settings unchanged"))
             terminal.send("/exit\r")
             terminal.expect("Saved. Continue with", mark)
             assert b"\x1b[?1049l" in terminal.output, "Alternate-screen cleanup missing"
@@ -102,7 +102,7 @@ max_output_tokens = 1024
             endpoint.shutdown()
         plain = Terminal(binary, home, root, args=("--plain",))
         try:
-            plain.expect("builder ›")
+            plain.expect("buildog ›")
             mark = len(plain.output)
             plain.send("/settings\r")
             plain.expect("Choose an item:", mark)

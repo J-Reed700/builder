@@ -131,7 +131,7 @@ pub(crate) async fn execute(
         | MemoryCommand::Task { .. }
         | MemoryCommand::Refresh { .. }
         | MemoryCommand::Index => {
-            anyhow::bail!("This memory command runs from the command line: builder memory ...")
+            anyhow::bail!("This memory command runs from the command line: buildog memory ...")
         }
     };
     Ok(Some(output))

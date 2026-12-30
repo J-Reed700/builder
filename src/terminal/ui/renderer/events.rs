@@ -677,7 +677,7 @@ impl Renderer {
                     .clamp(12, 64);
                 eprintln!(
                     "\n  {} {}",
-                    theme::accent("◆ Builder"),
+                    theme::accent("◆ Buildog"),
                     theme::border(&"─".repeat(rule_len))
                 );
                 self.heading_printed = true;

@@ -330,7 +330,7 @@ async fn drive_headless_turn(
             signal = &mut interrupt => {
                 cancelled = true;
                 Err(match signal {
-                    Ok(()) => anyhow::anyhow!("Interrupted; continue with: builder resume"),
+                    Ok(()) => anyhow::anyhow!("Interrupted; continue with: buildog resume"),
                     Err(error) => error.into(),
                 })
             }

@@ -1113,7 +1113,7 @@ async fn silent_connections_give_way_to_newer_ones_and_are_bounded() {
         .await
         .unwrap();
     let answer = newest.next().await.unwrap().unwrap().into_text().unwrap();
-    assert!(answer.contains("Expected a Builder host hello"), "{answer}");
+    assert!(answer.contains("Expected a Buildog host hello"), "{answer}");
     let closed = tokio::time::timeout(Duration::from_secs(5), held[0].next())
         .await
         .expect("the oldest silent connection was kept");

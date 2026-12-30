@@ -239,7 +239,7 @@ pub fn review_definition() -> Value {
     let ids = json!({"type":"array","items":{"type":"string"}});
     schema(
         REVIEW_TOOL,
-        "End the code review with its report. Settle every checklist item by id: checked (evidence_call_ids of the calls that checked it), not_applicable or not_checked (note says why). State each finding with the evidence_call_ids of the calls whose output shows it: Builder rejects ids this review did not make, then checks each finding against only the output it cites and sends back what that output does not show. Call it again with the whole corrected report when it is sent back. Once accepted, give the user the report it returns.",
+        "End the code review with its report. Settle every checklist item by id: checked (evidence_call_ids of the calls that checked it), not_applicable or not_checked (note says why). State each finding with the evidence_call_ids of the calls whose output shows it: Buildog rejects ids this review did not make, then checks each finding against only the output it cites and sends back what that output does not show. Call it again with the whole corrected report when it is sent back. Once accepted, give the user the report it returns.",
         json!({
             "summary":{"type":"string","minLength":1,"description":"The verdict in a sentence or two"},
             "items":{"type":"array","items":{"type":"object","properties":{

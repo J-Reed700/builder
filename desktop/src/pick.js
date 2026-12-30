@@ -1,5 +1,5 @@
 // Runs in every page the preview shows. After `__builderPick(true)`, the
-// element under the pointer is outlined, and a click reports it to Builder
+// element under the pointer is outlined, and a click reports it to Buildog
 // instead of reaching the page.
 (() => {
   if (window.top !== window || !window.__TAURI_INTERNALS__) return;

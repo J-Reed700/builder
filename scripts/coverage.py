@@ -42,8 +42,8 @@ def main():
             if len(values) != 1:
                 raise ValueError(f"Invalid coverage environment value for {key}")
             env[key] = values[0]
-        run("cargo", "build", "--locked", "--bin", "builder", env=env)
-        binary = str(target / "debug" / ("builder.exe" if os.name == "nt" else "builder"))
+        run("cargo", "build", "--locked", "--bin", "buildog", env=env)
+        binary = str(target / "debug" / ("buildog.exe" if os.name == "nt" else "buildog"))
         if os.name != "nt":
             from test import TERMINAL_SUITES
             for suite in TERMINAL_SUITES:

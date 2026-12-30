@@ -1,9 +1,9 @@
-# systemd user unit for the Builder remote-control host process.
+# systemd user unit for the Buildog remote-control host process.
 # Installed by remote/install-host-service.sh, which replaces @BUILDER_BIN@ with
-# the absolute path of the builder binary and creates ~/.config/builder/remote.env.
+# the absolute path of the buildog binary and creates ~/.config/builder/remote.env.
 [Unit]
-Description=Builder remote control host (workspace + model endpoint + SQLite)
-Documentation=https://github.com/J-Reed700/builder/blob/main/docs/REMOTE_CONTROL.md
+Description=Buildog remote control host (workspace + model endpoint + SQLite)
+Documentation=https://github.com/J-Reed700/buildog/blob/main/docs/REMOTE_CONTROL.md
 After=network-online.target
 Wants=network-online.target
 # Never stop restarting: the connector retries outages itself, so a restart
@@ -23,7 +23,7 @@ WatchdogSec=60
 # optional BUILDER_REMOTE_ARGS / BUILDER_HOME / BUILDER_BASIC_AUTH.
 EnvironmentFile=@ENV_FILE@
 ExecStart=@BUILDER_BIN@ -C ${BUILDER_REMOTE_WORKSPACE} remote connect ${BUILDER_REMOTE_GATEWAY} $BUILDER_REMOTE_ARGS
-# Builder shuts down cleanly on SIGINT (same as Ctrl+C in a terminal).
+# Buildog shuts down cleanly on SIGINT (same as Ctrl+C in a terminal).
 KillSignal=SIGINT
 TimeoutStopSec=20
 Restart=always

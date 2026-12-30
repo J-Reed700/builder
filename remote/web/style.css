@@ -1,4 +1,4 @@
-/* Builder Remote — Obsidian Dark & Daylight Light Design System */
+/* Buildog Remote — Obsidian Dark & Daylight Light Design System */
 :root {
   color-scheme: dark;
   font-family: Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
@@ -162,11 +162,12 @@ h2 { font-size: 18px; }
 svg.icon { width: 16px; height: 16px; flex-shrink: 0; vertical-align: middle; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
 
 .brand { display: flex; align-items: center; gap: 9px; font-size: 19px; font-weight: 700; letter-spacing: -0.04em; color: var(--ink); }
-.brand .brand-icon { width: 22px; height: 22px; color: var(--accent); }
+.marks { position: absolute; }
+.brand .brand-icon { width: 24px; height: 24px; flex-shrink: 0; }
 .brand .brand-tag {
-  font-size: 9px; font-weight: 700; letter-spacing: 0.1em;
+  font-size: 9px; font-weight: 700; letter-spacing: 0.05em;
   border: 1px solid var(--cyan-line); color: var(--cyan); background: var(--cyan-soft);
-  padding: 2px 7px; border-radius: 999px; margin-left: auto;
+  padding: 2px 7px; border-radius: 999px; margin-left: auto; white-space: nowrap;
 }
 .section-label, .eyebrow { font-size: 10px; font-weight: 600; letter-spacing: 0.14em; color: var(--faint); text-transform: uppercase; }
 

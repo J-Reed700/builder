@@ -243,7 +243,7 @@ def choose_hunks(binary, home, root):
     path.write_text("\n".join(LINES) + "\n")
     terminal = Terminal(binary, home, root)
     try:
-        terminal.expect("Ask Builder")
+        terminal.expect("Ask Buildog")
         for keys, answer in ((b"\r", "Denied"), (b"\x1b[B y\r", "Allowed")):
             mark = len(terminal.output)
             terminal.send("edit two places\r")
@@ -252,7 +252,7 @@ def choose_hunks(binary, home, root):
             terminal.send(keys)
             after = terminal.expect(answer, mark)
             terminal.expect("Edit answered.", after)
-            terminal.expect("Ask Builder", after)
+            terminal.expect("Ask Buildog", after)
             text = path.read_text()
             allowed = answer == "Allowed"
             assert ("LINE TWO" in text) == allowed, text
@@ -262,7 +262,7 @@ def choose_hunks(binary, home, root):
 
 
 def main():
-    binary = Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/builder").resolve()
+    binary = Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/buildog").resolve()
     endpoint = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Endpoint)
     with tempfile.TemporaryDirectory(prefix="builder-nextgen-") as directory:
         root = Path(directory)
@@ -283,7 +283,7 @@ subagent_parallel = 1
         terminal = Terminal(binary, home, root, args=("--approval", "trust"))
         threading.Thread(target=endpoint.serve_forever, daemon=True).start()
         try:
-            terminal.expect("Ask Builder")
+            terminal.expect("Ask Buildog")
             terminal.expect("● local ·")
             terminal.expect("^K Palette")
 
@@ -315,7 +315,7 @@ subagent_parallel = 1
             terminal.expect("Reply #1 ok.", mark)
             terminal.expect("Running queued:", mark)
             after = terminal.expect("Reply #3 ok.", mark)
-            terminal.expect("Ask Builder", after)
+            terminal.expect("Ask Buildog", after)
 
             assert len(Endpoint.requests) == 3, f"expected 3 model calls, got {len(Endpoint.requests)}"
             conv0 = [
@@ -366,14 +366,14 @@ subagent_parallel = 1
                 mark = len(terminal.output)
                 terminal.send(command + "\r")
                 after = terminal.expect(answer, mark)
-                terminal.expect("Ask Builder", after)
+                terminal.expect("Ask Buildog", after)
 
             # 5. The subagent panel: working, waiting for a slot, folded with Ctrl+T
             mark = len(terminal.output)
             terminal.send("delegate parallel work\r")
             terminal.expect("Subagents ·", mark, timeout=12)
             after = terminal.expect("Delegation summary ok.", mark, timeout=12)
-            terminal.expect("Ask Builder", after)
+            terminal.expect("Ask Buildog", after)
             terminal.expect("Subagents ·", after)
             terminal.expect("1/1 slots busy", after)
             terminal.expect("waiting for slot", after)
@@ -407,14 +407,14 @@ subagent_parallel = 1
             clear_mark = len(terminal.output)
             terminal.send("/clear\r")
             after_clear = terminal.expect("Cleared (", clear_mark)
-            terminal.expect("Ask Builder", after_clear)
+            terminal.expect("Ask Buildog", after_clear)
 
             fg_mark = len(terminal.output)
             terminal.send("delegate foreground work\r")
             terminal.expect("waiting for slot", fg_mark, timeout=12)
             Endpoint.wait_seen.set()
             fg_done = terminal.expect("Foreground delegation ok.", fg_mark, timeout=15)
-            terminal.expect("Ask Builder", fg_done)
+            terminal.expect("Ask Buildog", fg_done)
             terminal.expect("fg-slow", fg_done)
             terminal.expect("fg-fast", fg_done)
 

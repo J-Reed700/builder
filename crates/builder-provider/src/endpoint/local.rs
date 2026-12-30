@@ -94,7 +94,7 @@ impl Endpoint {
     pub(super) async fn attach_local(&self) -> Result<()> {
         self.bind_local(async |manager, spec| {
             manager.attach(&spec).await.context(
-                "This profile's local llama-server is not running. It starts with the next session, or with `builder local start`",
+                "This profile's local llama-server is not running. It starts with the next session, or with `buildog local start`",
             )
         })
         .await

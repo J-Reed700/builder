@@ -2,7 +2,7 @@
   "name": "builder-tests",
   "private": true,
   "type": "module",
-  "description": "Browser unit and end-to-end tests for Builder Remote",
+  "description": "Browser unit and end-to-end tests for Buildog Remote",
   "engines": {
     "node": ">=22"
   },

@@ -76,7 +76,7 @@ test('an untitled chat renames from an empty field and exports under a generic t
   app = await boot({ chats: [chat('one', '')] }); await app.login(); await app.open();
   await app.click('rename'); expect(app.get('chat-name').value).toBe(''); await app.click('dialog-cancel');
   await app.click('export');
-  expect(JSON.parse(app.get('export-text').value).title).toBe('Builder chat');
+  expect(JSON.parse(app.get('export-text').value).title).toBe('Buildog chat');
 });
 
 test('a stale history mutation surfaces the conflict without replaying it', async () => {

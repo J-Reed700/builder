@@ -8,7 +8,7 @@ use tauri::{
 };
 use url::Url;
 
-const DOCUMENTATION: &str = "https://github.com/J-Reed700/builder#readme";
+const DOCUMENTATION: &str = "https://github.com/J-Reed700/buildog#readme";
 const RECENT: &str = "recent:";
 
 pub fn build(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
@@ -53,13 +53,13 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         .maximize()
         .build()?;
     let help = SubmenuBuilder::new(app, "Help")
-        .text("documentation", "Builder Documentation")
+        .text("documentation", "Buildog Documentation")
         .build()?;
 
     let menu = MenuBuilder::new(app);
     #[cfg(target_os = "macos")]
     let menu = menu.item(
-        &SubmenuBuilder::new(app, "Builder")
+        &SubmenuBuilder::new(app, "Buildog")
             .about(None)
             .separator()
             .services()
@@ -69,7 +69,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
             .show_all()
             .separator()
             // Not the system's own item, which quits without asking.
-            .item(&item("quit", "Quit Builder", "Cmd+Q")?)
+            .item(&item("quit", "Quit Buildog", "Cmd+Q")?)
             .build()?,
     );
     let menu = menu.item(&file.build()?);

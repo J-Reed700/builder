@@ -40,7 +40,7 @@ impl Env {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_builder"))
+        Command::new(env!("CARGO_BIN_EXE_buildog"))
             .env_remove("BUILDER_HOME")
             .arg("--home")
             .arg(self.home.path())
@@ -132,7 +132,7 @@ fn an_untrusted_workspace_has_no_project_layer_and_says_what_it_ignored() {
     ] {
         assert!(err.contains(file), "{file} missing from: {err}");
     }
-    assert!(err.contains("builder trust"), "{err}");
+    assert!(err.contains("buildog trust"), "{err}");
 }
 
 #[test]
@@ -307,7 +307,7 @@ fn a_fresh_config_init_in_a_workspace_with_a_project_layer_saves_defaults_only()
         "[aliases]\nsecret = \"local/x\"",
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_builder"))
+    let output = Command::new(env!("CARGO_BIN_EXE_buildog"))
         .env_remove("BUILDER_HOME")
         .arg("--home")
         .arg(home.path())
@@ -484,7 +484,7 @@ fn builder_trust_pins_the_files_and_an_edit_untrusts_them_until_granted_again() 
     );
     assert!(out.contains("Project settings: none in effect"), "{out}");
     assert!(err.contains("changed since you trusted it"), "{err}");
-    assert!(err.contains("builder trust"), "{err}");
+    assert!(err.contains("buildog trust"), "{err}");
 
     env.ok(&["trust", "--yes"]);
     let shown = env.ok(&["config", "show", "--effective"]);
@@ -522,7 +522,7 @@ fn only_an_interactive_start_may_ask_and_without_a_terminal_it_does_not() {
     // A command that never prompts reports the notice instead.
     let output = env.run(&["config", "show", "--effective"]);
     let err = String::from_utf8_lossy(&output.stderr);
-    assert!(err.contains("builder trust"), "{err}");
+    assert!(err.contains("buildog trust"), "{err}");
     assert!(!err.contains("[t]rust"), "{err}");
     assert!(!env.config_text().contains("trusted_workspaces"));
 }

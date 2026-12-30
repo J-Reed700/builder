@@ -420,7 +420,7 @@ fn initialize_result() -> Value {
             }
         },
         "agentInfo": {
-            "name": "builder",
+            "name": "buildog",
             "version": env!("CARGO_PKG_VERSION")
         }
     })
@@ -1125,7 +1125,7 @@ mod tests {
             let init_resp = read_json_msg(&mut client_read).await;
             assert_eq!(init_resp["id"], 1);
             assert_eq!(init_resp["result"]["protocolVersion"], 1);
-            assert_eq!(init_resp["result"]["agentInfo"]["name"], "builder");
+            assert_eq!(init_resp["result"]["agentInfo"]["name"], "buildog");
             assert_eq!(
                 init_resp["result"]["agentCapabilities"]["loadSession"],
                 true

@@ -74,7 +74,7 @@ pub(crate) async fn acquire_lock(runtime_dir: &Path, timeout: Duration) -> Resul
             Err(error) if lock_contended(&error) => {
                 ensure!(
                     Instant::now() < deadline,
-                    "Timed out waiting for another Builder process to finish starting or stopping the local server"
+                    "Timed out waiting for another Buildog process to finish starting or stopping the local server"
                 );
                 tokio::time::sleep(Duration::from_millis(40)).await;
             }

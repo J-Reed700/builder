@@ -10,7 +10,7 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
     let mut version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     ensure!(
         version <= CURRENT,
-        "Session database was created by a newer Builder version; upgrade Builder"
+        "Session database was created by a newer Buildog version; upgrade Buildog"
     );
     if version < 22 {
         // WAL mode is persistent. Only migrations may change it or acquire
@@ -21,7 +21,7 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
         version = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         ensure!(
             version <= CURRENT,
-            "Session database was created by a newer Builder version; upgrade Builder"
+            "Session database was created by a newer Buildog version; upgrade Buildog"
         );
         // `secure_delete` only clears pages freed from now on. An existing
         // journal is rebuilt once, before the version moves, so pages freed by
@@ -42,7 +42,7 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
         version = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         ensure!(
             version <= CURRENT,
-            "Session database was created by a newer Builder version; upgrade Builder"
+            "Session database was created by a newer Buildog version; upgrade Buildog"
         );
         tx.execute_batch("CREATE TABLE IF NOT EXISTS sessions (
                 id TEXT PRIMARY KEY, title TEXT NOT NULL, profile TEXT NOT NULL,
@@ -204,7 +204,7 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
         version = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         ensure!(
             version <= CURRENT,
-            "Session database was created by a newer Builder version; upgrade Builder"
+            "Session database was created by a newer Buildog version; upgrade Buildog"
         );
         if version < 23 {
             images::add_last_used(&tx)?;
@@ -218,7 +218,7 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
         version = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         ensure!(
             version <= CURRENT,
-            "Session database was created by a newer Builder version; upgrade Builder"
+            "Session database was created by a newer Buildog version; upgrade Buildog"
         );
         if version < 24 {
             sessions::add_subagent_metadata(&tx)?;
@@ -232,7 +232,7 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
         version = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         ensure!(
             version <= CURRENT,
-            "Session database was created by a newer Builder version; upgrade Builder"
+            "Session database was created by a newer Buildog version; upgrade Buildog"
         );
         if version < 25 {
             sessions::add_subagent_reports(&tx)?;
@@ -247,7 +247,7 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
         version = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         ensure!(
             version <= CURRENT,
-            "Session database was created by a newer Builder version; upgrade Builder"
+            "Session database was created by a newer Buildog version; upgrade Buildog"
         );
         if version < 26 {
             tx.execute_batch(

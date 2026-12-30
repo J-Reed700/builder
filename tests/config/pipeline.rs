@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use std::{path::Path, process::Command, sync::Mutex};
 
 fn cli(home: &Path, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_builder"))
+    Command::new(env!("CARGO_BIN_EXE_buildog"))
         .arg("--home")
         .arg(home)
         .args(args)
@@ -626,7 +626,7 @@ async fn cli_run_override_changes_the_actual_model_request_without_saving() {
     profile.pipeline.enabled = false;
     config.save(home.path()).unwrap();
     let original = std::fs::read(home.path().join("config.toml")).unwrap();
-    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_builder"))
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_buildog"))
         .arg("--home")
         .arg(home.path())
         .arg("-C")

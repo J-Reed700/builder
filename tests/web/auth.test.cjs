@@ -115,7 +115,7 @@ test('connected gateway goes straight to the workspace', async () => {
 
 test('pairing commands can be generated and copied, with clipboard fallback', async () => {
   app = await boot({ gateway: { mode: 'gateway', connected: false } });
-  app.override(c => c.path.endsWith('/invitations'), () => response({ command: 'builder remote connect https://example.test --code fixture' }));
+  app.override(c => c.path.endsWith('/invitations'), () => response({ command: 'buildog remote connect https://example.test --code fixture' }));
   await app.click('create-invitation');
   expect(app.get('invitation').hidden).toBe(false);
   expect(app.get('create-invitation').disabled).toBe(false);

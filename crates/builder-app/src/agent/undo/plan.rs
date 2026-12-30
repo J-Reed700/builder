@@ -65,10 +65,10 @@ impl PlannedRestore {
             let turn = entry.latest_turn_id;
             let change = match entry.after {
                 AfterState::Absent => {
-                    format!("recreated outside Builder after turn {turn} deleted it")
+                    format!("recreated outside Buildog after turn {turn} deleted it")
                 }
                 AfterState::Hash(_) => {
-                    format!("modified externally outside Builder since turn {turn}")
+                    format!("modified externally outside Buildog since turn {turn}")
                 }
             };
             Some(format!(

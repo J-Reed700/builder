@@ -72,7 +72,7 @@ impl SessionLocks for Store {
         uuid::Uuid::parse_str(id).context("Invalid session ID")?;
         let file = private_lock_options().open(self.home.join(format!("{id}.lock")))?;
         file.try_lock_exclusive()
-            .context("This session is already open in another Builder process")?;
+            .context("This session is already open in another Buildog process")?;
         Ok(SessionGuard { file })
     }
 }

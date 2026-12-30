@@ -50,7 +50,7 @@ function startGatewayPoll() {
 function showGatewaySetup(status) {
   app.gatewayMode = true; app.token = 'gateway'; $('login').hidden = true; $('app').hidden = true; $('gateway-setup').hidden = false;
   const name = status?.device?.name;
-  $('gateway-state').textContent = status?.paired ? `${name || 'Your computer'} is offline. Start Builder there, or generate a fresh pairing command.` : 'Builder is waiting for a computer.';
+  $('gateway-state').textContent = status?.paired ? `${name || 'Your computer'} is offline. Start Buildog there, or generate a fresh pairing command.` : 'Buildog is waiting for a computer.';
   startGatewayPoll();
 }
 

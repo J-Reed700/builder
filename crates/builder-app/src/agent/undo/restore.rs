@@ -96,7 +96,7 @@ impl UndoManager<'_> {
                     .create_file_backup(&planned.entry.path)
                     .with_context(|| {
                         format!(
-                            "'{}' was edited outside Builder and its current content could not be saved before undo",
+                            "'{}' was edited outside Buildog and its current content could not be saved before undo",
                             planned.entry.path
                         )
                     })?;

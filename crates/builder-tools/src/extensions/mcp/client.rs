@@ -131,7 +131,7 @@ impl McpClient {
                     }
                 },
                 "clientInfo": {
-                    "name": "builder",
+                    "name": "buildog",
                     "version": env!("CARGO_PKG_VERSION"),
                 }
             })

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Pair Builder with a gateway and install its outbound connector as a systemd
+# Pair Buildog with a gateway and install its outbound connector as a systemd
 # user service. No sudo or Docker networking configuration is required.
 #
 #   remote/install-host-service.sh --gateway https://builder.example.com \
@@ -21,8 +21,8 @@ while [ $# -gt 0 ]; do
     esac
 done
 command -v systemctl >/dev/null 2>&1 || { echo 'systemd user services are required (Linux).' >&2; exit 1; }
-builder_bin=$(command -v builder 2>/dev/null || true)
-[ -n "$builder_bin" ] || { echo 'builder is not on PATH; run ./install.sh first.' >&2; exit 1; }
+builder_bin=$(command -v buildog 2>/dev/null || true)
+[ -n "$builder_bin" ] || { echo 'buildog is not on PATH; run ./install.sh first.' >&2; exit 1; }
 [ -n "$gateway" ] || { echo '--gateway is required.' >&2; exit 2; }
 [ -n "$workspace" ] || { echo '--workspace is required.' >&2; exit 2; }
 case "$gateway" in
@@ -80,4 +80,4 @@ if [ "$(loginctl show-user "$USER" -p Linger --value 2>/dev/null)" != yes ]; the
     printf 'The connector runs while you are logged in. To keep it active after logout:\n  loginctl enable-linger %s\n' "$USER"
 fi
 systemctl --user --no-pager --lines=0 status builder-remote || true
-printf 'Builder will reconnect to %s automatically.\n' "$gateway"
+printf 'Buildog will reconnect to %s automatically.\n' "$gateway"

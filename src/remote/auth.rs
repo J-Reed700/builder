@@ -133,7 +133,7 @@ pub(super) async fn authenticate(
     {
         return problem(
             StatusCode::FORBIDDEN,
-            "Browser origin differs from builder remote --origin",
+            "Browser origin differs from buildog remote --origin",
         );
     }
     let Ok(_permit) = shared.readers.clone().try_acquire_owned() else {

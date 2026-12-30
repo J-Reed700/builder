@@ -1,6 +1,6 @@
 # Memory
 
-Builder can keep short notes about a project between sessions, and your own
+Buildog can keep short notes about a project between sessions, and your own
 preferences across all projects. Notes are stored unencrypted in the local database.
 The ones that match your message are sent to your model.
 
@@ -9,9 +9,9 @@ The ones that match your message are sent to your model.
 Run `/memory` in a chat, or:
 
 ```sh
-builder memory enable --local       # search by meaning; downloads a 91 MB model once
-builder memory enable --lexical     # search by words only
-builder memory enable --embedding-profile NAME \
+buildog memory enable --local       # search by meaning; downloads a 91 MB model once
+buildog memory enable --lexical     # search by words only
+buildog memory enable --embedding-profile NAME \
   --query-prefix "query: " --document-prefix "passage: "   # use your own embedding server
 ```
 
@@ -19,7 +19,7 @@ The local model runs on your CPU and works offline.
 
 ## Commands
 
-Use these as `builder memory ...` or `/memory ...`. Add `--user` for your preferences
+Use these as `buildog memory ...` or `/memory ...`. Add `--user` for your preferences
 instead of project notes, and `--json` for JSON.
 
 | Command | Purpose |
@@ -39,7 +39,7 @@ pins, `a` adds a preference, `d` then `y` forgets, `c` cleans up and `Esc` exits
 
 ## How notes are made and used
 
-After an answer, while Builder is idle, it asks the model to note what it learned
+After an answer, while Buildog is idle, it asks the model to note what it learned
 from the files it read. Your next message stops this at once. It is skipped when the
 model server has only one slot, because it would slow down your next message. To
 avoid that, set `memory.extraction_profile` or the `small` role to another server.

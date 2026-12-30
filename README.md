@@ -1,15 +1,15 @@
-<p align="center"><img src="docs/assets/builder-mark.svg" width="84" alt="Builder logo"></p>
-<h1 align="center">Builder</h1>
+<p align="center"><img src="docs/assets/buildog-mark.svg" width="84" alt="Buildog logo"></p>
+<h1 align="center">Buildog</h1>
 <p align="center">A coding agent for the terminal. Works with local models and hosted APIs.</p>
 <p align="center">
-  <a href="https://github.com/J-Reed700/builder/actions/workflows/ci.yml"><img src="https://github.com/J-Reed700/builder/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/J-Reed700/buildog/actions/workflows/ci.yml"><img src="https://github.com/J-Reed700/buildog/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-8b78e6.svg" alt="MIT licensed"></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-1.95%2B-ea8d55.svg" alt="Rust 1.95+"></a>
 </p>
 
-![Builder in a browser](docs/design/screenshots/browser.png)
+![Buildog in a terminal](docs/design/screenshots/terminal.png)
 
-Builder reads and edits code, runs commands, and reviews changes. It works with
+Buildog reads and edits code, runs commands, and reviews changes. It works with
 llama.cpp, Ollama, LM Studio, vLLM and other OpenAI-compatible servers, and with
 OpenAI, Anthropic, Gemini, OpenRouter, DeepSeek and xAI. Sessions are saved on
 your machine, so you can stop, resume and undo.
@@ -18,17 +18,20 @@ your machine, so you can stop, resume and undo.
 
 ### Terminal
 
-Runs in your normal scrollback. Below the chat you see the running subagents and
-the tools the last turn used. Type while a turn runs to queue the next message,
-use `@` to attach a file, and choose which parts of an edit to accept.
+Fills the terminal window, with the chat on the left and the session, context use,
+tasks and changed files in a sidebar. Scroll with the mouse wheel or PgUp and PgDn.
+Type while a turn runs to queue the next message, use `@` to attach a file, and
+choose which parts of an edit to accept.
 
-![Builder in a terminal](docs/design/screenshots/terminal.png)
+`buildog --plain` prints to your normal scrollback instead.
 
 ### Browser
 
-`builder remote` serves the same chats to a browser. It shows each subagent and
+`buildog remote` serves the same chats to a browser. It shows each subagent and
 what it has changed in its worktree, side-by-side diffs you can comment on, and a
 slider to look back at earlier turns and fork from one.
+
+![Buildog in a browser](docs/design/screenshots/browser.png)
 
 ### Desktop app
 
@@ -36,7 +39,7 @@ The browser interface in a window for each project, next to a preview of the app
 you are building. Click an element in the preview to add it to your message, with
 its component and source file when the page's development build names them.
 
-![Builder's desktop app with a preview](docs/design/screenshots/desktop.png)
+![Buildog's desktop app with a preview](docs/design/screenshots/desktop.png)
 
 ## Install
 
@@ -44,13 +47,13 @@ You need Git and [Rust 1.95+](https://rustup.rs). On Linux, also install a C/C++
 toolchain and `pkg-config` (`build-essential pkg-config` on Debian and Ubuntu).
 
 ```sh
-git clone https://github.com/J-Reed700/builder.git
-cd builder
+git clone https://github.com/J-Reed700/buildog.git
+cd buildog
 ./install.sh
 ```
 
-This installs `builder` to `~/.local/bin`. Set `BUILDER_INSTALL_DIR` to change
-that. On Windows, run `cargo install --path . --locked` instead.
+This installs `buildog` to `~/.local/bin`. Set `BUILDOG_INSTALL_DIR` to change
+that. On Windows, run `cargo install --path . --bin buildog --locked` instead.
 
 To build the desktop app you also need Node.js 22+ and
 [Tauri's system packages](https://v2.tauri.app/start/prerequisites/):
@@ -61,24 +64,25 @@ npx @tauri-apps/cli@2 build
 ```
 
 The app and its installer are then in `desktop/target/release/bundle`. It uses the
-same configuration and chats as `builder`.
+same configuration and chats as `buildog`.
 
 ## Connect a model
 
-Use a preset (`builder config presets` lists them):
+Use a preset (`buildog config presets` lists them):
 
 ```sh
-builder config connect ollama --default
-builder config connect anthropic --default    # reads ANTHROPIC_API_KEY
+buildog config connect ollama --default
+buildog config connect anthropic --default    # reads ANTHROPIC_API_KEY
 ```
 
-Or let Builder run `llama-server` for a `.gguf` file:
+Or let Buildog run `llama-server` for a `.gguf` file:
 
 ```sh
-builder local setup /path/to/model.gguf --default
+buildog local setup /path/to/model.gguf --default
 ```
 
-Or edit `~/.config/builder/config.toml`:
+Or edit `~/.config/builder/config.toml` (Buildog was called Builder, and settings and
+chats stay where they were):
 
 ```toml
 default_profile = "local"
@@ -91,17 +95,17 @@ model = "qwen3:8b"
 Then check that it works:
 
 ```sh
-builder doctor
+buildog doctor
 ```
 
 ## Use
 
 ```sh
 cd /path/to/project
-builder                                  # chat
-builder run "Explain how routing works"  # one task, then exit
-builder resume                           # reopen a saved session
-builder remote                           # use it in a browser at 127.0.0.1:7432
+buildog                                  # chat
+buildog run "Explain how routing works"  # one task, then exit
+buildog resume                           # reopen a saved session
+buildog remote                           # use it in a browser at 127.0.0.1:7432
 ```
 
 In a chat, type `/` for commands and `@` to attach a file. `Esc` or `Ctrl+C`
@@ -115,16 +119,16 @@ pauses a run. Some commands to start with:
 | `/undo` | Undo the last turn and restore its files |
 | `/help` | List everything else |
 
-To reach Builder from another machine, see [Builder Remote](remote/README.md).
+To reach Buildog from another machine, see [Buildog Remote](remote/README.md).
 
 ## Safety
 
-- Builder asks before it edits a file or runs a command. `--approval read-only`
+- Buildog asks before it edits a file or runs a command. `--approval read-only`
   refuses both, and `--auto` allows both.
 - Commands run as your user. Turn on the [sandbox](docs/CLI_GUIDE.md#sandbox)
   (Linux and macOS) to limit what they can reach.
 - A repository's own hooks, MCP servers and settings are ignored until you run
-  `builder trust`.
+  `buildog trust`.
 - Sessions are stored unencrypted on your disk. The conversation, and the files
   the model reads, are sent to the model server you configured.
 

@@ -83,7 +83,7 @@ pub fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Desktop {
-    /// Find Builder's folders and tidy them, as the command line does.
+    /// Find Buildog's folders and tidy them, as the command line does.
     pub fn load() -> Result<Self> {
         let chosen = std::env::var_os("BUILDER_HOME").map(PathBuf::from);
         let home = builder_config::home(chosen.clone())?;
@@ -215,7 +215,7 @@ pub fn show_start(app: &AppHandle) {
 async fn start_window(app: &AppHandle) -> Option<Window> {
     if app.get_window(START).is_none() {
         let built = tauri::WebviewWindowBuilder::new(app, START, WebviewUrl::default())
-            .title("Builder")
+            .title("Buildog")
             .inner_size(560.0, 520.0)
             .resizable(false)
             .center()
@@ -462,7 +462,7 @@ fn confirm_stop(window: &Window, name: &str, stop: &str, then: impl FnOnce() + S
         .message(
             "The run stops. Everything finished so far is saved, and you can continue it later.",
         )
-        .title(format!("Builder is still working in {name}"))
+        .title(format!("Buildog is still working in {name}"))
         .kind(MessageDialogKind::Warning)
         .parent(window)
         .buttons(MessageDialogButtons::OkCancelCustom(

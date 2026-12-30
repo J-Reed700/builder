@@ -93,7 +93,7 @@ impl Setup {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_builder"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_buildog"));
         command
             .arg("--home")
             .arg(self.path("home"))
@@ -201,9 +201,9 @@ fn a_server_another_session_uses_is_kept_until_that_session_ends() {
     let pid = setup.pid().unwrap();
 
     let refused = setup.refused(&["--profile", "two", "local", "start"]);
-    assert!(refused.contains("in use by a Builder session"), "{refused}");
+    assert!(refused.contains("in use by a Buildog session"), "{refused}");
     let refused = setup.refused(&["--profile", "two", "run", "hi"]);
-    assert!(refused.contains("builder local stop"), "{refused}");
+    assert!(refused.contains("buildog local stop"), "{refused}");
     assert_eq!(setup.pid(), Some(pid));
     assert!(alive(pid));
 

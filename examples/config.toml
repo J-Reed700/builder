@@ -24,7 +24,7 @@ Authorization = { env = "BUILDER_BASIC_AUTH" }
 # An explicit Authorization header takes precedence over bearer/API-key auth.
 
 # Claude via the Anthropic Messages API. Uses ANTHROPIC_API_KEY unless the
-# profile sets api_key / api_key_env (`builder config token` stores an
+# profile sets api_key / api_key_env (`buildog config token` stores an
 # override). A Claude Pro/Max subscription token is refused: Anthropic permits
 # those only in Claude Code and Claude.ai.
 [profiles.claude]

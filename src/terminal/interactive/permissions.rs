@@ -467,7 +467,7 @@ fn settle_tui(answer: Answer, grant: Option<&ShellGrant>, refusal: &mut Refusal)
         Answer::DenyWithFeedback => {
             let line = read_modal_line(&mut ApprovalModalState {
                 title: "Refusal feedback".to_owned(),
-                subtitle: Some("Tell Builder what to do instead.".to_owned()),
+                subtitle: Some("Tell Buildog what to do instead.".to_owned()),
                 body_lines: Arc::default(),
                 scroll: 0,
                 choices: vec!["Enter submit · Esc skip · ^C pause".to_owned()],

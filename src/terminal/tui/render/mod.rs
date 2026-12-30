@@ -170,10 +170,10 @@ fn render_top_bar(
         st
     };
 
-    // Left cluster: ◆ BUILDER  ╱╱╱  ~/workspace  ⎇ branch  · session
+    // Left cluster: ◆ BUILDOG  ╱╱╱  ~/workspace  ⎇ branch  · session
     let mut left_spans: Vec<Span<'static>> = vec![
         Span::styled(" ◆ ", s(accent_fg, bar_bg, true)),
-        Span::styled("BUILDER", s(primary_fg, bar_bg, true)),
+        Span::styled("BUILDOG", s(primary_fg, bar_bg, true)),
     ];
     if area.width >= 68 {
         left_spans.push(Span::styled(" ", s(muted_fg, bar_bg, false)));

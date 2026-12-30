@@ -280,7 +280,7 @@ async fn open_workspace_and_session(
     if cli.is_interactive() {
         ensure!(
             io::stdin().is_terminal(),
-            "Interactive mode requires a terminal. Use builder run - for piped input."
+            "Interactive mode requires a terminal. Use buildog run - for piped input."
         );
     }
     // Once the model is settled, and before the session that needs it.

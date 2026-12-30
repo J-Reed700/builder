@@ -2,9 +2,9 @@
 name = "builder-desktop"
 version = "0.1.0"
 edition = "2024"
-description = "Builder in a native window."
+description = "Buildog in a native window."
 license = "MIT"
-repository = "https://github.com/J-Reed700/builder"
+repository = "https://github.com/J-Reed700/buildog"
 rust-version = "1.95"
 
 # A workspace of its own: Tauri needs system packages on Linux and hundreds of

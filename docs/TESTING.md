@@ -14,7 +14,7 @@ npm run test:all
 | Rust | `src/`, `crates/`, `tests/` | `cargo test --workspace --locked` |
 | Browser client | `tests/web/` | `npm test` |
 | Browser client with a real host | `tests/browser/` | `npm run test:browser` |
-| Terminal (Linux, macOS) | `tests/terminal/*.py` | `cargo build --locked && python3 tests/terminal/smoke.py target/debug/builder` |
+| Terminal (Linux, macOS) | `tests/terminal/*.py` | `cargo build --locked && python3 tests/terminal/smoke.py target/debug/buildog` |
 | Code search | `eval/retrieval/` | `cargo run --locked --example retrieval_eval -- eval/retrieval/cases.json` |
 | Desktop app | `desktop/`, `tests/desktop/` | `python3 scripts/test.py --desktop` |
 | Gateway in Docker | `tests/remote/container.py` | `python3 scripts/test.py --docker` |

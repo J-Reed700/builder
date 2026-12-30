@@ -231,7 +231,7 @@ impl<'a> Chat<'a> {
             session.leave();
         }
         eprintln!(
-            "\n  {} builder resume {}\n",
+            "\n  {} buildog resume {}\n",
             style("Saved. Continue with").dim(),
             ui::short_id(&self.agent.session)
         );
@@ -751,7 +751,7 @@ impl<'a> Chat<'a> {
         }
     }
 
-    /// `/trust`: the same review and question as `builder trust`.
+    /// `/trust`: the same review and question as `buildog trust`.
     fn trust(&mut self) {
         use crate::commands::trust;
         let said = trust::grant(
@@ -791,7 +791,7 @@ impl<'a> Chat<'a> {
         let mut collected = Vec::new();
         for message in history.iter().filter(|m| m.role != Role::System) {
             let header = match message.role {
-                Role::Assistant => ui::theme::accent("Builder"),
+                Role::Assistant => ui::theme::accent("Buildog"),
                 Role::User if message.is_from_user() => ui::theme::title("You"),
                 Role::User => ui::theme::muted("note"),
                 _ => ui::theme::muted(&message.role.to_string()),

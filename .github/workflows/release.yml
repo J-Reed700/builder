@@ -30,13 +30,13 @@ jobs:
         run: cargo test --locked --example retrieval_eval
       - run: cargo build --locked
       - name: Real terminal paste and resize regression
-        run: python3 tests/terminal/smoke.py target/debug/builder
+        run: python3 tests/terminal/smoke.py target/debug/buildog
       - name: Real terminal interruption and rewind regression
-        run: python3 tests/terminal/interrupt.py target/debug/builder
+        run: python3 tests/terminal/interrupt.py target/debug/buildog
       - name: Real terminal compaction regression
-        run: python3 tests/terminal/compact.py target/debug/builder
+        run: python3 tests/terminal/compact.py target/debug/buildog
       - name: Docker remote-to-host regression
-        run: python3 tests/remote/container.py target/debug/builder
+        run: python3 tests/remote/container.py target/debug/buildog
 
   binary:
     needs: quality
@@ -54,31 +54,31 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --locked
+      - run: cargo build --release --locked --bin buildog
       - name: Package Unix archive
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          mkdir -p dist/builder
-          cp target/release/builder install.sh LICENSE README.md ARCHITECTURE.md dist/builder/
-          cp -R remote docs examples dist/builder/
-          tar -czf builder-${{ matrix.target }}.tar.gz -C dist builder
-          shasum -a 256 builder-${{ matrix.target }}.tar.gz > builder-${{ matrix.target }}.tar.gz.sha256
+          mkdir -p dist/buildog
+          cp target/release/buildog install.sh LICENSE README.md ARCHITECTURE.md dist/buildog/
+          cp -R remote docs examples dist/buildog/
+          tar -czf buildog-${{ matrix.target }}.tar.gz -C dist buildog
+          shasum -a 256 buildog-${{ matrix.target }}.tar.gz > buildog-${{ matrix.target }}.tar.gz.sha256
       - name: Package Windows archive
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Path dist/builder -Force
-          Copy-Item target/release/builder.exe,LICENSE,README.md,ARCHITECTURE.md dist/builder/
-          Copy-Item remote,docs,examples dist/builder/ -Recurse
-          Compress-Archive -Path dist/builder -DestinationPath builder-${{ matrix.target }}.zip
-          (Get-FileHash builder-${{ matrix.target }}.zip -Algorithm SHA256).Hash + '  builder-${{ matrix.target }}.zip' | Out-File builder-${{ matrix.target }}.zip.sha256
+          New-Item -ItemType Directory -Path dist/buildog -Force
+          Copy-Item target/release/buildog.exe,LICENSE,README.md,ARCHITECTURE.md dist/buildog/
+          Copy-Item remote,docs,examples dist/buildog/ -Recurse
+          Compress-Archive -Path dist/buildog -DestinationPath buildog-${{ matrix.target }}.zip
+          (Get-FileHash buildog-${{ matrix.target }}.zip -Algorithm SHA256).Hash + '  buildog-' + '${{ matrix.target }}' + '.zip' | Out-File buildog-${{ matrix.target }}.zip.sha256
       - uses: actions/upload-artifact@v4
         with:
-          name: builder-${{ matrix.target }}
+          name: buildog-${{ matrix.target }}
           path: |
-            builder-*.tar.gz*
-            builder-*.zip*
+            buildog-*.tar.gz*
+            buildog-*.zip*
   github-release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [quality, binary]
@@ -88,7 +88,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: builder-*
+          pattern: buildog-*
           path: release-assets
           merge-multiple: true
       - uses: softprops/action-gh-release@v2

@@ -356,7 +356,7 @@ fn plan_records(
             (Some(target), Some(oid)) => Some((oid.as_str(), is_executable(target))),
             (Some(_), None) => {
                 plan.warnings.push(format!(
-                    "{path} was left as it is: it is not a file Builder can read"
+                    "{path} was left as it is: it is not a file Buildog can read"
                 ));
                 continue;
             }
@@ -398,7 +398,7 @@ fn unfinished(repo: &ShadowRepo, record: &ShellRecord) -> Option<String> {
         .collect();
     (!changed.is_empty()).then(|| {
         format!(
-            "Builder stopped while a shell command was running, so it can't tell the command's changes from yours. These changed since and were left as they are: {}",
+            "Buildog stopped while a shell command was running, so it can't tell the command's changes from yours. These changed since and were left as they are: {}",
             format_path_list(&changed)
         )
     })

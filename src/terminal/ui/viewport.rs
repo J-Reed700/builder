@@ -655,7 +655,7 @@ pub fn render_inline_viewport(
         let mut cx = buf.set_string(box_x + 2, y, prompt_str, accent_style);
 
         if frame.is_empty && row_idx == 0 {
-            let placeholder = clip_str("Ask Builder…", content_w);
+            let placeholder = clip_str("Ask Buildog…", content_w);
             buf.set_string(cx, y, &placeholder, card_muted_style);
         } else if let Some(segments) = frame.editor_lines.get(line_idx) {
             for seg in segments {
@@ -862,7 +862,7 @@ fn render_compact_viewport(
 
     let mut cx = buf.set_string(0, 0, "› ", accent_style);
     if frame.is_empty {
-        buf.set_string(cx, 0, &clip_str("Ask Builder…", content_w), muted_style);
+        buf.set_string(cx, 0, &clip_str("Ask Buildog…", content_w), muted_style);
     } else if let Some(segments) = frame.editor_lines.get(frame.cursor_line) {
         for seg in segments {
             cx = buf.set_string(cx, 0, &safe(&seg.text), Style::default());
@@ -1077,7 +1077,7 @@ mod tests {
         assert!(rendered.buffer.area.width <= 20);
         assert!(rendered.buffer.area.height <= 4);
         let text = rendered.buffer.plain_text();
-        assert!(text.contains("Ask Builder"), "{text}");
+        assert!(text.contains("Ask Buildog"), "{text}");
         for y in 0..rendered.buffer.area.height {
             assert!(rendered.buffer.row_text(y).width() <= 20);
         }
