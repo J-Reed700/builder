@@ -192,7 +192,7 @@ async fn handle_memory_command(
                     .and_then(|output| output.map_or(Ok(()), |output| output.print(json)))
             }
             Err(usage) => {
-                eprintln!("{}", usage.render());
+                tui::out::eprintln(usage.render().to_string());
                 return;
             }
         };
@@ -477,6 +477,10 @@ pub(crate) fn submit_prepared_with_context<P: builder_provider::Provider>(
         context,
     )?;
     for image in &prepared.images {
+        if tui::is_active() {
+            tui::out::notice(format!("attached {}", ui::safe(&image.summary())));
+            continue;
+        }
         eprintln!(
             "  {} {}",
             style("attached").dim(),

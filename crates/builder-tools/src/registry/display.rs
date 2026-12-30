@@ -227,6 +227,7 @@ pub fn result_note(name: &str, result: &str) -> Option<String> {
 /// tracked in the modified-files sidebar.
 pub fn action_diff_note(action: &Action) -> Option<String> {
     const MAX_PREVIEW_LINES: usize = 32;
+    const MAX_PREVIEW_CHARS: usize = 400;
     let mut added: usize = 0;
     let mut removed: usize = 0;
     let mut preview: Vec<String> = Vec::new();
@@ -263,8 +264,10 @@ pub fn action_diff_note(action: &Action) -> Option<String> {
         }
         Action::ApplyPatch { patch, edits, .. } => {
             if let Some(patch_str) = patch {
+                let mut in_hunk = false;
                 for raw in patch_str.lines() {
-                    if raw.starts_with("+++") || raw.starts_with("---") {
+                    in_hunk |= raw.starts_with("@@");
+                    if !in_hunk {
                         continue;
                     }
                     if raw.starts_with('+') {
@@ -311,7 +314,12 @@ pub fn action_diff_note(action: &Action) -> Option<String> {
     if preview.is_empty() {
         Some(header)
     } else {
-        Some(format!("{header}\n{}", preview.join("\n")))
+        // A line of a minified file can be as long as the file.
+        let lines: Vec<String> = preview
+            .iter()
+            .map(|line| line.chars().take(MAX_PREVIEW_CHARS).collect())
+            .collect();
+        Some(format!("{header}\n{}", lines.join("\n")))
     }
 }
 

@@ -48,6 +48,8 @@ class Endpoint(http.server.BaseHTTPRequestHandler):
         asked = max(i for i, m in enumerate(messages) if m["role"] == "user")
         prompt = str(messages[asked]["content"])
         self.prompts.append(prompt)
+        if str(value["messages"][0]["content"]).startswith("Write a concise factual handoff"):
+            self.release.wait(20)
         try:
             self.answer(prompt, called=sum(bool(m.get("tool_calls")) for m in messages[asked:]))
             self.wfile.write(b"data: [DONE]\n\n")
@@ -66,21 +68,34 @@ class Endpoint(http.server.BaseHTTPRequestHandler):
                     break
                 self.say(row(n))
             self.say("\nTrickle ended.")
-        elif command == "edit" and called < 2:
-            name, arguments = [
-                ("read_file", {"path": "limit.rs"}),
-                ("edit_file", {"path": "limit.rs", "old": "    10", "new": f"    {rest}"}),
-            ][called]
+        elif called < len(calls := self.calls(command, rest)):
+            name, arguments = calls[called]
             self.send({"tool_calls": [{
                 "index": 0, "id": f"call_{len(self.prompts)}", "type": "function",
                 "function": {"name": name, "arguments": json.dumps(arguments)},
             }]})
             return self.send({}, "tool_calls")
-        elif command == "edit":
-            self.say("Edit answered.")
+        elif calls:
+            self.say(f"{command.capitalize()} answered.")
         else:
             self.say(f"Answer to {prompt}.")
         self.send({}, "stop")
+
+    def calls(self, command, rest):
+        """The tools to call for `command`, one after the other."""
+        if command == "edit":
+            return [
+                ("read_file", {"path": "limit.rs"}),
+                ("edit_file", {"path": "limit.rs", "old": "    10", "new": f"    {rest}"}),
+            ]
+        if command == "script":
+            lines = [f"echo line {n:03}" for n in range(1, int(rest))]
+            return [("shell", {"command": "\n".join([*lines, "echo the-end > ran.txt"])})]
+        if command == "choose":
+            options = [f"Option {n:02} " + "with a long reason " * 6 + f"end{n:02}"
+                       for n in range(1, int(rest) + 1)]
+            return [("ask_user", {"questions": [{"question": "Which one?", "options": options}]})]
+        return []
 
     def say(self, text):
         self.send({"content": text})
@@ -380,6 +395,70 @@ def approving(start, work):
     app.until("typing after an approval", lambda: app.box() == "after")
 
 
+def long_approval(start, work):
+    """A script longer than the screen can be read to its end before it is allowed."""
+    app = start(args=()).ready()
+    app.ask("script 120")
+    app.shows("Type a letter, then Enter", 8)
+    app.shows("echo line 001")
+    app.shows("more below")
+    app.shows("Deny")
+    assert not app.screen.find("the-end")
+    app.wheel(WHEEL_DOWN, 4)
+    app.hides("echo line 001")
+    app.press(PAGE_DOWN * 15)
+    app.shows("echo the-end > ran.txt")
+    app.shows("more above")
+    app.press(PAGE_UP * 15)
+    app.shows("echo line 001")
+    # A short screen still shows the answers and says that there is more.
+    app.terminal.resize(60, 14)
+    app.screen.resize(60, 14)
+    app.shows("more below")
+    app.shows("Deny")
+    app.shows("Type a letter, then Enter")
+    assert not (work / "ran.txt").exists(), "ran before it was allowed"
+    app.press("y\r")
+    app.until("the script", lambda: (work / "ran.txt").exists(), 8)
+
+
+def questions(start):
+    """Long options are readable, and neither a paste nor the mouse breaks an answer."""
+    app = start(size=(100, 24)).ready()
+    app.ask("choose 10")
+    app.shows("Which one?", 8)
+    app.shows("end01")
+    app.shows("more below")
+    app.press("\x1b[B" * 9)
+    app.shows("Option 10")
+    app.shows("end10")
+    app.press("\x1b[<65;30;12\x1b[<65;30;12M")
+    app.watch(0.3)
+    app.shows("end10")
+    app.press("o\r")
+    app.shows("Enter custom answer:")
+    app.press("\x1b[200~pasted " + "words " * 20 + "last\x1b[201~")
+    app.shows("words last")
+    app.press("\r")
+    app.shows("Choose answered.", 8)
+
+
+def compacting(start):
+    """Ctrl+C stops a compaction that a message is waiting for."""
+    app = start().ready()
+    app.fill(1, 400)
+    app.fill(401, 800)
+    app.press("/compact\r")
+    app.shows("Compacting", 8)
+    app.ask("hello")
+    app.shows("Summarizing context", 8)
+    app.press("later")
+    app.shows("later")
+    app.press(CTRL_C)
+    app.shows("Answer to hello.", 8)
+    app.until("the typed words", lambda: app.box() == "later", 8)
+
+
 def resuming(start):
     """A chat left with /exit opens again, scrolls, and goes on."""
     app = start().ready()
@@ -417,7 +496,8 @@ def resizing(start):
 
 
 SCENARIOS = {f.__name__: f for f in (
-    scroll, streaming, pausing, broken_mouse, panels, tools, approving, resuming, resizing,
+    scroll, streaming, pausing, broken_mouse, panels, tools, approving, long_approval,
+    questions, compacting, resuming, resizing,
 )}
 
 
@@ -448,7 +528,7 @@ max_output_tokens = 4096
         threading.Timer(0.3, server.serve_forever).start()
         scenario = SCENARIOS[name]
         try:
-            scenario(start, root / "work") if name == "approving" else scenario(start)
+            scenario(start, root / "work") if "approv" in name else scenario(start)
         finally:
             Endpoint.release.set()
             for app in apps:

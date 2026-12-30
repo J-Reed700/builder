@@ -3,6 +3,7 @@
 //! composer, and floating modals) reads from [`TuiState`].
 
 use super::render::{cache::RenderCache, transcript::TranscriptView};
+use crate::terminal::input::layout::wrap;
 use crate::terminal::ui::{
     compact_count, safe,
     stream::StreamBuffer,
@@ -17,6 +18,7 @@ use builder_provider::{Activity, Event as ModelEvent};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 /// Maximum characters kept in the live single-line thinking preview.
@@ -201,35 +203,141 @@ pub enum TranscriptEntry {
     },
 }
 
-/// Interactive permission approval modal rendered over the dimmed canvas.
+/// A permission question over the dimmed canvas.
 #[derive(Clone, Debug)]
 pub struct ApprovalModalState {
     pub title: String,
     pub subtitle: Option<String>,
-    pub body_lines: Vec<String>,
-    pub choices_hint: String,
+    /// Everything that is being approved; what does not fit is scrolled to.
+    pub body_lines: Arc<Vec<String>>,
+    /// The first body line shown.
+    pub scroll: usize,
+    pub choices: Vec<String>,
     pub hunk_status: Option<String>,
     pub prompt: String,
     pub typed: String,
-    pub feedback_mode: bool,
     pub error_note: Option<String>,
-    pub opened_at: Instant,
 }
 
-/// Interactive `ask_user` structured question modal rendered over the dimmed canvas.
+impl ApprovalModalState {
+    /// Cells between the borders on a screen of `columns`.
+    pub fn inner_width(columns: u16) -> usize {
+        usize::from(modal_width(columns, 4, 42, 108).saturating_sub(2))
+    }
+
+    pub fn subtitle_rows(&self, inner: usize) -> Vec<String> {
+        self.subtitle
+            .as_deref()
+            .map(|subtitle| wrap(&safe(subtitle), inner.saturating_sub(2)))
+            .unwrap_or_default()
+    }
+
+    /// How many body lines fit on a screen of this size.
+    pub fn visible_rows(&self, (columns, rows): (u16, u16)) -> usize {
+        // Two borders, the divider and the answer.
+        let around = 4
+            + self.subtitle_rows(Self::inner_width(columns)).len()
+            + self.choices.len()
+            + usize::from(self.hunk_status.is_some())
+            + usize::from(self.error_note.is_some());
+        fitting(
+            self.body_lines.len(),
+            usize::from(rows).saturating_sub(around),
+        )
+    }
+
+    pub fn max_scroll(&self, screen: (u16, u16)) -> usize {
+        self.body_lines.len() - self.visible_rows(screen)
+    }
+}
+
+/// `ask_user`'s questions over the dimmed canvas.
 #[derive(Clone, Debug)]
 pub struct AskUserModalState {
     pub progress: Option<String>,
     pub question: String,
     pub options: Vec<String>,
     pub allow_other: bool,
-    pub multi_select: bool,
     pub selected_idx: usize,
+    /// The first row shown, or `None` to keep the selected option in view.
+    pub scroll: Option<usize>,
     pub hint: String,
     pub typed: String,
     pub custom_prompt: Option<String>,
     pub error_note: Option<String>,
-    pub opened_at: Instant,
+}
+
+/// One row of a question: its text, and the option it belongs to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AskRow {
+    pub text: String,
+    /// `options.len()` for the answer of one's own.
+    pub option: Option<usize>,
+    /// Whether the option starts here.
+    pub first: bool,
+}
+
+impl AskUserModalState {
+    pub fn inner_width(columns: u16) -> usize {
+        usize::from(modal_width(columns, 6, 40, 86).saturating_sub(2))
+    }
+
+    /// The question and its options, all of them, wrapped.
+    pub fn rows(&self, inner: usize) -> Vec<AskRow> {
+        let row = |text, option, first| AskRow {
+            text,
+            option,
+            first,
+        };
+        let mut rows: Vec<AskRow> = wrap(&safe(&self.question), inner.saturating_sub(2))
+            .into_iter()
+            .map(|text| row(text, None, false))
+            .collect();
+        rows.push(row(String::new(), None, false));
+        let other = self
+            .allow_other
+            .then_some("Other (enter custom answer)".to_owned());
+        for (at, option) in self.options.iter().cloned().chain(other).enumerate() {
+            let lines = wrap(&safe(&option), inner.saturating_sub(8));
+            for (line, text) in lines.into_iter().enumerate() {
+                rows.push(row(text, Some(at), line == 0));
+            }
+        }
+        rows
+    }
+
+    /// The first row shown and how many, of `rows`.
+    pub fn window(&self, rows: &[AskRow], height: u16) -> (usize, usize) {
+        // Two borders, the divider and the answer.
+        let around = 4 + usize::from(self.error_note.is_some());
+        let visible = fitting(rows.len(), usize::from(height).saturating_sub(around + 2));
+        let last = rows.len() - visible;
+        let start = self.scroll.unwrap_or_else(|| {
+            let selected = |row: &AskRow| row.option == Some(self.selected_idx);
+            let from = rows.iter().position(selected).unwrap_or(0);
+            let to = rows.iter().rposition(selected).unwrap_or(0) + 1;
+            // As little of the way down as shows all of it.
+            to.saturating_sub(visible).min(from)
+        });
+        (start.min(last), visible)
+    }
+}
+
+fn modal_width(columns: u16, margin: u16, least: u16, most: u16) -> u16 {
+    columns
+        .saturating_sub(margin)
+        .clamp(least, most)
+        .min(columns)
+}
+
+/// How many of `lines` to show in `room`, which also holds the row that says
+/// there are more.
+fn fitting(lines: usize, room: usize) -> usize {
+    if lines <= room {
+        lines
+    } else {
+        room.saturating_sub(1).max(1).min(lines)
+    }
 }
 
 /// Active floating modal layered above the workspace canvas.
@@ -597,6 +705,20 @@ impl TuiState {
         self.working = None;
         self.meta.paused = interrupted;
         subagent_dock::end_calls();
+    }
+
+    /// How far a compaction outside a turn has got; `None` once it ended.
+    pub fn set_compaction(&mut self, progress: Option<(String, f64)>) {
+        if progress.is_none() {
+            self.live_turn_input.clear();
+        }
+        let started = self.working.as_ref().map(|banner| banner.started_at);
+        self.working = progress.map(|(stage, fraction)| {
+            let mut banner = WorkingBanner::new(format!("Summarizing context · {stage}"), false);
+            banner.progress_fraction = Some((fraction as f32).clamp(0.0, 1.0));
+            banner.started_at = started.unwrap_or(banner.started_at);
+            banner
+        });
     }
 
     /// Feed a live [`AgentEvent`] into the TUI transcript, working banner,

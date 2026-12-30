@@ -4,7 +4,7 @@
 
 use builder::terminal::{
     input::layout,
-    tui,
+    tui::{self, events, state::ApprovalModalState},
     ui::{self, diff, theme},
 };
 use builder_app::agent::{Approval, ApprovalMode};
@@ -12,6 +12,7 @@ use builder_tools::Action;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use std::io::{self, IsTerminal, Write};
+use std::sync::Arc;
 use std::time::Duration;
 
 pub(crate) use builder_app::agent::permissions::PermissionPolicy;
@@ -230,23 +231,17 @@ pub(crate) fn prompt_subagent_approval(
     }
     if !plain && tui::is_active() {
         let sub_name = ui::reveal(&req.subagent_description).replace('\n', " ");
-        let mut body = Vec::new();
+        let mut text = ui::reveal(&req.description);
         if let Some(reason) = &req.ask_reason {
-            body.push(ui::reveal(&format!("Asking because {reason}.")));
+            text = format!(
+                "{}\n{text}",
+                ui::reveal(&format!("Asking because {reason}."))
+            );
         }
-        body.extend(body_lines(&ui::reveal(&req.description), 84));
-        let choices = format_modal_choices(
-            Offered::default(),
-            "",
-            None,
-            theme::current(),
-            console::colors_enabled(),
-        );
-        let answer = run_approval_modal_loop(
+        let answer = run_approval_modal(
             format!("Subagent approval · {sub_name}"),
-            None,
-            body,
-            choices,
+            &|inner| (None, body_lines(&text, inner).collect()),
+            &|inner| modal_choices(Offered::default(), "", None, inner),
             Offered::default(),
             None,
         );
@@ -269,171 +264,218 @@ fn prompt_tui_modal(
     offered: Offered,
     picker: Option<&mut HunkPicker>,
 ) -> Answer {
-    let active_theme = theme::current();
-    let styled = console::colors_enabled();
-    let (tw, _) = tui::terminal_size();
-    let modal_inner = usize::from(tw).saturating_sub(10).clamp(36, 98);
-    let diff_opts =
-        diff::DiffOptions::with_theme(modal_inner.saturating_sub(2), active_theme, styled);
-
-    let (subtitle, body) = if let Some(rendered) = diff::render_action(action, &diff_opts) {
-        let target_raw = action.target_path().map(ui::reveal).unwrap_or_default();
+    let content = |inner: usize| {
+        let active_theme = theme::current();
+        let options = diff::DiffOptions::with_theme(
+            inner.saturating_sub(4),
+            active_theme,
+            console::colors_enabled(),
+        );
+        let Some(rendered) = diff::render_action(action, &options) else {
+            let description = ui::reveal(&action.description());
+            return (None, body_lines(&description, inner).collect());
+        };
+        let target = action.target_path().map(ui::reveal).unwrap_or_default();
         let badge = diff::format_delta_badge(rendered.added, rendered.removed, active_theme, false);
-        let verb = action_verb(action);
-        (
-            Some(format!("{verb}  {target_raw}  {badge}")),
-            rendered.lines,
-        )
-    } else {
-        let description = ui::reveal(&action.description());
-        let lines: Vec<String> = body_lines(&description, modal_inner).collect();
-        (None, lines)
+        let subtitle = format!("{}  {target}  {badge}", action_verb(action));
+        (Some(subtitle), rendered.lines)
     };
-    let choices = format_modal_choices(offered, action.tool_name(), grant, active_theme, styled);
-    run_approval_modal_loop(
+    run_approval_modal(
         "Approval required".to_owned(),
-        subtitle,
-        body,
-        choices,
+        &content,
+        &|inner| modal_choices(offered, action.tool_name(), grant, inner),
         offered,
         picker,
     )
 }
 
-fn format_modal_choices(
+/// The answers on offer, on as many rows of `inner` cells as they take.
+fn modal_choices(
     offered: Offered,
     tool_name: &str,
     grant: Option<&ShellGrant>,
-    active_theme: theme::Theme,
-    styled: bool,
-) -> String {
-    let mut items = vec![format!(
-        "{} Allow",
-        active_theme.success_styled("[y]", styled)
+    inner: usize,
+) -> Vec<String> {
+    let active_theme = theme::current();
+    let styled = console::colors_enabled();
+    let mut choices = vec![(
+        active_theme.success_styled("[y]", styled),
+        "Allow".to_owned(),
     )];
     if offered.always {
-        items.push(format!(
-            "{} Always ({})",
+        choices.push((
             active_theme.accent_styled("[a]", styled),
-            ui::reveal(tool_name)
+            format!("Always ({})", ui::reveal(tool_name)),
         ));
     }
     if let Some(grant) = grant {
-        items.push(format!(
-            "{} Prefix ({})",
+        choices.push((
             active_theme.accent_styled("[p]", styled),
-            ui::reveal(&grant.label())
+            format!(
+                "Prefix ({})",
+                ui::reveal(&grant.label()).replace('\n', " ⏎ ")
+            ),
         ));
     }
-    items.push(format!(
-        "{} Deny",
-        active_theme.danger_styled("[n]", styled)
-    ));
+    choices.push((active_theme.danger_styled("[n]", styled), "Deny".to_owned()));
     if offered.feedback {
-        items.push(format!(
-            "{} Deny and say why",
-            active_theme.warning_styled("[r]", styled)
+        choices.push((
+            active_theme.warning_styled("[r]", styled),
+            "Deny and say why".to_owned(),
         ));
     }
-    items.join(&active_theme.muted_styled(" · ", styled))
+
+    let room = inner.saturating_sub(2);
+    let separator = active_theme.muted_styled(" · ", styled);
+    let mut rows: Vec<String> = Vec::new();
+    let mut used = 0;
+    for (key, label) in choices {
+        let label = layout::ellipsize(&label, room.saturating_sub(4));
+        let cells = 4 + console::measure_text_width(&label);
+        match rows.last_mut() {
+            Some(row) if used + 3 + cells <= room => {
+                row.push_str(&format!("{separator}{key} {label}"));
+                used += 3 + cells;
+            }
+            _ => {
+                rows.push(format!("{key} {label}"));
+                used = cells;
+            }
+        }
+    }
+    rows
 }
 
-fn run_approval_modal_loop(
+/// Ask in a dialog. `content` gives the subtitle and the whole body, and
+/// `choices` the answers, for a number of cells.
+fn run_approval_modal(
     title: String,
-    subtitle: Option<String>,
-    body_lines: Vec<String>,
-    choices_hint: String,
+    content: &dyn Fn(usize) -> (Option<String>, Vec<String>),
+    choices: &dyn Fn(usize) -> Vec<String>,
     offered: Offered,
     mut picker: Option<&mut HunkPicker>,
 ) -> Answer {
-    // Discard any stale keys typed before the approval dialog opened.
-    while event::poll(Duration::ZERO).unwrap_or(false) {
-        let _ = event::read();
-    }
-    let prompt = "Type a letter, then Enter [n]:".to_owned();
-    let opened_at = std::time::Instant::now();
-    let mut typed = String::new();
-    let mut error_note: Option<String> = None;
-
+    events::discard_waiting();
+    let mut modal = ApprovalModalState {
+        title,
+        subtitle: None,
+        body_lines: Arc::default(),
+        scroll: 0,
+        choices: Vec::new(),
+        hunk_status: None,
+        prompt: "Type a letter, then Enter [n]:".to_owned(),
+        typed: String::new(),
+        error_note: None,
+    };
+    let mut drawn_for = None;
     let answer = loop {
-        let (tw, _) = tui::terminal_size();
-        let hunk_status = picker
+        let screen = tui::terminal_size();
+        let inner = ApprovalModalState::inner_width(screen.0);
+        if drawn_for != Some(inner) {
+            let (subtitle, body) = content(inner);
+            modal.subtitle = subtitle;
+            modal.body_lines = Arc::new(body);
+            modal.choices = choices(inner);
+            drawn_for = Some(inner);
+        }
+        modal.hunk_status = picker
             .as_ref()
-            .map(|p| p.status_line(usize::from(tw).saturating_sub(12).max(20)));
-        tui::set_approval_modal(Some(tui::state::ApprovalModalState {
-            title: title.clone(),
-            subtitle: subtitle.clone(),
-            body_lines: body_lines.clone(),
-            choices_hint: choices_hint.clone(),
-            hunk_status,
-            prompt: prompt.clone(),
-            typed: typed.clone(),
-            feedback_mode: false,
-            error_note: error_note.clone(),
-            opened_at,
-        }));
-        match event::read() {
-            Ok(Event::Resize(_, _)) => tui::force_redraw(),
-            Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => {
-                error_note = None;
-                if picker.as_mut().is_some_and(|p| p.press(&typed, key)) {
-                    continue;
-                }
-                if let Some(line) = press(&mut typed, key) {
-                    match line {
-                        Line::Text(text) => match parse_answer(&text, offered) {
-                            Some(ans) => break ans,
-                            None => {
-                                error_note = Some(format!(
-                                    "`{}` is not one of the choices",
-                                    ui::reveal(&text)
-                                ));
-                            }
-                        },
-                        Line::Cancelled => break Answer::Choice(ApprovalChoice::No),
-                        Line::Interrupted => break Answer::Pause,
-                    }
-                }
-            }
-            Ok(_) => {}
+            .map(|picker| picker.status_line(inner.saturating_sub(2)));
+        modal.scroll = modal.scroll.min(modal.max_scroll(screen));
+        let event = match next_for_modal(|| tui::set_approval_modal(Some(modal.clone()))) {
+            Ok(event) => event,
             Err(_) => break Answer::Choice(ApprovalChoice::No),
+        };
+        if let Some(lines) = events::scrolls(&event) {
+            modal.scroll = modal.scroll.saturating_add_signed(lines);
+            continue;
+        }
+        let Event::Key(key) = event else { continue };
+        modal.error_note = None;
+        if picker
+            .as_mut()
+            .is_some_and(|picker| picker.press(&modal.typed, key))
+        {
+            continue;
+        }
+        match key.code {
+            KeyCode::Up => modal.scroll = modal.scroll.saturating_sub(1),
+            KeyCode::Down => modal.scroll += 1,
+            _ => {}
+        }
+        match press(&mut modal.typed, key) {
+            None => {}
+            Some(Line::Text(text)) => match parse_answer(&text, offered) {
+                Some(answer) => break answer,
+                None => {
+                    modal.error_note =
+                        Some(format!("`{}` is not one of the choices", ui::reveal(&text)));
+                }
+            },
+            Some(Line::Cancelled) => break Answer::Choice(ApprovalChoice::No),
+            Some(Line::Interrupted) => break Answer::Pause,
         }
     };
     tui::set_approval_modal(None);
     answer
 }
 
+/// The next key press, paste, wheel turn or resize for a dialog that `draw`
+/// puts on the screen, once for all the input that is waiting.
+pub(super) fn next_for_modal(draw: impl Fn()) -> io::Result<Event> {
+    if !events::poll(Duration::ZERO)? {
+        draw();
+    }
+    loop {
+        match events::wait()? {
+            event @ Event::Resize(_, _) => {
+                tui::invalidate();
+                return Ok(event);
+            }
+            Event::Key(key) if key.kind == KeyEventKind::Release => {}
+            event => return Ok(event),
+        }
+    }
+}
+
+/// One line typed into a dialog.
+fn read_modal_line(modal: &mut ApprovalModalState) -> Line {
+    loop {
+        match next_for_modal(|| tui::set_approval_modal(Some(modal.clone()))) {
+            Ok(Event::Key(key)) => {
+                if let Some(line) = press(&mut modal.typed, key) {
+                    return line;
+                }
+            }
+            Ok(Event::Paste(text)) => modal.typed.push_str(&one_line(&text)),
+            Ok(_) => {}
+            Err(_) => return Line::Cancelled,
+        }
+    }
+}
+
+/// Pasted text for an answer of one line.
+pub(super) fn one_line(text: &str) -> String {
+    text.trim_end()
+        .replace("\r\n", " ")
+        .replace(['\r', '\n'], " ")
+}
+
 fn settle_tui(answer: Answer, grant: Option<&ShellGrant>, refusal: &mut Refusal) -> ApprovalChoice {
     let choice = match answer {
         Answer::Choice(choice) => choice,
         Answer::DenyWithFeedback => {
-            let prompt = "What should it do instead? (Enter to skip):".to_owned();
-            let opened_at = std::time::Instant::now();
-            let mut typed = String::new();
-            let line = loop {
-                tui::set_approval_modal(Some(tui::state::ApprovalModalState {
-                    title: "Refusal feedback".to_owned(),
-                    subtitle: Some("Tell Builder what to do instead.".to_owned()),
-                    body_lines: Vec::new(),
-                    choices_hint: "Enter submit · Esc skip · ^C pause".to_owned(),
-                    hunk_status: None,
-                    prompt: prompt.clone(),
-                    typed: typed.clone(),
-                    feedback_mode: true,
-                    error_note: None,
-                    opened_at,
-                }));
-                match event::read() {
-                    Ok(Event::Resize(_, _)) => tui::force_redraw(),
-                    Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => {
-                        if let Some(line) = press(&mut typed, key) {
-                            break line;
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(_) => break Line::Cancelled,
-                }
-            };
+            let line = read_modal_line(&mut ApprovalModalState {
+                title: "Refusal feedback".to_owned(),
+                subtitle: Some("Tell Builder what to do instead.".to_owned()),
+                body_lines: Arc::default(),
+                scroll: 0,
+                choices: vec!["Enter submit · Esc skip · ^C pause".to_owned()],
+                hunk_status: None,
+                prompt: "What should it do instead? (Enter to skip):".to_owned(),
+                typed: String::new(),
+                error_note: None,
+            });
             tui::set_approval_modal(None);
             match line {
                 Line::Text(text) => {

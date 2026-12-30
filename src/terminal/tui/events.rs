@@ -2,7 +2,7 @@
 //! reports that a terminal sends when its input queue overflows. Cut short,
 //! `ESC [ < 65 ; 194 ; 12 M` reads as an Esc key or as typed text.
 
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
 use std::collections::VecDeque;
 use std::io;
 use std::sync::Mutex;
@@ -48,6 +48,41 @@ pub fn read() -> io::Result<Option<Event>> {
         waiting.push_front(event);
     }
     Ok(Some(first))
+}
+
+/// The next event, however long it takes.
+pub fn wait() -> io::Result<Event> {
+    loop {
+        if let Some(event) = read()? {
+            return Ok(event);
+        }
+    }
+}
+
+/// Throw away what was typed before a dialog came up, so it cannot answer it.
+pub fn discard_waiting() {
+    while poll(Duration::ZERO).unwrap_or(false) {
+        if read().is_err() {
+            break;
+        }
+    }
+}
+
+/// How many lines `event` moves a dialog, down being positive.
+pub fn scrolls(event: &Event) -> Option<isize> {
+    match event {
+        Event::Mouse(mouse) => match mouse.kind {
+            MouseEventKind::ScrollUp => Some(-3),
+            MouseEventKind::ScrollDown => Some(3),
+            _ => None,
+        },
+        Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
+            KeyCode::PageUp => Some(-10),
+            KeyCode::PageDown => Some(10),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn take() -> io::Result<Event> {

@@ -53,6 +53,8 @@ pub fn render_workspace(state: &TuiState, buf: &mut Buffer, styled: bool) -> Fra
     // Very small terminals (< 24×7): drop chrome and render compact composer only.
     if area.width < 24 || area.height < 7 {
         let cursor = composer::render_compact(state, area, buf, theme, styled);
+        // A question is never asked unseen.
+        let cursor = modals::render_active_modal(state, area, buf, theme, styled).or(cursor);
         return FrameOutput {
             cursor,
             transcript: TranscriptView {

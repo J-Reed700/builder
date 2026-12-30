@@ -309,13 +309,6 @@ async fn drive_with_options(
                     }
                     if tui_mode {
                         let polled = poll_tui_turn_events();
-                        for queued in polled.queued {
-                            let preview = ui::safe(&queued.split_whitespace().collect::<Vec<_>>().join(" "));
-                            tui::out::notice(format!("↳ Queued: {preview} · next turn"));
-                        }
-                        if polled.typeahead_changed {
-                            tui::sync_turn_typeahead(typed_ahead_preview(), peek_queued_prompts());
-                        }
                         if polled.toggle_panel {
                             ui::subagent_dock::toggle_session_collapsed();
                             last_subagent_version = None;
@@ -515,10 +508,27 @@ fn poll_tui_turn_events() -> TuiTurnPoll {
             _ => {}
         }
     }
+    for queued in std::mem::take(&mut out.queued) {
+        let preview = ui::safe(&queued.split_whitespace().collect::<Vec<_>>().join(" "));
+        tui::out::notice(format!("↳ Queued: {preview} · next turn"));
+    }
+    if out.typeahead_changed {
+        tui::sync_turn_typeahead(typed_ahead_preview(), peek_queued_prompts());
+    }
     if repaint {
         tui::redraw();
     }
     out
+}
+
+/// Handle the input that is waiting outside a turn, and tell whether it asked
+/// to stop.
+pub(super) fn poll_full_screen() -> bool {
+    let polled = poll_tui_turn_events();
+    if polled.toggle_panel {
+        ui::subagent_dock::toggle_session_collapsed();
+    }
+    polled.interrupt
 }
 
 /// Answer one call the agent put to the user. The agent decided at admission

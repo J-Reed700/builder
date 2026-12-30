@@ -28,8 +28,10 @@ use state::{
     ApprovalModalState, AskUserModalState, ClickTarget, ModalState, SessionMeta, SystemTone,
     TuiState,
 };
+use std::backtrace::{Backtrace, BacktraceStatus};
 use std::io;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Streamed text arriving faster than this shares a repaint.
@@ -42,6 +44,37 @@ struct ActiveTui {
 }
 
 static ACTIVE: OnceLock<Mutex<Option<ActiveTui>>> = OnceLock::new();
+
+/// Panics while the alternate screen was up, which takes what is printed on it
+/// along when it goes.
+static PANICS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static HOLD_PANICS: AtomicBool = AtomicBool::new(false);
+
+fn hold_panics() {
+    static HOOK: Once = Once::new();
+    HOOK.call_once(|| {
+        let report = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |panic| {
+            if !HOLD_PANICS.load(Ordering::Relaxed) {
+                return report(panic);
+            }
+            let mut text = panic.to_string();
+            let trace = Backtrace::capture();
+            if trace.status() == BacktraceStatus::Captured {
+                text.push_str(&format!("\n{trace}"));
+            }
+            PANICS.lock().unwrap_or_else(|e| e.into_inner()).push(text);
+        }));
+    });
+    HOLD_PANICS.store(true, Ordering::Relaxed);
+}
+
+fn report_held_panics() {
+    HOLD_PANICS.store(false, Ordering::Relaxed);
+    for text in PANICS.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+        eprintln!("{text}");
+    }
+}
 
 fn slot() -> &'static Mutex<Option<ActiveTui>> {
     ACTIVE.get_or_init(|| Mutex::new(None))
@@ -56,6 +89,7 @@ impl TuiSession {
     /// Enter full-screen alternate-screen mode and render the initial frame.
     pub fn enter(meta: SessionMeta) -> io::Result<Self> {
         let screen = TuiScreen::enter()?;
+        hold_panics();
         let state = TuiState::new(meta);
         {
             let mut guard = slot().lock().unwrap_or_else(|e| e.into_inner());
@@ -83,6 +117,8 @@ impl TuiSession {
         self.active = false;
         let mut guard = slot().lock().unwrap_or_else(|e| e.into_inner());
         *guard = None;
+        drop(guard);
+        report_held_panics();
     }
 }
 
@@ -265,6 +301,16 @@ pub fn tick_turn() {
     with_active(|active| {
         active.state.tick = active.state.tick.wrapping_add(1);
         sync_live_subagent_dock(active);
+        flush_locked(active);
+    });
+}
+
+/// Show how far a compaction outside a turn has got, or that it ended.
+pub fn set_compaction(progress: Option<(String, f64)>) {
+    with_active(|active| {
+        active.state.composer_active = false;
+        active.state.tick = active.state.tick.wrapping_add(1);
+        active.state.set_compaction(progress);
         flush_locked(active);
     });
 }
@@ -465,7 +511,6 @@ mod tests {
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
     use std::path::PathBuf;
-    use std::time::Instant;
 
     fn sample_meta() -> SessionMeta {
         SessionMeta {
@@ -575,17 +620,16 @@ mod tests {
         state.modal = Some(super::state::ModalState::Approval(ApprovalModalState {
             title: "Approval required".into(),
             subtitle: Some("Edit file  src/auth.rs  +1 -1".into()),
-            body_lines: vec![
+            body_lines: std::sync::Arc::new(vec![
                 "-    age > TOKEN_TTL".into(),
                 "+    age >= TOKEN_TTL".into(),
-            ],
-            choices_hint: "[y] Allow · [a] Always · [n] Deny · [r] Deny and say why".into(),
+            ]),
+            scroll: 0,
+            choices: vec!["[y] Allow · [a] Always · [n] Deny · [r] Deny and say why".into()],
             hunk_status: Some("Hunk 1/2 ✓ · 2 of 2 go in · ↑↓ choose · Space on/off".into()),
             prompt: "Type a letter, then Enter [n]:".into(),
             typed: "y".into(),
-            feedback_mode: false,
             error_note: None,
-            opened_at: Instant::now(),
         }));
         let mut buf = Buffer::empty(Rect::new(0, 0, 120, 36));
         let out = render_workspace(&state, &mut buf, true);

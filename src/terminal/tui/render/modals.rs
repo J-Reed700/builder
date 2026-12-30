@@ -4,8 +4,7 @@
 //! - Structured `ask_user` Clarification Dialog
 
 use super::{dim_backdrop, fill_rect_bg};
-use crate::terminal::input::layout::wrap;
-use crate::terminal::tui::markdown_lines::{ansi_to_ratatui_line, fit_cells, rcolor};
+use crate::terminal::tui::markdown_lines::{ansi_to_ratatui_line, fit_cells, fit_tail, rcolor};
 use crate::terminal::tui::state::{ApprovalModalState, AskUserModalState, ModalState, TuiState};
 use crate::terminal::ui::{safe, theme::Theme};
 use ratatui::buffer::Buffer;
@@ -207,19 +206,21 @@ fn render_approval_modal(
         st
     };
 
-    let modal_w = area.width.saturating_sub(4).clamp(42, 108);
-    let extra_rows = 5
-        + usize::from(app.subtitle.is_some())
+    let screen = (area.width, area.height);
+    let iw = ApprovalModalState::inner_width(area.width);
+    let subtitle = app.subtitle_rows(iw);
+    let total = app.body_lines.len();
+    let visible = app.visible_rows(screen);
+    let scroll = app.scroll.min(app.max_scroll(screen));
+    let modal_h = 4
+        + subtitle.len()
+        + visible
+        + usize::from(visible < total)
+        + app.choices.len()
         + usize::from(app.hunk_status.is_some())
         + usize::from(app.error_note.is_some());
-    let max_body = usize::from(area.height)
-        .saturating_sub(extra_rows + 2)
-        .max(3);
-    let body_count = app.body_lines.len().min(max_body);
-    let modal_h = (body_count + extra_rows)
-        .min(usize::from(area.height).saturating_sub(1))
-        .max(7) as u16;
-    let rect = centered_rect(area, modal_w, modal_h);
+    let modal_h = modal_h.min(usize::from(area.height)) as u16;
+    let rect = centered_rect(area, iw as u16 + 2, modal_h);
 
     if styled {
         paint_modal_shadow(buf, rect, area, theme);
@@ -244,91 +245,65 @@ fn render_approval_modal(
     let inner = block.inner(rect);
     block.render(rect, buf);
 
+    let input_y = inner.bottom().saturating_sub(1);
     let mut y = inner.y;
-    let iw = usize::from(inner.width);
+    // One row above the answer; on a screen too short for all of them, the
+    // last ones are left out.
+    let mut put = |line: Line<'_>, bg: RColor| {
+        if y < input_y {
+            let row = Rect::new(inner.x, y, inner.width, 1);
+            if styled {
+                fill_rect_bg(buf, row, bg);
+            }
+            Paragraph::new(line).render(row, buf);
+            y += 1;
+        }
+    };
+    let plain = |text: String, style: RStyle| Line::from(Span::styled(format!(" {text}"), style));
 
-    if let Some(sub) = &app.subtitle
-        && y < inner.bottom()
-    {
-        Paragraph::new(Line::from(Span::styled(
-            format!(" {}", fit_cells(sub, iw.saturating_sub(2))),
-            s(primary_fg, modal_bg, true),
-        )))
-        .render(Rect::new(inner.x, y, inner.width, 1), buf);
-        y += 1;
+    for row in subtitle {
+        put(plain(row, s(primary_fg, modal_bg, true)), modal_bg);
     }
-
-    // Action preview / syntax-highlighted diff body.
     let body_base = s(secondary_fg, code_bg, false);
-    for raw in app.body_lines.iter().take(body_count) {
-        if y + 3 >= inner.bottom() {
-            break;
-        }
-        let rrect = Rect::new(inner.x, y, inner.width, 1);
-        if styled {
-            fill_rect_bg(buf, rrect, code_bg);
-        }
+    for raw in app.body_lines.iter().skip(scroll).take(visible) {
         let mut parsed = ansi_to_ratatui_line(raw, body_base, styled);
         parsed.spans.insert(0, Span::styled(" ", body_base));
-        Paragraph::new(parsed).render(rrect, buf);
-        y += 1;
+        put(parsed, code_bg);
     }
-
-    // Interactive hunk selector bar when multiple hunks exist.
-    if let Some(hunk) = &app.hunk_status
-        && y + 2 < inner.bottom()
-    {
-        let hrect = Rect::new(inner.x, y, inner.width, 1);
-        if styled {
-            fill_rect_bg(buf, hrect, input_bg);
-        }
-        Paragraph::new(Line::from(Span::styled(
-            format!(" {}", fit_cells(hunk, iw.saturating_sub(2))),
-            s(accent_fg, input_bg, true),
-        )))
-        .render(hrect, buf);
-        y += 1;
+    if visible < total {
+        let (text, fg) = more_rows(scroll, visible, total, warning_fg, muted_fg);
+        put(plain(text, s(fg, code_bg, true)), code_bg);
     }
-
-    // Hairline divider before choices & input.
-    if y + 2 < inner.bottom() {
-        Paragraph::new(Line::from(Span::styled(
+    if let Some(hunk) = &app.hunk_status {
+        let text = fit_cells(hunk, iw.saturating_sub(2));
+        put(plain(text, s(accent_fg, input_bg, true)), input_bg);
+    }
+    put(
+        Line::from(Span::styled(
             "─".repeat(iw),
             s(hairline_fg, modal_bg, false),
-        )))
-        .render(Rect::new(inner.x, y, inner.width, 1), buf);
-        y += 1;
-    }
-
-    // Choices hint line (`[y] Allow · [a] Always · [n] Deny · [r] Deny and say why`).
-    if y + 1 < inner.bottom() {
+        )),
+        modal_bg,
+    );
+    for choices in &app.choices {
         let base = s(secondary_fg, modal_bg, false);
-        let mut parsed = ansi_to_ratatui_line(&app.choices_hint, base, styled);
+        let mut parsed = ansi_to_ratatui_line(choices, base, styled);
         parsed.spans.insert(0, Span::styled(" ", base));
-        Paragraph::new(parsed).render(Rect::new(inner.x, y, inner.width, 1), buf);
-        y += 1;
+        put(parsed, modal_bg);
     }
-
-    // Error feedback if user typed an invalid choice.
-    if let Some(err) = &app.error_note
-        && y + 1 < inner.bottom()
-    {
-        Paragraph::new(Line::from(Span::styled(
-            format!(" {}", fit_cells(err, iw.saturating_sub(2))),
-            s(danger_fg, modal_bg, false),
-        )))
-        .render(Rect::new(inner.x, y, inner.width, 1), buf);
+    if let Some(err) = &app.error_note {
+        let text = fit_cells(err, iw.saturating_sub(2));
+        put(plain(text, s(danger_fg, modal_bg, false)), modal_bg);
     }
 
     // Input prompt row (`Type a letter, then Enter [n]: <typed>`).
-    let input_y = inner.bottom().saturating_sub(1);
     let input_rect = Rect::new(inner.x, input_y, inner.width, 1);
     if styled {
         fill_rect_bg(buf, input_rect, input_bg);
     }
     let prompt_label = format!(" {} ", app.prompt);
     let typed_clean = safe(&app.typed);
-    let typed_fit = fit_cells(&typed_clean, iw.saturating_sub(prompt_label.width() + 2));
+    let typed_fit = fit_tail(&typed_clean, iw.saturating_sub(prompt_label.width() + 2));
     Paragraph::new(Line::from(vec![
         Span::styled(prompt_label.clone(), s(accent_fg, input_bg, true)),
         Span::styled(typed_fit.clone(), s(primary_fg, input_bg, false)),
@@ -368,13 +343,13 @@ fn render_ask_user_modal(
         st
     };
 
-    let modal_w = area.width.saturating_sub(6).clamp(40, 86);
-    let q_lines = wrap(&safe(&ask.question), usize::from(modal_w).saturating_sub(6));
-    let opt_count = ask.options.len() + usize::from(ask.allow_other);
-    let modal_h = (q_lines.len() + opt_count + 6 + usize::from(ask.error_note.is_some()))
-        .min(usize::from(area.height).saturating_sub(2))
-        .max(9) as u16;
-    let rect = centered_rect(area, modal_w, modal_h);
+    let iw = AskUserModalState::inner_width(area.width);
+    let rows = ask.rows(iw);
+    let (start, visible) = ask.window(&rows, area.height);
+    let modal_h =
+        4 + visible + usize::from(visible < rows.len()) + usize::from(ask.error_note.is_some());
+    let modal_h = modal_h.min(usize::from(area.height)) as u16;
+    let rect = centered_rect(area, iw as u16 + 2, modal_h);
 
     if styled {
         paint_modal_shadow(buf, rect, area, theme);
@@ -403,86 +378,84 @@ fn render_ask_user_modal(
     let inner = block.inner(rect);
     block.render(rect, buf);
 
+    let input_y = inner.bottom().saturating_sub(1);
     let mut y = inner.y;
-    let iw = usize::from(inner.width);
-
-    for ql in q_lines {
-        if y + 3 >= inner.bottom() {
-            break;
+    let mut put = |line: Line<'_>, bg: RColor| {
+        if y < input_y {
+            let row = Rect::new(inner.x, y, inner.width, 1);
+            if styled {
+                fill_rect_bg(buf, row, bg);
+            }
+            Paragraph::new(line).render(row, buf);
+            y += 1;
         }
-        Paragraph::new(Line::from(Span::styled(
-            format!(" {ql}"),
-            s(primary_fg, modal_bg, true),
-        )))
-        .render(Rect::new(inner.x, y, inner.width, 1), buf);
-        y += 1;
-    }
-    y += 1;
+    };
 
-    for (idx, opt) in ask.options.iter().enumerate() {
-        if y + 3 >= inner.bottom() {
-            break;
-        }
-        let selected = idx == ask.selected_idx && ask.typed.is_empty();
-        let rbg = if selected { input_bg } else { modal_bg };
-        let rrect = Rect::new(inner.x, y, inner.width, 1);
-        if styled {
-            fill_rect_bg(buf, rrect, rbg);
-        }
-        let marker = if selected { " ◉ " } else { " ○ " };
-        let text = fit_cells(opt, iw.saturating_sub(8));
-        Paragraph::new(Line::from(vec![
-            Span::styled(marker, s(accent_fg, rbg, true)),
-            Span::styled(format!("{}. ", idx + 1), s(accent_fg, rbg, true)),
-            Span::styled(
-                text,
-                s(
-                    if selected { primary_fg } else { secondary_fg },
-                    rbg,
-                    selected,
-                ),
-            ),
-        ]))
-        .render(rrect, buf);
-        y += 1;
+    for row in rows.iter().skip(start).take(visible) {
+        let Some(option) = row.option else {
+            let style = s(primary_fg, modal_bg, true);
+            put(
+                Line::from(Span::styled(format!(" {}", row.text), style)),
+                modal_bg,
+            );
+            continue;
+        };
+        let own = option == ask.options.len();
+        let selected = option == ask.selected_idx && ask.typed.is_empty() && !own;
+        let bg = if selected { input_bg } else { modal_bg };
+        let key = match (row.first, own) {
+            (false, _) => "      ".to_owned(),
+            (true, true) => " ○ o. ".to_owned(),
+            (true, false) => {
+                let marker = if selected { "◉" } else { "○" };
+                format!(" {marker} {}. ", option + 1)
+            }
+        };
+        let fg = match (selected, own) {
+            (true, _) => primary_fg,
+            (_, true) => muted_fg,
+            _ => secondary_fg,
+        };
+        put(
+            Line::from(vec![
+                Span::styled(key, s(accent_fg, bg, true)),
+                Span::styled(row.text.clone(), s(fg, bg, selected)),
+            ]),
+            bg,
+        );
     }
-    if ask.allow_other && y + 3 < inner.bottom() {
-        Paragraph::new(Line::from(vec![
-            Span::styled(" ○ ", s(muted_fg, modal_bg, false)),
-            Span::styled("o. ", s(accent_fg, modal_bg, true)),
-            Span::styled("Other (enter custom answer)", s(muted_fg, modal_bg, false)),
-        ]))
-        .render(Rect::new(inner.x, y, inner.width, 1), buf);
-        y += 1;
+    if visible < rows.len() {
+        let (text, fg) = more_rows(start, visible, rows.len(), accent_fg, muted_fg);
+        put(
+            Line::from(Span::styled(format!(" {text}"), s(fg, modal_bg, true))),
+            modal_bg,
+        );
     }
-
-    if let Some(err) = &ask.error_note
-        && y + 2 < inner.bottom()
-    {
-        Paragraph::new(Line::from(Span::styled(
-            format!(" {}", fit_cells(err, iw.saturating_sub(2))),
-            s(danger_fg, modal_bg, false),
-        )))
-        .render(Rect::new(inner.x, y, inner.width, 1), buf);
+    if let Some(err) = &ask.error_note {
+        let text = format!(" {}", fit_cells(err, iw.saturating_sub(2)));
+        put(
+            Line::from(Span::styled(text, s(danger_fg, modal_bg, false))),
+            modal_bg,
+        );
     }
-
-    let sep_y = inner.bottom().saturating_sub(2);
-    if sep_y > y {
-        Paragraph::new(Line::from(Span::styled(
+    put(
+        Line::from(Span::styled(
             "─".repeat(iw),
             s(hairline_fg, modal_bg, false),
-        )))
-        .render(Rect::new(inner.x, sep_y, inner.width, 1), buf);
-    }
+        )),
+        modal_bg,
+    );
 
-    let input_y = inner.bottom().saturating_sub(1);
     let input_rect = Rect::new(inner.x, input_y, inner.width, 1);
     if styled {
         fill_rect_bg(buf, input_rect, input_bg);
     }
     let prompt_text = ask.custom_prompt.as_deref().unwrap_or(&ask.hint);
     let prompt_label = format!(" {} ", fit_cells(prompt_text, iw / 2));
-    let typed_fit = fit_cells(&ask.typed, iw.saturating_sub(prompt_label.width() + 2));
+    let typed_fit = fit_tail(
+        &safe(&ask.typed),
+        iw.saturating_sub(prompt_label.width() + 2),
+    );
     Paragraph::new(Line::from(vec![
         Span::styled(prompt_label.clone(), s(accent_fg, input_bg, true)),
         Span::styled(typed_fit.clone(), s(primary_fg, input_bg, false)),
@@ -492,6 +465,22 @@ fn render_ask_user_modal(
     let cx = (inner.x + (prompt_label.width() + typed_fit.width()) as u16)
         .min(inner.right().saturating_sub(1));
     Some((cx, input_y))
+}
+
+/// What to say below a part of a longer list, and in which colour: that there
+/// is more to read, or only what has been read.
+fn more_rows(
+    start: usize,
+    visible: usize,
+    total: usize,
+    unread: RColor,
+    read: RColor,
+) -> (String, RColor) {
+    let below = total - start - visible;
+    match below {
+        0 => (format!("↑ {start} more above · PgUp"), read),
+        _ => (format!("↓ {below} more below · PgDn"), unread),
+    }
 }
 
 fn paint_modal_shadow(buf: &mut Buffer, modal: Rect, bounds: Rect, theme: Theme) {
