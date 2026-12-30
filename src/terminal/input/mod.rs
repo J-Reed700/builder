@@ -581,7 +581,11 @@ impl Composer {
         } else {
             Vec::new()
         };
-        panel_lines.extend(timeline::session_timeline_lines());
+        panel_lines.extend(timeline::session_timeline_card_lines(
+            panel_width,
+            theme::current(),
+            console::colors_enabled(),
+        ));
         let hint = self.interactive_hint(pending_reports);
         let popup_rows = self.popup_rows();
         let queued = peek_queued_prompts();
