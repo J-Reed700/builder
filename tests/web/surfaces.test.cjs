@@ -931,6 +931,11 @@ describe('misc contract edges', () => {
     expect(app.get('jump-latest').hidden).toBe(false);
     await app.click('jump-latest');
     expect(app.get('jump-latest').hidden).toBe(true);
+    // A message box that grows leaves the latest message in view, and a reader further up in place.
+    pane.scrollTop = 700; app.resizeComposer();
+    expect(pane.scrollTop).toBe(1000);
+    pane.scrollTop = 0; pane.dispatchEvent(new Event('scroll')); app.resizeComposer();
+    expect(pane.scrollTop).toBe(0);
     app.get('toast').hidden = false; await app.click('toast');
     expect(app.get('toast').hidden).toBe(true);
   });

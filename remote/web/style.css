@@ -541,7 +541,7 @@ footer > .hint { text-align: center; }
 
 /* Stacked Toasts & Errors (Never Overlapping) */
 .notifications {
-  position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%);
+  position: fixed; top: 60px; left: 50%; transform: translateX(-50%);
   width: min(560px, calc(100% - 28px)); z-index: 20;
   display: flex; flex-direction: column; gap: 8px; pointer-events: none;
 }
@@ -796,7 +796,7 @@ dialog.wide { width: min(740px, 94%); }
   .desktop-only { display: none; }
   dialog { width: 100%; max-width: none; margin: auto 0 0; border-radius: 20px 20px 0 0; padding: 18px 14px; }
   .dialog-actions button { flex: 1; }
-  .notifications { bottom: 12px; width: calc(100% - 24px); }
+  .notifications { width: calc(100% - 24px); }
 }
 /* Subagents and their worktrees, split diffs with comments, turns, MCP apps */
 @keyframes pulseDot {

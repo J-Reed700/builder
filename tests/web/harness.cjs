@@ -38,6 +38,8 @@ async function boot(options = {}) {
     listeners.push(args); add(...args);
   });
   const mediaListeners = new Map();
+  let resized;
+  window.ResizeObserver = class { constructor(fn) { resized = fn; } observe() {} };
   window.matchMedia = jest.fn(query => ({
     matches: (query === '(pointer: coarse)' && !!options.touch) || (query === '(prefers-color-scheme: light)' && !!options.prefersLight),
     addEventListener: (_, handler) => mediaListeners.set(query, handler),
@@ -106,6 +108,7 @@ async function boot(options = {}) {
     async submit(id) { get(id).dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); await flush(); },
     async login(remember = false) { get('token').value = '  fixture-token  '; get('remember').checked = remember; await app.submit('connect'); },
     async open(id = 'one') { const index = chats.findIndex(c => c.id === id); get('sessions').querySelectorAll('button.session-btn')[index].click(); await flush(); },
+    resizeComposer() { resized(); },
     async poll() { await jest.advanceTimersByTimeAsync(1200); },
     posts(path = '/api/run') { return calls.filter(c => c.method === 'POST' && c.path === path); },
     cleanup() { listeners.forEach(args => document.removeEventListener(...args)); jest.clearAllTimers(); jest.useRealTimers(); },

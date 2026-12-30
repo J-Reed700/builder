@@ -100,6 +100,24 @@ document.addEventListener('pointerdown', wake);
 document.addEventListener('keydown', wake);
 document.addEventListener('visibilitychange', () => { if (!document.hidden && app.token && !$('app').hidden) { idleSteps = 0; refresh().finally(schedulePoll); } });
 
+// The host sends a status when something happens, not while a subagent waits for its
+// model, so the page counts the time in between. The next status puts it right.
+let countTimer = null, countedAt = 0;
+function countOn() {
+  clearTimeout(countTimer);
+  countTimer = null; countedAt = Date.now();
+  if (!app.subagents.some(sa => isSubagentActive(sa.status))) return;
+  countTimer = setTimeout(() => {
+    const passed = Date.now() - countedAt;
+    app.subagents = app.subagents.map(sa => {
+      if (sa.status === 'waiting_for_slot') return { ...sa, wait_elapsed_ms: sa.wait_elapsed_ms + passed };
+      return isSubagentActive(sa.status) ? { ...sa, elapsed_ms: sa.elapsed_ms + passed } : sa;
+    });
+    renderSubagents(); renderWorktrees();
+    countOn();
+  }, 1000);
+}
+
 async function applyStatus(result) {
   if (!app.token) return;
   app.states = result.states; app.subagents = result.subagents || []; app.subagentApprovals = result.subagent_approvals || []; app.subagentSlots = result.subagent_slots || [];
@@ -111,7 +129,7 @@ async function applyStatus(result) {
   const current = state().approval_mode || $('approval-mode').value;
   $('permission').textContent = { ask: 'Changes need approval', 'read-only': 'Read only', trust: 'Auto · all tools approved' }[current];
   $('permission').setAttribute('data-mode', current);
-  renderSessions(); renderSubagents(); renderWorktrees();
+  renderSessions(); renderSubagents(); renderWorktrees(); countOn();
   const allKey = app.states.map(s => s.run_id + ':' + s.phase).join('|');
   const activeSubagents = app.subagents.some(sa => isSubagentActive(sa.status));
   const quiet = allKey === runsKey && !activeSubagents && !app.states.some(s => active(s) || s.phase === 'maintaining');

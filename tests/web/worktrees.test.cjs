@@ -129,6 +129,11 @@ describe('subagents and their worktrees', () => {
       'Waiting for slotTask waitingfixture1/1 slots busy · #1 · wait 3.1s',
     ]);
 
+    // The page counts on between two statuses.
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(rows[0].textContent).toContain('12.2s · 12.4k tok');
+    expect(rows[1].textContent).toContain('wait 4.1s');
+
     const press = async (row, name) => { [...row.querySelectorAll('button')].find(b => b.textContent === name).click(); await app.flush(); };
     await press(rows[0], 'Inspect');
     expect(app.get('subagent-dialog').open).toBe(true);

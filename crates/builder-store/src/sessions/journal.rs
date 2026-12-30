@@ -421,7 +421,7 @@ fn build_turn_timeline(
     };
 
     for (seq, msg) in messages {
-        if msg.role == Role::User {
+        if msg.is_from_user() {
             if let Some(prev) = current.take() {
                 flush_turn(
                     prev,
@@ -491,7 +491,10 @@ fn build_turn_timeline(
                     sys_bytes = sys_bytes.saturating_add(len);
                 }
             }
-            Role::User => {}
+            // A note of the runtime's own.
+            Role::User => {
+                sys_bytes = sys_bytes.saturating_add(msg.content.as_deref().map_or(0, str::len));
+            }
         }
     }
 
@@ -513,6 +516,7 @@ fn build_turn_timeline(
 mod tests {
     use super::*;
     use builder_core::domain::{
+        markers::RUNTIME_PREFIX,
         protocol::{Function, ToolCall},
         session::{
             FileCheckpointRepository, SessionRepository, TurnFileCheckpointInput, TurnRepository,
@@ -564,6 +568,9 @@ mod tests {
         store
             .append(&id, &Message::text(Role::Assistant, "Read auth.rs."))
             .unwrap();
+        // A subagent's report belongs to the turn it arrives in.
+        let note = format!("{RUNTIME_PREFIX}] A subagent finished.");
+        store.append(&id, &Message::text(Role::User, note)).unwrap();
 
         // Turn 2: edit file with checkpoint
         store
@@ -612,7 +619,7 @@ mod tests {
         let t1 = &timeline[0];
         assert_eq!(t1.turn_index, 1);
         assert_eq!(t1.user_seq, turn1_seq);
-        assert!(t1.end_seq > turn1_seq);
+        assert_eq!(t1.end_seq, turn2_seq - 1);
         assert_eq!(t1.label, "Inspect auth.rs");
         assert_eq!(t1.tool_count, 1);
         assert!(t1.checkpoint_files.is_empty());

@@ -1,6 +1,7 @@
 // The turns of the open chat: a slider to look back at one, about how many tokens it took, and a new chat started from it.
 import { api } from '../core/api.js';
 import { $, error, fmtTokens, guard, notice, setText } from '../core/dom.js';
+import { isActiveTurn } from '../core/messages.js';
 import { active, app, onSessionOpen, state } from '../core/state.js';
 import { openSession, sessions } from './sessions.js';
 
@@ -56,7 +57,7 @@ export async function loadTimeline() {
  * asks only when a message was sent or taken back, or a run has ended, and not
  * with every tool call. */
 export function refreshTimeline() {
-  const asked = app.items.findLast(item => item.active && item.message.role === 'user')?.seq;
+  const asked = app.items.findLast(isActiveTurn)?.seq;
   const key = [app.selected, asked, active(state()) || state().transcript_version].join('|');
   if (key === loadedKey) { renderTurn(selectedIndex); return; }
   loadedKey = key;

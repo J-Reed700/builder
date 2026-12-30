@@ -143,6 +143,10 @@ describe('the turns of a chat', () => {
       run.transcript_version = version; run.notices.push(`step ${version}`);
       await app.poll();
     }
+    // Nor does a subagent's report start a turn.
+    app.messages.get('one').push(entry(4, 'user', '[Builder runtime, not a new request] A subagent finished.'));
+    run.transcript_version = 5;
+    await app.poll();
     expect(asked()).toBe(first);
 
     run.phase = 'complete';

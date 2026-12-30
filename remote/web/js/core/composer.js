@@ -3,6 +3,7 @@ import { $, el, error, folderLabel, setText } from './dom.js';
 import { icon } from './icons.js';
 import { renderInspector } from './inspector.js';
 import { prose } from './markdown.js';
+import { isActiveTurn } from './messages.js';
 import { active, app, busy, compacting, draftKey, phaseLabel, state } from './state.js';
 
 export const drafts = new Map();
@@ -100,7 +101,7 @@ export function controls() {
   $('archive-option').hidden = !app.selected;
   $('empty').hidden = app.items.length > 0 || busy(); $('chat-tools').hidden = !app.selected;
   for (const id of ['rename', 'archive-chat', 'rewind', 'undo', 'clear-chat', 'compact']) $(id).disabled = pending || busy() || s.phase === 'maintaining' || !app.info;
-  const noUserTurn = !!archived || !app.items.some(e => e.active && e.message.role === 'user');
+  const noUserTurn = !!archived || !app.items.some(isActiveTurn);
   $('rewind').disabled ||= noUserTurn;
   $('undo').disabled ||= noUserTurn;
   $('clear-chat').disabled ||= noUserTurn;
