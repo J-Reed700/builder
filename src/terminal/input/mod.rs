@@ -30,7 +30,7 @@ use crate::terminal::ui::{
     viewport::PopupRow,
 };
 use buffer::{Buffer, Draft};
-use commands::{MAX_VISIBLE_ROWS, Suggestion, command_suggestions, format_menu};
+use commands::{MAX_VISIBLE_ROWS, Suggestion, command_suggestions, format_popup_rows};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use file_picker::{FileIndex, FileMatch};
 use fuzzy::fuzzy_score;
@@ -129,6 +129,13 @@ pub fn peek_queued_prompts() -> Vec<String> {
 pub fn typed_ahead_preview() -> String {
     let queue = prompt_queue().lock().unwrap_or_else(|e| e.into_inner());
     queue.draft_preview()
+}
+
+/// What has been typed during the turn and not queued yet, plus the cursor
+/// column in terminal cells.
+pub fn typed_ahead_preview_with_cursor() -> (String, usize) {
+    let queue = prompt_queue().lock().unwrap_or_else(|e| e.into_inner());
+    queue.draft_preview_with_cursor()
 }
 
 /// Put the queued prompts back into the draft the next composer opens with.
@@ -986,8 +993,16 @@ impl Composer {
                 return ActivePopup::Files { start, matches };
             }
         }
-        if self.buffer.pastes() == 0 && self.buffer.files() == 0 && self.buffer.images() == 0 {
-            let items = command_suggestions(&self.buffer.content());
+        if self.palette.is_some()
+            || (self.buffer.pastes() == 0 && self.buffer.files() == 0 && self.buffer.images() == 0)
+        {
+            let content = self.buffer.content();
+            let query = if self.palette.is_some() {
+                format!("/{}", content.trim_start().trim_start_matches('/'))
+            } else {
+                content
+            };
+            let items = command_suggestions(&query);
             if !items.is_empty() {
                 return ActivePopup::Commands(items);
             }
@@ -998,17 +1013,7 @@ impl Composer {
     fn popup_rows(&mut self) -> Vec<PopupRow> {
         match self.active_popup() {
             ActivePopup::None => Vec::new(),
-            ActivePopup::Commands(options) => {
-                format_menu(&options, self.completion, MAX_VISIBLE_ROWS)
-                    .into_iter()
-                    .map(|text| PopupRow {
-                        selected: text.starts_with('›'),
-                        text,
-                        anchor_hint: None,
-                        match_indices: Vec::new(),
-                    })
-                    .collect()
-            }
+            ActivePopup::Commands(options) => format_popup_rows(&options, self.completion),
             ActivePopup::Files { matches, .. } => {
                 let visible = MAX_VISIBLE_ROWS.min(matches.len());
                 let selected = self.completion % matches.len();
@@ -1061,15 +1066,7 @@ impl Composer {
                         }
                     })
                     .collect();
-                format_menu(&items, selected, MAX_VISIBLE_ROWS)
-                    .into_iter()
-                    .map(|text| PopupRow {
-                        selected: text.starts_with('›'),
-                        text,
-                        anchor_hint: None,
-                        match_indices: Vec::new(),
-                    })
-                    .collect()
+                format_popup_rows(&items, selected)
             }
         }
     }
@@ -1602,6 +1599,10 @@ impl Composer {
     fn insert(&mut self, text: &str) {
         self.completion = 0;
         self.menu_dismissed = false;
+        // Command Palette already seeds `/`; typing `/` again should not turn it into `//`.
+        if self.palette.is_some() && text == "/" && self.buffer.content().trim() == "/" {
+            return;
+        }
         if let Err(error) = self.buffer.insert(text, false) {
             self.note = error.into();
         }
@@ -2092,6 +2093,23 @@ mod tests {
         assert_eq!(editor.buffer.content(), "fix the parser");
         editor.handle(ctrl_k(), 80);
         editor.handle(key(KeyCode::Char('c'), KeyModifiers::CONTROL), 80);
+        assert_eq!(editor.buffer.content(), "fix the parser");
+
+        // Typing `/` after opening the palette must not double it to `//`.
+        editor.handle(ctrl_k(), 80);
+        editor.insert("/");
+        editor.insert("rou");
+        assert_eq!(editor.buffer.content(), "/rou");
+        let rows = editor.popup_rows();
+        assert!(rows[0].text.contains("/routing"), "{rows:?}");
+        // Backspacing the leading `/` and typing plain text still filters commands.
+        editor.buffer.clear();
+        editor.insert("rou");
+        let rows = editor.popup_rows();
+        assert!(rows[0].text.contains("/routing"), "{rows:?}");
+        editor.handle(key(KeyCode::Enter, KeyModifiers::NONE), 80);
+        assert_eq!(editor.buffer.content().trim(), "/routing");
+        editor.handle(key(KeyCode::Esc, KeyModifiers::NONE), 80);
         assert_eq!(editor.buffer.content(), "fix the parser");
 
         editor.buffer.clear();

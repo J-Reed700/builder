@@ -460,6 +460,7 @@ pub struct TuiState {
     pub tick: u64,
     pub hit_regions: Vec<HitRegion>,
     pub live_turn_input: String,
+    pub live_turn_cursor: usize,
     active_turn: Option<ActiveTurn>,
 }
 
@@ -497,6 +498,7 @@ impl TuiState {
             tick: 0,
             hit_regions: Vec::new(),
             live_turn_input: String::new(),
+            live_turn_cursor: 0,
             active_turn: None,
         }
     }
@@ -727,6 +729,7 @@ impl TuiState {
     pub fn set_compaction(&mut self, progress: Option<(String, f64)>) {
         if progress.is_none() {
             self.live_turn_input.clear();
+            self.live_turn_cursor = 0;
         }
         let started = self.working.as_ref().map(|banner| banner.started_at);
         self.working = progress.map(|(stage, fraction)| {

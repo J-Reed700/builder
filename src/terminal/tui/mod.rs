@@ -314,6 +314,9 @@ pub fn start_turn() {
     with_active(|active| {
         active.state.composer_active = false;
         active.state.live_turn_input.clear();
+        active.state.live_turn_cursor = 0;
+        active.state.composer.palette_open = false;
+        active.state.composer.popup_rows.clear();
         active.state.composer.subagent_dock_lines.clear();
         active.state.composer.panel_lines.clear();
         active.state.start_turn();
@@ -338,10 +341,17 @@ pub fn on_agent_event(event: AgentEvent) {
 }
 
 /// Update live turn type-ahead input & queued prompt previews while a turn runs.
-pub fn sync_turn_typeahead(draft_preview: String, queued: Vec<String>) {
+pub fn sync_turn_typeahead(draft_preview: String, cursor_col: usize, queued: Vec<String>) {
     with_active(|active| {
+        let popup_rows = if draft_preview.contains(" ⏎ ") {
+            Vec::new()
+        } else {
+            crate::terminal::input::commands::command_popup_rows(&draft_preview, 0)
+        };
         active.state.live_turn_input = draft_preview;
+        active.state.live_turn_cursor = cursor_col;
         active.state.composer.queued_prompts = queued;
+        active.state.composer.popup_rows = popup_rows;
         flush_locked(active);
     });
 }
@@ -370,6 +380,8 @@ pub fn finish_turn(interrupted: bool) {
     with_active(|active| {
         active.state.finish_turn(interrupted);
         active.state.live_turn_input.clear();
+        active.state.live_turn_cursor = 0;
+        active.state.composer.popup_rows.clear();
         sync_live_subagent_dock(active);
         flush_locked(active);
     });

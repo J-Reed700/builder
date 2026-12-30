@@ -212,7 +212,8 @@ pub fn render_dock(
     }
 
     // 3. Queued steering prompts strip (`↳ Queued: ...`).
-    for queued in f.queued_prompts.iter().take(queued_rows) {
+    let shown_queued = f.queued_prompts.len().min(queued_rows);
+    for (idx, queued) in f.queued_prompts.iter().take(shown_queued).enumerate() {
         if y >= area.bottom() {
             break;
         }
@@ -220,7 +221,12 @@ pub fn render_dock(
         if styled {
             fill_rect_bg(buf, rect, badge_bg);
         }
-        let right_tag = "next turn";
+        let is_last = idx + 1 == f.queued_prompts.len();
+        let right_tag = if is_last && !state.composer_active && state.live_turn_input.is_empty() {
+            "↑ edit · next turn"
+        } else {
+            "next turn"
+        };
         let preview = fit_cells(queued, w.saturating_sub(16 + right_tag.width()));
         let gap = w.saturating_sub(13 + preview.width() + right_tag.width() + 2);
         Paragraph::new(Line::from(vec![
@@ -287,9 +293,25 @@ pub fn render_dock(
 
     // 7. Pinned Elevated Multiline Composer Body (`card_bg` + electric left accent rail `▌`).
     let editor_top_y = y;
-    // The end of a long draft is what is being typed, so that is what shows.
-    let turn_draft = (!state.composer_active && !state.live_turn_input.is_empty())
-        .then(|| fit_tail(&state.live_turn_input, w.saturating_sub(8)));
+    // Show a window around the cursor when editing a long type-ahead draft.
+    let turn_avail = w.saturating_sub(8);
+    let turn_draft = (!state.composer_active && !state.live_turn_input.is_empty()).then(|| {
+        let total_w = state.live_turn_input.width();
+        if total_w <= turn_avail {
+            (
+                state.live_turn_input.clone(),
+                state.live_turn_cursor.min(total_w),
+            )
+        } else {
+            let tail = fit_tail(&state.live_turn_input, turn_avail);
+            let hidden = total_w.saturating_sub(tail.width());
+            let cursor_in_tail = state
+                .live_turn_cursor
+                .saturating_sub(hidden)
+                .min(tail.width());
+            (tail, cursor_in_tail)
+        }
+    });
     for row_idx in 0..visible_editor {
         if y >= area.bottom() {
             break;
@@ -309,13 +331,15 @@ pub fn render_dock(
             Span::styled(prompt, s(accent_bar_color, card_bg, true)),
         ];
 
-        if let Some(draft) = &turn_draft {
+        if let Some((draft, _)) = &turn_draft {
             spans.push(Span::styled(draft.clone(), s(primary_fg, card_bg, false)));
         } else if !state.composer_active && state.working.is_some() {
-            spans.push(Span::styled(
-                "Type to queue next prompt · Esc or ^C to pause…",
-                s(muted_fg, card_bg, false),
-            ));
+            let placeholder = if f.queued_prompts.is_empty() {
+                "Type to queue next prompt · Esc or ^C to pause…"
+            } else {
+                "Type to queue next prompt · ↑ edit queued · Esc or ^C to pause…"
+            };
+            spans.push(Span::styled(placeholder, s(muted_fg, card_bg, false)));
         } else if !state.composer_active {
             if row_idx == 0 {
                 spans.push(Span::styled("Working…", s(muted_fg, card_bg, false)));
@@ -478,6 +502,12 @@ pub fn render_dock(
         Some((
             cx.min(area.right().saturating_sub(1)),
             cy.min(area.bottom().saturating_sub(1)),
+        ))
+    } else if let Some((_, col)) = &turn_draft {
+        let cx = area.x + 5 + *col as u16;
+        Some((
+            cx.min(area.right().saturating_sub(1)),
+            editor_top_y.min(area.bottom().saturating_sub(1)),
         ))
     } else {
         None

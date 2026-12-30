@@ -180,9 +180,11 @@ class App:
 
     def box(self):
         """What the message box holds."""
-        found = self.screen.find(" › ")
-        assert found, f"no message box:\n{self.screen.text()}"
-        return self.screen.lines()[found[1] - 1].split("› ", 1)[1].strip()
+        lines = self.screen.lines()
+        for line in reversed(lines):
+            if " › " in line:
+                return line.split("› ", 1)[1].strip()
+        assert False, f"no message box:\n{self.screen.text()}"
 
     # Hands
 
@@ -282,16 +284,30 @@ def streaming(start):
     app.until("typing during an answer", lambda: app.box() == "what next")
     app.press("\r")
     app.shows("Queued: what next")
+    app.shows("↑ edit · next turn")
+    app.press("\x1b[A")
+    app.until("up arrow recalls queued prompt", lambda: app.box() == "what next")
+    app.hides("Queued: what next")
+    app.press("\x1b[D" * 4 + "is ")
+    app.until("editing recalled prompt mid-line", lambda: app.box() == "what is next")
+    app.press("\r")
+    app.shows("Queued: what is next")
     app.press("x")
     app.until("the box after queueing", lambda: app.box() == "x")
     app.press("\x7f")
+    app.press("/rou")
+    app.shows("/routing")
+    app.press("\t")
+    app.until("tab completed during turn", lambda: app.box() == "/routing")
+    app.press(CTRL_U)
+    app.hides("/routing")
 
     app.click(JUMP)
     app.hides(JUMP)
     newest = app.rows()[-1]
     app.until("following the answer again", lambda: app.rows() and app.rows()[-1] > newest)
     Endpoint.release.set()
-    app.shows("Answer to what next.", 8)
+    app.shows("Answer to what is next.", 8)
 
 
 def pausing(start):
@@ -345,6 +361,9 @@ def panels(start):
     for open_palette in (lambda: app.press(CTRL_K), lambda: app.click("^K")):
         open_palette()
         app.shows("Command Palette")
+        app.press("/rou")
+        app.shows("/routing")
+        app.press(CTRL_U)
         app.press("theme")
         app.shows("/theme")
         app.press(ESC)
