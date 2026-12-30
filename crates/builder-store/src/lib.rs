@@ -103,6 +103,18 @@ fn sql_placeholders(start: usize, count: usize) -> String {
     out
 }
 
+/// SQL for [`Message::is_from_user`] on a row of `messages`.
+///
+/// [`Message::is_from_user`]: builder_core::domain::protocol::Message::is_from_user
+fn from_user() -> String {
+    use builder_core::domain::markers::RUNTIME_PREFIX;
+    format!(
+        "(json_extract(body,'$.role')='user'
+          AND substr(COALESCE(json_extract(body,'$.content'),''),1,{})<>'{RUNTIME_PREFIX}')",
+        RUNTIME_PREFIX.chars().count()
+    )
+}
+
 fn now() -> String {
     chrono::Utc::now().to_rfc3339()
 }

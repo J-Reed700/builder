@@ -1386,6 +1386,62 @@ fn a_journal_from_the_build_that_priced_calls_still_opens_and_resumes() {
 }
 
 #[test]
+fn a_runtime_note_belongs_to_the_turn_it_arrives_in() {
+    use builder_core::domain::{
+        markers::{ATTACHMENT_HEADER, RUNTIME_PREFIX},
+        memory::MemoryRepository,
+        protocol::{Message, Role},
+        research::ResearchRepository,
+    };
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let id = store
+        .create("note", "local", home.path(), "system")
+        .unwrap();
+    let mut sent = vec![
+        Message::text(Role::User, format!("{ATTACHMENT_HEADER}a.rs")),
+        Message {
+            content: None,
+            ..Message::text(Role::User, "")
+        },
+    ];
+    for message in &sent {
+        store.append(&id, message).unwrap();
+    }
+    store
+        .interrupt_turn_with_context(&id, Some("fix the lock"), Some("[Attached file: a.rs]"))
+        .unwrap();
+    sent.push(Message::text(Role::User, "fix the lock"));
+    let request = store.latest_user_seq(&id).unwrap();
+    let note = Message::text(
+        Role::User,
+        format!("{RUNTIME_PREFIX}, not a new request] a report"),
+    );
+    store.append(&id, &note).unwrap();
+
+    // Every query agrees with `Message::is_from_user`.
+    assert!(sent.iter().all(Message::is_from_user) && !note.is_from_user());
+    let said: Vec<Message> = store
+        .user_sources(&id)
+        .unwrap()
+        .into_iter()
+        .map(|(_, message)| message)
+        .collect();
+    assert_eq!(said, sent);
+    assert_eq!(store.memory_user_messages(&id, 0, 8).unwrap().len(), 3);
+    assert_eq!(store.memory_latest_user(&id).unwrap().unwrap().0, request);
+    assert_eq!(store.research_user_query(&id).unwrap(), "fix the lock");
+    assert_eq!(store.latest_user_seq(&id).unwrap(), request);
+    assert!(store.turn_context(&id).unwrap().is_some());
+    assert_eq!(store.active_user_turn_seqs(&id).unwrap().len(), 3);
+
+    // The model still has to answer it, and a rewind takes it with its turn.
+    assert!(store.chat_pending(&id).unwrap());
+    assert_eq!(rewind(&mut store, &id).unwrap().0, "fix the lock");
+    assert!(!store.messages(&id).unwrap().contains(&note));
+}
+
+#[test]
 fn turn_context_follows_its_turn_and_never_becomes_the_prompt() {
     use builder_core::domain::protocol::{Message, Role};
     let home = tempfile::tempdir().unwrap();
