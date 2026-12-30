@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TERMINAL_SUITES = [
     "terminal/smoke.py", "terminal/interrupt.py", "terminal/compact.py",
     "terminal/pipeline.py", "terminal/memory.py", "terminal/review_panel.py",
-    "terminal/next_gen_ui.py",
+    "terminal/next_gen_ui.py", "terminal/fullscreen.py",
 ]
 
 
