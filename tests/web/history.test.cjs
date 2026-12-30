@@ -186,6 +186,7 @@ test('on a phone the page itself scrolls: a new message leaves a reader scrolled
   await ready(); await app.open();
   const page = { scrollHeight: 2000, scrollTop: 0, clientHeight: 500 };
   Object.defineProperty(document, 'scrollingElement', { configurable: true, get: () => page });
+  document.dispatchEvent(new Event('scroll'));
   try {
     app.messages.get('one').push(entry(3, 'assistant', 'New answer'));
     app.state.states = [{ session: 'one', run_id: 'r', phase: 'complete', notices: [], transcript_version: 3 }]; await app.poll();

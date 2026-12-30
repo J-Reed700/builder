@@ -1,0 +1,79 @@
+// What the preview's script says about an element, and that a pick never reaches the page.
+const { readFileSync } = require('node:fs');
+const { join } = require('node:path');
+const script = readFileSync(join(__dirname, '../../desktop/src/pick.js'), 'utf8');
+
+let invoke, clicks, pointed;
+beforeAll(() => {
+  invoke = jest.fn();
+  window.__TAURI_INTERNALS__ = { invoke: (...args) => invoke(...args) };
+  // Absent from jsdom.
+  document.adoptedStyleSheets = [];
+  window.CSSStyleSheet.prototype.replaceSync = () => {};
+  window.CSS ??= {};
+  window.CSS.escape ??= text => text.replace(/[^\w-]/g, '\\$&');
+  document.elementFromPoint = () => pointed;
+  window.eval(script);
+});
+beforeEach(() => {
+  invoke = jest.fn(); clicks = 0;
+  document.body.innerHTML = '<main><ul><li><button class="add">Add</button></li><li><button class="add">Add</button></li></ul><p id="a.b">Hello</p><div data-testid="total">$3</div></main>';
+  document.body.onclick = () => clicks++;
+});
+afterEach(() => window.__builderPick(false));
+
+const send = (type, target) => {
+  const event = Object.assign(new Event(type, { bubbles: true, cancelable: true }), { clientX: 1, clientY: 1 });
+  target.dispatchEvent(event);
+  return event;
+};
+function pick(element) {
+  pointed = element;
+  window.__builderPick(true);
+  for (const type of ['pointermove', 'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) send(type, element);
+  return invoke.mock.calls.at(-1)?.[1]?.element;
+}
+
+test('a selector matches the element alone', () => {
+  for (const find of ['li:nth-of-type(2) button', 'p', '[data-testid]', 'main', 'ul']) {
+    const element = document.querySelector(find);
+    const { selector } = pick(element);
+    expect([...document.querySelectorAll(selector)]).toEqual([element]);
+  }
+});
+
+test('the press that picks is kept from the page, and later ones are not', () => {
+  const now = jest.spyOn(performance, 'now').mockReturnValue(1000);
+  const button = document.querySelector('button');
+  expect(pick(button)).toMatchObject({ tag: '<button class="add">', size: '0×0' });
+  expect(invoke).toHaveBeenCalledTimes(1);
+  expect(clicks).toBe(0);
+  now.mockReturnValue(2000);
+  send('click', button);
+  expect(clicks).toBe(1);
+  now.mockRestore();
+});
+
+test('Escape ends picking and removes the outline', () => {
+  pointed = document.querySelector('button');
+  window.__builderPick(true);
+  send('pointermove', pointed);
+  const outlines = () => document.documentElement.querySelectorAll(':scope > div').length;
+  expect(outlines()).toBe(2);
+  window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+  expect(outlines()).toBe(0);
+  expect(invoke).toHaveBeenCalledWith('preview_pick_ended');
+  expect(document.adoptedStyleSheets).toEqual([]);
+});
+
+test('frameworks say which component and file an element comes from', () => {
+  const [first, second] = document.querySelectorAll('button');
+  function AddButton() {}
+  first.__reactFiber$x = { type: 'button', _debugSource: { fileName: '/site/Add.jsx', lineNumber: 4 }, return: { type: AddButton } };
+  expect(pick(first)).toMatchObject({ component: 'AddButton', source: '/site/Add.jsx:4' });
+  // One-letter names come from a production build.
+  second.__reactFiber$x = { type: 'button', return: { type: { b() {} }.b } };
+  expect(pick(second)).toMatchObject({ component: '', source: '' });
+  document.querySelector('main').__vueParentComponent = { type: { __name: 'Shop', __file: 'src/Shop.vue' } };
+  expect(pick(document.querySelector('p'))).toMatchObject({ component: 'Shop', source: 'src/Shop.vue' });
+});

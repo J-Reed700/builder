@@ -94,7 +94,7 @@ function movePalette(step) {
 }
 
 const SIDEBAR_KEY = 'builder-remote-sidebar';
-function setSidebarCollapsed(collapsed) {
+export function setSidebarCollapsed(collapsed) {
   app.sidebarCollapsed = collapsed;
   $('app').setAttribute('data-sidebar-collapsed', String(collapsed));
   $('sidebar-toggle').setAttribute('aria-pressed', String(collapsed));

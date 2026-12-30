@@ -23,7 +23,7 @@ let following = true;
 function updateJumpButton() { following = atEnd(); $('jump-latest').hidden = !app.items.length || following; }
 
 export function renderMessages() {
-  const bottom = atEnd();
+  const bottom = following || atEnd();
   patchMessages($('messages'), app.items, { onRewind: rewindHandler });
   $('older').hidden = app.nextBefore === null || app.viewLimited;
   controls();
@@ -51,7 +51,8 @@ export async function history(older = false) {
 $('jump-latest').onclick = () => scrollToEnd();
 document.querySelector('.conversation').addEventListener('scroll', updateJumpButton);
 document.addEventListener('scroll', updateJumpButton);
-// A message box that grows, as with an attached comment, takes its room from the chat.
-new ResizeObserver(() => { if (following) scrollToEnd(); }).observe(document.querySelector('footer'));
+// Whatever appears beside the chat, such as an approval or a longer message, takes its room from it.
+const room = new ResizeObserver(() => { if (following) scrollToEnd(); });
+for (const part of ['.conversation', 'footer']) room.observe(document.querySelector(part));
 $('older').onclick = guard(() => history(true));
 $('archived').onchange = () => { app.epoch++; app.viewLimited = false; app.items = []; app.nextBefore = null; renderMessages(); guard(() => history())(); };

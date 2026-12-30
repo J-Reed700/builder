@@ -1,0 +1,6 @@
+{
+  "identifier": "start",
+  "description": "The window that asks which project to open.",
+  "webviews": ["start"],
+  "permissions": ["allow-start-projects", "allow-start-open"]
+}

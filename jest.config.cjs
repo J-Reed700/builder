@@ -2,7 +2,7 @@ module.exports = {
   watchman: false,
   testEnvironment: 'jsdom',
   testEnvironmentOptions: { url: 'http://localhost/' },
-  testMatch: ['<rootDir>/tests/web/**/*.test.cjs'],
+  testMatch: ['<rootDir>/tests/web/**/*.test.cjs', '<rootDir>/tests/desktop/**/*.test.cjs'],
   collectCoverageFrom: ['remote/web/**/*.js'],
   coverageDirectory: 'coverage/web',
   coverageReporters: ['text', 'html', 'lcov', 'json-summary', 'json'],

@@ -17,14 +17,15 @@ env:
   # Nothing here reads debug information, and it is slow to build and to cache.
   CARGO_PROFILE_DEV_DEBUG: 0
 jobs:
-  # What a pull request can affect. Anything not known to be only documentation
-  # or only the web client counts as Rust, which runs everything, and so does
-  # every run outside a pull request.
+  # What a pull request can affect. Anything not known to be only documentation,
+  # the web client or the desktop app counts as Rust, which runs everything, and
+  # so does every run outside a pull request.
   changes:
     runs-on: ubuntu-latest
     outputs:
       rust: ${{ steps.parts.outputs.rust }}
       web: ${{ steps.parts.outputs.web }}
+      desktop: ${{ steps.parts.outputs.desktop }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -34,10 +35,10 @@ jobs:
         shell: bash
         run: |
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-            git diff --name-only --no-renames HEAD^1 HEAD | python3 scripts/changed_parts.py | tee -a "$GITHUB_OUTPUT"
+            git diff --name-only --no-renames HEAD^1 HEAD
           else
-            printf 'rust=true\nweb=true\n' | tee -a "$GITHUB_OUTPUT"
-          fi
+            git ls-files
+          fi | python3 scripts/changed_parts.py | tee -a "$GITHUB_OUTPUT"
   check:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
@@ -157,6 +158,48 @@ jobs:
         run: node tests/web/remote_web.cjs
       - run: cargo test --locked --package builder-remote-protocol
       - run: cargo test --locked --package builder --test remote
+  # The app in desktop/, which has a workspace and a lock file of its own.
+  desktop:
+    needs: changes
+    if: needs.changes.outputs.desktop != '[]'
+    name: desktop (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(needs.changes.outputs.desktop) }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: System packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes libwebkit2gtk-4.1-dev librsvg2-dev libxdo-dev dbus xvfb
+      - run: cargo fmt --check
+        working-directory: desktop
+      - run: cargo clippy --all-targets --locked -- -D warnings
+        working-directory: desktop
+      - run: cargo test --locked
+        working-directory: desktop
+      - run: cargo build --locked
+        working-directory: desktop
+      - name: Real windows (Linux)
+        if: runner.os == 'Linux'
+        run: dbus-run-session -- xvfb-run --auto-servernum python3 tests/desktop/smoke.py desktop/target/debug/builder-desktop
+      - name: Real windows
+        if: runner.os != 'Linux'
+        shell: bash
+        run: python tests/desktop/smoke.py desktop/target/debug/builder-desktop${{ runner.os == 'Windows' && '.exe' || '' }}
   audit:
     runs-on: ubuntu-latest
     steps:
@@ -167,7 +210,7 @@ jobs:
       # Fails on a dependency with a published vulnerability; an unmaintained
       # crate is reported without failing.
       - name: Dependency advisories
-        run: cargo audit
+        run: cargo audit && cargo audit --file desktop/Cargo.lock
   browser:
     needs: changes
     if: needs.changes.outputs.web == 'true'

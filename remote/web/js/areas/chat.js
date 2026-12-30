@@ -1,6 +1,6 @@
 // The run the composer starts, inline `/` command & `@file` mention popovers, Stop/Send toggle, approvals, plan mode and queued sends.
 import { api } from '../core/api.js';
-import { attachedComments, autoGrowPrompt, commentText, controls, drafts, posting, queued, saveDraft, setDiffComments } from '../core/composer.js';
+import { attachedComments, attachedText, autoGrowPrompt, controls, drafts, posting, queued, saveDraft, setDiffComments } from '../core/composer.js';
 import { $, el, error, fmtBytes, guard, requestId } from '../core/dom.js';
 import { active, app, busy, compacting, draftKey, state, workspaceQuery } from '../core/state.js';
 import { refresh, resetIdle } from './connection.js';
@@ -90,11 +90,10 @@ export async function run(action, options = {}) {
   if (posting.has(key) || app.info?.archived) return;
   const sendsMessage = action.action === 'message';
   const comments = sendsMessage ? attachedComments() : [];
-  const commentPrefix = comments.length
-    ? 'Inline diff review comments:\n' + comments.map(c => `- ${commentText(c)}`).join('\n')
-    : '';
-  const effectiveOperation = sendsMessage && commentPrefix
-    ? { action: 'message', prompt: submittedDraft.trim() ? `${commentPrefix}\n\n${submittedDraft}` : commentPrefix }
+  // What the user wrote comes first: a chat is named after its first message.
+  const attached = attachedText(comments);
+  const effectiveOperation = attached
+    ? { action: 'message', prompt: [submittedDraft.trim() && submittedDraft, attached].filter(Boolean).join('\n\n') }
     : action;
   // The textarea's maxlength counts UTF-16 units; the host limits bytes.
   if (effectiveOperation.action === 'message') {

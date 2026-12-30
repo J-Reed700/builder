@@ -1,6 +1,7 @@
 // Connecting to the host (or its gateway), live SSE streaming with polling fallback, and disconnecting.
 import { api, gatewayStatus, rememberToken, savedToken } from '../core/api.js';
 import { clearDiffComments, controls, drafts, posting, queued } from '../core/composer.js';
+import { desktop } from '../core/desktop.js';
 import { $, clearNotices, copyText, el, error } from '../core/dom.js';
 import { setDrawer } from '../core/drawer.js';
 import { setInspector } from '../core/inspector.js';
@@ -56,6 +57,7 @@ function showGatewaySetup(status) {
 // `afterRefresh` runs when a status update has brought the chat up to date; the entry module passes it, so this module never imports the composer's run.
 export async function initialize(onRefreshed) {
   afterRefresh = onRefreshed;
+  if (desktop) { await connect(desktop.token, false); return; }
   try {
     const status = await gatewayStatus();
     if (status) {
@@ -240,25 +242,26 @@ async function connect(value, remember) {
   try {
     const [result, profiles] = await Promise.all([api('status'), api('profiles')]); app.states = result.states;
     if (!app.gatewayMode) rememberToken(remember ? app.token : '');
-    $('approval-mode').value = result.approval_locked ? 'read-only' : result.approval_mode || 'ask'; applyApprovalCeiling(result);
+    $('approval-mode').value = result.approval_locked ? 'read-only' : desktop ? 'ask' : result.approval_mode || 'ask'; applyApprovalCeiling(result);
     const options = () => profiles.profiles.map(p => { const option = el('option', '', `${p.name} · ${p.model}`); option.value = p.name; option.dataset.model = p.model; return option; });
     $('profile').replaceChildren(...options()); $('profile').value = profiles.default_profile;
     $('settings-profile').replaceChildren(...options()); $('settings-profile').value = profiles.default_profile;
     const schedulable = options(); schedulable.unshift($('sched-profile').firstElementChild); $('sched-profile').replaceChildren(...schedulable);
     stopGatewayPoll();
-    $('login').hidden = true; $('gateway-setup').hidden = true; $('app').hidden = false; $('error').hidden = true;
+    $('login').hidden = true; $('gateway-setup').hidden = true; $('desktop-error').hidden = true; $('app').hidden = false; $('error').hidden = true;
     await Promise.all([sessions(), loadCommands()]);
     const latest = app.states.at(-1); if (latest?.session) await openSession(latest.session); else await openSession(null);
     await refresh(); idleSteps = 0; schedulePoll(); startEvents();
   } catch (e) {
     if (version !== app.connection) return;
-    if (app.gatewayMode) showGatewaySetup(); else { app.token = ''; if (remember && /token/i.test(e.message)) rememberToken(''); $('app').hidden = true; $('login').hidden = false; }
+    if (app.gatewayMode) showGatewaySetup(); else { app.token = ''; if (remember && /token/i.test(e.message)) rememberToken(''); $('app').hidden = true; $(desktop ? 'desktop-error' : 'login').hidden = false; }
     error(e.message);
   }
 }
 
 const DIALOGS = ['folder-dialog', 'palette-dialog', 'manage-dialog', 'export-dialog', 'file-dialog', 'settings-dialog', 'memory-dialog', 'schedules-dialog', 'doctor-dialog', 'tasks-dialog', 'subagent-dialog'];
 $('connect').onsubmit = event => { event.preventDefault(); const value = $('token').value.trim(); $('token').value = ''; connect(value, $('remember').checked); };
+$('desktop-retry').onclick = () => connect(desktop.token, false);
 $('profile').onchange = () => { app.newModel = ''; syncComposerModels(); };
 $('disconnect').onclick = () => {
   clearTimeout(pollTimer); pollTimer = null; stopEvents();

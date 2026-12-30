@@ -23,6 +23,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--skip-browsers", action="store_true", help="Only run Rust, Jest, retrieval and terminal layers")
     parser.add_argument("--docker", action="store_true", help="Also build/run the Docker gateway scenario")
+    parser.add_argument("--desktop", action="store_true", help="Also test the desktop app; opens two windows for a moment")
     args = parser.parse_args()
     npm = "npm.cmd" if os.name == "nt" else "npm"
     run("cargo", "fmt", "--all", "--check")
@@ -46,6 +47,14 @@ def main():
             run(sys.executable, "tests/" + suite, binary)
     if not args.skip_browsers:
         run(npm, "run", "test:browser")
+    if args.desktop:
+        manifest = ("--locked", "--manifest-path", "desktop/Cargo.toml")
+        run("cargo", "fmt", "--check", "--manifest-path", "desktop/Cargo.toml")
+        run("cargo", "clippy", *manifest, "--all-targets", "--", "-D", "warnings")
+        run("cargo", "test", *manifest)
+        run("cargo", "build", *manifest)
+        built = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "desktop/target")).resolve()
+        run(sys.executable, "tests/desktop/smoke.py", str(built / "debug" / ("builder-desktop" + suffix)))
     if args.docker:
         run(sys.executable, "tests/remote/container.py", binary)
 

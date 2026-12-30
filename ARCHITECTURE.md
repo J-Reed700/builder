@@ -35,6 +35,10 @@ frontend opens the `Store` and passes it in. The terminal, the browser host and
 `builder acp` all use the same `session::Session`, so profile, routing and undo
 behave the same in each.
 
+The desktop app in `desktop/` is a workspace of its own, because Tauri needs system
+packages that the command line does not. It runs the browser host in its own process
+and shows its page in a window.
+
 ## A turn
 
 ```mermaid
