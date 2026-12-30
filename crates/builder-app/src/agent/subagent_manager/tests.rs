@@ -89,6 +89,9 @@ impl Provider for HangingProvider {
     }
 }
 
+/// Long enough for a busy CI machine. A test that passes does not wait for it.
+const PATIENCE: Duration = Duration::from_secs(60);
+
 fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
     let start = Instant::now();
     while start.elapsed() < timeout {
@@ -332,7 +335,7 @@ fn spawn_background_subagent_runs_persists_and_queues_completion() {
         )
         .unwrap();
     assert!(fg_rx.is_none());
-    assert!(wait_until(Duration::from_secs(5), || {
+    assert!(wait_until(PATIENCE, || {
         manager.has_pending_completions(Some(&parent))
     }));
 
@@ -401,7 +404,7 @@ fn stop_requires_exact_parent_and_exact_id_no_prefix_or_cross_chat() {
 
     // Exact parent + exact ID stops ONLY that subagent.
     assert!(manager.stop(&parent_a, &sid_a));
-    assert!(wait_until(Duration::from_secs(5), || {
+    assert!(wait_until(PATIENCE, || {
         manager.active_count(Some(&parent_a)) == 0
     }));
     let snap = manager.snapshots_for_parent(&parent_a);
@@ -650,7 +653,7 @@ fn crashed_worker_marks_failed_and_notifies_background_and_foreground() {
             },
         )
         .unwrap();
-    assert!(wait_until(Duration::from_secs(5), || {
+    assert!(wait_until(PATIENCE, || {
         manager.has_pending_completions(Some(&parent))
     }));
     let completions = manager.take_completions(Some(&parent));
@@ -928,7 +931,7 @@ fn followup_message_runs_in_background_and_delivers_report() {
             },
         )
         .unwrap();
-    assert!(wait_until(Duration::from_secs(5), || {
+    assert!(wait_until(PATIENCE, || {
         manager.has_pending_completions(Some(&parent))
     }));
     let _ = manager.take_completions(Some(&parent));
@@ -948,7 +951,7 @@ fn followup_message_runs_in_background_and_delivers_report() {
             },
         )
         .unwrap();
-    assert!(wait_until(Duration::from_secs(5), || {
+    assert!(wait_until(PATIENCE, || {
         manager.has_pending_completions(Some(&parent))
     }));
     let completions = manager.take_completions(Some(&parent));
@@ -1003,7 +1006,7 @@ fn a_followup_waits_for_the_one_slot_a_two_slot_server_leaves_subagents() {
     }));
 
     drop(running);
-    assert!(wait_until(Duration::from_secs(5), || {
+    assert!(wait_until(PATIENCE, || {
         manager.has_pending_completions(Some(&parent))
     }));
 }
@@ -1050,7 +1053,7 @@ fn foreground_detach_via_ctrl_b_delivers_report_as_background_completion() {
     assert!(*detach_rx.borrow());
     release.wait();
 
-    assert!(wait_until(Duration::from_secs(5), || {
+    assert!(wait_until(PATIENCE, || {
         manager.has_pending_completions(Some(&parent))
     }));
     let completions = manager.take_completions(Some(&parent));
@@ -1313,7 +1316,7 @@ fn waiting_for_slot_tracks_queue_wait_timer_and_transitions_to_active_running_wi
         )
         .unwrap();
 
-    assert!(wait_until(Duration::from_secs(5), || {
+    assert!(wait_until(PATIENCE, || {
         manager
             .panel_snapshots(Some(&parent))
             .into_iter()
@@ -1360,7 +1363,7 @@ fn waiting_for_slot_tracks_queue_wait_timer_and_transitions_to_active_running_wi
     a1_release.wait();
     a2_entered.wait();
 
-    assert!(wait_until(Duration::from_secs(5), || {
+    assert!(wait_until(PATIENCE, || {
         manager
             .panel_snapshots(Some(&parent))
             .into_iter()
@@ -1397,7 +1400,7 @@ fn waiting_for_slot_tracks_queue_wait_timer_and_transitions_to_active_running_wi
     );
 
     a2_release.wait();
-    assert!(wait_until(Duration::from_secs(5), || {
+    assert!(wait_until(PATIENCE, || {
         manager.active_count(Some(&parent)) == 0
     }));
     let completions = manager.take_completions(Some(&parent));
@@ -1459,7 +1462,7 @@ fn cancelling_waiting_subagent_records_zero_active_elapsed_and_clears_queue() {
         )
         .unwrap();
 
-    assert!(wait_until(Duration::from_secs(5), || {
+    assert!(wait_until(PATIENCE, || {
         manager
             .panel_snapshots(Some(&parent))
             .into_iter()
@@ -1468,7 +1471,7 @@ fn cancelling_waiting_subagent_records_zero_active_elapsed_and_clears_queue() {
     std::thread::sleep(Duration::from_millis(20));
 
     assert!(manager.stop(&parent, &sid2));
-    assert!(wait_until(Duration::from_secs(5), || {
+    assert!(wait_until(PATIENCE, || {
         manager
             .snapshots_for_parent(&parent)
             .into_iter()
@@ -1490,7 +1493,7 @@ fn cancelling_waiting_subagent_records_zero_active_elapsed_and_clears_queue() {
     assert_eq!(manager.slot_summary()[0].queued, 0);
 
     manager.stop_all();
-    assert!(wait_until(Duration::from_secs(5), || {
+    assert!(wait_until(PATIENCE, || {
         manager.active_count(Some(&parent)) == 0
     }));
 }
