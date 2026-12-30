@@ -17,7 +17,8 @@ Starting the workflow by hand builds the same files and attaches them to the run
 without publishing anything.
 
 There is no build for Intel Macs, because ONNX Runtime, which the code index uses,
-is no longer published for them.
+is no longer published for them. On Linux it needs glibc 2.38, so the builds run on
+Ubuntu 24.04 and do not start on anything older.
 
 ## Set up once
 
