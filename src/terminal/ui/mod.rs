@@ -1,6 +1,7 @@
 //! Terminal adapter facade. Streaming, panels, diffs, and input prompts stay separate.
 mod ansi;
 pub mod diff;
+pub mod fx;
 mod help;
 pub mod image_render;
 pub mod markdown;
@@ -240,35 +241,60 @@ pub fn format_banner(
     active_theme: theme::Theme,
     styled: bool,
 ) -> String {
-    let fit = |text: &str| crate::terminal::input::layout::ellipsize(&safe(text), width);
-    let mut out = String::new();
+    use ratatui::text::Line;
 
-    // Line 1: title + version
-    out.push_str(&format!(
-        "  {}  {}\n",
-        active_theme.accent_styled("builder", styled),
-        active_theme.muted_styled(env!("CARGO_PKG_VERSION"), styled)
-    ));
+    let card_w = width.clamp(32, 92);
+    let inner_w = card_w.saturating_sub(4).max(16);
+    let fit = |text: &str| crate::terminal::input::layout::ellipsize(&safe(text), inner_w);
+    let surfaces = fx::CardSurfaces::for_theme(active_theme);
+    let bg = Some(surfaces.card_bg);
+    let accent_c = fx::to_ratatui_color(active_theme.palette.accent, active_theme.depth);
+    let title_c = fx::to_ratatui_color(active_theme.palette.title, active_theme.depth);
+    let muted_c = fx::to_ratatui_color(active_theme.palette.muted, active_theme.depth);
+    let success_c = fx::to_ratatui_color(active_theme.palette.success, active_theme.depth);
+    let warning_c = fx::to_ratatui_color(active_theme.palette.warning, active_theme.depth);
+    let danger_c = fx::to_ratatui_color(active_theme.palette.danger, active_theme.depth);
+    let border_c = fx::to_ratatui_color(active_theme.palette.border, active_theme.depth);
 
-    // Line 2: workspace path + git branch
+    let title_left = Line::from(vec![
+        fx::styled_span(" ◆ ", accent_c, bg, true, styled),
+        fx::styled_span("builder ", title_c, bg, true, styled),
+        fx::styled_span(
+            format!("v{} ", env!("CARGO_PKG_VERSION")),
+            muted_c,
+            bg,
+            false,
+            styled,
+        ),
+    ]);
+
+    let branch_opt = git_branch(spec.workspace);
+    let title_right = branch_opt.as_ref().map(|branch| {
+        let tag =
+            crate::terminal::input::layout::ellipsize(&safe(&format!("⎇ {branch}")), inner_w / 2);
+        Line::from(vec![fx::styled_span(
+            format!(" {tag} "),
+            accent_c,
+            bg,
+            true,
+            styled,
+        )])
+    });
+
+    let mut body: Vec<Line<'static>> = Vec::new();
+
+    // Row 1: workspace path
     let ws = short_path(spec.workspace);
-    if let Some(branch) = git_branch(spec.workspace) {
-        let branch_tag = format!("⎇ {branch}");
-        let ws_budget = width.saturating_sub(branch_tag.chars().count() + 2).max(10);
-        let ws_fit = path_tail(&safe(&ws), ws_budget);
-        out.push_str(&format!(
-            "  {}  {}\n",
-            active_theme.title_styled(&ws_fit, styled),
-            active_theme.accent_styled(&fit(&branch_tag), styled),
-        ));
-    } else {
-        out.push_str(&format!(
-            "  {}\n",
-            active_theme.title_styled(&path_tail(&safe(&ws), width), styled)
-        ));
-    }
+    let ws_fit = path_tail(&safe(&ws), inner_w.saturating_sub(2));
+    body.push(Line::from(vec![fx::styled_span(
+        format!(" {ws_fit}"),
+        title_c,
+        bg,
+        true,
+        styled,
+    )]));
 
-    // Line 3: profile · active model · effort · approval mode
+    // Row 2: profile · active model · effort · approval mode
     let mut parts: Vec<String> = Vec::new();
     let profile_clean = safe(spec.profile);
     let model_clean = safe(spec.model);
@@ -286,29 +312,84 @@ pub fn format_banner(
         parts.push(mode_clean);
     }
     if !parts.is_empty() {
-        out.push_str(&format!(
-            "  {}\n",
-            active_theme.muted_styled(&fit(&parts.join(" · ")), styled)
-        ));
+        body.push(Line::from(vec![fx::styled_span(
+            format!(" {}", fit(&parts.join(" · "))),
+            muted_c,
+            bg,
+            false,
+            styled,
+        )]));
     }
 
-    // Line 4: session id + miniature colored context meter (when available)
+    // Row 3: session id + colored segmented context meter
     let session_label = format!("session {}", short_id(spec.session));
     if let (Some(used), Some(limit)) = (spec.meta.context_used, spec.meta.context_limit)
         && limit > 0
     {
-        let meter = mini_context_meter_with_theme(used, limit, active_theme, styled);
-        out.push_str(&format!(
-            "  {}  {meter}\n",
-            active_theme.muted_styled(&fit(&session_label), styled)
-        ));
+        let percent = used.saturating_mul(100) / limit.max(1);
+        let cells = 8usize;
+        let filled = (percent.min(100) * cells).div_ceil(100).min(cells);
+        let bar_fill = "█".repeat(filled);
+        let bar_rest = "░".repeat(cells - filled);
+        let bar_color = match percent {
+            0..=59 => success_c,
+            60..=84 => warning_c,
+            _ => danger_c,
+        };
+        body.push(Line::from(vec![
+            fx::styled_span(
+                format!(" {}  ", fit(&session_label)),
+                muted_c,
+                bg,
+                false,
+                styled,
+            ),
+            fx::styled_span(bar_fill, bar_color, bg, false, styled),
+            fx::styled_span(bar_rest, border_c, bg, false, styled),
+            fx::styled_span(format!(" {percent}%"), muted_c, bg, false, styled),
+        ]));
     } else {
-        out.push_str(&format!(
-            "  {}\n",
-            active_theme.muted_styled(&fit(&session_label), styled)
-        ));
+        body.push(Line::from(vec![fx::styled_span(
+            format!(" {}", fit(&session_label)),
+            muted_c,
+            bg,
+            false,
+            styled,
+        )]));
     }
 
+    // Row 4: quick shortcuts strip when terminal is wide enough
+    if card_w >= 58 {
+        body.push(Line::from(vec![
+            fx::styled_span(" @", accent_c, bg, true, styled),
+            fx::styled_span(" files · ", muted_c, bg, false, styled),
+            fx::styled_span("/", accent_c, bg, true, styled),
+            fx::styled_span(" commands · ", muted_c, bg, false, styled),
+            fx::styled_span("^K", accent_c, bg, true, styled),
+            fx::styled_span(" palette · ", muted_c, bg, false, styled),
+            fx::styled_span("^T", accent_c, bg, true, styled),
+            fx::styled_span(" agents · ", muted_c, bg, false, styled),
+            fx::styled_span("^O", accent_c, bg, true, styled),
+            fx::styled_span(" tools", muted_c, bg, false, styled),
+        ]));
+    }
+
+    let lines = fx::render_card(
+        title_left,
+        title_right,
+        body,
+        card_w,
+        surfaces.border_accent,
+        bg,
+        fx::CardEffect::SweepReveal { elapsed_ms: 260 },
+        styled,
+    );
+    let mut out = String::new();
+    for line in lines {
+        out.push_str("  ");
+        out.push_str(&line);
+        out.push('\n');
+    }
     out
 }
 

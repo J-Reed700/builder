@@ -1,7 +1,12 @@
-//! The tools a turn ran, listed under the composer: one line, or with `Ctrl+O`
-//! a tree of each batch.
+//! The tools a turn ran, listed under the composer: a rounded Ratatui card
+//! that collapses to one compact header line, or expands with `Ctrl+O` into a
+//! tree of each batch.
+use super::fx::{CardEffect, CardSurfaces, render_card, styled_span, to_ratatui_color};
+use super::theme::Theme;
 use super::{renderer::tool_label, safe};
+use ratatui::text::Line;
 use std::sync::{Mutex, OnceLock};
+use unicode_width::UnicodeWidthStr;
 
 static SESSION_TIMELINE: OnceLock<Mutex<ToolTimeline>> = OnceLock::new();
 
@@ -41,6 +46,15 @@ pub fn session_timeline_lines() -> Vec<String> {
     session_timeline_slot()
         .lock()
         .map_or_else(|_| Vec::new(), |tl| tl.render_lines())
+}
+
+/// Render the session tool timeline as a rounded Ratatui card with Obsidian
+/// surface tinting and right-aligned timing badges.
+pub fn session_timeline_card_lines(width: usize, theme: Theme, styled: bool) -> Vec<String> {
+    session_timeline_slot().lock().map_or_else(
+        |_| Vec::new(),
+        |tl| tl.render_card_lines(width, theme, styled),
+    )
 }
 
 /// One completed tool call.
@@ -125,6 +139,137 @@ impl ToolTimeline {
             }
         }
         lines
+    }
+
+    fn render_card_lines(&self, width: usize, theme: Theme, styled: bool) -> Vec<String> {
+        if self.groups.is_empty() {
+            return Vec::new();
+        }
+        let surfaces = CardSurfaces::for_theme(theme);
+        let bg = Some(surfaces.card_bg);
+        let success_c = to_ratatui_color(theme.palette.success, theme.depth);
+        let danger_c = to_ratatui_color(theme.palette.danger, theme.depth);
+        let title_c = to_ratatui_color(theme.palette.title, theme.depth);
+        let accent_c = to_ratatui_color(theme.palette.accent, theme.depth);
+        let muted_c = to_ratatui_color(theme.palette.muted, theme.depth);
+
+        let all_entries: Vec<&TimelineEntry> =
+            self.groups.iter().flat_map(|g| g.entries.iter()).collect();
+        let total_ms: u64 = self.groups.iter().map(|g| g.wall_elapsed_ms).sum();
+        let parallel = matches!(self.groups.as_slice(), [group] if group.parallel);
+        let any_failed = all_entries.iter().any(|e| e.failed);
+        let count = all_entries.len();
+        let noun = if count == 1 { "tool" } else { "tools" };
+        let mode = if parallel && count > 1 {
+            " · parallel"
+        } else {
+            ""
+        };
+        let icon = if any_failed { "!" } else { "✓" };
+        let icon_color = if any_failed { danger_c } else { success_c };
+
+        let title_left = Line::from(vec![
+            styled_span(format!(" {icon} "), icon_color, bg, true, styled),
+            styled_span(
+                format!("{count} {noun} completed "),
+                title_c,
+                bg,
+                true,
+                styled,
+            ),
+            styled_span(
+                format!("({}{mode}) ", format_ms(total_ms)),
+                muted_c,
+                bg,
+                false,
+                styled,
+            ),
+        ]);
+        let toggle = if self.collapsed {
+            " ▸ [^O expand] "
+        } else {
+            " ▾ [^O collapse] "
+        };
+        let title_right = Line::from(vec![styled_span(toggle, accent_c, bg, false, styled)]);
+
+        let card_w = width.clamp(28, 120);
+        let inner_w = card_w.saturating_sub(4).max(16);
+
+        if self.collapsed {
+            // Compact 1-row rounded card showing the latest batch preview inside.
+            let latest = all_entries
+                .last()
+                .map(|e| entry_line(e))
+                .unwrap_or_default();
+            let preview = Line::from(vec![
+                styled_span(" └─ ", muted_c, bg, false, styled),
+                styled_span(latest, muted_c, bg, false, styled),
+            ]);
+            return render_card(
+                title_left,
+                Some(title_right),
+                vec![preview],
+                card_w,
+                if any_failed {
+                    danger_c
+                } else {
+                    surfaces.border_subtle
+                },
+                bg,
+                CardEffect::None,
+                styled,
+            );
+        }
+
+        let mut body = Vec::new();
+        for (idx, entry) in all_entries.iter().enumerate() {
+            let branch = if idx + 1 == all_entries.len() {
+                "└─"
+            } else {
+                "├─"
+            };
+            let label = tool_label(&entry.name);
+            let detail = safe(&entry.detail);
+            let timing = format!(
+                "{}{}",
+                if entry.failed { "failed · " } else { "" },
+                format_ms(entry.elapsed_ms)
+            );
+            let left_len = 4 + label.width() + usize::from(!detail.is_empty()) + detail.width();
+            let pad = inner_w.saturating_sub(left_len + timing.width()).max(2);
+            let timing_c = if entry.failed { danger_c } else { success_c };
+            let mut spans = vec![
+                styled_span(format!(" {branch} "), muted_c, bg, false, styled),
+                styled_span(label, title_c, bg, false, styled),
+            ];
+            if !detail.is_empty() {
+                spans.push(styled_span(
+                    format!(" {detail}"),
+                    accent_c,
+                    bg,
+                    false,
+                    styled,
+                ));
+            }
+            spans.push(styled_span(" ".repeat(pad), muted_c, bg, false, styled));
+            spans.push(styled_span(timing, timing_c, bg, false, styled));
+            body.push(Line::from(spans));
+        }
+
+        render_card(
+            title_left,
+            Some(title_right),
+            body,
+            card_w,
+            if any_failed {
+                danger_c
+            } else {
+                surfaces.border_accent
+            },
+            bg,
+            CardEffect::SweepReveal { elapsed_ms: 260 },
+            styled,
+        )
     }
 }
 

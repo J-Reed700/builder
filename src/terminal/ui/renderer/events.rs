@@ -672,7 +672,14 @@ impl Renderer {
                 self.flush_read_group();
                 // The heading begins with a blank line of its own.
                 self.after_tool = false;
-                eprintln!("\n  {}", theme::accent("Builder"));
+                let rule_len = (console::Term::stderr().size().1 as usize)
+                    .saturating_sub(16)
+                    .clamp(12, 64);
+                eprintln!(
+                    "\n  {} {}",
+                    theme::accent("◆ Builder"),
+                    theme::border(&"─".repeat(rule_len))
+                );
                 self.heading_printed = true;
             }
             // Summary fragment requests have no `PromptSize` event, so

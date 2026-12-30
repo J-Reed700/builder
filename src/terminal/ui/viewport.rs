@@ -478,10 +478,40 @@ pub fn render_inline_viewport(
         .max(1);
     let mut buf = Buffer::empty(Rect::new(0, 0, width, total_rows as u16));
 
-    let border_style = Style::default().fg(c(active_theme.palette.border));
-    let accent_style = Style::default().fg(c(active_theme.palette.accent)).bold();
+    let card_bg = match (active_theme.polarity, depth) {
+        (super::theme::Polarity::Dark, ColorDepth::TrueColor) => Some(CellColor::Rgb(20, 24, 34)),
+        (super::theme::Polarity::Dark, ColorDepth::Color256) => Some(CellColor::Indexed(234)),
+        (super::theme::Polarity::Light, ColorDepth::TrueColor) => {
+            Some(CellColor::Rgb(246, 247, 251))
+        }
+        (super::theme::Polarity::Light, ColorDepth::Color256) => Some(CellColor::Indexed(255)),
+    };
+    let dock_bg = match (active_theme.polarity, depth) {
+        (super::theme::Polarity::Dark, ColorDepth::TrueColor) => Some(CellColor::Rgb(15, 19, 29)),
+        (super::theme::Polarity::Dark, ColorDepth::Color256) => Some(CellColor::Indexed(233)),
+        (super::theme::Polarity::Light, ColorDepth::TrueColor) => {
+            Some(CellColor::Rgb(240, 243, 249))
+        }
+        (super::theme::Polarity::Light, ColorDepth::Color256) => Some(CellColor::Indexed(254)),
+    };
+    let pill_bg = Some(c(active_theme.palette.selected_bg));
+    let on_bg = |mut s: Style, bg: Option<CellColor>| -> Style {
+        if styled && let Some(bg_c) = bg {
+            s.bg = Some(bg_c);
+        }
+        s
+    };
+
+    let border_style = on_bg(Style::default().fg(c(active_theme.palette.link)), card_bg);
+    let dock_border_style = on_bg(Style::default().fg(c(active_theme.palette.link)), dock_bg);
+    let accent_style = on_bg(
+        Style::default().fg(c(active_theme.palette.accent)).bold(),
+        card_bg,
+    );
     let muted_style = Style::default().fg(c(active_theme.palette.muted));
+    let card_muted_style = on_bg(muted_style, card_bg);
     let text_style = Style::default().fg(c(active_theme.palette.title));
+    let card_text_style = on_bg(text_style, card_bg);
     let warning_style = Style::default().fg(c(active_theme.palette.warning)).bold();
     let success_style = Style::default().fg(c(active_theme.palette.success));
     let danger_style = Style::default().fg(c(active_theme.palette.danger));
@@ -493,6 +523,23 @@ pub fn render_inline_viewport(
         .fg(c(active_theme.palette.paste_fg))
         .bg(c(active_theme.palette.paste_bg));
 
+    let box_x = 2u16;
+    let box_w = usize::from(width).saturating_sub(4).max(4);
+    let inner_w = box_w.saturating_sub(2);
+    let content_w = usize::from(width).saturating_sub(10).max(1);
+
+    let fill_row_bg = |buf: &mut Buffer, row_y: u16, x0: u16, w: usize, bg: Option<CellColor>| {
+        if styled && let Some(bg_c) = bg {
+            let s = Style::default().bg(bg_c);
+            for dx in 0..w {
+                let x = x0.saturating_add(dx as u16);
+                if let Some(cell) = buf.cell_mut(x, row_y) {
+                    cell.style = s;
+                }
+            }
+        }
+    };
+
     let mut y: u16 = 0;
 
     // 0. Subagent panel above the composer
@@ -500,21 +547,25 @@ pub fn render_inline_viewport(
         if y >= total_rows as u16 {
             break;
         }
+        fill_row_bg(&mut buf, y, box_x, box_w, dock_bg);
         let stripped = console::strip_ansi_codes(line);
         // The panel is drawn with its own margin; here it lines up with the
         // composer.
         let row = safe(stripped.strip_prefix("  ").unwrap_or(&stripped));
-        let clipped = clip_str(&row, usize::from(width).saturating_sub(4).max(1));
+        let clipped = clip_str(&row, box_w.max(1));
         let style = if clipped.starts_with("╭") || clipped.starts_with("╰") {
-            border_style
+            dock_border_style
         } else if clipped.contains("✕") {
-            danger_style
+            on_bg(danger_style, dock_bg)
         } else if clipped.contains("■") {
-            muted_style
-        } else if clipped.contains("⏸") || clipped.contains("⏳") {
-            warning_style
+            on_bg(muted_style, dock_bg)
+        } else if clipped.contains("⏸")
+            || clipped.contains("⏳")
+            || clipped.contains("waiting for slot")
+        {
+            on_bg(warning_style, dock_bg)
         } else if clipped.contains("✓") {
-            success_style
+            on_bg(success_style, dock_bg)
         } else if clipped.contains("⠋")
             || clipped.contains("⠙")
             || clipped.contains("⠹")
@@ -526,11 +577,14 @@ pub fn render_inline_viewport(
             || clipped.contains("⠇")
             || clipped.contains("⠏")
         {
-            accent_style
+            on_bg(
+                Style::default().fg(c(active_theme.palette.accent)).bold(),
+                dock_bg,
+            )
         } else {
-            text_style
+            on_bg(text_style, dock_bg)
         };
-        buf.set_string(2, y, &clipped, style);
+        buf.set_string(box_x, y, &clipped, style);
         y += 1;
     }
 
@@ -539,27 +593,32 @@ pub fn render_inline_viewport(
         if y >= total_rows as u16 {
             break;
         }
+        fill_row_bg(&mut buf, y, box_x, box_w, pill_bg);
         let clean = safe(queued);
         let right_tag = "next turn";
-        let max_left = usize::from(width).saturating_sub(4 + right_tag.len() + 2);
+        let max_left = box_w.saturating_sub(14 + right_tag.len());
         let preview = clip_str(&clean, max_left);
-        buf.set_string(2, y, "↳ Queued: ", accent_style);
-        buf.set_string(12, y, &preview, text_style);
-        let rx = width.saturating_sub(right_tag.len() as u16 + 2);
-        if rx > 12 {
-            buf.set_string(rx, y, right_tag, muted_style);
+        buf.set_string(
+            box_x + 1,
+            y,
+            "↳ Queued: ",
+            on_bg(
+                Style::default().fg(c(active_theme.palette.accent)).bold(),
+                pill_bg,
+            ),
+        );
+        buf.set_string(box_x + 11, y, &preview, on_bg(text_style, pill_bg));
+        let rx = box_x + box_w.saturating_sub(right_tag.len() + 1) as u16;
+        if rx > box_x + 11 {
+            buf.set_string(rx, y, right_tag, on_bg(muted_style, pill_bg));
         }
         y += 1;
     }
 
-    let box_x = 2u16;
-    let box_w = usize::from(width).saturating_sub(4).max(4);
-    let inner_w = box_w.saturating_sub(2);
-    let content_w = usize::from(width).saturating_sub(10).max(1);
-
     // 2. Top rounded border
     let editor_top_y = y;
     if y < total_rows as u16 {
+        fill_row_bg(&mut buf, y, box_x, box_w, card_bg);
         let title = if frame.palette_open {
             "Command Palette"
         } else {
@@ -585,6 +644,7 @@ pub fn render_inline_viewport(
         if y >= total_rows as u16 {
             break;
         }
+        fill_row_bg(&mut buf, y, box_x, box_w, card_bg);
         let line_idx = offset + row_idx;
         buf.set_string(box_x, y, "│ ", border_style);
         let prompt_str = if line_idx == frame.cursor_line {
@@ -596,14 +656,14 @@ pub fn render_inline_viewport(
 
         if frame.is_empty && row_idx == 0 {
             let placeholder = clip_str("Ask Builder…", content_w);
-            buf.set_string(cx, y, &placeholder, muted_style);
+            buf.set_string(cx, y, &placeholder, card_muted_style);
         } else if let Some(segments) = frame.editor_lines.get(line_idx) {
             for seg in segments {
                 let seg_style = match seg.kind {
-                    SegmentKind::Text => Style::default(),
+                    SegmentKind::Text => card_text_style,
                     SegmentKind::Paste => paste_style,
                     SegmentKind::File => accent_style,
-                    SegmentKind::Image => success_style,
+                    SegmentKind::Image => on_bg(success_style, card_bg),
                 };
                 cx = buf.set_string(cx, y, &safe(&seg.text), seg_style);
             }
@@ -615,6 +675,7 @@ pub fn render_inline_viewport(
 
     // 4. Bottom rounded border with optional line/file/image detail
     if y < total_rows as u16 {
+        fill_row_bg(&mut buf, y, box_x, box_w, card_bg);
         if frame.detail_label.is_empty() {
             let line = format!("╰{}╯", "─".repeat(inner_w));
             buf.set_string(box_x, y, &line, border_style);
@@ -628,7 +689,7 @@ pub fn render_inline_viewport(
                 &format!("╰{}", "─".repeat(left_fill)),
                 border_style,
             );
-            cx = buf.set_string(cx, y, &detail, muted_style);
+            cx = buf.set_string(cx, y, &detail, card_muted_style);
             buf.set_string(cx, y, "─╯", border_style);
         }
         y += 1;
@@ -711,20 +772,43 @@ pub fn render_inline_viewport(
         if y >= total_rows as u16 {
             break;
         }
-        // Panel lines may carry ANSI from AgentPanel::render_lines; strip for cell grid
-        // when re-styling or preserve plain text safely.
+        // Panel lines may carry ANSI from AgentPanel or Ratatui timeline cards;
+        // tint card rows with the Obsidian surface so rounded cards pop.
         let stripped = console::strip_ansi_codes(line);
-        let clipped = clip_str(&safe(&stripped), usize::from(width));
-        let style = if clipped.contains("◇") {
-            warning_style
-        } else if clipped.contains("✗") || clipped.contains("■") {
-            Style::default().fg(c(active_theme.palette.danger))
+        let trimmed = stripped.strip_prefix("  ").unwrap_or(&stripped);
+        let is_card_row =
+            trimmed.starts_with('╭') || trimmed.starts_with('│') || trimmed.starts_with('╰');
+        if is_card_row {
+            fill_row_bg(&mut buf, y, box_x, box_w, card_bg);
+        }
+        let clipped = clip_str(
+            &safe(if is_card_row { trimmed } else { &stripped }),
+            if is_card_row {
+                box_w
+            } else {
+                usize::from(width)
+            },
+        );
+        let style = if is_card_row && (clipped.starts_with('╭') || clipped.starts_with('╰')) {
+            border_style
+        } else if clipped.contains("◇") {
+            on_bg(warning_style, if is_card_row { card_bg } else { None })
+        } else if clipped.contains("✗") || clipped.contains("■") || clipped.contains("failed") {
+            on_bg(
+                Style::default().fg(c(active_theme.palette.danger)),
+                if is_card_row { card_bg } else { None },
+            )
         } else if clipped.contains("◐") || clipped.contains("✓") {
-            accent_style
+            on_bg(
+                Style::default().fg(c(active_theme.palette.success)),
+                if is_card_row { card_bg } else { None },
+            )
+        } else if clipped.contains("├─") || clipped.contains("└─") {
+            on_bg(card_text_style, if is_card_row { card_bg } else { None })
         } else {
-            muted_style
+            on_bg(muted_style, if is_card_row { card_bg } else { None })
         };
-        buf.set_string(0, y, &clipped, style);
+        buf.set_string(if is_card_row { box_x } else { 0 }, y, &clipped, style);
         y += 1;
     }
 

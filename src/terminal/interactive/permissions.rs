@@ -419,19 +419,21 @@ fn render_approval_card(
     let inner = width.saturating_sub(4).max(24);
     let mut out = String::new();
 
-    // Top border
+    // Top rounded border with Obsidian accent
     let title = "◇ Approval required";
-    let rule_len = inner.saturating_sub(title.chars().count() + 4).max(2);
+    let rule_len = inner.saturating_sub(title.chars().count() + 5).max(2);
+    let border_color = active_theme.palette.link;
+    let border_paint = |s: &str| active_theme.paint_fg(border_color, s, styled);
     out.push_str(&format!(
         "  {}{} {}{}\n",
-        active_theme.border_styled("╭─ ", styled),
+        border_paint("╭─ "),
         active_theme.warning_bold_styled(title, styled),
-        active_theme.border_styled(&"─".repeat(rule_len), styled),
-        ""
+        border_paint(&"─".repeat(rule_len)),
+        border_paint("╮")
     ));
 
-    let gutter = active_theme.border_styled("│", styled);
-    let diff_width = inner.saturating_sub(3);
+    let gutter = border_paint("│");
+    let diff_width = inner.saturating_sub(4);
     let diff_opts =
         diff::DiffOptions::with_theme(diff_width, active_theme, styled).with_hyperlinks(hyperlinks);
 
