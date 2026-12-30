@@ -96,8 +96,9 @@ pub trait Provider {
         async { Ok(()) }
     }
 
-    /// Advertised simultaneous inference requests, if the server exposes them.
-    /// Unknown capacity must never prevent normal generation.
+    /// How many requests the server takes at once, or `None` if it has no
+    /// limit to report. A server that could not be asked just now (it timed
+    /// out, or is loading another model) counts as taking one.
     fn parallel_capacity(&self) -> impl Future<Output = Option<usize>> {
         async { None }
     }
@@ -198,6 +199,7 @@ pub trait DynProvider {
         &'a self,
         model: &'a str,
     ) -> Pin<Box<dyn Future<Output = Option<usize>> + 'a>>;
+    fn parallel_capacity_boxed(&self) -> Pin<Box<dyn Future<Output = Option<usize>> + '_>>;
 }
 
 impl<P: Provider> DynProvider for P {
@@ -233,6 +235,9 @@ impl<P: Provider> DynProvider for P {
         model: &'a str,
     ) -> Pin<Box<dyn Future<Output = Option<usize>> + 'a>> {
         Box::pin(self.context_capacity_for(model))
+    }
+    fn parallel_capacity_boxed(&self) -> Pin<Box<dyn Future<Output = Option<usize>> + '_>> {
+        Box::pin(self.parallel_capacity())
     }
 }
 

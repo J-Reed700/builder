@@ -166,6 +166,7 @@ pub(super) enum HttpProbe<T> {
 }
 
 /// Combined outcome of `/props` + `/gate/status` discovery for one model.
+#[derive(Clone, Copy)]
 pub(super) enum ProbeOutcome {
     /// Authoritative for the probed model; safe to cache under that model key.
     Resolved(Option<ServerProps>),
@@ -404,33 +405,38 @@ impl Endpoint {
         }
     }
 
-    pub(super) async fn props_for_model(&self, model: &str) -> Option<ServerProps> {
+    /// What is known about the server for `model`, asking it unless an
+    /// earlier answer is cached.
+    pub(super) async fn probe_props(&self, model: &str) -> ProbeOutcome {
         let endpoint_key = self.effective_base_url_str();
         if let Some(cached) = self.props.read().await.get(&endpoint_key, model) {
-            return cached;
+            return ProbeOutcome::Resolved(cached);
         }
         let _probe_guard = self.probe_lock.lock().await;
         let endpoint_key = self.effective_base_url_str();
         if let Some(cached) = self.props.read().await.get(&endpoint_key, model) {
-            return cached;
+            return ProbeOutcome::Resolved(cached);
         }
         if self.ensure_local_ready().await.is_err() {
-            return None;
+            return ProbeOutcome::Transient(None);
         }
         let endpoint_key = self.effective_base_url_str();
         let generation = self.probe_generation.load(Ordering::Acquire);
         let outcome = tokio::time::timeout(PROBE_TIMEOUT, self.discover_props(model))
             .await
             .unwrap_or(ProbeOutcome::Transient(None));
-        match outcome {
-            ProbeOutcome::Resolved(props) => {
-                let mut guard = self.props.write().await;
-                if self.probe_generation.load(Ordering::Acquire) == generation {
-                    guard.insert(&endpoint_key, model, props);
-                }
-                props
+        if let ProbeOutcome::Resolved(props) = outcome {
+            let mut guard = self.props.write().await;
+            if self.probe_generation.load(Ordering::Acquire) == generation {
+                guard.insert(&endpoint_key, model, props);
             }
-            ProbeOutcome::Transient(known) => known,
+        }
+        outcome
+    }
+
+    pub(super) async fn props_for_model(&self, model: &str) -> Option<ServerProps> {
+        match self.probe_props(model).await {
+            ProbeOutcome::Resolved(props) | ProbeOutcome::Transient(props) => props,
         }
     }
 

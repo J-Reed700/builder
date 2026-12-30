@@ -320,7 +320,6 @@ pub(super) struct FollowupWorkerContext<'a> {
     pub(super) workspace: &'a Workspace,
     pub(super) provider: Box<dyn DynProvider + Send + Sync>,
     pub(super) endpoint_key: &'a str,
-    pub(super) slot_budget: usize,
     pub(super) cancel_rx: watch::Receiver<bool>,
 }
 
@@ -335,10 +334,11 @@ pub(super) fn run_followup_worker<S: Repositories>(
     };
 
     rt.block_on(async move {
+        let capacity = ctx.provider.parallel_capacity_boxed().await;
         let Some(_slot) = acquire_endpoint_gate(
             manager,
             ctx.endpoint_key,
-            ctx.slot_budget,
+            SubagentManager::background_slot_budget(ctx.child_profile, capacity),
             &mut ctx.cancel_rx,
         )
         .await

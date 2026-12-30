@@ -1,7 +1,7 @@
 //! Per-profile static run setup: runtime config, KV-cache-stable tool schemas,
 //! and parallel batch/subagent notices.
 
-use crate::agent::{Agent, ApprovalMode, subagent_slots};
+use crate::agent::{Agent, ApprovalMode, SubagentManager, subagent_slots};
 use builder_config::{Profile, SessionRuntimeConfig};
 use builder_core::domain::protocol::{Message, Role};
 use builder_provider::Provider;
@@ -40,6 +40,7 @@ impl RunSetup {
         agent: &Agent<P>,
         allow_subagents: bool,
         include_phase_handoff: bool,
+        background_subagents: bool,
     ) -> Self {
         let subagents = allow_subagents && agent.profile.pipeline.subagents;
         let capacity = if agent.profile.tools && subagents {
@@ -83,7 +84,12 @@ impl RunSetup {
         Self {
             runtime,
             definitions,
-            parallel_notice: build_parallel_notice(&agent.profile, subagents, capacity),
+            parallel_notice: build_parallel_notice(
+                &agent.profile,
+                subagents,
+                background_subagents,
+                capacity,
+            ),
         }
     }
 }
@@ -91,10 +97,12 @@ impl RunSetup {
 /// The limits a tool batch runs under, from the profile as it stands: the
 /// largest batch one response may request (a larger one is rejected whole,
 /// so the model must know the number) and, with subagents, how many run at
-/// once.
+/// once: alongside the main agent when they run in the background, in its
+/// place when it waits for them.
 fn build_parallel_notice(
     profile: &Profile,
     subagents: bool,
+    background: bool,
     capacity: Option<usize>,
 ) -> Option<Message> {
     profile.tools.then(|| {
@@ -103,13 +111,28 @@ fn build_parallel_notice(
             "Tool batches: one response may request at most {limit} tool calls; a larger batch is rejected before any of it runs."
         );
         if subagents {
-            let slots = subagent_slots(profile, capacity);
+            let (slots, main_agent) = if background {
+                (
+                    SubagentManager::background_slot_budget(profile, capacity),
+                    "Any more wait their turn. The main agent keeps working while background subagents run.",
+                )
+            } else {
+                (
+                    subagent_slots(profile, capacity),
+                    "The main agent waits while they run, so it does not consume an additional inference slot.",
+                )
+            };
+            let delegate = if slots > 1 {
+                "Delegate independent, substantial investigations together in one tool response to gather information faster and preserve your context"
+            } else {
+                "Delegate substantial investigations one at a time to preserve your context"
+            };
             let source = capacity.map_or_else(
                 || "The server does not report its parallel capacity".to_owned(),
-                |n| format!("The current model server reports {n} parallel inference slots"),
+                |n| format!("The current model server takes {n} requests at once"),
             );
             text.push_str(&format!(
-                "\n\nSubagent capacity: {source}. Builder can run up to {slots} research subagents concurrently with the current settings. The main agent waits while they run, so it does not consume an additional inference slot. Delegate independent, substantial investigations together in one tool response to gather information faster and preserve your context; only their reports return. Give each a bounded question and required evidence, then use the reports to continue the task. Avoid delegation for trivial reads or dependent work. Slots are shared with other server clients and are not guaranteed to be idle."
+                "\n\nSubagent capacity: {source}. Builder can run up to {slots} research subagents concurrently with the current settings. {main_agent} {delegate}; only their reports return. Give each a bounded question and required evidence, then use the reports to continue the task. Avoid delegation for trivial reads or dependent work. Slots are shared with other server clients and are not guaranteed to be idle."
             ));
         }
         Message::text(Role::System, text)
@@ -183,7 +206,7 @@ mod tests {
             ApprovalMode::ReadOnly,
             None,
         );
-        let without = RunSetup::build(&headless, true, false).await;
+        let without = RunSetup::build(&headless, true, false, false).await;
         assert!(
             !without
                 .definitions
@@ -202,12 +225,31 @@ mod tests {
         }
 
         let interactive = headless.with_question_handler(Arc::new(DummyQuestions));
-        let with = RunSetup::build(&interactive, true, false).await;
+        let with = RunSetup::build(&interactive, true, false, false).await;
         assert!(
             with.definitions
                 .iter()
                 .any(|t| t["function"]["name"] == ASK_USER_TOOL),
             "interactive setup must expose ask_user"
         );
+    }
+    #[test]
+    fn the_model_is_told_how_many_subagents_really_run_at_once() {
+        let profile = Profile::default();
+        let notice = |background, capacity| {
+            build_parallel_notice(&profile, true, background, capacity)
+                .unwrap()
+                .content
+                .unwrap()
+        };
+        let background = notice(true, Some(2));
+        assert!(background.contains("takes 2 requests at once"));
+        assert!(background.contains("up to 1 research subagents concurrently"));
+        assert!(background.contains("one at a time"));
+        assert!(!background.contains("waits while they run"));
+
+        let foreground = notice(false, Some(2));
+        assert!(foreground.contains("up to 2 research subagents concurrently"));
+        assert!(foreground.contains("waits while they run"));
     }
 }

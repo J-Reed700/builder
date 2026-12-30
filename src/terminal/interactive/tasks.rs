@@ -325,7 +325,6 @@ pub(super) fn inspect_subagent_transcript(
                         profile,
                         workspace: agent.workspace.clone(),
                         provider,
-                        parallel_capacity: None,
                         gate_active,
                     },
                 )?;

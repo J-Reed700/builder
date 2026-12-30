@@ -549,7 +549,6 @@ async fn message_subagent(
                 profile,
                 workspace,
                 provider,
-                parallel_capacity: None,
                 gate_active,
             },
         )?;

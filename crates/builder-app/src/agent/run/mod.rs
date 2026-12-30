@@ -255,6 +255,7 @@ async fn run_loop<P: Provider, S: Repositories>(
         access.agent(),
         allow_subagents,
         include_phase_handoff,
+        config.subagents.is_some(),
     ))
     .await;
     let window = access.agent().effective_context().await;

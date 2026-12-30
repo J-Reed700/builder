@@ -291,7 +291,7 @@ async fn parallel_subagents_return_reports_without_their_raw_reads() {
     let parent = agent.provider.parent_requests();
     assert!(tool_names(&parent[0].1).contains(&"subagent"));
     let prompt = serde_json::to_string(&parent[0].0).unwrap();
-    assert!(prompt.contains("server reports 4 parallel inference slots"));
+    assert!(prompt.contains("server takes 4 requests at once"));
     assert!(prompt.contains("up to 4 research subagents concurrently"));
     let context = serde_json::to_string(&parent[1].0).unwrap();
     assert!(context.contains("notes.txt:1 holds the marker."));
