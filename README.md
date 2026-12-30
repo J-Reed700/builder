@@ -49,7 +49,7 @@ its component and source file when the page's development build names them.
 | --- | --- |
 | macOS, Apple silicon | [Buildog-macOS.dmg](https://github.com/J-Reed700/buildog/releases/latest/download/Buildog-macOS.dmg) |
 | Windows | [Buildog-Windows.exe](https://github.com/J-Reed700/buildog/releases/latest/download/Buildog-Windows.exe) |
-| Linux | [Buildog-Linux.AppImage](https://github.com/J-Reed700/buildog/releases/latest/download/Buildog-Linux.AppImage) or [Buildog-Linux.deb](https://github.com/J-Reed700/buildog/releases/latest/download/Buildog-Linux.deb) |
+| Linux, Ubuntu 24.04 or as new | [Buildog-Linux.AppImage](https://github.com/J-Reed700/buildog/releases/latest/download/Buildog-Linux.AppImage) or [Buildog-Linux.deb](https://github.com/J-Reed700/buildog/releases/latest/download/Buildog-Linux.deb) |
 
 It downloads new versions by itself and installs them when you restart it. On
 Windows, choose **More info**, then **Run anyway** the first time.

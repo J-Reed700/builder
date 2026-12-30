@@ -44,9 +44,11 @@ jobs:
   binary:
     needs: quality
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - os: ubuntu-22.04
+          # ONNX Runtime needs the C library of 24.04.
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
           - os: macos-14
             target: aarch64-apple-darwin
@@ -85,8 +87,9 @@ jobs:
   desktop:
     needs: quality
     strategy:
+      fail-fast: false
       matrix:
-        os: [macos-14, windows-latest, ubuntu-22.04]
+        os: [macos-14, windows-latest, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
