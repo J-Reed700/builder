@@ -143,6 +143,30 @@ pub struct RewindOutcome {
     pub turns_rewound: usize,
 }
 
+/// Estimated token distribution up to a user turn for time-travel scrubbing
+/// and flamegraph rendering.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnTokenBreakdown {
+    pub system_tools: u64,
+    pub file_reads: u64,
+    pub reasoning: u64,
+    pub output: u64,
+    pub total: u64,
+}
+
+/// Read-only projection of a single user turn in a session's active journal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnTimelineEntry {
+    pub turn_index: usize,
+    pub user_seq: i64,
+    pub end_seq: i64,
+    pub label: String,
+    pub tool_count: usize,
+    pub checkpoint_files: Vec<String>,
+    pub snapshot_label: String,
+    pub tokens: TurnTokenBreakdown,
+}
+
 /// Stored pre-turn file state for a single `(session_id, turn_id, path)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnFileCheckpoint {
@@ -294,6 +318,12 @@ pub trait JournalRepository {
     fn turn_context(&self, session: &str) -> Result<Option<String>>;
     /// The agent's to-do list as the active journal last wrote it.
     fn todos(&self, session: &str) -> Result<Option<List>>;
+    /// Read-only projection of active user turns with checkpoint files and
+    /// deterministic token breakdowns for time-travel scrubbing and flamegraphs.
+    fn turn_timeline(&self, id: &str) -> Result<Vec<TurnTimelineEntry>> {
+        let _ = id;
+        Ok(Vec::new())
+    }
 }
 
 /// Turns cut short or taken back: interrupting, rewinding and clearing,

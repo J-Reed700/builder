@@ -2,8 +2,105 @@
 //! them in it, and which attributes they leave in force. One reader of the
 //! sequence, for the wrapper that must not split or count them and for the
 //! renderer that must close and reopen them at a line break.
+use std::path::{Path, PathBuf};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
+
+/// Only allow well-formed standard schemes without whitespace or control chars
+/// in OSC 8 hyperlink escapes so untrusted content can never break framing.
+pub fn is_safe_osc8_url(url: &str) -> bool {
+    let allowed = url.starts_with("https://")
+        || url.starts_with("http://")
+        || url.starts_with("mailto:")
+        || url.starts_with("file://");
+    allowed && !url.is_empty() && url.chars().all(|c| !c.is_control() && !c.is_whitespace())
+}
+
+/// Wrap `label` in an OSC 8 hyperlink (`\x1b]8;;<url>\x1b\\<label>\x1b]8;;\x1b\\`)
+/// only when `styled && hyperlinks` and `url` passes [`is_safe_osc8_url`].
+/// Any terminal control or escape characters in `label` are stripped.
+pub fn hyperlink(url: &str, label: &str, styled: bool, hyperlinks: bool) -> String {
+    let clean_label = super::safe(label);
+    if !styled || !hyperlinks || !is_safe_osc8_url(url) || clean_label.is_empty() {
+        return clean_label;
+    }
+    format!("\x1b]8;;{url}\x1b\\{clean_label}\x1b]8;;\x1b\\")
+}
+
+/// Build a sanitized `file://` URL for `raw_path` resolved against `workspace`
+/// with optional `#L<line>` fragment.
+pub(crate) fn file_url(
+    workspace: Option<&Path>,
+    raw_path: &str,
+    line: Option<usize>,
+) -> Option<String> {
+    let clean = super::safe(raw_path);
+    let clean = clean.trim();
+    if clean.is_empty() || clean.chars().any(char::is_control) {
+        return None;
+    }
+    let path = Path::new(clean);
+    let resolved: PathBuf = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Some(ws) = workspace {
+        ws.join(path)
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        return None;
+    };
+    let canonical = dunce::canonicalize(&resolved).unwrap_or(resolved);
+    let path_str = canonical.to_string_lossy().replace('\\', "/");
+    let mut url = String::from("file://");
+    if !path_str.starts_with('/') {
+        url.push('/');
+    }
+    for byte in path_str.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~' | b':') {
+            url.push(*byte as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(url, "%{byte:02X}");
+        }
+    }
+    if let Some(ln) = line.filter(|&n| n > 0) {
+        use std::fmt::Write as _;
+        let _ = write!(url, "#L{ln}");
+    }
+    is_safe_osc8_url(&url).then_some(url)
+}
+
+/// Build a `file://` OSC 8 hyperlink for `rel_or_abs` resolved against
+/// `workspace` (with optional `#L<line>` fragment) when `styled && hyperlinks`.
+pub fn file_hyperlink(
+    workspace: Option<&Path>,
+    rel_or_abs: &str,
+    line: Option<usize>,
+    styled: bool,
+    hyperlinks: bool,
+) -> String {
+    file_hyperlink_with_label(workspace, rel_or_abs, rel_or_abs, line, styled, hyperlinks)
+}
+
+/// Build a `file://` OSC 8 hyperlink targeting `raw_path` while rendering
+/// `label` (sanitized) as the visible text.
+pub fn file_hyperlink_with_label(
+    workspace: Option<&Path>,
+    raw_path: &str,
+    label: &str,
+    line: Option<usize>,
+    styled: bool,
+    hyperlinks: bool,
+) -> String {
+    let clean_label = super::safe(label);
+    if !styled || !hyperlinks || clean_label.is_empty() {
+        return clean_label;
+    }
+    match file_url(workspace, raw_path, line) {
+        Some(url) => hyperlink(&url, &clean_label, styled, hyperlinks),
+        None => clean_label,
+    }
+}
 
 #[derive(Default)]
 enum State {
@@ -346,5 +443,55 @@ mod tests {
         assert!(Sgr::of("\x1b[1;38;5;1m\x1b[0m").is_plain());
         assert!(Sgr::of("\x1b[1m\x1b[m").is_plain());
         assert!(Sgr::of("\x1b[42m\x1b[49m").is_plain());
+    }
+
+    #[test]
+    fn hyperlink_and_file_hyperlink_validate_schemes_and_respect_flags() {
+        assert!(is_safe_osc8_url("https://example.com/a"));
+        assert!(is_safe_osc8_url("file:///tmp/my%20file.rs#L12"));
+        assert!(!is_safe_osc8_url("javascript:alert(1)"));
+        assert!(!is_safe_osc8_url("https://evil.com/\x1b[31m"));
+        assert!(!is_safe_osc8_url("file:///tmp/has space.rs"));
+
+        assert_eq!(
+            hyperlink("https://example.com", "docs", true, true),
+            "\x1b]8;;https://example.com\x1b\\docs\x1b]8;;\x1b\\"
+        );
+        assert_eq!(
+            hyperlink("https://example.com", "docs", false, true),
+            "docs"
+        );
+        assert_eq!(
+            hyperlink("https://example.com", "docs", true, false),
+            "docs"
+        );
+        assert_eq!(hyperlink("javascript:void(0)", "docs", true, true), "docs");
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("my file.rs"), "fn main() {}").unwrap();
+        let linked = file_hyperlink(Some(dir.path()), "my file.rs", Some(42), true, true);
+        assert!(linked.starts_with("\x1b]8;;file://"), "{linked:?}");
+        assert!(
+            linked.contains("my%20file.rs#L42\x1b\\my file.rs\x1b]8;;\x1b\\"),
+            "{linked:?}"
+        );
+        assert_eq!(
+            file_hyperlink(Some(dir.path()), "my file.rs", Some(42), false, true),
+            "my file.rs"
+        );
+        // Malicious control/ESC chars in label are stripped in both styled and plain output.
+        let evil_label = "docs\x1b]0;pwn\x07\x1b[31m";
+        assert_eq!(
+            hyperlink("https://example.com", evil_label, true, true),
+            "\x1b]8;;https://example.com\x1b\\docs\x1b]8;;\x1b\\"
+        );
+        assert_eq!(
+            hyperlink("https://example.com", evil_label, false, true),
+            "docs"
+        );
+        assert!(
+            file_hyperlink_with_label(Some(dir.path()), "my file.rs", "my…", Some(7), true, true)
+                .contains("my%20file.rs#L7\x1b\\my…\x1b]8;;\x1b\\")
+        );
     }
 }

@@ -7,6 +7,7 @@ use crossterm::event::{KeyCode, KeyModifiers};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentRowStatus {
     Idle,
+    WaitingForSlot,
     Running,
     WaitingApproval,
     Failed,
@@ -14,15 +15,29 @@ pub enum AgentRowStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotSummaryRow {
+    pub endpoint_key: String,
+    pub in_use: usize,
+    pub limit: usize,
+    pub queued: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentRow {
     pub id: String,
     pub session_id: String,
     pub description: String,
+    pub model: String,
     pub activity: String,
     pub actions: usize,
     pub context_used: usize,
     pub context_window: Option<usize>,
+    pub total_tokens: u64,
     pub elapsed_ms: u64,
+    pub wait_elapsed_ms: u64,
+    pub slot_in_use: Option<usize>,
+    pub slot_limit: Option<usize>,
+    pub queue_position: Option<usize>,
     pub status: AgentRowStatus,
     pub is_main: bool,
 }
@@ -105,7 +120,9 @@ impl AgentPanel {
                 if !row.is_main
                     && matches!(
                         row.status,
-                        AgentRowStatus::Running | AgentRowStatus::WaitingApproval
+                        AgentRowStatus::Running
+                            | AgentRowStatus::WaitingForSlot
+                            | AgentRowStatus::WaitingApproval
                     )
                 {
                     PanelAction::Stop(row.id.clone())
@@ -149,7 +166,9 @@ impl AgentPanel {
                 theme::selected(&format!("{clipped}{}", " ".repeat(pad)))
             } else {
                 match row.status {
-                    AgentRowStatus::WaitingApproval => theme::warning(&clipped),
+                    AgentRowStatus::WaitingApproval | AgentRowStatus::WaitingForSlot => {
+                        theme::warning(&clipped)
+                    }
                     AgentRowStatus::Failed | AgentRowStatus::Stopped => theme::danger(&clipped),
                     AgentRowStatus::Running => theme::accent(&clipped),
                     AgentRowStatus::Idle => theme::muted(&clipped),
@@ -164,16 +183,31 @@ impl AgentPanel {
 pub fn format_row_plain(prefix: &str, row: &AgentRow) -> String {
     let icon = match row.status {
         AgentRowStatus::Idle => "",
+        AgentRowStatus::WaitingForSlot => "⏳ ",
         AgentRowStatus::Running => "◐ ",
         AgentRowStatus::WaitingApproval => "◇ ",
         AgentRowStatus::Failed => "✗ ",
         AgentRowStatus::Stopped => "■ ",
     };
     let mut parts = Vec::new();
+    if !row.is_main {
+        let state_label = match row.status {
+            AgentRowStatus::WaitingForSlot => "waiting for slot",
+            AgentRowStatus::Running => "working",
+            AgentRowStatus::WaitingApproval => "needs approval",
+            AgentRowStatus::Failed => "failed",
+            AgentRowStatus::Stopped => "cancelled",
+            AgentRowStatus::Idle => "done",
+        };
+        parts.push(state_label.to_owned());
+    }
+    if !row.model.is_empty() && !row.is_main {
+        parts.push(row.model.clone());
+    }
     if !row.activity.is_empty() {
         parts.push(row.activity.clone());
     }
-    if !row.is_main {
+    if !row.is_main && row.actions > 0 {
         parts.push(format!(
             "{} {}",
             row.actions,
@@ -184,11 +218,18 @@ pub fn format_row_plain(prefix: &str, row: &AgentRow) -> String {
             }
         ));
     }
+    if row.total_tokens > 0 && !row.is_main {
+        parts.push(format!("{} tok", compact_tokens(row.total_tokens as usize)));
+    }
     if let Some(ctx) = format_context(row.context_used, row.context_window) {
         parts.push(ctx);
     }
-    if !row.is_main && row.elapsed_ms > 0 {
-        parts.push(format_elapsed(row.elapsed_ms));
+    if !row.is_main {
+        if row.status == AgentRowStatus::WaitingForSlot && row.wait_elapsed_ms > 0 {
+            parts.push(format!("wait {}", format_elapsed(row.wait_elapsed_ms)));
+        } else if row.elapsed_ms > 0 {
+            parts.push(format_elapsed(row.elapsed_ms));
+        }
     }
     if parts.is_empty() {
         format!("{prefix}{icon}{}", row.description)
@@ -240,11 +281,17 @@ mod tests {
                 id: "main".into(),
                 session_id: "main-sess".into(),
                 description: "Main session".into(),
+                model: "sonnet-4".into(),
                 activity: "idle".into(),
                 actions: 0,
                 context_used: 12_000,
                 context_window: Some(64_000),
+                total_tokens: 0,
                 elapsed_ms: 0,
+                wait_elapsed_ms: 0,
+                slot_in_use: None,
+                slot_limit: None,
+                queue_position: None,
                 status: AgentRowStatus::Idle,
                 is_main: true,
             },
@@ -252,12 +299,36 @@ mod tests {
                 id: "c1".into(),
                 session_id: "child-1".into(),
                 description: "Explore auth".into(),
+                model: "sonnet-4".into(),
                 activity: "read_file src/auth.rs".into(),
                 actions: 5,
                 context_used: 18_400,
                 context_window: Some(64_000),
+                total_tokens: 12_400,
                 elapsed_ms: 72_000,
+                wait_elapsed_ms: 0,
+                slot_in_use: Some(1),
+                slot_limit: Some(2),
+                queue_position: None,
                 status: AgentRowStatus::Running,
+                is_main: false,
+            },
+            AgentRow {
+                id: "c2".into(),
+                session_id: "child-2".into(),
+                description: "Verify tests".into(),
+                model: "haiku-4".into(),
+                activity: "waiting for slot (1/1 slots busy · #1)".into(),
+                actions: 0,
+                context_used: 0,
+                context_window: Some(64_000),
+                total_tokens: 0,
+                elapsed_ms: 0,
+                wait_elapsed_ms: 4_000,
+                slot_in_use: Some(1),
+                slot_limit: Some(1),
+                queue_position: Some(1),
+                status: AgentRowStatus::WaitingForSlot,
                 is_main: false,
             },
         ]
@@ -266,12 +337,20 @@ mod tests {
     #[test]
     fn formatting_includes_context_actions_and_elapsed() {
         let rows = sample_rows();
-        let line = format_row_plain("└─ ", &rows[1]);
-        assert!(line.contains("Explore auth"));
-        assert!(line.contains("read_file src/auth.rs"));
-        assert!(line.contains("5 actions"));
-        assert!(line.contains("18k/64k"));
-        assert!(line.contains("1m 12s"));
+        let line = format_row_plain("├─ ", &rows[1]);
+        assert!(line.contains("Explore auth"), "{line}");
+        assert!(line.contains("working"), "{line}");
+        assert!(line.contains("sonnet-4"), "{line}");
+        assert!(line.contains("read_file src/auth.rs"), "{line}");
+        assert!(line.contains("5 actions"), "{line}");
+        assert!(line.contains("12k tok"), "{line}");
+        assert!(line.contains("18k/64k"), "{line}");
+        assert!(line.contains("1m 12s"), "{line}");
+
+        let waiting_line = format_row_plain("└─ ", &rows[2]);
+        assert!(waiting_line.contains("Verify tests"), "{waiting_line}");
+        assert!(waiting_line.contains("waiting for slot"), "{waiting_line}");
+        assert!(waiting_line.contains("wait 4s"), "{waiting_line}");
     }
 
     #[test]
@@ -287,8 +366,17 @@ mod tests {
             PanelAction::Stop("c1".into())
         );
         assert_eq!(
+            panel.handle_key(KeyCode::Down, KeyModifiers::NONE),
+            PanelAction::None
+        );
+        assert_eq!(panel.selected, 2);
+        assert_eq!(
+            panel.handle_key(KeyCode::Char('x'), KeyModifiers::NONE),
+            PanelAction::Stop("c2".into())
+        );
+        assert_eq!(
             panel.handle_key(KeyCode::Enter, KeyModifiers::NONE),
-            PanelAction::Inspect("child-1".into())
+            PanelAction::Inspect("child-2".into())
         );
         assert!(!panel.focused);
 

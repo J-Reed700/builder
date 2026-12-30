@@ -155,10 +155,16 @@ fn panel_snapshots_hide_completed_and_keep_recent_failures() {
                     context_window: Some(64000),
                     total_tokens: 1500,
                     elapsed_ms: 1000,
+                    slot_in_use: None,
+                    slot_limit: None,
+                    queue_position: None,
+                    wait_elapsed_ms: 0,
                     finished_at_epoch_ms: None,
                     summary: None,
                     error: None,
                 },
+                queued_at: now,
+                active_started_at: Some(now),
                 started_at: now,
                 finished_at,
                 cancel,
@@ -166,6 +172,7 @@ fn panel_snapshots_hide_completed_and_keep_recent_failures() {
                 settled: false,
             }
         };
+        entries.push(make("wait", SubagentStatus::WaitingForSlot, None));
         entries.push(make("run", SubagentStatus::Running, None));
         entries.push(make("ok", SubagentStatus::Completed, Some(now)));
         entries.push(make("fail-recent", SubagentStatus::Failed, Some(now)));
@@ -177,7 +184,7 @@ fn panel_snapshots_hide_completed_and_keep_recent_failures() {
     }
     let panel = manager.panel_snapshots(Some("parent-1"));
     let ids: Vec<_> = panel.iter().map(|s| s.call_id.as_str()).collect();
-    assert_eq!(ids, vec!["run", "fail-recent"]);
+    assert_eq!(ids, vec!["wait", "run", "fail-recent"]);
 }
 
 #[test]
@@ -208,10 +215,16 @@ fn finished_subagents_are_forgotten_once_settled_and_off_the_panel() {
                         context_window: Some(64000),
                         total_tokens: 1500,
                         elapsed_ms: 1000,
+                        slot_in_use: None,
+                        slot_limit: None,
+                        queue_position: None,
+                        wait_elapsed_ms: 0,
                         finished_at_epoch_ms: None,
                         summary: None,
                         error: None,
                     },
+                    queued_at: now,
+                    active_started_at: Some(now),
                     started_at: now,
                     finished_at,
                     cancel,
@@ -267,10 +280,16 @@ fn background_all_foreground_promotes_only_active_foreground_agents() {
                 context_window: None,
                 total_tokens: 0,
                 elapsed_ms: 0,
+                slot_in_use: None,
+                slot_limit: None,
+                queue_position: None,
+                wait_elapsed_ms: 0,
                 finished_at_epoch_ms: None,
                 summary: None,
                 error: None,
             },
+            queued_at: Instant::now(),
+            active_started_at: Some(Instant::now()),
             started_at: Instant::now(),
             finished_at: None,
             cancel,
@@ -695,10 +714,16 @@ fn stopping_subagent_purges_queued_and_marks_taken_approval_cancelled() {
                 context_window: None,
                 total_tokens: 0,
                 elapsed_ms: 0,
+                slot_in_use: None,
+                slot_limit: None,
+                queue_position: None,
+                wait_elapsed_ms: 0,
                 finished_at_epoch_ms: None,
                 summary: None,
                 error: None,
             },
+            queued_at: Instant::now(),
+            active_started_at: Some(Instant::now()),
             started_at: Instant::now(),
             finished_at: None,
             cancel: cancel_tx,
@@ -839,14 +864,14 @@ fn dynamic_endpoint_concurrency_limit_updates_for_later_profiles() {
         // First profile sets limit = 1.
         let p1 = manager
             .endpoints
-            .acquire_slot(ep, 1, &mut rx1)
+            .acquire_slot(ep, 1, &mut rx1, |_| {})
             .await
             .unwrap();
 
         // Second profile raises limit to 2; it must acquire immediately without waiting on p1!
         let p2 = tokio::time::timeout(
             Duration::from_millis(200),
-            manager.endpoints.acquire_slot(ep, 2, &mut rx2),
+            manager.endpoints.acquire_slot(ep, 2, &mut rx2, |_| {}),
         )
         .await
         .expect("raising limit to 2 must not stall")
@@ -856,7 +881,7 @@ fn dynamic_endpoint_concurrency_limit_updates_for_later_profiles() {
         let (_tx3, mut rx3) = watch::channel(false);
         let third_blocked = tokio::time::timeout(
             Duration::from_millis(50),
-            manager.endpoints.acquire_slot(ep, 1, &mut rx3),
+            manager.endpoints.acquire_slot(ep, 1, &mut rx3, |_| {}),
         )
         .await
         .is_err();
@@ -866,7 +891,7 @@ fn dynamic_endpoint_concurrency_limit_updates_for_later_profiles() {
         drop(p2);
         let _p3 = tokio::time::timeout(
             Duration::from_millis(200),
-            manager.endpoints.acquire_slot(ep, 1, &mut rx3),
+            manager.endpoints.acquire_slot(ep, 1, &mut rx3, |_| {}),
         )
         .await
         .expect("slot should be available once earlier permits drop")
@@ -950,7 +975,7 @@ fn a_followup_waits_for_the_one_slot_a_two_slot_server_leaves_subagents() {
         .block_on(
             manager
                 .endpoints
-                .acquire_slot(&endpoint_key, 1, &mut cancel_rx),
+                .acquire_slot(&endpoint_key, 1, &mut cancel_rx, |_| {}),
         )
         .unwrap();
 
@@ -1182,4 +1207,332 @@ fn a_report_in_flight_is_queued_once_until_it_is_settled_or_put_back() {
     manager.settle(&ids(&again));
     assert_eq!(manager.recover(&mut store, &parent).unwrap(), 0);
     assert!(manager.parents_awaiting_delivery().is_empty());
+}
+
+#[test]
+fn waiting_for_slot_tracks_queue_wait_timer_and_transitions_to_active_running_with_live_tokens() {
+    struct GatedUsageProvider {
+        entered: Arc<Barrier>,
+        release: Arc<Barrier>,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        reply: &'static str,
+    }
+
+    impl Provider for GatedUsageProvider {
+        async fn context_capacity_for(&self, _model: &str) -> Option<usize> {
+            Some(131_072)
+        }
+
+        async fn complete(
+            &self,
+            _messages: &[Message],
+            _tools: &[Value],
+            emit: &mut dyn FnMut(Event),
+        ) -> Result<Message> {
+            emit(Event::Usage(Usage {
+                prompt_tokens: Some(self.prompt_tokens),
+                completion_tokens: Some(self.completion_tokens),
+                ..Usage::default()
+            }));
+            self.entered.wait();
+            self.release.wait();
+            Ok(Message::text(Role::Assistant, self.reply))
+        }
+    }
+
+    let (_dir, store, parent, ws) = test_env();
+    let manager = SubagentManager::new(true);
+    let profile = Profile::default();
+    let endpoint_key = profile.endpoint_key();
+
+    let a1_entered = Arc::new(Barrier::new(2));
+    let a1_release = Arc::new(Barrier::new(2));
+    let a2_entered = Arc::new(Barrier::new(2));
+    let a2_release = Arc::new(Barrier::new(2));
+
+    let (sid1, _, _) = manager
+        .spawn_subagent(
+            store.reopen().unwrap(),
+            SpawnSubagentRequest {
+                parent_session: parent.clone(),
+                call_id: "call-slot-1".into(),
+                description: "first agent".into(),
+                prompt: "work 1".into(),
+                isolation: SubagentIsolation::ReadOnly,
+                apply_patch: false,
+                mode: SubagentMode::Background,
+                profile: profile.clone(),
+                requested_model: None,
+                workspace: ws.clone(),
+                tool_filter: None,
+                provider: Box::new(GatedUsageProvider {
+                    entered: Arc::clone(&a1_entered),
+                    release: Arc::clone(&a1_release),
+                    prompt_tokens: 100,
+                    completion_tokens: 25,
+                    reply: "first done",
+                }),
+                parallel_capacity: Some(1),
+                gate_active: false,
+            },
+        )
+        .unwrap();
+
+    a1_entered.wait();
+
+    let (sid2, _, _) = manager
+        .spawn_subagent(
+            store.reopen().unwrap(),
+            SpawnSubagentRequest {
+                parent_session: parent.clone(),
+                call_id: "call-slot-2".into(),
+                description: "second agent".into(),
+                prompt: "work 2".into(),
+                isolation: SubagentIsolation::ReadOnly,
+                apply_patch: false,
+                mode: SubagentMode::Background,
+                profile: profile.clone(),
+                requested_model: None,
+                workspace: ws,
+                tool_filter: None,
+                provider: Box::new(GatedUsageProvider {
+                    entered: Arc::clone(&a2_entered),
+                    release: Arc::clone(&a2_release),
+                    prompt_tokens: 200,
+                    completion_tokens: 55,
+                    reply: "second done",
+                }),
+                parallel_capacity: Some(1),
+                gate_active: false,
+            },
+        )
+        .unwrap();
+
+    assert!(wait_until(Duration::from_secs(5), || {
+        manager
+            .panel_snapshots(Some(&parent))
+            .into_iter()
+            .find(|s| s.session_id == sid2)
+            .is_some_and(|s| {
+                s.status == SubagentStatus::WaitingForSlot
+                    && s.slot_in_use == Some(1)
+                    && s.slot_limit == Some(1)
+                    && s.queue_position == Some(1)
+            })
+    }));
+
+    let snap2_t0 = manager
+        .panel_snapshots(Some(&parent))
+        .into_iter()
+        .find(|s| s.session_id == sid2)
+        .unwrap();
+    assert_eq!(snap2_t0.elapsed_ms, 0);
+    std::thread::sleep(Duration::from_millis(30));
+    let snap2_t1 = manager
+        .panel_snapshots(Some(&parent))
+        .into_iter()
+        .find(|s| s.session_id == sid2)
+        .unwrap();
+    assert_eq!(snap2_t1.status, SubagentStatus::WaitingForSlot);
+    assert_eq!(snap2_t1.elapsed_ms, 0);
+    assert!(
+        snap2_t1.wait_elapsed_ms > snap2_t0.wait_elapsed_ms,
+        "wait_elapsed_ms should advance while waiting: {} -> {}",
+        snap2_t0.wait_elapsed_ms,
+        snap2_t1.wait_elapsed_ms
+    );
+    assert_eq!(
+        manager.slot_summary(),
+        vec![EndpointSlotSummary {
+            endpoint_key: endpoint_key.clone(),
+            in_use: 1,
+            limit: 1,
+            queued: 1,
+        }]
+    );
+
+    // Finish agent 1; agent 2 acquires the slot and begins active work.
+    a1_release.wait();
+    a2_entered.wait();
+
+    assert!(wait_until(Duration::from_secs(5), || {
+        manager
+            .panel_snapshots(Some(&parent))
+            .into_iter()
+            .find(|s| s.session_id == sid2)
+            .is_some_and(|s| {
+                s.status == SubagentStatus::Running
+                    && s.queue_position.is_none()
+                    && s.slot_in_use.is_none()
+                    && s.slot_limit.is_none()
+                    && s.total_tokens == 255
+            })
+    }));
+
+    let active_t0 = manager
+        .panel_snapshots(Some(&parent))
+        .into_iter()
+        .find(|s| s.session_id == sid2)
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    let active_t1 = manager
+        .panel_snapshots(Some(&parent))
+        .into_iter()
+        .find(|s| s.session_id == sid2)
+        .unwrap();
+    assert!(active_t1.elapsed_ms > active_t0.elapsed_ms);
+    assert_eq!(
+        manager.slot_summary(),
+        vec![EndpointSlotSummary {
+            endpoint_key,
+            in_use: 1,
+            limit: 1,
+            queued: 0,
+        }]
+    );
+
+    a2_release.wait();
+    assert!(wait_until(Duration::from_secs(5), || {
+        manager.active_count(Some(&parent)) == 0
+    }));
+    let completions = manager.take_completions(Some(&parent));
+    assert_eq!(completions.len(), 2);
+    assert!(completions.iter().any(|c| c.session_id == sid1));
+    assert!(completions.iter().any(|c| c.session_id == sid2));
+}
+
+#[test]
+fn cancelling_waiting_subagent_records_zero_active_elapsed_and_clears_queue() {
+    let (_dir, store, parent, ws) = test_env();
+    let manager = SubagentManager::new(true);
+    let entered = Arc::new(Barrier::new(2));
+
+    let (_sid1, _, _) = manager
+        .spawn_subagent(
+            store.reopen().unwrap(),
+            SpawnSubagentRequest {
+                parent_session: parent.clone(),
+                call_id: "call-busy".into(),
+                description: "busy task".into(),
+                prompt: "hold slot".into(),
+                isolation: SubagentIsolation::ReadOnly,
+                apply_patch: false,
+                mode: SubagentMode::Background,
+                profile: Profile::default(),
+                requested_model: None,
+                workspace: ws.clone(),
+                tool_filter: None,
+                provider: Box::new(HangingProvider {
+                    entered: Arc::clone(&entered),
+                }),
+                parallel_capacity: Some(1),
+                gate_active: false,
+            },
+        )
+        .unwrap();
+    entered.wait();
+
+    let (sid2, _, _) = manager
+        .spawn_subagent(
+            store.reopen().unwrap(),
+            SpawnSubagentRequest {
+                parent_session: parent.clone(),
+                call_id: "call-wait-cancel".into(),
+                description: "queued task".into(),
+                prompt: "wait then cancel".into(),
+                isolation: SubagentIsolation::ReadOnly,
+                apply_patch: false,
+                mode: SubagentMode::Background,
+                profile: Profile::default(),
+                requested_model: None,
+                workspace: ws,
+                tool_filter: None,
+                provider: ScriptedDynProvider::reply("never runs"),
+                parallel_capacity: Some(1),
+                gate_active: false,
+            },
+        )
+        .unwrap();
+
+    assert!(wait_until(Duration::from_secs(5), || {
+        manager
+            .panel_snapshots(Some(&parent))
+            .into_iter()
+            .any(|s| s.session_id == sid2 && s.queue_position == Some(1))
+    }));
+    std::thread::sleep(Duration::from_millis(20));
+
+    assert!(manager.stop(&parent, &sid2));
+    assert!(wait_until(Duration::from_secs(5), || {
+        manager
+            .snapshots_for_parent(&parent)
+            .into_iter()
+            .find(|s| s.session_id == sid2)
+            .is_some_and(|s| s.status == SubagentStatus::Stopped)
+    }));
+
+    let snap2 = manager
+        .snapshots_for_parent(&parent)
+        .into_iter()
+        .find(|s| s.session_id == sid2)
+        .unwrap();
+    assert_eq!(snap2.elapsed_ms, 0);
+    assert!(snap2.wait_elapsed_ms >= 15);
+    assert_eq!(snap2.queue_position, None);
+    let record2 = store.subagent(&sid2).unwrap().unwrap();
+    assert_eq!(record2.status, SubagentStatus::Stopped);
+    assert_eq!(record2.elapsed_ms, 0);
+    assert_eq!(manager.slot_summary()[0].queued, 0);
+
+    manager.stop_all();
+    assert!(wait_until(Duration::from_secs(5), || {
+        manager.active_count(Some(&parent)) == 0
+    }));
+}
+
+#[test]
+fn waiting_for_slot_activity_and_snapshot_serde_backwards_compatibility() {
+    let act1 = crate::agent::SubagentActivity::WaitingForSlot {
+        in_use: 1,
+        limit: 1,
+        queue_position: 1,
+    };
+    assert!(!act1.is_live());
+    assert_eq!(format_activity(&act1), "waiting for slot (1/1 busy)");
+
+    let act2 = crate::agent::SubagentActivity::WaitingForSlot {
+        in_use: 2,
+        limit: 2,
+        queue_position: 3,
+    };
+    assert!(!act2.is_live());
+    assert_eq!(format_activity(&act2), "waiting for slot (#3, 2/2 busy)");
+
+    let legacy_json = serde_json::json!({
+        "call_id": "c1",
+        "session_id": "s1",
+        "parent_id": "p1",
+        "description": "legacy",
+        "model": "m",
+        "isolation": "readonly",
+        "mode": "background",
+        "status": "running",
+        "activity": "thinking",
+        "actions": 1,
+        "round": 1,
+        "reporting": false,
+        "context_used": 100,
+        "context_window": 4096,
+        "total_tokens": 150,
+        "elapsed_ms": 500,
+        "finished_at_epoch_ms": null,
+        "summary": null,
+        "error": null
+    });
+    let snap: SubagentSnapshot = serde_json::from_value(legacy_json).unwrap();
+    assert_eq!(snap.slot_in_use, None);
+    assert_eq!(snap.slot_limit, None);
+    assert_eq!(snap.queue_position, None);
+    assert_eq!(snap.wait_elapsed_ms, 0);
 }

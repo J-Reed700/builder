@@ -15,6 +15,7 @@ pub mod menu;
 pub mod model;
 pub mod model_settings;
 pub mod pipeline;
+pub mod queue;
 pub mod review_panel;
 pub mod routing;
 mod screen;
@@ -22,15 +23,20 @@ pub mod sessions;
 pub mod subagents;
 pub mod tasks;
 
-use crate::terminal::ui::{safe, theme};
+use crate::terminal::ui::{
+    image_render::{ImageCapabilities, ImagePreview},
+    safe, theme, timeline,
+    viewport::PopupRow,
+};
 use buffer::{Buffer, Draft};
 use commands::{MAX_VISIBLE_ROWS, Suggestion, command_suggestions, format_menu};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use file_picker::FileIndex;
+use file_picker::{FileIndex, FileMatch};
 use fuzzy::fuzzy_score;
 use history::HistoryStore;
 use layout::Layout;
-use screen::Screen;
+use queue::PromptQueue;
+use screen::{FrameInput, Screen};
 use std::{
     collections::VecDeque,
     fs::OpenOptions,
@@ -40,7 +46,7 @@ use std::{
     sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
-use subagents::{AgentPanel, AgentRow, PanelAction};
+use subagents::{AgentPanel, AgentRow, PanelAction, SlotSummaryRow};
 
 /// Process-scoped workspace and data directory handed in by interactive mode so
 /// [`Composer::default`] automatically loads persistent history and indexes the
@@ -89,41 +95,44 @@ fn current_session_context() -> Option<SessionContext> {
         .and_then(|slot| slot.clone())
 }
 
-/// What was typed while nothing was reading it: a response was running.
-static TYPED_AHEAD: Mutex<String> = Mutex::new(String::new());
-const MAX_TYPED_AHEAD: usize = 64 * 1024;
+/// What was typed while a model response was running: queued steering prompts
+/// (on Enter) plus any partial unsubmitted draft.
+static PROMPT_QUEUE: OnceLock<Mutex<PromptQueue>> = OnceLock::new();
 
-/// Keep what `event` types, for the next draft to start with. A line end stays
-/// in the draft: it was not typed at a prompt, so it sends nothing.
-pub fn type_ahead(event: &Event) {
-    let mut typed = TYPED_AHEAD.lock().unwrap_or_else(|e| e.into_inner());
-    if typed.len() >= MAX_TYPED_AHEAD {
-        return;
-    }
-    match event {
-        Event::Paste(text) => typed.push_str(text),
-        Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
-            KeyCode::Char('j') if key.modifiers == KeyModifiers::CONTROL => typed.push('\n'),
-            KeyCode::Char(c)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                typed.push(c);
-            }
-            KeyCode::Enter => typed.push('\n'),
-            KeyCode::Backspace => {
-                typed.pop();
-            }
-            _ => {}
-        },
-        _ => {}
-    }
+fn prompt_queue() -> &'static Mutex<PromptQueue> {
+    PROMPT_QUEUE.get_or_init(|| Mutex::new(PromptQueue::default()))
+}
+
+/// Keep what `event` types while a turn is running. Pressing `Enter` on a
+/// non-empty draft commits it to the bounded FIFO [`PromptQueue`] and returns
+/// `Some(committed)` for immediate UI feedback; unsubmitted text stays in the
+/// partial draft for the next prompt.
+pub fn type_ahead(event: &Event) -> Option<String> {
+    let mut queue = prompt_queue().lock().unwrap_or_else(|e| e.into_inner());
+    queue.feed_event(event)
+}
+
+/// Pop the oldest queued mid-stream prompt in FIFO order.
+pub fn pop_queued_prompt() -> Option<String> {
+    let mut queue = prompt_queue().lock().unwrap_or_else(|e| e.into_inner());
+    queue.pop_front()
+}
+
+/// Single-line previews of queued steering prompts for viewport display.
+pub fn peek_queued_prompts() -> Vec<String> {
+    let queue = prompt_queue().lock().unwrap_or_else(|e| e.into_inner());
+    queue.previews()
+}
+
+/// Clear all queued steering prompts and any partial draft.
+pub fn clear_queued_prompts() {
+    let mut queue = prompt_queue().lock().unwrap_or_else(|e| e.into_inner());
+    queue.clear_all();
 }
 
 fn take_typed_ahead() -> String {
-    let typed = std::mem::take(&mut *TYPED_AHEAD.lock().unwrap_or_else(|e| e.into_inner()));
-    typed.trim_end_matches('\n').to_owned()
+    let mut queue = prompt_queue().lock().unwrap_or_else(|e| e.into_inner());
+    queue.take_draft()
 }
 
 /// Whether interactive terminal widgets should fall back to plain line I/O:
@@ -215,6 +224,9 @@ pub trait ComposerPoll {
     fn agent_rows(&mut self) -> Option<(u64, Vec<AgentRow>)> {
         None
     }
+    fn slot_summary(&mut self) -> Vec<SlotSummaryRow> {
+        Vec::new()
+    }
     fn has_pending_approval(&mut self) -> bool {
         false
     }
@@ -265,7 +277,10 @@ struct ReverseSearch {
 enum ActivePopup {
     None,
     Commands(Vec<Suggestion>),
-    Files { start: usize, paths: Vec<String> },
+    Files {
+        start: usize,
+        matches: Vec<FileMatch>,
+    },
     ReverseSearch(Vec<usize>),
 }
 
@@ -277,12 +292,17 @@ pub struct Composer {
     note: String,
     completion: usize,
     menu_dismissed: bool,
+    palette_open: bool,
+    timeline_collapsed: bool,
     history_bytes: usize,
     panel: AgentPanel,
+    slot_summary: Vec<SlotSummaryRow>,
     search: Option<ReverseSearch>,
     file_index: FileIndex,
     history_store: Option<HistoryStore>,
     pending_clipboard_images: Vec<PathBuf>,
+    image_previews: Vec<ImagePreview>,
+    pending_diff_sweep: bool,
 }
 
 impl Drop for Composer {
@@ -318,12 +338,17 @@ impl Composer {
             note: String::new(),
             completion: 0,
             menu_dismissed: false,
+            palette_open: false,
+            timeline_collapsed: true,
             history_bytes: 0,
             panel: AgentPanel::default(),
+            slot_summary: Vec::new(),
             search: None,
             file_index,
             history_store,
             pending_clipboard_images: Vec::new(),
+            image_previews: Vec::new(),
+            pending_diff_sweep: false,
         };
         composer.load_persisted_history();
         composer
@@ -429,6 +454,7 @@ impl Composer {
             last_agent_version = Some(ver);
             self.panel.update(rows);
         }
+        self.slot_summary = poll.slot_summary();
         self.draw_frame(&mut screen, &current_status, poll.has_pending_completion())?;
         loop {
             if let Some(wake) = self.pending_background_input(poll) {
@@ -497,6 +523,7 @@ impl Composer {
         self.note.clear();
         self.history_index = None;
         self.menu_dismissed = false;
+        self.palette_open = false;
         self.completion = 0;
         self.panel.focused = false;
         self.search = None;
@@ -520,18 +547,85 @@ impl Composer {
         status: &str,
         pending_reports: bool,
     ) -> io::Result<()> {
+        if self.buffer.images() == 0 {
+            self.image_previews.clear();
+        }
         let panel_width = screen.width.saturating_sub(4) as usize;
-        let panel_lines = self.panel.render_lines(panel_width, 6);
+        crate::terminal::ui::subagent_dock::sync_slot_summary(&self.slot_summary);
+        crate::terminal::ui::subagent_dock::sync_panel_rows(&self.panel.rows);
+        let selected_id = if self.panel.focused {
+            self.panel
+                .rows
+                .get(self.panel.selected)
+                .map(|r| r.id.as_str())
+        } else {
+            None
+        };
+        let subagent_dock_lines =
+            crate::terminal::ui::subagent_dock::render_session_dock_lines_with_selection(
+                panel_width,
+                theme::current(),
+                console::colors_enabled(),
+                selected_id,
+            );
+        let mut panel_lines = if self.panel.focused && self.panel.selected == 0 {
+            self.panel.render_lines(panel_width, 6)
+        } else {
+            Vec::new()
+        };
+        let timeline_lines = timeline::session_timeline_lines(
+            panel_width,
+            theme::current(),
+            console::colors_enabled(),
+            theme::supports_hyperlinks(),
+            self.file_index.root(),
+        );
+        panel_lines.extend(timeline_lines);
         let hint = self.interactive_hint(pending_reports);
-        let menu = self.menu();
-        screen.draw(
-            &self.buffer,
+        let popup_rows = self.popup_rows();
+        let queued = peek_queued_prompts();
+        let (model_label, context_percent) = parse_status_dock(status);
+        let trigger_diff_sweep = std::mem::take(&mut self.pending_diff_sweep);
+        screen.draw(&FrameInput {
+            buffer: &self.buffer,
             status,
-            &hint,
-            &menu,
-            &panel_lines,
-            self.panel.focused,
-        )
+            hint: &hint,
+            popup_rows: &popup_rows,
+            subagent_dock_lines: &subagent_dock_lines,
+            panel_lines: &panel_lines,
+            panel_focused: self.panel.focused,
+            queued_prompts: &queued,
+            image_previews: &self.image_previews,
+            trigger_diff_sweep,
+            palette_open: self.palette_open,
+            model_label: model_label.as_deref().unwrap_or(""),
+            context_percent,
+            cost_label: None,
+        })
+    }
+
+    fn cache_image_preview(&mut self, path: &Path) {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return;
+        };
+        if !meta.is_file() || meta.len() > builder_core::domain::image::MAX_IMAGE_BYTES {
+            return;
+        }
+        let Ok(bytes) = std::fs::read(path) else {
+            return;
+        };
+        let name = path.file_name().map_or_else(
+            || "image.png".to_owned(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        let caps = ImageCapabilities::detect(io::stdout().is_terminal(), is_plain_terminal(false));
+        if let Ok(preview) = ImagePreview::from_bytes(&name, &bytes, caps) {
+            if self.image_previews.len() >= 4 {
+                self.image_previews.remove(0);
+            }
+            self.image_previews.push(preview);
+            self.pending_diff_sweep = true;
+        }
     }
 
     fn pending_background_input(&self, poll: &mut dyn ComposerPoll) -> Option<Input> {
@@ -567,15 +661,26 @@ impl Composer {
             let active_tick = rows.iter().any(|r| {
                 matches!(
                     r.status,
-                    subagents::AgentRowStatus::Running | subagents::AgentRowStatus::WaitingApproval
+                    subagents::AgentRowStatus::Running
+                        | subagents::AgentRowStatus::WaitingForSlot
+                        | subagents::AgentRowStatus::WaitingApproval
                 )
             }) && last_tick.elapsed() >= Duration::from_secs(1);
             if *last_agent_version != Some(ver) || active_tick {
                 *last_agent_version = Some(ver);
                 *last_tick = Instant::now();
                 self.panel.update(rows);
+                self.slot_summary = poll.slot_summary();
+                crate::terminal::ui::subagent_dock::sync_slot_summary(&self.slot_summary);
+                crate::terminal::ui::subagent_dock::sync_panel_rows(&self.panel.rows);
                 dirty = true;
             }
+        }
+        let fresh_slots = poll.slot_summary();
+        if fresh_slots != self.slot_summary {
+            self.slot_summary = fresh_slots;
+            crate::terminal::ui::subagent_dock::sync_slot_summary(&self.slot_summary);
+            dirty = true;
         }
         Ok(dirty)
     }
@@ -619,6 +724,7 @@ impl Composer {
                             .insert_image(img.raw_token, img.width, img.height, true)
                         {
                             Ok(label) => {
+                                self.cache_image_preview(&temp_path);
                                 self.pending_clipboard_images.push(temp_path);
                                 format!("{label} pasted · enter to send · ctrl+z undo")
                             }
@@ -842,13 +948,24 @@ impl Composer {
         if let Some(search) = &self.search {
             return ActivePopup::ReverseSearch(self.reverse_search_matches(&search.query));
         }
+        if self.palette_open {
+            let content = self.buffer.content();
+            let items = if content.starts_with('/') {
+                command_suggestions(&content)
+            } else {
+                command_suggestions("/")
+            };
+            if !items.is_empty() {
+                return ActivePopup::Commands(items);
+            }
+        }
         if self.menu_dismissed {
             return ActivePopup::None;
         }
         if let Some((start, query)) = self.buffer.active_file_query() {
-            let paths = self.file_index.search(&query, 50);
-            if !paths.is_empty() {
-                return ActivePopup::Files { start, paths };
+            let matches = self.file_index.search_matches(&query, 50);
+            if !matches.is_empty() {
+                return ActivePopup::Files { start, matches };
             }
         }
         if self.buffer.pastes() == 0 && self.buffer.files() == 0 && self.buffer.images() == 0 {
@@ -860,32 +977,59 @@ impl Composer {
         ActivePopup::None
     }
 
-    fn menu(&mut self) -> Vec<String> {
+    fn popup_rows(&mut self) -> Vec<PopupRow> {
         match self.active_popup() {
             ActivePopup::None => Vec::new(),
             ActivePopup::Commands(options) => {
                 format_menu(&options, self.completion, MAX_VISIBLE_ROWS)
-            }
-            ActivePopup::Files { paths, .. } => {
-                let items: Vec<Suggestion> = paths
                     .into_iter()
-                    .map(|path| Suggestion {
-                        label: format!("@{path}"),
-                        insert: path,
-                        description: "",
+                    .map(|text| PopupRow {
+                        selected: text.starts_with('›'),
+                        text,
+                        anchor_hint: None,
+                        match_indices: Vec::new(),
                     })
-                    .collect();
-                format_menu(&items, self.completion, MAX_VISIBLE_ROWS)
+                    .collect()
+            }
+            ActivePopup::Files { matches, .. } => {
+                let visible = MAX_VISIBLE_ROWS.min(matches.len());
+                let selected = self.completion % matches.len();
+                let half = visible / 2;
+                let start = selected
+                    .saturating_sub(half)
+                    .min(matches.len().saturating_sub(visible));
+                matches[start..start + visible]
+                    .iter()
+                    .enumerate()
+                    .map(|(offset, m)| {
+                        let is_selected = start + offset == selected;
+                        let prefix = if is_selected { "› @" } else { "  @" };
+                        let text = format!("{prefix}{}", m.path);
+                        let match_indices = m
+                            .match_indices
+                            .iter()
+                            .map(|&idx| idx + prefix.chars().count())
+                            .collect();
+                        PopupRow {
+                            text,
+                            selected: is_selected,
+                            anchor_hint: m.line_anchor.as_ref().map(|a| format!("#{a}")),
+                            match_indices,
+                        }
+                    })
+                    .collect()
             }
             ActivePopup::ReverseSearch(matches) => {
                 let Some(search) = &self.search else {
                     return Vec::new();
                 };
                 if matches.is_empty() {
-                    return vec![format!(
-                        "  (no history matches for {:?})",
-                        safe(&search.query)
-                    )];
+                    return vec![PopupRow {
+                        text: format!("  (no history matches for {:?})", safe(&search.query)),
+                        selected: false,
+                        anchor_hint: None,
+                        match_indices: Vec::new(),
+                    }];
                 }
                 let selected = search.match_offset % matches.len();
                 let items: Vec<Suggestion> = matches
@@ -900,8 +1044,27 @@ impl Composer {
                     })
                     .collect();
                 format_menu(&items, selected, MAX_VISIBLE_ROWS)
+                    .into_iter()
+                    .map(|text| PopupRow {
+                        selected: text.starts_with('›'),
+                        text,
+                        anchor_hint: None,
+                        match_indices: Vec::new(),
+                    })
+                    .collect()
             }
         }
+    }
+
+    #[cfg(test)]
+    fn menu(&mut self) -> Vec<String> {
+        self.popup_rows()
+            .into_iter()
+            .map(|row| match row.anchor_hint {
+                Some(anchor) => format!("{}  {anchor}", row.text),
+                None => row.text,
+            })
+            .collect()
     }
 
     fn hint(&mut self) -> String {
@@ -940,13 +1103,13 @@ impl Composer {
                     suggestions.len()
                 )
             }
-            ActivePopup::Files { paths, .. } => {
-                let selected = self.completion % paths.len();
+            ActivePopup::Files { matches, .. } => {
+                let selected = self.completion % matches.len();
                 format!(
                     "@{}  ·  ↑↓ {}/{}  ·  enter/tab attach  ·  esc close",
-                    paths[selected],
+                    matches[selected].display_token(),
                     selected + 1,
-                    paths.len()
+                    matches.len()
                 )
             }
             ActivePopup::ReverseSearch(_) => String::new(),
@@ -974,14 +1137,19 @@ impl Composer {
                 self.buffer.clear();
                 self.insert(&command);
                 self.completion = 0;
+                self.palette_open = false;
                 true
             }
-            ActivePopup::Files { start, paths } => {
-                let path = paths[self.completion % paths.len()].clone();
+            ActivePopup::Files { start, matches } => {
+                let chosen = &matches[self.completion % matches.len()];
+                let path = chosen.path.clone();
+                let token = chosen.display_token();
                 self.completion = 0;
                 self.menu_dismissed = false;
                 let cwd = self.workspace_dir();
-                if let Some(img) = clipboard::validate_workspace_image(&cwd, &path) {
+                if chosen.line_anchor.is_none()
+                    && let Some(img) = clipboard::validate_workspace_image(&cwd, &path)
+                {
                     match self.buffer.insert_image_replacing(
                         start,
                         img.raw_token,
@@ -990,11 +1158,12 @@ impl Composer {
                         true,
                     ) {
                         Ok(label) => {
+                            self.cache_image_preview(&img.path);
                             self.note = format!("{label} attached · enter to send · ctrl+z undo");
                         }
                         Err(error) => self.note = error.into(),
                     }
-                } else if let Err(error) = self.buffer.insert_file_replacing(start, path) {
+                } else if let Err(error) = self.buffer.insert_file_replacing(start, token) {
                     self.note = error.into();
                 }
                 true
@@ -1040,7 +1209,10 @@ impl Composer {
                     .buffer
                     .insert_image(image.raw_token, image.width, image.height, true)
                 {
-                    Ok(label) => labels.push(label),
+                    Ok(label) => {
+                        self.cache_image_preview(&image.path);
+                        labels.push(label);
+                    }
                     Err(error) => {
                         self.note = error.into();
                         return;
@@ -1115,6 +1287,7 @@ impl Composer {
             }
             KeyCode::BackTab => self.step_completion(true),
             KeyCode::Esc => {
+                self.palette_open = false;
                 self.menu_dismissed = true;
                 self.note = "ctrl+u clear · ctrl+z undo · ctrl+r search · ctrl+g editor".into();
             }
@@ -1257,7 +1430,33 @@ impl Composer {
             'b' => return Outcome::BackgroundForeground,
             'g' => return Outcome::ExternalEditor,
             'j' => self.insert("\n"),
-            'k' => self.buffer.kill_to_eol(),
+            'k' => {
+                if self.palette_open {
+                    self.palette_open = false;
+                } else if self.buffer.draft.cursor == self.buffer.draft.atoms.len() {
+                    self.palette_open = true;
+                    self.menu_dismissed = false;
+                    self.completion = 0;
+                } else {
+                    self.buffer.kill_to_eol();
+                }
+            }
+            'o' => {
+                self.timeline_collapsed = timeline::toggle_session_collapsed();
+                self.note = if self.timeline_collapsed {
+                    "Tool timeline collapsed (ctrl+o to expand)".into()
+                } else {
+                    "Tool timeline expanded (ctrl+o to collapse)".into()
+                };
+            }
+            't' => {
+                let collapsed = crate::terminal::ui::subagent_dock::toggle_session_collapsed();
+                self.note = if collapsed {
+                    "Active Agents Control Center collapsed (ctrl+t to expand)".into()
+                } else {
+                    "Active Agents Control Center expanded (ctrl+t to collapse)".into()
+                };
+            }
             'r' => self.start_reverse_search(),
             'v' => return Outcome::Clipboard,
             'c' => {
@@ -1295,7 +1494,7 @@ impl Composer {
     fn step_completion(&mut self, forward: bool) {
         let count = match self.active_popup() {
             ActivePopup::Commands(items) => items.len(),
-            ActivePopup::Files { paths, .. } => paths.len(),
+            ActivePopup::Files { matches, .. } => matches.len(),
             ActivePopup::ReverseSearch(_) | ActivePopup::None => 0,
         };
         if count == 0 {
@@ -1330,6 +1529,27 @@ impl Composer {
             self.note = error.into();
         }
     }
+}
+
+fn parse_status_dock(status: &str) -> (Option<String>, Option<u8>) {
+    let plan_on = status.starts_with("PLAN ON · ");
+    let body = status.strip_prefix("PLAN ON · ").unwrap_or(status);
+    let Some(rest) = body.strip_prefix("Saved · ") else {
+        return (None, None);
+    };
+    let mut parts = rest.split(" · ");
+    let profile = parts.next().map(str::trim).filter(|s| !s.is_empty());
+    let pct = parts
+        .find_map(|p| p.strip_suffix("% context"))
+        .and_then(|n| n.trim().parse::<u8>().ok());
+    let label = profile.map(|p| {
+        if plan_on {
+            format!("PLAN ON · {p}")
+        } else {
+            p.to_owned()
+        }
+    });
+    (label, pct)
 }
 
 fn draft_text(draft: &Draft) -> String {
@@ -1780,5 +2000,81 @@ mod tests {
             Outcome::Continue
         ));
         assert!(editor.buffer.is_empty());
+    }
+
+    #[test]
+    fn ctrl_k_toggles_palette_ctrl_o_toggles_timeline_and_release_is_ignored() {
+        let mut editor = Composer::default();
+        editor.handle(key(KeyCode::Char('k'), KeyModifiers::CONTROL), 80);
+        assert!(editor.palette_open);
+        assert!(!editor.popup_rows().is_empty());
+        editor.handle(key(KeyCode::Char('k'), KeyModifiers::CONTROL), 80);
+        assert!(!editor.palette_open);
+
+        let initial_collapsed = editor.timeline_collapsed;
+        editor.handle(key(KeyCode::Char('o'), KeyModifiers::CONTROL), 80);
+        assert_ne!(editor.timeline_collapsed, initial_collapsed);
+        // Restore global session timeline collapse state.
+        editor.handle(key(KeyCode::Char('o'), KeyModifiers::CONTROL), 80);
+        assert_eq!(editor.timeline_collapsed, initial_collapsed);
+
+        let mut release = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE);
+        release.kind = KeyEventKind::Release;
+        editor.handle(Event::Key(release), 80);
+        assert!(editor.buffer.is_empty());
+    }
+
+    #[test]
+    fn at_picker_preserves_line_anchor_and_match_highlights() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join("src")).unwrap();
+        std::fs::write(ws.path().join("src/auth.rs"), "line1\nline2\nline3\n").unwrap();
+        let mut editor = Composer::with_context(Some(ws.path().to_path_buf()), None);
+        editor.insert("check @auth#1-2");
+        let rows = editor.popup_rows();
+        assert!(!rows.is_empty());
+        assert_eq!(rows[0].anchor_hint.as_deref(), Some("#1-2"));
+        assert!(!rows[0].match_indices.is_empty());
+
+        editor.handle(key(KeyCode::Tab, KeyModifiers::NONE), 80);
+        assert_eq!(editor.buffer.content(), "check @src/auth.rs#1-2 ");
+        let expanded =
+            file_picker::expand_attached_files(ws.path(), &editor.buffer.attached_files());
+        assert!(expanded.appendix.contains("line1\nline2"));
+        assert!(!expanded.appendix.contains("line3"));
+
+        assert_eq!(
+            parse_status_dock("Saved · local · approve changes · 34% context"),
+            (Some("local".into()), Some(34))
+        );
+    }
+
+    #[test]
+    fn queued_prompts_clear_cleanly_and_composer_caches_image_preview() {
+        clear_queued_prompts();
+        let _ = type_ahead(&Event::Paste("queued turn".into()));
+        assert_eq!(
+            type_ahead(&key(KeyCode::Enter, KeyModifiers::NONE)).as_deref(),
+            Some("queued turn")
+        );
+        assert_eq!(peek_queued_prompts(), vec!["queued turn"]);
+        clear_queued_prompts();
+        assert!(peek_queued_prompts().is_empty());
+        assert_eq!(pop_queued_prompt(), None);
+
+        let ws = tempfile::tempdir().unwrap();
+        let png: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, b'I', b'H', b'D', b'R',
+            0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1f, 0x15, 0xc4, 0x89, 0, 0, 0, 0x0d, b'I',
+            b'D', b'A', b'T', 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0, 0x1f, 0, 5, 0, 1, 0xff,
+            0x89, 0x99, 0x3d, 0x1d, 0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82,
+        ];
+        let img_path = ws.path().join("shot.png");
+        std::fs::write(&img_path, png).unwrap();
+        let mut editor = Composer::with_context(Some(ws.path().to_path_buf()), None);
+        editor.insert("see @shot");
+        editor.handle(key(KeyCode::Tab, KeyModifiers::NONE), 80);
+        assert_eq!(editor.image_previews.len(), 1);
+        assert_eq!(editor.image_previews[0].name, "shot.png");
     }
 }

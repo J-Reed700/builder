@@ -14,7 +14,8 @@ use builder_core::domain::memory::MemoryRepository;
 use builder_core::domain::protocol::{Message, Role};
 use builder_core::domain::schedule::ScheduleRepository;
 use builder_core::domain::session::{
-    JournalRepository, SessionLocks, SessionRepository, TurnRepository,
+    JournalRepository, SessionApproval, SessionLocks, SessionRepository, SessionStateRepository,
+    TurnRepository,
 };
 use builder_store::{Store, ToolRunState};
 use serde_json::{Value, json};
@@ -5027,4 +5028,300 @@ async fn symlink_workspaces_pointing_outside_root_are_hidden_from_sessions_and_s
         )
         .await;
     assert_eq!(status, 404);
+}
+
+#[tokio::test]
+async fn timeline_and_fork_routes_project_turns_and_clone_session() {
+    use builder_core::domain::{
+        protocol::{Function, Message, Role, ToolCall},
+        session::{FileCheckpointRepository, JournalRepository, TurnFileCheckpointInput},
+    };
+
+    let host = Host::new(vec![], ApprovalMode::Ask).await;
+    let mut store = Store::open(host.home.path()).unwrap();
+    let id = store
+        .create("Timeline chat", "local", host.workspace.path(), "system")
+        .unwrap();
+    store
+        .append(&id, &Message::text(Role::User, "Inspect files"))
+        .unwrap();
+    let seq1 = store.latest_user_seq(&id).unwrap();
+    store
+        .append(
+            &id,
+            &Message {
+                role: Role::Assistant,
+                content: Some("Checked.".into()),
+                reasoning: Some("Think".into()),
+                tool_calls: vec![ToolCall {
+                    id: "c1".into(),
+                    kind: "function".into(),
+                    function: Function {
+                        name: "read_file".into(),
+                        arguments: r#"{"path":"src/lib.rs"}"#.into(),
+                    },
+                }],
+                tool_call_id: None,
+                provider_state: None,
+                images: vec![],
+            },
+        )
+        .unwrap();
+    store
+        .append(&id, &Message::tool("c1", "pub fn ok() {}".into()))
+        .unwrap();
+    store
+        .append(&id, &Message::text(Role::User, "Edit lib.rs"))
+        .unwrap();
+    let seq2 = store.latest_user_seq(&id).unwrap();
+    store
+        .append(&id, &Message::text(Role::Assistant, "Edited."))
+        .unwrap();
+    store
+        .record_turn_file_checkpoint(&TurnFileCheckpointInput {
+            session_id: &id,
+            turn_id: seq2,
+            path: "src/lib.rs",
+            existed: true,
+            backup_path: None,
+            before_sha256: Some("a"),
+            after_sha256: Some("b"),
+        })
+        .unwrap();
+
+    let timeline = host.get(&format!("sessions/{id}/timeline")).await;
+    assert_eq!(timeline["session_id"], id);
+    assert_eq!(timeline["current_turn"], 2);
+    let turns = timeline["turns"].as_array().unwrap();
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[0]["label"], "Inspect files");
+    assert_eq!(turns[1]["checkpoint_files"], json!(["src/lib.rs"]));
+    assert!(turns[1]["tokens"]["total"].as_u64().unwrap() > 0);
+
+    // Fork at turn 1 end_seq creates a separate 1-turn session.
+    let end_seq1 = turns[0]["end_seq"].as_i64().unwrap();
+    let fork_res = host
+        .post(
+            &format!("sessions/{id}/fork"),
+            json!({"up_to_seq": end_seq1, "title": "Branch 1"}),
+        )
+        .await;
+    assert_eq!(fork_res.status(), 201);
+    let forked: Value = fork_res.json().await.unwrap();
+    let child_id = forked["session_id"].as_str().unwrap();
+    assert_eq!(forked["title"], "Branch 1");
+    assert_eq!(forked["forked_from"], id);
+    assert_eq!(forked["up_to_seq"], end_seq1);
+
+    let child_timeline = host.get(&format!("sessions/{child_id}/timeline")).await;
+    assert_eq!(child_timeline["turns"].as_array().unwrap().len(), 1);
+    // Parent remains untouched.
+    assert_eq!(
+        host.get(&format!("sessions/{id}/timeline")).await["turns"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Out-of-scope session returns 404.
+    let outside = tempfile::tempdir().unwrap();
+    let foreign = store
+        .create("foreign", "local", outside.path(), "system")
+        .unwrap();
+    assert_eq!(
+        host.get_raw(&format!("sessions/{foreign}/timeline"))
+            .await
+            .status(),
+        404
+    );
+    assert_eq!(
+        host.post(&format!("sessions/{foreign}/fork"), json!({}))
+            .await
+            .status(),
+        404
+    );
+    assert!(seq1 < seq2);
+}
+
+#[tokio::test]
+async fn worktrees_api_lists_lanes_and_serves_secret_redacted_diffs() {
+    let host = Host::new(vec![], ApprovalMode::Ask).await;
+    let ws = host.workspace.path();
+
+    let wt_dir = ws.join(".builder/worktrees/lane-alpha");
+    std::fs::create_dir_all(wt_dir.join("src")).unwrap();
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    };
+    git(&wt_dir, &["init", "-q"]);
+    git(&wt_dir, &["config", "user.email", "test@example.com"]);
+    git(&wt_dir, &["config", "user.name", "Test"]);
+    std::fs::write(wt_dir.join("src/lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+    git(&wt_dir, &["add", "src/lib.rs"]);
+    git(&wt_dir, &["commit", "-q", "-m", "init"]);
+    std::fs::write(
+        wt_dir.join("src/lib.rs"),
+        "pub fn v() -> i32 { 2 }\n// sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789\n",
+    )
+    .unwrap();
+    std::fs::write(wt_dir.join(".env"), "SECRET=nope\n").unwrap();
+
+    let list = host.get("worktrees").await;
+    assert!(list["slot_summary"].as_array().is_some());
+    let worktrees = list["worktrees"].as_array().unwrap();
+    assert_eq!(worktrees.len(), 1);
+    assert_eq!(worktrees[0]["id"], "lane-alpha");
+    assert_eq!(worktrees[0]["files_changed"], 1);
+    assert_eq!(worktrees[0]["added"], 2);
+    assert_eq!(worktrees[0]["removed"], 1);
+    assert!(worktrees[0]["wait_elapsed_ms"].is_u64());
+    assert!(
+        !worktrees[0]["diff_preview"]
+            .as_str()
+            .unwrap()
+            .contains("sk-ant-api03")
+    );
+
+    let session_id = host.finished_chat().await;
+    let subs = host.get(&format!("sessions/{session_id}/subagents")).await;
+    assert!(subs["subagents"].as_array().is_some());
+    assert!(subs["slot_summary"].as_array().is_some());
+    let stop = host
+        .post(
+            &format!("sessions/{session_id}/subagents/missing/stop"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(stop.status(), 200);
+    assert_eq!(stop.json::<Value>().await.unwrap()["stopped"], false);
+
+    let diff = host.get("worktrees/lane-alpha/diff").await;
+    let files = diff["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["path"], "src/lib.rs");
+    let raw_diff = files[0]["diff"].as_str().unwrap();
+    assert!(!raw_diff.contains("sk-ant-api03"), "{raw_diff}");
+    assert!(raw_diff.contains("[REDACTED"), "{raw_diff}");
+
+    // Path traversal or unknown worktree fails closed.
+    assert_eq!(host.get_raw("worktrees/..%2Fetc/diff").await.status(), 400);
+    assert_eq!(
+        host.get_raw("worktrees/missing-lane/diff").await.status(),
+        404
+    );
+}
+
+#[tokio::test]
+async fn mcp_apps_frame_is_public_html_and_call_enforces_approval_modes() {
+    for (mode, expected_status) in [(ApprovalMode::ReadOnly, 403), (ApprovalMode::Ask, 202)] {
+        let host = Host::new(vec![], mode).await;
+        // Static sandbox frame is unauthenticated, HTML, and omits X-Frame-Options.
+        let frame = host
+            .client
+            .get(format!("{}/api/mcp/apps/frame", host.url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(frame.status(), 200);
+        assert_eq!(frame.headers()["content-type"], "text/html; charset=utf-8");
+        assert!(!frame.headers().contains_key("x-frame-options"));
+        let frame_csp = frame.headers()["content-security-policy"].to_str().unwrap();
+        assert!(frame_csp.contains("frame-ancestors 'self'"), "{frame_csp}");
+        let html = frame.text().await.unwrap();
+        assert!(!html.contains(&host.token));
+        assert!(html.contains("mcp_app_ready"));
+        assert!(html.contains("innerFrame.contentWindow"));
+
+        // Empty workspace with no MCP servers returns empty apps list cleanly.
+        let apps = host.get("mcp/apps").await;
+        assert_eq!(apps["apps"], json!([]));
+
+        // Call enforcement for ReadOnly (403) vs Ask (202 awaiting_approval + POST /api/approval deny).
+        let call_res = host
+            .post(
+                "mcp/apps/call",
+                json!({
+                    "server": "demo",
+                    "tool": "run_suite",
+                    "arguments": {"suite": "unit"}
+                }),
+            )
+            .await;
+        assert_eq!(call_res.status(), expected_status);
+        if mode == ApprovalMode::Ask {
+            let body: Value = call_res.json().await.unwrap();
+            assert_eq!(body["status"], "awaiting_approval");
+            let approval_id = body["approval_id"].as_str().unwrap().to_owned();
+            let status = host.get("status").await;
+            assert_eq!(status["mcp_app_approvals"].as_array().unwrap().len(), 1);
+            let deny_res = host
+                .post(
+                    "approval",
+                    json!({
+                        "run_id": "",
+                        "approval_id": approval_id,
+                        "allow": false
+                    }),
+                )
+                .await;
+            assert_eq!(deny_res.status(), 200);
+            let denied: Value = deny_res.json().await.unwrap();
+            assert_eq!(denied["status"], "denied");
+        }
+        host.control.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn mcp_apps_call_rejects_read_only_locked_session_on_ask_host() {
+    let host = Host::new(vec![answer("Done")], ApprovalMode::Ask).await;
+    let locked_session = host.finished_chat().await;
+    {
+        let mut store = Store::open(host.home.path()).unwrap();
+        SessionStateRepository::save_approval(
+            &mut store,
+            &locked_session,
+            &SessionApproval {
+                mode: ApprovalMode::ReadOnly,
+                locked: true,
+            },
+        )
+        .unwrap();
+    }
+
+    let locked_res = host
+        .post(
+            "mcp/apps/call",
+            json!({
+                "server": "demo",
+                "tool": "run_suite",
+                "arguments": {"suite": "unit"},
+                "session": locked_session,
+            }),
+        )
+        .await;
+    assert_eq!(locked_res.status(), 403);
+
+    // An unlocked session on the same --approval ask host still reaches approval prompting.
+    let unlocked_session = host.finished_chat().await;
+    let unlocked_res = host
+        .post(
+            "mcp/apps/call",
+            json!({
+                "server": "demo",
+                "tool": "run_suite",
+                "arguments": {"suite": "unit"},
+                "session": unlocked_session,
+            }),
+        )
+        .await;
+    assert_eq!(unlocked_res.status(), 202);
+    host.control.shutdown().await;
 }

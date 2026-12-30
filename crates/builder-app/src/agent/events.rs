@@ -147,6 +147,12 @@ pub enum AgentEvent {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SubagentActivity {
+    /// Queued on an endpoint concurrency slot before model execution starts.
+    WaitingForSlot {
+        in_use: usize,
+        limit: usize,
+        queue_position: usize,
+    },
     /// One of its tool calls finished.
     Tool {
         name: String,
@@ -172,9 +178,9 @@ pub enum SubagentActivity {
 
 impl SubagentActivity {
     /// Whether this update means data just arrived, as opposed to a request
-    /// that is still waiting for its first byte.
+    /// that is still waiting for a slot or its first byte.
     pub fn is_live(&self) -> bool {
-        !matches!(self, Self::Waiting)
+        !matches!(self, Self::Waiting | Self::WaitingForSlot { .. })
     }
 }
 

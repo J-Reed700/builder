@@ -4,7 +4,10 @@ use super::{
     format::{display_width, long_duration, short_duration, token_count},
     format_turn_footer,
     progress::ModelActivity,
-    tool_row::{ReadEntry, ToolRowInput, format_read_group, format_tool_result_lines, tool_label},
+    tool_row::{
+        ReadEntry, ToolRowInput, format_read_group, format_tool_result_lines,
+        format_tool_result_lines_with_links, tool_label,
+    },
 };
 use crate::terminal::ui::{compact_count, theme::Theme};
 use builder_app::agent::{AgentEvent, SubagentActivity, SummaryStage};
@@ -403,11 +406,14 @@ mod event_tests {
             "c1".into(),
             SubagentStatus {
                 description: "map DI".into(),
+                model: "sonnet-4".into(),
                 actions: 3,
                 round: 2,
                 reporting: false,
                 context_used: 0,
                 context_window: None,
+                total_tokens: 0,
+                elapsed_ms: 0,
                 activity: SubagentActivity::Thinking,
             },
         );
@@ -420,17 +426,46 @@ mod event_tests {
             "c2".into(),
             SubagentStatus {
                 description: "trace".into(),
+                model: "sonnet-4".into(),
                 actions: 5,
                 round: 1,
                 reporting: true,
                 context_used: 0,
                 context_window: None,
+                total_tokens: 4_200,
+                elapsed_ms: 1_200,
                 activity: SubagentActivity::Waiting,
             },
         );
         assert_eq!(
             renderer.running_message(),
-            "2 running (1 subagents, 8 actions) · trace: waiting for the model"
+            "2 running (1 subagents, 8 actions) · 4.2k tok · trace: waiting for the model"
+        );
+
+        renderer.running = vec![running("subagent", "slot-waiter")];
+        renderer.subagents.clear();
+        renderer.subagents.insert(
+            "c3".into(),
+            SubagentStatus {
+                description: "audit".into(),
+                model: "haiku-4".into(),
+                actions: 0,
+                round: 0,
+                reporting: false,
+                context_used: 0,
+                context_window: None,
+                total_tokens: 0,
+                elapsed_ms: 0,
+                activity: SubagentActivity::WaitingForSlot {
+                    in_use: 1,
+                    limit: 1,
+                    queue_position: 1,
+                },
+            },
+        );
+        assert_eq!(
+            renderer.running_message(),
+            "Subagent  audit · waiting for slot · 0 actions · waiting for slot (1/1 slots busy · #1)"
         );
     }
 
@@ -784,5 +819,216 @@ mod spacing_tests {
         }));
         assert!(renderer.after_tool);
         renderer.finish();
+    }
+
+    #[test]
+    fn tool_row_hyperlinks_and_renderer_timeline_and_osc_progress_work() {
+        let dark = Theme::dark_truecolor();
+        let linked = format_tool_result_lines_with_links(
+            &ToolRowInput {
+                name: "edit_file",
+                detail: "src/lib.rs",
+                note: Some("+1 -1"),
+                failed: false,
+                elapsed: 0.1,
+            },
+            80,
+            dark,
+            true,
+            true,
+        );
+        assert!(linked[0].contains("\x1b]8;;file://"), "{:?}", linked[0]);
+        assert!(
+            console::strip_ansi_codes(&linked[0]).contains("src/lib.rs"),
+            "{:?}",
+            linked[0]
+        );
+
+        // When ellipsized at narrow width, the OSC 8 URI preserves the full un-ellipsized path.
+        let narrow_linked = format_tool_result_lines_with_links(
+            &ToolRowInput {
+                name: "read_file",
+                detail: "crates/very/deep/nested/directory/auth_module.rs",
+                note: None,
+                failed: false,
+                elapsed: 0.1,
+            },
+            36,
+            dark,
+            true,
+            true,
+        );
+        assert!(
+            narrow_linked[0].contains("crates/very/deep/nested/directory/auth_module.rs\x1b\\"),
+            "OSC 8 URI should keep full path: {:?}",
+            narrow_linked[0]
+        );
+        let stripped = console::strip_ansi_codes(&narrow_linked[0]);
+        assert!(
+            stripped.contains('…'),
+            "visible label should be ellipsized: {stripped}"
+        );
+
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut renderer = Renderer::new(true);
+        renderer.osc_progress = crate::terminal::ui::osc_progress::OscProgressGuard::with_recorder(
+            true,
+            std::sync::Arc::clone(&log),
+        );
+        renderer.event(AgentEvent::Model(Event::Attempt {
+            number: 1,
+            maximum: 1,
+        }));
+        if let Some(sp) = &renderer.spinner {
+            sp.set_draw_target(indicatif::ProgressDrawTarget::hidden());
+        }
+        renderer.event(AgentEvent::Model(Event::PromptProgress {
+            processed: 50,
+            total: 100,
+        }));
+        renderer.event(AgentEvent::ToolStarted {
+            name: "read_file".into(),
+            detail: "src/lib.rs".into(),
+        });
+        if let Some(sp) = &renderer.spinner {
+            sp.set_draw_target(indicatif::ProgressDrawTarget::hidden());
+        }
+        renderer.event(AgentEvent::ToolFinished {
+            name: "read_file".into(),
+            detail: "src/lib.rs".into(),
+            note: Some("10 lines".into()),
+            failed: false,
+        });
+        assert_eq!(renderer.timeline().groups().len(), 1);
+        assert_eq!(renderer.timeline().groups()[0].entries.len(), 1);
+        renderer.pause_progress();
+        renderer.finish();
+
+        let emitted = log.lock().unwrap();
+        assert!(
+            emitted.contains(&"\x1b]9;4;3\x07".to_owned()),
+            "{emitted:?}"
+        );
+        assert!(
+            emitted.contains(&"\x1b]9;4;1;50\x07".to_owned()),
+            "{emitted:?}"
+        );
+        assert!(
+            emitted.contains(&"\x1b]9;4;4\x07".to_owned()),
+            "{emitted:?}"
+        );
+        assert_eq!(emitted.last().map(String::as_str), Some("\x1b]9;4;0\x07"));
+    }
+
+    #[test]
+    fn monitored_subagent_and_research_route_to_dock_without_inline_done_rows() {
+        static MONITOR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = MONITOR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::terminal::ui::subagent_dock::clear_session_monitor();
+        let mut renderer = Renderer::new(true).with_session_monitor_sync(true);
+
+        renderer.event(AgentEvent::ToolStarted {
+            name: builder_tools::SUBAGENT_TOOL.into(),
+            detail: "inspect-auth".into(),
+        });
+        renderer.event(AgentEvent::ToolStarted {
+            name: crate::terminal::ui::subagent_dock::RESEARCH_TOOL.into(),
+            detail: "find token usage".into(),
+        });
+        if let Some(sp) = &renderer.spinner {
+            sp.set_draw_target(indicatif::ProgressDrawTarget::hidden());
+        }
+        renderer.event(AgentEvent::SubagentProgress {
+            session_id: Some("sess_1".into()),
+            call_id: "call_sub".into(),
+            description: "inspect-auth".into(),
+            model: "sonnet-4".into(),
+            actions: 2,
+            round: 1,
+            reporting: false,
+            context_used: 4_000,
+            context_window: Some(100_000),
+            total_tokens: 4_000,
+            elapsed_ms: 1_200,
+            activity: builder_app::agent::SubagentActivity::Tool {
+                name: "read_file".into(),
+                detail: "src/auth.rs".into(),
+            },
+        });
+        renderer.event(AgentEvent::ToolFinished {
+            name: builder_tools::SUBAGENT_TOOL.into(),
+            detail: "inspect-auth".into(),
+            note: Some("verified".into()),
+            failed: false,
+        });
+        renderer.event(AgentEvent::ToolFinished {
+            name: crate::terminal::ui::subagent_dock::RESEARCH_TOOL.into(),
+            detail: "find token usage".into(),
+            note: Some("3 matches".into()),
+            failed: false,
+        });
+
+        assert!(renderer.read_group.is_empty());
+        assert!(!renderer.after_tool);
+        let snapshot = crate::terminal::ui::subagent_dock::snapshot_session_monitor();
+        assert_eq!(snapshot.len(), 2, "{snapshot:?}");
+        assert!(
+            snapshot
+                .iter()
+                .all(|e| { e.state == crate::terminal::ui::subagent_dock::MonitorState::Done })
+        );
+        let dock_lines = crate::terminal::ui::subagent_dock::render_session_dock_lines(
+            110,
+            crate::terminal::ui::theme::Theme::dark_truecolor(),
+            false,
+        );
+        let joined = dock_lines.join("\n");
+        assert!(joined.contains("Active Agents Control Center"), "{joined}");
+        assert!(joined.contains("4.0k tok"), "{joined}");
+        assert!(joined.contains("Subagent"), "{joined}");
+        assert!(joined.contains("Research"), "{joined}");
+
+        renderer.event(AgentEvent::SubagentProgress {
+            session_id: Some("sess_2".into()),
+            call_id: "call_wait".into(),
+            description: "queued-check".into(),
+            model: "haiku-4".into(),
+            actions: 0,
+            round: 0,
+            reporting: false,
+            context_used: 0,
+            context_window: Some(100_000),
+            total_tokens: 0,
+            elapsed_ms: 0,
+            activity: SubagentActivity::WaitingForSlot {
+                in_use: 1,
+                limit: 1,
+                queue_position: 1,
+            },
+        });
+        let after_wait = crate::terminal::ui::subagent_dock::snapshot_session_monitor();
+        let queued_entry = after_wait
+            .iter()
+            .find(|e| e.id == "call_wait")
+            .expect("queued entry recorded");
+        assert_eq!(
+            queued_entry.state,
+            crate::terminal::ui::subagent_dock::MonitorState::WaitingForSlot
+        );
+        assert_eq!(queued_entry.elapsed_ms, 0);
+        let wait_lines = crate::terminal::ui::subagent_dock::render_session_dock_lines(
+            110,
+            crate::terminal::ui::theme::Theme::dark_truecolor(),
+            false,
+        )
+        .join("\n");
+        assert!(
+            wait_lines.contains("1/1 slots busy · 1 waiting"),
+            "{wait_lines}"
+        );
+        assert!(wait_lines.contains("waiting for slot"), "{wait_lines}");
+
+        renderer.finish();
+        crate::terminal::ui::subagent_dock::clear_session_monitor();
     }
 }

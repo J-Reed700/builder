@@ -7,8 +7,8 @@ use super::{
     subagent_dispatch::{ManagedSubagentCall, WorktreeDispatch},
 };
 use crate::agent::{
-    Agent, AgentEvent, ApprovalMode, Repositories, SubagentManager, subagent_slots,
-    undo::git_shadow, usage,
+    Agent, AgentEvent, ApprovalMode, Repositories, SubagentActivity, SubagentManager,
+    subagent_slots, undo::git_shadow, usage,
 };
 use anyhow::{Result, bail};
 use builder_core::domain::{
@@ -16,7 +16,34 @@ use builder_core::domain::{
 };
 use builder_provider::Provider;
 use builder_tools::{Action, FileMutationRecord, Risk, security::permission_rules::UserApproval};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
+struct LegacySlotPool {
+    semaphore: tokio::sync::Semaphore,
+    limit: usize,
+    queued: AtomicUsize,
+}
+
+impl LegacySlotPool {
+    fn new(limit: usize) -> Self {
+        Self {
+            semaphore: tokio::sync::Semaphore::new(limit),
+            limit,
+            queued: AtomicUsize::new(0),
+        }
+    }
+}
+
+struct LegacyQueueGuard<'a>(&'a AtomicUsize);
+
+impl Drop for LegacyQueueGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 /// Parameters for dispatching a single authorized stateful action.
 struct ActionDispatch<'a> {
@@ -96,7 +123,8 @@ impl<P: Provider> Agent<P> {
         } else {
             None
         };
-        let slots = tokio::sync::Semaphore::new(subagent_slots(&self.profile, capacity));
+        let slot_limit = subagent_slots(&self.profile, capacity);
+        let slots = LegacySlotPool::new(slot_limit);
         let runs = admitted.iter().map(|entry| {
             Box::pin(
                 self.execute_one_side_effect_free(store, entry, &emit, subagents, capacity, &slots),
@@ -112,7 +140,7 @@ impl<P: Provider> Agent<P> {
         emit: &std::cell::RefCell<&mut dyn FnMut(AgentEvent)>,
         subagents: Option<&Arc<SubagentManager>>,
         capacity: Option<usize>,
-        slots: &tokio::sync::Semaphore,
+        slots: &LegacySlotPool,
     ) -> (String, ToolOutcome) {
         if let Some(refusal) = &entry.refusal {
             return (refusal.message.clone(), refusal.outcome);
@@ -153,20 +181,55 @@ impl<P: Provider> Agent<P> {
                 prompt,
                 model,
                 ..
-            }) => match slots.acquire().await {
-                Ok(_slot) => {
-                    Box::pin(self.delegate(
-                        store,
-                        entry.call,
-                        description,
-                        prompt,
-                        model.as_deref(),
-                        emit,
-                    ))
-                    .await
+            }) => {
+                let acquired = match slots.semaphore.try_acquire() {
+                    Ok(permit) => Ok(permit),
+                    Err(_) => {
+                        let queue_position = slots.queued.fetch_add(1, Ordering::Relaxed) + 1;
+                        let _queue_guard = LegacyQueueGuard(&slots.queued);
+                        let in_use = slots
+                            .limit
+                            .saturating_sub(slots.semaphore.available_permits());
+                        let target_model = self
+                            .child_model_switch(model.as_deref())
+                            .unwrap_or(&self.profile.model)
+                            .to_owned();
+                        (emit.borrow_mut())(AgentEvent::SubagentProgress {
+                            call_id: entry.call.id.clone(),
+                            session_id: None,
+                            description: description.clone(),
+                            model: target_model,
+                            actions: 0,
+                            round: 0,
+                            reporting: false,
+                            context_used: 0,
+                            context_window: self.profile.context_tokens,
+                            total_tokens: 0,
+                            elapsed_ms: 0,
+                            activity: SubagentActivity::WaitingForSlot {
+                                in_use,
+                                limit: slots.limit,
+                                queue_position,
+                            },
+                        });
+                        slots.semaphore.acquire().await
+                    }
+                };
+                match acquired {
+                    Ok(_slot) => {
+                        Box::pin(self.delegate(
+                            store,
+                            entry.call,
+                            description,
+                            prompt,
+                            model.as_deref(),
+                            emit,
+                        ))
+                        .await
+                    }
+                    Err(error) => Err(error.into()),
                 }
-                Err(error) => Err(error.into()),
-            },
+            }
             Ok(Action::ReadSkill { name, file }) => self.read_skill(name, file.as_deref()),
             Ok(Action::ShellLogs {
                 id,
@@ -286,12 +349,17 @@ impl<P: Provider> Agent<P> {
                 );
             }
         };
-        let user_approval = match self.authorize_action(action, entry.asked.as_deref(), approve) {
-            Ok(approval) => approval,
-            Err(denial) => return (denial, ToolOutcome::Denied, None),
-        };
+        let (user_approval, partial_action) =
+            match self.authorize_action(action, entry.asked.as_deref(), approve) {
+                Ok(approval) => approval,
+                Err(denial) => return (denial, ToolOutcome::Denied, None),
+            };
+        let is_partial = partial_action.is_some();
+        let effective_action = partial_action.as_ref().unwrap_or(action);
 
-        let mutation_path = action.target_path().filter(|_| action.is_file_mutation());
+        let mutation_path = effective_action
+            .target_path()
+            .filter(|_| effective_action.is_file_mutation());
         let before = mutation_path.and_then(|path| self.workspace.source_hash(path).ok());
         let mut mutations = Vec::new();
         if mutation_path.is_some()
@@ -304,7 +372,7 @@ impl<P: Provider> Agent<P> {
             store,
             ActionDispatch {
                 call: entry.call,
-                action,
+                action: effective_action,
                 user_approval,
                 policy,
             },
@@ -319,17 +387,26 @@ impl<P: Provider> Agent<P> {
         if mutation_path.is_some() {
             warnings.extend(self.record_checkpoints(store, mutations.iter().map(FileEdit::from)));
         }
-        self.classify_execution_outcome(action, mutation_path, before, dispatched, &warnings)
+        if is_partial && dispatched.execution.is_ok() {
+            warnings.push("Only the selected diff hunks were approved and applied.".to_owned());
+        }
+        self.classify_execution_outcome(
+            effective_action,
+            mutation_path,
+            before,
+            dispatched,
+            &warnings,
+        )
     }
 
-    /// Apply approval policy to `action`, returning the [`UserApproval`] to
-    /// forward to the workspace or a denial message if the user refused.
+    /// Apply approval policy to `action`, returning the [`UserApproval`] and
+    /// optional partial [`Action`] override, or a denial message if refused.
     fn authorize_action(
         &self,
         action: &Action,
         ask_reason: Option<&str>,
         approve: &mut dyn FnMut(&Approval<'_>) -> bool,
-    ) -> std::result::Result<Option<UserApproval>, String> {
+    ) -> std::result::Result<(Option<UserApproval>, Option<Action>), String> {
         let approval = Approval::new(action, ask_reason);
         let allowed = match (action.risk(), self.approval) {
             (Risk::Read, _) => true,
@@ -354,9 +431,10 @@ impl<P: Provider> Agent<P> {
         }
         // A configured ask that was answered yes is what the workspace checks
         // for where the call runs. A read is never put to the user.
-        Ok(ask_reason
+        let user_approval = ask_reason
             .filter(|_| action.risk() != Risk::Read)
-            .and_then(|_| UserApproval::from_answer(allowed)))
+            .and_then(|_| UserApproval::from_answer(allowed));
+        Ok((user_approval, approval.take_approved_action()))
     }
 
     async fn dispatch_action(
@@ -663,5 +741,125 @@ impl<P: Provider> Agent<P> {
         }
         .await;
         self.finish_metered(store, metered, result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::{Agent, ApprovalMode, SYSTEM};
+    use builder_config::Profile;
+    use builder_core::domain::{
+        protocol::{Function, Message, ToolCall},
+        session::SessionRepository,
+    };
+    use builder_provider::{Event, Provider};
+    use builder_store::Store;
+    use builder_tools::Workspace;
+    use serde_json::{Value, json};
+
+    struct DummyProvider;
+    impl Provider for DummyProvider {
+        async fn complete(
+            &self,
+            _: &[Message],
+            _: &[Value],
+            _: &mut dyn FnMut(Event),
+        ) -> Result<Message> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn approval_override_action_executes_only_selected_partial_action() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let file = dir.path().join("demo.txt");
+        std::fs::write(&file, "line 1\nline 2\nline 3\nline 4\nline 5\n").unwrap();
+
+        let mut store = Store::open(home.path()).unwrap();
+        let session = store.create("test", "local", dir.path(), SYSTEM).unwrap();
+        let workspace = Workspace::unenforced(dir.path()).unwrap();
+        workspace
+            .inspect(&Action::ReadFile {
+                path: "demo.txt".into(),
+                start_line: None,
+                end_line: None,
+                hashline: false,
+            })
+            .unwrap();
+        let agent = Agent::new(
+            DummyProvider,
+            Profile::default(),
+            workspace,
+            session,
+            ApprovalMode::Ask,
+            None,
+        );
+
+        let full_action = Action::EditFile {
+            path: "demo.txt".into(),
+            old: "line 1\nline 2\nline 3\nline 4\nline 5\n".into(),
+            new: "LINE 1\nline 2\nline 3\nline 4\nLINE 5\n".into(),
+            replace_all: None,
+            start_anchor: None,
+            end_anchor: None,
+        };
+        let partial_action = Action::EditFile {
+            path: "demo.txt".into(),
+            old: "line 1\nline 2\nline 3\nline 4\nline 5\n".into(),
+            new: "LINE 1\nline 2\nline 3\nline 4\nline 5\n".into(),
+            replace_all: None,
+            start_anchor: None,
+            end_anchor: None,
+        };
+
+        let call = ToolCall {
+            id: "c1".into(),
+            kind: "function".into(),
+            function: Function {
+                name: "edit_file".into(),
+                arguments: json!({
+                    "path": "demo.txt",
+                    "old_text": "line 1\nline 2\nline 3\nline 4\nline 5\n",
+                    "new_text": "LINE 1\nline 2\nline 3\nline 4\nLINE 5\n"
+                })
+                .to_string(),
+            },
+        };
+        let entry = Admitted {
+            call: &call,
+            action: Ok(full_action),
+            detail: "demo.txt".into(),
+            refusal: None,
+            asked: None,
+            pre_context: None,
+            feedback: None,
+        };
+
+        let mut emit = |_| {};
+        let mut approve = |approval: &Approval<'_>| {
+            approval.override_action(partial_action.clone());
+            true
+        };
+        let (out, outcome, _) = agent
+            .execute(
+                &mut store,
+                &entry,
+                &mut emit,
+                &mut approve,
+                ToolRunPolicy::default(),
+            )
+            .await;
+
+        assert_eq!(outcome, ToolOutcome::Changed);
+        assert!(
+            out.contains("Only the selected diff hunks were approved and applied."),
+            "{out}"
+        );
+        let content = std::fs::read_to_string(&file).unwrap();
+        assert!(content.contains("LINE 1"));
+        assert!(content.contains("line 5"));
+        assert!(!content.contains("LINE 5"));
     }
 }

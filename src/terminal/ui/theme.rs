@@ -97,44 +97,44 @@ pub struct Palette {
     pub syn_tag: Color,
 }
 
-/// High-contrast dark terminal palette.
+/// High-contrast Obsidian / Tokyo Night dark terminal palette.
 pub const DARK_PALETTE: Palette = Palette {
-    accent: Color::new(125, 207, 255, 117),
-    title: Color::new(176, 212, 255, 153),
-    border: Color::new(92, 99, 112, 240),
-    muted: Color::new(136, 146, 164, 245),
-    success: Color::new(158, 206, 106, 114),
-    warning: Color::new(224, 175, 104, 215),
-    danger: Color::new(247, 118, 142, 203),
+    accent: Color::new(125, 207, 255, 117), // #7dcfff
+    title: Color::new(238, 242, 255, 153),  // #eef2ff
+    border: Color::new(92, 104, 130, 240),  // hairline slate
+    muted: Color::new(139, 149, 173, 245),  // #8b95ad
+    success: Color::new(52, 211, 153, 114), // #34d399
+    warning: Color::new(251, 191, 36, 215), // #fbbf24
+    danger: Color::new(251, 113, 133, 203), // #fb7185
     code: Color::new(229, 192, 123, 180),
-    link: Color::new(97, 175, 239, 75),
-    heading_h1: Color::new(125, 207, 255, 117),
-    heading_h2: Color::new(176, 212, 255, 153),
-    heading_h3: Color::new(187, 154, 247, 183),
-    paste_fg: Color::new(244, 211, 142, 222),
-    paste_bg: Color::new(48, 52, 63, 236),
-    selected_fg: Color::new(180, 240, 255, 159),
-    selected_bg: Color::new(56, 62, 78, 237),
+    link: Color::new(108, 140, 255, 75),        // #6c8cff
+    heading_h1: Color::new(125, 207, 255, 117), // #7dcfff
+    heading_h2: Color::new(238, 242, 255, 153), // #eef2ff
+    heading_h3: Color::new(167, 139, 250, 183), // #a78bfa
+    paste_fg: Color::new(251, 191, 36, 222),
+    paste_bg: Color::new(26, 32, 46, 236), // #1a202e
+    selected_fg: Color::new(238, 242, 255, 159),
+    selected_bg: Color::new(31, 39, 59, 237), // #1f273b
 
-    diff_add_fg: Color::new(158, 206, 106, 114),
-    diff_add_bg: Color::new(26, 46, 33, 22),
-    diff_add_emph_bg: Color::new(42, 82, 54, 28),
-    diff_del_fg: Color::new(247, 118, 142, 203),
-    diff_del_bg: Color::new(56, 27, 34, 52),
-    diff_del_emph_bg: Color::new(98, 42, 52, 88),
+    diff_add_fg: Color::new(52, 211, 153, 114), // #34d399
+    diff_add_bg: Color::new(16, 41, 32, 22),
+    diff_add_emph_bg: Color::new(28, 76, 56, 28),
+    diff_del_fg: Color::new(251, 113, 133, 203), // #fb7185
+    diff_del_bg: Color::new(56, 24, 34, 52),
+    diff_del_emph_bg: Color::new(98, 38, 52, 88),
     diff_hunk: Color::new(125, 207, 255, 117),
-    diff_gutter: Color::new(108, 118, 138, 242),
+    diff_gutter: Color::new(99, 109, 133, 242), // #636d85
 
-    syn_keyword: Color::new(187, 154, 247, 176),
+    syn_keyword: Color::new(167, 139, 250, 176), // #a78bfa
     syn_type: Color::new(125, 207, 255, 117),
-    syn_string: Color::new(158, 206, 106, 114),
-    syn_number: Color::new(255, 158, 100, 215),
-    syn_comment: Color::new(112, 122, 142, 243),
-    syn_function: Color::new(122, 162, 247, 111),
-    syn_attribute: Color::new(224, 175, 104, 180),
-    syn_constant: Color::new(255, 158, 100, 209),
-    syn_key: Color::new(115, 218, 202, 116),
-    syn_tag: Color::new(247, 118, 142, 203),
+    syn_string: Color::new(52, 211, 153, 114),
+    syn_number: Color::new(251, 191, 36, 215),
+    syn_comment: Color::new(99, 109, 133, 243),
+    syn_function: Color::new(108, 140, 255, 111),
+    syn_attribute: Color::new(251, 191, 36, 180),
+    syn_constant: Color::new(251, 191, 36, 209),
+    syn_key: Color::new(125, 207, 255, 116),
+    syn_tag: Color::new(251, 113, 133, 203),
 };
 
 /// Crisp light terminal palette (high contrast on white/cream backgrounds).
@@ -232,6 +232,10 @@ impl Theme {
 
     pub fn bg_code(&self, color: Color) -> String {
         color.bg_sgr(self.depth)
+    }
+
+    pub fn to_cell_color(&self, color: Color) -> super::viewport::CellColor {
+        super::viewport::CellColor::from_theme_color(color, self.depth)
     }
 
     pub fn paint(&self, sgr: &str, text: &str, styled: bool) -> String {
@@ -609,6 +613,12 @@ mod tests {
                 .accent_styled("hello", true)
                 .contains("\x1b[1;38;5;117m")
         );
+        assert_eq!(DARK_PALETTE.accent.rgb, (125, 207, 255));
+        assert_eq!(DARK_PALETTE.link.rgb, (108, 140, 255));
+        assert_eq!(DARK_PALETTE.success.rgb, (52, 211, 153));
+        assert_eq!(DARK_PALETTE.warning.rgb, (251, 191, 36));
+        assert_eq!(DARK_PALETTE.danger.rgb, (251, 113, 133));
+        assert_eq!(DARK_PALETTE.heading_h3.rgb, (167, 139, 250));
     }
 
     #[test]

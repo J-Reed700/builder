@@ -120,6 +120,12 @@ impl SubagentManager {
             entry.snapshot.context_window = payload.context_window;
             entry.snapshot.total_tokens = payload.total_tokens;
             entry.snapshot.elapsed_ms = elapsed_ms;
+            entry.snapshot.slot_in_use = None;
+            entry.snapshot.slot_limit = None;
+            entry.snapshot.queue_position = None;
+            if entry.active_started_at.is_none() {
+                entry.snapshot.wait_elapsed_ms = entry.queued_at.elapsed().as_millis() as u64;
+            }
             entry.snapshot.finished_at_epoch_ms = Some(now_epoch_ms);
             entry.snapshot.summary = payload.summary.map(str::to_owned);
             entry.snapshot.error = payload.error.map(str::to_owned);

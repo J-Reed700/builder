@@ -108,6 +108,51 @@ pub struct McpResource {
     pub mime_type: Option<String>,
 }
 
+impl McpResource {
+    /// Returns true if this resource represents a sandboxed MCP App (`ui://`
+    /// with `text/html`, `application/vnd.builder.mcp-app+json`, or omitted
+    /// MIME type).
+    pub fn is_ui_app(&self) -> bool {
+        self.app_kind().is_some()
+    }
+
+    /// Classifies an MCP App resource as `"html"` or `"json"`, or `None` when
+    /// the resource is not a `ui://` MCP App.
+    pub fn app_kind(&self) -> Option<&'static str> {
+        if !self.uri.starts_with("ui://") {
+            return None;
+        }
+        match self.mime_type.as_deref().map(|raw| {
+            raw.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+        }) {
+            Some(ref mime) if mime == "application/vnd.builder.mcp-app+json" => Some("json"),
+            Some(ref mime) if mime == "text/html" => Some("html"),
+            None => Some("html"),
+            Some(_) => None,
+        }
+    }
+}
+
+/// Extract an optional `ui://` resource URI from an MCP `tools/list` entry's
+/// `_meta.ui.resourceUri` or `_meta["ui/resourceUri"]` metadata.
+pub fn extract_tool_ui_uri(entry: &Value) -> Option<String> {
+    let meta = entry.get("_meta")?;
+    let uri = meta
+        .pointer("/ui/resourceUri")
+        .or_else(|| meta.get("ui/resourceUri"))
+        .and_then(Value::as_str)?
+        .trim();
+    if uri.starts_with("ui://") && uri.len() <= 2048 {
+        Some(uri.to_owned())
+    } else {
+        None
+    }
+}
+
 /// Resource content item returned by MCP `resources/read` after secret redaction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpResourceContent {
@@ -326,5 +371,68 @@ pub(super) fn json_type_name(v: &Value) -> &'static str {
         Value::String(_) => "string",
         Value::Array(_) => "array",
         Value::Object(_) => "object",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_resource_recognizes_ui_app_uris_and_mime_types() {
+        let html = McpResource {
+            server: "s".into(),
+            uri: "ui://tests/matrix".into(),
+            name: "Matrix".into(),
+            description: None,
+            mime_type: Some("text/html; charset=utf-8".into()),
+        };
+        assert!(html.is_ui_app());
+        assert_eq!(html.app_kind(), Some("html"));
+
+        let json_app = McpResource {
+            mime_type: Some("application/vnd.builder.mcp-app+json".into()),
+            ..html.clone()
+        };
+        assert!(json_app.is_ui_app());
+        assert_eq!(json_app.app_kind(), Some("json"));
+
+        let plain = McpResource {
+            mime_type: Some("text/plain".into()),
+            ..html.clone()
+        };
+        assert!(!plain.is_ui_app());
+        assert_eq!(plain.app_kind(), None);
+
+        let file_uri = McpResource {
+            uri: "file:///tmp/a.html".into(),
+            ..html
+        };
+        assert!(!file_uri.is_ui_app());
+    }
+
+    #[test]
+    fn extract_tool_ui_uri_reads_nested_and_slash_meta_keys() {
+        assert_eq!(
+            extract_tool_ui_uri(&json!({
+                "name": "run",
+                "_meta": { "ui": { "resourceUri": "ui://tests/matrix" } }
+            })),
+            Some("ui://tests/matrix".into())
+        );
+        assert_eq!(
+            extract_tool_ui_uri(&json!({
+                "name": "run",
+                "_meta": { "ui/resourceUri": "ui://tests/alt" }
+            })),
+            Some("ui://tests/alt".into())
+        );
+        assert_eq!(
+            extract_tool_ui_uri(&json!({
+                "name": "run",
+                "_meta": { "ui": { "resourceUri": "https://evil.example/app" } }
+            })),
+            None
+        );
     }
 }

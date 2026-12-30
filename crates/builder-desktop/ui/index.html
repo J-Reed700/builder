@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Builder Desktop</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="desktop-shell">
+    <!-- Top Window Chrome -->
+    <header class="window-chrome">
+      <div class="chrome-left">
+        <div class="traffic-lights" aria-hidden="true">
+          <span class="dot dot-rose"></span>
+          <span class="dot dot-amber"></span>
+          <span class="dot dot-green"></span>
+        </div>
+        <span class="app-title">Builder Desktop</span>
+        <span class="runtime-badge mono">Tauri v2 · Native</span>
+        <span id="trust-badge" class="trust-badge mono hidden">Trusted</span>
+      </div>
+      <div class="chrome-right">
+        <button id="btn-agents-panel" class="chrome-btn chrome-btn-cyan mono" type="button">Agents · 0/0 slots</button>
+        <button id="btn-perf-hud" class="chrome-btn mono" type="button">1.8ms · IPC Ready</button>
+        <button id="btn-gateway-status" class="chrome-btn chrome-btn-violet" type="button">📱 Gateway: Checking…</button>
+      </div>
+    </header>
+
+    <!-- Expandable Active Agents Control Center -->
+    <section id="agents-control-center" class="agents-drawer hidden" aria-label="Active Agents Control Center">
+      <div class="agents-drawer-header">
+        <div class="agents-drawer-title-group">
+          <span class="pane-title">ACTIVE AGENTS CONTROL CENTER</span>
+          <span id="agents-slot-summary" class="slot-summary-pill mono">0/0 slots busy · 0 waiting · 0 tok</span>
+        </div>
+        <button id="btn-close-agents" class="mini-btn" type="button">Close</button>
+      </div>
+      <div class="agents-drawer-body">
+        <div id="agents-list" class="agents-list"></div>
+        <div id="agent-inspector" class="agent-inspector hidden">
+          <div class="agent-inspector-header">
+            <span id="agent-inspector-title" class="mono">Agent Transcript</span>
+            <button id="btn-close-inspector" class="mini-btn" type="button">×</button>
+          </div>
+          <div id="agent-inspector-messages" class="agent-inspector-messages"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3-Pane Obsidian / Tokyo Night Workspace -->
+    <main class="three-pane">
+      <!-- Pane 1: Worktree & Session Rail -->
+      <aside class="pane pane-rail">
+        <div class="pane-header">
+          <span class="pane-title">WORKTREES &amp; SESSIONS</span>
+          <div class="pane-header-actions">
+            <button id="btn-rail-agents" class="mini-btn" type="button">Agents</button>
+            <button id="btn-new-session" class="mini-btn" type="button">+ New</button>
+          </div>
+        </div>
+        <div id="rail-agents-summary" class="rail-agents-summary mono hidden"></div>
+
+        <form id="workspace-form" class="workspace-box">
+          <input id="workspace-input" class="input mono" type="text" placeholder="/path/to/workspace" aria-label="Workspace path" />
+          <button class="mini-btn mini-btn-accent" type="submit">Open</button>
+        </form>
+
+        <div id="session-list" class="session-list">
+          <div class="session-card active">
+            <div class="session-title">checkout-ui</div>
+            <div class="session-meta mono text-green">● Live Preview</div>
+          </div>
+          <div class="session-card">
+            <div class="session-title">auth-retry</div>
+            <div class="session-meta mono text-amber">● Ready</div>
+          </div>
+        </div>
+
+        <div id="gateway-box" class="info-box info-box-violet hidden"></div>
+        <div id="perf-hud-box" class="info-box info-box-green hidden mono">
+          <div>Runtime: Tauri v2 (Wry)</div>
+          <div id="hud-ipc">IPC Latency: 1.8ms</div>
+          <div id="hud-session">Session: standby</div>
+        </div>
+        <div id="notices-box" class="notices-box hidden"></div>
+      </aside>
+
+      <!-- Pane 2: Agent Stream + Pinned Element Chip + Prompt Composer -->
+      <section class="pane pane-agent">
+        <div class="pane-header">
+          <span class="pane-title">AGENT · SESSION</span>
+          <span id="model-badge" class="mono muted-text">local · ask</span>
+        </div>
+
+        <div id="agent-stream" class="agent-stream">
+          <div class="stream-msg assistant-msg">
+            Click any element in the Live Preview on the right to inspect &amp; pin it straight to the agent.
+          </div>
+        </div>
+
+        <div id="approval-banner" class="approval-banner hidden"></div>
+
+        <div id="pinned-elements" class="pinned-list"></div>
+
+        <form id="prompt-form" class="composer-card">
+          <textarea
+            id="prompt-input"
+            class="composer-input"
+            rows="2"
+            placeholder="Describe the change for Builder… (⌘⏎ to run)"
+          ></textarea>
+          <div class="composer-footer">
+            <span id="context-summary" class="mono muted-text">+ DOM context ready</span>
+            <button id="btn-run-prompt" class="run-btn" type="submit">Run ⌘⏎</button>
+          </div>
+        </form>
+      </section>
+
+      <!-- Pane 3: Embedded Localhost Live Preview + Click-to-Inspect -->
+      <section class="pane pane-preview">
+        <form id="preview-url-form" class="preview-bar">
+          <input
+            id="preview-url-input"
+            class="preview-url-input mono"
+            type="text"
+            value="http://127.0.0.1:3000/checkout"
+            placeholder="http://127.0.0.1:3000"
+            aria-label="Localhost preview URL"
+          />
+          <button id="btn-load-preview" class="mini-btn" type="submit">Load</button>
+          <button id="btn-inspect-toggle" class="inspect-toggle active" type="button">Inspect Mode ON</button>
+        </form>
+
+        <div id="preview-error" class="preview-error hidden"></div>
+
+        <div id="preview-stage" class="preview-stage">
+          <div id="standalone-preview" class="standalone-preview">
+            <div class="preview-hint mono">Loopback Live Preview · Click any component to pin to Pane 2</div>
+            <div
+              class="inspect-el preview-header-card"
+              data-src="OrderHeader.tsx:18"
+              data-selector="header.order-title"
+              data-tag="div"
+              data-meta="div.order-title · 16px bold · #eef2ff"
+            >
+              <div class="preview-plan-title">Pro Plan · Monthly</div>
+              <div class="muted-text">Click any component to pin to agent</div>
+            </div>
+            <div
+              class="inspect-el preview-price-row"
+              data-src="PriceSummary.tsx:31"
+              data-selector="div.price-row"
+              data-tag="div"
+              data-meta="div.price-row · flex justify-between · 12px"
+            >
+              <span class="muted-text">Total due today</span>
+              <span class="preview-price">$29.00</span>
+            </div>
+            <button
+              type="button"
+              class="inspect-el preview-pay-btn"
+              data-src="PayButton.tsx:42"
+              data-selector="button.pay-cta"
+              data-tag="button"
+              data-meta="button.pay-cta · 14px · #6c8cff"
+            >
+              Pay $29.00 →
+            </button>
+          </div>
+          <iframe
+            id="preview-iframe"
+            class="preview-iframe hidden"
+            title="Localhost Live Preview"
+            sandbox="allow-scripts allow-forms allow-same-origin"
+          ></iframe>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

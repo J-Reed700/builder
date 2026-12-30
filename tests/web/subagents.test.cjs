@@ -54,6 +54,37 @@ describe('subagent panel, /tasks, transcript viewer, and approvals', () => {
       subagents: [
         sampleSubagent(),
         sampleSubagent({
+          call_id: 'call-wait',
+          session_id: 'child-wait1111',
+          description: 'Queued reviewer',
+          status: 'waiting_for_slot',
+          activity: 'waiting for slot (1/1 busy)',
+          actions: 0,
+          context_used: 0,
+          context_window: null,
+          total_tokens: 0,
+          elapsed_ms: 0,
+          slot_in_use: 1,
+          slot_limit: 1,
+          queue_position: 1,
+          wait_elapsed_ms: 3100,
+        }),
+        sampleSubagent({
+          call_id: 'call-wait-bare',
+          session_id: 'child-wait2222',
+          description: 'Queued helper',
+          status: 'waiting_for_slot',
+          activity: '',
+          actions: 0,
+          context_used: 0,
+          context_window: null,
+          total_tokens: 0,
+          elapsed_ms: 0,
+          slot_in_use: undefined,
+          slot_limit: 1,
+          wait_elapsed_ms: 0,
+        }),
+        sampleSubagent({
           call_id: 'call-2',
           session_id: 'child-22222222',
           description: 'Check tests',
@@ -62,6 +93,7 @@ describe('subagent panel, /tasks, transcript viewer, and approvals', () => {
           actions: 1,
           context_used: 500,
           context_window: null,
+          total_tokens: 0,
           elapsed_ms: 42000,
           error: 'timed out',
         }),
@@ -76,14 +108,20 @@ describe('subagent panel, /tasks, transcript viewer, and approvals', () => {
 
     expect(app.get('subagents-panel').hidden).toBe(false);
     const rows = app.get('subagents-list').querySelectorAll('.subagent-row');
-    expect(rows).toHaveLength(2);
+    expect(rows).toHaveLength(4);
     expect(rows[0].textContent).toContain('Explore auth');
     expect(rows[0].textContent).toContain('3 actions');
     expect(rows[0].textContent).toContain('18.0k/64.0k');
+    expect(rows[0].textContent).toContain('24.0k tok');
     expect(rows[0].textContent).toContain('2m 05s');
-    expect(rows[1].textContent).toContain('1 action');
-    expect(rows[1].textContent).toContain('500');
-    expect(rows[1].textContent).toContain('42s');
+    expect(rows[1].textContent).toContain('Queued reviewer');
+    expect(rows[1].textContent).toContain('1/1 slots busy');
+    expect(rows[1].textContent).toContain('wait 3.1s');
+    expect([...rows[1].querySelectorAll('button')].some(b => b.textContent === 'Stop')).toBe(true);
+    expect(rows[2].textContent).toContain('0/1 slots busy');
+    expect(rows[3].textContent).toContain('1 action');
+    expect(rows[3].textContent).toContain('500');
+    expect(rows[3].textContent).toContain('42s');
 
     // Stop button on running subagent
     const stopBtn = [...rows[0].querySelectorAll('button')].find(b => b.textContent === 'Stop');
@@ -297,7 +335,7 @@ describe('subagent panel, /tasks, transcript viewer, and approvals', () => {
     await app.type('palette-input', '/tasks');
     app.get('palette-list').querySelector('button').click();
     await app.flush();
-    expect([...app.get('tasks-list').querySelectorAll('.tag')].map(t => t.textContent)).toEqual(['running', 'read_file src/auth.rs · 3 actions · 18.0k/64.0k · 2m 05s']);
+    expect([...app.get('tasks-list').querySelectorAll('.tag')].map(t => t.textContent)).toEqual(['running', 'read_file src/auth.rs · 3 actions · 18.0k/64.0k · 24.0k tok · 2m 05s']);
     [...app.get('tasks-list').querySelectorAll('button')].find(b => b.textContent === 'Stop').click();
     await app.flush();
     expect(post('/api/sessions/one/subagents/call-1/stop')).toEqual({});

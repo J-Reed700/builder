@@ -23,6 +23,24 @@ export function saveDraft() {
   return true;
 }
 
+export function renderDiffComments() {
+  const box = $('attached-comments');
+  box.hidden = !app.diffComments.length;
+  box.replaceChildren(...app.diffComments.map(item => {
+    const chip = el('span', 'comment-chip');
+    const remove = el('button', 'quiet');
+    remove.type = 'button';
+    remove.setAttribute('aria-label', `Remove comment ${item.path}:${item.line}`);
+    remove.append(icon('close'));
+    remove.onclick = () => {
+      app.diffComments = app.diffComments.filter(c => c.id !== item.id);
+      renderDiffComments();
+    };
+    chip.append(el('span', '', `${item.path}:${item.line}: ${item.comment}`), remove);
+    return chip;
+  }));
+}
+
 const previewCache = new WeakMap(), todoCache = new WeakMap();
 export function controls() {
   const s = state(), key = draftKey(), pending = posting.has(key), queuedPrompt = queued.get(key), archived = app.info?.archived;
@@ -116,7 +134,9 @@ export function controls() {
 
 // The card says what each choice grants, in the host's own words, as visible text.
 function renderApproval(approval, runId) {
-  const activeApproval = approval || app.subagentApprovals.find(a => a.session_id === app.selected);
+  const activeApproval = approval
+    || app.subagentApprovals.find(a => a.session_id === app.selected)
+    || app.mcpAppApprovals.find(a => !a.session_id || a.session_id === app.selected);
   const card = $('approval');
   card.hidden = !activeApproval;
   if (!activeApproval) {
@@ -129,8 +149,13 @@ function renderApproval(approval, runId) {
   card.dataset.runId = approval ? (runId || '') : '';
   card.dataset.isRunApproval = approval ? '1' : '';
   const source = $('approval-source');
-  source.hidden = !activeApproval.subagent_description;
-  source.textContent = activeApproval.subagent_description ? `Subagent: ${activeApproval.subagent_description}` : '';
+  const sourceLabel = activeApproval.subagent_description
+    ? `Subagent: ${activeApproval.subagent_description}`
+    : activeApproval.server
+      ? `MCP App: ${activeApproval.server}`
+      : '';
+  source.hidden = !sourceLabel;
+  source.textContent = sourceLabel;
   $('action').textContent = activeApproval.description;
   $('allow-grant').hidden = !activeApproval.grant;
   if (activeApproval.grant) setText($('allow-grant'), `Allow ${activeApproval.grant.label} for this chat`);

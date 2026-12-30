@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SubagentStatus {
+    WaitingForSlot,
     Running,
     WaitingApproval,
     Completed,
@@ -17,6 +18,7 @@ pub enum SubagentStatus {
 impl SubagentStatus {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::WaitingForSlot => "waiting_for_slot",
             Self::Running => "running",
             Self::WaitingApproval => "waiting_approval",
             Self::Completed => "completed",
@@ -27,6 +29,7 @@ impl SubagentStatus {
 
     pub fn parse(raw: &str) -> Self {
         match raw {
+            "waiting_for_slot" => Self::WaitingForSlot,
             "running" => Self::Running,
             "waiting_approval" => Self::WaitingApproval,
             "completed" => Self::Completed,
@@ -37,7 +40,10 @@ impl SubagentStatus {
     }
 
     pub const fn is_active(self) -> bool {
-        matches!(self, Self::Running | Self::WaitingApproval)
+        matches!(
+            self,
+            Self::WaitingForSlot | Self::Running | Self::WaitingApproval
+        )
     }
 
     pub const fn is_terminal(self) -> bool {
@@ -209,6 +215,7 @@ mod tests {
     #[test]
     fn status_round_trips_and_classifies_activity() {
         for status in [
+            SubagentStatus::WaitingForSlot,
             SubagentStatus::Running,
             SubagentStatus::WaitingApproval,
             SubagentStatus::Completed,
@@ -217,6 +224,8 @@ mod tests {
         ] {
             assert_eq!(SubagentStatus::parse(status.as_str()), status);
         }
+        assert!(SubagentStatus::WaitingForSlot.is_active());
+        assert!(!SubagentStatus::WaitingForSlot.is_terminal());
         assert!(SubagentStatus::Running.is_active());
         assert!(SubagentStatus::WaitingApproval.is_active());
         assert!(SubagentStatus::Completed.is_terminal());

@@ -154,3 +154,88 @@ export function renderDiff(diffText, options = {}) {
   wrap.append(body);
   return wrap;
 }
+
+function splitCell(cell, path, onLineClick) {
+  if (!cell) {
+    const empty = el('div', 'diff-split-cell diff-empty');
+    empty.append(el('span', 'diff-split-num', ''), el('span', 'diff-split-sign', ''), el('span', 'diff-split-code', ''));
+    return empty;
+  }
+  const kindClass = cell.kind === 'add' ? 'diff-add' : cell.kind === 'del' ? 'diff-del' : 'diff-ctx';
+  const clickable = typeof onLineClick === 'function';
+  const node = el('button', `diff-split-cell ${kindClass}${clickable ? ' clickable' : ''}`);
+  node.type = 'button';
+  node.dataset.line = `L${cell.num}`;
+  node.dataset.side = cell.kind === 'del' ? 'old' : 'new';
+  node.append(
+    el('span', 'diff-split-num', String(cell.num)),
+    el('span', 'diff-split-sign', cell.sign),
+    el('span', 'diff-split-code', cell.text),
+  );
+  if (clickable) {
+    node.onclick = () => onLineClick({ path, line: cell.num, side: node.dataset.side, text: cell.text });
+  }
+  return node;
+}
+
+export function renderSplitDiff(diffText, options = {}) {
+  const wrap = el('div', 'diff-view');
+  const rawLines = String(diffText || '').replace(/\r\n/g, '\n').split('\n');
+  if (rawLines.length > 1 && rawLines.at(-1) === '') rawLines.pop();
+  const filePath = rawLines.find(l => l.startsWith('+++ b/'))?.slice(6) || options.path || 'diff';
+  if (options.header !== false) {
+    const stats = countDiffStats(diffText);
+    const head = el('div', 'diff-file-head');
+    head.append(el('span', 'diff-file-path', filePath));
+    const statBox = el('span', 'diff-stats');
+    if (stats.added) statBox.append(el('span', 'diff-stat-add', `+${stats.added}`));
+    if (stats.removed) statBox.append(el('span', 'diff-stat-del', `-${stats.removed}`));
+    head.append(statBox);
+    wrap.append(head);
+  }
+  const body = el('div', 'diff-split');
+  let oldNum = 1, newNum = 1, dels = [], adds = [];
+  const flushPairs = () => {
+    const count = Math.max(dels.length, adds.length);
+    for (let k = 0; k < count; k++) {
+      const row = el('div', 'diff-split-row');
+      row.append(
+        splitCell(dels[k] || null, filePath, options.onLineClick),
+        splitCell(adds[k] || null, filePath, options.onLineClick),
+      );
+      body.append(row);
+    }
+    dels = [];
+    adds = [];
+  };
+  const kinds = classifyLines(rawLines);
+  for (const [i, line] of rawLines.entries()) {
+    if (kinds[i] === 'meta') continue;
+    if (kinds[i] === 'hunk') {
+      flushPairs();
+      const hunk = line.match(HUNK);
+      if (hunk) { oldNum = Number(hunk[1]); newNum = Number(hunk[3]); }
+      body.append(el('div', 'diff-split-hunk', line));
+      continue;
+    }
+    if (kinds[i] === 'del') {
+      dels.push({ kind: 'del', num: oldNum++, sign: '-', text: line.slice(1) });
+      continue;
+    }
+    if (kinds[i] === 'add') {
+      adds.push({ kind: 'add', num: newNum++, sign: '+', text: line.slice(1) });
+      continue;
+    }
+    flushPairs();
+    const text = line.startsWith(' ') ? line.slice(1) : line;
+    const row = el('div', 'diff-split-row');
+    row.append(
+      splitCell({ kind: 'ctx', num: oldNum++, sign: ' ', text }, filePath, options.onLineClick),
+      splitCell({ kind: 'ctx', num: newNum++, sign: ' ', text }, filePath, options.onLineClick),
+    );
+    body.append(row);
+  }
+  flushPairs();
+  wrap.append(body);
+  return wrap;
+}

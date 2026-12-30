@@ -8,7 +8,7 @@ use super::{
     types::{ActiveWorkerGuard, WorkerEnd, WorkerMetrics},
 };
 use crate::agent::{
-    Agent, AgentEvent, Approval, ApprovalMode, Repositories,
+    Agent, AgentEvent, Approval, ApprovalMode, Repositories, SubagentActivity,
     allowance::OutputAllowance,
     run::BudgetEnd,
     subagent::{
@@ -59,6 +59,7 @@ pub(super) fn run_spawned_worker<S: Repositories>(
     rt.block_on(async move {
         let Some(_slot) = acquire_endpoint_gate(
             manager,
+            ctx.session_id,
             ctx.endpoint_key,
             ctx.slot_budget,
             &mut ctx.cancel_rx,
@@ -68,6 +69,17 @@ pub(super) fn run_spawned_worker<S: Repositories>(
             guard.stop(child_store, None);
             return;
         };
+        let active_now = Instant::now();
+        guard.active_started_at = Some(active_now);
+        manager.update_entry(ctx.session_id, |entry| {
+            entry.active_started_at = Some(active_now);
+            entry.snapshot.status = SubagentStatus::Running;
+            entry.snapshot.slot_in_use = None;
+            entry.snapshot.slot_limit = None;
+            entry.snapshot.queue_position = None;
+            entry.snapshot.wait_elapsed_ms = entry.queued_at.elapsed().as_millis() as u64;
+            entry.snapshot.activity = "starting".to_owned();
+        });
 
         let Some((mut worktree, child_workspace)) =
             prepare_spawned_workspace(ctx.isolation, ctx.workspace, child_store, guard)
@@ -337,6 +349,7 @@ pub(super) fn run_followup_worker<S: Repositories>(
         let capacity = ctx.provider.parallel_capacity_boxed().await;
         let Some(_slot) = acquire_endpoint_gate(
             manager,
+            ctx.child_session,
             ctx.endpoint_key,
             SubagentManager::background_slot_budget(ctx.child_profile, capacity),
             &mut ctx.cancel_rx,
@@ -346,6 +359,17 @@ pub(super) fn run_followup_worker<S: Repositories>(
             guard.stop(child_store, None);
             return;
         };
+        let active_now = Instant::now();
+        guard.active_started_at = Some(active_now);
+        manager.update_entry(ctx.child_session, |entry| {
+            entry.active_started_at = Some(active_now);
+            entry.snapshot.status = SubagentStatus::Running;
+            entry.snapshot.slot_in_use = None;
+            entry.snapshot.slot_limit = None;
+            entry.snapshot.queue_position = None;
+            entry.snapshot.wait_elapsed_ms = entry.queued_at.elapsed().as_millis() as u64;
+            entry.snapshot.activity = "answering follow-up".to_owned();
+        });
 
         let child_ws = match ctx.workspace.child_at(ctx.workspace.root()) {
             Ok(ws) => ws,
@@ -511,13 +535,27 @@ fn build_worker_runtime<S: Repositories>(
 
 async fn acquire_endpoint_gate(
     manager: &SubagentManager,
+    session_id: &str,
     endpoint_key: &str,
     slot_budget: usize,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Option<EndpointSlotPermit> {
     let slot = manager
         .endpoints
-        .acquire_slot(endpoint_key, slot_budget, cancel_rx)
+        .acquire_slot(endpoint_key, slot_budget, cancel_rx, |info| {
+            manager.update_entry(session_id, |entry| {
+                entry.snapshot.status = SubagentStatus::WaitingForSlot;
+                entry.snapshot.slot_in_use = Some(info.in_use);
+                entry.snapshot.slot_limit = Some(info.limit);
+                entry.snapshot.queue_position = Some(info.queue_position);
+                entry.snapshot.wait_elapsed_ms = entry.queued_at.elapsed().as_millis() as u64;
+                entry.snapshot.activity = format_activity(&SubagentActivity::WaitingForSlot {
+                    in_use: info.in_use,
+                    limit: info.limit,
+                    queue_position: info.queue_position,
+                });
+            });
+        })
         .await?;
     if !manager
         .endpoints
@@ -537,6 +575,8 @@ fn make_progress_forwarder<'a>(
     let mgr_ref = Arc::clone(manager);
     let sid_ref = session_id.to_owned();
     move |event: AgentEvent| {
+        let prev_tokens = progress.total_tokens;
+        let prev_ctx = progress.context_used;
         if let Some(activity) = progress.observe(event, Instant::now()) {
             let act_text = format_activity(&activity);
             let actions = progress.actions;
@@ -549,6 +589,13 @@ fn make_progress_forwarder<'a>(
                 entry.snapshot.context_used = ctx_used;
                 entry.snapshot.total_tokens = tokens;
                 entry.snapshot.activity = act_text;
+            });
+        } else if progress.total_tokens != prev_tokens || progress.context_used != prev_ctx {
+            let ctx_used = progress.context_used;
+            let tokens = progress.total_tokens;
+            mgr_ref.update_entry(&sid_ref, |entry| {
+                entry.snapshot.context_used = ctx_used;
+                entry.snapshot.total_tokens = tokens;
             });
         }
     }

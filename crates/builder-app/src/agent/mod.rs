@@ -60,9 +60,9 @@ pub use routing::{
 };
 use std::sync::Arc;
 pub use subagent_manager::{
-    EndpointSwitchDecision, FAILED_PANEL_RETENTION, FollowupSubagentRequest, ResolvedSubagentModel,
-    SubagentApprovalRequest, SubagentCompletion, SubagentManager, SubagentSnapshot,
-    format_activity as format_subagent_activity,
+    EndpointSlotSummary, EndpointSwitchDecision, FAILED_PANEL_RETENTION, FollowupSubagentRequest,
+    ResolvedSubagentModel, SubagentApprovalRequest, SubagentCompletion, SubagentManager,
+    SubagentSnapshot, format_activity as format_subagent_activity,
     format_completion_prompt as format_subagent_completion_prompt,
 };
 pub use workflow::{

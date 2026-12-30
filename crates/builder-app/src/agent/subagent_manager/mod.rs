@@ -26,8 +26,8 @@ pub use approvals::SubagentApprovalRequest;
 pub use endpoint::{EndpointSwitchDecision, EndpointSwitchPermit, ResolvedSubagentModel};
 pub use format::{format_activity, format_completion_prompt};
 pub use types::{
-    FollowupSubagentRequest, ForegroundWaitOutcome, SpawnSubagentRequest, SubagentCompletion,
-    SubagentSnapshot,
+    EndpointSlotSummary, FollowupSubagentRequest, ForegroundWaitOutcome, SpawnSubagentRequest,
+    SubagentCompletion, SubagentSnapshot,
 };
 
 use approvals::{ApprovalBroker, ApprovalRequestMeta};
@@ -166,6 +166,11 @@ impl SubagentManager {
             .try_begin_switch(endpoint_key, to_model, gate_active, gate_loaded_model)
     }
 
+    /// Per-endpoint slot utilization summary (`in_use`, `limit`, `queued`).
+    pub fn slot_summary(&self) -> Vec<EndpointSlotSummary> {
+        self.endpoints.slot_summary()
+    }
+
     /// All tracked subagents (most recent last), with live elapsed times.
     pub fn snapshots(&self) -> Vec<SubagentSnapshot> {
         let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
@@ -192,7 +197,9 @@ impl SubagentManager {
             .iter()
             .filter(|e| parent_id.is_none_or(|p| e.snapshot.parent_id == p))
             .filter(|e| match e.snapshot.status {
-                SubagentStatus::Running | SubagentStatus::WaitingApproval => true,
+                SubagentStatus::WaitingForSlot
+                | SubagentStatus::Running
+                | SubagentStatus::WaitingApproval => true,
                 SubagentStatus::Failed | SubagentStatus::Stopped => e
                     .finished_at
                     .is_some_and(|at| now.saturating_duration_since(at) < FAILED_PANEL_RETENTION),

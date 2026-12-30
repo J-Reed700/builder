@@ -1,10 +1,11 @@
 // The run the composer starts, inline `/` command & `@file` mention popovers, Stop/Send toggle, approvals, plan mode and queued sends.
 import { api } from '../core/api.js';
-import { autoGrowPrompt, controls, drafts, posting, queued, saveDraft } from '../core/composer.js';
+import { autoGrowPrompt, controls, drafts, posting, queued, renderDiffComments, saveDraft } from '../core/composer.js';
 import { $, el, error, fmtBytes, guard, requestId } from '../core/dom.js';
 import { active, app, busy, compacting, draftKey, state, workspaceQuery } from '../core/state.js';
 import { refresh, resetIdle } from './connection.js';
 import { renderAttachments } from './files.js';
+import { notifyMcpAppApproval } from './mcp_apps.js';
 import { openSession, renderSessions, sessions } from './sessions.js';
 import { getCommands, runHostCommand } from './shell.js';
 
@@ -87,9 +88,17 @@ export async function run(action, options = {}) {
   const id = app.selected, key = draftKey(), version = app.connection, request_id = requestId();
   const submittedDraft = action.action === 'message' && typeof action.prompt === 'string' ? action.prompt : $('prompt').value;
   if (posting.has(key) || app.info?.archived) return;
+  const sendsMessage = action.action === 'message';
+  const attachedComments = sendsMessage && app.diffComments.length ? [...app.diffComments] : [];
+  const commentPrefix = attachedComments.length
+    ? 'Inline diff review comments:\n' + attachedComments.map(c => `- ${c.path}:${c.line}: ${c.comment}`).join('\n')
+    : '';
+  const effectiveOperation = sendsMessage && commentPrefix
+    ? { action: 'message', prompt: submittedDraft.trim() ? `${commentPrefix}\n\n${submittedDraft}` : commentPrefix }
+    : action;
   // The textarea's maxlength counts UTF-16 units; the host limits bytes.
-  if (action.action === 'message') {
-    const bytes = new Blob([submittedDraft]).size;
+  if (effectiveOperation.action === 'message') {
+    const bytes = new Blob([effectiveOperation.prompt]).size;
     if (bytes > 65536) { error(`Message is ${bytes.toLocaleString()} bytes (limit: 65,536). Shorten it before sending.`); return; }
   }
   if (compacting(state()) && action.action === 'message') {
@@ -103,16 +112,16 @@ export async function run(action, options = {}) {
   if (!saveDraft()) return; closePopover(); posting.add(key); controls(); $('error').hidden = true; resetIdle();
   async function accepted(result) {
     if (action.action === 'message' && drafts.get(key) === submittedDraft) { drafts.delete(key); if (draftKey() === key) { $('prompt').value = ''; autoGrowPrompt(); } }
+    if (attachedComments.length) { app.diffComments = []; renderDiffComments(); }
     if (queuedSend && queued.get(key) === submittedDraft) queued.delete(key);
     // A new chat keeps the plan mode it was sent with: the host saves it when the run ends.
     if (!id) app.planFor = result.session;
     if (app.selected === id) await openSession(result.session);
     await sessions(); await refresh();
   }
-  const sendsMessage = action.action === 'message';
   const runBody = {
     request_id, session: id, profile: id ? null : $('profile').value, workspace: id ? null : app.newFolder,
-    approval: $('approval-mode').value, operation: action,
+    approval: $('approval-mode').value, operation: effectiveOperation,
     ...(!id && app.newModel ? { model: app.newModel } : {}),
     plan_mode: app.planMode,
     ...(options.auto_execute ? { auto_execute: true } : {}),
@@ -144,7 +153,7 @@ $('composer').onsubmit = e => {
   e.preventDefault();
   if ($('send').dataset.mode === 'stop') return;
   const prompt = $('prompt').value;
-  if (prompt.trim()) run({ action: 'message', prompt });
+  if (prompt.trim() || app.diffComments.length) run({ action: 'message', prompt });
 };
 
 const touch = () => typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
@@ -165,13 +174,22 @@ $('pause').onclick = guard(async () => {
 
 async function approve(allow, scope) {
   const card = $('approval'), renderedId = card.dataset.approvalId, isRun = card.dataset.isRunApproval === '1';
-  const s = state(), target = isRun ? s.approval : app.subagentApprovals.find(a => a.session_id === app.selected);
+  const s = state();
+  const subagentTarget = isRun ? null : app.subagentApprovals.find(a => a.session_id === app.selected);
+  const mcpTarget = isRun || subagentTarget
+    ? null
+    : app.mcpAppApprovals.find(a => !a.session_id || a.session_id === app.selected);
+  const target = isRun ? s.approval : (subagentTarget || mcpTarget);
   const runId = isRun ? (s.run_id || '') : '';
   if (!renderedId || !target || target.id !== renderedId || (isRun && runId !== card.dataset.runId)) return;
   const buttons = ['allow', 'deny', 'allow-grant'];
   buttons.forEach(id => { $(id).disabled = true; });
-  try { await api('approval', { run_id: runId, approval_id: renderedId, allow, ...(allow && isRun ? { scope } : {}) }); await refresh(); }
-  catch (e) { error(e.message); }
+  try {
+    const response = await api('approval', { run_id: runId, approval_id: renderedId, allow, ...(allow && isRun ? { scope } : {}) });
+    if (!isRun) app.mcpAppApprovals = app.mcpAppApprovals.filter(a => a.id !== renderedId);
+    if (mcpTarget) notifyMcpAppApproval(mcpTarget, allow, response);
+    await refresh();
+  } catch (e) { error(e.message); }
   finally { buttons.forEach(id => { $(id).disabled = false; }); }
 }
 $('allow').onclick = () => approve(true, 'once'); $('deny').onclick = () => approve(false);

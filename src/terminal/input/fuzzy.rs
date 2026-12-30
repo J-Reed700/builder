@@ -5,9 +5,15 @@
 /// matching. Higher scores rank better; `None` means `query` is not a
 /// subsequence of `candidate`.
 pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
+    fuzzy_match_indices(query, candidate).map(|(score, _)| score)
+}
+
+/// Score `candidate` against `query` and return the matched character indices
+/// inside `candidate` for highlight rendering.
+pub fn fuzzy_match_indices(query: &str, candidate: &str) -> Option<(i32, Vec<usize>)> {
     let query = query.trim();
     if query.is_empty() {
-        return Some(0);
+        return Some((0, Vec::new()));
     }
     let q_chars: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
     let c_orig: Vec<char> = candidate.chars().collect();
@@ -20,16 +26,14 @@ pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
         return None;
     }
 
-    // Exact or prefix match gets a strong boost right away.
     let cand_lower_str: String = c_lower.iter().collect();
     let query_lower_str: String = q_chars.iter().collect();
 
-    // Greedy best-boundary subsequence match: for each query character, prefer
-    // consecutive matches or boundary matches when multiple occurrences exist.
     let mut qi = 0usize;
     let mut score = 0i32;
     let mut prev_match: Option<usize> = None;
     let mut consecutive = 0i32;
+    let mut indices = Vec::with_capacity(q_chars.len());
 
     for (ci, &ch) in c_lower.iter().enumerate() {
         if qi < q_chars.len() && ch == q_chars[qi] {
@@ -44,12 +48,12 @@ pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
                     score -= gap.min(12);
                 }
             } else {
-                // Early start bonus
                 score += (20 - ci as i32).max(0);
             }
             if is_word_boundary(&c_orig, ci) {
                 score += 18;
             }
+            indices.push(ci);
             prev_match = Some(ci);
             qi += 1;
         }
@@ -67,18 +71,22 @@ pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
         score += 45;
     }
 
-    // Gentle preference for shorter candidates on tie.
     score -= (c_lower.len() as i32).min(120) / 4;
-    Some(score)
+    Some((score, indices))
 }
 
 /// Path-aware fuzzy score that gives an extra boost when the query matches the
 /// file's basename directly (e.g. `@buf` strongly prefers `.../buffer.rs`).
 pub fn fuzzy_path_score(query: &str, path: &str) -> Option<i32> {
-    let base_score = fuzzy_score(query, path)?;
+    fuzzy_path_match(query, path).map(|(score, _)| score)
+}
+
+/// Path-aware fuzzy score plus matched character indices in `path`.
+pub fn fuzzy_path_match(query: &str, path: &str) -> Option<(i32, Vec<usize>)> {
+    let (base_score, indices) = fuzzy_match_indices(query, path)?;
     let query = query.trim();
     if query.is_empty() {
-        return Some(base_score);
+        return Some((base_score, indices));
     }
     let basename = path.rsplit('/').next().unwrap_or(path);
     let bonus = if !query.contains('/') {
@@ -86,7 +94,7 @@ pub fn fuzzy_path_score(query: &str, path: &str) -> Option<i32> {
     } else {
         0
     };
-    Some(base_score + bonus)
+    Some((base_score + bonus, indices))
 }
 
 fn is_word_boundary(chars: &[char], idx: usize) -> bool {

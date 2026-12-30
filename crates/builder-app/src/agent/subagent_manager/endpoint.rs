@@ -12,9 +12,10 @@
 //! 3. **No background swap-back**: once a `llama-gate` endpoint is serving a
 //!    pinned model, newly spawned or follow-up background subagents stay on
 //!    that loaded model instead of reloading the server back to an older model.
+use super::types::EndpointSlotSummary;
 use anyhow::{Result, bail};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{Arc, Mutex},
 };
 use tokio::sync::{Notify, watch};
@@ -40,10 +41,41 @@ pub struct ResolvedSubagentModel {
     pub pinned_from: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SlotWaitInfo {
+    pub in_use: usize,
+    pub limit: usize,
+    pub queue_position: usize,
+}
+
 struct SlotPool {
     in_use: usize,
     limit: usize,
+    waiters: VecDeque<u64>,
+    next_waiter_id: u64,
     notify: Arc<Notify>,
+}
+
+struct WaiterGuard {
+    slots: Arc<Mutex<HashMap<String, SlotPool>>>,
+    endpoint_key: String,
+    id: Option<u64>,
+}
+
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        let Some(wid) = self.id.take() else {
+            return;
+        };
+        let mut pools = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pool) = pools.get_mut(&self.endpoint_key) {
+            let before = pool.waiters.len();
+            pool.waiters.retain(|id| *id != wid);
+            if pool.waiters.len() != before {
+                pool.notify.notify_waiters();
+            }
+        }
+    }
 }
 
 struct EndpointModelState {
@@ -95,26 +127,36 @@ impl EndpointCoordinator {
     }
 
     /// Acquire a dynamic concurrency slot on `endpoint_key`, updating the
-    /// endpoint's concurrency limit to `budget.max(1)`. Returns `None` if
-    /// `cancel_rx` fires while waiting for a slot.
+    /// endpoint's concurrency limit to `budget.max(1)`. Calls `on_wait`
+    /// whenever the caller must wait in the FIFO queue or its queue position
+    /// changes. Returns `None` if `cancel_rx` fires while waiting for a slot.
     pub(super) async fn acquire_slot(
         &self,
         endpoint_key: &str,
         budget: usize,
         cancel_rx: &mut watch::Receiver<bool>,
+        mut on_wait: impl FnMut(SlotWaitInfo),
     ) -> Option<EndpointSlotPermit> {
         let limit = budget.max(1);
+        let mut waiter = WaiterGuard {
+            slots: Arc::clone(&self.slots),
+            endpoint_key: endpoint_key.to_owned(),
+            id: None,
+        };
+        let mut last_reported: Option<SlotWaitInfo> = None;
         loop {
             if *cancel_rx.borrow() {
                 return None;
             }
-            let notified = {
+            let (notified, wait_info) = {
                 let mut pools = self.slots.lock().unwrap_or_else(|e| e.into_inner());
                 let pool = pools
                     .entry(endpoint_key.to_owned())
                     .or_insert_with(|| SlotPool {
                         in_use: 0,
                         limit,
+                        waiters: VecDeque::new(),
+                        next_waiter_id: 1,
                         notify: Arc::new(Notify::new()),
                     });
                 let prev_limit = pool.limit;
@@ -122,24 +164,74 @@ impl EndpointCoordinator {
                 if limit > prev_limit {
                     pool.notify.notify_waiters();
                 }
-                if pool.in_use < pool.limit {
+                let can_acquire = pool.in_use < pool.limit
+                    && match waiter.id {
+                        Some(id) => pool.waiters.front() == Some(&id),
+                        None => pool.waiters.is_empty(),
+                    };
+                if can_acquire {
+                    if waiter.id.take().is_some() {
+                        pool.waiters.pop_front();
+                    }
                     pool.in_use += 1;
+                    if pool.in_use < pool.limit && !pool.waiters.is_empty() {
+                        pool.notify.notify_waiters();
+                    }
                     return Some(EndpointSlotPermit {
                         slots: Arc::clone(&self.slots),
                         endpoint_key: endpoint_key.to_owned(),
                     });
                 }
+                let wid = match waiter.id {
+                    Some(id) => id,
+                    None => {
+                        let id = pool.next_waiter_id;
+                        pool.next_waiter_id = pool.next_waiter_id.wrapping_add(1);
+                        pool.waiters.push_back(id);
+                        waiter.id = Some(id);
+                        id
+                    }
+                };
+                let queue_position = pool
+                    .waiters
+                    .iter()
+                    .position(|id| *id == wid)
+                    .map_or(pool.waiters.len(), |idx| idx + 1);
+                let info = SlotWaitInfo {
+                    in_use: pool.in_use,
+                    limit: pool.limit,
+                    queue_position,
+                };
                 // Register the waiter BEFORE dropping the mutex so a concurrent
                 // `notify_waiters()` cannot be lost between unlock and poll.
                 let mut notified = Box::pin(Arc::clone(&pool.notify).notified_owned());
                 notified.as_mut().enable();
-                notified
+                (notified, info)
             };
+            if last_reported != Some(wait_info) {
+                last_reported = Some(wait_info);
+                on_wait(wait_info);
+            }
             tokio::select! {
                 () = notified => {}
                 () = wait_cancelled(cancel_rx) => return None,
             }
         }
+    }
+
+    pub(super) fn slot_summary(&self) -> Vec<EndpointSlotSummary> {
+        let pools = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<EndpointSlotSummary> = pools
+            .iter()
+            .map(|(endpoint_key, pool)| EndpointSlotSummary {
+                endpoint_key: endpoint_key.clone(),
+                in_use: pool.in_use,
+                limit: pool.limit,
+                queued: pool.waiters.len(),
+            })
+            .collect();
+        out.sort_by(|a, b| a.endpoint_key.cmp(&b.endpoint_key));
+        out
     }
 
     /// Wait if a switch on `endpoint_key` is currently in flight (returns
@@ -438,7 +530,7 @@ mod tests {
                 for _ in 0..10 {
                     let permit = tokio::time::timeout(
                         Duration::from_secs(5),
-                        c.acquire_slot("ep://slot-test", 1, &mut rx),
+                        c.acquire_slot("ep://slot-test", 1, &mut rx, |_| {}),
                     )
                     .await
                     .expect("acquire_slot must not deadlock on lost wakeup")
@@ -474,5 +566,93 @@ mod tests {
             permit.commit(&model, true);
             assert!(waiter.await.unwrap());
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn acquire_slot_tracks_fifo_positions_and_updates_on_cancel() {
+        let coord = Arc::new(EndpointCoordinator::new());
+        let (_tx1, mut rx1) = watch::channel(false);
+        let (tx2, mut rx2) = watch::channel(false);
+        let (_tx3, mut rx3) = watch::channel(false);
+
+        let p1 = coord
+            .acquire_slot("ep://fifo", 1, &mut rx1, |_| {})
+            .await
+            .unwrap();
+
+        let waits2 = Arc::new(Mutex::new(Vec::new()));
+        let waits3 = Arc::new(Mutex::new(Vec::new()));
+        let w2 = Arc::clone(&waits2);
+        let w3 = Arc::clone(&waits3);
+
+        let c2 = Arc::clone(&coord);
+        let h2 = tokio::spawn(async move {
+            c2.acquire_slot("ep://fifo", 1, &mut rx2, move |info| {
+                w2.lock().unwrap().push(info);
+            })
+            .await
+        });
+        while waits2.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+
+        let c3 = Arc::clone(&coord);
+        let h3 = tokio::spawn(async move {
+            c3.acquire_slot("ep://fifo", 1, &mut rx3, move |info| {
+                w3.lock().unwrap().push(info);
+            })
+            .await
+        });
+        while waits3.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+
+        assert_eq!(
+            waits2.lock().unwrap().as_slice(),
+            &[SlotWaitInfo {
+                in_use: 1,
+                limit: 1,
+                queue_position: 1,
+            }]
+        );
+        assert_eq!(
+            waits3.lock().unwrap().as_slice(),
+            &[SlotWaitInfo {
+                in_use: 1,
+                limit: 1,
+                queue_position: 2,
+            }]
+        );
+        assert_eq!(
+            coord.slot_summary(),
+            vec![EndpointSlotSummary {
+                endpoint_key: "ep://fifo".into(),
+                in_use: 1,
+                limit: 1,
+                queued: 2,
+            }]
+        );
+
+        // Cancel waiter 2; waiter 3 must advance to queue_position 1.
+        let _ = tx2.send(true);
+        assert!(h2.await.unwrap().is_none());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while waits3.lock().unwrap().last().map(|w| w.queue_position) != Some(1) {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::task::yield_now().await;
+        }
+
+        drop(p1);
+        let p3 = h3.await.unwrap().expect("waiter 3 should acquire slot");
+        assert_eq!(
+            coord.slot_summary(),
+            vec![EndpointSlotSummary {
+                endpoint_key: "ep://fifo".into(),
+                in_use: 1,
+                limit: 1,
+                queued: 0,
+            }]
+        );
+        drop(p3);
     }
 }

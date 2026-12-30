@@ -5,7 +5,7 @@ use super::{
     format::{display_width, short_duration},
 };
 use crate::terminal::ui::{
-    diff, safe,
+    ansi, diff, safe,
     stream::cells,
     theme::{self, Theme},
 };
@@ -62,11 +62,12 @@ impl Renderer {
             failed,
             elapsed,
         };
-        format_tool_result_lines(
+        format_tool_result_lines_with_links(
             &row,
             row_width(),
             theme::current(),
             console::colors_enabled(),
+            self.hyperlinks,
         )
     }
 
@@ -93,11 +94,22 @@ pub(super) struct ToolRowInput<'a> {
 }
 
 /// Format a completed tool row plus any compact `⎿` diff/stdout/error snippets.
+#[cfg(test)]
 pub(super) fn format_tool_result_lines(
     row: &ToolRowInput<'_>,
     width: usize,
     active_theme: Theme,
     styled: bool,
+) -> Vec<String> {
+    format_tool_result_lines_with_links(row, width, active_theme, styled, false)
+}
+
+pub(super) fn format_tool_result_lines_with_links(
+    row: &ToolRowInput<'_>,
+    width: usize,
+    active_theme: Theme,
+    styled: bool,
+    hyperlinks: bool,
 ) -> Vec<String> {
     let label = crate::terminal::input::layout::ellipsize(&tool_label(row.name), MAX_LABEL_WIDTH);
     let label_width = (display_width(&label) + 1).max(LABEL_WIDTH);
@@ -137,7 +149,24 @@ pub(super) fn format_tool_result_lines(
     let detail_width = width
         .saturating_sub(fixed + metadata_cells + metadata_space)
         .max(1);
-    let detail = crate::terminal::input::layout::ellipsize(&safe(row.detail), detail_width);
+    let detail_raw = safe(row.detail);
+    let detail_plain = crate::terminal::input::layout::ellipsize(&detail_raw, detail_width);
+    let detail_cells = display_width(&detail_plain);
+    let detail = if is_path_tool(row.name) && !detail_raw.is_empty() && styled && hyperlinks {
+        let raw_path = detail_raw
+            .split_once(" · ")
+            .map_or(detail_raw.as_str(), |(p, _)| p);
+        if let Some((label_path, suffix)) = detail_plain.split_once(" · ") {
+            let linked = ansi::file_hyperlink_with_label(
+                None, raw_path, label_path, None, styled, hyperlinks,
+            );
+            format!("{linked} · {suffix}")
+        } else {
+            ansi::file_hyperlink_with_label(None, raw_path, &detail_plain, None, styled, hyperlinks)
+        }
+    } else {
+        detail_plain
+    };
 
     let mut out = Vec::new();
     if width >= 52 {
@@ -145,7 +174,7 @@ pub(super) fn format_tool_result_lines(
             0
         } else {
             width
-                .saturating_sub(fixed + display_width(&detail) + metadata_cells)
+                .saturating_sub(fixed + detail_cells + metadata_cells)
                 .max(2)
         };
         out.push(format!(
@@ -430,6 +459,13 @@ fn format_snippet_lines(
         ));
     }
     out
+}
+
+fn is_path_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "read_file" | "edit_file" | "multi_edit" | "write_file" | "apply_patch"
+    )
 }
 
 pub(super) fn tool_label(name: &str) -> String {

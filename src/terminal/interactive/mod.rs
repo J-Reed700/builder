@@ -441,6 +441,13 @@ pub(crate) fn submit_prepared_with_context<P: builder_provider::Provider>(
             style("attached").dim(),
             ui::safe(&image.summary())
         );
+        eprintln!(
+            "{}",
+            images::render_attachment_preview(
+                image,
+                builder::terminal::input::is_plain_terminal(false)
+            )
+        );
     }
     Ok(())
 }

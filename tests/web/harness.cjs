@@ -86,6 +86,9 @@ async function boot(options = {}) {
     if (url.pathname === '/api/folders') return response({ path: '', parent: null, folders: ['src', 'docs'], limited: false });
     if (url.pathname === '/api/files/search') return response({ query: url.searchParams.get('q') || '', files: [], truncated: false });
     if (url.pathname === '/api/changes') return response({ is_git: true, files: [], summary: { files: 0, added: 0, removed: 0 }, truncated: false });
+    if (url.pathname === '/api/worktrees') return response({ worktrees: [], slot_summary: [] });
+    if (url.pathname === '/api/mcp/apps') return response({ apps: [] });
+    if (/^\/api\/sessions\/[^/]+\/timeline$/.test(url.pathname)) return response({ turns: [], current_turn: 0 });
     throw new Error(`Unexpected ${method} ${url.pathname}`);
   });
   // Node's structuredClone is absent in some jsdom environments.

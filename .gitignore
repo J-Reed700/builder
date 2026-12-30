@@ -1,6 +1,7 @@
 # Build output and release packages
 /target/
 /dist/
+/crates/builder-desktop/gen/schemas/
 
 # Local Builder config, credentials, state, and downloaded models
 /config.toml

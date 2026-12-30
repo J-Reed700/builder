@@ -18,16 +18,25 @@ export function formatElapsed(ms) {
   return secs < 60 ? `${secs}s` : `${Math.floor(secs / 60)}m ${String(secs % 60).padStart(2, '0')}s`;
 }
 
+export function formatPreciseElapsed(ms) {
+  return ms < 60000 ? `${(ms / 1000).toFixed(1)}s` : formatElapsed(ms);
+}
+
 export function isSubagentActive(status) {
-  return status === 'running' || status === 'waiting_approval';
+  return status === 'running' || status === 'waiting_approval' || status === 'waiting_for_slot';
 }
 
 function rowMeta(item) {
   const parts = [];
   if (item.activity) parts.push(item.activity);
+  if (item.status === 'waiting_for_slot') {
+    if (item.slot_limit > 0) parts.push(`${item.slot_in_use ?? 0}/${item.slot_limit} slots busy`);
+    if (item.wait_elapsed_ms > 0) parts.push(`wait ${formatPreciseElapsed(item.wait_elapsed_ms)}`);
+  }
   parts.push(`${item.actions} ${item.actions === 1 ? 'action' : 'actions'}`);
   const ctx = formatContext(item.context_used, item.context_window);
   if (ctx) parts.push(ctx);
+  if (item.total_tokens > 0) parts.push(`${fmtTokens(item.total_tokens)} tok`);
   if (item.elapsed_ms > 0) parts.push(formatElapsed(item.elapsed_ms));
   return parts.join(' · ');
 }
@@ -40,7 +49,8 @@ export function renderSubagents() {
   panel.hidden = false;
   const key = JSON.stringify(rows.map(item => [
     item.session_id, item.parent_id, item.call_id, item.description,
-    item.status, item.activity, item.actions, item.context_used, item.context_window, item.elapsed_ms,
+    item.status, item.activity, item.actions, item.context_used, item.context_window,
+    item.total_tokens, item.elapsed_ms, item.wait_elapsed_ms, item.queue_position, item.slot_in_use, item.slot_limit,
   ]));
   if (subagentsCache.get(list) === key) return;
   subagentsCache.set(list, key);
@@ -67,7 +77,7 @@ function subagentRow(item) {
   return row;
 }
 
-async function stopSubagent(parentId, subagentId) {
+export async function stopSubagent(parentId, subagentId) {
   try {
     const result = await api(`sessions/${encodeURIComponent(parentId)}/subagents/${encodeURIComponent(subagentId)}/stop`, {});
     notice(result?.stopped === false ? 'That subagent is no longer running; nothing was stopped.' : 'Stop requested for subagent.');

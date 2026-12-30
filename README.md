@@ -7,12 +7,43 @@
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-1.95%2B-ea8d55.svg" alt="Rust 1.95+"></a>
 </p>
 
-![Builder in a browser](docs/design/refinement/browser.png)
+![Builder Web Mission Control](docs/design/screenshots/web-mission-control.png)
 
 Builder reads and edits code, runs commands, and reviews changes. It works with
 llama.cpp, Ollama, LM Studio, vLLM and other OpenAI-compatible servers, and with
 OpenAI, Anthropic, Gemini, OpenRouter, DeepSeek and xAI. Sessions are saved on
 your machine, so you can stop, resume and undo.
+
+## Interfaces
+
+### Terminal UI
+
+Runs in your existing scrollback without switching to an alternate screen. Supports
+an Active Agents Control Center dock (`working` vs `waiting for slot`, live tokens,
+and research runs), OSC 8 file hyperlinks, OSC 9;4 native tab progress, Kitty keyboard
+shortcuts, inline images with half-block fallback, a mid-stream prompt queue, `@`
+fuzzy file picker, collapsible tool batches, and hunk-level diff approval.
+
+![Builder Terminal UI](docs/design/screenshots/terminal-ui.png)
+
+### Web Mission Control
+
+Run `builder remote` to work from any browser with multi-agent worktree swimlanes,
+an Active Agents Control Center tracking slot utilization and live token/duration
+telemetry, split diffs with inline line comments, a SQLite turn time-travel scrubber
+with token breakdown, and sandboxed MCP App widgets.
+
+![Builder Web Mission Control](docs/design/screenshots/web-mission-control.png)
+
+### Native Desktop
+
+`builder-desktop` runs on Tauri v2 wired directly to Builder's local session engine,
+pairing the Active Agents Control Center (`working` vs `waiting for slot` cards and
+transcript inspection), worktree sessions, the live agent stream, and an embedded
+localhost preview where clicking any element pins its selector and styles straight to
+your next prompt.
+
+![Builder Native Desktop](docs/design/screenshots/desktop-app.png)
 
 ## Install
 

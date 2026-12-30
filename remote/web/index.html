@@ -127,6 +127,7 @@
 </div>
 </div>
 <div class="header-tools">
+<button id="mc-worktrees-badge" class="mc-pill" type="button" aria-expanded="false" aria-controls="agents-control-center" hidden><span class="pulse-dot"></span><span id="mc-worktrees-count">0 Worktrees Live</span></button>
 <div id="permission" class="badge"></div>
 <details id="chat-tools" class="chat-tools" hidden>
 <summary>Conversation options <svg class="icon chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></summary>
@@ -152,6 +153,20 @@
 </button>
 </div>
 </header>
+
+<section id="worktree-swimlanes" class="worktree-swimlanes" aria-label="Worktree swimlanes" hidden></section>
+<section id="agents-control-center" class="agents-control-center" aria-label="Active Agents Control Center" hidden>
+<div class="agents-cc-head">
+<div class="agents-cc-title-wrap">
+<strong>Active Agents Control Center</strong>
+<span id="agents-slot-summary" class="agents-slot-summary"></span>
+</div>
+<button id="agents-cc-close" class="quiet icon-btn" type="button" aria-label="Close Active Agents Control Center">
+<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+</button>
+</div>
+<div id="agents-cc-list" class="agents-cc-list"></div>
+</section>
 
 <section class="conversation" aria-label="Conversation messages">
 <div id="empty">
@@ -185,6 +200,29 @@
 </details>
 <div id="preview" class="prose"></div>
 </section>
+</section>
+
+<section id="mcp-apps-panel" class="mcp-apps-panel" aria-label="MCP App widgets" hidden></section>
+
+<section id="timeline-panel" class="timeline-panel" aria-label="SQLite Journal Time-Travel" hidden>
+<div class="tt-head">
+<span class="tt-title">⏱ SQLite Journal Time-Travel</span>
+<div class="tt-controls">
+<span id="tt-label" class="tt-label"></span>
+<button id="btn-tt-fork" class="quiet" type="button">⑂ Fork from Turn</button>
+</div>
+</div>
+<input id="tt-slider" type="range" min="1" max="1" value="1" aria-label="Time-travel turn scrubber">
+<div class="tt-flamegraph" aria-label="Token flamegraph">
+<div id="fg-sys" class="fg-seg fg-sys" title="System + Tools"></div>
+<div id="fg-read" class="fg-seg fg-read" title="File Reads"></div>
+<div id="fg-reason" class="fg-seg fg-reason" title="Reasoning"></div>
+<div id="fg-out" class="fg-seg fg-out" title="Output"></div>
+</div>
+<div class="tt-foot">
+<span class="tt-legend"><span class="tt-dot sys">■ System</span> · <span class="tt-dot read">■ Reads</span> · <span class="tt-dot reason">■ Reasoning</span> · <span class="tt-dot out">■ Output</span></span>
+<span id="tt-snapshot" class="tt-snapshot"></span>
+</div>
 </section>
 
 <section id="approval" hidden>
@@ -224,6 +262,7 @@
 <form id="composer">
 <label for="prompt" class="sr-only">Message Builder</label>
 <textarea id="prompt" rows="2" maxlength="65536" placeholder="What would you like to build or change? Type / for commands or @ for files"></textarea>
+<div id="attached-comments" hidden></div>
 <div id="attachments" hidden></div>
 <div class="composer-bottom">
 <div class="composer-options">
@@ -318,7 +357,11 @@
 <div id="panel-changes" class="drawer-panel" role="tabpanel" aria-labelledby="tab-changes" hidden>
 <div class="drawer-subbar">
 <span id="changes-summary" class="muted">Workspace diff</span>
+<div class="row">
+<button id="changes-worktree-back" class="quiet" type="button" hidden>Workspace</button>
+<button id="changes-diff-mode" class="quiet" type="button" aria-pressed="true">Split</button>
 <button id="changes-refresh" class="quiet" type="button">Refresh</button>
+</div>
 </div>
 <div id="changes-list" class="changes-list"></div>
 </div>

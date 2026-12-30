@@ -8,7 +8,7 @@ import { setInspectorTab } from '../core/inspector.js';
 import { resetChanges } from './changes.js';
 import { renderAttachments, resetDrawerFiles } from './files.js';
 import { syncComposerModels } from './models.js';
-import { active, app, draftKey, phaseLabel } from '../core/state.js';
+import { active, app, draftKey, notifySessionOpen, phaseLabel } from '../core/state.js';
 import { history, renderMessages, scrollToEnd } from './transcript.js';
 
 let listVersion = 0, nextSessions = null, searchTimer, sessionActionHandler = null;
@@ -133,6 +133,7 @@ export async function openSession(id, title) {
   resetDrawerFiles(); resetChanges();
   $('prompt').value = drafts.get(draftKey()) || ''; autoGrowPrompt(); $('title').textContent = title || 'New conversation';
   renderMessages(); renderSessions();
+  notifySessionOpen(id);
   try {
     if (id) {
       const version = app.epoch; await Promise.all([history(), metadata()]); if (version !== app.epoch) return;

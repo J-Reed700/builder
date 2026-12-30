@@ -12,14 +12,18 @@ pub use format::{compaction_notice, summary_stage};
 use self::format::{Retries, long_duration, short_duration};
 use self::progress::ModelActivity;
 use self::tool_row::ReadEntry;
+use super::osc_progress::{OscProgressGuard, supports_osc_9_4};
+use super::subagent_dock;
+use super::timeline::{self, ToolTimeline};
 use super::{compact_count, stream, theme};
 use builder_app::agent::SubagentActivity;
-use std::io;
+use std::io::{self, IsTerminal, Write};
 
 pub struct Renderer {
     interactive: bool,
     started: bool,
     spinner: Option<indicatif::ProgressBar>,
+    osc_progress: OscProgressGuard,
     pending: stream::StreamBuffer,
     started_at: std::time::Instant,
     bytes: usize,
@@ -36,6 +40,14 @@ pub struct Renderer {
     retries: Option<Retries>,
     tools: usize,
     markdown: super::markdown::Markdown,
+    hyperlinks: bool,
+    /// Structured timeline tracking completed tool batches for collapse/expand.
+    timeline: ToolTimeline,
+    sync_session_timeline: bool,
+    /// Routes subagent/research runs into the dedicated monitor tray instead of
+    /// printing inline `✓ Subagent` / `✓ Research` lines in chat scrollback.
+    sync_session_monitor: bool,
+    monitor_drawn_lines: usize,
     /// A tool row was the last thing printed, so the answer needs a gap.
     after_tool: bool,
     /// The calibrated size of the latest request, from `AgentEvent::PromptSize`.
@@ -65,20 +77,25 @@ pub struct Renderer {
 
 pub(super) struct SubagentStatus {
     pub(super) description: String,
+    pub(super) model: String,
     pub(super) actions: usize,
     pub(super) round: usize,
     pub(super) reporting: bool,
     pub(super) context_used: usize,
     pub(super) context_window: Option<usize>,
+    pub(super) total_tokens: u64,
+    pub(super) elapsed_ms: u64,
     pub(super) activity: SubagentActivity,
 }
 
 impl Renderer {
     pub fn new(interactive: bool) -> Self {
+        let hyperlinks = theme::supports_hyperlinks();
         Self {
             interactive,
             started: false,
             spinner: None,
+            osc_progress: OscProgressGuard::new(interactive && supports_osc_9_4()),
             pending: stream::StreamBuffer::default(),
             started_at: std::time::Instant::now(),
             bytes: 0,
@@ -95,7 +112,12 @@ impl Renderer {
                 std::io::IsTerminal::is_terminal(&io::stdout()),
                 console::colors_enabled(),
             ))
-            .with_hyperlinks(theme::supports_hyperlinks()),
+            .with_hyperlinks(hyperlinks),
+            hyperlinks,
+            timeline: ToolTimeline::new(timeline::session_collapsed()),
+            sync_session_timeline: interactive && io::stdout().is_terminal(),
+            sync_session_monitor: !cfg!(test) && interactive && io::stdout().is_terminal(),
+            monitor_drawn_lines: 0,
             after_tool: false,
             prompt_tokens: 0,
             model_activity: None,
@@ -119,15 +141,92 @@ impl Renderer {
         let mut renderer = Self::new(interactive);
         renderer.heading_printed = true;
         renderer.headed = true;
+        renderer.sync_session_timeline = false;
+        renderer.sync_session_monitor = false;
         renderer
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_session_monitor_sync(mut self, enabled: bool) -> Self {
+        self.sync_session_monitor = enabled;
+        self
+    }
+
+    /// Merge live or finished snapshots from `SubagentManager` (covering both
+    /// foreground and background subagents) and redraw the live monitor dock.
+    pub fn sync_manager_snapshots(
+        &mut self,
+        rows: &[crate::terminal::input::subagents::AgentRow],
+        slots: &[crate::terminal::input::subagents::SlotSummaryRow],
+    ) {
+        if !self.interactive || !self.sync_session_monitor {
+            return;
+        }
+        subagent_dock::sync_slot_summary(slots);
+        subagent_dock::sync_panel_rows(rows);
+        if !self.running.is_empty() || !rows.is_empty() {
+            self.draw_monitor_dock();
+        }
     }
 
     /// Print a muted status line without leaving an active progress bar behind.
     pub fn notice(&mut self, line: &str) {
         self.collapse_thinking();
         self.flush_read_group();
+        self.clear_monitor_dock();
         self.clear_spinner();
         eprintln!("\n{}", super::paragraph("  ", "  ", line, theme::muted));
+    }
+
+    /// Clear any live pinned monitor dock lines below the current cursor row.
+    pub(super) fn clear_monitor_dock(&mut self) {
+        if self.monitor_drawn_lines == 0 {
+            return;
+        }
+        let mut err = io::stderr().lock();
+        let _ = write!(err, "\r\n\x1b[J\x1b[1A\r");
+        let _ = err.flush();
+        self.monitor_drawn_lines = 0;
+    }
+
+    /// Redraw the dedicated live monitor tray below the current spinner/chat row.
+    pub(super) fn draw_monitor_dock(&mut self) {
+        if !self.interactive || !self.sync_session_monitor {
+            return;
+        }
+        let width = (console::Term::stderr().size().1 as usize).clamp(20, 100);
+        let lines = subagent_dock::render_session_dock_lines(
+            width,
+            theme::current(),
+            console::colors_enabled(),
+        );
+        if lines.is_empty() {
+            self.clear_monitor_dock();
+            return;
+        }
+        let count = lines.len();
+        let mut err = io::stderr().lock();
+        for line in &lines {
+            let _ = write!(err, "\r\n\x1b[2K{line}");
+        }
+        let _ = write!(err, "\x1b[J\x1b[{count}A\r");
+        let _ = err.flush();
+        self.monitor_drawn_lines = count;
+    }
+
+    /// Mark native terminal progress as paused (e.g. awaiting user approval).
+    pub fn pause_progress(&mut self) {
+        self.osc_progress.set_paused(None);
+    }
+
+    /// Access the structured tool timeline for this turn.
+    pub fn timeline(&self) -> &ToolTimeline {
+        &self.timeline
+    }
+
+    /// Access the structured tool timeline mutably (e.g. collapse/expand).
+    pub fn timeline_mut(&mut self) -> &mut ToolTimeline {
+        &mut self.timeline
     }
 
     /// Leave the terminal to a prompt: nothing redraws until [`Self::resume`]
@@ -136,18 +235,23 @@ impl Renderer {
         self.collapse_thinking();
         self.flush_read_group();
         self.finish_stream();
+        self.clear_monitor_dock();
         self.clear_spinner();
+        self.osc_progress.suspend();
     }
 
     /// Show again what was running before [`Self::suspend`].
     pub fn resume(&mut self) {
         if self.interactive && !self.running.is_empty() {
             self.start_running_spinner();
+            self.osc_progress.set_indeterminate();
+            self.draw_monitor_dock();
         }
     }
 
     pub fn finish(&mut self) {
         self.suspend();
+        self.osc_progress.finish();
         if self.started {
             println!();
         }
@@ -212,6 +316,7 @@ pub(super) fn format_turn_footer(
 
 impl Drop for Renderer {
     fn drop(&mut self) {
+        self.clear_monitor_dock();
         self.clear_spinner();
     }
 }

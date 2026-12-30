@@ -390,6 +390,10 @@ async fn list_subagents(State(shared): State<Arc<Shared>>, Path(id): Path<String
                 context_window: rec.context_window,
                 total_tokens: rec.total_tokens,
                 elapsed_ms: rec.elapsed_ms,
+                slot_in_use: None,
+                slot_limit: None,
+                queue_position: None,
+                wait_elapsed_ms: 0,
                 finished_at_epoch_ms: None,
                 summary: rec.summary,
                 error: rec.error,
@@ -399,7 +403,8 @@ async fn list_subagents(State(shared): State<Arc<Shared>>, Path(id): Path<String
     for (_, snap) in by_session {
         out.push(snap);
     }
-    Json(json!({ "subagents": out })).into_response()
+    let slot_summary = shared.subagents.slot_summary();
+    Json(json!({ "subagents": out, "slot_summary": slot_summary })).into_response()
 }
 
 async fn recover_subagents(State(shared): State<Arc<Shared>>, Path(id): Path<String>) -> Response {

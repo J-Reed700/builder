@@ -13,8 +13,8 @@ use super::{
         MAX_TOOL_WARNINGS, MAX_TOOLS_PER_SERVER, McpCallOutput, McpPrompt, McpPromptArgument,
         McpPromptMessage, McpPromptResult, McpResource, McpResourceContent, McpRoot,
         McpServerCapabilities, McpServerInfo, McpToolList, McpToolSpec, check_tool_spec,
-        extract_call_content, extract_content_item, json_type_name, normalize_input_schema,
-        resolve_listing,
+        extract_call_content, extract_content_item, extract_tool_ui_uri, json_type_name,
+        normalize_input_schema, resolve_listing,
     },
     transport::{read_json_frame, write_json_line},
 };
@@ -270,7 +270,13 @@ impl McpClient {
 
     /// List tools exposed by this server (following optional `nextCursor` pagination).
     pub async fn list_tools(&mut self) -> Result<McpToolList> {
+        Ok(self.list_tools_with_ui().await?.0)
+    }
+
+    /// List tools and any `_meta.ui.resourceUri` / `_meta["ui/resourceUri"]` links.
+    pub async fn list_tools_with_ui(&mut self) -> Result<(McpToolList, BTreeMap<String, String>)> {
         let mut specs: Vec<McpToolSpec> = Vec::new();
+        let mut ui_links: BTreeMap<String, String> = BTreeMap::new();
         let mut warnings: Vec<String> = Vec::new();
         let mut cursor: Option<String> = None;
 
@@ -323,7 +329,12 @@ impl McpClient {
                     input_schema: normalize_input_schema(&schema),
                 };
                 match check_tool_spec(&spec) {
-                    Ok(()) => specs.push(spec),
+                    Ok(()) => {
+                        if let Some(uri) = extract_tool_ui_uri(entry) {
+                            ui_links.insert(spec.name.clone(), uri);
+                        }
+                        specs.push(spec);
+                    }
                     Err(reason) => warnings.push(format!(
                         "dropped tool {:?}: {reason}",
                         clip_marked(name, 64, ELLIPSIS)
@@ -347,10 +358,13 @@ impl McpClient {
             warnings.truncate(MAX_TOOL_WARNINGS);
             warnings.push(format!("... and {more} more dropped tools"));
         }
-        Ok(McpToolList {
-            tools: specs,
-            warnings,
-        })
+        Ok((
+            McpToolList {
+                tools: specs,
+                warnings,
+            },
+            ui_links,
+        ))
     }
 
     /// List resources exposed by this server via `resources/list` (with pagination).

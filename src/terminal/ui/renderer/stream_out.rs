@@ -29,6 +29,7 @@ impl Renderer {
         if text.is_empty() {
             return;
         }
+        self.clear_monitor_dock();
         // The gap belongs with the tool row it follows, which is on stderr: a
         // piped answer on stdout does not get a leading blank line.
         if std::mem::take(&mut self.after_tool) {

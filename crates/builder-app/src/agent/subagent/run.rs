@@ -186,8 +186,28 @@ impl<P: Provider> Agent<P> {
             let mut progress = Progress::new();
             let reporting = Cell::new(false);
             let model_name = profile.model.clone();
+            let mut last_activity: Option<crate::agent::SubagentActivity> = None;
             let mut forward = |event: AgentEvent| {
+                let prev_tokens = progress.total_tokens;
                 if let Some(activity) = progress.observe(event, Instant::now()) {
+                    last_activity = Some(activity.clone());
+                    (emit.borrow_mut())(AgentEvent::SubagentProgress {
+                        call_id: call.id.clone(),
+                        session_id: Some(session.clone()),
+                        description: progress_label.clone(),
+                        model: model_name.clone(),
+                        actions: progress.actions,
+                        round: progress.rounds,
+                        reporting: reporting.get(),
+                        context_used: progress.context_used,
+                        context_window: Some(context_window),
+                        total_tokens: progress.total_tokens,
+                        elapsed_ms: started_at.elapsed().as_millis() as u64,
+                        activity,
+                    });
+                } else if progress.total_tokens != prev_tokens
+                    && let Some(activity) = last_activity.clone()
+                {
                     (emit.borrow_mut())(AgentEvent::SubagentProgress {
                         call_id: call.id.clone(),
                         session_id: Some(session.clone()),

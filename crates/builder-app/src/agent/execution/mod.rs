@@ -106,6 +106,8 @@ pub struct Approval<'a> {
     pub ask_reason: Option<&'a str>,
     /// What the user said while refusing, for the model.
     feedback: std::cell::OnceCell<String>,
+    /// Optional partial action (e.g. hunk-level diff subset) approved by the UI.
+    approved_action: std::cell::OnceCell<Action>,
 }
 
 impl<'a> Approval<'a> {
@@ -114,12 +116,24 @@ impl<'a> Approval<'a> {
             action,
             ask_reason,
             feedback: std::cell::OnceCell::new(),
+            approved_action: std::cell::OnceCell::new(),
         }
     }
 
     /// Pass on why the user is about to refuse, in their words.
     pub fn explain_refusal(&self, feedback: String) {
         let _ = self.feedback.set(feedback);
+    }
+
+    /// Override the approved [`Action`] with a user-selected subset (for
+    /// example, partial diff hunks) before execution.
+    pub fn override_action(&self, partial: Action) {
+        let _ = self.approved_action.set(partial);
+    }
+
+    /// Consume the partial [`Action`] override if one was recorded.
+    pub(super) fn take_approved_action(&self) -> Option<Action> {
+        self.approved_action.get().cloned()
     }
 }
 

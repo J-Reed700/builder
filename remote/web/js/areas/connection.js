@@ -1,20 +1,23 @@
 // Connecting to the host (or its gateway), live SSE streaming with polling fallback, and disconnecting.
 import { api, gatewayStatus, rememberToken, savedToken } from '../core/api.js';
-import { controls, drafts, posting, queued } from '../core/composer.js';
+import { controls, drafts, posting, queued, renderDiffComments } from '../core/composer.js';
 import { $, clearNotices, copyText, el, error } from '../core/dom.js';
 import { setDrawer } from '../core/drawer.js';
 import { setInspector } from '../core/inspector.js';
 import { active, app, state } from '../core/state.js';
 import { resetChanges } from './changes.js';
 import { renderAttachments, resetFiles } from './files.js';
+import { loadMcpApps, resetMcpApps } from './mcp_apps.js';
 import { resetMemories } from './memories.js';
 import { resetModels, syncComposerModels } from './models.js';
 import { metadata, openSession, renderSessions, resetSessions, sessions } from './sessions.js';
 import { clearCommands, loadCommands } from './shell.js';
 import { isSubagentActive, renderSubagents, resetSubagents } from './subagents.js';
+import { loadTimeline, resetTimeline } from './timeline.js';
 import { history } from './transcript.js';
+import { loadWorktrees, renderWorktrees, resetWorktrees } from './worktrees.js';
 
-let polling = false, gatewayPoll = false, gatewayTimer = null, runsKey = '', afterRefresh;
+let polling = false, gatewayPoll = false, gatewayTimer = null, runsKey = '', subagentVer = null, afterRefresh;
 let sseAbort = null, sseActive = false, sseRetryTimer = null, sseWatchdog = null;
 // The host sends a comment every 15 s; a stream silent for longer than this is
 // a dead connection that no error will ever report.
@@ -100,6 +103,7 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden && ap
 async function applyStatus(result) {
   if (!app.token) return;
   app.states = result.states; app.subagents = result.subagents || []; app.subagentApprovals = result.subagent_approvals || [];
+  app.mcpAppApprovals = result.mcp_app_approvals || [];
   $('workspace').textContent = result.workspace; $('workspace').title = result.workspace;
   applyApprovalCeiling(result);
   // After `controls`, which sets the select for the open chat.
@@ -107,19 +111,29 @@ async function applyStatus(result) {
   const current = state().approval_mode || $('approval-mode').value;
   $('permission').textContent = { ask: 'Changes need approval', 'read-only': 'Read only', trust: 'Auto · all tools approved' }[current];
   $('permission').setAttribute('data-mode', current);
-  renderSessions(); renderSubagents();
+  renderSessions(); renderSubagents(); renderWorktrees();
   const allKey = app.states.map(s => s.run_id + ':' + s.phase).join('|');
   const activeSubagents = app.subagents.some(sa => isSubagentActive(sa.status));
   const quiet = allKey === runsKey && !activeSubagents && !app.states.some(s => active(s) || s.phase === 'maintaining');
   idleSteps = quiet ? idleSteps + 1 : 0;
-  if (allKey !== runsKey) { runsKey = allKey; await sessions(); }
+  if (allKey !== runsKey || result.subagent_version !== subagentVer) {
+    const runsMoved = allKey !== runsKey;
+    runsKey = allKey;
+    subagentVer = result.subagent_version;
+    if (runsMoved) await sessions();
+    loadWorktrees();
+  }
   const s = state(), key = [s.run_id, s.phase, s.notices?.length, s.transcript_version, app.selected].join('|');
   // The chat's stored state changes with a run or a transcript, not with each notice.
   const stored = [s.run_id, s.phase, s.transcript_version, app.selected].join('|');
   if (app.selected && key !== app.historyKey) {
     const version = app.epoch;
     await Promise.all([history(), ...(stored !== app.metaKey ? [metadata()] : [])]);
-    if (version === app.epoch) { app.historyKey = key; app.metaKey = stored; }
+    if (version === app.epoch) {
+      app.historyKey = key;
+      app.metaKey = stored;
+      loadTimeline();
+    }
   }
   afterRefresh();
 }
@@ -230,10 +244,10 @@ $('connect').onsubmit = event => { event.preventDefault(); const value = $('toke
 $('profile').onchange = () => { app.newModel = ''; syncComposerModels(); };
 $('disconnect').onclick = () => {
   clearTimeout(pollTimer); pollTimer = null; stopEvents();
-  app.token = app.gatewayMode ? 'gateway' : ''; rememberToken(''); app.newFolder = ''; app.newModel = ''; app.planMode = false; app.planFor = ''; app.attachments = []; clearCommands(); renderAttachments(); setDrawer(false); setInspector(false);
-  resetFiles(); resetChanges(); resetMemories(); resetModels(); resetSubagents(); $('model').replaceChildren();
+  app.token = app.gatewayMode ? 'gateway' : ''; rememberToken(''); app.newFolder = ''; app.newModel = ''; app.planMode = false; app.planFor = ''; app.attachments = []; app.diffComments = []; clearCommands(); renderAttachments(); renderDiffComments(); setDrawer(false); setInspector(false);
+  resetFiles(); resetChanges(); resetMemories(); resetModels(); resetSubagents(); resetWorktrees(); resetTimeline(); resetMcpApps(); $('model').replaceChildren();
   for (const id of DIALOGS) $(id).close();
-  app.connection++; app.epoch++; resetSessions(); app.selected = null; app.items = []; app.states = []; app.subagents = []; app.subagentApprovals = []; app.info = null; app.sessionItems = []; drafts.clear(); queued.clear(); posting.clear();
+  app.connection++; app.epoch++; resetSessions(); app.selected = null; app.items = []; app.states = []; app.subagents = []; app.subagentApprovals = []; app.mcpAppApprovals = []; app.info = null; app.sessionItems = []; drafts.clear(); queued.clear(); posting.clear(); subagentVer = null; runsKey = '';
   $('app').hidden = true; if (app.gatewayMode) showGatewaySetup(); else $('login').hidden = false;
   $('messages').replaceChildren(); $('sessions').replaceChildren(); $('prompt').value = ''; $('error').hidden = true; clearNotices();
 };

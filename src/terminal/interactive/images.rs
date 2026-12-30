@@ -14,13 +14,40 @@
 //! own file tools stay workspace-bound. Relative paths resolve against the
 //! session's workspace, not the process's directory.
 use anyhow::{Result, ensure};
+use builder::terminal::ui::{
+    image_render::{ImageCapabilities, ImagePreview},
+    safe,
+};
 use builder_core::domain::image::{
     ImageRef, check_size, check_total, has_image_extension, read_image,
 };
 use std::{
     fs::File,
+    io::{self, IsTerminal},
     path::{Path, PathBuf},
 };
+
+/// Render an attached [`ImageRef`] using Kitty APC `_G`, Unicode half-blocks,
+/// or plain badge fallback depending on terminal capabilities and `plain`.
+pub(crate) fn render_attachment_preview(image: &ImageRef, plain: bool) -> String {
+    let caps = ImageCapabilities::detect(io::stderr().is_terminal(), plain);
+    render_attachment_preview_with_caps(image, caps)
+}
+
+pub(crate) fn render_attachment_preview_with_caps(
+    image: &ImageRef,
+    caps: ImageCapabilities,
+) -> String {
+    if let Some(bytes) = image.data.as_deref()
+        && let Ok(preview) = ImagePreview::from_bytes(&image.name, bytes, caps)
+    {
+        return preview.render_inline_preview(32, 6);
+    }
+    match (image.width, image.height) {
+        (Some(w), Some(h)) => format!("  [Image: {} {w}x{h}]", safe(&image.name)),
+        _ => format!("  [Image: {}]", safe(&image.name)),
+    }
+}
 
 /// What the model is told follows a path that was attached.
 const ATTACHED: &str = " [image attached]";
@@ -662,5 +689,21 @@ mod tests {
         assert_eq!(sent.images.len(), 1);
         assert_eq!(sent.images[0].name, "my logo.png");
         assert!(sent.text.contains("[image attached]"), "{}", sent.text);
+    }
+
+    #[test]
+    fn attachment_preview_renders_kitty_halfblocks_and_plain_badge() {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        let rgb = image::RgbImage::from_fn(2, 2, |_, _| image::Rgb([125, 207, 255]));
+        rgb.write_to(&mut cursor, image::ImageFormat::Png).unwrap();
+        let real_png = cursor.into_inner();
+
+        let img = ImageRef::attach("shot.png", &real_png).unwrap();
+        let kitty = render_attachment_preview_with_caps(&img, ImageCapabilities::kitty());
+        assert!(kitty.contains("\x1b_Ga=T,f=100,"), "{kitty:?}");
+        let half = render_attachment_preview_with_caps(&img, ImageCapabilities::halfblocks());
+        assert!(half.contains('▀'), "{half:?}");
+        let plain = render_attachment_preview_with_caps(&img, ImageCapabilities::plain_badge());
+        assert_eq!(plain, "  [Image: shot.png 2x2]");
     }
 }

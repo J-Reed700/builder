@@ -1,14 +1,22 @@
 //! Terminal adapter facade. Streaming, panels, diffs, and input prompts stay separate.
 mod ansi;
 pub mod diff;
+pub mod effects;
 mod help;
+pub mod image_render;
 pub mod markdown;
 pub mod memory;
+pub mod osc_progress;
 pub mod panel;
 mod renderer;
 pub mod stream;
+pub mod subagent_dock;
 pub mod theme;
+pub mod timeline;
 pub mod todo;
+pub mod viewport;
+
+pub use ansi::{file_hyperlink, file_hyperlink_with_label, hyperlink, is_safe_osc8_url};
 
 use builder_app::agent::ApprovalMode;
 pub use builder_app::short_id;
