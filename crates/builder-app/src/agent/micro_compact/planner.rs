@@ -141,7 +141,7 @@ pub(super) fn plan_evictions(
     let (round_of, total_rounds) = assign_assistant_rounds(messages);
     let current_turn_start = messages
         .iter()
-        .rposition(|m| m.role == Role::User)
+        .rposition(Message::is_from_user)
         .unwrap_or(0);
     // Compaction places hash-verified restored working reads right before the
     // latest user message (`CheckpointParts::assemble`). Protect them verbatim

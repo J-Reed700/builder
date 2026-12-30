@@ -96,7 +96,7 @@ impl<P: Provider> Agent<P> {
     ) -> Result<bool> {
         let original = store.messages(&self.session)?;
         ensure_no_pending_tool_batch(&original)?;
-        let Some(latest_user) = original.iter().rposition(|m| m.role == Role::User) else {
+        let Some(latest_user) = original.iter().rposition(Message::is_from_user) else {
             return Ok(false);
         };
         // The history as the model has been reading it, with superseded reads

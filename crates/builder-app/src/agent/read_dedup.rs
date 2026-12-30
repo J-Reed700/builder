@@ -254,7 +254,7 @@ impl TurnReadIndex {
     ) -> Self {
         let current_turn_start = messages
             .iter()
-            .rposition(|m| m.role == Role::User)
+            .rposition(Message::is_from_user)
             .unwrap_or(0);
         let mut index = Self::default();
 

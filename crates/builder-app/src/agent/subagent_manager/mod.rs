@@ -7,8 +7,8 @@
 //! [`delivery`], delegates worker spawning to [`spawn`], delegates terminal
 //! finalization to [`lifecycle`], delegates worker execution to [`worker`],
 //! promotes foreground subagents to background on Ctrl+B, recovers crashed
-//! worker threads via RAII guards, and delivers completion reports for
-//! automatic parent follow-up turns.
+//! worker threads via RAII guards, and delivers completion reports to the
+//! parent's running turn or, when it is idle, for an automatic follow-up turn.
 mod approvals;
 mod delivery;
 mod endpoint;

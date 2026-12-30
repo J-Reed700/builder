@@ -1,5 +1,5 @@
 //! Research projections over committed tool exchanges.
-use super::{SQLITE_IN_BATCH_SIZE, Store, sql_placeholders};
+use super::{SQLITE_IN_BATCH_SIZE, Store, from_user, sql_placeholders};
 use anyhow::{Result, ensure};
 use builder_core::domain::{
     protocol::{Message, ToolCall},
@@ -245,12 +245,15 @@ impl ResearchRepository for Store {
 
     fn research_user_query(&self, session: &str) -> Result<String> {
         Ok(self.conn.query_row(
-            "SELECT COALESCE((
-                SELECT substr(json_extract(body,'$.content'),1,1000)
-                FROM messages
-                WHERE session_id=?1 AND active=1 AND json_extract(body,'$.role')='user'
-                ORDER BY seq DESC LIMIT 1
-             ), '')",
+            &format!(
+                "SELECT COALESCE((
+                    SELECT substr(json_extract(body,'$.content'),1,1000)
+                    FROM messages
+                    WHERE session_id=?1 AND active=1 AND {}
+                    ORDER BY seq DESC LIMIT 1
+                 ), '')",
+                from_user()
+            ),
             [session],
             |r| r.get(0),
         )?)
@@ -284,15 +287,14 @@ impl ResearchRepository for Store {
         let mut latest_plan: Option<(i64, String)> = None;
         let mut finish_seqs: Vec<i64> = Vec::new();
         {
-            let mut stmt = self.conn.prepare(
-                "SELECT seq,
-                        CASE json_extract(body,'$.role') WHEN 'user' THEN 1 ELSE 0 END,
-                        json_extract(body,'$.tool_call_id')
+            let from_user = from_user();
+            let mut stmt = self.conn.prepare(&format!(
+                "SELECT seq, {from_user}, json_extract(body,'$.tool_call_id')
                  FROM messages
                  WHERE session_id=?1 AND active=1
-                   AND json_extract(body,'$.role') IN ('user', 'tool')
+                   AND ({from_user} OR json_extract(body,'$.role')='tool')
                  ORDER BY seq ASC",
-            )?;
+            ))?;
             let mut rows = stmt.query([session])?;
             while let Some(row) = rows.next()? {
                 let seq: i64 = row.get(0)?;

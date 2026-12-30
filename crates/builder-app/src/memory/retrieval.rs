@@ -261,7 +261,7 @@ impl MemoryRuntime {
         let latest_user_in_events = events
             .iter()
             .rev()
-            .find(|(_, m)| m.role == Role::User)
+            .find(|(_, m)| m.is_from_user())
             .map(|(seq, m)| (*seq, m));
         let latest_user_fallback = if latest_user_in_events.is_none() {
             store.memory_latest_user(session)?

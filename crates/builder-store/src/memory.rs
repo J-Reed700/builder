@@ -1,5 +1,5 @@
 //! Versioned memory persistence and durable evidence queries.
-use super::{Store, now};
+use super::{Store, from_user, now};
 use anyhow::{Result, ensure};
 use builder_core::domain::{
     memory::{Memory, MemoryKind, MemoryRepository, RevisionConflict, TaskState, validate_vector},
@@ -125,12 +125,12 @@ impl MemoryRepository for Store {
         after: i64,
         limit: usize,
     ) -> Result<Vec<(i64, Message)>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare(&format!(
             "SELECT seq,body FROM messages
-             WHERE session_id=?1 AND active=1 AND seq>?2
-               AND json_extract(body,'$.role')='user'
+             WHERE session_id=?1 AND active=1 AND seq>?2 AND {}
              ORDER BY seq DESC LIMIT ?3",
-        )?;
+            from_user()
+        ))?;
         let mut rows = stmt.query(params![session, after, limit.min(MEMORY_QUERY_ROWS)])?;
         let mut messages = Vec::new();
         while let Some(row) = rows.next()? {
@@ -146,9 +146,12 @@ impl MemoryRepository for Store {
         let row: Option<(i64, String)> = self
             .conn
             .query_row(
-                "SELECT seq,body FROM messages
-                 WHERE session_id=?1 AND active=1 AND json_extract(body,'$.role')='user'
-                 ORDER BY seq DESC LIMIT 1",
+                &format!(
+                    "SELECT seq,body FROM messages
+                     WHERE session_id=?1 AND active=1 AND {}
+                     ORDER BY seq DESC LIMIT 1",
+                    from_user()
+                ),
                 [session],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )

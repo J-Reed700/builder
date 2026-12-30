@@ -194,7 +194,7 @@ pub(super) fn collect_tail_users(
     tail_users.extend(
         original[boundary..]
             .iter()
-            .filter(|m| m.role == Role::User)
+            .filter(|m| m.is_from_user())
             .cloned(),
     );
     tail_users

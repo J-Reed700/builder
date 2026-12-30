@@ -2,7 +2,7 @@
 
 use super::types::{LiveEntry, SubagentCompletion, SubagentSnapshot};
 use crate::agent::SubagentActivity;
-use builder_core::domain::subagent::SubagentStatus;
+use builder_core::domain::{markers::RUNTIME_PREFIX, subagent::SubagentStatus};
 
 /// Maximum summary excerpt stored on a finished subagent record.
 const SUMMARY_EXCERPT_BYTES: usize = 240;
@@ -48,11 +48,19 @@ pub fn format_activity(activity: &SubagentActivity) -> String {
     }
 }
 
-/// Format one or more completed background subagent reports into the automatic
-/// follow-up message delivered to the parent agent.
 /// What [`format_completion_prompt`] puts between two reports.
 pub(super) const COMPLETION_SEPARATOR: &str = "\n\n---\n\n";
 
+/// The note that hands reports to a parent in the middle of its turn.
+pub(super) fn format_turn_note(completions: &[SubagentCompletion]) -> String {
+    format!(
+        "{RUNTIME_PREFIX}, not a new request] Background subagents you started have finished. Carry on with the current task, using what they report.\n\n{}",
+        format_completion_prompt(completions)
+    )
+}
+
+/// Format one or more completed background subagent reports into the automatic
+/// follow-up message delivered to the parent agent.
 pub fn format_completion_prompt(completions: &[SubagentCompletion]) -> String {
     let mut out = String::new();
     for (idx, item) in completions.iter().enumerate() {

@@ -290,10 +290,17 @@ describe('syntax highlighting, unified diffs, paired tool steps, and incremental
 
     // When a paired tool result arrives later for seq 2, seq 2 updates in place while preserving its open <details>!
     app.messages.get('one').push(entry(9, 'tool', 'late result', true, { tool_call_id: 'c8' }));
+    app.messages.get('one').push(entry(10, 'user', '[Builder runtime, not a new request] A subagent found it.'));
     app.state.states = [{ session: 'one', run_id: 'r', phase: 'complete', notices: [], transcript_version: 4 }];
     await app.poll();
     expect(msgs.querySelector('article[data-seq="2"] details').open).toBe(true);
     expect(msgs.querySelector('article[data-seq="2"]').textContent).toContain('late result');
+
+    // A runtime note is folded, and is no turn to rewind to.
+    const note = msgs.querySelector('article[data-seq="10"]');
+    expect(note.querySelector('.message-label').textContent).toContain('NOTE');
+    expect(note.querySelector('details').textContent).toContain('A subagent found it.');
+    expect(note.textContent).not.toContain('Rewind here');
 
     // Per-message hover Copy & Rewind actions.
     const firstCopy = firstArticle.querySelector('.msg-action');

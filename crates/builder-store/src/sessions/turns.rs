@@ -1,7 +1,7 @@
 //! Turn interruption, cancellation, rewinding, clearing, and composer drafts.
 use super::journal::messages_on;
 use crate::{
-    INTERRUPTED_SIDE_EFFECT_FREE, SQLITE_IN_BATCH_SIZE, Store, insert_message, now,
+    INTERRUPTED_SIDE_EFFECT_FREE, SQLITE_IN_BATCH_SIZE, Store, from_user, insert_message, now,
     sql_placeholders, touch,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -253,7 +253,7 @@ impl TurnRepository for Store {
         let mut active_user_turns = 0usize;
         let mut cutoff: Option<(i64, &Message)> = None;
         for (seq, message) in active_messages.iter().rev() {
-            if message.role == Role::User {
+            if message.is_from_user() {
                 active_user_turns += 1;
                 if active_user_turns == turns {
                     cutoff = Some((*seq, message));
@@ -382,12 +382,12 @@ impl TurnRepository for Store {
     }
 
     fn active_user_turn_seqs(&self, session_id: &str) -> Result<Vec<i64>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare(&format!(
             "SELECT seq FROM messages
-             WHERE session_id=?1 AND active=1
-               AND json_extract(body, '$.role')='user'
+             WHERE session_id=?1 AND active=1 AND {}
              ORDER BY seq ASC",
-        )?;
+            from_user()
+        ))?;
         let rows = stmt.query_map([session_id], |r| r.get::<_, i64>(0))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }

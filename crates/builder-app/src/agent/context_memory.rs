@@ -64,7 +64,7 @@ fn validate_quote(quote: &Quote, sources: &[(i64, Message)]) -> Result<()> {
     ensure!(!quote.quote.trim().is_empty(), "Empty memory quotation");
     ensure!(
         sources.iter().any(|(seq, message)| *seq == quote.seq
-            && message.role == Role::User
+            && message.is_from_user()
             && message
                 .content
                 .as_deref()

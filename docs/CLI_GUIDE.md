@@ -361,7 +361,8 @@ and image support.
 A subagent only reads by default. With worktree isolation it edits in a separate
 git worktree, and you approve its changes like any other edit. Several can run at
 once: one fewer than the slots a llama.cpp server reports, so the chat keeps one,
-or 3 if the server has no slot limit. The rest wait their turn. `/tasks` shows
+or 3 if the server has no slot limit. The rest wait their turn. A report reaches
+the chat when its subagent finishes, even in the middle of a turn. `/tasks` shows
 them.
 
 ## Permissions

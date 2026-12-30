@@ -1098,6 +1098,77 @@ async fn manual_compact_clears_pinned_mask_watermark() {
     );
 }
 
+/// A subagent's report arrives in the user's role in the middle of a turn. The
+/// request it is part of stays verbatim; the report is summarized like the rest.
+#[tokio::test]
+async fn a_checkpoint_keeps_the_request_and_not_a_runtime_note_after_it() {
+    use crate::agent::{Agent, ApprovalMode};
+    use builder_config::Profile;
+    use builder_core::domain::{
+        markers::RUNTIME_PREFIX,
+        protocol::{Message, Role},
+    };
+    use builder_provider::{Event, Provider};
+    use builder_store::Store;
+
+    struct Summarizer;
+    impl Provider for Summarizer {
+        async fn complete(
+            &self,
+            _: &[Message],
+            _: &[serde_json::Value],
+            _: &mut dyn FnMut(Event),
+        ) -> anyhow::Result<Message> {
+            Ok(Message::text(Role::Assistant, "Compacted handoff summary."))
+        }
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let session = store
+        .create("note", "local", home.path(), "system prompt")
+        .unwrap();
+    let request = Message::text(Role::User, "fix the lock");
+    store.append(&session, &request).unwrap();
+    for i in 1..=6 {
+        let id = format!("c{i}");
+        let call = tool_call_msg(&id, "shell", serde_json::json!({"command": "echo hi"}));
+        store.append(&session, &call).unwrap();
+        store.claim_tool(&session, &id).unwrap();
+        let output = "log-line\n".repeat(400);
+        store
+            .complete_tool_with_outcome(&session, &id, &output, ToolOutcome::Succeeded)
+            .unwrap();
+        if i == 2 {
+            let note = format!("{RUNTIME_PREFIX}, not a new request] a report");
+            store
+                .append(&session, &Message::text(Role::User, note))
+                .unwrap();
+        }
+    }
+    let agent = Agent::new(
+        Summarizer,
+        Profile {
+            context_tokens: Some(32_768),
+            max_output_tokens: 2_048,
+            ..Profile::default()
+        },
+        builder_tools::Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::ReadOnly,
+        None,
+    );
+
+    assert!(agent.compact(&mut store, &mut |_| {}).await.unwrap());
+    let kept: Vec<Message> = store
+        .messages(&session)
+        .unwrap()
+        .into_iter()
+        .filter(|message| message.role == Role::User)
+        .collect();
+    assert_eq!(kept, [request]);
+}
+
 /// A reviewer that only thought and called tools lost its findings at every
 /// checkpoint and worked them out again.
 #[test]
