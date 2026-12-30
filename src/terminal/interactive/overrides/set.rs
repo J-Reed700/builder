@@ -42,7 +42,7 @@ async fn handle_set_save(
     let snapshot = state.overrides().clone();
     let warning = state.save_to_config(agent, store, snapshot).await?;
     commands::config::report_unflushed(warning);
-    println!(
+    tui_println!(
         "Saved the session overrides for '{}' to config.toml and cleared them.",
         ui::safe(&state.profile_name)
     );
@@ -58,7 +58,7 @@ async fn handle_set_reset(
     let mut candidate = state.overrides().clone();
     let summary = if args.len() == 1 {
         if candidate.is_empty() {
-            println!("No active runtime overrides to reset.");
+            tui_println!("No active runtime overrides to reset.");
             return Ok(());
         }
         candidate.clear();
@@ -71,7 +71,7 @@ async fn handle_set_reset(
             }
         }
         if reset_keys.is_empty() {
-            println!("No matching runtime overrides were active.");
+            tui_println!("No matching runtime overrides were active.");
             return Ok(());
         }
         reset_keys.join(", ")
@@ -79,7 +79,7 @@ async fn handle_set_reset(
     state
         .apply_override_candidate(candidate, agent, store)
         .await?;
-    println!("Reset {summary} to config.toml defaults.");
+    tui_println!("Reset {summary} to config.toml defaults.");
     Ok(())
 }
 
@@ -98,7 +98,7 @@ async fn handle_set_unset(
     state
         .apply_override_candidate(candidate, agent, store)
         .await?;
-    println!(
+    tui_println!(
         "Unset {} (server defaults now apply for this session).",
         ui::safe(&affected.join(", "))
     );
@@ -116,7 +116,7 @@ async fn handle_set_assignments(
     state
         .apply_override_candidate(candidate, agent, store)
         .await?;
-    println!(
+    tui_println!(
         "\n  Updated runtime settings for '{}' ({} active override{}):",
         ui::safe(&state.profile_name),
         state.overrides().len(),
@@ -127,10 +127,10 @@ async fn handle_set_assignments(
         }
     );
     for (key, action) in state.overrides().iter() {
-        println!("    {}", ui::safe(&describe_override(&key, &action)));
+        tui_println!("    {}", ui::safe(&describe_override(&key, &action)));
     }
     let window = agent.effective_context().await;
-    println!(
+    tui_println!(
         "  Context: {} · max output: {}\n",
         ui::panel::count(window),
         ui::panel::count(agent.fitted_output(window))
@@ -210,7 +210,7 @@ async fn print_effective_settings(
     let key_names: Vec<&str> = supported_keys().iter().map(|(k, _)| *k).collect();
     rows.push(ui::panel::note(format!("Keys: {}", key_names.join(", "))));
 
-    println!(
+    tui_println!(
         "\n{}",
         ui::panel::render(
             "Runtime Settings",

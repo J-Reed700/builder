@@ -25,7 +25,7 @@ pub(crate) async fn await_gate_swap_with_label<T>(
     cancel_label: &str,
     swap: impl Future<Output = T>,
 ) -> Result<Option<T>> {
-    eprintln!(
+    tui_eprintln!(
         "  Switching llama-gate to {} (~1–2 min; Ctrl+C to {cancel_label})…",
         ui::safe(model)
     );
@@ -52,7 +52,7 @@ pub(crate) async fn prewarm_gate_if_needed(
     let started = Instant::now();
     match await_gate_swap(chosen, endpoint.switch_model(chosen)).await? {
         Some(Ok(true)) => {
-            println!(
+            tui_println!(
                 "  Switched llama-gate to '{}' in {:.1}s.",
                 ui::safe(chosen),
                 started.elapsed().as_secs_f64()
@@ -60,7 +60,7 @@ pub(crate) async fn prewarm_gate_if_needed(
             Ok(())
         }
         Some(Ok(false)) => {
-            println!("  Model '{}' is already loaded.", ui::safe(chosen));
+            tui_println!("  Model '{}' is already loaded.", ui::safe(chosen));
             Ok(())
         }
         Some(Err(err)) => {
@@ -70,7 +70,7 @@ pub(crate) async fn prewarm_gate_if_needed(
             ) {
                 Err(err)
             } else {
-                eprintln!(
+                tui_eprintln!(
                     "  {} llama-gate switch failed: {} (continuing with session selection)",
                     style("!").yellow(),
                     ui::safe(&format!("{err:#}"))
@@ -79,7 +79,7 @@ pub(crate) async fn prewarm_gate_if_needed(
             }
         }
         None => {
-            println!(
+            tui_println!(
                 "  Skipped pre-warm; {} will load on next request.",
                 ui::safe(chosen)
             );

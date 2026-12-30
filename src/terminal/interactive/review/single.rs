@@ -30,7 +30,7 @@ pub(super) async fn run_single_review(
         "/review needs tools, and this profile has them off"
     );
     maintenance::stop(idle_work).await;
-    eprintln!(
+    tui_eprintln!(
         "{}",
         style(format!(
             "Preparing a review of {}…",
@@ -71,7 +71,7 @@ pub(super) async fn run_single_review(
         } else {
             format!("/review {raw_arguments}")
         };
-        eprintln!(
+        tui_eprintln!(
             "{} The review stopped before its report{}. Run {} again to restart it.",
             style("!").yellow(),
             if had_checkout {

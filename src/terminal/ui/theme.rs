@@ -6,7 +6,209 @@
 //! dark fallback. Every painting helper respects `console::colors_enabled()`,
 //! so `NO_COLOR` and non-color pipes receive plain text with zero escapes.
 
-use std::sync::OnceLock;
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicU8, Ordering},
+};
+
+/// Named curated theme presets supported by Builder's terminal UI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ThemePreset {
+    Obsidian = 0,
+    TokyoNight = 1,
+    Catppuccin = 2,
+    Nord = 3,
+    Daylight = 4,
+}
+
+impl ThemePreset {
+    pub const ALL: [Self; 5] = [
+        Self::Obsidian,
+        Self::TokyoNight,
+        Self::Catppuccin,
+        Self::Nord,
+        Self::Daylight,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Obsidian => "obsidian",
+            Self::TokyoNight => "tokyonight",
+            Self::Catppuccin => "catppuccin",
+            Self::Nord => "nord",
+            Self::Daylight => "daylight",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Obsidian => "Obsidian",
+            Self::TokyoNight => "Tokyo Night",
+            Self::Catppuccin => "Catppuccin Mocha",
+            Self::Nord => "Nord Polar",
+            Self::Daylight => "Daylight",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "obsidian" | "dark" | "default" => Some(Self::Obsidian),
+            "tokyonight" | "tokyo-night" | "tokyo_night" | "tokyo" => Some(Self::TokyoNight),
+            "catppuccin" | "mocha" => Some(Self::Catppuccin),
+            "nord" => Some(Self::Nord),
+            "daylight" | "light" => Some(Self::Daylight),
+            _ => None,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::TokyoNight,
+            2 => Self::Catppuccin,
+            3 => Self::Nord,
+            4 => Self::Daylight,
+            _ => Self::Obsidian,
+        }
+    }
+
+    pub fn polarity(self) -> Polarity {
+        match self {
+            Self::Daylight => Polarity::Light,
+            _ => Polarity::Dark,
+        }
+    }
+
+    pub fn palette(self) -> Palette {
+        match self {
+            Self::Obsidian => DARK_PALETTE,
+            Self::TokyoNight => TOKYO_NIGHT_PALETTE,
+            Self::Catppuccin => CATPPUCCIN_PALETTE,
+            Self::Nord => NORD_PALETTE,
+            Self::Daylight => LIGHT_PALETTE,
+        }
+    }
+
+    pub fn surfaces(self) -> SurfaceTokens {
+        match self {
+            Self::Obsidian => OBSIDIAN_SURFACES,
+            Self::TokyoNight => TOKYO_NIGHT_SURFACES,
+            Self::Catppuccin => CATPPUCCIN_SURFACES,
+            Self::Nord => NORD_SURFACES,
+            Self::Daylight => DAYLIGHT_SURFACES,
+        }
+    }
+}
+
+/// 4-tier layered surface and chrome palette for the full-screen Ratatui TUI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SurfaceTokens {
+    pub canvas_bg: Color,
+    pub sidebar_bg: Color,
+    pub card_bg: Color,
+    pub elevated_bg: Color,
+    pub code_bg: Color,
+    pub user_bg: Color,
+    pub hairline: Color,
+    pub border_focus: Color,
+    pub accent_secondary: Color,
+    pub badge_bg: Color,
+    pub keycap_bg: Color,
+    pub keycap_fg: Color,
+    pub text_primary: Color,
+    pub text_secondary: Color,
+    pub text_muted: Color,
+}
+
+pub const OBSIDIAN_SURFACES: SurfaceTokens = SurfaceTokens {
+    canvas_bg: Color::new(11, 14, 20, 233),           // #0b0e14
+    sidebar_bg: Color::new(15, 20, 30, 234),          // #0f141e
+    card_bg: Color::new(21, 27, 40, 235),             // #151b28
+    elevated_bg: Color::new(29, 38, 56, 236),         // #1d2638
+    code_bg: Color::new(14, 18, 27, 234),             // #0e121b
+    user_bg: Color::new(19, 27, 42, 235),             // #131b2a
+    hairline: Color::new(40, 50, 72, 238),            // #283248
+    border_focus: Color::new(108, 140, 255, 75),      // #6c8cff
+    accent_secondary: Color::new(167, 139, 250, 183), // #a78bfa
+    badge_bg: Color::new(25, 34, 52, 236),            // #192234
+    keycap_bg: Color::new(31, 41, 61, 237),           // #1f293d
+    keycap_fg: Color::new(196, 212, 240, 189),        // #c4d4f0
+    text_primary: Color::new(236, 241, 252, 255),     // #ecf1fc
+    text_secondary: Color::new(182, 194, 218, 250),   // #b6c2da
+    text_muted: Color::new(118, 130, 156, 244),       // #76829c
+};
+
+pub const TOKYO_NIGHT_SURFACES: SurfaceTokens = SurfaceTokens {
+    canvas_bg: Color::new(22, 24, 34, 234),           // #161822
+    sidebar_bg: Color::new(28, 31, 46, 235),          // #1c1f2e
+    card_bg: Color::new(34, 38, 56, 236),             // #222638
+    elevated_bg: Color::new(44, 50, 74, 237),         // #2c324a
+    code_bg: Color::new(25, 28, 41, 235),             // #191c29
+    user_bg: Color::new(32, 38, 58, 236),             // #20263a
+    hairline: Color::new(56, 63, 92, 239),            // #383f5c
+    border_focus: Color::new(122, 162, 247, 111),     // #7aa2f7
+    accent_secondary: Color::new(187, 154, 247, 183), // #bb9af7
+    badge_bg: Color::new(39, 45, 68, 237),
+    keycap_bg: Color::new(48, 55, 82, 238),
+    keycap_fg: Color::new(192, 202, 245, 189),
+    text_primary: Color::new(212, 220, 248, 255),
+    text_secondary: Color::new(169, 177, 214, 250),
+    text_muted: Color::new(115, 122, 162, 244),
+};
+
+pub const CATPPUCCIN_SURFACES: SurfaceTokens = SurfaceTokens {
+    canvas_bg: Color::new(17, 17, 27, 233),   // #11111b
+    sidebar_bg: Color::new(24, 24, 37, 234),  // #181825
+    card_bg: Color::new(30, 30, 46, 235),     // #1e1e2e
+    elevated_bg: Color::new(49, 50, 68, 237), // #313244
+    code_bg: Color::new(21, 21, 33, 234),
+    user_bg: Color::new(34, 35, 54, 236),
+    hairline: Color::new(69, 71, 90, 239),            // #45475a
+    border_focus: Color::new(137, 180, 250, 111),     // #89b4fa
+    accent_secondary: Color::new(203, 166, 247, 183), // #cba6f7
+    badge_bg: Color::new(40, 41, 60, 236),
+    keycap_bg: Color::new(54, 56, 77, 237),
+    keycap_fg: Color::new(205, 214, 244, 189),
+    text_primary: Color::new(205, 214, 244, 255), // #cdd6f4
+    text_secondary: Color::new(186, 194, 222, 250), // #bac2de
+    text_muted: Color::new(127, 132, 156, 244),   // #7f849c
+};
+
+pub const NORD_SURFACES: SurfaceTokens = SurfaceTokens {
+    canvas_bg: Color::new(36, 41, 51, 235),   // #242933
+    sidebar_bg: Color::new(43, 48, 60, 236),  // #2b303c
+    card_bg: Color::new(46, 52, 64, 236),     // #2e3440
+    elevated_bg: Color::new(59, 66, 82, 238), // #3b4252
+    code_bg: Color::new(38, 43, 54, 235),
+    user_bg: Color::new(51, 58, 72, 237),
+    hairline: Color::new(67, 76, 94, 239),            // #434c5e
+    border_focus: Color::new(136, 192, 208, 116),     // #88c0d0
+    accent_secondary: Color::new(180, 142, 173, 139), // #b48ead
+    badge_bg: Color::new(56, 63, 78, 237),
+    keycap_bg: Color::new(67, 76, 94, 239),
+    keycap_fg: Color::new(229, 233, 240, 254),
+    text_primary: Color::new(236, 239, 244, 255), // #eceff4
+    text_secondary: Color::new(216, 222, 233, 252), // #d8dee9
+    text_muted: Color::new(136, 146, 166, 245),
+};
+
+pub const DAYLIGHT_SURFACES: SurfaceTokens = SurfaceTokens {
+    canvas_bg: Color::new(248, 250, 252, 255),      // #f8fafc
+    sidebar_bg: Color::new(241, 245, 249, 254),     // #f1f5f9
+    card_bg: Color::new(255, 255, 255, 231),        // #ffffff
+    elevated_bg: Color::new(226, 232, 240, 253),    // #e2e8f0
+    code_bg: Color::new(243, 246, 250, 254),        // #f3f6fa
+    user_bg: Color::new(237, 244, 255, 254),        // #edf4ff
+    hairline: Color::new(203, 213, 225, 251),       // #cbd5e1
+    border_focus: Color::new(37, 99, 235, 26),      // #2563eb
+    accent_secondary: Color::new(109, 40, 217, 91), // #6d28d9
+    badge_bg: Color::new(234, 240, 248, 254),
+    keycap_bg: Color::new(226, 232, 240, 253),
+    keycap_fg: Color::new(30, 41, 59, 236),
+    text_primary: Color::new(15, 23, 42, 234),   // #0f172a
+    text_secondary: Color::new(51, 65, 85, 238), // #334155
+    text_muted: Color::new(100, 116, 139, 244),  // #64748b
+};
 
 /// Background polarity of the host terminal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -177,9 +379,130 @@ pub const LIGHT_PALETTE: Palette = Palette {
     syn_tag: Color::new(182, 34, 62, 160),
 };
 
+/// Tokyo Night Storm semantic palette.
+pub const TOKYO_NIGHT_PALETTE: Palette = Palette {
+    accent: Color::new(122, 162, 247, 111), // #7aa2f7
+    title: Color::new(212, 220, 248, 255),
+    border: Color::new(86, 95, 137, 240), // #565f89
+    muted: Color::new(120, 128, 168, 245),
+    success: Color::new(158, 206, 106, 149), // #9ece6a
+    warning: Color::new(224, 175, 104, 179), // #e0af68
+    danger: Color::new(247, 118, 142, 204),  // #f7768e
+    code: Color::new(224, 175, 104, 179),
+    link: Color::new(125, 207, 255, 117),
+    heading_h1: Color::new(122, 162, 247, 111),
+    heading_h2: Color::new(187, 154, 247, 183),
+    heading_h3: Color::new(125, 207, 255, 117),
+    paste_fg: Color::new(224, 175, 104, 179),
+    paste_bg: Color::new(36, 40, 59, 236),
+    selected_fg: Color::new(212, 220, 248, 255),
+    selected_bg: Color::new(46, 52, 78, 237),
+
+    diff_add_fg: Color::new(158, 206, 106, 149),
+    diff_add_bg: Color::new(26, 44, 34, 22),
+    diff_add_emph_bg: Color::new(40, 74, 52, 28),
+    diff_del_fg: Color::new(247, 118, 142, 204),
+    diff_del_bg: Color::new(56, 28, 38, 52),
+    diff_del_emph_bg: Color::new(96, 42, 58, 88),
+    diff_hunk: Color::new(125, 207, 255, 117),
+    diff_gutter: Color::new(86, 95, 137, 242),
+
+    syn_keyword: Color::new(187, 154, 247, 183),
+    syn_type: Color::new(42, 195, 222, 80),
+    syn_string: Color::new(158, 206, 106, 149),
+    syn_number: Color::new(255, 158, 100, 215),
+    syn_comment: Color::new(86, 95, 137, 243),
+    syn_function: Color::new(122, 162, 247, 111),
+    syn_attribute: Color::new(224, 175, 104, 179),
+    syn_constant: Color::new(255, 158, 100, 215),
+    syn_key: Color::new(115, 218, 202, 116),
+    syn_tag: Color::new(247, 118, 142, 204),
+};
+
+/// Catppuccin Mocha semantic palette.
+pub const CATPPUCCIN_PALETTE: Palette = Palette {
+    accent: Color::new(137, 180, 250, 111),     // #89b4fa
+    title: Color::new(205, 214, 244, 255),      // #cdd6f4
+    border: Color::new(88, 91, 112, 240),       // #585b70
+    muted: Color::new(147, 153, 178, 245),      // #9399b2
+    success: Color::new(166, 227, 161, 151),    // #a6e3a1
+    warning: Color::new(249, 226, 175, 223),    // #f9e2af
+    danger: Color::new(243, 139, 168, 211),     // #f38ba8
+    code: Color::new(250, 179, 135, 216),       // #fab387
+    link: Color::new(137, 220, 235, 117),       // #89dceb
+    heading_h1: Color::new(203, 166, 247, 183), // #cba6f7
+    heading_h2: Color::new(137, 180, 250, 111),
+    heading_h3: Color::new(148, 226, 213, 116),
+    paste_fg: Color::new(249, 226, 175, 223),
+    paste_bg: Color::new(40, 41, 60, 236),
+    selected_fg: Color::new(205, 214, 244, 255),
+    selected_bg: Color::new(49, 50, 68, 237),
+
+    diff_add_fg: Color::new(166, 227, 161, 151),
+    diff_add_bg: Color::new(24, 43, 35, 22),
+    diff_add_emph_bg: Color::new(40, 74, 56, 28),
+    diff_del_fg: Color::new(243, 139, 168, 211),
+    diff_del_bg: Color::new(56, 28, 40, 52),
+    diff_del_emph_bg: Color::new(96, 44, 62, 88),
+    diff_hunk: Color::new(137, 220, 235, 117),
+    diff_gutter: Color::new(108, 112, 134, 242),
+
+    syn_keyword: Color::new(203, 166, 247, 183),
+    syn_type: Color::new(249, 226, 175, 223),
+    syn_string: Color::new(166, 227, 161, 151),
+    syn_number: Color::new(250, 179, 135, 216),
+    syn_comment: Color::new(108, 112, 134, 243),
+    syn_function: Color::new(137, 180, 250, 111),
+    syn_attribute: Color::new(249, 226, 175, 223),
+    syn_constant: Color::new(250, 179, 135, 216),
+    syn_key: Color::new(148, 226, 213, 116),
+    syn_tag: Color::new(243, 139, 168, 211),
+};
+
+/// Nord Polar semantic palette.
+pub const NORD_PALETTE: Palette = Palette {
+    accent: Color::new(136, 192, 208, 116), // #88c0d0
+    title: Color::new(236, 239, 244, 255),  // #eceff4
+    border: Color::new(76, 86, 106, 240),   // #4c566a
+    muted: Color::new(144, 154, 174, 245),
+    success: Color::new(163, 190, 140, 150), // #a3be8c
+    warning: Color::new(235, 203, 139, 222), // #ebcb8b
+    danger: Color::new(191, 97, 106, 167),   // #bf616a
+    code: Color::new(208, 135, 112, 173),    // #d08770
+    link: Color::new(129, 161, 193, 110),    // #81a1c1
+    heading_h1: Color::new(136, 192, 208, 116),
+    heading_h2: Color::new(129, 161, 193, 110),
+    heading_h3: Color::new(180, 142, 173, 139),
+    paste_fg: Color::new(235, 203, 139, 222),
+    paste_bg: Color::new(59, 66, 82, 237),
+    selected_fg: Color::new(236, 239, 244, 255),
+    selected_bg: Color::new(67, 76, 94, 238),
+
+    diff_add_fg: Color::new(163, 190, 140, 150),
+    diff_add_bg: Color::new(36, 52, 46, 22),
+    diff_add_emph_bg: Color::new(52, 78, 62, 28),
+    diff_del_fg: Color::new(191, 97, 106, 167),
+    diff_del_bg: Color::new(64, 38, 44, 52),
+    diff_del_emph_bg: Color::new(98, 52, 60, 88),
+    diff_hunk: Color::new(136, 192, 208, 116),
+    diff_gutter: Color::new(104, 116, 138, 242),
+
+    syn_keyword: Color::new(129, 161, 193, 110),
+    syn_type: Color::new(143, 188, 187, 109),
+    syn_string: Color::new(163, 190, 140, 150),
+    syn_number: Color::new(180, 142, 173, 139),
+    syn_comment: Color::new(97, 110, 136, 243),
+    syn_function: Color::new(136, 192, 208, 116),
+    syn_attribute: Color::new(235, 203, 139, 222),
+    syn_constant: Color::new(208, 135, 112, 173),
+    syn_key: Color::new(143, 188, 187, 109),
+    syn_tag: Color::new(191, 97, 106, 167),
+};
+
 /// Active adaptive terminal theme.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Theme {
+    pub preset: ThemePreset,
     pub polarity: Polarity,
     pub depth: ColorDepth,
     pub palette: Palette,
@@ -187,15 +510,29 @@ pub struct Theme {
 
 impl Theme {
     pub const fn new(polarity: Polarity, depth: ColorDepth) -> Self {
-        let palette = match polarity {
-            Polarity::Dark => DARK_PALETTE,
-            Polarity::Light => LIGHT_PALETTE,
+        let (preset, palette) = match polarity {
+            Polarity::Dark => (ThemePreset::Obsidian, DARK_PALETTE),
+            Polarity::Light => (ThemePreset::Daylight, LIGHT_PALETTE),
         };
         Self {
+            preset,
             polarity,
             depth,
             palette,
         }
+    }
+
+    pub fn from_preset(preset: ThemePreset, depth: ColorDepth) -> Self {
+        Self {
+            preset,
+            polarity: preset.polarity(),
+            depth,
+            palette: preset.palette(),
+        }
+    }
+
+    pub fn surfaces(self) -> SurfaceTokens {
+        self.preset.surfaces()
     }
 
     pub const fn dark_256() -> Self {
@@ -214,16 +551,16 @@ impl Theme {
         Self::new(Polarity::Light, ColorDepth::TrueColor)
     }
 
-    /// Detect theme polarity and color depth from the process environment.
+    /// Detect theme preset, polarity, and color depth from the process environment.
     pub fn detect() -> Self {
         Self::from_env(|key| std::env::var(key).ok())
     }
 
     /// Pure environment-based detection for deterministic testing.
     pub fn from_env(get: impl Fn(&str) -> Option<String>) -> Self {
-        let polarity = detect_polarity(&get);
+        let preset = detect_preset(&get);
         let depth = detect_depth(&get);
-        Self::new(polarity, depth)
+        Self::from_preset(preset, depth)
     }
 
     pub fn fg_code(&self, color: Color) -> String {
@@ -341,13 +678,11 @@ impl Theme {
     }
 }
 
-fn detect_polarity(get: &impl Fn(&str) -> Option<String>) -> Polarity {
-    if let Some(explicit) = get("BUILDER_THEME") {
-        match explicit.trim().to_ascii_lowercase().as_str() {
-            "light" => return Polarity::Light,
-            "dark" => return Polarity::Dark,
-            _ => {}
-        }
+fn detect_preset(get: &impl Fn(&str) -> Option<String>) -> ThemePreset {
+    if let Some(explicit) = get("BUILDER_THEME")
+        && let Some(preset) = ThemePreset::parse(&explicit)
+    {
+        return preset;
     }
     if let Some(fgbg) = get("COLORFGBG")
         && let Some(bg) = fgbg
@@ -358,12 +693,12 @@ fn detect_polarity(get: &impl Fn(&str) -> Option<String>) -> Polarity {
         // Standard rxvt/iTerm/xterm `COLORFGBG`: 0..=6 and 8 are dark;
         // 7 (light gray) and 9..=15 (bright/white) are light.
         return if bg == 7 || (9..=15).contains(&bg) {
-            Polarity::Light
+            ThemePreset::Daylight
         } else {
-            Polarity::Dark
+            ThemePreset::Obsidian
         };
     }
-    Polarity::Dark
+    ThemePreset::Obsidian
 }
 
 fn detect_depth(get: &impl Fn(&str) -> Option<String>) -> ColorDepth {
@@ -441,11 +776,29 @@ pub fn supports_hyperlinks_from_env(
     })
 }
 
-static CURRENT: OnceLock<Theme> = OnceLock::new();
+static DETECTED: OnceLock<Theme> = OnceLock::new();
+/// `u8::MAX` means "use environment-detected preset"; otherwise a `ThemePreset` discriminant.
+static OVERRIDE_PRESET: AtomicU8 = AtomicU8::new(u8::MAX);
 
-/// The detected adaptive theme for this process.
+/// The active adaptive theme for this process (honoring live `/theme` switches).
 pub fn current() -> Theme {
-    *CURRENT.get_or_init(Theme::detect)
+    let base = *DETECTED.get_or_init(Theme::detect);
+    let override_raw = OVERRIDE_PRESET.load(Ordering::Relaxed);
+    if override_raw == u8::MAX {
+        base
+    } else {
+        Theme::from_preset(ThemePreset::from_u8(override_raw), base.depth)
+    }
+}
+
+/// Switch the live process theme preset (e.g. via `/theme catppuccin`).
+pub fn set_preset(preset: ThemePreset) {
+    OVERRIDE_PRESET.store(preset as u8, Ordering::Relaxed);
+}
+
+/// Active preset name for display in `/theme` and the sidebar.
+pub fn current_preset() -> ThemePreset {
+    current().preset
 }
 
 fn colors_on() -> bool {

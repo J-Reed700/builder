@@ -219,7 +219,7 @@ pub(super) fn handle_tasks_command(
         TasksOutcome::Close => Ok(()),
         TasksOutcome::Stop(id) => {
             if subagents.stop(&agent.session, &id) {
-                println!("\n  Stopped subagent.");
+                tui_println!("\n  Stopped subagent.");
             }
             Ok(())
         }
@@ -322,7 +322,7 @@ pub(super) fn inspect_subagent_transcript(
         TranscriptOutcome::Close => Ok(()),
         TranscriptOutcome::Stop(id) => {
             if subagents.stop(&agent.session, &id) {
-                println!("\n  Stopped subagent.");
+                tui_println!("\n  Stopped subagent.");
             }
             Ok(())
         }
@@ -358,7 +358,7 @@ pub(super) fn inspect_subagent_transcript(
                         gate_active,
                     },
                 )?;
-                println!("\n  Sent follow-up message to subagent (running in background).");
+                tui_println!("\n  Sent follow-up message to subagent (running in background).");
             }
             Ok(())
         }

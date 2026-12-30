@@ -96,7 +96,9 @@ max_output_tokens = 4096
             # The composer alone draws while it is up: a progress bar of its
             # own would land on the draft, which the finished line leaves whole.
             assert b"Summarizing" not in terminal.output[started:], "a progress bar drew over the composer"
-            terminal.expect("draft while compacting", after)
+            # An unchanged row is not drawn again, so typing on shows the draft was kept.
+            terminal.send("!")
+            terminal.expect("draft while compacting!", after)
             cleared = len(terminal.output)
             terminal.send("\x15")
             terminal.expect("Ask Builder", cleared)

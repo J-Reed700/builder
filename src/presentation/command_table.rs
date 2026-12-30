@@ -545,6 +545,17 @@ pub const COMMANDS: &[Command] = &[
         false,
         &[opt("title", "Optional title for the forked session")],
     ),
+    row(
+        "/theme",
+        Configuration,
+        "Switch terminal color theme (obsidian, tokyonight, catppuccin, nord, daylight)",
+        "/theme [name]",
+        false,
+        &[opt(
+            "name",
+            "Theme preset: obsidian, tokyonight, catppuccin, nord, or daylight",
+        )],
+    ),
     row("/exit", Session, "Save and exit", "/exit", false, &[]),
 ];
 
