@@ -43,10 +43,7 @@ pub fn read() -> io::Result<Option<Event>> {
         }
         return Ok(None);
     }
-    let mut waiting = waiting();
-    for event in ahead.into_iter().rev() {
-        waiting.push_front(event);
-    }
+    unread(ahead.into_iter());
     Ok(Some(first))
 }
 
@@ -57,6 +54,37 @@ pub fn wait() -> io::Result<Event> {
             return Ok(event);
         }
     }
+}
+
+/// Put back events that were read but not used, for whoever reads next.
+pub fn unread(events: impl DoubleEndedIterator<Item = Event>) {
+    let mut waiting = waiting();
+    for event in events.rev() {
+        waiting.push_front(event);
+    }
+}
+
+/// How many lines the wheel has moved, if `first` is the wheel turning, with
+/// all the wheel movement that is already waiting behind it: a trackpad sends
+/// far more events than a dialog can paint.
+pub fn wheel(first: &Event) -> io::Result<Option<isize>> {
+    if !matches!(first, Event::Mouse(_)) {
+        return Ok(None);
+    }
+    let Some(mut lines) = scrolls(first) else {
+        return Ok(None);
+    };
+    while poll(Duration::ZERO)? {
+        match read()? {
+            Some(event @ Event::Mouse(_)) => lines += scrolls(&event).unwrap_or(0),
+            Some(other) => {
+                unread(std::iter::once(other));
+                break;
+            }
+            None => {}
+        }
+    }
+    Ok(Some(lines))
 }
 
 /// Throw away what was typed before a dialog came up, so it cannot answer it.

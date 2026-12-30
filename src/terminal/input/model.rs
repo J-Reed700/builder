@@ -10,7 +10,7 @@ use super::{
 use crate::presentation::format_model_badges;
 use crate::terminal::ui::safe;
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 /// Pure UI view of one selectable model entry.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -383,12 +383,9 @@ pub fn choose(
         };
         menu::draw(&view, &mut scroll)?;
 
-        let Event::Key(key) = event::read()? else {
+        let Some(key) = menu::read_key(filter_mode)? else {
             continue;
         };
-        if key.kind == KeyEventKind::Release {
-            continue;
-        }
         if filter_mode {
             match filter_action(key) {
                 FilterAction::Char(c) => {

@@ -18,12 +18,22 @@ your machine, so you can stop, resume and undo.
 
 ### Terminal
 
-Fills the terminal window, with the chat on the left and the session, context use,
-tasks and changed files in a sidebar. Scroll with the mouse wheel or PgUp and PgDn.
-Type while a turn runs to queue the next message, use `@` to attach a file, and
-choose which parts of an edit to accept.
+Fills the terminal window with the chat on the left, a toggleable sidebar (`Ctrl+B`)
+for session, context, tasks and modified files on the right, and a collapsible
+subagents tray (`Ctrl+T`) below the composer. Scroll with the mouse wheel or PgUp/PgDn,
+type while a turn runs to queue the next message, attach files with `@`, switch themes
+live with `/theme`, and open floating dialogs for `/model`, `/routing`, `/settings`,
+`/memory`, and `Ctrl+K`.
 
 `buildog --plain` prints to your normal scrollback instead.
+
+| Welcome | Inline diff |
+| --- | --- |
+| ![Welcome screen](docs/design/screenshots/terminal-welcome.png) | ![Inline diff card](docs/design/screenshots/terminal-diff.png) |
+
+| `/model` picker | Daylight theme |
+| --- | --- |
+| ![Model picker](docs/design/screenshots/terminal-model.png) | ![Daylight theme](docs/design/screenshots/terminal-daylight.png) |
 
 ### Browser
 

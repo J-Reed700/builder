@@ -45,6 +45,13 @@ pub fn toggle_session_collapsed() -> bool {
     })
 }
 
+/// Whether the last turn recorded any tool calls to display in the timeline.
+pub fn has_session_entries() -> bool {
+    session_timeline_slot()
+        .lock()
+        .is_ok_and(|tl| !tl.groups.is_empty())
+}
+
 /// Render the session tool timeline as a rounded Ratatui card with Obsidian
 /// surface tinting and right-aligned timing badges.
 pub fn session_timeline_card_lines(width: usize, theme: Theme, styled: bool) -> Vec<String> {

@@ -12,7 +12,7 @@ use super::menu::{self, Row, Screen, Value, View};
 use super::model::{Current, ModelOption, ModelPickerCatalog};
 use crate::presentation::format_model_badges;
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 /// One selected reviewer target `(profile, model)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -229,12 +229,9 @@ pub fn choose(
         };
         menu::draw(&view, &mut scroll)?;
 
-        let Event::Key(key) = event::read()? else {
+        let Some(key) = menu::read_key(false)? else {
             continue;
         };
-        if key.kind == KeyEventKind::Release {
-            continue;
-        }
         inline_notice = None;
         if let Some(outcome) = handle_key(
             key,

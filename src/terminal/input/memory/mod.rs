@@ -15,18 +15,23 @@ mod state;
 pub use chooser::{Choice, Setting, choose, choose_with_counts};
 
 use super::menu::{self, Screen};
-use crate::terminal::ui::safe;
+use crate::terminal::tui::markdown_lines::{ansi_to_ratatui_line, rcolor};
+use crate::terminal::tui::render::{
+    fill_rect_bg,
+    modals::{centered_rect, paint_modal_shadow},
+};
+use crate::terminal::ui::{safe, theme};
 use builder_app::memory::ops::Memories;
 use builder_config::MemorySettings;
-use crossterm::{
-    cursor,
-    event::{self, Event, KeyEventKind},
-    queue,
-    terminal::{self, Clear, ClearType},
-};
+use crossterm::terminal;
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::Style as RStyle;
+use ratatui::widgets::{Paragraph, Widget};
 use render::{render_manager, render_plain_view};
 use state::{ManagerState, ToastKind};
 use std::io::{self, Write};
+use unicode_width::UnicodeWidthStr;
 
 /// Run the manager until the user leaves it.
 pub fn manage(notes: &mut dyn Memories, settings: &MemorySettings, plain: bool) -> io::Result<()> {
@@ -37,27 +42,56 @@ pub fn manage(notes: &mut dyn Memories, settings: &MemorySettings, plain: bool) 
     let _screen = Screen::enter()?;
     loop {
         let (columns, rows) = terminal::size()?;
-        state.fit(rows);
-        let lines = render_manager(&state, columns, rows);
-        let mut out = io::stdout().lock();
-        queue!(
-            out,
-            terminal::BeginSynchronizedUpdate,
-            cursor::MoveTo(0, 0),
-            Clear(ClearType::All)
-        )?;
-        for (row, line) in lines.iter().take(rows.max(1) as usize).enumerate() {
-            queue!(out, cursor::MoveTo(0, row as u16))?;
-            write!(out, "  {line}")?;
+        let body = menu::dialog_area(columns, rows);
+        state.fit(body.height.saturating_sub(2).max(8));
+        let paint = |area: Rect, buf: &mut Buffer, active_theme: theme::Theme, styled: bool| {
+            let surfaces = active_theme.surfaces();
+            let modal_bg = rcolor(surfaces.card_bg, active_theme);
+            let primary_fg = rcolor(surfaces.text_primary, active_theme);
+            let base = if styled {
+                RStyle::default().fg(primary_fg).bg(modal_bg)
+            } else {
+                RStyle::default()
+            };
+            let lines = render_manager(&state, area.width, area.height.saturating_sub(2).max(8));
+            let content_w = lines
+                .iter()
+                .map(|l| console::strip_ansi_codes(l).width())
+                .max()
+                .unwrap_or(40)
+                .clamp(40, usize::from(area.width).saturating_sub(4))
+                as u16;
+            let modal_h = (lines.len() as u16)
+                .min(area.height.saturating_sub(2))
+                .max(6);
+            let rect = centered_rect(area, content_w, modal_h);
+            if styled {
+                paint_modal_shadow(buf, rect, area, active_theme);
+                fill_rect_bg(buf, rect, modal_bg);
+            }
+            for (idx, raw) in lines.iter().take(usize::from(rect.height)).enumerate() {
+                let parsed = ansi_to_ratatui_line(raw, base, styled);
+                Paragraph::new(parsed)
+                    .render(Rect::new(rect.x, rect.y + idx as u16, rect.width, 1), buf);
+            }
+            None
+        };
+
+        if crate::terminal::tui::is_active() {
+            crate::terminal::tui::render_overlay(paint)?;
+        } else {
+            let area = Rect::new(0, 0, columns.max(20), rows.max(8));
+            let mut buf = Buffer::empty(area);
+            let active_theme = theme::current();
+            let styled = console::colors_enabled();
+            menu::paint_standalone_backdrop(area, &mut buf, active_theme, styled);
+            paint(body, &mut buf, active_theme, styled);
+            menu::flush_standalone_buffer(&buf, None, styled)?;
         }
-        queue!(out, terminal::EndSynchronizedUpdate)?;
-        out.flush()?;
-        let Event::Key(key) = event::read()? else {
+
+        let Some(key) = menu::read_key(state.takes_text())? else {
             continue;
         };
-        if key.kind == KeyEventKind::Release {
-            continue;
-        }
         if state.handle_key(key, notes) {
             return Ok(());
         }

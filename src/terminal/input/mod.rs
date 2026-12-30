@@ -769,15 +769,9 @@ impl Composer {
         poll: &mut dyn ComposerPoll,
     ) -> io::Result<Screen> {
         let original = self.buffer.content();
-        let edited = if crate::terminal::tui::is_active() {
+        let edited = {
             let _ext = crate::terminal::tui::suspend_for_external();
             run_external_editor(&original)
-        } else {
-            screen.clear()?;
-            drop(screen);
-            let res = run_external_editor(&original);
-            screen = Screen::enter()?;
-            res
         };
         match edited {
             Ok(Some(updated)) => {
@@ -807,7 +801,6 @@ impl Composer {
         let expanded = file_picker::expand_attached_files(&workspace, &attached_files);
         screen.clear()?;
         let preview_width = screen.content_width;
-        drop(screen);
         self.print_submitted_preview(&text, &expanded, preview_width);
         self.remember();
         self.buffer.restore(self.palette.take().unwrap_or_default());
@@ -1208,7 +1201,15 @@ impl Composer {
                 Outcome::Continue
             }
             Event::Mouse(mouse) if crate::terminal::tui::is_active() => {
-                crate::terminal::tui::handle_mouse(mouse);
+                use crate::terminal::tui::state::ClickTarget;
+                if let Some(target) = crate::terminal::tui::handle_mouse(mouse) {
+                    match target {
+                        ClickTarget::TogglePalette => self.toggle_palette(),
+                        ClickTarget::ToggleTools => self.toggle_tools(),
+                        ClickTarget::ToggleAgents => self.toggle_agents(),
+                        _ => {}
+                    }
+                }
                 Outcome::Continue
             }
             Event::Resize(_, _) if crate::terminal::tui::is_active() => {
@@ -1464,38 +1465,21 @@ impl Composer {
     }
 
     fn handle_ctrl_key(&mut self, key: char, poll: &mut dyn ComposerPoll) -> Outcome {
-        match key {
+        match key.to_ascii_lowercase() {
             'b' => return Outcome::BackgroundForeground,
             'g' => return Outcome::ExternalEditor,
             'j' => self.insert("\n"),
             'k' => {
-                if self.close_palette() {
-                    // It was open.
-                } else if self.buffer.draft.cursor == self.buffer.draft.atoms.len() {
-                    self.palette = Some(self.buffer.draft.clone());
-                    self.buffer.restore(Draft::default());
-                    self.insert("/");
+                if self.palette.is_some()
+                    || self.buffer.draft.cursor == self.buffer.draft.atoms.len()
+                {
+                    self.toggle_palette();
                 } else {
                     self.buffer.kill_to_eol();
                 }
             }
-            'o' => {
-                crate::terminal::tui::invalidate_composer();
-                self.note = if timeline::toggle_session_collapsed() {
-                    "Tool list collapsed (ctrl+o to expand)".into()
-                } else {
-                    "Tool list expanded (ctrl+o to collapse)".into()
-                };
-            }
-            't' => {
-                crate::terminal::tui::invalidate_composer();
-                let collapsed = crate::terminal::ui::subagent_dock::toggle_session_collapsed();
-                self.note = if collapsed {
-                    "Subagents collapsed (ctrl+t to expand)".into()
-                } else {
-                    "Subagents expanded (ctrl+t to collapse)".into()
-                };
-            }
+            'o' => self.toggle_tools(),
+            't' => self.toggle_agents(),
             'r' => self.start_reverse_search(),
             'v' => return Outcome::Clipboard,
             'c' => {
@@ -1524,6 +1508,47 @@ impl Composer {
             _ => {}
         }
         Outcome::Continue
+    }
+
+    /// Open or close the floating Command Palette (shared by `Ctrl+K` and clicking `^K Palette`).
+    fn toggle_palette(&mut self) {
+        if self.close_palette() {
+            crate::terminal::tui::invalidate();
+            return;
+        }
+        self.palette = Some(self.buffer.draft.clone());
+        self.buffer.restore(Draft::default());
+        self.insert("/");
+    }
+
+    /// Expand or collapse the tool timeline (shared by `Ctrl+O` and clicking `^O Tools`).
+    fn toggle_tools(&mut self) {
+        crate::terminal::tui::invalidate_composer();
+        let collapsed = timeline::toggle_session_collapsed();
+        if !timeline::has_session_entries() {
+            self.note = "No tool calls in the last turn yet".into();
+        } else {
+            self.note = if collapsed {
+                "Tool list collapsed (ctrl+o to expand)".into()
+            } else {
+                "Tool list expanded (ctrl+o to collapse)".into()
+            };
+        }
+    }
+
+    /// Expand or collapse the subagents tray below chat (shared by `Ctrl+T` and clicking `^T Agents`).
+    fn toggle_agents(&mut self) {
+        crate::terminal::tui::invalidate_composer();
+        let collapsed = crate::terminal::ui::subagent_dock::toggle_session_collapsed();
+        if !crate::terminal::ui::subagent_dock::has_session_entries() {
+            self.note = "No active or recent subagents · /tasks to inspect".into();
+        } else {
+            self.note = if collapsed {
+                "Subagents collapsed (ctrl+t to expand)".into()
+            } else {
+                "Subagents expanded (ctrl+t to collapse)".into()
+            };
+        }
     }
 
     /// Leave the command list Ctrl+K opened, with the draft back as it was.

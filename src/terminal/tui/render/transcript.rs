@@ -1,19 +1,22 @@
-//! Virtualized scrollable transcript renderer.
+//! Virtualized scrollable transcript renderer built on a unified architectural
+//! column grid (`TRANSCRIPT_MEASURE = 96`) with per-block `RenderCache`.
 //!
-//! Renders user message cards (left electric accent bar on elevated surface),
-//! assistant turns (header, collapsible thinking chip, syntax-highlighted
-//! markdown with elevated code blocks, grouped reads, inline colored diff cards,
-//! shell output snippets, todo cards, telemetry footers), system cards, a sleek
-//! vertical scrollbar, and a floating `↓ Jump to latest` pill when scrolled up.
+//! Renders user prompt cards (left electric accent rail on cool-tinted surface),
+//! assistant turns (header, collapsible thinking chip, Zed-style studio code
+//! panels, grouped reads, IDE-grade unified diff cards with word-level emphasis
+//! and visual diffstats, sanitized shell rows, progress-metered todo cards, and
+//! telemetry footers), system cards, a sleek scrollbar, and a floating jump pill.
 
 use super::cache::Block;
+use super::sidebar::diffstat_squares;
+use super::{TRANSCRIPT_MEASURE, smooth_bar_spans};
 use crate::terminal::input::layout::wrap;
 use crate::terminal::tui::markdown_lines::{
     ansi_to_ratatui_line, fit_cells, rcolor, render_markdown_lines,
 };
 use crate::terminal::tui::state::{
-    AssistantBlock, AssistantSegment, ClickTarget, DiffLineKind, HitRegion, ReadGroupItem,
-    SystemTone, ToolCard, TranscriptEntry, TuiState, format_duration,
+    AssistantBlock, AssistantSegment, ClickTarget, DiffCardLine, DiffLineKind, HitRegion,
+    ReadGroupItem, SystemTone, ToolCard, TranscriptEntry, TuiState, format_duration,
 };
 use crate::terminal::ui::{compact_count, safe, theme::Theme};
 use builder_core::domain::todo::Status as TodoStatus;
@@ -26,7 +29,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use unicode_width::UnicodeWidthStr;
 
-const MAX_INLINE_DIFF_LINES: usize = 14;
+const MAX_INLINE_DIFF_LINES: usize = 16;
 const MAX_SNIPPET_LINES: usize = 5;
 
 /// Where the transcript stands after a frame, for the next one to start from.
@@ -64,9 +67,10 @@ pub fn render_transcript(
         .width
         .saturating_sub(pad_left + pad_right + scrollbar_col)
         .max(12) as usize;
+    let measure = content_w.min(TRANSCRIPT_MEASURE);
 
     let mut cache = state.rendered.borrow_mut();
-    cache.prepare(content_w, theme, styled);
+    cache.prepare(measure, theme, styled);
     let blank: Block = Arc::new(vec![empty_canvas_line(canvas_bg, styled)]);
     let mut blocks: Vec<Block> = vec![Arc::clone(&blank)];
     let mut entry_starts: Vec<usize> = Vec::with_capacity(state.transcript.len());
@@ -78,14 +82,14 @@ pub fn render_transcript(
         match entry {
             TranscriptEntry::User { text } => {
                 blocks.push(cache.entries.get(index, entry, |out| {
-                    render_user_entry(text, content_w, theme, styled, out);
+                    render_user_entry(text, measure, theme, styled, out);
                 }));
             }
             TranscriptEntry::Assistant(block) => {
                 let mut header = Vec::new();
-                render_assistant_header(block, content_w, theme, styled, &mut header);
+                render_assistant_header(block, measure, theme, styled, &mut header);
                 blocks.push(Arc::new(header));
-                let body_w = content_w.saturating_sub(2).max(16);
+                let body_w = measure.saturating_sub(2).max(16);
                 for (position, segment) in block.segments.iter().enumerate() {
                     if position > 0 {
                         blocks.push(Arc::clone(&blank));
@@ -104,15 +108,7 @@ pub fn render_transcript(
                 lines: body,
             } => {
                 blocks.push(cache.entries.get(index, entry, |out| {
-                    render_system_card(
-                        title.as_deref(),
-                        *tone,
-                        body,
-                        content_w,
-                        theme,
-                        styled,
-                        out,
-                    );
+                    render_system_card(title.as_deref(), *tone, body, measure, theme, styled, out);
                 }));
             }
         }
@@ -148,7 +144,7 @@ pub fn render_transcript(
         .collect();
     Paragraph::new(visible).render(text_rect, buf);
 
-    // Draw sleek thin vertical scrollbar on the right edge when scrollable.
+    // Sleek thin vertical scrollbar on the right edge when scrollable.
     if total > viewport_h {
         render_scrollbar(area, buf, total, viewport_h, top_index, theme, styled);
     }
@@ -190,7 +186,7 @@ pub fn render_transcript(
 
 fn render_user_entry(
     text: &str,
-    width: usize,
+    measure: usize,
     theme: Theme,
     styled: bool,
     out: &mut Vec<Line<'static>>,
@@ -208,15 +204,15 @@ fn render_user_entry(
         RStyle::default()
     };
 
-    let card_w = width.min(108);
+    let card_w = measure;
     let inner_w = card_w.saturating_sub(4).max(8);
 
-    // Header line inside elevated user card: `▌ You`
-    let header_pad = card_w.saturating_sub(6);
+    // Header row inside elevated user prompt card: `▌ You`
+    let header_pad = card_w.saturating_sub(5);
     out.push(Line::from(vec![
         Span::styled("▌ ", bar_style),
         Span::styled("You", label_style),
-        Span::styled(" ".repeat(header_pad + 1), fill_style),
+        Span::styled(" ".repeat(header_pad), fill_style),
     ]));
 
     let clean = safe(text);
@@ -227,11 +223,11 @@ fn render_user_entry(
             wrap(raw_line, inner_w)
         };
         for seg in wrapped {
-            let pad = card_w.saturating_sub(3 + seg.width());
+            let pad = card_w.saturating_sub(2 + seg.width());
             out.push(Line::from(vec![
                 Span::styled("▌ ", bar_style),
                 Span::styled(seg, text_style),
-                Span::styled(" ".repeat(pad + 1), fill_style),
+                Span::styled(" ".repeat(pad), fill_style),
             ]));
         }
     }
@@ -239,7 +235,7 @@ fn render_user_entry(
 
 fn render_assistant_header(
     block: &AssistantBlock,
-    width: usize,
+    measure: usize,
     theme: Theme,
     styled: bool,
     out: &mut Vec<Line<'static>>,
@@ -251,8 +247,6 @@ fn render_assistant_header(
     let muted_fg = rcolor(surfaces.text_muted, theme);
     let hairline_fg = rcolor(surfaces.hairline, theme);
     let badge_bg = rcolor(surfaces.badge_bg, theme);
-
-    let rule_w = width.min(108);
 
     // Assistant header row: ◆ Buildog  [model]  [▸ Thought 1.2s]  ────────
     let mut hdr_spans: Vec<Span<'static>> = vec![
@@ -288,13 +282,13 @@ fn render_assistant_header(
         ));
     }
     let used: usize = hdr_spans.iter().map(|s| s.content.width()).sum();
-    if rule_w > used + 4 {
+    if measure > used + 4 {
         hdr_spans.push(Span::styled(
             "  ",
             style_fg_bg(muted_fg, canvas_bg, false, styled),
         ));
         hdr_spans.push(Span::styled(
-            "─".repeat(rule_w - used - 2),
+            "─".repeat(measure - used - 2),
             style_fg_bg(hairline_fg, canvas_bg, false, styled),
         ));
     }
@@ -305,7 +299,7 @@ fn render_assistant_header(
         && thinking.active
         && !thinking.preview.is_empty()
     {
-        let preview = fit_cells(&thinking.preview, width.saturating_sub(6));
+        let preview = fit_cells(&thinking.preview, measure.saturating_sub(6));
         let italic_muted = if styled {
             RStyle::default()
                 .fg(muted_fg)
@@ -415,7 +409,7 @@ fn render_turn_footer(
 
 fn render_read_group(
     entries: &[ReadGroupItem],
-    width: usize,
+    card_w: usize,
     theme: Theme,
     styled: bool,
     out: &mut Vec<Line<'static>>,
@@ -432,7 +426,6 @@ fn render_read_group(
         RStyle::default()
     };
 
-    let card_w = width.min(104);
     let total = entries.len();
     let summary = if entries.iter().all(|e| e.name == "read_file") {
         format!("Read {total} {}", if total == 1 { "file" } else { "files" })
@@ -503,7 +496,7 @@ fn render_read_group(
     let right_used = if timing.is_empty() {
         1
     } else {
-        timing.width() + 3
+        timing.width() + 2
     };
     let target_budget = card_w.saturating_sub(left_used + right_used).max(8);
     let fitted_targets = fit_cells(&targets, target_budget);
@@ -512,7 +505,7 @@ fn render_read_group(
 
     let mut spans = vec![
         Span::styled("  ", style_fg_bg(muted_fg, canvas_bg, false, styled)),
-        Span::styled("│ ", style_fg_bg(success_fg, card_bg, false, styled)),
+        Span::styled("▎ ", style_fg_bg(success_fg, card_bg, false, styled)),
         Span::styled("✓ ", style_fg_bg(success_fg, card_bg, true, styled)),
         Span::styled(summary, style_fg_bg(primary_fg, card_bg, true, styled)),
         Span::styled("  ", fill),
@@ -534,7 +527,7 @@ fn render_read_group(
 
 fn render_tool_card(
     card: &ToolCard,
-    width: usize,
+    card_w: usize,
     theme: Theme,
     styled: bool,
     out: &mut Vec<Line<'static>>,
@@ -552,11 +545,12 @@ fn render_tool_card(
     let danger_fg = rcolor(theme.palette.danger, theme);
     let add_fg = rcolor(theme.palette.diff_add_fg, theme);
     let add_bg = rcolor(theme.palette.diff_add_bg, theme);
+    let add_emph_bg = rcolor(theme.palette.diff_add_emph_bg, theme);
     let del_fg = rcolor(theme.palette.diff_del_fg, theme);
     let del_bg = rcolor(theme.palette.diff_del_bg, theme);
+    let del_emph_bg = rcolor(theme.palette.diff_del_emph_bg, theme);
     let hunk_fg = rcolor(theme.palette.diff_hunk, theme);
 
-    let card_w = width.min(104);
     let (icon, accent) = if card.skipped {
         ("–", muted_fg)
     } else if card.failed {
@@ -570,101 +564,157 @@ fn render_tool_card(
         RStyle::default()
     };
 
-    // If this tool card carries inline diff lines, render a full framed diff card!
+    // IDE-grade unified diff card (Zed / Delta / GitHub aesthetic) with
+    // elevated header bar, visual diffstat blocks, color-coded left rail,
+    // and inline word-level diff emphasis on adjacent `-`/`+` line pairs.
     if !card.diff_lines.is_empty() && card_w >= 36 {
-        let inner_w = card_w.saturating_sub(2);
         let delta_added = card.added.unwrap_or(0);
         let delta_removed = card.removed.unwrap_or(0);
-        let mut right_badges: Vec<(String, RColor)> = Vec::new();
+        let (add_sq, del_sq) = diffstat_squares(delta_added, delta_removed, 5);
+
+        let mut right_spans: Vec<Span<'static>> = Vec::new();
+        let mut right_w = 1usize;
         if delta_added > 0 || delta_removed == 0 {
-            right_badges.push((format!("+{delta_added}"), add_fg));
+            let s_txt = format!("+{delta_added}");
+            right_w += s_txt.width();
+            right_spans.push(Span::styled(
+                s_txt,
+                style_fg_bg(add_fg, card_bg, true, styled),
+            ));
         }
         if delta_removed > 0 {
-            right_badges.push((format!("-{delta_removed}"), del_fg));
+            if !right_spans.is_empty() {
+                right_spans.push(Span::styled(" ", fill_card));
+                right_w += 1;
+            }
+            let s_txt = format!("-{delta_removed}");
+            right_w += s_txt.width();
+            right_spans.push(Span::styled(
+                s_txt,
+                style_fg_bg(del_fg, card_bg, true, styled),
+            ));
+        }
+        if add_sq + del_sq > 0 {
+            right_spans.push(Span::styled("  ", fill_card));
+            right_w += 2 + add_sq + del_sq;
+            if add_sq > 0 {
+                right_spans.push(Span::styled(
+                    "▪".repeat(add_sq),
+                    style_fg_bg(add_fg, card_bg, false, styled),
+                ));
+            }
+            if del_sq > 0 {
+                right_spans.push(Span::styled(
+                    "▪".repeat(del_sq),
+                    style_fg_bg(del_fg, card_bg, false, styled),
+                ));
+            }
         }
         if card.elapsed_secs >= 1.0 {
-            right_badges.push((format_duration(card.elapsed_secs), muted_fg));
+            let d = format!("  {}", format_duration(card.elapsed_secs));
+            right_w += d.width();
+            right_spans.push(Span::styled(
+                d,
+                style_fg_bg(muted_fg, card_bg, false, styled),
+            ));
         }
-        let badges_w: usize = right_badges
-            .iter()
-            .enumerate()
-            .map(|(i, (t, _))| t.width() + usize::from(i > 0))
-            .sum();
+        right_spans.push(Span::styled(" ", fill_card));
 
-        // Total border width is `card_w = inner_w + 2`.
-        // Top line components: "╭─ " (3) + "{icon} " (2) + "{label} " (label+1) + detail + " " (1) + dashes + " " (1) + badges + " ─╮" (3)
-        let prefix_w = 3 + icon.width() + 1 + card.label.width() + 1;
-        let suffix_w = 2 + badges_w + 3;
-        let detail_budget = card_w.saturating_sub(prefix_w + suffix_w + 2).max(8);
+        let prefix_w = 2 + icon.width() + 1 + card.label.width() + 2;
+        let detail_budget = card_w.saturating_sub(prefix_w + right_w + 2).max(8);
         let detail = fit_cells(&card.detail, detail_budget);
-        let fill_dashes = card_w.saturating_sub(prefix_w + detail.width() + suffix_w);
+        let gap = card_w.saturating_sub(prefix_w + detail.width() + right_w);
 
-        let border_style = style_fg_bg(hairline_fg, card_bg, false, styled);
-        let mut top = vec![
+        let mut header = vec![
             Span::styled("  ", style_fg_bg(muted_fg, canvas_bg, false, styled)),
-            Span::styled("╭─ ", border_style),
+            Span::styled("▎ ", style_fg_bg(accent_fg, card_bg, true, styled)),
             Span::styled(
                 format!("{icon} "),
                 style_fg_bg(accent, card_bg, true, styled),
             ),
             Span::styled(
-                format!("{} ", card.label),
+                format!("{}  ", card.label),
                 style_fg_bg(primary_fg, card_bg, true, styled),
             ),
             Span::styled(detail, style_fg_bg(accent_fg, card_bg, false, styled)),
-            Span::styled(format!(" {} ", "─".repeat(fill_dashes)), border_style),
+            Span::styled(" ".repeat(gap), fill_card),
         ];
-        for (idx, (text, color)) in right_badges.into_iter().enumerate() {
-            if idx > 0 {
-                top.push(Span::styled(" ", fill_card));
-            }
-            top.push(Span::styled(
-                text,
-                style_fg_bg(color, card_bg, true, styled),
-            ));
-        }
-        top.push(Span::styled(" ─╮", border_style));
-        out.push(Line::from(top));
+        header.extend(right_spans);
+        out.push(Line::from(header));
 
         let shown = card.diff_lines.len().min(MAX_INLINE_DIFF_LINES);
-        for dline in card.diff_lines.iter().take(shown) {
-            let (row_fg, row_bg, bold) = match dline.kind {
-                DiffLineKind::Add => (add_fg, add_bg, false),
-                DiffLineKind::Del => (del_fg, del_bg, false),
-                DiffLineKind::Hunk => (hunk_fg, code_bg, true),
-                DiffLineKind::Context => (muted_fg, code_bg, false),
+        let emphasis = compute_pair_emphasis(&card.diff_lines[..shown]);
+        let body_budget = card_w.saturating_sub(3);
+
+        for (idx, dline) in card.diff_lines.iter().take(shown).enumerate() {
+            let (rail_fg, row_fg, row_bg, emph_bg, bold) = match dline.kind {
+                DiffLineKind::Add => (add_fg, add_fg, add_bg, add_emph_bg, false),
+                DiffLineKind::Del => (del_fg, del_fg, del_bg, del_emph_bg, false),
+                DiffLineKind::Hunk => (hunk_fg, hunk_fg, code_bg, code_bg, true),
+                DiffLineKind::Context => (hairline_fg, muted_fg, code_bg, code_bg, false),
             };
-            let body_text = fit_cells(&dline.text, inner_w.saturating_sub(2));
-            let pad = inner_w.saturating_sub(2 + body_text.width());
+            let rail = match dline.kind {
+                DiffLineKind::Add | DiffLineKind::Del => "▌",
+                _ => "│",
+            };
+            let text = fit_cells(&dline.text, body_budget);
+            let pad = body_budget.saturating_sub(text.width());
             let row_style = style_fg_bg(row_fg, row_bg, bold, styled);
-            out.push(Line::from(vec![
+            let emph_style = style_fg_bg(primary_fg, emph_bg, true, styled);
+
+            let mut row = vec![
                 Span::styled("  ", style_fg_bg(muted_fg, canvas_bg, false, styled)),
-                Span::styled("│", border_style),
-                Span::styled(format!(" {body_text}{} ", " ".repeat(pad)), row_style),
-                Span::styled("│", border_style),
-            ]));
+                Span::styled(rail, style_fg_bg(rail_fg, row_bg, true, styled)),
+                Span::styled(" ", row_style),
+            ];
+            if styled
+                && let Some((start, end)) = emphasis[idx]
+                && start < end
+                && end <= text.len()
+                && text.is_char_boundary(start)
+                && text.is_char_boundary(end)
+            {
+                if start > 0 {
+                    row.push(Span::styled(text[..start].to_owned(), row_style));
+                }
+                row.push(Span::styled(text[start..end].to_owned(), emph_style));
+                if end < text.len() {
+                    row.push(Span::styled(text[end..].to_owned(), row_style));
+                }
+            } else {
+                row.push(Span::styled(text, row_style));
+            }
+            row.push(Span::styled(format!("{} ", " ".repeat(pad)), row_style));
+            out.push(Line::from(row));
         }
+
         if card.diff_lines.len() > MAX_INLINE_DIFF_LINES {
             let more = card.diff_lines.len() - MAX_INLINE_DIFF_LINES;
             let msg = format!(
-                " … +{more} more diff line{}",
+                "… +{more} more diff line{}",
                 if more == 1 { "" } else { "s" }
             );
-            let pad = inner_w.saturating_sub(msg.width());
+            let pad = card_w.saturating_sub(3 + msg.width());
             out.push(Line::from(vec![
                 Span::styled("  ", style_fg_bg(muted_fg, canvas_bg, false, styled)),
-                Span::styled("│", border_style),
+                Span::styled("│ ", style_fg_bg(hairline_fg, code_bg, false, styled)),
+                Span::styled(msg, style_fg_bg(muted_fg, code_bg, false, styled)),
                 Span::styled(
-                    format!("{msg}{}", " ".repeat(pad)),
+                    " ".repeat(pad + 1),
                     style_fg_bg(muted_fg, code_bg, false, styled),
                 ),
-                Span::styled("│", border_style),
             ]));
         }
-        out.push(Line::from(vec![
-            Span::styled("  ", style_fg_bg(muted_fg, canvas_bg, false, styled)),
-            Span::styled(format!("╰{}╯", "─".repeat(inner_w)), border_style),
-        ]));
+
+        if styled {
+            out.push(Line::from(vec![
+                Span::styled("  ", style_fg_bg(muted_fg, canvas_bg, false, styled)),
+                Span::styled(
+                    "─".repeat(card_w),
+                    style_fg_bg(hairline_fg, code_bg, false, styled),
+                ),
+            ]));
+        }
         return;
     }
 
@@ -689,12 +739,13 @@ fn render_tool_card(
     let meta_w: usize = meta_spans.iter().map(|(t, _, _)| t.width() + 2).sum();
     let prefix_w = 4 + card.label.width() + 2;
     let detail_budget = card_w.saturating_sub(prefix_w + meta_w + 2).max(10);
-    let detail = fit_cells(&card.detail, detail_budget);
+    let clean_detail = sanitize_tool_detail(&card.detail);
+    let detail = fit_cells(&clean_detail, detail_budget);
     let gap = card_w.saturating_sub(prefix_w + detail.width() + meta_w + 1);
 
     let mut row = vec![
         Span::styled("  ", style_fg_bg(muted_fg, canvas_bg, false, styled)),
-        Span::styled("│ ", style_fg_bg(accent, card_bg, false, styled)),
+        Span::styled("▎ ", style_fg_bg(accent, card_bg, false, styled)),
         Span::styled(
             format!("{icon} "),
             style_fg_bg(accent, card_bg, true, styled),
@@ -729,7 +780,7 @@ fn render_tool_card(
             let pad = card_w.saturating_sub(2 + lead.width() + text.width());
             out.push(Line::from(vec![
                 Span::styled("  ", style_fg_bg(muted_fg, canvas_bg, false, styled)),
-                Span::styled("│ ", style_fg_bg(accent, card_bg, false, styled)),
+                Span::styled("▎ ", style_fg_bg(accent, card_bg, false, styled)),
                 Span::styled(lead, style_fg_bg(hairline_fg, card_bg, false, styled)),
                 Span::styled(text, style_fg_bg(fg, card_bg, false, styled)),
                 Span::styled(" ".repeat(pad), fill_card),
@@ -741,7 +792,7 @@ fn render_tool_card(
             let pad = card_w.saturating_sub(6 + msg.width());
             out.push(Line::from(vec![
                 Span::styled("  ", style_fg_bg(muted_fg, canvas_bg, false, styled)),
-                Span::styled("│ ", style_fg_bg(accent, card_bg, false, styled)),
+                Span::styled("▎ ", style_fg_bg(accent, card_bg, false, styled)),
                 Span::styled("    ", fill_card),
                 Span::styled(msg, style_fg_bg(muted_fg, card_bg, false, styled)),
                 Span::styled(" ".repeat(pad), fill_card),
@@ -750,9 +801,75 @@ fn render_tool_card(
     }
 }
 
+/// Collapse noisy literal `\n` / `\r` / repeated whitespace in shell tool previews.
+fn sanitize_tool_detail(raw: &str) -> String {
+    let cleaned = raw
+        .replace("\\n", " · ")
+        .replace("\\r", "")
+        .replace(['\n', '\r', '\t'], " ");
+    let mut out = String::with_capacity(cleaned.len());
+    let mut prev_space = false;
+    for ch in cleaned.chars() {
+        if ch == ' ' {
+            if !prev_space {
+                out.push(' ');
+            }
+            prev_space = true;
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    out.trim().to_owned()
+}
+
+/// Find the differing character span inside adjacent `-` / `+` diff line pairs
+/// so edited tokens pop with word-level emphasis (like GitHub / Delta / Zed).
+fn compute_pair_emphasis(lines: &[DiffCardLine]) -> Vec<Option<(usize, usize)>> {
+    let mut out = vec![None; lines.len()];
+    let mut i = 0;
+    while i + 1 < lines.len() {
+        if lines[i].kind == DiffLineKind::Del && lines[i + 1].kind == DiffLineKind::Add {
+            let a = lines[i].text.as_str();
+            let b = lines[i + 1].text.as_str();
+            let a_body = a.get(1..).unwrap_or(a);
+            let b_body = b.get(1..).unwrap_or(b);
+            let prefix = a_body
+                .chars()
+                .zip(b_body.chars())
+                .take_while(|(ca, cb)| ca == cb)
+                .map(|(ca, _)| ca.len_utf8())
+                .sum::<usize>();
+            let a_rem = &a_body[prefix..];
+            let b_rem = &b_body[prefix..];
+            let suffix = a_rem
+                .chars()
+                .rev()
+                .zip(b_rem.chars().rev())
+                .take_while(|(ca, cb)| ca == cb)
+                .map(|(ca, _)| ca.len_utf8())
+                .sum::<usize>();
+            let a_end = a_body.len().saturating_sub(suffix);
+            let b_end = b_body.len().saturating_sub(suffix);
+            let sign_off = a.len().saturating_sub(a_body.len());
+            if prefix < a_end {
+                out[i] = Some((sign_off + prefix, sign_off + a_end));
+            }
+            let b_sign_off = b.len().saturating_sub(b_body.len());
+            if prefix < b_end {
+                out[i + 1] = Some((b_sign_off + prefix, b_sign_off + b_end));
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
 fn render_todo_card(
     list: &builder_core::domain::todo::List,
-    width: usize,
+    card_w: usize,
     theme: Theme,
     styled: bool,
     out: &mut Vec<Line<'static>>,
@@ -760,6 +877,7 @@ fn render_todo_card(
     let surfaces = theme.surfaces();
     let canvas_bg = rcolor(surfaces.canvas_bg, theme);
     let card_bg = rcolor(surfaces.card_bg, theme);
+    let hairline_fg = rcolor(surfaces.hairline, theme);
     let accent_fg = rcolor(theme.palette.accent, theme);
     let success_fg = rcolor(theme.palette.success, theme);
     let primary_fg = rcolor(surfaces.text_primary, theme);
@@ -770,21 +888,38 @@ fn render_todo_card(
         RStyle::default()
     };
 
-    let card_w = width.min(92);
     let done = list
         .items
         .iter()
         .filter(|i| i.status == TodoStatus::Completed)
         .count();
     let total = list.items.len();
+    let pct = done.saturating_mul(100) / total.max(1);
     let header = format!("Tasks  {done}/{total}");
-    let hpad = card_w.saturating_sub(4 + header.width());
-    out.push(Line::from(vec![
+    let bar_w = 10usize;
+    let pct_str = format!(" {pct}% ");
+    let right_w = bar_w + pct_str.width();
+    let gap = card_w.saturating_sub(2 + header.width() + right_w);
+
+    let mut hdr = vec![
         Span::styled("  ", style_fg_bg(muted_fg, canvas_bg, false, styled)),
-        Span::styled("│ ", style_fg_bg(accent_fg, card_bg, false, styled)),
+        Span::styled("▎ ", style_fg_bg(accent_fg, card_bg, true, styled)),
         Span::styled(header, style_fg_bg(accent_fg, card_bg, true, styled)),
-        Span::styled(" ".repeat(hpad + 2), fill),
-    ]));
+        Span::styled(" ".repeat(gap), fill),
+    ];
+    hdr.extend(smooth_bar_spans(
+        pct,
+        bar_w,
+        accent_fg,
+        card_bg,
+        hairline_fg,
+        styled,
+    ));
+    hdr.push(Span::styled(
+        pct_str,
+        style_fg_bg(muted_fg, card_bg, false, styled),
+    ));
+    out.push(Line::from(hdr));
 
     for item in &list.items {
         let (glyph, g_fg, t_fg, bold) = match item.status {
@@ -796,7 +931,7 @@ fn render_todo_card(
         let pad = card_w.saturating_sub(6 + text.width());
         out.push(Line::from(vec![
             Span::styled("  ", style_fg_bg(muted_fg, canvas_bg, false, styled)),
-            Span::styled("│ ", style_fg_bg(accent_fg, card_bg, false, styled)),
+            Span::styled("▎ ", style_fg_bg(accent_fg, card_bg, false, styled)),
             Span::styled(
                 format!("  {glyph} "),
                 style_fg_bg(g_fg, card_bg, true, styled),
@@ -837,7 +972,7 @@ fn render_system_card(
     title: Option<&str>,
     tone: SystemTone,
     body: &[String],
-    width: usize,
+    measure: usize,
     theme: Theme,
     styled: bool,
     out: &mut Vec<Line<'static>>,
@@ -854,24 +989,24 @@ fn render_system_card(
         RStyle::default()
     };
 
-    let card_w = width.min(104);
+    let card_w = measure;
     if let Some(t) = title {
         let label = fit_cells(t, card_w.saturating_sub(6));
-        let pad = card_w.saturating_sub(3 + label.width());
+        let pad = card_w.saturating_sub(2 + label.width());
         out.push(Line::from(vec![
-            Span::styled("┃ ", bar_style),
+            Span::styled("▌ ", bar_style),
             Span::styled(label, style_fg_bg(accent, card_bg, true, styled)),
-            Span::styled(" ".repeat(pad + 1), fill),
+            Span::styled(" ".repeat(pad), fill),
         ]));
     }
 
     for raw in body {
         let mut parsed = ansi_to_ratatui_line(raw, base_style, styled);
         let used = parsed.width();
-        let pad = card_w.saturating_sub(3 + used);
-        parsed.spans.insert(0, Span::styled("┃ ", bar_style));
+        let pad = card_w.saturating_sub(2 + used);
+        parsed.spans.insert(0, Span::styled("▌ ", bar_style));
         if pad > 0 {
-            parsed.spans.push(Span::styled(" ".repeat(pad + 1), fill));
+            parsed.spans.push(Span::styled(" ".repeat(pad), fill));
         }
         out.push(parsed);
     }

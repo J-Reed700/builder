@@ -15,7 +15,6 @@ pub mod state;
 use crate::terminal::ui::{
     subagent_dock,
     theme::{self, ThemePreset},
-    timeline,
     viewport::ViewportFrame,
 };
 use builder_app::agent::AgentEvent;
@@ -128,37 +127,6 @@ impl Drop for TuiSession {
     }
 }
 
-/// RAII guard suspending the TUI while an in-process alternate-screen subscreen
-/// (`/settings`, `/routing`, `/memory`, `/model`, `/tasks`) runs.
-pub struct SubscreenGuard {
-    was_active: bool,
-}
-
-impl Drop for SubscreenGuard {
-    fn drop(&mut self) {
-        if !self.was_active {
-            return;
-        }
-        let mut guard = slot().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(active) = guard.as_mut() {
-            let _ = active.screen.resume_from_subscreen();
-            flush_locked(active);
-        }
-    }
-}
-
-/// Suspend the TUI for an in-process alternate-screen menu without leaving alt-screen.
-pub fn suspend_for_subscreen() -> SubscreenGuard {
-    let mut guard = slot().lock().unwrap_or_else(|e| e.into_inner());
-    let was_active = if let Some(active) = guard.as_mut() {
-        active.screen.suspend_for_subscreen();
-        true
-    } else {
-        false
-    };
-    SubscreenGuard { was_active }
-}
-
 /// RAII guard suspending the TUI completely (leaving alt-screen and raw mode)
 /// for an external terminal program such as `$EDITOR` (`Ctrl+G`) or cooked prompts.
 pub struct ExternalGuard {
@@ -193,6 +161,88 @@ pub fn suspend_for_external() -> ExternalGuard {
 /// Whether the full-screen Ratatui workspace is currently active.
 pub fn is_active() -> bool {
     slot().lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
+/// Render a full-screen Ratatui Studio dialog layered over the dimmed live
+/// workspace (used by `/model`, `/routing`, `/settings`, `/memory`, `/tasks`,
+/// and `/review --panel` so every interactive screen shares one design system).
+pub fn render_overlay<F>(paint: F) -> io::Result<()>
+where
+    F: FnOnce(
+        Rect,
+        &mut ratatui::buffer::Buffer,
+        crate::terminal::ui::theme::Theme,
+        bool,
+    ) -> Option<(u16, u16)>,
+{
+    let mut guard = slot().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(active) = guard.as_mut() else {
+        return Ok(());
+    };
+    let (w, h) = active.screen.size();
+    let area = Rect::new(0, 0, w, h);
+    let mut buf = ratatui::buffer::Buffer::empty(area);
+    let styled = console::colors_enabled();
+    let theme = active.state.theme();
+    if styled {
+        let _ = render::render_workspace(&active.state, &mut buf, true);
+        render::dim_backdrop(&mut buf, area, theme);
+    }
+    let cursor = paint(area, &mut buf, theme, styled);
+    active.screen.flush(&buf, cursor, styled)?;
+    active.painted_at = Instant::now();
+    Ok(())
+}
+
+/// Restore the live workspace immediately after an in-process overlay closes.
+pub fn restore_after_overlay() {
+    with_active(|active| {
+        active.screen.invalidate();
+        flush_locked(active);
+    });
+}
+
+/// RAII guard showing a live animated working banner during async interactive
+/// commands (model discovery, profile switch, llama-gate swap) and clearing it
+/// automatically on drop.
+pub struct WorkingTaskGuard {
+    active: bool,
+}
+
+impl Drop for WorkingTaskGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        with_active(|active| {
+            active.state.working = None;
+            flush_locked(active);
+        });
+    }
+}
+
+/// Display a live animated working banner for an async interactive command.
+pub fn start_working_task(label: impl Into<String>) -> WorkingTaskGuard {
+    let label = label.into();
+    let mut active = false;
+    with_active(|tui| {
+        tui.state.working = Some(state::WorkingBanner::new(label, false));
+        flush_locked(tui);
+        active = true;
+    });
+    WorkingTaskGuard { active }
+}
+
+/// Advance the working spinner and repaint (used while awaiting network/gate work).
+pub fn tick_working() {
+    with_active(|active| {
+        if active.state.working.is_some()
+            && active.painted_at.elapsed() >= Duration::from_millis(60)
+        {
+            active.state.tick = active.state.tick.wrapping_add(1);
+            flush_locked(active);
+        }
+    });
 }
 
 /// Update top-bar and Mission Control sidebar session metadata.
@@ -325,6 +375,13 @@ pub fn finish_turn(interrupted: bool) {
     });
 }
 
+/// Update whether the pinned composer is currently accepting user input.
+pub fn set_composer_active(flag: bool) {
+    with_active(|active| {
+        active.state.composer_active = flag;
+    });
+}
+
 /// Update the pinned composer frame and repaint the entire full-screen workspace.
 pub fn draw_composer(frame: ViewportFrame) {
     with_active(|active| {
@@ -394,7 +451,8 @@ pub fn scroll_to_bottom() {
 /// Handle a mouse wheel or click event on the full-screen workspace. The
 /// caller repaints: a trackpad sends far more events than there are frames,
 /// and painting each one leaves the view trailing behind the fingers.
-pub fn handle_mouse(ev: MouseEvent) {
+pub fn handle_mouse(ev: MouseEvent) -> Option<ClickTarget> {
+    let mut clicked = None;
     with_active(|active| match ev.kind {
         MouseEventKind::ScrollUp => {
             active.state.scroll_up(3);
@@ -410,14 +468,15 @@ pub fn handle_mouse(ev: MouseEvent) {
                 .find(|r| r.contains(ev.column, ev.row))
                 .map(|r| r.target);
             if let Some(target) = target {
+                clicked = Some(target);
                 match target {
-                    ClickTarget::ToggleSidebar => active.state.toggle_sidebar(),
-                    ClickTarget::ToggleTools => {
-                        timeline::toggle_session_collapsed();
+                    ClickTarget::ToggleSidebar => {
+                        active.state.toggle_sidebar();
+                        active.screen.invalidate();
                     }
-                    ClickTarget::ToggleAgents => {
-                        subagent_dock::toggle_session_collapsed();
-                    }
+                    ClickTarget::TogglePalette
+                    | ClickTarget::ToggleTools
+                    | ClickTarget::ToggleAgents => {}
                     ClickTarget::JumpLatest => active.state.scroll_to_bottom(),
                     ClickTarget::CycleTheme => {
                         let cur = theme::current_preset();
@@ -430,6 +489,7 @@ pub fn handle_mouse(ev: MouseEvent) {
         }
         _ => {}
     });
+    clicked
 }
 
 /// Switch active terminal theme preset and immediately redraw the workspace.
@@ -557,7 +617,8 @@ mod tests {
         let out = render_workspace(&state, &mut buf, true);
         let text = buffer_plain_text(&buf);
         assert!(text.contains("BUILDOG"));
-        assert!(text.contains("Workspace"));
+        assert!(text.contains("WORKFLOWS"));
+        assert!(text.contains("ENVIRONMENT"));
         assert!(text.contains("SESSION"));
         assert!(text.contains("CONTEXT"));
         assert!(text.contains("ROUTING"));

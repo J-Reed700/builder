@@ -1,11 +1,15 @@
 //! Mission Control right-hand sidebar (`36` cols on wide terminals, toggleable
-//! with `Ctrl+B`). Displays live Session info, Context Gauge & Telemetry,
-//! Active Tasks, Modified Files with `+N -M`, Subagents & Slots, and Routing.
+//! with `Ctrl+B`). Displays live Session info with Theme Swatches, smooth
+//! sub-cell Context Gauge & Telemetry, Active Tasks with progress meter,
+//! Modified Files with visual diffstats, Subagents & Slots, and Routing.
 
-use super::fill_rect_bg;
-use crate::terminal::tui::markdown_lines::{fit_cells, fit_path_tail, rcolor};
-use crate::terminal::tui::state::{TuiState, format_duration};
-use crate::terminal::ui::{compact_count, subagent_dock, theme::Theme};
+use super::{fill_rect_bg, smooth_bar_spans, workspace_breadcrumb};
+use crate::terminal::tui::markdown_lines::{fit_cells, rcolor};
+use crate::terminal::tui::state::TuiState;
+use crate::terminal::ui::{
+    compact_count,
+    theme::{Theme, ThemePreset},
+};
 use builder_core::domain::todo::Status as TodoStatus;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -13,8 +17,6 @@ use ratatui::style::{Color as RColor, Modifier, Style as RStyle};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
 use unicode_width::UnicodeWidthStr;
-
-const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 pub fn render_sidebar(state: &TuiState, area: Rect, buf: &mut Buffer, theme: Theme, styled: bool) {
     if area.width < 20 || area.height < 6 {
@@ -32,7 +34,6 @@ pub fn render_sidebar(state: &TuiState, area: Rect, buf: &mut Buffer, theme: The
     let success_fg = rcolor(theme.palette.success, theme);
     let warning_fg = rcolor(theme.palette.warning, theme);
     let danger_fg = rcolor(theme.palette.danger, theme);
-    let badge_bg = rcolor(surfaces.badge_bg, theme);
 
     if styled {
         fill_rect_bg(buf, area, sb_bg);
@@ -82,7 +83,7 @@ pub fn render_sidebar(state: &TuiState, area: Rect, buf: &mut Buffer, theme: The
         sb_bg,
         styled,
     ));
-    let ws = fit_path_tail(&state.meta.workspace_short, w.saturating_sub(9));
+    let ws = workspace_breadcrumb(&state.meta.workspace_short, w.saturating_sub(9));
     lines.push(kv(
         "Project", &ws, primary_fg, true, muted_fg, sb_bg, styled,
     ));
@@ -147,15 +148,32 @@ pub fn render_sidebar(state: &TuiState, area: Rect, buf: &mut Buffer, theme: The
         sb_bg,
         styled,
     ));
-    lines.push(kv(
-        "Theme",
-        theme.preset.label(),
-        muted_fg,
-        false,
-        muted_fg,
-        sb_bg,
-        styled,
-    ));
+
+    // Theme row with active color swatch dot + palette strip.
+    let mut theme_spans = vec![
+        Span::styled(format!("{:<8} ", "Theme"), s(muted_fg, false)),
+        Span::styled("● ", s(rcolor(theme.preset.swatch(), theme), true)),
+        Span::styled(
+            fit_cells(theme.preset.label(), w.saturating_sub(19)),
+            s(secondary_fg, false),
+        ),
+    ];
+    let theme_used: usize = theme_spans.iter().map(|sp| sp.content.width()).sum();
+    let dots_w = ThemePreset::ALL.len();
+    if theme_used + dots_w < w {
+        theme_spans.push(Span::styled(
+            " ".repeat(w - theme_used - dots_w),
+            s(muted_fg, false),
+        ));
+        for preset in ThemePreset::ALL {
+            let active = preset == theme.preset;
+            theme_spans.push(Span::styled(
+                if active { "•" } else { "·" },
+                s(rcolor(preset.swatch(), theme), active),
+            ));
+        }
+    }
+    lines.push(Line::from(theme_spans));
 
     // ── SECTION 2: CONTEXT & TELEMETRY ────────────────────────────────────
     lines.push(Line::from(""));
@@ -180,17 +198,20 @@ pub fn render_sidebar(state: &TuiState, area: Rect, buf: &mut Buffer, theme: The
         styled,
     ));
     if limit > 0 {
-        let bar_w = w.saturating_sub(1).clamp(10, 28);
-        let filled = (pct.min(100) * bar_w).div_ceil(100).min(bar_w);
+        let bar_w = w.clamp(10, 31);
         let bar_color = match pct {
             0..=59 => success_fg,
             60..=84 => warning_fg,
             _ => danger_fg,
         };
-        lines.push(Line::from(vec![
-            Span::styled("█".repeat(filled), s(bar_color, false)),
-            Span::styled("░".repeat(bar_w - filled), s(hairline_fg, false)),
-        ]));
+        lines.push(Line::from(smooth_bar_spans(
+            pct,
+            bar_w,
+            bar_color,
+            sb_bg,
+            hairline_fg,
+            styled,
+        )));
         lines.push(Line::from(Span::styled(
             format!(
                 "{} / {} tokens",
@@ -236,6 +257,7 @@ pub fn render_sidebar(state: &TuiState, area: Rect, buf: &mut Buffer, theme: The
             .filter(|i| i.status == TodoStatus::Completed)
             .count();
         let total = list.items.len();
+        let task_pct = done.saturating_mul(100) / total.max(1);
         let tag = format!("{done}/{total}");
         lines.push(section_header(
             "TASKS",
@@ -246,6 +268,14 @@ pub fn render_sidebar(state: &TuiState, area: Rect, buf: &mut Buffer, theme: The
             sb_bg,
             styled,
         ));
+        lines.push(Line::from(smooth_bar_spans(
+            task_pct,
+            w.clamp(10, 31),
+            accent_fg,
+            sb_bg,
+            hairline_fg,
+            styled,
+        )));
         for item in list.items.iter().take(6) {
             let (glyph, g_fg, t_fg, bold) = match item.status {
                 TodoStatus::Completed => ("✓", success_fg, muted_fg, false),
@@ -290,9 +320,12 @@ pub fn render_sidebar(state: &TuiState, area: Rect, buf: &mut Buffer, theme: The
             } else {
                 String::new()
             };
+            let (add_sq, del_sq) = diffstat_squares(file.added, file.removed, 4);
+            let sq_w = add_sq + del_sq + usize::from(add_sq + del_sq > 0);
             let stats_w = add_str.width()
                 + del_str.width()
                 + usize::from(!add_str.is_empty() && !del_str.is_empty())
+                + sq_w
                 + 1;
             let path_w = w.saturating_sub(stats_w + 3).max(8);
             let name = fit_cells(&file.path, path_w);
@@ -311,60 +344,20 @@ pub fn render_sidebar(state: &TuiState, area: Rect, buf: &mut Buffer, theme: The
                 }
                 row.push(Span::styled(del_str, s(danger_fg, true)));
             }
+            if add_sq + del_sq > 0 {
+                row.push(Span::styled(" ", s(muted_fg, false)));
+                if add_sq > 0 {
+                    row.push(Span::styled("▪".repeat(add_sq), s(success_fg, false)));
+                }
+                if del_sq > 0 {
+                    row.push(Span::styled("▪".repeat(del_sq), s(danger_fg, false)));
+                }
+            }
             lines.push(Line::from(row));
         }
     }
 
-    // ── SECTION 5: SUBAGENTS (live monitor snapshot) ──────────────────────
-    let subagent_snap = subagent_dock::session_snapshot();
-    if !subagent_snap.entries.is_empty() {
-        lines.push(Line::from(""));
-        let slot_tag = subagent_snap
-            .slots
-            .first()
-            .map(|sl| format!("{}/{} slots", sl.in_use, sl.limit))
-            .or_else(|| Some(format!("{}", subagent_snap.entries.len())));
-        lines.push(section_header(
-            "SUBAGENTS",
-            slot_tag.as_deref(),
-            w,
-            muted_fg,
-            hairline_fg,
-            sb_bg,
-            styled,
-        ));
-        let spin = SPINNER_FRAMES[(state.tick as usize) % SPINNER_FRAMES.len()];
-        for entry in subagent_snap.entries.iter().take(5) {
-            let (glyph, g_fg) = match entry.state {
-                subagent_dock::MonitorState::Running => (spin, accent_fg),
-                subagent_dock::MonitorState::WaitingForSlot => ("⏳", warning_fg),
-                subagent_dock::MonitorState::WaitingApproval => ("◇", warning_fg),
-                subagent_dock::MonitorState::Done => ("✓", success_fg),
-                subagent_dock::MonitorState::Failed => ("✕", danger_fg),
-                subagent_dock::MonitorState::Cancelled => ("■", muted_fg),
-            };
-            let dur = format_duration(entry.elapsed_ms as f64 / 1000.0);
-            let title_w = w.saturating_sub(dur.width() + 4).max(8);
-            let title = fit_cells(&entry.title, title_w);
-            let gap = w.saturating_sub(2 + title.width() + dur.width());
-            lines.push(Line::from(vec![
-                Span::styled(format!("{glyph} "), s(g_fg, true)),
-                Span::styled(title, s(primary_fg, false)),
-                Span::styled(" ".repeat(gap), s(muted_fg, false)),
-                Span::styled(dur, s(muted_fg, false)),
-            ]));
-            let mut sub_meta = entry.state.label().to_owned();
-            if entry.total_tokens > 0 {
-                sub_meta.push_str(&format!(" · {} tok", compact_count(entry.total_tokens)));
-            }
-            lines.push(Line::from(Span::styled(
-                format!("  {}", fit_cells(&sub_meta, w.saturating_sub(2))),
-                s(muted_fg, false),
-            )));
-        }
-    }
-
-    // ── SECTION 6: ROLE ROUTING (when configured) ─────────────────────────
+    // ── SECTION 5: ROLE ROUTING (when configured) ─────────────────────────
     if !state.meta.routing_summary.is_empty() {
         lines.push(Line::from(""));
         lines.push(section_header(
@@ -389,7 +382,7 @@ pub fn render_sidebar(state: &TuiState, area: Rect, buf: &mut Buffer, theme: The
         }
     }
 
-    // Footer tip pinned at bottom of sidebar if room remains.
+    // Quiet footer tip pinned at bottom of sidebar if room remains.
     let inner_h = usize::from(inner.height);
     if lines.len() + 2 <= inner_h {
         let pad = inner_h - lines.len() - 1;
@@ -397,25 +390,32 @@ pub fn render_sidebar(state: &TuiState, area: Rect, buf: &mut Buffer, theme: The
             lines.push(Line::from(""));
         }
         let tip = Line::from(vec![
-            Span::styled(
-                " ^B ",
-                if styled {
-                    RStyle::default()
-                        .fg(accent_fg)
-                        .bg(badge_bg)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    RStyle::default()
-                },
-            ),
+            Span::styled("^B", s(secondary_fg, true)),
             Span::styled(" Sidebar  ·  ", s(muted_fg, false)),
-            Span::styled("PgUp/Dn", s(secondary_fg, false)),
+            Span::styled("PgUp/Dn", s(secondary_fg, true)),
             Span::styled(" Scroll", s(muted_fg, false)),
         ]);
         lines.push(tip);
     }
 
     Paragraph::new(lines).render(inner, buf);
+}
+
+/// Partition `max_squares` visual diffstat blocks proportionally between adds and deletes.
+pub fn diffstat_squares(added: usize, removed: usize, max_squares: usize) -> (usize, usize) {
+    let total = added + removed;
+    if total == 0 || max_squares == 0 {
+        return (0, 0);
+    }
+    let count = total.min(max_squares);
+    let mut add_sq = (added * count + total / 2) / total;
+    if added > 0 && add_sq == 0 {
+        add_sq = 1;
+    }
+    if removed > 0 && add_sq == count && count > 1 {
+        add_sq -= 1;
+    }
+    (add_sq, count.saturating_sub(add_sq))
 }
 
 fn section_header(

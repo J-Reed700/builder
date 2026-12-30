@@ -351,6 +351,7 @@ pub enum ModalState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClickTarget {
     ToggleSidebar,
+    TogglePalette,
     ToggleTools,
     ToggleAgents,
     JumpLatest,
@@ -482,7 +483,7 @@ impl TuiState {
                 hint: "/ commands · @ files · ↑ history · ctrl+r search".to_owned(),
                 ..ViewportFrame::default()
             },
-            composer_active: false,
+            composer_active: true,
             modal: None,
             sidebar_open: true,
             scroll_from_bottom: 0,
@@ -644,6 +645,21 @@ impl TuiState {
             }
             return;
         }
+        // When idle, group consecutive short untitled command lines of the same
+        // tone into one clean card instead of stacking separate boxes per line.
+        if trimmed.len() <= 3
+            && let Some(TranscriptEntry::SystemCard {
+                title: None,
+                tone: prev_tone,
+                lines: prev_lines,
+            }) = self.transcript.last_mut()
+            && *prev_tone == tone
+            && prev_lines.len() + trimmed.len() <= 8
+        {
+            prev_lines.extend(trimmed);
+            self.scroll_from_bottom = 0;
+            return;
+        }
         let idx = self.transcript.len();
         self.transcript.push(TranscriptEntry::SystemCard {
             title: None,
@@ -730,6 +746,7 @@ impl TuiState {
         match event {
             AgentEvent::Model(model_event) => self.apply_model_event(model_event),
             AgentEvent::PromptSize { tokens } => {
+                self.meta.context_used = tokens;
                 if let Some(turn) = self.active_turn.as_mut() {
                     turn.compacting = false;
                     turn.prompt_tokens = tokens;
@@ -742,10 +759,14 @@ impl TuiState {
                 threshold,
                 context_tokens,
             } => {
-                let effective = context_tokens.saturating_sub(reserved).max(1);
-                let percent = ((conversation + overhead) * 100) / effective;
+                self.meta.context_used = conversation + overhead;
+                self.meta.context_limit = Some(context_tokens);
+                let denom = context_tokens.max(1);
+                let total = conversation + overhead + reserved;
+                let percent = total.saturating_mul(100) / denom;
+                let threshold_pct = (threshold.saturating_mul(100) + denom / 2) / denom;
                 let text = format!(
-                    "Context at {percent}% (auto-compact at {threshold}%) · compacting older turns…"
+                    "Context at {percent}% (auto-compact at {threshold_pct}%) · compacting older turns…"
                 );
                 self.push_assistant_notice("⟳", SystemTone::Info, text);
             }
@@ -755,6 +776,7 @@ impl TuiState {
                 superseded_reads,
                 folded_outputs,
             } => {
+                self.meta.context_used = after;
                 let freed = before.saturating_sub(after);
                 let percent = freed.saturating_mul(100) / before.max(1);
                 if percent >= MIN_TRIM_PERCENT {
@@ -771,6 +793,8 @@ impl TuiState {
                 before,
                 context_tokens,
             } => {
+                self.meta.context_used = before;
+                self.meta.context_limit = Some(context_tokens);
                 if let Some(turn) = self.active_turn.as_mut() {
                     turn.compacting = true;
                 }
@@ -785,6 +809,8 @@ impl TuiState {
                 after,
                 context_tokens,
             } => {
+                self.meta.context_used = after;
+                self.meta.context_limit = Some(context_tokens);
                 if let Some(turn) = self.active_turn.as_mut() {
                     turn.compacting = false;
                 }
@@ -808,8 +834,12 @@ impl TuiState {
             } => {
                 let stage_text = crate::terminal::ui::summary_stage(fragment, stage);
                 let label = format!("Summarizing context · {stage_text}");
+                let started = self.working.as_ref().map(|b| b.started_at);
                 let mut banner = WorkingBanner::new(label, false);
                 banner.progress_fraction = Some((fraction as f32).clamp(0.0, 1.0));
+                if let Some(started_at) = started {
+                    banner.started_at = started_at;
+                }
                 self.working = Some(banner);
             }
             AgentEvent::SummaryRecovery { size, limit } => {
@@ -1643,4 +1673,72 @@ fn parse_delta_prefix(line: &str) -> Option<(usize, usize, &str)> {
     }
     let rem = rest.strip_prefix('·').map_or(rest, str::trim_start);
     Some((added.unwrap_or(0), removed.unwrap_or(0), rem))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use builder_app::agent::SummaryStage;
+
+    #[test]
+    fn auto_compact_reports_threshold_as_percentage_and_syncs_context_meter() {
+        let mut state = TuiState::new(SessionMeta {
+            context_used: 832_200,
+            context_limit: Some(260_096),
+            ..SessionMeta::default()
+        });
+        state.apply_agent_event(AgentEvent::ContextTrimmed {
+            before: 832_200,
+            after: 310_600,
+            superseded_reads: 108,
+            folded_outputs: 102,
+        });
+        assert_eq!(state.meta.context_used, 310_600);
+
+        state.apply_agent_event(AgentEvent::AutoCompact {
+            conversation: 290_000,
+            overhead: 20_600,
+            reserved: 32_768,
+            threshold: 234_086,
+            context_tokens: 260_096,
+        });
+        let Some(TranscriptEntry::Assistant(block)) = state.transcript.last() else {
+            panic!("expected assistant turn");
+        };
+        let notice_texts: Vec<&str> = block
+            .segments
+            .iter()
+            .filter_map(|s| match s {
+                AssistantSegment::Notice { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            notice_texts
+                .iter()
+                .any(|t| t.contains("auto-compact at 90%") && !t.contains("234086%")),
+            "expected percentage threshold, got: {notice_texts:?}"
+        );
+    }
+
+    #[test]
+    fn compaction_progress_preserves_original_started_at_timestamp() {
+        let mut state = TuiState::new(SessionMeta::default());
+        state.apply_agent_event(AgentEvent::Compacting {
+            before: 250_000,
+            context_tokens: 260_000,
+        });
+        let initial_started = state.working.as_ref().unwrap().started_at;
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        state.apply_agent_event(AgentEvent::CompactionProgress {
+            fraction: 0.33,
+            fragment: 0,
+            stage: SummaryStage::Writing {
+                summary_bytes: 1400,
+                reasoning_bytes: 0,
+                expected: 6800,
+            },
+        });
+        assert_eq!(state.working.as_ref().unwrap().started_at, initial_started);
+    }
 }

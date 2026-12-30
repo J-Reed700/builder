@@ -7,9 +7,9 @@ pub mod sidebar;
 pub mod transcript;
 pub mod welcome;
 
-use super::markdown_lines::{fit_cells, fit_path_tail, rcolor};
+use super::markdown_lines::{fit_cells, rcolor};
 use super::state::{ClickTarget, HitRegion, TuiState};
-use crate::terminal::ui::theme::{Polarity, Theme};
+use crate::terminal::ui::theme::{ColorDepth, Polarity, Theme};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color as RColor, Modifier, Style as RStyle};
@@ -23,6 +23,8 @@ use unicode_width::UnicodeWidthStr;
 pub const SIDEBAR_MIN_COLS: u16 = 108;
 /// Fixed width of the Mission Control sidebar when visible.
 pub const SIDEBAR_WIDTH: u16 = 36;
+/// Unified readable column measure shared across transcript cards, code panels, and diffs.
+pub const TRANSCRIPT_MEASURE: usize = 96;
 
 /// Output of a full-screen render pass.
 #[derive(Debug, Default)]
@@ -132,6 +134,97 @@ pub fn render_workspace(state: &TuiState, buf: &mut Buffer, styled: bool) -> Fra
     }
 }
 
+/// Extract a crisp workspace breadcrumb (e.g. `~/Code/acme` or `acme` for noisy temp paths).
+pub fn workspace_breadcrumb(raw: &str, max_cells: usize) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if (trimmed.contains("/var/folders/")
+        || trimmed.contains("/tmp/")
+        || trimmed.starts_with("/T/"))
+        && let Some(base) = trimmed.rsplit('/').next()
+        && !base.is_empty()
+    {
+        return fit_cells(base, max_cells);
+    }
+    super::markdown_lines::fit_path_tail(trimmed, max_cells)
+}
+
+/// Smooth 1/8th-cell precision progress gauge (`█▉▊▋▌▍▎▏`) on a clean recessed track.
+pub fn smooth_bar_spans(
+    pct: usize,
+    width: usize,
+    fill_fg: RColor,
+    track_bg: RColor,
+    empty_fg: RColor,
+    styled: bool,
+) -> Vec<Span<'static>> {
+    const EIGHTHS: [char; 8] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉'];
+    let w = width.max(1);
+    let clamped = pct.min(100);
+    let total_eighths = if clamped == 0 {
+        0
+    } else {
+        ((clamped * w * 8) + 50) / 100
+    };
+    let total_eighths = total_eighths.min(w * 8);
+    let full = total_eighths / 8;
+    let rem = total_eighths % 8;
+    let empty = w.saturating_sub(full + usize::from(rem > 0));
+
+    let fill_style = if styled {
+        RStyle::default().fg(fill_fg).bg(track_bg)
+    } else {
+        RStyle::default()
+    };
+    let empty_style = if styled {
+        RStyle::default().fg(empty_fg).bg(track_bg)
+    } else {
+        RStyle::default()
+    };
+
+    let mut spans = Vec::with_capacity(3);
+    if full > 0 {
+        spans.push(Span::styled("█".repeat(full), fill_style));
+    }
+    if rem > 0 {
+        spans.push(Span::styled(EIGHTHS[rem].to_string(), fill_style));
+    }
+    if empty > 0 {
+        spans.push(Span::styled("─".repeat(empty), empty_style));
+    }
+    spans
+}
+
+/// Linearly interpolate two RGB colors (`t` in `0.0..=1.0`).
+pub fn lerp_rgb(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |x: u8, y: u8| -> u8 {
+        ((f32::from(x) * (1.0 - t) + f32::from(y) * t).round()).clamp(0.0, 255.0) as u8
+    };
+    (mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
+}
+
+/// Blend an accent color lightly into a base surface to create a tinted semantic pill background.
+pub fn tint_surface(
+    accent: crate::terminal::ui::theme::Color,
+    base: crate::terminal::ui::theme::Color,
+    theme: Theme,
+) -> RColor {
+    if theme.depth == ColorDepth::TrueColor {
+        let ratio = if theme.polarity == Polarity::Dark {
+            0.16
+        } else {
+            0.12
+        };
+        let (r, g, b) = lerp_rgb(base.rgb, accent.rgb, ratio);
+        RColor::Rgb(r, g, b)
+    } else {
+        rcolor(theme.surfaces().badge_bg, theme)
+    }
+}
+
 fn render_top_bar(
     state: &TuiState,
     area: Rect,
@@ -170,7 +263,7 @@ fn render_top_bar(
         st
     };
 
-    // Left cluster: ◆ BUILDOG  ╱╱╱  ~/workspace  ⎇ branch  · session
+    // Left cluster: ◆ BUILDOG  ╱╱╱  acme › ⎇ main  #session
     let mut left_spans: Vec<Span<'static>> = vec![
         Span::styled(" ◆ ", s(accent_fg, bar_bg, true)),
         Span::styled("BUILDOG", s(primary_fg, bar_bg, true)),
@@ -182,44 +275,48 @@ fn render_top_bar(
         left_spans.push(Span::styled("╱", s(sec_accent, bar_bg, true)));
     }
     if !state.meta.workspace_short.is_empty() {
-        let ws = fit_path_tail(&state.meta.workspace_short, 28);
+        let ws = workspace_breadcrumb(&state.meta.workspace_short, 26);
         left_spans.push(Span::styled(
             format!("  {ws}"),
-            s(secondary_fg, bar_bg, false),
+            s(primary_fg, bar_bg, false),
         ));
     }
     if let Some(branch) = state.meta.branch.as_deref()
         && area.width >= 62
     {
         let br = fit_cells(branch, 20);
-        left_spans.push(Span::styled(
-            format!("  ⎇ {br}"),
-            s(accent_fg, bar_bg, false),
-        ));
+        left_spans.push(Span::styled(" › ", s(hairline_fg, bar_bg, false)));
+        left_spans.push(Span::styled(format!("⎇ {br}"), s(accent_fg, bar_bg, false)));
     }
     if !state.meta.session_id.is_empty() && area.width >= 96 {
         let sid = crate::terminal::ui::short_id(&state.meta.session_id);
         left_spans.push(Span::styled(
-            format!("  · #{sid}"),
+            format!("  #{sid}"),
             s(muted_fg, bar_bg, false),
         ));
     }
 
-    // Right cluster: [MODE]  model  ██░░ 18%  [^B]
+    // Right cluster: [MODE]  model  ███─── 18%  ◧ ^B
     let mut right_spans: Vec<Span<'static>> = Vec::new();
-    let (mode_label, mode_fg) = if state.meta.plan_mode {
-        (" PLAN ", sec_accent)
+    let (mode_label, mode_color) = if state.meta.plan_mode {
+        (" ◈ PLAN ", surfaces.accent_secondary)
     } else if state.meta.paused {
-        (" PAUSED ", warning_fg)
+        (" ⏸ PAUSED ", theme.palette.warning)
     } else {
         match state.meta.approval {
-            Some(builder_app::agent::ApprovalMode::Trust) => (" AUTO ", success_fg),
-            Some(builder_app::agent::ApprovalMode::ReadOnly) => (" READ-ONLY ", muted_fg),
-            Some(builder_app::agent::ApprovalMode::Ask) => (" ASK ", warning_fg),
-            None => (" READY ", accent_fg),
+            Some(builder_app::agent::ApprovalMode::Trust) => (" ● AUTO ", theme.palette.success),
+            Some(builder_app::agent::ApprovalMode::ReadOnly) => {
+                (" ○ READ-ONLY ", surfaces.text_muted)
+            }
+            Some(builder_app::agent::ApprovalMode::Ask) => (" ◇ ASK ", theme.palette.warning),
+            None => (" ● READY ", theme.palette.accent),
         }
     };
-    right_spans.push(Span::styled(mode_label, s(mode_fg, badge_bg, true)));
+    let mode_bg = tint_surface(mode_color, surfaces.sidebar_bg, theme);
+    right_spans.push(Span::styled(
+        mode_label,
+        s(rcolor(mode_color, theme), mode_bg, true),
+    ));
 
     if !state.meta.model.is_empty() && area.width >= 76 {
         let model = fit_cells(&state.meta.model, 28);
@@ -234,21 +331,19 @@ fn render_top_bar(
         && area.width >= 88
     {
         let pct = state.meta.context_used.saturating_mul(100) / limit.max(1);
-        let bar_cells = 6usize;
-        let filled = (pct.min(100) * bar_cells).div_ceil(100).min(bar_cells);
         let bar_color = match pct {
             0..=59 => success_fg,
             60..=84 => warning_fg,
             _ => danger_fg,
         };
         right_spans.push(Span::styled("  ", s(muted_fg, bar_bg, false)));
-        right_spans.push(Span::styled(
-            "█".repeat(filled),
-            s(bar_color, bar_bg, false),
-        ));
-        right_spans.push(Span::styled(
-            "░".repeat(bar_cells - filled),
-            s(hairline_fg, bar_bg, false),
+        right_spans.extend(smooth_bar_spans(
+            pct,
+            7,
+            bar_color,
+            bar_bg,
+            hairline_fg,
+            styled,
         ));
         right_spans.push(Span::styled(format!(" {pct}%"), s(muted_fg, bar_bg, false)));
     }
@@ -263,7 +358,7 @@ fn render_top_bar(
         ""
     };
     if !sb_badge.is_empty() {
-        right_spans.push(Span::styled(" ", s(muted_fg, bar_bg, false)));
+        right_spans.push(Span::styled("  ", s(muted_fg, bar_bg, false)));
         right_spans.push(Span::styled(sb_badge, s(muted_fg, badge_bg, false)));
     }
     right_spans.push(Span::styled(" ", s(muted_fg, bar_bg, false)));
@@ -316,8 +411,7 @@ fn apply_live_shaders(
     working_area: Option<Rect>,
     theme: Theme,
 ) {
-    // Only apply subtle HSL shimmer on dark/light TrueColor terminals; 256-color stays crisp.
-    if theme.depth != crate::terminal::ui::theme::ColorDepth::TrueColor {
+    if theme.depth != ColorDepth::TrueColor {
         return;
     }
     let phase_ms = state.elapsed_ms() % 1800;
@@ -363,13 +457,41 @@ pub fn fill_rect_bg(buf: &mut Buffer, rect: Rect, bg: RColor) {
     }
 }
 
-/// Apply `dim` modifier across every cell in `rect` to create a floating-modal backdrop scrim.
-pub fn dim_backdrop(buf: &mut Buffer, rect: Rect) {
+/// Apply a true RGB translucent backdrop scrim across `rect` so floating modals
+/// physically lift off the workspace with desktop-class depth.
+pub fn dim_backdrop(buf: &mut Buffer, rect: Rect, theme: Theme) {
     let clipped = buf.area().intersection(rect);
+    let truecolor = theme.depth == ColorDepth::TrueColor;
+    let scrim_target = match theme.polarity {
+        Polarity::Dark => (4u8, 6u8, 10u8),
+        Polarity::Light => (196u8, 206u8, 222u8),
+    };
+    let fg_ratio = match theme.polarity {
+        Polarity::Dark => 0.62,
+        Polarity::Light => 0.52,
+    };
+    let bg_ratio = match theme.polarity {
+        Polarity::Dark => 0.55,
+        Polarity::Light => 0.36,
+    };
+
     for y in clipped.top()..clipped.bottom() {
         for x in clipped.left()..clipped.right() {
             if let Some(cell) = buf.cell_mut((x, y)) {
-                let st = cell.style().add_modifier(Modifier::DIM);
+                let mut st = cell.style();
+                if truecolor {
+                    if let Some(RColor::Rgb(r, g, b)) = st.fg {
+                        let (nr, ng, nb) = lerp_rgb((r, g, b), scrim_target, fg_ratio);
+                        st.fg = Some(RColor::Rgb(nr, ng, nb));
+                    }
+                    if let Some(RColor::Rgb(r, g, b)) = st.bg {
+                        let (nr, ng, nb) = lerp_rgb((r, g, b), scrim_target, bg_ratio);
+                        st.bg = Some(RColor::Rgb(nr, ng, nb));
+                    }
+                    st = st.remove_modifier(Modifier::BOLD);
+                } else {
+                    st = st.add_modifier(Modifier::DIM);
+                }
                 cell.set_style(st);
             }
         }

@@ -8,7 +8,7 @@
 //! again from the router's own table, so what is shown is what a run would do.
 use super::menu::{self, Row, Value, View};
 use builder_config::MAX_REVIEW_CYCLES_LIMIT;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::io;
 
 /// The profile and model a role's target resolves to, and its endpoint.
@@ -185,7 +185,7 @@ impl RoutingMenu {
     pub fn next(&mut self, view: &RoutingView) -> io::Result<Command> {
         loop {
             self.draw(view)?;
-            let Event::Key(key) = event::read()? else {
+            let Some(key) = menu::read_key(false)? else {
                 continue;
             };
             if let Some(command) = self.key(key, view) {

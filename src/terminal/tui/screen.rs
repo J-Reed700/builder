@@ -110,32 +110,6 @@ impl TuiScreen {
         }
     }
 
-    /// Temporarily yield control to an in-process alternate-screen menu
-    /// (`/settings`, `/routing`, `/memory`, `/model`) while keeping the
-    /// alternate screen open so the terminal does not flicker.
-    pub fn suspend_for_subscreen(&mut self) {
-        if self.suspended {
-            return;
-        }
-        self.disable_modes();
-        let _ = execute!(io::stdout(), Clear(ClearType::All), cursor::MoveTo(0, 0));
-        self.suspended = true;
-        self.invalidate();
-    }
-
-    /// Resume after an in-process alternate-screen menu finishes.
-    pub fn resume_from_subscreen(&mut self) -> io::Result<()> {
-        if !self.suspended {
-            return Ok(());
-        }
-        // Sub-screens drop their inner `menu::Screen` without disabling raw mode,
-        // so re-arming modes and clearing the buffer brings the workspace back cleanly.
-        self.suspended = false;
-        self.enable_modes()?;
-        self.invalidate();
-        Ok(())
-    }
-
     /// Fully leave the alternate screen and raw mode so an external process
     /// such as `$EDITOR` (`Ctrl+G`) can own the terminal cleanly.
     pub fn suspend_for_external(&mut self) {

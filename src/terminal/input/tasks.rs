@@ -8,16 +8,16 @@ use crate::terminal::input::{
     menu::{self, Row, Screen, Value, View},
     subagents::{compact_tokens, format_context, format_elapsed},
 };
+use crate::terminal::tui::{events, render::modals::centered_rect};
 use crate::terminal::ui::{safe, short_id, theme};
 use crossterm::{
     cursor,
     event::{
-        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind,
-        KeyModifiers,
+        DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind, KeyModifiers,
     },
-    execute, queue,
-    terminal::{self, Clear, ClearType},
+    execute, terminal,
 };
+use ratatui::layout::Rect;
 use std::io::{self, Write};
 use unicode_width::UnicodeWidthStr;
 
@@ -156,12 +156,9 @@ pub fn browse_tasks(entries: &[TaskEntry], plain: bool) -> io::Result<TasksOutco
         };
         menu::draw(&view, &mut scroll)?;
 
-        let Event::Key(key) = event::read()? else {
+        let Some(key) = menu::read_key(false)? else {
             continue;
         };
-        if key.kind == KeyEventKind::Release {
-            continue;
-        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => return Ok(TasksOutcome::Close),
@@ -202,7 +199,10 @@ impl PasteModeGuard {
 
 impl Drop for PasteModeGuard {
     fn drop(&mut self) {
-        let _ = execute!(io::stdout(), DisableBracketedPaste, cursor::Hide);
+        // The chat underneath takes pastes too, and goes on needing them.
+        if !crate::terminal::tui::is_active() {
+            let _ = execute!(io::stdout(), DisableBracketedPaste, cursor::Hide);
+        }
     }
 }
 
@@ -348,29 +348,21 @@ pub fn view_transcript(view: &TranscriptView, plain: bool) -> io::Result<Transcr
 
     loop {
         let (cols, rows) = terminal::size()?;
-        let width = (cols as usize).clamp(24, 140);
-        let body_lines = build_transcript_lines(&view.messages, width.saturating_sub(4));
-        let header_rows = 3usize;
-        let footer_rows = if composing { 3usize } else { 2usize };
-        let viewport = (rows as usize)
-            .saturating_sub(header_rows + footer_rows)
-            .max(1);
+        let (dialog, viewport) = transcript_layout(menu::dialog_area(cols, rows), composing);
+        let width = usize::from(dialog.width).saturating_sub(6);
+        let body_lines = build_transcript_lines(&view.messages, width);
         let max_scroll = body_lines.len().saturating_sub(viewport);
         if scroll > max_scroll {
             scroll = max_scroll;
         }
 
-        draw_transcript(
-            view,
-            &body_lines,
-            scroll,
-            viewport,
-            width,
-            composing,
-            &draft,
-        )?;
+        draw_transcript(view, &body_lines, scroll, composing, &draft)?;
 
-        let event = event::read()?;
+        let event = events::wait()?;
+        if let Some(lines) = events::wheel(&event)? {
+            scroll = scroll.saturating_add_signed(lines).min(max_scroll);
+            continue;
+        }
         if composing {
             match handle_compose_event(&mut draft, event) {
                 ComposeAction::Continue => {}
@@ -413,6 +405,16 @@ pub fn view_transcript(view: &TranscriptView, plain: bool) -> io::Result<Transcr
     }
 }
 
+/// The transcript dialog inside `area`, and how many transcript rows it shows:
+/// what its border, the two header rows and the footer leave.
+fn transcript_layout(area: Rect, composing: bool) -> (Rect, usize) {
+    let width = area.width.saturating_sub(4).clamp(44, 114);
+    let height = area.height.saturating_sub(2).clamp(10, 42);
+    let rect = centered_rect(area, width, height);
+    let chrome = if composing { 7 } else { 6 };
+    (rect, usize::from(rect.height.saturating_sub(chrome)).max(1))
+}
+
 fn build_transcript_lines(messages: &[(String, String)], width: usize) -> Vec<String> {
     let mut out = Vec::new();
     for (role, body) in messages {
@@ -442,19 +444,16 @@ fn draw_transcript(
     view: &TranscriptView,
     body_lines: &[String],
     scroll: usize,
-    viewport: usize,
-    width: usize,
     composing: bool,
     draft: &Buffer,
 ) -> io::Result<()> {
-    let mut out = io::stdout().lock();
-    queue!(
-        out,
-        terminal::BeginSynchronizedUpdate,
-        cursor::Hide,
-        cursor::MoveTo(0, 0),
-        Clear(ClearType::All)
-    )?;
+    use crate::terminal::tui::markdown_lines::{ansi_to_ratatui_line, fit_cells, rcolor};
+    use crate::terminal::tui::render::{fill_rect_bg, modals::paint_modal_shadow};
+    use ratatui::buffer::Buffer as RBuf;
+    use ratatui::style::{Modifier, Style as RStyle};
+    use ratatui::text::{Line, Span};
+    use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Widget};
+
     let ctx = format_context(view.context_used, view.context_window)
         .map(|c| format!(" · {c}"))
         .unwrap_or_default();
@@ -465,57 +464,143 @@ fn draw_transcript(
         view.actions,
         format_elapsed(view.elapsed_ms)
     );
-    write!(
-        out,
-        "  {} {}\r\n  {}\r\n  {}\r\n",
-        theme::title(&safe(&view.description)),
-        theme::muted(&format!("({})", safe(short_id(&view.session_id)))),
-        theme::muted(&safe(&meta)),
-        theme::border(&"─".repeat(width.saturating_sub(4)))
-    )?;
-    let mut printed_body = 0usize;
-    for line in body_lines.iter().skip(scroll).take(viewport) {
-        write!(out, "{line}\r\n")?;
-        printed_body += 1;
+
+    let paint = |area: Rect, buf: &mut RBuf, active_theme: theme::Theme, styled: bool| {
+        let surfaces = active_theme.surfaces();
+        let modal_bg = rcolor(surfaces.card_bg, active_theme);
+        let code_bg = rcolor(surfaces.code_bg, active_theme);
+        let input_bg = rcolor(surfaces.elevated_bg, active_theme);
+        let border_fg = rcolor(surfaces.border_focus, active_theme);
+        let hairline_fg = rcolor(surfaces.hairline, active_theme);
+        let accent_fg = rcolor(active_theme.palette.accent, active_theme);
+        let primary_fg = rcolor(surfaces.text_primary, active_theme);
+        let secondary_fg = rcolor(surfaces.text_secondary, active_theme);
+        let muted_fg = rcolor(surfaces.text_muted, active_theme);
+
+        let s = |fg, bg, bold| -> RStyle {
+            if !styled {
+                return RStyle::default();
+            }
+            let mut st = RStyle::default().fg(fg).bg(bg);
+            if bold {
+                st = st.add_modifier(Modifier::BOLD);
+            }
+            st
+        };
+
+        let (rect, body_h) = transcript_layout(area, composing);
+        if styled {
+            paint_modal_shadow(buf, rect, area, active_theme);
+            fill_rect_bg(buf, rect, modal_bg);
+        }
+
+        let title = fit_cells(&view.description, usize::from(rect.width) / 2);
+        let sid = safe(short_id(&view.session_id));
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(s(border_fg, modal_bg, false))
+            .title_top(Line::from(vec![
+                Span::styled(" ◈ ", s(accent_fg, modal_bg, true)),
+                Span::styled(format!("{title} "), s(primary_fg, modal_bg, true)),
+            ]))
+            .title_top(
+                Line::from(Span::styled(
+                    format!(" #{sid} "),
+                    s(muted_fg, modal_bg, false),
+                ))
+                .right_aligned(),
+            );
+        let inner = block.inner(rect);
+        block.render(rect, buf);
+        if inner.height < 4 {
+            return None;
+        }
+
+        // Meta bar + hairline.
+        Paragraph::new(Line::from(Span::styled(
+            format!(
+                "  {}",
+                fit_cells(&meta, usize::from(inner.width).saturating_sub(3))
+            ),
+            s(muted_fg, modal_bg, false),
+        )))
+        .render(Rect::new(inner.x, inner.y, inner.width, 1), buf);
+        Paragraph::new(Line::from(Span::styled(
+            "─".repeat(usize::from(inner.width)),
+            s(hairline_fg, modal_bg, false),
+        )))
+        .render(Rect::new(inner.x, inner.y + 1, inner.width, 1), buf);
+
+        let footer_h: u16 = if composing { 3 } else { 2 };
+        let base_body = s(secondary_fg, code_bg, false);
+        for (idx, line) in body_lines.iter().skip(scroll).take(body_h).enumerate() {
+            let rrect = Rect::new(inner.x, inner.y + 2 + idx as u16, inner.width, 1);
+            if styled {
+                fill_rect_bg(buf, rrect, code_bg);
+            }
+            let parsed = ansi_to_ratatui_line(line, base_body, styled);
+            Paragraph::new(parsed).render(rrect, buf);
+        }
+
+        let sep_y = inner.bottom().saturating_sub(footer_h);
+        Paragraph::new(Line::from(Span::styled(
+            "─".repeat(usize::from(inner.width)),
+            s(hairline_fg, modal_bg, false),
+        )))
+        .render(Rect::new(inner.x, sep_y, inner.width, 1), buf);
+
+        if composing {
+            let prompt_label = "Message agent › ";
+            let input_y = sep_y + 1;
+            let input_rect = Rect::new(inner.x, input_y, inner.width, 1);
+            if styled {
+                fill_rect_bg(buf, input_rect, input_bg);
+            }
+            let input_w = usize::from(inner.width)
+                .saturating_sub(prompt_label.width() + 4)
+                .max(8);
+            let layout = Layout::new(draft, input_w);
+            let visible_line = layout.lines.get(layout.cursor.0).map_or("", String::as_str);
+            Paragraph::new(Line::from(vec![
+                Span::styled(format!("  {prompt_label}"), s(accent_fg, input_bg, true)),
+                Span::styled(safe(visible_line), s(primary_fg, input_bg, false)),
+            ]))
+            .render(input_rect, buf);
+            let hint_y = inner.bottom().saturating_sub(1);
+            Paragraph::new(Line::from(Span::styled(
+                "  enter send · ←/→ edit · ctrl+z undo · esc cancel",
+                s(muted_fg, modal_bg, false),
+            )))
+            .render(Rect::new(inner.x, hint_y, inner.width, 1), buf);
+            let cx = (inner.x + 2 + prompt_label.width() as u16 + layout.cursor.1 as u16)
+                .min(inner.right().saturating_sub(1));
+            Some((cx, input_y))
+        } else {
+            let stop_hint = if view.is_active { " · x stop" } else { "" };
+            let hint_y = inner.bottom().saturating_sub(1);
+            Paragraph::new(Line::from(Span::styled(
+                format!("  ↑/↓ scroll · m message agent{stop_hint} · esc back"),
+                s(muted_fg, modal_bg, false),
+            )))
+            .render(Rect::new(inner.x, hint_y, inner.width, 1), buf);
+            None
+        }
+    };
+
+    if crate::terminal::tui::is_active() {
+        return crate::terminal::tui::render_overlay(paint);
     }
-    write!(
-        out,
-        "  {}\r\n",
-        theme::border(&"─".repeat(width.saturating_sub(4)))
-    )?;
-    if composing {
-        let prompt_label = "Message agent ›";
-        let prefix_cells = 2 + prompt_label.width() + 1;
-        let input_width = width.saturating_sub(prefix_cells + 1).max(8);
-        let layout = Layout::new(draft, input_width);
-        let cursor_row = layout.cursor.0;
-        let visible_line = layout.lines.get(cursor_row).map_or("", String::as_str);
-        let prompt_screen_row = (3 + printed_body + 1) as u16;
-        let cursor_col = (prefix_cells + layout.cursor.1).min(width.saturating_sub(1)) as u16;
-        write!(
-            out,
-            "  {} {}\r\n  {}",
-            theme::accent(prompt_label),
-            safe(visible_line),
-            theme::muted("enter send · ←/→ edit · ctrl+z undo · esc cancel")
-        )?;
-        queue!(
-            out,
-            cursor::MoveTo(cursor_col, prompt_screen_row),
-            cursor::Show
-        )?;
-    } else {
-        let stop_hint = if view.is_active { " · x stop" } else { "" };
-        write!(
-            out,
-            "  {}",
-            theme::muted(&format!(
-                "↑/↓ scroll · m message agent{stop_hint} · esc back"
-            ))
-        )?;
-    }
-    queue!(out, terminal::EndSynchronizedUpdate)?;
-    out.flush()
+
+    let (cols, rows) = terminal::size()?;
+    let area = Rect::new(0, 0, cols.max(20), rows.max(8));
+    let mut buf = RBuf::empty(area);
+    let active_theme = theme::current();
+    let styled = console::colors_enabled();
+    menu::paint_standalone_backdrop(area, &mut buf, active_theme, styled);
+    let body = menu::dialog_area(cols, rows);
+    let cursor = paint(body, &mut buf, active_theme, styled);
+    menu::flush_standalone_buffer(&buf, cursor, styled)
 }
 
 #[cfg(test)]
