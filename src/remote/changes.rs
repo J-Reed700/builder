@@ -15,7 +15,7 @@ use axum::{
     routing::get,
 };
 use builder_tools::security::redact::redact_secrets;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{path::Path, process::Command, sync::Arc};
 
@@ -106,57 +106,103 @@ impl<'a> Git<'a> {
     }
 }
 
-fn collect_changes(policy: &Policy) -> Result<Value, FileError> {
-    let git = &Git::new(policy.root());
+/// The files that differ from the last commit, with their status letter, or
+/// `None` outside a git repository.
+fn changed_files(git: &Git<'_>) -> Option<Vec<(&'static str, String)>> {
     let inside = git
         .output(&["rev-parse", "--is-inside-work-tree"])
         .is_some_and(|out| {
             out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true"
         });
     if !inside {
+        return None;
+    }
+    let prefix = git
+        .output(&["rev-parse", "--show-prefix"])
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        .unwrap_or_default();
+    let status = git
+        .output(&[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--",
+            ".",
+        ])
+        .filter(|out| out.status.success());
+    Some(
+        status
+            .map(|out| parse_porcelain_z(&out.stdout, &prefix))
+            .unwrap_or_default(),
+    )
+}
+
+/// How much a folder differs from its last commit.
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+pub(super) struct ChangeCounts {
+    pub(super) files: usize,
+    pub(super) added: usize,
+    pub(super) removed: usize,
+}
+
+/// The size of the changes [`collect_changes`] would show, without making a
+/// diff of each file.
+pub(super) fn count_changes(policy: &Policy) -> ChangeCounts {
+    let git = &Git::new(policy.root());
+    let mut counts = ChangeCounts::default();
+    for (status, path) in changed_files(git).unwrap_or_default() {
+        if !policy.allows_relative_path(&path) {
+            continue;
+        }
+        counts.files += 1;
+        if status == "?"
+            && let Ok(contents) = policy.read(&path, MAX_UNTRACKED_BYTES)
+        {
+            counts.added += contents.text.lines().count();
+        }
+    }
+    let tracked = git.output(&[
+        "diff",
+        "--numstat",
+        "-z",
+        "--no-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--relative",
+        "HEAD",
+        "--",
+        ".",
+    ]);
+    let tracked = tracked.map(|out| out.stdout).unwrap_or_default();
+    for line in String::from_utf8_lossy(&tracked).split('\0') {
+        // `added<TAB>removed<TAB>path`, with `-` for the lines of a binary file.
+        let mut fields = line.splitn(3, '\t');
+        if let (Some(added), Some(removed), Some(path)) =
+            (fields.next(), fields.next(), fields.next())
+            && policy.allows_relative_path(path)
+        {
+            counts.added += added.parse().unwrap_or(0);
+            counts.removed += removed.parse().unwrap_or(0);
+        }
+    }
+    counts
+}
+
+pub(super) fn collect_changes(policy: &Policy) -> Result<Value, FileError> {
+    let git = &Git::new(policy.root());
+    let Some(entries) = changed_files(git) else {
         return Ok(json!({
             "is_git": false,
             "files": [],
             "summary": { "files": 0, "added": 0, "removed": 0 },
             "truncated": false
         }));
-    }
-
-    let prefix = git
-        .output(&["rev-parse", "--show-prefix"])
-        .filter(|out| out.status.success())
-        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
-        .unwrap_or_default();
-
+    };
     let has_head = git
         .output(&["rev-parse", "--verify", "HEAD"])
         .is_some_and(|out| out.status.success());
-
-    let Some(status_out) = git.output(&[
-        "status",
-        "--porcelain=v1",
-        "-z",
-        "--untracked-files=all",
-        "--",
-        ".",
-    ]) else {
-        return Ok(json!({
-            "is_git": true,
-            "files": [],
-            "summary": { "files": 0, "added": 0, "removed": 0 },
-            "truncated": false
-        }));
-    };
-    if !status_out.status.success() {
-        return Ok(json!({
-            "is_git": true,
-            "files": [],
-            "summary": { "files": 0, "added": 0, "removed": 0 },
-            "truncated": false
-        }));
-    }
-
-    let entries = parse_porcelain_z(&status_out.stdout, &prefix);
     let mut files = Vec::new();
     let mut total_bytes = 0usize;
     let mut total_added = 0usize;

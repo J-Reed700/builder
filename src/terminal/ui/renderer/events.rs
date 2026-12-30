@@ -419,23 +419,17 @@ impl Renderer {
             .tool_started_at
             .map_or(0.0, |time| time.elapsed().as_secs_f64());
         let parallel = !self.running.is_empty();
-        let entry = crate::terminal::ui::timeline::TimelineEntry {
-            name: name.clone(),
-            detail: detail.clone(),
-            note: note.clone(),
-            failed,
-            elapsed_ms: (elapsed * 1000.0).round() as u64,
-        };
         let wall_ms = (elapsed * 1000.0).round() as u64;
-        self.timeline
-            .push_entry(self.tool_batch_id, entry.clone(), wall_ms, parallel);
         if self.sync_session_timeline {
-            if self.tools == 1 {
-                crate::terminal::ui::timeline::clear_session_timeline();
-            }
             crate::terminal::ui::timeline::record_session_entry(
                 self.tool_batch_id,
-                entry,
+                crate::terminal::ui::timeline::TimelineEntry {
+                    name: name.clone(),
+                    detail: detail.clone(),
+                    note: note.clone(),
+                    failed,
+                    elapsed_ms: wall_ms,
+                },
                 wall_ms,
                 parallel,
             );

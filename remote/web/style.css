@@ -798,7 +798,7 @@ dialog.wide { width: min(740px, 94%); }
   .dialog-actions button { flex: 1; }
   .notifications { bottom: 12px; width: calc(100% - 24px); }
 }
-/* Mission Control: Worktree Swimlanes, Split Diff, Inline Comments, Time-Travel & MCP Apps */
+/* Subagents and their worktrees, split diffs with comments, turns, MCP apps */
 @keyframes pulseDot {
   0%, 100% { opacity: 1; transform: scale(1); }
   50% { opacity: 0.45; transform: scale(0.85); }
@@ -830,10 +830,8 @@ dialog.wide { width: min(740px, 94%); }
 .wt-card-status { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; font-weight: 600; flex-shrink: 0; }
 .wt-card-status[data-status="running"] { color: var(--cyan); }
 .wt-card-status[data-status="running"] .pulse-dot { background: var(--cyan); }
-.wt-card-status[data-status="waiting_for_slot"], .wt-card-status[data-status="review"] { color: var(--amber); }
-.wt-card-status[data-status="waiting_for_slot"] .pulse-dot, .wt-card-status[data-status="review"] .pulse-dot { background: var(--amber); }
-.wt-card-status[data-status="ready"] { color: var(--green); }
-.wt-card-status[data-status="failed"], .wt-card-status[data-status="stopped"] { color: var(--rose); }
+.wt-card-status[data-status="waiting_for_slot"], .wt-card-status[data-status="waiting_approval"] { color: var(--amber); }
+.wt-card-status[data-status="waiting_for_slot"] .pulse-dot, .wt-card-status[data-status="waiting_approval"] .pulse-dot { background: var(--amber); }
 .wt-card-meta { font: 11px var(--mono); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .agents-control-center {
@@ -856,13 +854,10 @@ dialog.wide { width: min(740px, 94%); }
 }
 .agent-cc-badge[data-status="running"] { background: var(--cyan-soft); color: var(--cyan); border-color: var(--cyan-line); }
 .agent-cc-badge[data-status="running"] .pulse-dot { background: var(--cyan); }
-.agent-cc-badge[data-status="waiting_for_slot"], .agent-cc-badge[data-status="review"], .agent-cc-badge[data-status="waiting_approval"] {
+.agent-cc-badge[data-status="waiting_for_slot"], .agent-cc-badge[data-status="waiting_approval"] {
   background: var(--amber-soft); color: var(--amber); border-color: var(--amber-line);
 }
-.agent-cc-badge[data-status="waiting_for_slot"] .pulse-dot, .agent-cc-badge[data-status="review"] .pulse-dot { background: var(--amber); }
-.agent-cc-badge[data-status="ready"], .agent-cc-badge[data-status="completed"] {
-  background: var(--green-soft); color: var(--green); border-color: var(--green-line);
-}
+.agent-cc-badge[data-status="waiting_for_slot"] .pulse-dot, .agent-cc-badge[data-status="waiting_approval"] .pulse-dot { background: var(--amber); }
 .agent-cc-badge[data-status="failed"], .agent-cc-badge[data-status="stopped"] {
   background: var(--rose-soft); color: var(--rose); border-color: var(--rose-line);
 }
@@ -924,7 +919,7 @@ dialog.wide { width: min(740px, 94%); }
 .tt-label { font: 11.5px var(--mono); color: var(--cyan); }
 #btn-tt-fork { border: 1px solid var(--accent-ring); background: var(--accent-soft); color: var(--cyan); font-size: 11.5px; padding: 3px 9px; }
 #tt-slider { width: 100%; accent-color: var(--accent); cursor: pointer; }
-.tt-flamegraph { display: flex; height: 10px; border-radius: 999px; overflow: hidden; background: var(--code-bg); border: 1px solid var(--line); }
+.tt-tokens { display: flex; height: 10px; border-radius: 999px; overflow: hidden; background: var(--code-bg); border: 1px solid var(--line); }
 .fg-seg { height: 100%; transition: width 180ms ease; }
 .fg-sys { background: var(--accent); }
 .fg-read { background: var(--green); }

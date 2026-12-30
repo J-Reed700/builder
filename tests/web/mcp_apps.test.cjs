@@ -101,6 +101,8 @@ describe('sandboxed MCP App widgets', () => {
       tool: 'run_suite',
       arguments: { filter: 'auth' },
       session: 'one',
+      approval: 'ask',
+      plan_mode: false,
     });
     expect(fakeWin.postMessage).toHaveBeenLastCalledWith({ type: 'mcp_app_result', ok: true, text: 'PASS 29ms' }, '*');
 
@@ -111,7 +113,18 @@ describe('sandboxed MCP App widgets', () => {
       tool: 'run_suite',
       arguments: {},
       session: 'one',
+      approval: 'ask',
+      plan_mode: false,
     });
+
+    // The composer's mode goes with the call, as it does with a run.
+    await app.change('approval-mode', 'read-only');
+    await app.click('plan-toggle');
+    window.dispatchEvent(new MessageEvent('message', { source: fakeWin, data: { type: 'mcp_app_action' } }));
+    await app.flush();
+    expect(post('/api/mcp/apps/call')).toMatchObject({ approval: 'read-only', plan_mode: true });
+    await app.change('approval-mode', 'ask');
+    await app.click('plan-toggle');
 
     // 202 awaiting_approval surfaces approval card, allows completion to update iframe, and denial notifies iframe.
     route('/api/mcp/apps/call', {

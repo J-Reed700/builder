@@ -77,5 +77,6 @@
   "subagents": [],
   "subagent_version": 0,
   "subagent_approvals": [],
+  "subagent_slots": [],
   "max_concurrent_runs": 4
 }

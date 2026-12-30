@@ -1,22 +1,15 @@
-//! Collapsible tool timeline model and renderer for completed tool batches.
-//!
-//! Tracks grouped tool calls with wall-clock timing, supports per-group or
-//! global collapse/expand (`Ctrl+O`), and renders OSC 8 file hyperlinks when
-//! styled & supported.
-
-use super::ansi::file_hyperlink_with_label;
-use super::safe;
-use super::theme::Theme;
-use std::path::Path;
+//! The tools a turn ran, listed under the composer: one line, or with `Ctrl+O`
+//! a tree of each batch.
+use super::{renderer::tool_label, safe};
 use std::sync::{Mutex, OnceLock};
 
 static SESSION_TIMELINE: OnceLock<Mutex<ToolTimeline>> = OnceLock::new();
 
 fn session_timeline_slot() -> &'static Mutex<ToolTimeline> {
-    SESSION_TIMELINE.get_or_init(|| Mutex::new(ToolTimeline::new(true)))
+    SESSION_TIMELINE.get_or_init(|| Mutex::new(ToolTimeline::new()))
 }
 
-/// Record a completed tool entry in the interactive session timeline.
+/// Record a completed tool of the current turn.
 pub fn record_session_entry(
     batch_id: u64,
     entry: TimelineEntry,
@@ -28,53 +21,29 @@ pub fn record_session_entry(
     }
 }
 
-/// Clear stored tool batches in the interactive session timeline (preserving
-/// the user's collapse/expand preference).
+/// Forget the tools of the last turn. Whether the list is expanded stays.
 pub fn clear_session_timeline() {
     if let Ok(mut tl) = session_timeline_slot().lock() {
-        tl.clear();
+        tl.groups.clear();
     }
 }
 
-/// Toggle global collapse/expand on the session timeline (`Ctrl+O`), returning
-/// the new `collapsed` state.
+/// Expand or collapse the list (`Ctrl+O`); whether it is collapsed now.
 pub fn toggle_session_collapsed() -> bool {
-    if let Ok(mut tl) = session_timeline_slot().lock() {
-        tl.toggle_all()
-    } else {
-        true
-    }
+    session_timeline_slot().lock().is_ok_and(|mut tl| {
+        tl.collapsed = !tl.collapsed;
+        tl.collapsed
+    })
 }
 
-/// Current global collapsed state of the session timeline.
-pub fn session_collapsed() -> bool {
+/// The lines to show, newest last.
+pub fn session_timeline_lines() -> Vec<String> {
     session_timeline_slot()
         .lock()
-        .map_or(true, |tl| tl.default_collapsed)
+        .map_or_else(|_| Vec::new(), |tl| tl.render_lines())
 }
 
-/// Set the global collapsed state of the session timeline.
-pub fn set_session_collapsed(collapsed: bool) {
-    if let Ok(mut tl) = session_timeline_slot().lock() {
-        tl.set_all_collapsed(collapsed);
-    }
-}
-
-/// Render all batches currently held in the interactive session timeline.
-pub fn session_timeline_lines(
-    width: usize,
-    active_theme: Theme,
-    styled: bool,
-    hyperlinks: bool,
-    workspace: Option<&Path>,
-) -> Vec<String> {
-    let Ok(tl) = session_timeline_slot().lock() else {
-        return Vec::new();
-    };
-    tl.render_lines(width, active_theme, styled, hyperlinks, workspace)
-}
-
-/// One completed tool execution in a timeline batch.
+/// One completed tool call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TimelineEntry {
     pub name: String,
@@ -84,81 +53,30 @@ pub struct TimelineEntry {
     pub elapsed_ms: u64,
 }
 
-/// A sequential or parallel batch of tool calls that can collapse to one summary
-/// row or expand into a `├─` / `└─` tree.
+/// Calls that ran together.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BatchGroup {
-    pub id: u64,
-    pub entries: Vec<TimelineEntry>,
-    pub collapsed: bool,
-    pub wall_elapsed_ms: u64,
-    pub parallel: bool,
+struct BatchGroup {
+    id: u64,
+    entries: Vec<TimelineEntry>,
+    wall_elapsed_ms: u64,
+    parallel: bool,
 }
 
-impl BatchGroup {
-    pub fn has_failures(&self) -> bool {
-        self.entries.iter().any(|e| e.failed)
-    }
-
-    pub fn summary_line(&self, active_theme: Theme, styled: bool) -> String {
-        let count = self.entries.len();
-        let noun = if count == 1 { "tool" } else { "tools" };
-        let icon = if self.has_failures() {
-            active_theme.warning_styled("!", styled)
-        } else {
-            active_theme.success_styled("✓", styled)
-        };
-        let timing = format_ms(self.wall_elapsed_ms);
-        let mode = if self.parallel && count > 1 {
-            " · parallel"
-        } else {
-            ""
-        };
-        let toggle = if self.collapsed {
-            "[▸ expand]"
-        } else {
-            "[▾ collapse]"
-        };
-        let summary = format!("{count} {noun} completed");
-        let meta = format!("({timing}{mode}) {toggle}");
-        format!(
-            "  {icon} {} {}",
-            active_theme.bold_styled(&summary, styled),
-            active_theme.muted_styled(&meta, styled)
-        )
-    }
-}
-
-/// Ordered collection of tool batches in the active turn or session.
-#[derive(Clone, Debug, Default)]
-pub struct ToolTimeline {
+#[derive(Clone, Debug)]
+struct ToolTimeline {
     groups: Vec<BatchGroup>,
-    default_collapsed: bool,
+    collapsed: bool,
 }
 
 impl ToolTimeline {
-    pub fn new(default_collapsed: bool) -> Self {
+    fn new() -> Self {
         Self {
             groups: Vec::new(),
-            default_collapsed,
+            collapsed: true,
         }
     }
 
-    pub fn groups(&self) -> &[BatchGroup] {
-        &self.groups
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.groups.is_empty()
-    }
-
-    pub fn clear(&mut self) {
-        self.groups.clear();
-    }
-
-    /// Record a completed tool entry into batch `batch_id`, creating the group
-    /// if needed and updating wall-clock elapsed duration.
-    pub fn push_entry(
+    fn push_entry(
         &mut self,
         batch_id: u64,
         entry: TimelineEntry,
@@ -167,146 +85,88 @@ impl ToolTimeline {
     ) {
         if let Some(group) = self.groups.iter_mut().find(|g| g.id == batch_id) {
             group.wall_elapsed_ms = group.wall_elapsed_ms.max(wall_elapsed_ms);
-            group.parallel = group.parallel || parallel || !group.entries.is_empty();
+            group.parallel = true;
             group.entries.push(entry);
         } else {
             self.groups.push(BatchGroup {
                 id: batch_id,
                 entries: vec![entry],
-                collapsed: self.default_collapsed,
                 wall_elapsed_ms,
                 parallel,
             });
         }
     }
 
-    /// Toggle collapse state for `group_id`. Returns the new `collapsed` state
-    /// if the group exists.
-    pub fn toggle_collapsed(&mut self, group_id: u64) -> Option<bool> {
-        let group = self.groups.iter_mut().find(|g| g.id == group_id)?;
-        group.collapsed = !group.collapsed;
-        Some(group.collapsed)
-    }
-
-    /// Collapse or expand every batch group (`Ctrl+O`).
-    pub fn set_all_collapsed(&mut self, collapsed: bool) {
-        self.default_collapsed = collapsed;
-        for group in &mut self.groups {
-            group.collapsed = collapsed;
+    fn render_lines(&self) -> Vec<String> {
+        if self.groups.is_empty() {
+            return Vec::new();
         }
-    }
-
-    /// Toggle collapse/expand across all groups, returning the new global state.
-    pub fn toggle_all(&mut self) -> bool {
-        let any_expanded = self.groups.iter().any(|g| !g.collapsed);
-        let next = if self.groups.is_empty() {
-            !self.default_collapsed
-        } else {
-            any_expanded
-        };
-        self.set_all_collapsed(next);
-        next
-    }
-
-    /// Render a single batch group (summary row, plus `├─`/`└─` rows when expanded).
-    pub fn render_group_lines(
-        group: &BatchGroup,
-        width: usize,
-        active_theme: Theme,
-        styled: bool,
-        hyperlinks: bool,
-        workspace: Option<&Path>,
-    ) -> Vec<String> {
-        let mut lines = vec![group.summary_line(active_theme, styled)];
-        if group.collapsed {
-            return lines;
+        if self.collapsed {
+            let ms = self.groups.iter().map(|group| group.wall_elapsed_ms).sum();
+            let parallel = matches!(self.groups.as_slice(), [group] if group.parallel);
+            let entries = self.groups.iter().flat_map(|group| &group.entries);
+            return vec![summary_line(entries, ms, parallel, "[^O expand]")];
         }
-        let total = group.entries.len();
-        for (idx, entry) in group.entries.iter().enumerate() {
-            let branch = if idx + 1 == total { "└─" } else { "├─" };
-            let clean_name = safe(&entry.name);
-            let clean_detail = safe(&entry.detail);
-            let detail_text = if is_path_tool(&entry.name) && !clean_detail.is_empty() {
-                let (path_part, line) = split_path_and_line(&clean_detail);
-                let linked = file_hyperlink_with_label(
-                    workspace,
-                    path_part,
-                    &clean_detail,
-                    line,
-                    styled,
-                    hyperlinks,
-                );
-                active_theme.paint_fg(active_theme.palette.accent, &linked, styled)
-            } else {
-                active_theme.muted_styled(&clean_detail, styled)
-            };
-            let timing = format_ms(entry.elapsed_ms);
-            let timing_painted = if entry.failed {
-                active_theme.danger_styled(&format!("failed · {timing}"), styled)
-            } else {
-                active_theme.success_styled(&timing, styled)
-            };
-            let note_suffix = entry
-                .note
-                .as_deref()
-                .map(|n| safe(n.lines().next().unwrap_or("")))
-                .filter(|n| !n.is_empty() && n.len() <= 32)
-                .map(|n| format!(" ({n})"))
-                .unwrap_or_default();
-            let line = if detail_text.is_empty() {
-                format!("    {branch} {clean_name}{note_suffix}  {timing_painted}")
-            } else {
-                format!("    {branch} {clean_name} {detail_text}{note_suffix}  {timing_painted}")
-            };
-            let _ = width;
-            lines.push(line);
+        let mut lines = Vec::new();
+        for group in &self.groups {
+            lines.push(summary_line(
+                group.entries.iter(),
+                group.wall_elapsed_ms,
+                group.parallel,
+                "[^O collapse]",
+            ));
+            for (index, entry) in group.entries.iter().enumerate() {
+                let branch = if index + 1 == group.entries.len() {
+                    "└─"
+                } else {
+                    "├─"
+                };
+                lines.push(format!("    {branch} {}", entry_line(entry)));
+            }
         }
         lines
     }
-
-    /// Render all timeline groups for inline viewport or transcript display.
-    pub fn render_lines(
-        &self,
-        width: usize,
-        active_theme: Theme,
-        styled: bool,
-        hyperlinks: bool,
-        workspace: Option<&Path>,
-    ) -> Vec<String> {
-        let mut out = Vec::new();
-        for group in &self.groups {
-            out.extend(Self::render_group_lines(
-                group,
-                width,
-                active_theme,
-                styled,
-                hyperlinks,
-                workspace,
-            ));
-        }
-        out
-    }
 }
 
-fn is_path_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "read_file" | "edit_file" | "multi_edit" | "write_file" | "apply_patch"
+fn summary_line<'a>(
+    entries: impl Iterator<Item = &'a TimelineEntry> + Clone,
+    elapsed_ms: u64,
+    parallel: bool,
+    toggle: &str,
+) -> String {
+    let count = entries.clone().count();
+    let icon = if entries.clone().any(|entry| entry.failed) {
+        "!"
+    } else {
+        "✓"
+    };
+    let noun = if count == 1 { "tool" } else { "tools" };
+    let mode = if parallel && count > 1 {
+        " · parallel"
+    } else {
+        ""
+    };
+    format!(
+        "  {icon} {count} {noun} completed ({}{mode}) {toggle}",
+        format_ms(elapsed_ms)
     )
 }
 
-fn split_path_and_line(detail: &str) -> (&str, Option<usize>) {
-    if let Some((path, suffix)) = detail.rsplit_once(':')
-        && !path.is_empty()
-    {
-        let digits: String = suffix.chars().take_while(char::is_ascii_digit).collect();
-        if let Ok(line) = digits.parse::<usize>()
-            && line > 0
-        {
-            return (path, Some(line));
-        }
+fn entry_line(entry: &TimelineEntry) -> String {
+    let mut line = tool_label(&entry.name);
+    if !entry.detail.is_empty() {
+        line.push(' ');
+        line.push_str(&safe(&entry.detail));
     }
-    (detail, None)
+    if let Some(note) = entry.note.as_deref().and_then(|note| note.lines().next())
+        && !note.is_empty()
+        && note.len() <= 32
+    {
+        line.push_str(&format!(" ({})", safe(note)));
+    }
+    let failed = if entry.failed { "failed · " } else { "" };
+    line.push_str(&format!("  {failed}{}", format_ms(entry.elapsed_ms)));
+    line
 }
 
 fn format_ms(ms: u64) -> String {
@@ -321,103 +181,42 @@ fn format_ms(ms: u64) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn timeline_collapses_and_expands_with_osc8_links() {
-        let mut tl = ToolTimeline::new(true);
-        tl.push_entry(
-            1,
-            TimelineEntry {
-                name: "read_file".into(),
-                detail: "src/auth.rs".into(),
-                note: Some("214 lines".into()),
-                failed: false,
-                elapsed_ms: 18,
-            },
-            420,
-            true,
-        );
-        tl.push_entry(
-            1,
-            TimelineEntry {
-                name: "read_file".into(),
-                detail: "src/exec.rs".into(),
-                note: Some("410 lines".into()),
-                failed: false,
-                elapsed_ms: 24,
-            },
-            420,
-            true,
-        );
-        tl.push_entry(
-            1,
-            TimelineEntry {
-                name: "lsp".into(),
-                detail: "TokenStore::refresh".into(),
-                note: None,
-                failed: false,
-                elapsed_ms: 380,
-            },
-            420,
-            true,
-        );
-
-        let dark = Theme::dark_truecolor();
-        let collapsed = tl.render_lines(90, dark, false, false, None);
-        assert_eq!(collapsed.len(), 1);
-        assert!(
-            collapsed[0].contains("✓ 3 tools completed (420ms · parallel) [▸ expand]"),
-            "{collapsed:?}"
-        );
-
-        assert_eq!(tl.toggle_collapsed(1), Some(false));
-        let ws = tempfile::tempdir().unwrap();
-        let expanded = tl.render_lines(90, dark, true, true, Some(ws.path()));
-        assert_eq!(expanded.len(), 4);
-        assert!(console::strip_ansi_codes(&expanded[0]).contains("[▾ collapse]"));
-        assert!(expanded[1].contains("├─ read_file"));
-        assert!(
-            expanded[1].contains("\x1b]8;;file://"),
-            "expected OSC 8 link: {:?}",
-            expanded[1]
-        );
-        assert!(expanded[3].contains("└─ lsp"));
-
-        tl.set_all_collapsed(true);
-        assert!(tl.groups()[0].collapsed);
+    fn entry(name: &str, detail: &str, failed: bool) -> TimelineEntry {
+        TimelineEntry {
+            name: name.into(),
+            detail: detail.into(),
+            note: Some("10 lines".into()),
+            failed,
+            elapsed_ms: 24,
+        }
     }
 
     #[test]
-    fn session_timeline_records_toggles_and_clears() {
-        set_session_collapsed(true);
-        clear_session_timeline();
-        record_session_entry(
-            42,
-            TimelineEntry {
-                name: "read_file".into(),
-                detail: "src/main.rs".into(),
-                note: Some("10 lines".into()),
-                failed: false,
-                elapsed_ms: 15,
-            },
-            15,
-            false,
+    fn a_turn_takes_one_line_until_it_is_expanded() {
+        let mut tl = ToolTimeline::new();
+        assert!(tl.render_lines().is_empty());
+        tl.push_entry(1, entry("read_file", "src/auth.rs", false), 400, true);
+        tl.push_entry(1, entry("read_file", "src/exec.rs", false), 420, false);
+        assert_eq!(
+            tl.render_lines(),
+            ["  ✓ 2 tools completed (420ms · parallel) [^O expand]"]
         );
-        let dark = Theme::dark_256();
-        let collapsed = session_timeline_lines(80, dark, false, false, None);
-        assert_eq!(collapsed.len(), 1);
-        assert!(collapsed[0].contains("[▸ expand]"), "{collapsed:?}");
-
-        assert!(!toggle_session_collapsed());
-        let expanded = session_timeline_lines(80, dark, false, false, None);
-        assert_eq!(expanded.len(), 2);
-        assert!(expanded[0].contains("[▾ collapse]"), "{expanded:?}");
-        assert!(
-            expanded[1].contains("└─ read_file src/main.rs"),
-            "{expanded:?}"
+        tl.push_entry(2, entry("shell", "cargo test\x1b[2J", true), 1_580, false);
+        assert_eq!(
+            tl.render_lines(),
+            ["  ! 3 tools completed (2.00s) [^O expand]"]
         );
 
-        assert!(toggle_session_collapsed());
-        clear_session_timeline();
-        assert!(session_timeline_lines(80, dark, false, false, None).is_empty());
+        tl.collapsed = false;
+        assert_eq!(
+            tl.render_lines(),
+            [
+                "  ✓ 2 tools completed (420ms · parallel) [^O collapse]",
+                "    ├─ Read file src/auth.rs (10 lines)  24ms",
+                "    └─ Read file src/exec.rs (10 lines)  24ms",
+                "  ! 1 tool completed (1.58s) [^O collapse]",
+                "    └─ Run command cargo test (10 lines)  failed · 24ms",
+            ]
+        );
     }
 }

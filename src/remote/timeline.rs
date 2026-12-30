@@ -1,4 +1,4 @@
-//! SQLite journal time-travel timeline and session fork endpoints:
+//! The turns of a chat, and starting a new chat from one of them:
 //! `GET /api/sessions/{id}/timeline` and `POST /api/sessions/{id}/fork`.
 
 use super::{Shared, auth::problem, catalog::scoped_session, error::ApiError};
@@ -90,6 +90,7 @@ async fn fork(
             .fork_session_with_title(&id, up_to_seq, title.as_deref())
             .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
         let forked = store.session(&child_id)?;
+        builder_app::agent::undo::copy_to_fork(&store, &forked.workspace, &id, &child_id)?;
         Ok(json!({
             "session_id": child_id,
             "title": forked.title,

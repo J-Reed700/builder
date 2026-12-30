@@ -143,8 +143,7 @@ pub struct RewindOutcome {
     pub turns_rewound: usize,
 }
 
-/// Estimated token distribution up to a user turn for time-travel scrubbing
-/// and flamegraph rendering.
+/// What the context held up to a user turn, in estimated tokens.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnTokenBreakdown {
     pub system_tools: u64,
@@ -318,8 +317,8 @@ pub trait JournalRepository {
     fn turn_context(&self, session: &str) -> Result<Option<String>>;
     /// The agent's to-do list as the active journal last wrote it.
     fn todos(&self, session: &str) -> Result<Option<List>>;
-    /// Read-only projection of active user turns with checkpoint files and
-    /// deterministic token breakdowns for time-travel scrubbing and flamegraphs.
+    /// The active user turns, each with the files it changed and what the
+    /// context held.
     fn turn_timeline(&self, id: &str) -> Result<Vec<TurnTimelineEntry>> {
         let _ = id;
         Ok(Vec::new())

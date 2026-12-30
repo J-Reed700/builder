@@ -4,12 +4,7 @@
 
 use builder::terminal::{
     input::layout,
-    ui::{
-        self, diff,
-        effects::EffectManager,
-        theme,
-        viewport::{Buffer, CellColor, Rect, Style},
-    },
+    ui::{self, diff, theme},
 };
 use builder_app::agent::{Approval, ApprovalMode};
 use builder_tools::Action;
@@ -56,8 +51,8 @@ impl TerminalPolicy for PermissionPolicy {
         plain: bool,
         refusal: &mut Refusal,
     ) -> bool {
-        self.ask_with(approval.action, |a, g| {
-            prompt_approval_with_hunks(approval, a, g, plain, refusal)
+        self.ask_with(approval.action, |_, grant| {
+            prompt_terminal(approval, grant, plain, refusal)
         })
     }
     fn authorize_interactive_approval(
@@ -67,8 +62,8 @@ impl TerminalPolicy for PermissionPolicy {
         plain: bool,
         refusal: &mut Refusal,
     ) -> bool {
-        self.authorize_with(mode, approval.action, |a, g| {
-            prompt_approval_with_hunks(approval, a, g, plain, refusal)
+        self.authorize_with(mode, approval.action, |_, grant| {
+            prompt_terminal(approval, grant, plain, refusal)
         })
     }
 }
@@ -110,27 +105,9 @@ fn card_width() -> usize {
     (console::Term::stderr().size().1 as usize).clamp(40, 96)
 }
 
-fn prompt_approval_with_hunks(
-    approval: &Approval<'_>,
-    action: &Action,
-    grant: Option<&ShellGrant>,
-    plain: bool,
-    refusal: &mut Refusal,
-) -> ApprovalChoice {
-    if !io::stdin().is_terminal() {
-        return ApprovalChoice::No;
-    }
-    if !plain {
-        let hunks = diff::split_action_hunks(action);
-        if hunks.len() >= 2 {
-            return prompt_hunk_navigator(approval, action, hunks, grant, refusal);
-        }
-    }
-    prompt_terminal(action, grant, plain, refusal)
-}
-
+/// Ask about `approval`; an edit of more than one hunk can be allowed in part.
 fn prompt_terminal(
-    action: &Action,
+    approval: &Approval<'_>,
     grant: Option<&ShellGrant>,
     plain: bool,
     refusal: &mut Refusal,
@@ -138,14 +115,14 @@ fn prompt_terminal(
     if !io::stdin().is_terminal() {
         return ApprovalChoice::No;
     }
-    let card = render_approval_card_with_options(
+    let action = approval.action;
+    let card = render_approval_card(
         action,
         grant,
         card_width(),
         theme::current(),
         console::colors_enabled(),
         theme::supports_hyperlinks(),
-        !plain && console::colors_enabled(),
     );
     eprint!("\n{card}");
     let offered = Offered {
@@ -153,161 +130,79 @@ fn prompt_terminal(
         prefix: grant.is_some(),
         feedback: true,
     };
-    settle(read_decision(offered, plain), grant, plain, refusal)
+    let mut picker = if plain {
+        None
+    } else {
+        HunkPicker::new(diff::split_action_hunks(action))
+    };
+    let mut answer = read_decision(offered, plain, picker.as_mut());
+    if let (Some(picker), Answer::Choice(choice)) = (picker, answer)
+        && choice != ApprovalChoice::No
+        && !picker.narrow(approval)
+    {
+        answer = Answer::Choice(ApprovalChoice::No);
+    }
+    settle(answer, grant, plain, refusal)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HunkDecision {
-    Continue,
-    ConfirmSelected,
-    AcceptAll,
-    Deny,
-    DenyWithFeedback,
-    Pause,
-}
-
-struct HunkNavigator {
+/// Which hunks of an edit an approval lets through. Only the arrow keys and
+/// Space choose them. The answer is typed below, as at every card, so no
+/// single key approves anything.
+struct HunkPicker {
     hunks: Vec<diff::DiffHunk>,
     selected: usize,
 }
 
-impl HunkNavigator {
-    fn new(hunks: Vec<diff::DiffHunk>) -> Self {
-        Self { hunks, selected: 0 }
+impl HunkPicker {
+    /// `None` when there is nothing to choose between.
+    fn new(hunks: Vec<diff::DiffHunk>) -> Option<Self> {
+        (hunks.len() > 1).then_some(Self { hunks, selected: 0 })
     }
 
-    fn handle_key(&mut self, key: KeyEvent) -> HunkDecision {
-        if key.modifiers.contains(KeyModifiers::CONTROL)
-            && matches!(key.code, KeyCode::Char('c' | 'C'))
-        {
-            return HunkDecision::Pause;
+    /// Whether `key` chose a hunk, and is no part of the answer.
+    fn press(&mut self, typed: &str, key: KeyEvent) -> bool {
+        if !typed.is_empty() || !key.modifiers.is_empty() {
+            return false;
         }
         match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                self.selected = self.selected.saturating_sub(1);
-                HunkDecision::Continue
+            KeyCode::Up => self.selected = self.selected.saturating_sub(1),
+            KeyCode::Down => self.selected = (self.selected + 1).min(self.hunks.len() - 1),
+            KeyCode::Char(' ') => {
+                let hunk = &mut self.hunks[self.selected];
+                hunk.accepted = !hunk.accepted;
             }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if self.selected + 1 < self.hunks.len() {
-                    self.selected += 1;
-                }
-                HunkDecision::Continue
-            }
-            KeyCode::Char(' ' | 'y') => {
-                if let Some(hunk) = self.hunks.get_mut(self.selected) {
-                    hunk.accepted = !hunk.accepted;
-                }
-                HunkDecision::Continue
-            }
-            KeyCode::Char('a') => {
-                for hunk in &mut self.hunks {
-                    hunk.accepted = true;
-                }
-                HunkDecision::AcceptAll
-            }
-            KeyCode::Enter => HunkDecision::ConfirmSelected,
-            KeyCode::Char('n') | KeyCode::Esc => HunkDecision::Deny,
-            KeyCode::Char('r') => HunkDecision::DenyWithFeedback,
-            _ => HunkDecision::Continue,
+            _ => return false,
         }
+        true
     }
 
-    fn accepted_flags(&self) -> Vec<bool> {
-        self.hunks.iter().map(|h| h.accepted).collect()
+    /// Leave out of `approval` the hunks that were switched off. False when
+    /// that leaves nothing.
+    fn narrow(&self, approval: &Approval<'_>) -> bool {
+        let accepted: Vec<bool> = self.hunks.iter().map(|hunk| hunk.accepted).collect();
+        if accepted.iter().all(|&kept| kept) {
+            return true;
+        }
+        let Some(partial) = diff::apply_accepted_hunks(approval.action, &accepted) else {
+            return false;
+        };
+        approval.override_action(partial);
+        true
     }
 
-    fn render_status_line(&self, active_theme: theme::Theme, styled: bool) -> String {
+    /// One row of at most `width` cells.
+    fn status_line(&self, width: usize) -> String {
+        let hunk = &self.hunks[self.selected];
         let total = self.hunks.len();
-        let accepted_count = self.hunks.iter().filter(|h| h.accepted).count();
-        let current = &self.hunks[self.selected];
-        let mark = if current.accepted { "✓" } else { "✕" };
-        let summary = format!(
-            "Hunk {}/{total} [{mark}] ({accepted_count}/{total} selected) · {}",
+        let kept = self.hunks.iter().filter(|hunk| hunk.accepted).count();
+        let line = format!(
+            "Hunk {}/{total} {} · {kept} of {total} go in · ↑↓ choose · Space on/off · {}",
             self.selected + 1,
-            current.header
+            if hunk.accepted { "✓" } else { "✕" },
+            ui::reveal(&hunk.header).replace('\t', " "),
         );
-        let hints = "↑↓/jk nav · Space/y toggle · a all · Enter confirm · n/Esc deny · r reason";
-        format!(
-            "  {}\r\n\x1b[2K  {}",
-            active_theme.accent_styled(&summary, styled),
-            active_theme.muted_styled(hints, styled)
-        )
+        layout::ellipsize(&line, width)
     }
-}
-
-fn prompt_hunk_navigator(
-    approval: &Approval<'_>,
-    action: &Action,
-    hunks: Vec<diff::DiffHunk>,
-    grant: Option<&ShellGrant>,
-    refusal: &mut Refusal,
-) -> ApprovalChoice {
-    let active_theme = theme::current();
-    let styled = console::colors_enabled();
-    let card = render_approval_card_with_options(
-        action,
-        grant,
-        card_width(),
-        active_theme,
-        styled,
-        theme::supports_hyperlinks(),
-        styled,
-    );
-    eprint!("\n{card}");
-
-    let mut nav = HunkNavigator::new(hunks);
-    let decision = match RawModeGuard::enter() {
-        Ok(_raw) => {
-            while event::poll(Duration::ZERO).unwrap_or(false) {
-                let _ = event::read();
-            }
-            loop {
-                eprint!("\r\x1b[2K{}", nav.render_status_line(active_theme, styled));
-                let _ = io::stderr().flush();
-                match event::read() {
-                    Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => {
-                        let d = nav.handle_key(key);
-                        if d != HunkDecision::Continue {
-                            eprint!("\r\n");
-                            break d;
-                        }
-                        // Move up 1 line to overwrite the 2-line hunk status cleanly.
-                        eprint!("\x1b[1A");
-                    }
-                    Ok(_) => {}
-                    Err(_) => break HunkDecision::Deny,
-                }
-            }
-        }
-        Err(_) => return prompt_terminal(action, grant, false, refusal),
-    };
-
-    let answer = match decision {
-        HunkDecision::AcceptAll => {
-            if offers_always(action) {
-                Answer::Choice(ApprovalChoice::Always)
-            } else {
-                Answer::Choice(ApprovalChoice::Yes)
-            }
-        }
-        HunkDecision::ConfirmSelected => {
-            let flags = nav.accepted_flags();
-            if flags.iter().all(|&f| f) {
-                Answer::Choice(ApprovalChoice::Yes)
-            } else if !flags.iter().any(|&f| f) {
-                Answer::Choice(ApprovalChoice::No)
-            } else if let Some(partial) = diff::apply_accepted_hunks(action, &flags) {
-                approval.override_action(partial);
-                Answer::Choice(ApprovalChoice::Yes)
-            } else {
-                Answer::Choice(ApprovalChoice::No)
-            }
-        }
-        HunkDecision::Deny | HunkDecision::Continue => Answer::Choice(ApprovalChoice::No),
-        HunkDecision::DenyWithFeedback => Answer::DenyWithFeedback,
-        HunkDecision::Pause => Answer::Pause,
-    };
-    settle(answer, grant, false, refusal)
 }
 
 /// Prompt the user for a permission request raised by a running subagent,
@@ -327,7 +222,7 @@ pub(crate) fn prompt_subagent_approval(
         console::colors_enabled(),
     );
     eprint!("\n{card}");
-    let answer = read_decision(Offered::default(), plain);
+    let answer = read_decision(Offered::default(), plain, None);
     settle(answer, None, plain, refusal) == ApprovalChoice::Yes
 }
 
@@ -336,10 +231,10 @@ fn offers_always(action: &Action) -> bool {
     !matches!(action, Action::Shell { .. } | Action::ShellBg { .. })
 }
 
-fn read_decision(offered: Offered, plain: bool) -> Answer {
+fn read_decision(offered: Offered, plain: bool, mut picker: Option<&mut HunkPicker>) -> Answer {
     let prompt = "Type a letter, then Enter [n]:";
     loop {
-        match read_answer(prompt, plain) {
+        match read_line(prompt, plain, picker.as_deref_mut()) {
             Line::Text(text) => match parse_answer(&text, offered) {
                 Some(answer) => return answer,
                 // Likely the end of something typed before the card came up.
@@ -424,10 +319,14 @@ pub(super) enum Line {
 
 /// Read one line below `prompt`, which nothing typed earlier can answer.
 pub(super) fn read_answer(prompt: &str, plain: bool) -> Line {
+    read_line(prompt, plain, None)
+}
+
+fn read_line(prompt: &str, plain: bool, picker: Option<&mut HunkPicker>) -> Line {
     // In `--plain` (or `TERM=dumb`) mode the REPL reads lines via buffered
     // `io::stdin()`, so stay in cooked mode rather than switching to raw fd 0
     // (which would bypass bytes already buffered by `StdinLock`).
-    if !plain && let Ok(line) = read_answer_raw(prompt) {
+    if !plain && let Ok(line) = read_line_raw(prompt, picker) {
         return line;
     }
     eprint!("  {} ", theme::muted(prompt));
@@ -439,7 +338,7 @@ pub(super) fn read_answer(prompt: &str, plain: bool) -> Line {
     }
 }
 
-fn read_answer_raw(prompt: &str) -> io::Result<Line> {
+fn read_line_raw(prompt: &str, mut picker: Option<&mut HunkPicker>) -> io::Result<Line> {
     let _raw = RawModeGuard::enter()?;
     // Whatever was typed before the question was on screen does not answer it.
     while event::poll(Duration::ZERO)? {
@@ -447,12 +346,24 @@ fn read_answer_raw(prompt: &str) -> io::Result<Line> {
     }
     let mut typed = String::new();
     let line = loop {
+        if let Some(picker) = &picker {
+            let width = console::Term::stderr().size().1 as usize;
+            let status = picker.status_line(width.saturating_sub(3).max(1));
+            eprint!("\r\x1b[2K  {}\r\n", theme::accent(&status));
+        }
         draw_answer(prompt, &typed);
         if let Event::Key(key) = event::read()?
             && key.kind != KeyEventKind::Release
+            && !picker
+                .as_mut()
+                .is_some_and(|picker| picker.press(&typed, key))
             && let Some(line) = press(&mut typed, key)
         {
             break line;
+        }
+        if picker.is_some() {
+            // Back to the row of the hunk, which is drawn again.
+            eprint!("\x1b[1A");
         }
     };
     eprint!("\r\n");
@@ -497,25 +408,13 @@ fn draw_answer(prompt: &str, typed: &str) {
     let _ = io::stderr().flush();
 }
 
-#[cfg(test)]
 fn render_approval_card(
     action: &Action,
     grant: Option<&ShellGrant>,
     width: usize,
     active_theme: theme::Theme,
     styled: bool,
-) -> String {
-    render_approval_card_with_options(action, grant, width, active_theme, styled, false, false)
-}
-
-fn render_approval_card_with_options(
-    action: &Action,
-    grant: Option<&ShellGrant>,
-    width: usize,
-    active_theme: theme::Theme,
-    styled: bool,
     hyperlinks: bool,
-    effects_enabled: bool,
 ) -> String {
     let inner = width.saturating_sub(4).max(24);
     let mut out = String::new();
@@ -547,12 +446,7 @@ fn render_approval_card_with_options(
             active_theme.title_styled(verb, styled),
             active_theme.bold_styled(&target, styled)
         ));
-        let lines = if effects_enabled && styled && !rendered.lines.is_empty() {
-            apply_diff_sweep_to_lines(&rendered.lines, diff_width, active_theme)
-        } else {
-            rendered.lines
-        };
-        for line in lines {
+        for line in rendered.lines {
             out.push_str(&format!("  {gutter}  {line}\n"));
         }
     } else {
@@ -715,40 +609,6 @@ fn append_hint_footer(out: &mut String, opts: &HintOptions<'_>) {
     }
 }
 
-fn apply_diff_sweep_to_lines(
-    lines: &[String],
-    width: usize,
-    active_theme: theme::Theme,
-) -> Vec<String> {
-    let h = lines.len().min(u16::MAX as usize) as u16;
-    let w = width.clamp(1, u16::MAX as usize) as u16;
-    let area = Rect::new(0, 0, w, h);
-    let mut buf = Buffer::empty(area);
-    let add_fg = CellColor::from_theme_color(active_theme.palette.diff_add_fg, active_theme.depth);
-    let del_fg = CellColor::from_theme_color(active_theme.palette.diff_del_fg, active_theme.depth);
-    let hunk_fg = CellColor::from_theme_color(active_theme.palette.diff_hunk, active_theme.depth);
-    let muted_fg = CellColor::from_theme_color(active_theme.palette.muted, active_theme.depth);
-
-    for (idx, line) in lines.iter().take(usize::from(h)).enumerate() {
-        let plain = console::strip_ansi_codes(line);
-        let style = if plain.contains("│ + ") {
-            Style::default().fg(add_fg)
-        } else if plain.contains("│ - ") {
-            Style::default().fg(del_fg)
-        } else if plain.starts_with("@@") {
-            Style::default().fg(hunk_fg)
-        } else {
-            Style::default().fg(muted_fg)
-        };
-        buf.set_string(0, idx as u16, &plain, style);
-    }
-
-    let mut fx = EffectManager::new(true);
-    fx.trigger_diff_sweep(area);
-    fx.tick_and_render(Duration::from_millis(120), &mut buf);
-    buf.to_ansi_lines(true)
-}
-
 fn action_verb(action: &Action) -> &'static str {
     match action {
         Action::EditFile { .. } | Action::MultiEdit { .. } => "Edit file",
@@ -821,7 +681,7 @@ mod tests {
             command: lines.join("\n"),
             timeout_secs: None,
         };
-        let card = render_approval_card(&shell, None, 60, Theme::dark_256(), false);
+        let card = render_approval_card(&shell, None, 60, Theme::dark_256(), false, false);
         for n in 1..=60 {
             assert!(card.contains(&format!("echo line-{n}")), "line {n}: {card}");
         }
@@ -842,7 +702,7 @@ mod tests {
             start_anchor: Some("10:ab12".into()),
             end_anchor: None,
         };
-        let card = render_approval_card(&edit, None, 80, Theme::dark_truecolor(), true);
+        let card = render_approval_card(&edit, None, 80, Theme::dark_truecolor(), true, false);
         let plain = console::strip_ansi_codes(&card);
         assert!(plain.contains("Approval required"), "{plain}");
         assert!(plain.contains("Edit file  src/lib.rs  +1 -1"), "{plain}");
@@ -857,7 +717,8 @@ mod tests {
             timeout_secs: None,
         };
         let grant = ShellGrant::Prefix("cargo test".into());
-        let shell_card = render_approval_card(&shell, Some(&grant), 80, Theme::dark_256(), false);
+        let shell_card =
+            render_approval_card(&shell, Some(&grant), 80, Theme::dark_256(), false, false);
         assert!(!shell_card.contains("[a] Always"), "{shell_card}");
         assert!(
             shell_card.contains("[p] Prefix (`cargo test` with any arguments)"),
@@ -865,7 +726,8 @@ mod tests {
         );
 
         // Narrow terminal wraps key hints across footer lines without overflowing.
-        let narrow = render_approval_card(&shell, Some(&grant), 44, Theme::dark_256(), false);
+        let narrow =
+            render_approval_card(&shell, Some(&grant), 44, Theme::dark_256(), false, false);
         for line in narrow.lines() {
             assert!(
                 ui::stream::cells(line) <= 44,
@@ -877,7 +739,7 @@ mod tests {
     }
 
     #[test]
-    fn hunk_navigator_toggles_hunks_and_approval_card_supports_osc8_links() {
+    fn hunks_are_chosen_apart_from_the_answer() {
         let old = (1..=15)
             .map(|i| format!("line {i}"))
             .collect::<Vec<_>>()
@@ -893,52 +755,53 @@ mod tests {
             start_anchor: None,
             end_anchor: None,
         };
-        let hunks = diff::split_action_hunks(&action);
-        assert_eq!(hunks.len(), 2);
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut picker = HunkPicker::new(diff::split_action_hunks(&action)).unwrap();
+        // Letters, and a space within an answer, are the answer's.
+        for (typed, code) in [
+            ("", KeyCode::Char('a')),
+            ("", KeyCode::Char('y')),
+            ("", KeyCode::Enter),
+            ("also", KeyCode::Char(' ')),
+        ] {
+            assert!(!picker.press(typed, key(code)), "{typed:?} {code:?}");
+        }
+        assert!(picker.status_line(200).contains("2 of 2 go in"));
 
-        let mut nav = HunkNavigator::new(hunks);
-        assert_eq!(nav.accepted_flags(), vec![true, true]);
-        assert_eq!(
-            nav.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
-            HunkDecision::Continue
+        assert!(picker.press("", key(KeyCode::Down)));
+        assert!(picker.press("", key(KeyCode::Down)));
+        assert!(picker.press("", key(KeyCode::Char(' '))));
+        assert!(
+            picker
+                .status_line(200)
+                .contains("Hunk 2/2 ✕ · 1 of 2 go in")
         );
-        assert_eq!(nav.selected, 1);
-        assert_eq!(
-            nav.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)),
-            HunkDecision::Continue
-        );
-        assert_eq!(nav.accepted_flags(), vec![true, false]);
-        assert_eq!(
-            nav.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
-            HunkDecision::ConfirmSelected
-        );
+        assert!(ui::stream::cells(&picker.status_line(40)) <= 40);
 
-        let partial = diff::apply_accepted_hunks(&action, &nav.accepted_flags()).unwrap();
         let approval = Approval::new(&action, None);
-        approval.override_action(partial);
-        assert!(approval.action.target_path() == Some("src/lib.rs"));
+        assert!(picker.narrow(&approval));
+        let Some(Action::EditFile { new, .. }) = approval.take_approved_action() else {
+            panic!("the edit goes in without the second hunk");
+        };
+        assert!(new.contains("LINE 2") && new.contains("line 14"), "{new}");
 
-        let linked_card = render_approval_card_with_options(
-            &action,
-            None,
-            80,
-            Theme::dark_truecolor(),
-            true,
-            true,
-            false,
-        );
-        assert!(linked_card.contains("\x1b]8;;file://"), "{linked_card:?}");
+        picker.press("", key(KeyCode::Up));
+        picker.press("", key(KeyCode::Char(' ')));
+        assert!(!picker.narrow(&approval), "nothing is left of the edit");
+        assert!(HunkPicker::new(Vec::new()).is_none());
+    }
 
-        let fx_card = render_approval_card_with_options(
-            &action,
-            None,
-            80,
-            Theme::dark_truecolor(),
-            true,
-            false,
-            true,
-        );
-        // EffectManager diff sweep paints RGB background tint on diff cells.
-        assert!(fx_card.contains("48;2;"), "{fx_card:?}");
+    #[test]
+    fn a_patch_cannot_draw_over_the_question() {
+        let patch = "@@ -1 +1 @@ \x1b[2K\r\x1b]0;title\x07 fine\n-a\n+b\n@@ -9 +9 @@\n-c\n+d\n";
+        let action = Action::ApplyPatch {
+            path: "a.txt".into(),
+            patch: Some(patch.into()),
+            edits: None,
+        };
+        let picker = HunkPicker::new(diff::split_action_hunks(&action)).unwrap();
+        let line = picker.status_line(200);
+        assert!(!line.contains(['\x1b', '\r', '\x07']), "{line:?}");
+        assert!(line.contains("␛[2K"), "{line}");
     }
 }

@@ -165,7 +165,9 @@ function splitCell(cell, path, onLineClick) {
   const clickable = typeof onLineClick === 'function';
   const node = el('button', `diff-split-cell ${kindClass}${clickable ? ' clickable' : ''}`);
   node.type = 'button';
-  node.dataset.line = `L${cell.num}`;
+  // An unchanged line is named by its place in the file as it is now.
+  const line = cell.newNum ?? cell.num;
+  node.dataset.line = `L${line}`;
   node.dataset.side = cell.kind === 'del' ? 'old' : 'new';
   node.append(
     el('span', 'diff-split-num', String(cell.num)),
@@ -173,7 +175,7 @@ function splitCell(cell, path, onLineClick) {
     el('span', 'diff-split-code', cell.text),
   );
   if (clickable) {
-    node.onclick = () => onLineClick({ path, line: cell.num, side: node.dataset.side, text: cell.text });
+    node.onclick = () => onLineClick({ path, line, side: node.dataset.side, text: cell.text });
   }
   return node;
 }
@@ -230,7 +232,7 @@ export function renderSplitDiff(diffText, options = {}) {
     const text = line.startsWith(' ') ? line.slice(1) : line;
     const row = el('div', 'diff-split-row');
     row.append(
-      splitCell({ kind: 'ctx', num: oldNum++, sign: ' ', text }, filePath, options.onLineClick),
+      splitCell({ kind: 'ctx', num: oldNum++, newNum, sign: ' ', text }, filePath, options.onLineClick),
       splitCell({ kind: 'ctx', num: newNum++, sign: ' ', text }, filePath, options.onLineClick),
     );
     body.append(row);

@@ -468,7 +468,7 @@ fn is_path_tool(name: &str) -> bool {
     )
 }
 
-pub(super) fn tool_label(name: &str) -> String {
+pub(in crate::terminal::ui) fn tool_label(name: &str) -> String {
     match name {
         "read_file" => "Read file".into(),
         "edit_file" | "multi_edit" | "apply_patch" => "Edit file".into(),

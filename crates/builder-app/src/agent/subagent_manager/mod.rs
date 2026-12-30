@@ -39,6 +39,7 @@ use crate::agent::Approval;
 use builder_config::Profile;
 use builder_core::domain::subagent::{SubagentMode, SubagentStatus};
 use std::{
+    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -184,6 +185,18 @@ impl SubagentManager {
             .iter()
             .filter(|e| e.snapshot.parent_id == parent_id)
             .map(live_snapshot)
+            .collect()
+    }
+
+    /// The folders this parent's (or every parent's) worktree subagents are
+    /// working in, by subagent session. A subagent's checkout is removed when
+    /// it finishes, so only working ones have one.
+    pub fn checkouts(&self, parent_id: Option<&str>) -> Vec<(SubagentSnapshot, PathBuf)> {
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries
+            .iter()
+            .filter(|e| parent_id.is_none_or(|p| e.snapshot.parent_id == p))
+            .filter_map(|e| Some((live_snapshot(e), e.checkout.clone()?)))
             .collect()
     }
 

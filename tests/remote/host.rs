@@ -5145,77 +5145,164 @@ async fn timeline_and_fork_routes_project_turns_and_clone_session() {
 }
 
 #[tokio::test]
-async fn worktrees_api_lists_lanes_and_serves_secret_redacted_diffs() {
-    let host = Host::new(vec![], ApprovalMode::Ask).await;
-    let ws = host.workspace.path();
-
-    let wt_dir = ws.join(".builder/worktrees/lane-alpha");
-    std::fs::create_dir_all(wt_dir.join("src")).unwrap();
-    let git = |dir: &std::path::Path, args: &[&str]| {
-        let status = std::process::Command::new("git")
+async fn a_working_subagents_checkout_is_counted_and_shown_for_its_chat_alone() {
+    let delegate = json!({"role":"assistant","tool_calls":[{"id":"sub1","type":"function","function":{
+        "name":"subagent",
+        "arguments":json!({"description":"alpha","prompt":"Edit it","isolation":"worktree"}).to_string()
+    }}]});
+    let host = Host::new(
+        vec![
+            answer("Other chat"),
+            delegate,
+            // The chat and its subagent, both still at work.
+            json!("delay"),
+            json!("delay"),
+        ],
+        ApprovalMode::Trust,
+    )
+    .await;
+    let root = host.workspace.path();
+    let git = |args: &[&str]| {
+        let done = std::process::Command::new("git")
             .arg("-C")
-            .arg(dir)
+            .arg(root)
+            .args(["-c", "user.email=test@example.com", "-c", "user.name=Test"])
             .args(args)
             .status()
             .unwrap();
-        assert!(status.success(), "git {args:?} failed");
+        assert!(done.success(), "git {args:?} failed");
     };
-    git(&wt_dir, &["init", "-q"]);
-    git(&wt_dir, &["config", "user.email", "test@example.com"]);
-    git(&wt_dir, &["config", "user.name", "Test"]);
-    std::fs::write(wt_dir.join("src/lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
-    git(&wt_dir, &["add", "src/lib.rs"]);
-    git(&wt_dir, &["commit", "-q", "-m", "init"]);
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(root.join("src/lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+    git(&["init", "-q"]);
+    git(&["add", "src/lib.rs"]);
+    git(&["commit", "-q", "-m", "init"]);
+
+    let other = host.finished_chat().await;
+    let run = host.start(None).await;
+    let chat = run["session"].as_str().unwrap().to_owned();
+    let listed = async |chat: &str| {
+        host.get(&format!("worktrees?session={chat}")).await["worktrees"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let until = async |count: usize| {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while listed(&chat).await.len() != count {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("never {count} checkouts"));
+    };
+    until(1).await;
+    // The checkout is complete once the subagent has asked the model too.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while host.requests.lock().unwrap().len() < 4 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let checkout = std::fs::read_dir(root.join(".builder/worktrees"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.is_dir())
+        .unwrap();
     std::fs::write(
-        wt_dir.join("src/lib.rs"),
+        checkout.join("src/lib.rs"),
         "pub fn v() -> i32 { 2 }\n// sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789\n",
     )
     .unwrap();
-    std::fs::write(wt_dir.join(".env"), "SECRET=nope\n").unwrap();
+    std::fs::write(checkout.join(".env"), "SECRET=nope\n").unwrap();
 
-    let list = host.get("worktrees").await;
-    assert!(list["slot_summary"].as_array().is_some());
-    let worktrees = list["worktrees"].as_array().unwrap();
-    assert_eq!(worktrees.len(), 1);
-    assert_eq!(worktrees[0]["id"], "lane-alpha");
-    assert_eq!(worktrees[0]["files_changed"], 1);
-    assert_eq!(worktrees[0]["added"], 2);
-    assert_eq!(worktrees[0]["removed"], 1);
-    assert!(worktrees[0]["wait_elapsed_ms"].is_u64());
-    assert!(
-        !worktrees[0]["diff_preview"]
-            .as_str()
-            .unwrap()
-            .contains("sk-ant-api03")
-    );
-
-    let session_id = host.finished_chat().await;
-    let subs = host.get(&format!("sessions/{session_id}/subagents")).await;
-    assert!(subs["subagents"].as_array().is_some());
-    assert!(subs["slot_summary"].as_array().is_some());
-    let stop = host
-        .post(
-            &format!("sessions/{session_id}/subagents/missing/stop"),
-            json!({}),
-        )
-        .await;
-    assert_eq!(stop.status(), 200);
-    assert_eq!(stop.json::<Value>().await.unwrap()["stopped"], false);
-
-    let diff = host.get("worktrees/lane-alpha/diff").await;
-    let files = diff["files"].as_array().unwrap();
-    assert_eq!(files.len(), 1);
-    assert_eq!(files[0]["path"], "src/lib.rs");
-    let raw_diff = files[0]["diff"].as_str().unwrap();
-    assert!(!raw_diff.contains("sk-ant-api03"), "{raw_diff}");
-    assert!(raw_diff.contains("[REDACTED"), "{raw_diff}");
-
-    // Path traversal or unknown worktree fails closed.
-    assert_eq!(host.get_raw("worktrees/..%2Fetc/diff").await.status(), 400);
+    let worktrees = listed(&chat).await;
     assert_eq!(
-        host.get_raw("worktrees/missing-lane/diff").await.status(),
+        worktrees[0]["changes"],
+        json!({"files": 1, "added": 2, "removed": 1})
+    );
+    assert!(listed(&other).await.is_empty(), "another chat's checkout");
+    assert_eq!(host.get_raw("worktrees").await.status(), 400);
+
+    let status = host.get("status").await;
+    let subagent = &status["subagents"][0];
+    assert_eq!(subagent["session_id"], worktrees[0]["session_id"]);
+    assert!(status["subagent_slots"].is_array(), "{status}");
+
+    let child = worktrees[0]["session_id"].as_str().unwrap();
+    let diff = host.get(&format!("worktrees/{child}/diff")).await;
+    let files = diff["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1, "{diff}");
+    assert_eq!(files[0]["path"], "src/lib.rs");
+    let text = files[0]["diff"].as_str().unwrap();
+    assert!(!text.contains("sk-ant-api03"), "{text}");
+    assert!(text.contains("[REDACTED"), "{text}");
+    for unknown in ["worktrees/..%2Fetc/diff", "worktrees/missing/diff"] {
+        assert_eq!(host.get_raw(unknown).await.status(), 404, "{unknown}");
+    }
+
+    let stop = async |id: &str| {
+        host.post(&format!("sessions/{chat}/subagents/{id}/stop"), json!({}))
+            .await
+            .json::<Value>()
+            .await
+            .unwrap()["stopped"]
+            .clone()
+    };
+    assert_eq!(stop("missing").await, false);
+    assert_eq!(stop(child).await, true);
+    until(0).await;
+    assert_eq!(
+        host.get_raw(&format!("worktrees/{child}/diff"))
+            .await
+            .status(),
         404
     );
+}
+
+/// `POST /api/mcp/apps/call` for a tool of a server that is not configured:
+/// a call that is let through fails with 409.
+fn widget_call(session: Option<&str>, approval: &str, plan_mode: bool) -> Value {
+    json!({
+        "server": "demo",
+        "tool": "run_suite",
+        "arguments": {"suite": "unit"},
+        "session": session,
+        "approval": approval,
+        "plan_mode": plan_mode,
+    })
+}
+
+#[tokio::test]
+async fn a_widgets_call_follows_the_mode_of_its_chat_not_the_hosts() {
+    for (ceiling, approval, plan_mode, expected) in [
+        (ApprovalMode::Trust, "trust", false, 409),
+        (ApprovalMode::Trust, "ask", false, 202),
+        (ApprovalMode::Trust, "read-only", false, 403),
+        (ApprovalMode::Trust, "trust", true, 403),
+        (ApprovalMode::Ask, "trust", false, 403),
+    ] {
+        let host = Host::new(vec![], ceiling).await;
+        let response = host
+            .post("mcp/apps/call", widget_call(None, approval, plan_mode))
+            .await;
+        assert_eq!(
+            response.status(),
+            expected,
+            "{approval} on a {} host, plan mode {plan_mode}",
+            ceiling
+        );
+        // A page that does not say its mode does not get the host's.
+        for field in ["approval", "plan_mode"] {
+            let mut call = widget_call(None, approval, plan_mode);
+            call.as_object_mut().unwrap().remove(field);
+            let response = host.post("mcp/apps/call", call).await;
+            assert_eq!(response.status(), 422, "without {field}");
+        }
+        host.control.shutdown().await;
+    }
 }
 
 #[tokio::test]
@@ -5245,14 +5332,7 @@ async fn mcp_apps_frame_is_public_html_and_call_enforces_approval_modes() {
 
         // Call enforcement for ReadOnly (403) vs Ask (202 awaiting_approval + POST /api/approval deny).
         let call_res = host
-            .post(
-                "mcp/apps/call",
-                json!({
-                    "server": "demo",
-                    "tool": "run_suite",
-                    "arguments": {"suite": "unit"}
-                }),
-            )
+            .post("mcp/apps/call", widget_call(None, mode.name(), false))
             .await;
         assert_eq!(call_res.status(), expected_status);
         if mode == ApprovalMode::Ask {
@@ -5299,12 +5379,7 @@ async fn mcp_apps_call_rejects_read_only_locked_session_on_ask_host() {
     let locked_res = host
         .post(
             "mcp/apps/call",
-            json!({
-                "server": "demo",
-                "tool": "run_suite",
-                "arguments": {"suite": "unit"},
-                "session": locked_session,
-            }),
+            widget_call(Some(&locked_session), "ask", false),
         )
         .await;
     assert_eq!(locked_res.status(), 403);
@@ -5314,12 +5389,7 @@ async fn mcp_apps_call_rejects_read_only_locked_session_on_ask_host() {
     let unlocked_res = host
         .post(
             "mcp/apps/call",
-            json!({
-                "server": "demo",
-                "tool": "run_suite",
-                "arguments": {"suite": "unit"},
-                "session": unlocked_session,
-            }),
+            widget_call(Some(&unlocked_session), "ask", false),
         )
         .await;
     assert_eq!(unlocked_res.status(), 202);

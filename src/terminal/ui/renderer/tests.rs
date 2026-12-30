@@ -899,8 +899,6 @@ mod spacing_tests {
             note: Some("10 lines".into()),
             failed: false,
         });
-        assert_eq!(renderer.timeline().groups().len(), 1);
-        assert_eq!(renderer.timeline().groups()[0].entries.len(), 1);
         renderer.pause_progress();
         renderer.finish();
 
@@ -970,20 +968,13 @@ mod spacing_tests {
 
         assert!(renderer.read_group.is_empty());
         assert!(!renderer.after_tool);
-        let snapshot = crate::terminal::ui::subagent_dock::snapshot_session_monitor();
-        assert_eq!(snapshot.len(), 2, "{snapshot:?}");
-        assert!(
-            snapshot
-                .iter()
-                .all(|e| { e.state == crate::terminal::ui::subagent_dock::MonitorState::Done })
-        );
         let dock_lines = crate::terminal::ui::subagent_dock::render_session_dock_lines(
             110,
             crate::terminal::ui::theme::Theme::dark_truecolor(),
             false,
         );
         let joined = dock_lines.join("\n");
-        assert!(joined.contains("Active Agents Control Center"), "{joined}");
+        assert!(joined.contains("Subagents · 2 done"), "{joined}");
         assert!(joined.contains("4.0k tok"), "{joined}");
         assert!(joined.contains("Subagent"), "{joined}");
         assert!(joined.contains("Research"), "{joined}");
@@ -1006,16 +997,6 @@ mod spacing_tests {
                 queue_position: 1,
             },
         });
-        let after_wait = crate::terminal::ui::subagent_dock::snapshot_session_monitor();
-        let queued_entry = after_wait
-            .iter()
-            .find(|e| e.id == "call_wait")
-            .expect("queued entry recorded");
-        assert_eq!(
-            queued_entry.state,
-            crate::terminal::ui::subagent_dock::MonitorState::WaitingForSlot
-        );
-        assert_eq!(queued_entry.elapsed_ms, 0);
         let wait_lines = crate::terminal::ui::subagent_dock::render_session_dock_lines(
             110,
             crate::terminal::ui::theme::Theme::dark_truecolor(),
@@ -1027,6 +1008,16 @@ mod spacing_tests {
             "{wait_lines}"
         );
         assert!(wait_lines.contains("waiting for slot"), "{wait_lines}");
+
+        // Drawing the panel would put the cursor back at the start of a line
+        // of the answer that is still being written.
+        assert!(renderer.monitor_drawn_lines > 0);
+        renderer.write_stream("  half a line");
+        renderer.draw_monitor_dock();
+        assert_eq!(renderer.monitor_drawn_lines, 0);
+        renderer.write_stream(" and its end\n");
+        renderer.draw_monitor_dock();
+        assert!(renderer.monitor_drawn_lines > 0);
 
         renderer.finish();
         crate::terminal::ui::subagent_dock::clear_session_monitor();

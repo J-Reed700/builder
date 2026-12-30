@@ -23,20 +23,38 @@ export function saveDraft() {
   return true;
 }
 
+// Comments on lines of a diff, waiting to go with the next message of their chat.
+const diffComments = new Map();
+export const attachedComments = () => diffComments.get(draftKey()) || [];
+
+export function setDiffComments(comments, key = draftKey()) {
+  if (comments.length) diffComments.set(key, comments); else diffComments.delete(key);
+  renderDiffComments();
+}
+
+export function clearDiffComments() {
+  diffComments.clear();
+  renderDiffComments();
+}
+
+/** A comment as the agent reads it: which line, of which version of the file. */
+export function commentText({ path, line, removed, text, worktree, comment }) {
+  const quoted = removed ? ` (removed line, was \`${text.trim().slice(0, 200)}\`)` : '';
+  const place = worktree ? ` in the worktree of subagent "${worktree}"` : '';
+  return `${path}:${line}${quoted}${place}: ${comment}`;
+}
+
 export function renderDiffComments() {
-  const box = $('attached-comments');
-  box.hidden = !app.diffComments.length;
-  box.replaceChildren(...app.diffComments.map(item => {
+  const box = $('attached-comments'), comments = attachedComments();
+  box.hidden = !comments.length;
+  box.replaceChildren(...comments.map(item => {
     const chip = el('span', 'comment-chip');
     const remove = el('button', 'quiet');
     remove.type = 'button';
     remove.setAttribute('aria-label', `Remove comment ${item.path}:${item.line}`);
     remove.append(icon('close'));
-    remove.onclick = () => {
-      app.diffComments = app.diffComments.filter(c => c.id !== item.id);
-      renderDiffComments();
-    };
-    chip.append(el('span', '', `${item.path}:${item.line}: ${item.comment}`), remove);
+    remove.onclick = () => setDiffComments(attachedComments().filter(c => c.id !== item.id));
+    chip.append(el('span', '', commentText(item)), remove);
     return chip;
   }));
 }

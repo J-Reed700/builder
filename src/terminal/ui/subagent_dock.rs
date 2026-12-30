@@ -1,6 +1,5 @@
-//! Dedicated live monitoring tray/dock for running and recent subagents,
-//! research runs, and background tasks, pinned below the conversation and
-//! above the composer.
+//! The panel of subagents and research runs, below the conversation and above
+//! the composer.
 
 use super::stream::cells;
 use super::theme::Theme;
@@ -16,12 +15,11 @@ const MAX_MONITOR_ENTRIES: usize = 16;
 const MAX_VISIBLE_ROWS: usize = 6;
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
-/// Kind of delegated or background execution shown in the monitor tray.
+/// What a row of the panel is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MonitorKind {
     Subagent,
     Research,
-    BackgroundTask,
 }
 
 impl MonitorKind {
@@ -29,7 +27,6 @@ impl MonitorKind {
         match self {
             Self::Subagent => "Subagent",
             Self::Research => "Research",
-            Self::BackgroundTask => "Task",
         }
     }
 
@@ -38,8 +35,6 @@ impl MonitorKind {
             Some(Self::Subagent)
         } else if name == RESEARCH_TOOL {
             Some(Self::Research)
-        } else if name == "shell_bg" {
-            Some(Self::BackgroundTask)
         } else {
             None
         }
@@ -77,7 +72,7 @@ impl MonitorState {
     }
 }
 
-/// One monitored subagent, research call, or background task.
+/// One monitored subagent or research call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MonitorEntry {
     pub id: String,
@@ -97,6 +92,16 @@ pub struct MonitorEntry {
     pub slot_in_use: Option<usize>,
     pub slot_limit: Option<usize>,
     pub queue_position: Option<usize>,
+}
+
+impl MonitorEntry {
+    /// Whether this is a started subagent call whose id is not known yet
+    /// ([`SubagentMonitor::record_tool_started`]).
+    fn is_unclaimed(&self) -> bool {
+        self.kind == MonitorKind::Subagent
+            && self.state.is_active()
+            && self.id.starts_with("subagent:")
+    }
 }
 
 /// Structured live progress payload forwarded from `Renderer` into [`SubagentMonitor`].
@@ -146,10 +151,6 @@ impl SubagentMonitor {
         self.collapsed
     }
 
-    pub fn set_collapsed(&mut self, collapsed: bool) {
-        self.collapsed = collapsed;
-    }
-
     pub fn toggle_collapsed(&mut self) -> bool {
         self.collapsed = !self.collapsed;
         self.collapsed
@@ -162,6 +163,29 @@ impl SubagentMonitor {
         self.manager_ids.clear();
         self.slot_summary.clear();
         self.spinner_frame = 0;
+    }
+
+    /// Forget what has finished: a new turn starts.
+    pub fn drop_finished(&mut self) {
+        self.keep(|entry| entry.state.is_active());
+    }
+
+    /// Forget the calls of a turn that has ended, which a stopped one leaves
+    /// unanswered. Subagents still at work have their own rows by now.
+    pub fn end_calls(&mut self) {
+        self.keep(|entry| {
+            !entry.is_unclaimed()
+                && (entry.kind != MonitorKind::Research || !entry.state.is_active())
+        });
+    }
+
+    fn keep(&mut self, wanted: impl Fn(&MonitorEntry) -> bool) {
+        self.entries.retain(wanted);
+        let entries = &self.entries;
+        let kept = |id: &str| entries.iter().any(|entry| entry.id == id);
+        self.started_at.retain(|id, _| kept(id));
+        self.queued_at.retain(|id, _| kept(id));
+        self.manager_ids.retain(|id| kept(id));
     }
 
     pub fn entries(&self) -> &[MonitorEntry] {
@@ -195,7 +219,6 @@ impl SubagentMonitor {
             activity: match kind {
                 MonitorKind::Subagent => "starting".to_owned(),
                 MonitorKind::Research => "running".to_owned(),
-                MonitorKind::BackgroundTask => "running".to_owned(),
             },
             note: None,
             state: MonitorState::Running,
@@ -248,18 +271,8 @@ impl SubagentMonitor {
             .entries
             .iter()
             .position(|e| e.id == call_id)
-            .or_else(|| {
-                self.entries.iter().position(|e| {
-                    e.kind == MonitorKind::Subagent && e.state.is_active() && e.title == clean_desc
-                })
-            })
-            .or_else(|| {
-                self.entries.iter().position(|e| {
-                    e.kind == MonitorKind::Subagent
-                        && e.state.is_active()
-                        && e.id.starts_with("subagent:")
-                })
-            });
+            .or_else(|| self.unclaimed(&clean_desc))
+            .or_else(|| self.entries.iter().position(MonitorEntry::is_unclaimed));
 
         let step = format_progress_step(
             &clean_act,
@@ -390,6 +403,17 @@ impl SubagentMonitor {
                     .rposition(|e| e.kind == kind && e.state.is_active())
             });
 
+        // A subagent that ran in this call has reported progress under its id.
+        // One that has not went to the background: its own row says how it goes.
+        if let Some(i) = idx
+            && !failed
+            && self.entries[i].is_unclaimed()
+        {
+            let placeholder = self.entries.remove(i);
+            self.started_at.remove(&placeholder.id);
+            return;
+        }
+
         if let Some(i) = idx {
             let entry = &mut self.entries[i];
             self.queued_at.remove(&entry.id);
@@ -484,9 +508,13 @@ impl SubagentMonitor {
                 row.context_used,
                 row.context_window,
             );
-            if let Some(pos) = self.entries.iter().position(|e| {
-                e.id == row.id || (e.kind == MonitorKind::Subagent && e.title == title)
-            }) {
+            // Two subagents can share a description, so only the id says which
+            // row is whose. A finished one that has no row left stays away.
+            let known = self.entries.iter().position(|e| e.id == row.id);
+            if known.is_none() && !state.is_active() {
+                continue;
+            }
+            if let Some(pos) = known.or_else(|| self.unclaimed(&title)) {
                 let old_id = self.entries[pos].id.clone();
                 if old_id != row.id {
                     self.started_at.remove(&old_id);
@@ -569,10 +597,11 @@ impl SubagentMonitor {
         // `SubagentManager::panel_snapshots` immediately drops `Completed` entries
         // while keeping `Running`, `WaitingForSlot`, `WaitingApproval`, and recent
         // `Failed`/`Stopped`. Any active `Subagent` entry missing from `rows`
-        // has completed.
+        // has completed, save a call it has not heard of yet.
         for (idx, entry) in self.entries.iter_mut().enumerate() {
             if entry.kind == MonitorKind::Subagent
                 && entry.state.is_active()
+                && !entry.is_unclaimed()
                 && !seen_indices.contains(&idx)
             {
                 self.queued_at.remove(&entry.id);
@@ -594,6 +623,13 @@ impl SubagentMonitor {
         self.trim_overflow();
     }
 
+    /// The row of a call named `title` that has not said its id yet.
+    fn unclaimed(&self, title: &str) -> Option<usize> {
+        self.entries
+            .iter()
+            .position(|entry| entry.is_unclaimed() && entry.title == title)
+    }
+
     fn trim_overflow(&mut self) {
         while self.entries.len() > MAX_MONITOR_ENTRIES {
             if let Some(done_idx) = self.entries.iter().position(|e| !e.state.is_active()) {
@@ -610,20 +646,34 @@ impl SubagentMonitor {
         }
     }
 
-    /// Render the dedicated Active Agents Control Center tray for inline display
-    /// below chat / above the composer.
+    /// The panel as it is drawn while a turn runs.
     pub fn render_lines(&self, width: usize, active_theme: Theme, styled: bool) -> Vec<String> {
-        self.render_lines_with_selection(width, active_theme, styled, None)
+        self.render(width, active_theme, styled, None, "[^T toggle]")
     }
 
-    /// Render the Control Center tray while optionally highlighting the focused
-    /// agent entry selected via keyboard navigation (`↓` / `Alt+↓`).
-    pub fn render_lines_with_selection(
+    /// The panel above the composer, where `↓` selects a row.
+    pub fn render_lines_at_prompt(
         &self,
         width: usize,
         active_theme: Theme,
         styled: bool,
         selected_id: Option<&str>,
+    ) -> Vec<String> {
+        let hint = if self.entries.iter().any(|entry| entry.state.is_active()) {
+            "[^T toggle · ↓ inspect · x stop]"
+        } else {
+            "[^T toggle]"
+        };
+        self.render(width, active_theme, styled, selected_id, hint)
+    }
+
+    fn render(
+        &self,
+        width: usize,
+        active_theme: Theme,
+        styled: bool,
+        selected_id: Option<&str>,
+        hint: &str,
     ) -> Vec<String> {
         if self.entries.is_empty() || width < 16 {
             return Vec::new();
@@ -654,7 +704,7 @@ impl SubagentMonitor {
             done,
             total_tokens,
         );
-        let title = format!("Active Agents Control Center · {summary}");
+        let title = format!("Subagents · {summary}");
 
         if self.collapsed {
             let icon = if working > 0 {
@@ -680,16 +730,10 @@ impl SubagentMonitor {
 
         let box_width = width.saturating_sub(4).max(20);
         let inner = box_width.saturating_sub(2);
-        let hint = if active > 0 {
-            "[^T toggle · ↓ inspect · x stop]"
-        } else {
-            "[^T toggle]"
-        };
-
         let mut out = Vec::new();
         out.push(top_tray_border(&title, hint, inner, active_theme, styled));
 
-        let shown = select_visible_entries(&self.entries, MAX_VISIBLE_ROWS);
+        let shown = select_visible_entries(&self.entries, MAX_VISIBLE_ROWS, selected_id);
         let hidden = self.entries.len().saturating_sub(shown.len());
         for entry in shown {
             let is_selected = selected_id.is_some_and(|id| id == entry.id);
@@ -722,7 +766,11 @@ impl SubagentMonitor {
     }
 }
 
-fn select_visible_entries(entries: &[MonitorEntry], max_rows: usize) -> Vec<&MonitorEntry> {
+fn select_visible_entries<'a>(
+    entries: &'a [MonitorEntry],
+    max_rows: usize,
+    selected_id: Option<&str>,
+) -> Vec<&'a MonitorEntry> {
     if entries.len() <= max_rows {
         return entries.iter().collect();
     }
@@ -742,6 +790,14 @@ fn select_visible_entries(entries: &[MonitorEntry], max_rows: usize) -> Vec<&Mon
             .take(remaining)
             .collect();
         selected.extend(completed.into_iter().rev());
+    }
+    // The row the arrow keys stand on is always one of those shown.
+    if let Some(id) = selected_id
+        && !selected.iter().any(|entry| entry.id == id)
+        && let Some(entry) = entries.iter().find(|entry| entry.id == id)
+        && let Some(last) = selected.last_mut()
+    {
+        *last = entry;
     }
     selected
 }
@@ -807,7 +863,6 @@ fn render_entry_row(
         MonitorKind::Research => {
             active_theme.paint_fg(active_theme.palette.link, kind_label, styled)
         }
-        MonitorKind::BackgroundTask => active_theme.muted_styled(kind_label, styled),
     };
     let timing_text = if entry.state == MonitorState::WaitingForSlot {
         if entry.wait_elapsed_ms > 0 {
@@ -1040,16 +1095,18 @@ pub fn toggle_session_collapsed() -> bool {
     }
 }
 
-pub fn set_session_collapsed(collapsed: bool) {
+/// Leave out the calls of a turn that has ended.
+pub fn end_calls() {
     if let Ok(mut mon) = session_monitor_slot().lock() {
-        mon.set_collapsed(collapsed);
+        mon.end_calls();
     }
 }
 
-pub fn session_collapsed() -> bool {
-    session_monitor_slot()
-        .lock()
-        .is_ok_and(|mon| mon.collapsed())
+/// Leave only what still runs: a new turn starts.
+pub fn drop_finished() {
+    if let Ok(mut mon) = session_monitor_slot().lock() {
+        mon.drop_finished();
+    }
 }
 
 pub fn clear_session_monitor() {
@@ -1058,26 +1115,25 @@ pub fn clear_session_monitor() {
     }
 }
 
-pub fn snapshot_session_monitor() -> Vec<MonitorEntry> {
-    session_monitor_slot()
-        .lock()
-        .map_or_else(|_| Vec::new(), |mon| mon.entries().to_vec())
-}
-
+/// The panel's lines while a turn runs.
 pub fn render_session_dock_lines(width: usize, active_theme: Theme, styled: bool) -> Vec<String> {
-    render_session_dock_lines_with_selection(width, active_theme, styled, None)
+    session_monitor_slot().lock().map_or_else(
+        |_| Vec::new(),
+        |mon| mon.render_lines(width, active_theme, styled),
+    )
 }
 
-pub fn render_session_dock_lines_with_selection(
+/// The panel's lines above the composer.
+pub fn render_session_dock_lines_at_prompt(
     width: usize,
     active_theme: Theme,
     styled: bool,
     selected_id: Option<&str>,
 ) -> Vec<String> {
-    let Ok(mon) = session_monitor_slot().lock() else {
-        return Vec::new();
-    };
-    mon.render_lines_with_selection(width, active_theme, styled, selected_id)
+    session_monitor_slot().lock().map_or_else(
+        |_| Vec::new(),
+        |mon| mon.render_lines_at_prompt(width, active_theme, styled, selected_id),
+    )
 }
 
 #[cfg(test)]
@@ -1119,7 +1175,7 @@ mod tests {
         let expanded = mon.render_lines(110, dark, false);
         assert!(expanded.len() >= 4, "{expanded:?}");
         assert!(
-            expanded[0].contains("Active Agents Control Center · 2 working · 4.5k tok"),
+            expanded[0].contains("Subagents · 2 working · 4.5k tok"),
             "{expanded:?}"
         );
         assert!(expanded[1].contains("Research"), "{expanded:?}");
@@ -1141,10 +1197,7 @@ mod tests {
         assert_eq!(mon.entries()[1].state, MonitorState::Failed);
 
         let updated = mon.render_lines(110, dark, false);
-        assert!(
-            updated[0].contains("Active Agents Control Center · 2 done"),
-            "{updated:?}"
-        );
+        assert!(updated[0].contains("Subagents · 2 done"), "{updated:?}");
         assert!(updated[1].contains("✓ Research"), "{updated:?}");
         assert!(updated[2].contains("✕ Subagent"), "{updated:?}");
 
@@ -1201,12 +1254,10 @@ mod tests {
         assert_eq!(mon.entries()[1].state, MonitorState::WaitingForSlot);
         assert_eq!(mon.entries()[1].elapsed_ms, 0);
 
-        let lines =
-            mon.render_lines_with_selection(110, Theme::dark_truecolor(), false, Some("c_wait"));
+        let lines = mon.render_lines_at_prompt(110, Theme::dark_truecolor(), false, Some("c_wait"));
         let joined = lines.join("\n");
         assert!(
-            joined
-                .contains("Active Agents Control Center · 1/1 slots busy · 1 waiting · 12.4k tok"),
+            joined.contains("Subagents · 1/1 slots busy · 1 waiting · 12.4k tok"),
             "{joined}"
         );
         assert!(
@@ -1370,5 +1421,114 @@ mod tests {
         assert_eq!(mon.entries()[0].elapsed_ms, 2_000);
         assert_eq!(mon.entries()[1].elapsed_ms, 90);
         assert_eq!(mon.entries()[1].total_tokens, 450);
+    }
+
+    fn row(id: &str, title: &str, status: AgentRowStatus) -> AgentRow {
+        AgentRow {
+            id: id.into(),
+            session_id: format!("session-{id}"),
+            description: title.into(),
+            model: String::new(),
+            activity: String::new(),
+            actions: 0,
+            context_used: 0,
+            context_window: None,
+            total_tokens: 0,
+            elapsed_ms: 0,
+            wait_elapsed_ms: 0,
+            slot_in_use: None,
+            slot_limit: None,
+            queue_position: None,
+            status,
+            is_main: false,
+        }
+    }
+
+    #[test]
+    fn subagents_of_one_name_keep_a_row_each_until_the_next_turn() {
+        let ids = |mon: &SubagentMonitor| -> Vec<String> {
+            mon.entries().iter().map(|e| e.id.clone()).collect()
+        };
+        let mut mon = SubagentMonitor::new();
+        mon.record_tool_started("subagent", "review");
+        mon.record_tool_started("subagent", "review");
+        let running = [
+            row("a", "review", AgentRowStatus::Running),
+            row("b", "review", AgentRowStatus::Running),
+        ];
+        mon.sync_panel_rows(&running);
+        assert_eq!(ids(&mon), ["a", "b"]);
+
+        let later = [
+            row("a", "review", AgentRowStatus::Idle),
+            row("b", "review", AgentRowStatus::Running),
+        ];
+        mon.sync_panel_rows(&later);
+        assert_eq!(mon.entries()[0].state, MonitorState::Done);
+        mon.drop_finished();
+        mon.sync_panel_rows(&later);
+        assert_eq!(ids(&mon), ["b"], "what finished last turn stays away");
+    }
+
+    #[test]
+    fn a_background_subagent_has_one_row() {
+        let mut monitor = SubagentMonitor::new();
+        monitor.record_tool_started("subagent", "helper");
+        monitor.record_tool_finished("subagent", "helper", None, false, 2);
+        monitor.sync_panel_rows(&[row("a", "helper", AgentRowStatus::Running)]);
+        assert_eq!(monitor.len(), 1);
+        assert_eq!(monitor.entries()[0].state, MonitorState::Running);
+    }
+
+    #[test]
+    fn a_call_the_manager_has_not_heard_of_yet_is_not_done() {
+        let mut monitor = SubagentMonitor::new();
+        monitor.record_tool_started("subagent", "first");
+        monitor.record_tool_started("subagent", "second");
+        let first = row("a", "first", AgentRowStatus::Running);
+        let second = row("b", "second", AgentRowStatus::WaitingForSlot);
+        monitor.sync_panel_rows(std::slice::from_ref(&first));
+        assert!(
+            monitor
+                .entries()
+                .iter()
+                .all(|entry| entry.state.is_active())
+        );
+        monitor.sync_panel_rows(&[first, second]);
+        assert_eq!(monitor.len(), 2);
+    }
+
+    #[test]
+    fn a_stopped_turn_leaves_no_call_behind() {
+        let mut monitor = SubagentMonitor::new();
+        monitor.record_tool_started("subagent", "never started");
+        monitor.record_tool_started("research", "review");
+        monitor.record_tool_started("subagent", "helper");
+        monitor.sync_panel_rows(&[row("a", "helper", AgentRowStatus::Running)]);
+        monitor.end_calls();
+        let left: Vec<_> = monitor.entries().iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(left, ["a"]);
+    }
+
+    #[test]
+    fn the_selected_subagent_is_always_shown() {
+        let mut mon = SubagentMonitor::new();
+        let rows: Vec<_> = (0..9)
+            .map(|i| {
+                row(
+                    &format!("c{i}"),
+                    &format!("job {i}"),
+                    AgentRowStatus::Running,
+                )
+            })
+            .collect();
+        mon.sync_panel_rows(&rows);
+        let shown = |id| {
+            mon.render_lines_at_prompt(100, Theme::dark_truecolor(), false, Some(id))
+                .join("\n")
+        };
+        assert!(!shown("c0").contains("job 8"));
+        let last = shown("c8");
+        assert!(last.contains("job 8") && last.contains("+3 more"), "{last}");
     }
 }

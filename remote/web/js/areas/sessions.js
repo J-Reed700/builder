@@ -1,6 +1,6 @@
 // The chat list (date-grouped with hover quick actions), and opening a chat.
 import { api } from '../core/api.js';
-import { autoGrowPrompt, controls, drafts, saveDraft } from '../core/composer.js';
+import { autoGrowPrompt, controls, drafts, renderDiffComments, saveDraft } from '../core/composer.js';
 import { $, el, error, guard, notice, setChildren, setText } from '../core/dom.js';
 import { setDrawer } from '../core/drawer.js';
 import { icon } from '../core/icons.js';
@@ -130,7 +130,7 @@ export async function openSession(id, title) {
   $('chat-tools').open = false;
   if (!id) { app.planMode = false; app.planFor = ''; }
   app.selected = id; app.epoch++; app.info = null; app.newModel = ''; app.viewLimited = false; app.items = []; app.nextBefore = null; app.historyKey = ''; app.metaKey = ''; app.attachments = []; renderAttachments();
-  resetDrawerFiles(); resetChanges();
+  resetDrawerFiles(); resetChanges(); renderDiffComments();
   $('prompt').value = drafts.get(draftKey()) || ''; autoGrowPrompt(); $('title').textContent = title || 'New conversation';
   renderMessages(); renderSessions();
   notifySessionOpen(id);

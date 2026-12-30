@@ -1,16 +1,13 @@
 //! Owns terminal modes (including Kitty keyboard enhancement) and repaints the
 //! responsive inline viewport region directly from `Buffer` atoms and
 //! [`crate::terminal::ui::viewport`].
-#[cfg(test)]
-use super::layout::StyledSpan;
 use super::{
     buffer::{self, AtomKind, Buffer},
     commands::MAX_VISIBLE_ROWS,
     layout::{Layout, wrap},
 };
 use crate::terminal::ui::{
-    effects::EffectManager,
-    image_render::{ImagePreview, ImageProtocol},
+    image_render::ImagePreview,
     safe, theme,
     viewport::{EditorSegment, PopupRow, SegmentKind, ViewportFrame, render_inline_viewport},
 };
@@ -24,9 +21,6 @@ use crossterm::{
     terminal::{self, Clear, ClearType, DisableLineWrap, EnableLineWrap},
 };
 use std::io::{self, Write};
-use std::time::Instant;
-#[cfg(test)]
-use unicode_width::UnicodeWidthStr;
 
 pub(super) struct FrameInput<'a> {
     pub(super) buffer: &'a Buffer,
@@ -38,11 +32,9 @@ pub(super) struct FrameInput<'a> {
     pub(super) panel_focused: bool,
     pub(super) queued_prompts: &'a [String],
     pub(super) image_previews: &'a [ImagePreview],
-    pub(super) trigger_diff_sweep: bool,
     pub(super) palette_open: bool,
-    pub(super) model_label: &'a str,
+    pub(super) status_label: &'a str,
     pub(super) context_percent: Option<u8>,
-    pub(super) cost_label: Option<&'a str>,
 }
 
 pub(super) struct Screen {
@@ -51,16 +43,10 @@ pub(super) struct Screen {
     kitty_keyboard: bool,
     pub(super) width: u16,
     pub(super) content_width: usize,
-    effects: EffectManager,
-    last_frame_at: Instant,
 }
 
 impl Screen {
     pub(super) fn enter() -> io::Result<Self> {
-        Self::enter_with_plain(super::is_plain_terminal(false))
-    }
-
-    pub(super) fn enter_with_plain(plain: bool) -> io::Result<Self> {
         terminal::enable_raw_mode()?;
         // Construct the guard before fallible setup, so errors restore raw mode.
         let mut screen = Self {
@@ -69,8 +55,6 @@ impl Screen {
             kitty_keyboard: false,
             width: 80,
             content_width: 70,
-            effects: EffectManager::detect(true, plain),
-            last_frame_at: Instant::now(),
         };
         execute!(io::stdout(), EnableBracketedPaste, DisableLineWrap)?;
         // Push Kitty keyboard disambiguation and alternate-key reporting so
@@ -158,7 +142,6 @@ impl Screen {
             .max(1);
         let offset = layout.cursor.0.saturating_sub(visible - 1);
 
-        let shell_badge = frame.buffer.content().trim_start().starts_with('!');
         let editor_lines: Vec<Vec<EditorSegment>> = layout
             .styled_lines
             .iter()
@@ -186,7 +169,6 @@ impl Screen {
             is_empty: frame.buffer.is_empty(),
             cursor_line: layout.cursor.0,
             cursor_col: layout.cursor.1,
-            shell_badge,
             palette_open: frame.palette_open,
             detail_label: frame_detail(frame.buffer, &layout, offset, visible),
             popup_rows: frame.popup_rows.to_vec(),
@@ -195,37 +177,19 @@ impl Screen {
             image_previews: frame.image_previews.to_vec(),
             hint: frame.hint.to_owned(),
             status: frame.status.to_owned(),
-            model_label: frame.model_label.to_owned(),
+            status_label: frame.status_label.to_owned(),
             context_percent: frame.context_percent,
-            cost_label: frame.cost_label.map(str::to_owned),
         };
 
         let styled = console::colors_enabled();
         let active_theme = theme::current();
-        let mut rendered = render_inline_viewport(
+        let rendered = render_inline_viewport(
             &viewport_frame,
             self.width,
             height.max(1),
             active_theme,
             styled,
         );
-
-        let elapsed = self.last_frame_at.elapsed();
-        self.last_frame_at = Instant::now();
-        let active_status = !frame.queued_prompts.is_empty()
-            || frame.status.starts_with("Compacting")
-            || frame.status.starts_with("Summarizing")
-            || !frame.subagent_dock_lines.is_empty()
-            || !frame.panel_lines.is_empty();
-        if active_status && let Some(status_area) = rendered.status_area {
-            self.effects.trigger_status_shimmer(status_area);
-        }
-        if frame.trigger_diff_sweep || rendered.image_area.is_some() {
-            self.effects.trigger_diff_sweep(rendered.editor_area);
-        }
-        if self.effects.has_active_effects() {
-            self.effects.tick_and_render(elapsed, &mut rendered.buffer);
-        }
 
         let lines = rendered.buffer.to_ansi_lines(styled);
         self.rows = lines.len().max(1) as u16;
@@ -251,14 +215,6 @@ impl Screen {
             }
             write!(out, "{line}")?;
         }
-        if styled
-            && let Some(img_area) = rendered.image_area
-            && let Some(preview) = frame.image_previews.last()
-            && preview.protocol == ImageProtocol::Kitty
-            && let Some(apc) = preview.render_kitty_apc(img_area.width, img_area.height)
-        {
-            write!(out, "{apc}")?;
-        }
         self.row = target_row;
         let up = (lines.len() as u16)
             .saturating_sub(1)
@@ -278,42 +234,6 @@ impl Screen {
 fn content_width(width: u16, height: u16) -> usize {
     let inset = if width < 24 || height < 7 { 3 } else { 10 };
     (width as usize).saturating_sub(inset).max(1)
-}
-
-#[cfg(test)]
-fn top_frame_border(title: &str, box_width: usize) -> String {
-    let inner = box_width.saturating_sub(2);
-    let label = super::layout::clip(title, inner.saturating_sub(3));
-    let label_cells = label.width();
-    if inner < label_cells + 3 {
-        return format!("  {}", theme::border(&format!("╭{}╮", "─".repeat(inner))));
-    }
-    let fill = inner.saturating_sub(label_cells + 3);
-    format!(
-        "  {}{} {}{}",
-        theme::border("╭─ "),
-        theme::accent(&label),
-        theme::border(&"─".repeat(fill)),
-        theme::border("╮")
-    )
-}
-
-#[cfg(test)]
-fn bottom_frame_border(detail: &str, box_width: usize) -> String {
-    let inner = box_width.saturating_sub(2);
-    if detail.is_empty() {
-        return format!("  {}", theme::border(&format!("╰{}╯", "─".repeat(inner))));
-    }
-    let label = super::layout::clip(detail, inner.saturating_sub(2));
-    let label_cells = label.width();
-    let left_fill = inner.saturating_sub(label_cells + 1);
-    format!(
-        "  {}{}{}{}",
-        theme::border("╰"),
-        theme::border(&"─".repeat(left_fill)),
-        theme::muted(&label),
-        theme::border("─╯")
-    )
 }
 
 fn frame_detail(buffer: &Buffer, layout: &Layout, offset: usize, visible: usize) -> String {
@@ -350,23 +270,6 @@ fn frame_detail(buffer: &Buffer, layout: &Layout, offset: usize, visible: usize)
     }
 }
 
-/// Paint visual spans directly from their [`AtomKind`], so literal user text
-/// like `[paste 1 · fake]` is never mis-styled as a paste chip.
-#[cfg(test)]
-pub(super) fn paint_spans(spans: &[StyledSpan]) -> String {
-    let mut out = String::new();
-    for span in spans {
-        let clean = safe(&span.text);
-        match span.kind {
-            AtomKind::Text => out.push_str(&clean),
-            AtomKind::Paste => out.push_str(&theme::paste(&clean)),
-            AtomKind::File => out.push_str(&theme::accent(&clean)),
-            AtomKind::Image => out.push_str(&theme::success(&clean)),
-        }
-    }
-    out
-}
-
 impl Drop for Screen {
     fn drop(&mut self) {
         if self.kitty_keyboard {
@@ -388,45 +291,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn literal_paste_looking_text_is_not_styled_as_a_paste_chip() {
-        let mut buf = Buffer::default();
-        buf.insert("echo [paste 1 · 3 lines · 10 B]", false)
-            .unwrap();
-        let layout = Layout::new(&buf, 80);
-        let rendered = paint_spans(&layout.styled_lines[0]);
-        assert_eq!(rendered, "echo [paste 1 · 3 lines · 10 B]");
-    }
-
-    #[test]
     fn responsive_content_width_scales_past_100_columns() {
         assert_eq!(content_width(100, 32), 90);
         assert_eq!(content_width(160, 40), 150);
         assert_eq!(content_width(20, 5), 17);
-    }
-
-    #[test]
-    fn frame_borders_match_requested_box_width_exactly() {
-        for box_width in [20, 40, 96, 156] {
-            let top =
-                console::strip_ansi_codes(&top_frame_border("Message", box_width)).into_owned();
-            let bottom_empty =
-                console::strip_ansi_codes(&bottom_frame_border("", box_width)).into_owned();
-            let bottom_detail = console::strip_ansi_codes(&bottom_frame_border(
-                " lines 1–6 of 12 · 2.4 KiB ",
-                box_width,
-            ))
-            .into_owned();
-            assert_eq!(top.width(), box_width + 2, "top width={box_width}");
-            assert_eq!(
-                bottom_empty.width(),
-                box_width + 2,
-                "bottom_empty width={box_width}"
-            );
-            assert_eq!(
-                bottom_detail.width(),
-                box_width + 2,
-                "bottom_detail width={box_width}"
-            );
-        }
     }
 }

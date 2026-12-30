@@ -111,6 +111,7 @@ pub(super) fn status_payload(shared: &Shared) -> Value {
         "subagents": subagents,
         "subagent_version": subagent_version,
         "subagent_approvals": subagent_approvals,
+        "subagent_slots": shared.subagents.slot_summary(),
         "max_concurrent_runs": MAX_RUNS
     });
     if !mcp_app_approvals.is_empty()

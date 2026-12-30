@@ -132,7 +132,7 @@ impl<'a> Approval<'a> {
     }
 
     /// Consume the partial [`Action`] override if one was recorded.
-    pub(super) fn take_approved_action(&self) -> Option<Action> {
+    pub fn take_approved_action(&self) -> Option<Action> {
         self.approved_action.get().cloned()
     }
 }

@@ -4,7 +4,10 @@
 //! - `GET /api/mcp/apps/frame` (static, unauthenticated, token-free sandbox shell)
 //! - `POST /api/mcp/apps/call` (approval-gated tool invocation)
 
-use super::{Shared, auth::problem, catalog::scoped_session, error::ApiError, locked};
+use super::{
+    Shared, auth::problem, catalog::scoped_session, error::ApiError, execution::run_approval,
+    locked,
+};
 use axum::{
     Json, Router,
     extract::{Query, State},
@@ -14,7 +17,7 @@ use axum::{
 };
 use builder_app::agent::{
     ApprovalMode,
-    permissions::{ApprovalChoice, PolicyDecision},
+    permissions::{PermissionPolicy, PolicyDecision},
 };
 use builder_config::{Config, Gate, trust::MCP_FILE};
 use builder_core::domain::session::SessionStateRepository;
@@ -27,7 +30,7 @@ use builder_tools::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -36,18 +39,9 @@ use uuid::Uuid;
 const MAX_RESOURCE_BYTES: usize = 128 * 1024;
 const MAX_PENDING_MCP_APPROVALS: usize = 32;
 const APPROVAL_TTL: Duration = Duration::from_secs(120);
+/// The page and the gateway give up on a request after 12 seconds, so a tool
+/// that takes longer has to be reported before that.
 const MCP_CALL_TIMEOUT: Duration = Duration::from_secs(9);
-
-pub(super) struct CachedMcpManager {
-    manager: Arc<McpManager>,
-    trusted: bool,
-}
-
-impl CachedMcpManager {
-    pub(super) async fn shutdown(&self) {
-        self.manager.shutdown_all().await;
-    }
-}
 
 pub(super) struct McpAppApprovalPending {
     pub id: String,
@@ -243,31 +237,27 @@ pub(super) async fn sandbox_frame() -> Response {
         .into_response()
 }
 
-async fn get_mcp_manager(shared: &Arc<Shared>) -> Result<Arc<McpManager>, ApiError> {
+/// The host's MCP servers, started again when `mcp.json` or the folder's trust
+/// has changed what they are.
+async fn get_mcp_manager(shared: &Shared) -> Result<Arc<McpManager>, ApiError> {
     let config = Config::load(&shared.options.config_home)?;
     let gate = Gate::read(&shared.options.workspace, &config.trusted_workspaces)?;
-    let is_trusted = gate.is_trusted();
-
-    let mut slot = shared.mcp_manager.lock().await;
-    if let Some(cached) = slot.as_ref()
-        && cached.trusted == is_trusted
-    {
-        return Ok(Arc::clone(&cached.manager));
-    }
-    if let Some(old) = slot.take() {
-        old.shutdown().await;
-    }
-
-    let manager = Arc::new(McpManager::from_paths(
+    let current = McpManager::from_paths(
         Some(&shared.options.config_home),
         &shared.options.workspace,
         gate.honored(MCP_FILE),
-    )?);
-    *slot = Some(CachedMcpManager {
-        manager: Arc::clone(&manager),
-        trusted: is_trusted,
-    });
-    Ok(manager)
+    )?;
+
+    let mut slot = shared.mcp_manager.lock().await;
+    if let Some(running) = slot.as_ref()
+        && running.config() == current.config()
+    {
+        return Ok(Arc::clone(running));
+    }
+    if let Some(old) = slot.take() {
+        old.shutdown_all().await;
+    }
+    Ok(Arc::clone(slot.insert(Arc::new(current))))
 }
 
 async fn list_apps(State(shared): State<Arc<Shared>>) -> Response {
@@ -279,7 +269,14 @@ async fn list_apps(State(shared): State<Arc<Shared>>) -> Response {
         return Json(json!({ "apps": [], "errors": [] })).into_response();
     }
 
-    let (resources, errors) = manager.discover_ui_apps().await;
+    let (resources, mut errors) = manager.discover_ui_apps().await;
+    // The links between tools and apps come with each server's list of tools.
+    let servers: BTreeSet<&str> = resources.iter().map(|app| app.server.as_str()).collect();
+    for server in servers {
+        if let Err(error) = manager.list_tools(server).await {
+            errors.push((server.to_owned(), format!("{error:#}")));
+        }
+    }
     let tool_links = manager.ui_tool_links().await;
     let mut tools_by_app: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
     for ((server, tool), uri) in tool_links {
@@ -386,6 +383,55 @@ struct CallToolRequest {
     #[serde(default)]
     arguments: Value,
     session: Option<String>,
+    /// The mode chosen in the composer and whether it is in plan mode, as a
+    /// run sends them. Required, so that a call never runs under the host's
+    /// wider mode because the page left them out.
+    approval: String,
+    plan_mode: bool,
+}
+
+/// What the permissions of the chat say about a widget's tool call.
+fn decide(
+    shared: &Shared,
+    session: Option<&str>,
+    mode: ApprovalMode,
+    action: &Action,
+) -> Result<PolicyDecision, ApiError> {
+    let store = Store::open(&shared.options.home)?;
+    let mut workspace = shared.options.workspace.clone();
+    if let Some(id) = session {
+        workspace = scoped_session(&store, &shared.options, id)?.workspace;
+        if store.approval(id)?.is_some_and(|saved| saved.locked) {
+            return Ok(PolicyDecision::Deny);
+        }
+    }
+    let workspace = dunce::canonicalize(workspace)?;
+    let config = Config::load(&shared.options.config_home)?;
+    let gate = Gate::read(&workspace, &config.trusted_workspaces)?;
+    let (stack, _) = builder_app::bootstrap::startup::open_stack(
+        &config,
+        &gate,
+        shared.options.profile.as_deref(),
+    )?;
+    let permissions = &stack.config().permissions;
+    let listed = |entries: &[String]| {
+        ToolRuleMatcher::from_entries(entries)
+            .matches(action, Some(&workspace))
+            .is_some()
+    };
+    if listed(&permissions.deny_tools) {
+        return Ok(PolicyDecision::Deny);
+    }
+    let decision = match session {
+        Some(id) => locked(&shared.policy(id, permissions)).evaluate(mode, action),
+        None => PermissionPolicy::from_config(permissions)
+            .with_workspace_root(workspace.clone())
+            .evaluate(mode, action),
+    };
+    if decision == PolicyDecision::Allow && listed(&permissions.ask_tools) {
+        return Ok(PolicyDecision::Prompt);
+    }
+    Ok(decision)
 }
 
 async fn call_tool(
@@ -409,78 +455,30 @@ async fn call_tool(
             );
         }
     };
-    if shared.options.approval == ApprovalMode::ReadOnly {
+    let mode = match run_approval(&shared.options, Some(&body.approval)) {
+        Ok(mode) => mode,
+        Err(error) => return error.into_response(),
+    };
+    if body.plan_mode {
         return problem(
             StatusCode::FORBIDDEN,
-            "MCP app tool calls are disabled in read-only mode",
+            "MCP app tool calls are disabled in plan mode",
         );
     }
 
+    let action = Action::McpTool {
+        name: format!("mcp__{}__{tool}", body.server),
+        arguments: arguments.clone(),
+    };
+    let description = action.description();
     let shared_for_check = Arc::clone(&shared);
-    let session_opt = body.session.clone();
-    let server_name = body.server.clone();
-    let tool_name = tool.clone();
-    let args_clone = arguments.clone();
-
-    let decision =
-        tokio::task::spawn_blocking(move || -> Result<(PolicyDecision, String), ApiError> {
-            let store = Store::open(&shared_for_check.options.home)?;
-            if let Some(ref sid) = session_opt {
-                scoped_session(&store, &shared_for_check.options, sid)?;
-                if SessionStateRepository::approval(&store, sid)?.is_some_and(|saved| saved.locked)
-                {
-                    return Err(ApiError::forbidden(
-                        "MCP app tool calls are disabled in a read-only session",
-                    ));
-                }
-            }
-            let config = Config::load(&shared_for_check.options.config_home)?;
-            let gate = Gate::read(
-                &shared_for_check.options.workspace,
-                &config.trusted_workspaces,
-            )?;
-            let (stack, _) = builder_app::bootstrap::startup::open_stack(
-                &config,
-                &gate,
-                shared_for_check.options.profile.as_deref(),
-            )?;
-            let permissions = &stack.config().permissions;
-            let canonical_ws = dunce::canonicalize(&shared_for_check.options.workspace)
-                .unwrap_or_else(|_| shared_for_check.options.workspace.clone());
-            let action = Action::McpTool {
-                name: format!("mcp__{server_name}__{tool_name}"),
-                arguments: args_clone,
-            };
-            if ToolRuleMatcher::from_entries(&permissions.deny_tools)
-                .matches(&action, Some(&canonical_ws))
-                .is_some()
-            {
-                return Err(ApiError::forbidden(
-                    "MCP tool is denied by permissions policy",
-                ));
-            }
-            let ask_forced = ToolRuleMatcher::from_entries(&permissions.ask_tools)
-                .matches(&action, Some(&canonical_ws))
-                .is_some();
-            let eval = if let Some(ref sid) = session_opt {
-                let policy = shared_for_check.policy(sid, permissions);
-                locked(&policy).evaluate(shared_for_check.options.approval, &action)
-            } else {
-                builder_app::agent::permissions::PermissionPolicy::from_config(permissions)
-                    .with_workspace_root(canonical_ws)
-                    .evaluate(shared_for_check.options.approval, &action)
-            };
-            let decision = if ask_forced && eval == PolicyDecision::Allow {
-                PolicyDecision::Prompt
-            } else {
-                eval
-            };
-            Ok((decision, action.description()))
-        })
-        .await;
-
-    let (decision, description) = match decision {
-        Ok(Ok(pair)) => pair,
+    let session = body.session.clone();
+    let decision = tokio::task::spawn_blocking(move || {
+        decide(&shared_for_check, session.as_deref(), mode, &action)
+    })
+    .await;
+    let decision = match decision {
+        Ok(Ok(decision)) => decision,
         Ok(Err(error)) => return error.into_response(),
         Err(_) => return problem(StatusCode::INTERNAL_SERVER_ERROR, "Policy check failed"),
     };
@@ -525,49 +523,45 @@ async fn call_tool(
             )
                 .into_response()
         }
-        PolicyDecision::Allow => execute_mcp_call(&shared, &body.server, &tool, arguments).await,
+        PolicyDecision::Allow => match run_tool(&shared, &body.server, &tool, arguments).await {
+            Ok(result) => Json(result).into_response(),
+            Err(error) => error.into_response(),
+        },
     }
 }
 
-async fn execute_mcp_call(
-    shared: &Arc<Shared>,
+async fn run_tool(
+    shared: &Shared,
     server: &str,
     tool: &str,
     arguments: Value,
-) -> Response {
-    let manager = match get_mcp_manager(shared).await {
-        Ok(manager) => manager,
-        Err(error) => return error.into_response(),
-    };
-    let outcome =
-        tokio::time::timeout(MCP_CALL_TIMEOUT, manager.call_tool(server, tool, arguments)).await;
-    match outcome {
-        Ok(Ok(output)) => Json(json!({
-            "status": "completed",
-            "server": server,
-            "tool": tool,
-            "text": redact_secrets(&output.text),
-            "is_error": output.is_error,
-            "spilled_path": output.spilled_path,
-        }))
-        .into_response(),
-        Ok(Err(error)) => {
-            ApiError::conflict(redact_secrets(&format!("{error:#}")).into_owned()).into_response()
-        }
-        Err(_) => problem(StatusCode::GATEWAY_TIMEOUT, "MCP app tool call timed out"),
-    }
+) -> Result<Value, ApiError> {
+    let manager = get_mcp_manager(shared).await?;
+    let output = tokio::time::timeout(MCP_CALL_TIMEOUT, manager.call_tool(server, tool, arguments))
+        .await
+        .map_err(|_| {
+            ApiError::timed_out(format!(
+                "The tool took longer than the {} seconds a widget may wait. It may still finish.",
+                MCP_CALL_TIMEOUT.as_secs()
+            ))
+        })?
+        .map_err(|error| ApiError::conflict(redact_secrets(&format!("{error:#}"))))?;
+    Ok(json!({
+        "status": "completed",
+        "server": server,
+        "tool": tool,
+        "text": redact_secrets(&output.text),
+        "is_error": output.is_error,
+        "spilled_path": output.spilled_path,
+    }))
 }
 
+/// An answer to `POST /api/approval`, of which only these fields matter to a
+/// widget's call: it is approved once, so it has no scope.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct McpApprovalReply {
-    #[allow(dead_code)]
-    #[serde(default)]
-    run_id: String,
     approval_id: String,
     allow: bool,
-    #[serde(default)]
-    scope: Option<String>,
 }
 
 pub(super) fn pending_approvals(shared: &Shared) -> Vec<Value> {
@@ -601,60 +595,10 @@ pub(super) async fn try_answer_approval(shared: &Arc<Shared>, raw_body: &[u8]) -
         return Some(Json(json!({ "accepted": true, "status": "denied" })).into_response());
     }
 
-    if parsed.scope.as_deref() == Some("grant")
-        && let Some(sid) = pending.session_id.clone()
-    {
-        let shared_for_grant = Arc::clone(shared);
-        let server_name = pending.server.clone();
-        let tool_name = pending.tool.clone();
-        let args_clone = pending.arguments.clone();
-        let _ = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-            let config = Config::load(&shared_for_grant.options.config_home)?;
-            let gate = Gate::read(
-                &shared_for_grant.options.workspace,
-                &config.trusted_workspaces,
-            )?;
-            let (stack, _) = builder_app::bootstrap::startup::open_stack(
-                &config,
-                &gate,
-                shared_for_grant.options.profile.as_deref(),
-            )?;
-            let action = Action::McpTool {
-                name: format!("mcp__{server_name}__{tool_name}"),
-                arguments: args_clone,
-            };
-            let policy = shared_for_grant.policy(&sid, &stack.config().permissions);
-            locked(&policy).ask_with(&action, |_, _| ApprovalChoice::Always);
-            Ok(())
-        })
-        .await;
-    }
-
-    let manager = match get_mcp_manager(shared).await {
-        Ok(manager) => manager,
-        Err(error) => return Some(error.into_response()),
-    };
-    let outcome = tokio::time::timeout(
-        MCP_CALL_TIMEOUT,
-        manager.call_tool(&pending.server, &pending.tool, pending.arguments),
-    )
-    .await;
-    Some(match outcome {
-        Ok(Ok(output)) => Json(json!({
-            "accepted": true,
-            "status": "completed",
-            "result": {
-                "server": pending.server,
-                "tool": pending.tool,
-                "text": redact_secrets(&output.text),
-                "is_error": output.is_error,
-                "spilled_path": output.spilled_path,
-            }
-        }))
-        .into_response(),
-        Ok(Err(error)) => {
-            ApiError::conflict(redact_secrets(&format!("{error:#}")).into_owned()).into_response()
-        }
-        Err(_) => problem(StatusCode::GATEWAY_TIMEOUT, "MCP app tool call timed out"),
+    let result = run_tool(shared, &pending.server, &pending.tool, pending.arguments).await;
+    Some(match result {
+        Ok(result) => Json(json!({ "accepted": true, "status": "completed", "result": result }))
+            .into_response(),
+        Err(error) => error.into_response(),
     })
 }

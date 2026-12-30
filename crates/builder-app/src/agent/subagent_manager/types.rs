@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     any::Any,
     collections::{HashMap, VecDeque},
+    path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -125,6 +126,8 @@ pub(super) struct LiveEntry {
     pub active_started_at: Option<Instant>,
     pub started_at: Instant,
     pub finished_at: Option<Instant>,
+    /// The folder a worktree subagent works in, for as long as it exists.
+    pub checkout: Option<PathBuf>,
     pub cancel: watch::Sender<bool>,
     pub detach: watch::Sender<bool>,
     /// The last run of this subagent is over, and its report is saved and

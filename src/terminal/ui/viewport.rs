@@ -1,5 +1,4 @@
-//! Self-contained inline cell-grid viewport, `Buffer`, and `TestBackend`
-//! delivering an inline composer frame without entering the alternate screen.
+//! Self-contained inline cell-grid viewport and `Buffer` delivering an inline composer frame without entering the alternate screen.
 
 use super::image_render::ImagePreview;
 use super::safe;
@@ -211,7 +210,7 @@ impl Cell {
     }
 }
 
-/// Two-dimensional cell-grid buffer backing [`InlineViewport`] and [`TestBackend`].
+/// Two-dimensional cell-grid buffer backing [`render_inline_viewport`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Buffer {
     pub area: Rect,
@@ -358,47 +357,6 @@ impl Buffer {
     }
 }
 
-/// Deterministic in-memory test backend for inline viewport verification.
-#[derive(Debug)]
-pub struct TestBackend {
-    pub buffer: Buffer,
-    pub cursor: Option<(u16, u16)>,
-}
-
-impl TestBackend {
-    pub fn new(width: u16, height: u16) -> Self {
-        Self {
-            buffer: Buffer::empty(Rect::new(0, 0, width, height)),
-            cursor: None,
-        }
-    }
-
-    pub fn resize(&mut self, width: u16, height: u16) {
-        self.buffer = Buffer::empty(Rect::new(0, 0, width, height));
-        self.cursor = None;
-    }
-
-    pub fn area(&self) -> Rect {
-        self.buffer.area
-    }
-
-    pub fn buffer(&self) -> &Buffer {
-        &self.buffer
-    }
-
-    pub fn buffer_mut(&mut self) -> &mut Buffer {
-        &mut self.buffer
-    }
-
-    pub fn row_text(&self, y: u16) -> String {
-        self.buffer.row_text(y)
-    }
-
-    pub fn text(&self) -> String {
-        self.buffer.plain_text()
-    }
-}
-
 /// Span kind inside the composer editor body.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SegmentKind {
@@ -435,7 +393,6 @@ pub struct ViewportFrame {
     pub is_empty: bool,
     pub cursor_line: usize,
     pub cursor_col: usize,
-    pub shell_badge: bool,
     pub palette_open: bool,
     pub detail_label: String,
     pub popup_rows: Vec<PopupRow>,
@@ -444,9 +401,8 @@ pub struct ViewportFrame {
     pub image_previews: Vec<ImagePreview>,
     pub hint: String,
     pub status: String,
-    pub model_label: String,
+    pub status_label: String,
     pub context_percent: Option<u8>,
-    pub cost_label: Option<String>,
 }
 
 /// Output of [`render_inline_viewport`].
@@ -480,24 +436,26 @@ pub fn render_inline_viewport(
 
     let available_rows = usize::from(max_height.saturating_sub(1)).max(1);
     let queued_rows = frame.queued_prompts.len().min(3);
+    // A menu the person opened comes before what is only for looking at.
+    let popup_rows = frame
+        .popup_rows
+        .len()
+        .min(9)
+        .min(available_rows.saturating_sub(5 + queued_rows));
     let dock_rows = frame
         .subagent_dock_lines
         .len()
         .min(10)
-        .min(available_rows.saturating_sub(5 + queued_rows));
+        .min(available_rows.saturating_sub(5 + queued_rows + popup_rows));
     let image_rows = if frame.image_previews.is_empty() || available_rows < 10 {
         0
     } else {
-        3.min(available_rows.saturating_sub(7 + dock_rows + queued_rows))
+        3.min(available_rows.saturating_sub(7 + dock_rows + queued_rows + popup_rows))
     };
-    let panel_rows = frame
-        .panel_lines
-        .len()
-        .min(10)
-        .min(available_rows.saturating_sub(5 + dock_rows + queued_rows + image_rows));
-    let popup_budget =
-        available_rows.saturating_sub(5 + dock_rows + panel_rows + queued_rows + image_rows);
-    let popup_rows = frame.popup_rows.len().min(9).min(popup_budget);
+    let panel_rows =
+        frame.panel_lines.len().min(10).min(
+            available_rows.saturating_sub(5 + dock_rows + queued_rows + image_rows + popup_rows),
+        );
     let body_budget = available_rows
         .saturating_sub(4 + dock_rows + popup_rows + panel_rows + queued_rows + image_rows)
         .max(1);
@@ -537,16 +495,16 @@ pub fn render_inline_viewport(
 
     let mut y: u16 = 0;
 
-    // 0. Dedicated Active Agents Control Center dock above composer
+    // 0. Subagent panel above the composer
     for line in frame.subagent_dock_lines.iter().take(dock_rows) {
         if y >= total_rows as u16 {
             break;
         }
         let stripped = console::strip_ansi_codes(line);
-        let clipped = clip_str(
-            &safe(&stripped),
-            usize::from(width).saturating_sub(4).max(1),
-        );
+        // The panel is drawn with its own margin; here it lines up with the
+        // composer.
+        let row = safe(stripped.strip_prefix("  ").unwrap_or(&stripped));
+        let clipped = clip_str(&row, usize::from(width).saturating_sub(4).max(1));
         let style = if clipped.starts_with("╭") || clipped.starts_with("╰") {
             border_style
         } else if clipped.contains("✕") {
@@ -602,9 +560,7 @@ pub fn render_inline_viewport(
     // 2. Top rounded border
     let editor_top_y = y;
     if y < total_rows as u16 {
-        let title = if frame.shell_badge {
-            "! Shell"
-        } else if frame.palette_open {
+        let title = if frame.palette_open {
             "Command Palette"
         } else {
             "Message"
@@ -617,12 +573,7 @@ pub fn render_inline_viewport(
         } else {
             let fill = inner_w.saturating_sub(label_cells + 3);
             let mut cx = buf.set_string(box_x, y, "╭─ ", border_style);
-            let title_style = if frame.shell_badge {
-                warning_style
-            } else {
-                accent_style
-            };
-            cx = buf.set_string(cx, y, &label, title_style);
+            cx = buf.set_string(cx, y, &label, accent_style);
             let tail = format!(" {}╮", "─".repeat(fill));
             buf.set_string(cx, y, &tail, border_style);
         }
@@ -637,16 +588,11 @@ pub fn render_inline_viewport(
         let line_idx = offset + row_idx;
         buf.set_string(box_x, y, "│ ", border_style);
         let prompt_str = if line_idx == frame.cursor_line {
-            if frame.shell_badge { "! " } else { "› " }
+            "› "
         } else {
             "  "
         };
-        let prompt_style = if frame.shell_badge {
-            warning_style
-        } else {
-            accent_style
-        };
-        let mut cx = buf.set_string(box_x + 2, y, prompt_str, prompt_style);
+        let mut cx = buf.set_string(box_x + 2, y, prompt_str, accent_style);
 
         if frame.is_empty && row_idx == 0 {
             let placeholder = clip_str("Ask Builder…", content_w);
@@ -759,7 +705,9 @@ pub fn render_inline_viewport(
     }
 
     // 6. Collapsible tool / subagent panel rows
-    for line in frame.panel_lines.iter().take(panel_rows) {
+    // Where they do not all fit, the newest are shown.
+    let older = frame.panel_lines.len() - panel_rows;
+    for line in frame.panel_lines.iter().skip(older) {
         if y >= total_rows as u16 {
             break;
         }
@@ -787,13 +735,13 @@ pub fn render_inline_viewport(
         y += 1;
     }
 
-    // 8. Status dock footer (`● model · pct% ctx · $cost` + shortcut hints)
+    // 8. Status footer (`● profile · approval · pct% ctx` + shortcut hints)
     let status_area = if y < total_rows as u16 {
         let dock_rect = Rect::new(box_x, y, box_w as u16, 1);
-        let right_hints = "^T Agents · ^K Palette · ! Shell · Shift+⏎ Newline";
+        let right_hints = "^T Agents · ^K Palette · Shift+⏎ Newline";
         let dock_left = build_status_dock_left(frame);
         let left_clean = safe(&dock_left);
-        if box_w > left_clean.width() + right_hints.width() + 4 && !frame.model_label.is_empty() {
+        if box_w > left_clean.width() + right_hints.width() + 4 && !frame.status_label.is_empty() {
             let mut cx = box_x;
             cx = buf.set_string(cx, y, "● ", success_style);
             let rest = left_clean.strip_prefix("● ").unwrap_or(&left_clean);
@@ -883,17 +831,12 @@ fn render_compact_viewport(
 }
 
 fn build_status_dock_left(frame: &ViewportFrame) -> String {
-    if frame.model_label.is_empty() {
+    if frame.status_label.is_empty() {
         return frame.status.clone();
     }
-    let mut out = format!("● {}", frame.model_label);
+    let mut out = format!("● {}", frame.status_label);
     if let Some(pct) = frame.context_percent {
         let _ = write!(out, " · {pct}% ctx");
-    }
-    if let Some(cost) = &frame.cost_label
-        && !cost.is_empty()
-    {
-        let _ = write!(out, " · {cost}");
     }
     out
 }
@@ -925,10 +868,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_backend_renders_framed_viewport_with_queue_picker_and_status_dock() {
+    fn renders_framed_viewport_with_queue_picker_and_status_dock() {
         let frame = ViewportFrame {
             subagent_dock_lines: vec![
-                "╭─ Active Agents Control Center · 1/1 slots busy · 1 waiting · 12.4k tok ─ [^T toggle · ↓ inspect] ─╮".into(),
+                "╭─ Subagents · 1/1 slots busy · 1 waiting · 12.4k tok ─ [^T toggle · ↓ inspect] ─╮".into(),
                 "│ ⠋ Subagent  inspect-auth · working · sonnet-4 · 12.4k tok · reading src/auth.rs          2.4s │".into(),
                 "╰───────────────────────────────────────────────────────────────────────────────────────────────╯".into(),
             ],
@@ -941,7 +884,6 @@ mod tests {
             is_empty: false,
             cursor_line: 0,
             cursor_col: 14,
-            shell_badge: false,
             palette_open: false,
             detail_label: " 1 file ".into(),
             popup_rows: vec![PopupRow {
@@ -955,19 +897,13 @@ mod tests {
             image_previews: Vec::new(),
             hint: "enter send".into(),
             status: "Saved · local · approve changes · 34% context".into(),
-            model_label: "sonnet-4".into(),
+            status_label: "local · approve changes".into(),
             context_percent: Some(34),
-            cost_label: Some("$0.04".into()),
         };
 
-        let mut backend = TestBackend::new(100, 24);
         let rendered = render_inline_viewport(&frame, 100, 24, Theme::dark_truecolor(), true);
-        backend.buffer = rendered.buffer;
-
-        let text = backend.text();
-        let dock_pos = text
-            .find("Active Agents Control Center")
-            .expect("dock header rendered");
+        let text = rendered.buffer.plain_text();
+        let dock_pos = text.find("Subagents").expect("dock header rendered");
         let queued_pos = text
             .find("↳ Queued: run cargo test")
             .expect("queued prompt rendered");
@@ -979,9 +915,12 @@ mod tests {
         assert!(composer_pos < timeline_pos);
         assert!(text.contains("1 file"), "{text}");
         assert!(text.contains("#42-55"), "{text}");
-        assert!(text.contains("● sonnet-4 · 34% ctx · $0.04"), "{text}");
         assert!(
-            text.contains("^T Agents · ^K Palette · ! Shell · Shift+⏎ Newline"),
+            text.contains("● local · approve changes · 34% ctx"),
+            "{text}"
+        );
+        assert!(
+            text.contains("^T Agents · ^K Palette · Shift+⏎ Newline"),
             "{text}"
         );
     }
@@ -1005,19 +944,16 @@ mod tests {
     }
 
     #[test]
-    fn shell_badge_and_ansi_roundtrip_render_cleanly() {
+    fn ansi_roundtrip_renders_cleanly() {
         let frame = ViewportFrame {
             editor_lines: vec![vec![EditorSegment {
                 text: "!cargo test".into(),
                 kind: SegmentKind::Text,
             }]],
             editor_line_widths: vec![11],
-            shell_badge: true,
             ..Default::default()
         };
         let rendered = render_inline_viewport(&frame, 80, 16, Theme::dark_truecolor(), true);
-        let plain = rendered.buffer.plain_text();
-        assert!(plain.contains("! Shell"), "{plain}");
         let ansi_lines = rendered.buffer.to_ansi_lines(true);
         assert!(ansi_lines.iter().any(|l| l.contains("\x1b[")));
         let stripped: Vec<String> = ansi_lines
@@ -1025,5 +961,34 @@ mod tests {
             .map(|l| console::strip_ansi_codes(l).into_owned())
             .collect();
         assert!(stripped.join("\n").contains("!cargo test"));
+    }
+
+    #[test]
+    fn an_open_menu_comes_first_and_the_newest_tools_stay() {
+        let row = |i: usize| PopupRow {
+            text: format!("  /command{i}"),
+            selected: i == 7,
+            anchor_hint: None,
+            match_indices: Vec::new(),
+        };
+        let mut frame = ViewportFrame {
+            is_empty: true,
+            subagent_dock_lines: (0..8).map(|i| format!("agent {i}")).collect(),
+            panel_lines: (0..30).map(|i| format!("tool {i}")).collect(),
+            ..Default::default()
+        };
+        let draw = |frame: &ViewportFrame| {
+            render_inline_viewport(frame, 80, 24, Theme::dark_truecolor(), true)
+                .buffer
+                .plain_text()
+        };
+        let idle = draw(&frame);
+        assert!(
+            idle.contains("tool 29") && !idle.contains("tool 0"),
+            "{idle}"
+        );
+        frame.popup_rows = (0..8).map(row).collect();
+        let open = draw(&frame);
+        assert!(open.contains("/command7"), "{open}");
     }
 }

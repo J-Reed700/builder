@@ -124,10 +124,10 @@ pub fn peek_queued_prompts() -> Vec<String> {
     queue.previews()
 }
 
-/// Clear all queued steering prompts and any partial draft.
-pub fn clear_queued_prompts() {
+/// Put the queued prompts back into the draft the next composer opens with.
+pub fn recall_queued_prompts() {
     let mut queue = prompt_queue().lock().unwrap_or_else(|e| e.into_inner());
-    queue.clear_all();
+    queue.recall();
 }
 
 fn take_typed_ahead() -> String {
@@ -292,8 +292,8 @@ pub struct Composer {
     note: String,
     completion: usize,
     menu_dismissed: bool,
-    palette_open: bool,
-    timeline_collapsed: bool,
+    /// The draft put aside while Ctrl+K has a command chosen.
+    palette: Option<Draft>,
     history_bytes: usize,
     panel: AgentPanel,
     slot_summary: Vec<SlotSummaryRow>,
@@ -302,7 +302,6 @@ pub struct Composer {
     history_store: Option<HistoryStore>,
     pending_clipboard_images: Vec<PathBuf>,
     image_previews: Vec<ImagePreview>,
-    pending_diff_sweep: bool,
 }
 
 impl Drop for Composer {
@@ -338,8 +337,7 @@ impl Composer {
             note: String::new(),
             completion: 0,
             menu_dismissed: false,
-            palette_open: false,
-            timeline_collapsed: true,
+            palette: None,
             history_bytes: 0,
             panel: AgentPanel::default(),
             slot_summary: Vec::new(),
@@ -348,7 +346,6 @@ impl Composer {
             history_store,
             pending_clipboard_images: Vec::new(),
             image_previews: Vec::new(),
-            pending_diff_sweep: false,
         };
         composer.load_persisted_history();
         composer
@@ -359,10 +356,22 @@ impl Composer {
             return;
         };
         for text in store.load() {
-            let mut buf = Buffer::default();
-            if buf.insert(&text, text.len() > 16 * 1024).is_ok() {
-                self.push_memory_history(buf.draft);
-            }
+            self.recall_text(&text);
+        }
+    }
+
+    fn recall_text(&mut self, text: &str) {
+        let mut buf = Buffer::default();
+        if buf.insert(text, text.len() > 16 * 1024).is_ok() {
+            self.push_memory_history(buf.draft);
+        }
+    }
+
+    /// Keep in the history a prompt that was sent from the queue.
+    pub fn remember_text(&mut self, text: &str) {
+        self.recall_text(text);
+        if let Some(store) = &self.history_store {
+            let _ = store.append(text);
         }
     }
 
@@ -523,7 +532,6 @@ impl Composer {
         self.note.clear();
         self.history_index = None;
         self.menu_dismissed = false;
-        self.palette_open = false;
         self.completion = 0;
         self.panel.focused = false;
         self.search = None;
@@ -562,7 +570,7 @@ impl Composer {
             None
         };
         let subagent_dock_lines =
-            crate::terminal::ui::subagent_dock::render_session_dock_lines_with_selection(
+            crate::terminal::ui::subagent_dock::render_session_dock_lines_at_prompt(
                 panel_width,
                 theme::current(),
                 console::colors_enabled(),
@@ -573,19 +581,11 @@ impl Composer {
         } else {
             Vec::new()
         };
-        let timeline_lines = timeline::session_timeline_lines(
-            panel_width,
-            theme::current(),
-            console::colors_enabled(),
-            theme::supports_hyperlinks(),
-            self.file_index.root(),
-        );
-        panel_lines.extend(timeline_lines);
+        panel_lines.extend(timeline::session_timeline_lines());
         let hint = self.interactive_hint(pending_reports);
         let popup_rows = self.popup_rows();
         let queued = peek_queued_prompts();
-        let (model_label, context_percent) = parse_status_dock(status);
-        let trigger_diff_sweep = std::mem::take(&mut self.pending_diff_sweep);
+        let (status_label, context_percent) = parse_status_dock(status).unzip();
         screen.draw(&FrameInput {
             buffer: &self.buffer,
             status,
@@ -596,11 +596,9 @@ impl Composer {
             panel_focused: self.panel.focused,
             queued_prompts: &queued,
             image_previews: &self.image_previews,
-            trigger_diff_sweep,
-            palette_open: self.palette_open,
-            model_label: model_label.as_deref().unwrap_or(""),
+            palette_open: self.palette.is_some(),
+            status_label: status_label.as_deref().unwrap_or(""),
             context_percent,
-            cost_label: None,
         })
     }
 
@@ -624,7 +622,6 @@ impl Composer {
                 self.image_previews.remove(0);
             }
             self.image_previews.push(preview);
-            self.pending_diff_sweep = true;
         }
     }
 
@@ -789,7 +786,7 @@ impl Composer {
         drop(screen);
         self.print_submitted_preview(&text, &expanded, preview_width);
         self.remember();
-        self.buffer.restore(Draft::default());
+        self.buffer.restore(self.palette.take().unwrap_or_default());
         if expanded.appendix.is_empty() {
             Ok(text)
         } else {
@@ -947,17 +944,6 @@ impl Composer {
     fn active_popup(&mut self) -> ActivePopup {
         if let Some(search) = &self.search {
             return ActivePopup::ReverseSearch(self.reverse_search_matches(&search.query));
-        }
-        if self.palette_open {
-            let content = self.buffer.content();
-            let items = if content.starts_with('/') {
-                command_suggestions(&content)
-            } else {
-                command_suggestions("/")
-            };
-            if !items.is_empty() {
-                return ActivePopup::Commands(items);
-            }
         }
         if self.menu_dismissed {
             return ActivePopup::None;
@@ -1137,7 +1123,6 @@ impl Composer {
                 self.buffer.clear();
                 self.insert(&command);
                 self.completion = 0;
-                self.palette_open = false;
                 true
             }
             ActivePopup::Files { start, matches } => {
@@ -1287,7 +1272,7 @@ impl Composer {
             }
             KeyCode::BackTab => self.step_completion(true),
             KeyCode::Esc => {
-                self.palette_open = false;
+                self.close_palette();
                 self.menu_dismissed = true;
                 self.note = "ctrl+u clear · ctrl+z undo · ctrl+r search · ctrl+g editor".into();
             }
@@ -1431,30 +1416,29 @@ impl Composer {
             'g' => return Outcome::ExternalEditor,
             'j' => self.insert("\n"),
             'k' => {
-                if self.palette_open {
-                    self.palette_open = false;
+                if self.close_palette() {
+                    // It was open.
                 } else if self.buffer.draft.cursor == self.buffer.draft.atoms.len() {
-                    self.palette_open = true;
-                    self.menu_dismissed = false;
-                    self.completion = 0;
+                    self.palette = Some(self.buffer.draft.clone());
+                    self.buffer.restore(Draft::default());
+                    self.insert("/");
                 } else {
                     self.buffer.kill_to_eol();
                 }
             }
             'o' => {
-                self.timeline_collapsed = timeline::toggle_session_collapsed();
-                self.note = if self.timeline_collapsed {
-                    "Tool timeline collapsed (ctrl+o to expand)".into()
+                self.note = if timeline::toggle_session_collapsed() {
+                    "Tool list collapsed (ctrl+o to expand)".into()
                 } else {
-                    "Tool timeline expanded (ctrl+o to collapse)".into()
+                    "Tool list expanded (ctrl+o to collapse)".into()
                 };
             }
             't' => {
                 let collapsed = crate::terminal::ui::subagent_dock::toggle_session_collapsed();
                 self.note = if collapsed {
-                    "Active Agents Control Center collapsed (ctrl+t to expand)".into()
+                    "Subagents collapsed (ctrl+t to expand)".into()
                 } else {
-                    "Active Agents Control Center expanded (ctrl+t to collapse)".into()
+                    "Subagents expanded (ctrl+t to collapse)".into()
                 };
             }
             'r' => self.start_reverse_search(),
@@ -1462,6 +1446,9 @@ impl Composer {
             'c' => {
                 if poll.cancel_background() {
                     self.note = "Cancelling compaction…".into();
+                    return Outcome::Continue;
+                }
+                if self.close_palette() {
                     return Outcome::Continue;
                 }
                 if self.buffer.is_empty() {
@@ -1482,6 +1469,16 @@ impl Composer {
             _ => {}
         }
         Outcome::Continue
+    }
+
+    /// Leave the command list Ctrl+K opened, with the draft back as it was.
+    /// False when it is not open.
+    fn close_palette(&mut self) -> bool {
+        let Some(draft) = self.palette.take() else {
+            return false;
+        };
+        self.buffer.restore(draft);
+        true
     }
 
     fn has_completion_popup(&mut self) -> bool {
@@ -1531,25 +1528,17 @@ impl Composer {
     }
 }
 
-fn parse_status_dock(status: &str) -> (Option<String>, Option<u8>) {
-    let plan_on = status.starts_with("PLAN ON · ");
-    let body = status.strip_prefix("PLAN ON · ").unwrap_or(status);
-    let Some(rest) = body.strip_prefix("Saved · ") else {
-        return (None, None);
+/// What the footer shows of a saved session's status: the profile and approval
+/// mode, and how full the context is. `None` for any other status, which is
+/// shown as it is.
+fn parse_status_dock(status: &str) -> Option<(String, u8)> {
+    let (plan, rest) = match status.strip_prefix("PLAN ON · ") {
+        Some(rest) => ("PLAN ON · ", rest),
+        None => ("", status),
     };
-    let mut parts = rest.split(" · ");
-    let profile = parts.next().map(str::trim).filter(|s| !s.is_empty());
-    let pct = parts
-        .find_map(|p| p.strip_suffix("% context"))
-        .and_then(|n| n.trim().parse::<u8>().ok());
-    let label = profile.map(|p| {
-        if plan_on {
-            format!("PLAN ON · {p}")
-        } else {
-            p.to_owned()
-        }
-    });
-    (label, pct)
+    let (label, context) = rest.strip_prefix("Saved · ")?.rsplit_once(" · ")?;
+    let percent = context.strip_suffix("% context")?.parse().ok()?;
+    Some((format!("{plan}{label}"), percent))
 }
 
 fn draft_text(draft: &Draft) -> String {
@@ -2003,21 +1992,29 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_k_toggles_palette_ctrl_o_toggles_timeline_and_release_is_ignored() {
+    fn ctrl_k_lists_commands_and_gives_the_draft_back() {
+        let ctrl_k = || key(KeyCode::Char('k'), KeyModifiers::CONTROL);
         let mut editor = Composer::default();
-        editor.handle(key(KeyCode::Char('k'), KeyModifiers::CONTROL), 80);
-        assert!(editor.palette_open);
-        assert!(!editor.popup_rows().is_empty());
-        editor.handle(key(KeyCode::Char('k'), KeyModifiers::CONTROL), 80);
-        assert!(!editor.palette_open);
+        editor.insert("fix the parser");
+        editor.handle(ctrl_k(), 80);
+        let all = editor.popup_rows().len();
+        editor.insert("stat");
+        let rows = editor.popup_rows();
+        assert!(rows.len() < all, "typing narrows the list");
+        assert!(rows[0].text.contains("/status"), "{rows:?}");
+        editor.handle(key(KeyCode::Enter, KeyModifiers::NONE), 80);
+        assert_eq!(editor.buffer.content().trim(), "/status");
+        editor.handle(key(KeyCode::Esc, KeyModifiers::NONE), 80);
+        assert_eq!(editor.buffer.content(), "fix the parser");
 
-        let initial_collapsed = editor.timeline_collapsed;
-        editor.handle(key(KeyCode::Char('o'), KeyModifiers::CONTROL), 80);
-        assert_ne!(editor.timeline_collapsed, initial_collapsed);
-        // Restore global session timeline collapse state.
-        editor.handle(key(KeyCode::Char('o'), KeyModifiers::CONTROL), 80);
-        assert_eq!(editor.timeline_collapsed, initial_collapsed);
+        editor.handle(ctrl_k(), 80);
+        editor.handle(ctrl_k(), 80);
+        assert_eq!(editor.buffer.content(), "fix the parser");
+        editor.handle(ctrl_k(), 80);
+        editor.handle(key(KeyCode::Char('c'), KeyModifiers::CONTROL), 80);
+        assert_eq!(editor.buffer.content(), "fix the parser");
 
+        editor.buffer.clear();
         let mut release = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE);
         release.kind = KeyEventKind::Release;
         editor.handle(Event::Key(release), 80);
@@ -2045,22 +2042,21 @@ mod tests {
 
         assert_eq!(
             parse_status_dock("Saved · local · approve changes · 34% context"),
-            (Some("local".into()), Some(34))
+            Some(("local · approve changes".into(), 34))
         );
     }
 
     #[test]
-    fn queued_prompts_clear_cleanly_and_composer_caches_image_preview() {
-        clear_queued_prompts();
+    fn queued_prompts_go_back_to_the_draft_and_images_get_a_preview() {
         let _ = type_ahead(&Event::Paste("queued turn".into()));
         assert_eq!(
             type_ahead(&key(KeyCode::Enter, KeyModifiers::NONE)).as_deref(),
             Some("queued turn")
         );
         assert_eq!(peek_queued_prompts(), vec!["queued turn"]);
-        clear_queued_prompts();
-        assert!(peek_queued_prompts().is_empty());
+        recall_queued_prompts();
         assert_eq!(pop_queued_prompt(), None);
+        assert_eq!(take_typed_ahead(), "queued turn");
 
         let ws = tempfile::tempdir().unwrap();
         let png: &[u8] = &[

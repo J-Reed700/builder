@@ -177,6 +177,11 @@ async fn drive_with_options(
     let mut interrupted = false;
     let subagents_for_poll = subagents.clone();
     let parent_session = agent.session.clone();
+    if interactive {
+        // The panels under the composer show this turn, not the last one.
+        ui::timeline::clear_session_timeline();
+        ui::subagent_dock::drop_finished();
+    }
     let result = {
         let mut emit = |event: AgentEvent| {
             permissions.borrow_mut().end_grants_on(&event);
@@ -289,6 +294,10 @@ async fn drive_with_options(
                         let preview = ui::safe(&queued.split_whitespace().collect::<Vec<_>>().join(" "));
                         renderer.borrow_mut().notice(&format!("↳ Queued: {preview} · next turn"));
                     }
+                    if typed.toggle_panel {
+                        ui::subagent_dock::toggle_session_collapsed();
+                        last_subagent_version = None;
+                    }
                     if typed.interrupt {
                         interrupted = true;
                         break Err(Paused.into());
@@ -317,7 +326,6 @@ async fn drive_with_options(
     if let Some(original) = saved_question_handler {
         agent.set_question_handler(original);
     }
-    drop(esc_owner);
     if interactive && let Some(manager) = &subagents_for_poll {
         let rows: Vec<_> = manager
             .snapshots_for_parent(&parent_session)
@@ -327,7 +335,12 @@ async fn drive_with_options(
         let slots = super::tasks::slot_summary_rows(manager);
         renderer.borrow_mut().sync_manager_snapshots(&rows, &slots);
     }
+    if interactive {
+        ui::subagent_dock::end_calls();
+    }
     renderer.borrow_mut().finish();
+    // After the last of the answer, which its control codes would split.
+    drop(esc_owner);
     if interrupted {
         store.interrupt_attempts(&agent.session)?;
     }
@@ -443,6 +456,9 @@ impl EscInterruptGuard {
         {
             let saved = read_stty_state();
             let active = saved.is_some() && apply_cbreak();
+            if active {
+                mark_pastes(true);
+            }
             Self {
                 enabled: active,
                 active,
@@ -451,6 +467,7 @@ impl EscInterruptGuard {
         }
         #[cfg(not(unix))]
         {
+            mark_pastes(true);
             Self {
                 enabled: true,
                 active: true,
@@ -465,6 +482,7 @@ impl EscInterruptGuard {
         // A prompt that follows ignores what was typed before it.
         self.poll_interrupt();
         self.active = false;
+        mark_pastes(false);
         #[cfg(unix)]
         if let Some(state) = &self.saved_stty {
             restore_stty_state(state);
@@ -483,6 +501,9 @@ impl EscInterruptGuard {
         {
             self.active = true;
         }
+        if self.active {
+            mark_pastes(true);
+        }
     }
 
     /// Whether the user asked to stop, plus any mid-stream prompts committed
@@ -496,9 +517,21 @@ impl EscInterruptGuard {
     }
 }
 
+/// Have the terminal say what is pasted, so that the lines of a paste are one
+/// prompt rather than one each.
+fn mark_pastes(on: bool) {
+    let _ = if on {
+        crossterm::execute!(io::stdout(), event::EnableBracketedPaste)
+    } else {
+        crossterm::execute!(io::stdout(), event::DisableBracketedPaste)
+    };
+}
+
 #[derive(Default)]
 struct TypedOutcome {
     interrupt: bool,
+    /// Ctrl+T, which collapses or expands the subagent panel.
+    toggle_panel: bool,
     queued: Vec<String>,
 }
 
@@ -526,7 +559,9 @@ const ESCAPE_GAP: Duration = Duration::from_millis(50);
 fn read_typed(keys: &mut impl Keys) -> TypedOutcome {
     let mut outcome = TypedOutcome::default();
     while let Some(event) = keys.next(Duration::ZERO) {
-        if !is_interrupt_event(&event) {
+        if is_ctrl_t(&event) {
+            outcome.toggle_panel = !outcome.toggle_panel;
+        } else if !is_interrupt_event(&event) {
             if let Some(queued) = type_ahead(&event) {
                 outcome.queued.push(queued);
             }
@@ -536,6 +571,13 @@ fn read_typed(keys: &mut impl Keys) -> TypedOutcome {
         }
     }
     outcome
+}
+
+fn is_ctrl_t(event: &Event) -> bool {
+    matches!(event, Event::Key(key)
+        if key.code == KeyCode::Char('t')
+            && key.modifiers == KeyModifiers::CONTROL
+            && key.kind != KeyEventKind::Release)
 }
 
 fn is_escape(event: &Event) -> bool {

@@ -83,13 +83,16 @@ allow specific tools and commands under [Permissions](#permissions).
 | `Up`, `Down`, `Ctrl+P`, `Ctrl+N` | Previous and next message |
 | `Ctrl+R` | Search earlier messages |
 | `Ctrl+G` | Edit the draft in your editor |
+| `Ctrl+K` | List the commands, when the cursor is at the end of a line |
 | `Ctrl+B` | Move a running subagent to the background |
+| `Ctrl+T` | Fold or unfold the subagent panel |
+| `Ctrl+O` | Fold or unfold the list of tools the last turn ran |
 | `Ctrl+V` | Paste text from the clipboard (macOS) |
 | `Ctrl+Z`, `Ctrl+Y` | Undo, redo |
 | `Ctrl+A`, `Ctrl+E` | Start or end of line |
 | `Alt+B`, `Alt+F` | Back or forward one word |
 | `Ctrl+W`, `Alt+D` | Delete the word before or after |
-| `Ctrl+K`, `Ctrl+U` | Delete to end of line, or the whole draft |
+| `Ctrl+K`, `Ctrl+U` | Delete the rest of the line, or the whole draft |
 
 ### Slash commands
 

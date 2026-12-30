@@ -39,5 +39,6 @@ impl Renderer {
         let _ = out.write_all(text.as_bytes());
         let _ = out.flush();
         self.started = true;
+        self.line_open = !text.ends_with('\n');
     }
 }

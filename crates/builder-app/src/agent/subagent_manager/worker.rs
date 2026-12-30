@@ -86,6 +86,9 @@ pub(super) fn run_spawned_worker<S: Repositories>(
         else {
             return;
         };
+        manager.update_entry(ctx.session_id, |entry| {
+            entry.checkout = worktree.as_ref().map(IsolatedWorktree::workspace_root);
+        });
 
         let child = Agent::new(
             Delegated::owned(

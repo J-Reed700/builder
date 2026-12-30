@@ -403,8 +403,7 @@ async fn list_subagents(State(shared): State<Arc<Shared>>, Path(id): Path<String
     for (_, snap) in by_session {
         out.push(snap);
     }
-    let slot_summary = shared.subagents.slot_summary();
-    Json(json!({ "subagents": out, "slot_summary": slot_summary })).into_response()
+    Json(json!({ "subagents": out })).into_response()
 }
 
 async fn recover_subagents(State(shared): State<Arc<Shared>>, Path(id): Path<String>) -> Response {

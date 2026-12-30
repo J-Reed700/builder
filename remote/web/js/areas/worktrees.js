@@ -1,4 +1,4 @@
-// Multi-agent worktree swimlanes & Active Agents Control Center backed by GET /api/worktrees and /api/status.
+// What the subagents of the open chat are doing: a card for each one that works in a worktree of its own, and a panel with all of them.
 import { api } from '../core/api.js';
 import { $, button, el, empty, fmtTokens, setChildren, setText } from '../core/dom.js';
 import { setInspector } from '../core/inspector.js';
@@ -6,220 +6,151 @@ import { app, onSessionOpen } from '../core/state.js';
 import { loadChanges } from './changes.js';
 import { formatPreciseElapsed, isSubagentActive, openSubagentTranscript, stopSubagent } from './subagents.js';
 
-let worktreeVersion = 0, lanes = [], slotSummaries = [], controlCenterOpen = false;
-const cardNodes = new Map();
+const STATUS = {
+  waiting_for_slot: 'Waiting for slot',
+  running: 'Working',
+  waiting_approval: 'Needs approval',
+  failed: 'Failed',
+  stopped: 'Stopped',
+};
 
-function normalizedStatus(status) {
-  return { waiting_approval: 'review', completed: 'ready' }[status] || status;
+let panelOpen = false, loading = false, again = false;
+// How much each worktree has changed, by its subagent's session.
+const changes = new Map();
+const cardNodes = new Map(), rowNodes = new Map();
+
+const subagents = () => app.subagents.filter(s => s.parent_id === app.selected);
+// A worktree exists only while its subagent works.
+const inWorktrees = () => subagents().filter(s => s.isolation === 'worktree' && isSubagentActive(s.status));
+
+function statusBadge(className) {
+  const node = el('span', className), dot = el('span', 'pulse-dot'), text = el('span');
+  node.append(dot, text);
+  return { node, dot, text };
 }
 
-function statusText(status) {
-  return {
-    waiting_for_slot: 'Waiting for slot',
-    running: 'Running',
-    review: 'Review',
-    ready: '✓ Ready',
-    failed: 'Failed',
-    stopped: 'Stopped',
-  }[status] || status;
+function setStatus({ node, dot, text }, status) {
+  node.setAttribute('data-status', status);
+  dot.hidden = !isSubagentActive(status);
+  setText(text, STATUS[status] || status);
 }
 
-function controlStatusText(status) {
-  const norm = normalizedStatus(status);
-  return norm === 'running' ? 'Working' : statusText(norm);
+function progress(item) {
+  const parts = [];
+  if (item.status === 'waiting_for_slot') {
+    if (item.slot_limit > 0) parts.push(`${item.slot_in_use ?? 0}/${item.slot_limit} slots busy`);
+    if (item.queue_position) parts.push(`#${item.queue_position}`);
+    if (item.wait_elapsed_ms > 0) parts.push(`wait ${formatPreciseElapsed(item.wait_elapsed_ms)}`);
+    return parts;
+  }
+  if (item.elapsed_ms > 0) parts.push(formatPreciseElapsed(item.elapsed_ms));
+  if (item.total_tokens > 0) parts.push(`${fmtTokens(item.total_tokens)} tok`);
+  if (item.activity) parts.push(item.activity);
+  return parts;
 }
 
-function worktreeCard(wt) {
-  if (!cardNodes.has(wt.id)) {
-    const card = el('button', 'wt-card');
+function worktreeCard(item) {
+  const id = item.session_id;
+  if (!cardNodes.has(id)) {
+    const card = el('button'), top = el('div', 'wt-card-top'), label = el('span', 'wt-card-label');
+    const status = statusBadge('wt-card-status'), meta = el('div', 'wt-card-meta');
     card.type = 'button';
-    const top = el('div', 'wt-card-top');
-    const label = el('span', 'wt-card-label');
-    const st = el('span', 'wt-card-status');
-    const dot = el('span', 'pulse-dot');
-    const stText = el('span');
-    st.append(dot, stText);
-    top.append(label, st);
-    const meta = el('div', 'wt-card-meta');
+    top.append(label, status.node);
     card.append(top, meta);
-    cardNodes.set(wt.id, { card, label, st, dot, stText, meta });
+    card.onclick = () => {
+      app.selectedWorktree = app.selectedWorktree === id ? null : id;
+      renderWorktrees();
+      setInspector(true, 'changes');
+      loadChanges(app.selectedWorktree);
+    };
+    cardNodes.set(id, { card, label, status, meta });
   }
-  const { card, label, st, dot, stText, meta } = cardNodes.get(wt.id);
-  card.className = `wt-card${app.selectedWorktree === wt.id ? ' selected' : ''}`;
-  card.dataset.wt = wt.id;
-  setText(label, wt.label);
-  st.setAttribute('data-status', wt.status);
-  dot.hidden = !isSubagentActive(wt.status) && wt.status !== 'review';
-  setText(stText, statusText(wt.status));
-  const parts = [`${wt.files_changed} ${wt.files_changed === 1 ? 'file' : 'files'}`];
-  if (wt.added || wt.removed) parts.push(`+${wt.added} -${wt.removed}`);
-  if (wt.total_tokens) parts.push(`${fmtTokens(wt.total_tokens)} tok`);
-  else if (wt.activity) parts.push(wt.activity);
-  if (wt.status === 'waiting_for_slot') {
-    if (wt.slot_limit > 0) parts.push(`${wt.slot_in_use ?? 0}/${wt.slot_limit} busy`);
-    if (wt.wait_elapsed_ms > 0) parts.push(`wait ${formatPreciseElapsed(wt.wait_elapsed_ms)}`);
-  } else if (wt.elapsed_ms > 0) {
-    parts.push(formatPreciseElapsed(wt.elapsed_ms));
-  }
-  setText(meta, parts.join(' · '));
-  card.onclick = () => {
-    app.selectedWorktree = app.selectedWorktree === wt.id ? null : wt.id;
-    renderWorktrees();
-    setInspector(true, 'changes');
-    loadChanges(app.selectedWorktree);
-  };
+  const { card, label, status, meta } = cardNodes.get(id);
+  card.className = `wt-card${app.selectedWorktree === id ? ' selected' : ''}`;
+  setText(label, item.description);
+  setStatus(status, item.status);
+  const { files = 0, added = 0, removed = 0 } = changes.get(id) || {};
+  const counts = files ? [`${files} ${files === 1 ? 'file' : 'files'} · +${added} -${removed}`] : [];
+  setText(meta, [...counts, ...progress(item)].join(' · '));
   return card;
 }
 
-function mergedControlEntries() {
-  const bySession = new Map();
-  for (const sa of app.subagents) {
-    if (!app.selected || sa.parent_id === app.selected) bySession.set(sa.session_id, sa);
+// Kept from one refresh to the next, so that a button stays put under a click.
+function agentRow(item) {
+  if (!rowNodes.has(item.session_id)) {
+    const row = el('div', 'agent-cc-row'), main = el('div', 'agent-cc-main'), top = el('div', 'agent-cc-top');
+    const status = statusBadge('agent-cc-badge'), label = el('strong'), model = el('span', 'agent-cc-model');
+    const meta = el('div', 'agent-cc-meta'), actions = el('div', 'agent-cc-actions');
+    top.append(status.node, label, model);
+    main.append(top, meta);
+    row.append(main, actions);
+    rowNodes.set(item.session_id, { row, status, label, model, meta, actions, inspect: button('Inspect', null, 'quiet'), stop: button('Stop', null, 'quiet danger') });
   }
-  const seen = new Set();
-  const entries = lanes.map(lane => {
-    const live = lane.session_id ? bySession.get(lane.session_id) : null;
-    if (live) seen.add(live.session_id);
-    return live ? { ...lane, ...live, id: lane.id, label: live.description, status: normalizedStatus(live.status) } : lane;
-  });
-  for (const sa of bySession.values()) {
-    if (!seen.has(sa.session_id)) {
-      entries.push({ ...sa, id: sa.session_id, label: sa.description, status: normalizedStatus(sa.status), files_changed: 0, added: 0, removed: 0 });
-    }
-  }
-  return entries;
-}
-
-function computeSlotTotals(entries) {
-  let inUse = 0, limit = 0, queued = 0;
-  for (const s of slotSummaries) {
-    inUse += s.in_use;
-    limit += s.limit;
-    queued += s.queued;
-  }
-  if (!slotSummaries.length) {
-    inUse = entries.filter(e => e.status === 'running' || e.status === 'review').length;
-    queued = entries.filter(e => e.status === 'waiting_for_slot').length;
-    limit = entries.reduce((max, e) => Math.max(max, e.slot_limit || 0), 0) || inUse;
-  }
-  const totalTokens = entries.reduce((sum, e) => sum + (e.total_tokens || 0), 0);
-  return { inUse, limit, queued, totalTokens };
-}
-
-function controlCenterRow(entry, totals) {
-  const row = el('div', 'agent-cc-row');
-  const main = el('div', 'agent-cc-main');
-  const top = el('div', 'agent-cc-top');
-  const norm = normalizedStatus(entry.status);
-  const badge = el('span', 'agent-cc-badge');
-  badge.setAttribute('data-status', norm);
-  if (isSubagentActive(entry.status) || norm === 'review') badge.append(el('span', 'pulse-dot'));
-  badge.append(el('span', '', controlStatusText(entry.status)));
-  top.append(badge, el('strong', '', entry.label));
-  if (entry.model) top.append(el('span', 'agent-cc-model', entry.model));
-
-  const metaParts = [];
-  if (norm === 'waiting_for_slot') {
-    const cap = entry.slot_limit || totals.limit;
-    if (cap > 0) metaParts.push(`${entry.slot_in_use ?? totals.inUse}/${cap} slots busy`);
-    if (entry.queue_position) metaParts.push(`#${entry.queue_position}`);
-    if (entry.wait_elapsed_ms > 0) metaParts.push(`wait ${formatPreciseElapsed(entry.wait_elapsed_ms)}`);
-    if (entry.activity) metaParts.push(entry.activity);
-  } else {
-    if (entry.elapsed_ms > 0) metaParts.push(formatPreciseElapsed(entry.elapsed_ms));
-    if (entry.total_tokens > 0) metaParts.push(`${fmtTokens(entry.total_tokens)} tok`);
-    if (entry.activity || entry.summary) metaParts.push(entry.activity || entry.summary);
-  }
-  main.append(top, el('div', 'agent-cc-meta', metaParts.join(' · ') || 'Active'));
-
-  const actions = el('div', 'agent-cc-actions');
-  actions.append(button('Inspect', () => {
-    if (entry.session_id && entry.parent_id) {
-      openSubagentTranscript(entry.session_id, { ...entry, description: entry.label, call_id: entry.call_id, actions: entry.actions || 0 });
-    } else {
-      app.selectedWorktree = entry.id;
-      renderWorktrees();
-      setInspector(true, 'changes');
-      loadChanges(entry.id);
-    }
-  }, 'quiet'));
-  if (isSubagentActive(entry.status) && entry.parent_id) {
-    actions.append(button('Stop', async () => {
-      await stopSubagent(entry.parent_id, entry.call_id);
-      await loadWorktrees();
-    }, 'quiet danger'));
-  }
-  row.append(main, actions);
+  const { row, status, label, model, meta, actions, inspect, stop } = rowNodes.get(item.session_id);
+  setStatus(status, item.status);
+  setText(label, item.description);
+  setText(model, item.model); model.hidden = !item.model;
+  setText(meta, progress(item).join(' · '));
+  inspect.onclick = () => openSubagentTranscript(item.session_id, item);
+  stop.onclick = () => stopSubagent(item.parent_id, item.call_id);
+  setChildren(actions, isSubagentActive(item.status) ? [inspect, stop] : [inspect]);
   return row;
 }
 
-export function renderWorktrees() {
-  const strip = $('worktree-swimlanes');
-  const badge = $('mc-worktrees-badge');
-  const panel = $('agents-control-center');
-  const entries = mergedControlEntries();
-  const totals = computeSlotTotals(entries);
-  const hasSlotTraffic = slotSummaries.length > 0 && (totals.inUse > 0 || totals.queued > 0);
-  const hasWaiting = totals.queued > 0 || entries.some(e => e.status === 'waiting_for_slot');
-
-  badge.hidden = !lanes.length && !entries.length && !hasSlotTraffic;
-  if (badge.hidden) controlCenterOpen = false;
-  badge.setAttribute('data-waiting', String(hasWaiting));
-  badge.setAttribute('aria-expanded', String(controlCenterOpen));
-
-  if (hasSlotTraffic) {
-    const label = `${totals.inUse}/${totals.limit} slots` + (totals.queued > 0 ? ` · ${totals.queued} waiting` : '');
-    setText($('mc-worktrees-count'), label);
-  } else {
-    setText($('mc-worktrees-count'), `${lanes.length} ${lanes.length === 1 ? 'Worktree' : 'Worktrees'} Live`);
-  }
-
-  strip.hidden = !lanes.length;
-  for (const id of cardNodes.keys()) if (!lanes.some(wt => wt.id === id)) cardNodes.delete(id);
-  if (!lanes.length) {
-    strip.replaceChildren();
-  } else {
-    setChildren(strip, lanes.map(worktreeCard));
-  }
-
-  panel.hidden = !controlCenterOpen;
-  if (controlCenterOpen) {
-    setText($('agents-slot-summary'), `${totals.inUse} / ${totals.limit} slots busy · ${totals.queued} waiting · ${fmtTokens(totals.totalTokens)} tok`);
-    $('agents-cc-list').replaceChildren(...(entries.length ? entries.map(e => controlCenterRow(e, totals)) : [empty('No active agents right now.')]));
-  }
+function forget(map, items) {
+  for (const id of map.keys()) if (!items.some(item => item.session_id === id)) map.delete(id);
 }
 
+export function renderWorktrees() {
+  const items = subagents(), cards = inWorktrees();
+  const total = key => app.subagentSlots.reduce((sum, slots) => sum + slots[key], 0);
+  const busy = total('in_use'), limit = total('limit'), queued = total('queued');
+  const waiting = queued ? ` · ${queued} waiting` : '';
+
+  // The slots are the host's: another chat's subagents can hold them.
+  const badge = $('mc-worktrees-badge');
+  badge.hidden = !items.length && !busy && !queued;
+  if (badge.hidden) panelOpen = false;
+  badge.setAttribute('data-waiting', String(queued > 0));
+  badge.setAttribute('aria-expanded', String(panelOpen));
+  setText($('mc-worktrees-count'), limit ? `${busy}/${limit} slots${waiting}` : `${items.length} ${items.length === 1 ? 'subagent' : 'subagents'}`);
+
+  for (const map of [changes, cardNodes]) forget(map, cards);
+  if (!cards.some(item => item.session_id === app.selectedWorktree)) app.selectedWorktree = null;
+  $('worktree-swimlanes').hidden = !cards.length;
+  setChildren($('worktree-swimlanes'), cards.map(worktreeCard));
+
+  forget(rowNodes, items);
+  $('agents-control-center').hidden = !panelOpen;
+  const tokens = items.reduce((sum, item) => sum + item.total_tokens, 0);
+  setText($('agents-slot-summary'), [limit ? `${busy} / ${limit} slots busy${waiting}` : '', `${fmtTokens(tokens)} tok`].filter(Boolean).join(' · '));
+  setChildren($('agents-cc-list'), items.length ? items.map(agentRow) : [empty('No subagents are working for this chat.')]);
+}
+
+/** Count the changes in the worktrees again. The host runs git for each one,
+ * so there is one request at a time, and none without a worktree. */
 export async function loadWorktrees() {
-  if (!app.token) return;
-  const version = ++worktreeVersion;
-  try {
-    const query = app.selected ? `?session=${encodeURIComponent(app.selected)}` : '';
-    const data = await api(`worktrees${query}`);
-    if (version !== worktreeVersion) return;
-    lanes = Array.isArray(data?.worktrees) ? data.worktrees : [];
-    slotSummaries = Array.isArray(data?.slot_summary) ? data.slot_summary : [];
-    renderWorktrees();
-  } catch {
-    if (version === worktreeVersion) resetWorktrees();
+  again = true;
+  if (loading) return;
+  loading = true;
+  while (again && app.token && inWorktrees().length) {
+    again = false;
+    try {
+      const { worktrees } = await api(`worktrees?session=${encodeURIComponent(app.selected)}`);
+      for (const worktree of worktrees) changes.set(worktree.session_id, worktree.changes);
+      renderWorktrees();
+    } catch { /* The last counts stay, and the subagent's next step asks again. */ }
   }
+  loading = false;
 }
 
 export function resetWorktrees() {
-  worktreeVersion++;
-  lanes = [];
-  slotSummaries = [];
-  controlCenterOpen = false;
+  panelOpen = false;
   app.selectedWorktree = null;
   renderWorktrees();
 }
 
-$('mc-worktrees-badge').onclick = () => {
-  controlCenterOpen = !controlCenterOpen;
-  renderWorktrees();
-};
-$('agents-cc-close').onclick = () => {
-  controlCenterOpen = false;
-  renderWorktrees();
-};
+$('mc-worktrees-badge').onclick = () => { panelOpen = !panelOpen; renderWorktrees(); };
+$('agents-cc-close').onclick = () => { panelOpen = false; renderWorktrees(); };
 
-onSessionOpen(() => loadWorktrees());
+onSessionOpen(() => { renderWorktrees(); loadWorktrees(); });

@@ -53,14 +53,14 @@ describe('split diff renderer, unified/split toggle, and inline line comments', 
 
     // Reopen on del line L43 and attach via Enter key.
     changesList.querySelector('.diff-split-cell.diff-del').click();
-    expect(lineTag.textContent).toBe('L43');
+    expect(lineTag.textContent).toBe('L43 (removed)');
     input.value = 'Keep timeout guard';
     input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
     await app.flush();
 
     expect(commentBox.hidden).toBe(true);
     expect(app.get('attached-comments').hidden).toBe(false);
-    expect(app.get('attached-comments').textContent).toContain('src/auth.rs:43: Keep timeout guard');
+    expect(app.get('attached-comments').textContent).toContain('src/auth.rs:43 (removed line, was `let res = old();`): Keep timeout guard');
 
     // Add a second comment and remove the first via its chip close button.
     addedBtns[0].click();
@@ -97,6 +97,39 @@ describe('split diff renderer, unified/split toggle, and inline line comments', 
     const combinedPrompt = post('/api/run').operation.prompt;
     expect(combinedPrompt).toContain('src/auth.rs:43: Check error path');
     expect(combinedPrompt).toContain('Apply this feedback');
+  });
+
+  test('a comment stays with the chat it was made in', async () => {
+    app = await boot({ chats: [chat('one', 'First'), chat('two', 'Second')] });
+    route('/api/changes', {
+      is_git: true, truncated: false, summary: { files: 1, added: 2, removed: 0 },
+      files: [{ path: 'a.rs', status: 'M', added: 2, removed: 0, diff: '@@ -1,1 +1,3 @@\n+one\n+two\n kept\n' }],
+    });
+    route('/api/run', { session: 'two' }, 202, 'POST');
+    await app.login();
+    await app.open('one');
+    await app.click('inspector-toggle');
+    await app.click('tab-changes');
+    const list = app.get('changes-list');
+    // An unchanged line has its number in the file as it is now, on both sides.
+    const [before, after] = [...list.querySelectorAll('.diff-split-cell')].filter(cell => cell.textContent.includes('kept'));
+    before.click();
+    expect(list.querySelector('.comment-line-tag').textContent).toBe('L3');
+    after.click();
+    expect(list.querySelector('.comment-line-tag').textContent).toBe('L3');
+    list.querySelector('.inline-comment-input').value = 'For the first chat';
+    list.querySelector('.inline-comment-attach').click();
+
+    await app.open('two');
+    expect(app.get('attached-comments').hidden).toBe(true);
+    await app.type('prompt', 'Hello');
+    await app.submit('composer');
+    expect(post('/api/run').operation.prompt).toBe('Hello');
+
+    await app.open('one');
+    expect(app.get('attached-comments').textContent).toContain('a.rs:3: For the first chat');
+    await app.click('disconnect');
+    expect(app.get('attached-comments').hidden).toBe(true);
   });
 
   test('renderSplitDiff renders optional header, pure deletes, malformed hunk, and non-clickable cells cleanly', async () => {

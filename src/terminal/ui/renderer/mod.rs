@@ -12,9 +12,9 @@ pub use format::{compaction_notice, summary_stage};
 use self::format::{Retries, long_duration, short_duration};
 use self::progress::ModelActivity;
 use self::tool_row::ReadEntry;
+pub(in crate::terminal::ui) use self::tool_row::tool_label;
 use super::osc_progress::{OscProgressGuard, supports_osc_9_4};
 use super::subagent_dock;
-use super::timeline::{self, ToolTimeline};
 use super::{compact_count, stream, theme};
 use builder_app::agent::SubagentActivity;
 use std::io::{self, IsTerminal, Write};
@@ -41,13 +41,13 @@ pub struct Renderer {
     tools: usize,
     markdown: super::markdown::Markdown,
     hyperlinks: bool,
-    /// Structured timeline tracking completed tool batches for collapse/expand.
-    timeline: ToolTimeline,
     sync_session_timeline: bool,
     /// Routes subagent/research runs into the dedicated monitor tray instead of
     /// printing inline `✓ Subagent` / `✓ Research` lines in chat scrollback.
     sync_session_monitor: bool,
     monitor_drawn_lines: usize,
+    /// The cursor stands within a line of the answer.
+    line_open: bool,
     /// A tool row was the last thing printed, so the answer needs a gap.
     after_tool: bool,
     /// The calibrated size of the latest request, from `AgentEvent::PromptSize`.
@@ -114,10 +114,10 @@ impl Renderer {
             ))
             .with_hyperlinks(hyperlinks),
             hyperlinks,
-            timeline: ToolTimeline::new(timeline::session_collapsed()),
             sync_session_timeline: interactive && io::stdout().is_terminal(),
             sync_session_monitor: !cfg!(test) && interactive && io::stdout().is_terminal(),
             monitor_drawn_lines: 0,
+            line_open: false,
             after_tool: false,
             prompt_tokens: 0,
             model_activity: None,
@@ -190,8 +190,10 @@ impl Renderer {
     }
 
     /// Redraw the dedicated live monitor tray below the current spinner/chat row.
+    /// Drawing leaves the cursor at the start of that row, so it waits while
+    /// a line of the answer is still being written there.
     pub(super) fn draw_monitor_dock(&mut self) {
-        if !self.interactive || !self.sync_session_monitor {
+        if !self.interactive || !self.sync_session_monitor || (self.started && self.line_open) {
             return;
         }
         let width = (console::Term::stderr().size().1 as usize).clamp(20, 100);
@@ -217,16 +219,6 @@ impl Renderer {
     /// Mark native terminal progress as paused (e.g. awaiting user approval).
     pub fn pause_progress(&mut self) {
         self.osc_progress.set_paused(None);
-    }
-
-    /// Access the structured tool timeline for this turn.
-    pub fn timeline(&self) -> &ToolTimeline {
-        &self.timeline
-    }
-
-    /// Access the structured tool timeline mutably (e.g. collapse/expand).
-    pub fn timeline_mut(&mut self) -> &mut ToolTimeline {
-        &mut self.timeline
     }
 
     /// Leave the terminal to a prompt: nothing redraws until [`Self::resume`]

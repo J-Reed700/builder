@@ -5,7 +5,7 @@ use builder_core::domain::session::{ChatListRepository, SessionRepository};
 use builder_store::Store;
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum ApprovalError {
+pub(in crate::remote) enum ApprovalError {
     Unknown(builder_core::domain::session::UnknownApprovalMode),
     Escalation {
         requested: ApprovalMode,
@@ -14,7 +14,7 @@ pub(super) enum ApprovalError {
 }
 
 impl ApprovalError {
-    pub(super) fn into_response(self) -> Response {
+    pub(in crate::remote) fn into_response(self) -> Response {
         match self {
             Self::Unknown(unknown) => problem(StatusCode::BAD_REQUEST, &unknown.to_string()),
             Self::Escalation { requested, ceiling } => problem(
@@ -32,7 +32,7 @@ impl ApprovalError {
 /// The host's configured `--approval` mode is a hard ceiling: a request may
 /// keep or tighten permissions (e.g. `trust -> ask -> read-only`), never
 /// escalate above the host's configured mode.
-pub(super) fn run_approval(
+pub(in crate::remote) fn run_approval(
     options: &RemoteOptions,
     requested: Option<&str>,
 ) -> std::result::Result<ApprovalMode, ApprovalError> {

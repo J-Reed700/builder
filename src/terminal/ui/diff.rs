@@ -12,7 +12,6 @@ use super::{
 };
 use builder_tools::{Action, FileEdit};
 use std::ops::Range;
-use std::path::Path;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -55,20 +54,6 @@ pub struct DiffHunk {
     pub new_start: usize,
     pub lines: Vec<String>,
     pub accepted: bool,
-}
-
-/// Format a diff file header with an optional OSC 8 file hyperlink.
-pub fn format_diff_file_header(
-    workspace: Option<&Path>,
-    path: &str,
-    line: Option<usize>,
-    active_theme: Theme,
-    styled: bool,
-    hyperlinks: bool,
-) -> String {
-    let safe_path = reveal(path);
-    let linked = ansi::file_hyperlink(workspace, &safe_path, line, styled, hyperlinks);
-    active_theme.bold_styled(&linked, styled)
 }
 
 /// Rendered diff preview along with its `+N / -M` line delta counts.
@@ -793,19 +778,18 @@ pub fn split_action_hunks(action: &Action) -> Vec<DiffHunk> {
             let mut all = Vec::new();
             for edit in edits {
                 let start = edit.line_range().map_or(1, |(s, _)| s);
-                if edit.replace_all || edit.old.is_none() {
-                    all.extend(single_edit_hunk(
-                        edit.old.as_deref().unwrap_or(""),
-                        &edit.new,
-                        start,
-                    ));
+                let old = edit.old.as_deref().unwrap_or("");
+                let hunks = if edit.replace_all || edit.old.is_none() {
+                    single_edit_hunk(old, &edit.new, start)
                 } else {
-                    all.extend(split_pair_hunks(
-                        edit.old.as_deref().unwrap_or(""),
-                        &edit.new,
-                        start,
-                    ));
+                    split_pair_hunks(old, &edit.new, start)
+                };
+                // An edit with nothing to show, such as the removal of lines
+                // given by number, could not be chosen: all of them go in or none.
+                if hunks.is_empty() {
+                    return Vec::new();
                 }
+                all.extend(hunks);
             }
             all
         }
@@ -1289,23 +1273,6 @@ mod tests {
         } else {
             panic!("expected ApplyPatch");
         }
-    }
-
-    #[test]
-    fn diff_file_header_emits_osc8_only_when_styled_and_supported() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("lib.rs"), "").unwrap();
-        let theme = Theme::dark_truecolor();
-        let linked =
-            format_diff_file_header(Some(dir.path()), "lib.rs", Some(10), theme, true, true);
-        assert!(linked.contains("\x1b]8;;file://"), "{linked:?}");
-        assert!(
-            linked.contains("#L10\x1b\\lib.rs\x1b]8;;\x1b\\"),
-            "{linked:?}"
-        );
-        let plain =
-            format_diff_file_header(Some(dir.path()), "lib.rs", Some(10), theme, false, true);
-        assert_eq!(plain, "lib.rs");
     }
 
     #[test]

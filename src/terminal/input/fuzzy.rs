@@ -75,13 +75,8 @@ pub fn fuzzy_match_indices(query: &str, candidate: &str) -> Option<(i32, Vec<usi
     Some((score, indices))
 }
 
-/// Path-aware fuzzy score that gives an extra boost when the query matches the
-/// file's basename directly (e.g. `@buf` strongly prefers `.../buffer.rs`).
-pub fn fuzzy_path_score(query: &str, path: &str) -> Option<i32> {
-    fuzzy_path_match(query, path).map(|(score, _)| score)
-}
-
-/// Path-aware fuzzy score plus matched character indices in `path`.
+/// Path-aware fuzzy score plus matched character indices in `path`. A match in
+/// the file's name counts more (`@buf` prefers `.../buffer.rs`).
 pub fn fuzzy_path_match(query: &str, path: &str) -> Option<(i32, Vec<usize>)> {
     let (base_score, indices) = fuzzy_match_indices(query, path)?;
     let query = query.trim();
@@ -131,8 +126,12 @@ mod tests {
 
     #[test]
     fn path_score_prefers_basename_match() {
-        let direct = fuzzy_path_score("buf", "src/terminal/input/buffer.rs").unwrap();
-        let nested = fuzzy_path_score("buf", "src/build/utils/format.rs").unwrap();
+        let direct = fuzzy_path_match("buf", "src/terminal/input/buffer.rs")
+            .unwrap()
+            .0;
+        let nested = fuzzy_path_match("buf", "src/build/utils/format.rs")
+            .unwrap()
+            .0;
         assert!(direct > nested, "direct={direct} nested={nested}");
     }
 }

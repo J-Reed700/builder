@@ -1,6 +1,6 @@
 // The run the composer starts, inline `/` command & `@file` mention popovers, Stop/Send toggle, approvals, plan mode and queued sends.
 import { api } from '../core/api.js';
-import { autoGrowPrompt, controls, drafts, posting, queued, renderDiffComments, saveDraft } from '../core/composer.js';
+import { attachedComments, autoGrowPrompt, commentText, controls, drafts, posting, queued, saveDraft, setDiffComments } from '../core/composer.js';
 import { $, el, error, fmtBytes, guard, requestId } from '../core/dom.js';
 import { active, app, busy, compacting, draftKey, state, workspaceQuery } from '../core/state.js';
 import { refresh, resetIdle } from './connection.js';
@@ -89,9 +89,9 @@ export async function run(action, options = {}) {
   const submittedDraft = action.action === 'message' && typeof action.prompt === 'string' ? action.prompt : $('prompt').value;
   if (posting.has(key) || app.info?.archived) return;
   const sendsMessage = action.action === 'message';
-  const attachedComments = sendsMessage && app.diffComments.length ? [...app.diffComments] : [];
-  const commentPrefix = attachedComments.length
-    ? 'Inline diff review comments:\n' + attachedComments.map(c => `- ${c.path}:${c.line}: ${c.comment}`).join('\n')
+  const comments = sendsMessage ? attachedComments() : [];
+  const commentPrefix = comments.length
+    ? 'Inline diff review comments:\n' + comments.map(c => `- ${commentText(c)}`).join('\n')
     : '';
   const effectiveOperation = sendsMessage && commentPrefix
     ? { action: 'message', prompt: submittedDraft.trim() ? `${commentPrefix}\n\n${submittedDraft}` : commentPrefix }
@@ -112,7 +112,7 @@ export async function run(action, options = {}) {
   if (!saveDraft()) return; closePopover(); posting.add(key); controls(); $('error').hidden = true; resetIdle();
   async function accepted(result) {
     if (action.action === 'message' && drafts.get(key) === submittedDraft) { drafts.delete(key); if (draftKey() === key) { $('prompt').value = ''; autoGrowPrompt(); } }
-    if (attachedComments.length) { app.diffComments = []; renderDiffComments(); }
+    if (comments.length) setDiffComments([], key);
     if (queuedSend && queued.get(key) === submittedDraft) queued.delete(key);
     // A new chat keeps the plan mode it was sent with: the host saves it when the run ends.
     if (!id) app.planFor = result.session;
@@ -153,7 +153,7 @@ $('composer').onsubmit = e => {
   e.preventDefault();
   if ($('send').dataset.mode === 'stop') return;
   const prompt = $('prompt').value;
-  if (prompt.trim() || app.diffComments.length) run({ action: 'message', prompt });
+  if (prompt.trim() || attachedComments().length) run({ action: 'message', prompt });
 };
 
 const touch = () => typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;

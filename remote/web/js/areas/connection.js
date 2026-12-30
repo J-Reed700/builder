@@ -1,6 +1,6 @@
 // Connecting to the host (or its gateway), live SSE streaming with polling fallback, and disconnecting.
 import { api, gatewayStatus, rememberToken, savedToken } from '../core/api.js';
-import { controls, drafts, posting, queued, renderDiffComments } from '../core/composer.js';
+import { clearDiffComments, controls, drafts, posting, queued } from '../core/composer.js';
 import { $, clearNotices, copyText, el, error } from '../core/dom.js';
 import { setDrawer } from '../core/drawer.js';
 import { setInspector } from '../core/inspector.js';
@@ -13,7 +13,7 @@ import { resetModels, syncComposerModels } from './models.js';
 import { metadata, openSession, renderSessions, resetSessions, sessions } from './sessions.js';
 import { clearCommands, loadCommands } from './shell.js';
 import { isSubagentActive, renderSubagents, resetSubagents } from './subagents.js';
-import { loadTimeline, resetTimeline } from './timeline.js';
+import { refreshTimeline, resetTimeline } from './timeline.js';
 import { history } from './transcript.js';
 import { loadWorktrees, renderWorktrees, resetWorktrees } from './worktrees.js';
 
@@ -102,7 +102,7 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden && ap
 
 async function applyStatus(result) {
   if (!app.token) return;
-  app.states = result.states; app.subagents = result.subagents || []; app.subagentApprovals = result.subagent_approvals || [];
+  app.states = result.states; app.subagents = result.subagents || []; app.subagentApprovals = result.subagent_approvals || []; app.subagentSlots = result.subagent_slots || [];
   app.mcpAppApprovals = result.mcp_app_approvals || [];
   $('workspace').textContent = result.workspace; $('workspace').title = result.workspace;
   applyApprovalCeiling(result);
@@ -132,7 +132,7 @@ async function applyStatus(result) {
     if (version === app.epoch) {
       app.historyKey = key;
       app.metaKey = stored;
-      loadTimeline();
+      refreshTimeline();
     }
   }
   afterRefresh();
@@ -244,10 +244,10 @@ $('connect').onsubmit = event => { event.preventDefault(); const value = $('toke
 $('profile').onchange = () => { app.newModel = ''; syncComposerModels(); };
 $('disconnect').onclick = () => {
   clearTimeout(pollTimer); pollTimer = null; stopEvents();
-  app.token = app.gatewayMode ? 'gateway' : ''; rememberToken(''); app.newFolder = ''; app.newModel = ''; app.planMode = false; app.planFor = ''; app.attachments = []; app.diffComments = []; clearCommands(); renderAttachments(); renderDiffComments(); setDrawer(false); setInspector(false);
-  resetFiles(); resetChanges(); resetMemories(); resetModels(); resetSubagents(); resetWorktrees(); resetTimeline(); resetMcpApps(); $('model').replaceChildren();
+  app.token = app.gatewayMode ? 'gateway' : ''; rememberToken(''); app.newFolder = ''; app.newModel = ''; app.planMode = false; app.planFor = ''; app.attachments = []; clearCommands(); renderAttachments(); setDrawer(false); setInspector(false);
+  resetFiles(); resetChanges(); resetMemories(); resetModels(); resetSubagents(); resetTimeline(); resetMcpApps(); $('model').replaceChildren();
   for (const id of DIALOGS) $(id).close();
-  app.connection++; app.epoch++; resetSessions(); app.selected = null; app.items = []; app.states = []; app.subagents = []; app.subagentApprovals = []; app.mcpAppApprovals = []; app.info = null; app.sessionItems = []; drafts.clear(); queued.clear(); posting.clear(); subagentVer = null; runsKey = '';
+  app.connection++; app.epoch++; resetSessions(); app.selected = null; app.items = []; app.states = []; app.subagents = []; app.subagentApprovals = []; app.subagentSlots = []; app.mcpAppApprovals = []; app.info = null; app.sessionItems = []; drafts.clear(); clearDiffComments(); queued.clear(); posting.clear(); subagentVer = null; runsKey = ''; resetWorktrees();
   $('app').hidden = true; if (app.gatewayMode) showGatewaySetup(); else $('login').hidden = false;
   $('messages').replaceChildren(); $('sessions').replaceChildren(); $('prompt').value = ''; $('error').hidden = true; clearNotices();
 };

@@ -70,6 +70,8 @@ if (typeof window !== 'undefined') {
           tool,
           arguments: args,
           session: app.selected,
+          approval: $('approval-mode').value,
+          plan_mode: app.planMode,
         });
         if (res.status === 'awaiting_approval') {
           entry.pendingApprovalIds.add(res.approval_id);

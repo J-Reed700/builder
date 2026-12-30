@@ -136,6 +136,7 @@ impl SubagentManager {
                 _ => entry.snapshot.activity.clone(),
             };
             entry.finished_at = Some(now_instant);
+            entry.checkout = None;
         });
     }
 

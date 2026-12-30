@@ -1,6 +1,6 @@
 // The Inspector's Changes tab: workspace & worktree git diff with unified/split toggle and inline comments.
 import { api } from '../core/api.js';
-import { renderDiffComments } from '../core/composer.js';
+import { attachedComments, setDiffComments } from '../core/composer.js';
 import { renderDiff, renderSplitDiff } from '../core/diff.js';
 import { $, el, empty, error, notice, requestId, setText } from '../core/dom.js';
 import { icon } from '../core/icons.js';
@@ -9,7 +9,8 @@ import { app, workspaceQuery } from '../core/state.js';
 
 let changesVersion = 0, lastData = null;
 
-function renderChangesList(data) {
+/** `worktree` names the subagent whose checkout `data` is the diff of. */
+function renderChangesList(data, worktree) {
   const list = $('changes-list');
   const count = data.files.length;
   $('changes-count').textContent = String(count);
@@ -20,12 +21,12 @@ function renderChangesList(data) {
     return;
   }
   if (!count) {
-    $('changes-summary').textContent = app.selectedWorktree ? 'Worktree clean' : 'Working tree clean';
-    list.replaceChildren(empty('No uncommitted changes in this workspace.'));
+    $('changes-summary').textContent = worktree ? 'Worktree clean' : 'Working tree clean';
+    list.replaceChildren(empty(worktree ? 'This subagent has not changed any files.' : 'No uncommitted changes in this workspace.'));
     return;
   }
   const { added, removed } = data.summary;
-  const prefix = app.selectedWorktree ? 'Worktree · ' : '';
+  const prefix = worktree ? 'Worktree · ' : '';
   $('changes-summary').textContent = `${prefix}${count} ${count === 1 ? 'file' : 'files'} · +${added} -${removed}${data.truncated ? ' (truncated)' : ''}`;
   list.replaceChildren(...data.files.map((file, idx) => {
     const card = el('details', 'change-card');
@@ -40,7 +41,7 @@ function renderChangesList(data) {
 
     const commentBox = el('div', 'inline-comment-box');
     commentBox.hidden = true;
-    const lineTag = el('span', 'comment-line-tag', 'L1');
+    const lineTag = el('span', 'comment-line-tag');
     const input = el('input', 'inline-comment-input');
     input.type = 'text';
     input.placeholder = 'Leave inline feedback for agent…';
@@ -48,15 +49,14 @@ function renderChangesList(data) {
     attachBtn.type = 'button';
     const cancelBtn = el('button', 'quiet inline-comment-cancel', 'Cancel');
     cancelBtn.type = 'button';
-    let pendingLine = 1;
+    let clicked;
     const submitComment = () => {
       const comment = input.value.trim();
       if (!comment) return;
-      app.diffComments = [...app.diffComments, { id: requestId(), path: file.path, line: pendingLine, comment }];
-      renderDiffComments();
+      setDiffComments([...attachedComments(), { id: requestId(), path: file.path, ...clicked, worktree, comment }]);
       input.value = '';
       commentBox.hidden = true;
-      notice(`Attached comment on ${file.path}:${pendingLine}`);
+      notice(`Attached comment on ${file.path}:${clicked.line}`);
     };
     attachBtn.onclick = submitComment;
     cancelBtn.onclick = () => { commentBox.hidden = true; input.value = ''; };
@@ -67,9 +67,9 @@ function renderChangesList(data) {
       ? renderSplitDiff(file.diff, {
           header: false,
           path: file.path,
-          onLineClick: info => {
-            pendingLine = info.line;
-            lineTag.textContent = `L${info.line}`;
+          onLineClick: ({ line, side, text }) => {
+            clicked = { line, removed: side === 'old', text };
+            lineTag.textContent = clicked.removed ? `L${line} (removed)` : `L${line}`;
             commentBox.hidden = false;
             input.focus();
           },
@@ -90,8 +90,9 @@ export async function loadChanges(worktreeId = app.selectedWorktree) {
       : 'changes' + (query ? '?' + query : '');
     const data = await api(path);
     if (version !== changesVersion) return;
-    lastData = data;
-    renderChangesList(data);
+    const worktree = worktreeId && app.subagents.find(s => s.session_id === worktreeId)?.description;
+    lastData = [data, worktree];
+    renderChangesList(data, worktree);
   } catch (e) {
     if (version !== changesVersion) return;
     lastData = null;
@@ -105,7 +106,7 @@ $('changes-diff-mode').onclick = () => {
   const isSplit = app.diffMode === 'split';
   setText($('changes-diff-mode'), isSplit ? 'Split' : 'Unified');
   $('changes-diff-mode').setAttribute('aria-pressed', String(isSplit));
-  if (lastData) renderChangesList(lastData);
+  if (lastData) renderChangesList(...lastData);
 };
 $('changes-worktree-back').onclick = () => {
   app.selectedWorktree = null;

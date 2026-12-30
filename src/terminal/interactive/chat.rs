@@ -215,15 +215,18 @@ impl<'a> Chat<'a> {
     /// compaction the line has to wait for. `None` once they leave.
     async fn next_prompt(&mut self) -> Result<Option<String>> {
         loop {
-            let queued_ready = !self.plain
-                && !self
-                    .store
-                    .messages(&self.agent.session)
-                    .is_ok_and(|messages| pending(&messages));
-            let prompt = if queued_ready
-                && let Some(queued) = builder::terminal::input::pop_queued_prompt()
+            // What was queued behind a turn that stopped goes back to the
+            // composer: whether it still applies is the person's to say.
+            if self
+                .store
+                .messages(&self.agent.session)
+                .is_ok_and(|messages| pending(&messages))
             {
+                builder::terminal::input::recall_queued_prompts();
+            }
+            let prompt = if let Some(queued) = builder::terminal::input::pop_queued_prompt() {
                 self.deliveries_held = false;
+                self.editor.remember_text(&queued);
                 let preview = ui::safe(&queued.split_whitespace().collect::<Vec<_>>().join(" "));
                 eprintln!("\n  {} {}", style("↳ Running queued:").cyan(), preview);
                 queued
@@ -755,7 +758,6 @@ impl<'a> Chat<'a> {
     /// `/cancel`: the turn left pending is closed.
     async fn cancel(&mut self) {
         self.pause_upkeep().await;
-        builder::terminal::input::clear_queued_prompts();
         let cancelled = self.store.interrupt_turn(&self.agent.session, None);
         if let Ok(uncertain) = &cancelled {
             println!("Pending turn cancelled.");
@@ -791,7 +793,6 @@ impl<'a> Chat<'a> {
     /// ([`session::Session::clear`]).
     async fn clear(&mut self) {
         self.pause_upkeep().await;
-        builder::terminal::input::clear_queued_prompts();
         ui::timeline::clear_session_timeline();
         ui::subagent_dock::clear_session_monitor();
         let session::Cleared {

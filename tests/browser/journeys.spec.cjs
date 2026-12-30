@@ -367,7 +367,7 @@ test('time-travel scrubber forks from an earlier turn and split diff comments re
   // Scrub back to turn 1 and fork.
   await page.locator('#tt-slider').fill('1');
   await expect(page.locator('#tt-label')).toContainText('Turn 1 / 2');
-  await page.getByRole('button', { name: /Fork from Turn/ }).click();
+  await page.getByRole('button', { name: 'Fork from this turn' }).click();
   await expect(page.locator('#title')).toContainText('Fork of');
   await expect(page.locator('#tt-label')).toContainText('Turn 1 / 1');
 

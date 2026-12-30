@@ -21,37 +21,8 @@ pub struct PromptQueue {
 }
 
 impl PromptQueue {
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    pub fn draft(&self) -> &str {
-        &self.draft
-    }
-
-    pub fn total_bytes(&self) -> usize {
+    fn total_bytes(&self) -> usize {
         self.queued_bytes.saturating_add(self.draft.len())
-    }
-
-    /// Push a prompt directly into the FIFO queue if within entry/byte caps.
-    pub fn push(&mut self, prompt: String) -> bool {
-        let trimmed = prompt.trim();
-        if trimmed.is_empty() {
-            return false;
-        }
-        if self.entries.len() >= MAX_QUEUE_ENTRIES {
-            return false;
-        }
-        if self.queued_bytes.saturating_add(prompt.len()) > MAX_QUEUE_BYTES {
-            return false;
-        }
-        self.queued_bytes += prompt.len();
-        self.entries.push_back(prompt);
-        true
     }
 
     /// Feed a terminal input event captured while a turn is running.
@@ -59,8 +30,9 @@ impl PromptQueue {
     /// the queue.
     pub fn feed_event(&mut self, event: &Event) -> Option<String> {
         match event {
+            // Terminals send the line breaks of a paste as carriage returns.
             Event::Paste(text) => {
-                self.push_draft_str(text);
+                self.push_draft_str(&text.replace("\r\n", "\n").replace('\r', "\n"));
                 None
             }
             Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
@@ -113,7 +85,7 @@ impl PromptQueue {
     }
 
     /// Commit the current non-empty partial `draft` to the FIFO queue.
-    pub fn commit_draft(&mut self) -> Option<String> {
+    fn commit_draft(&mut self) -> Option<String> {
         if self.draft.trim().is_empty() {
             self.draft.clear();
             return None;
@@ -151,11 +123,18 @@ impl PromptQueue {
             .collect()
     }
 
-    /// Clear both queued prompts and partial draft (e.g. on `/clear`).
-    pub fn clear_all(&mut self) {
-        self.entries.clear();
-        self.draft.clear();
+    /// Put the queued prompts back into the draft, ahead of what is still being
+    /// typed: the turn they waited for stopped, so they are not sent unseen.
+    pub fn recall(&mut self) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let mut lines: Vec<String> = self.entries.drain(..).collect();
         self.queued_bytes = 0;
+        if !self.draft.is_empty() {
+            lines.push(std::mem::take(&mut self.draft));
+        }
+        self.draft = lines.join("\n");
     }
 }
 
@@ -215,15 +194,40 @@ mod tests {
 
     #[test]
     fn enforces_entry_and_byte_caps() {
+        let enter = key(KeyCode::Enter, KeyModifiers::NONE);
         let mut queue = PromptQueue::default();
         for i in 0..MAX_QUEUE_ENTRIES {
-            assert!(queue.push(format!("msg {i}")));
+            queue.feed_event(&Event::Paste(format!("msg {i}")));
+            assert!(queue.feed_event(&enter).is_some());
         }
-        assert!(!queue.push("overflow".into()));
-        assert_eq!(queue.len(), MAX_QUEUE_ENTRIES);
+        queue.feed_event(&Event::Paste("one too many".into()));
+        assert_eq!(queue.feed_event(&enter), None);
+        assert_eq!(queue.take_draft(), "one too many", "it stays in the draft");
 
-        queue.clear_all();
-        assert!(queue.push("a".repeat(MAX_QUEUE_BYTES)));
-        assert!(!queue.push("extra".into()));
+        let mut queue = PromptQueue::default();
+        queue.feed_event(&Event::Paste("a".repeat(MAX_QUEUE_BYTES)));
+        assert!(queue.feed_event(&enter).is_some());
+        queue.feed_event(&Event::Paste("extra".into()));
+        assert_eq!(queue.take_draft(), "");
+    }
+
+    #[test]
+    fn a_paste_is_one_prompt_and_a_stopped_turn_gives_the_queue_back() {
+        let enter = key(KeyCode::Enter, KeyModifiers::NONE);
+        let mut queue = PromptQueue::default();
+        assert_eq!(
+            queue.feed_event(&Event::Paste("one\r/clear\r\ntwo".into())),
+            None
+        );
+        assert_eq!(
+            queue.feed_event(&enter).as_deref(),
+            Some("one\n/clear\ntwo")
+        );
+        queue.feed_event(&Event::Paste("three".into()));
+        queue.feed_event(&enter);
+        queue.feed_event(&Event::Paste("half".into()));
+        queue.recall();
+        assert_eq!(queue.pop_front(), None);
+        assert_eq!(queue.take_draft(), "one\n/clear\ntwo\nthree\nhalf");
     }
 }

@@ -27,6 +27,7 @@ use builder_app::agent::{
 };
 use builder_config::{Config, PermissionsConfig, ProfileOverrides, TypedFlags};
 use builder_remote_protocol::WEB_CLIENT;
+use builder_tools::extensions::mcp::McpManager;
 use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -339,7 +340,7 @@ struct Shared {
     /// Concurrent `/api/events` SSE client limit (separate from short-lived `readers`).
     sse_clients: Arc<Semaphore>,
     /// Lazily initialized MCP manager for sandboxed MCP App widgets.
-    mcp_manager: tokio::sync::Mutex<Option<mcp_apps::CachedMcpManager>>,
+    mcp_manager: tokio::sync::Mutex<Option<Arc<McpManager>>>,
     /// Pending `ApprovalMode::Ask` approvals for MCP App tool calls.
     mcp_app_approvals: Mutex<HashMap<String, mcp_apps::McpAppApprovalPending>>,
 }
@@ -540,7 +541,7 @@ impl RemoteControl {
                 slot.take()
             };
             if let Some(cached) = cached {
-                cached.shutdown().await;
+                cached.shutdown_all().await;
             }
         };
         let _ = tokio::join!(runs, subagents, mcp);

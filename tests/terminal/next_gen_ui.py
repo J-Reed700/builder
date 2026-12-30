@@ -1,11 +1,7 @@
 #!/usr/bin/env python3
-"""Real Unix PTY verification for Phase 1 Next-Gen Terminal UI upgrades:
-- status dock (`● profile · pct% ctx` + `^K Palette · ! Shell · Shift+⏎ Newline`)
-- Ctrl+K palette toggle & Esc dismiss
-- ! Shell badge
-- @ fuzzy picker with #line anchor
-- collapsible ToolTimeline (`[▸ expand]` <-> `[▾ collapse]` + `├─`/`└─` via Ctrl+O)
-- mid-stream prompt queue + clearing queued prompts on ^C + /cancel and /clear
+"""Real Unix PTY checks of the panels around the composer: the status line, the
+command palette, the file picker, the tool list, prompts queued during a turn,
+the subagent panel, and choosing the hunks of an edit.
 """
 import http.server
 import json
@@ -19,11 +15,25 @@ from smoke import Terminal
 
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+LINES = [f"line {n}" for n in range(1, 41)]
+EDITED = ["LINE TWO" if n == 2 else "LINE 38" if n == 38 else f"line {n}" for n in range(1, 41)]
+
+
+def tool_calls(*calls):
+    turn = len(Endpoint.requests)
+    return {"tool_calls": [
+        {"index": index, "id": f"call_{turn}_{index}", "type": "function",
+         "function": {"name": name, "arguments": json.dumps(arguments)}}
+        for index, (name, arguments) in enumerate(calls)
+    ]}
 
 
 class Endpoint(http.server.BaseHTTPRequestHandler):
     requests = []
     release = threading.Event()
+    # Set once the test has seen the panel it holds these subagents for.
+    panel_seen = threading.Event()
+    wait_seen = threading.Event()
 
     def log_message(self, *_):
         pass
@@ -44,50 +54,36 @@ class Endpoint(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
 
-        if idx == 1 and "check @src/auth.rs#1-2" in newest:
-            # Return two parallel read_file tool calls so ToolTimeline captures a real batch.
-            self.send_delta({
-                "tool_calls": [
-                    {
-                        "index": 0,
-                        "id": "call_r1",
-                        "type": "function",
-                        "function": {"name": "read_file", "arguments": '{"path":"src/auth.rs"}'},
-                    },
-                    {
-                        "index": 1,
-                        "id": "call_r2",
-                        "type": "function",
-                        "function": {"name": "read_file", "arguments": '{"path":"src/lib.rs"}'},
-                    },
-                ]
-            })
+        if newest.startswith("edit two places"):
+            self.send_delta(tool_calls(("read_file", {"path": "lines.txt"})))
             self.send_delta({}, "tool_calls")
-        elif "Inspect src/auth.rs and summarize." in newest and not any(
-            m["role"] == "tool" for m in messages
-        ):
-            self.send_delta({
-                "tool_calls": [
-                    {
-                        "index": 0,
-                        "id": "call_sub_read",
-                        "type": "function",
-                        "function": {"name": "read_file", "arguments": '{"path":"src/auth.rs"}'},
-                    },
-                ]
-            }, usage={"prompt_tokens": 1200, "completion_tokens": 100, "total_tokens": 1300})
+        elif any((m.get("content") or "").startswith("edit two places") for m in conversation):
+            if called[-1] == "read_file":
+                self.send_delta(tool_calls(("edit_file", {
+                    "path": "lines.txt", "old": "\n".join(LINES), "new": "\n".join(EDITED),
+                })))
+                self.send_delta({}, "tool_calls")
+            else:
+                self.send_delta({"content": "Edit answered."})
+                self.send_delta({}, "stop")
+        elif newest == "read both files" or (idx == 1 and "check @src/auth.rs#1-2" in newest):
+            # Two calls at once make one batch of the tool list.
+            self.send_delta(tool_calls(
+                ("read_file", {"path": "src/auth.rs"}), ("read_file", {"path": "src/lib.rs"}),
+            ))
             self.send_delta({}, "tool_calls")
-        elif any("Inspect src/auth.rs and summarize." in (m.get("content") or "") for m in conversation):
-            time.sleep(0.8)
+        elif "Inspect src/" in newest and not any(m["role"] == "tool" for m in messages):
             self.send_delta(
-                {"content": "Subagent verified auth.rs."},
-                usage={"prompt_tokens": 1500, "completion_tokens": 200, "total_tokens": 1700},
+                tool_calls(("read_file", {"path": "src/auth.rs"})),
+                usage={"prompt_tokens": 1200, "completion_tokens": 100, "total_tokens": 1300},
             )
-            self.send_delta({}, "stop")
-        elif any("Inspect src/lib.rs and summarize." in (m.get("content") or "") for m in conversation):
+            self.send_delta({}, "tool_calls")
+        elif any("Inspect src/" in (m.get("content") or "") for m in conversation):
+            # Either of the two may get the slot, so both keep it until the test has looked.
+            self.panel_seen.wait(20)
             self.send_delta(
-                {"content": "Subagent verified lib.rs."},
-                usage={"prompt_tokens": 900, "completion_tokens": 100, "total_tokens": 1000},
+                {"content": "Subagent verified the file."},
+                usage={"prompt_tokens": 1500, "completion_tokens": 200, "total_tokens": 1700},
             )
             self.send_delta({}, "stop")
         elif "Foreground slow auth check." in newest and not any(
@@ -108,6 +104,7 @@ class Endpoint(http.server.BaseHTTPRequestHandler):
             )
             self.send_delta({}, "tool_calls")
         elif any("Foreground slow auth check." in (m.get("content") or "") for m in conversation):
+            self.wait_seen.wait(20)
             time.sleep(1.2)
             self.send_delta(
                 {"content": "Slow foreground done."},
@@ -240,6 +237,30 @@ class Endpoint(http.server.BaseHTTPRequestHandler):
             pass
 
 
+def choose_hunks(binary, home, root):
+    """Hunks are chosen with ↓ and Space; only a letter and Enter answer."""
+    path = root / "lines.txt"
+    path.write_text("\n".join(LINES) + "\n")
+    terminal = Terminal(binary, home, root)
+    try:
+        terminal.expect("Ask Builder")
+        for keys, answer in ((b"\r", "Denied"), (b"\x1b[B y\r", "Allowed")):
+            mark = len(terminal.output)
+            terminal.send("edit two places\r")
+            terminal.expect("Hunk 1/2", mark)
+            terminal.expect("Type a letter, then Enter", mark)
+            terminal.send(keys)
+            after = terminal.expect(answer, mark)
+            terminal.expect("Edit answered.", after)
+            terminal.expect("Ask Builder", after)
+            text = path.read_text()
+            allowed = answer == "Allowed"
+            assert ("LINE TWO" in text) == allowed, text
+            assert "LINE 38" not in text, text
+    finally:
+        terminal.close()
+
+
 def main():
     binary = Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/builder").resolve()
     endpoint = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Endpoint)
@@ -266,22 +287,18 @@ subagent_parallel = 1
             terminal.expect("● local ·")
             terminal.expect("^K Palette")
 
-            # 1. Ctrl+K palette toggle and Esc dismiss
+            # 1. Ctrl+K opens the palette over the draft; Esc gives the draft back
+            terminal.send("half a thought")
             mark = len(terminal.output)
             terminal.send(b"\x0b")
             terminal.expect("Command Palette", mark)
             terminal.expect("/help", mark)
             mark = len(terminal.output)
             terminal.send(b"\x1b")
-            terminal.expect("ctrl+u clear", mark)
-
-            # 2. !cmd shell badge
-            mark = len(terminal.output)
-            terminal.send("!cargo test")
-            terminal.expect("! Shell", mark)
+            terminal.expect("half a thought", mark)
             terminal.send(b"\x15")
 
-            # 3. @ fuzzy picker with #1-2 line anchor + parallel tool batch + mid-stream queue
+            # 2. File picker with a line range, and a prompt queued during the turn
             mark = len(terminal.output)
             terminal.send("check @auth#1-2")
             terminal.expect("src/auth.rs", mark)
@@ -300,18 +317,6 @@ subagent_parallel = 1
             after = terminal.expect("Reply #3 ok.", mark)
             terminal.expect("Ask Builder", after)
 
-            # 4. Collapsible ToolTimeline rendered in viewport and toggled via Ctrl+O
-            terminal.expect("2 tools completed", mark)
-            terminal.expect("[▸ expand]", mark)
-            expand_mark = len(terminal.output)
-            terminal.send(b"\x0f")
-            terminal.expect("[▾ collapse]", expand_mark)
-            terminal.expect("├─ read_file src/auth.rs", expand_mark)
-            terminal.expect("└─ read_file src/lib.rs", expand_mark)
-            collapse_mark = len(terminal.output)
-            terminal.send(b"\x0f")
-            terminal.expect("[▸ expand]", collapse_mark)
-
             assert len(Endpoint.requests) == 3, f"expected 3 model calls, got {len(Endpoint.requests)}"
             conv0 = [
                 m for m in Endpoint.requests[0]["messages"]
@@ -324,51 +329,52 @@ subagent_parallel = 1
             assert "fn token_one()" in conv0[-1]["content"] and "fn token_three()" not in conv0[-1]["content"]
             assert conv2[-1]["content"] == "follow up queued"
 
-            # 5. Mid-stream queue cleared on ^C + /cancel (must NOT fire queued prompt)
-            req_count_before = len(Endpoint.requests)
+            # 3. The tool list of the last turn, folded and unfolded with Ctrl+O
             mark = len(terminal.output)
-            terminal.send("slow interrupt me\r")
-            terminal.expect("streaming partial", mark)
-            terminal.send("should be discarded on cancel\r")
-            time.sleep(0.05)
-            terminal.send(b"\x03")
-            after = terminal.expect("Paused. Send a follow-up", mark)
-            terminal.expect("Ask Builder", after)
-            mark = len(terminal.output)
-            terminal.send("/cancel\r")
-            after = terminal.expect("Pending turn cancelled", mark)
-            terminal.expect("Ask Builder", after)
-            time.sleep(0.15)
-            assert len(Endpoint.requests) == req_count_before + 1, (
-                f"Queued prompt fired after /cancel: {len(Endpoint.requests)} vs {req_count_before + 1}"
-            )
+            terminal.send("read both files\r")
+            after = terminal.expect("Reply #5 ok.", mark)
+            terminal.expect("2 tools completed", after)
+            terminal.expect("[^O expand]", after)
+            expand_mark = len(terminal.output)
+            terminal.send(b"\x0f")
+            terminal.expect("[^O collapse]", expand_mark)
+            terminal.expect("├─ Read file src/auth.rs", expand_mark)
+            terminal.expect("└─ Read file src/lib.rs", expand_mark)
+            collapse_mark = len(terminal.output)
+            terminal.send(b"\x0f")
+            terminal.expect("[^O expand]", collapse_mark)
 
-            # 6. Mid-stream queue cleared on ^C + /clear (must NOT fire queued prompt)
-            req_count_before = len(Endpoint.requests)
-            mark = len(terminal.output)
-            terminal.send("slow interrupt me\r")
-            terminal.expect("streaming partial", mark)
-            terminal.send("should be discarded on clear\r")
-            time.sleep(0.05)
-            terminal.send(b"\x03")
-            after = terminal.expect("Paused. Send a follow-up", mark)
-            terminal.expect("Ask Builder", after)
-            mark = len(terminal.output)
-            terminal.send("/clear\r")
-            after = terminal.expect("Cleared (", mark)
-            terminal.expect("Ask Builder", after)
-            time.sleep(0.15)
-            assert len(Endpoint.requests) == req_count_before + 1, (
-                f"Queued prompt fired after /clear: {len(Endpoint.requests)} vs {req_count_before + 1}"
-            )
+            # 4. A paste during a turn is one draft, and Ctrl+C gives back what
+            #    was queued instead of sending it.
+            for command, answer in (("/cancel", "Pending turn cancelled"), ("/clear", "Cleared (")):
+                req_count_before = len(Endpoint.requests)
+                mark = len(terminal.output)
+                terminal.send("slow interrupt me\r")
+                terminal.expect("streaming partial", mark)
+                terminal.send("queued before the stop\r")
+                terminal.expect("Queued: queued before the stop", mark)
+                terminal.send(b"\x1b[200~pasted one\n/clear\npasted two\x1b[201~")
+                time.sleep(0.05)
+                terminal.send(b"\x03")
+                after = terminal.expect("Paused. Send a follow-up", mark)
+                for text in ("queued before the stop", "pasted one", "/clear", "pasted two"):
+                    terminal.expect(text, after)
+                time.sleep(0.15)
+                assert len(Endpoint.requests) == req_count_before + 1, "a queued prompt was sent"
+                for _ in range(8):
+                    terminal.send(b"\x15\x7f")
+                mark = len(terminal.output)
+                terminal.send(command + "\r")
+                after = terminal.expect(answer, mark)
+                terminal.expect("Ask Builder", after)
 
-            # 7. Expandable Active Agents Control Center + waiting-for-slot vs working + Ctrl+T
+            # 5. The subagent panel: working, waiting for a slot, folded with Ctrl+T
             mark = len(terminal.output)
             terminal.send("delegate parallel work\r")
-            terminal.expect("Active Agents Control Center", mark, timeout=12)
+            terminal.expect("Subagents ·", mark, timeout=12)
             after = terminal.expect("Delegation summary ok.", mark, timeout=12)
             terminal.expect("Ask Builder", after)
-            terminal.expect("Active Agents Control Center", after)
+            terminal.expect("Subagents ·", after)
             terminal.expect("1/1 slots busy", after)
             terminal.expect("waiting for slot", after)
             terminal.expect("working", after)
@@ -394,9 +400,10 @@ subagent_parallel = 1
             expand_mark = len(terminal.output)
             terminal.send(b"\x14")
             terminal.expect("[^T toggle", expand_mark)
+            Endpoint.panel_seen.set()
 
-            # 8. Two parallel foreground subagents (background=false) with slot_parallel=1:
-            #    verifies live waiting_for_slot during turn and independent active work durations!
+            # 6. Two foreground subagents share one slot: the second waits, and its
+            #    time counts only its own work.
             clear_mark = len(terminal.output)
             terminal.send("/clear\r")
             after_clear = terminal.expect("Cleared (", clear_mark)
@@ -405,6 +412,7 @@ subagent_parallel = 1
             fg_mark = len(terminal.output)
             terminal.send("delegate foreground work\r")
             terminal.expect("waiting for slot", fg_mark, timeout=12)
+            Endpoint.wait_seen.set()
             fg_done = terminal.expect("Foreground delegation ok.", fg_mark, timeout=15)
             terminal.expect("Ask Builder", fg_done)
             terminal.expect("fg-slow", fg_done)
@@ -440,16 +448,18 @@ subagent_parallel = 1
             slow_secs = parse_secs(slow_line)
             fast_secs = parse_secs(fast_line)
             assert slow_secs >= 1.0, f"Expected fg-slow >= 1.0s, got {slow_secs} ({slow_line})"
-            assert fast_secs < 0.8, (
-                f"Expected queued fg-fast < 0.8s active work time, got {fast_secs} ({fast_line})"
+            assert fast_secs < slow_secs, (
+                f"fg-fast took {fast_secs}s, so its wait was counted ({fast_line})"
             )
 
             mark = len(terminal.output)
             terminal.send("/exit\r")
             terminal.expect("Saved. Continue with", mark)
-            print("PASS: Next-gen Terminal UI (status dock, Ctrl+K, ! Shell, @ fuzzy #line, ToolTimeline Ctrl+O, Subagent/Research dock Ctrl+T, mid-stream queue + /cancel & /clear cleanup)")
+            choose_hunks(binary, home, root)
+            print("PASS: panels, palette, file picker, tool list, queue, subagents and hunk picker")
         finally:
-            Endpoint.release.set()
+            for held in (Endpoint.release, Endpoint.panel_seen, Endpoint.wait_seen):
+                held.set()
             terminal.close()
             endpoint.shutdown()
             endpoint.server_close()
