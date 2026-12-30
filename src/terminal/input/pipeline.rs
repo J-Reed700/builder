@@ -2,7 +2,7 @@
 use super::menu::{self, Screen, Value, View};
 use crate::terminal::ui::safe;
 use builder_config::PipelineSettings;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::io::{self, Write};
 
 #[derive(Clone, Copy)]
@@ -816,6 +816,10 @@ impl Menu {
             _ => {}
         }
     }
+    fn takes_text(&self) -> bool {
+        !matches!(self.focus, Focus::List)
+    }
+
     fn filter_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Esc => {
@@ -910,7 +914,7 @@ pub fn edit(
             },
             &mut menu.scroll,
         )?;
-        if let Event::Key(key) = event::read()? {
+        if let Some(key) = menu::read_key(menu.takes_text())? {
             match menu.key(key) {
                 Outcome::Continue => {}
                 Outcome::Cancel => return Ok(None),

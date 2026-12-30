@@ -31,10 +31,27 @@ class Endpoint(http.server.BaseHTTPRequestHandler):
     """A model that does what the last message asks."""
 
     release = threading.Event()
+    models_wait = threading.Event()
+    models_wait.set()
     prompts = []
 
     def log_message(self, *_):
         pass
+
+    def do_GET(self):
+        """Forty models, the first time slowly."""
+        if not self.models_wait.is_set():
+            self.models_wait.set()
+            self.release.wait(20)
+        found = self.path.endswith("/models")
+        body = json.dumps({"data": [{"id": f"model-{n:02}"} for n in range(1, 41)]}).encode()
+        try:
+            self.send_response(200 if found else 404)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def do_POST(self):
         value = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -91,6 +108,9 @@ class Endpoint(http.server.BaseHTTPRequestHandler):
         if command == "script":
             lines = [f"echo line {n:03}" for n in range(1, int(rest))]
             return [("shell", {"command": "\n".join([*lines, "echo the-end > ran.txt"])})]
+        if command == "delegate":
+            return [("subagent", {"description": "count rows", "prompt": f"rows {rest}",
+                                  "background": False})]
         if command == "choose":
             options = [f"Option {n:02} " + "with a long reason " * 6 + f"end{n:02}"
                        for n in range(1, int(rest) + 1)]
@@ -422,6 +442,61 @@ def long_approval(start, work):
     app.until("the script", lambda: (work / "ran.txt").exists(), 8)
 
 
+def dialogs(start):
+    """Dialogs follow the wheel, take a paste, and leave the chat as it was."""
+    app = start().ready()
+    for n in range(4):
+        app.fill(n * 300 + 1, n * 300 + 300)
+    chosen = lambda: re.search(r"▌ (model-\d\d)", app.screen.text())
+
+    Endpoint.models_wait.clear()
+    app.press("/model\r")
+    app.shows("Loading models", 4)
+    app.press(CTRL_C)
+    app.shows("Model unchanged")
+    Endpoint.release.set()
+
+    app.press("/model\r")
+    app.shows("model-01", 8)
+    app.press("\x1b[<65;194;12M\x1b[<65;194;1\x1b[<65;30;12M")
+    app.until("the wheel moves the highlight", chosen)
+    # Two seconds on the trackpad, then a key.
+    for _ in range(240):
+        app.wheel(WHEEL_DOWN)
+        app.look(1 / 120)
+    app.press("/")
+    app.shows("type to filter")
+    app.press("\x1b[200~model-33\n\x1b[201~")
+    app.shows("/model-33")
+    app.hides("model-01")
+    app.press(ESC)
+    app.hides("type to filter")
+    app.press("\x1b[200~q\x1b[201~")
+    app.watch(0.3)
+    app.shows("/ filter")
+    app.press(ESC)
+    app.hides("/ filter")
+    app.shows("row 1200")
+    app.shows("Ask Buildog")
+
+    app.ask("delegate 2001 2120")
+    app.shows("Delegate answered.", 20)
+    app.shows("Ask Buildog")
+    app.press("/tasks\r")
+    app.shows("Subagent tasks")
+    app.press("\r")
+    app.shows("esc back")
+    app.press("\x1b[F")
+    app.shows("row 2120")
+    app.wheel(WHEEL_UP, 20)
+    app.shows("row 2050")
+    app.press(ESC)
+    app.hides("esc back")
+    app.press(ESC)
+    app.shows("Ask Buildog")
+    assert 2004 in app.screen.modes, "a paste in the chat would send at its first new line"
+
+
 def questions(start):
     """Long options are readable, and neither a paste nor the mouse breaks an answer."""
     app = start(size=(100, 24)).ready()
@@ -499,7 +574,7 @@ def resizing(start):
 
 SCENARIOS = {f.__name__: f for f in (
     scroll, streaming, pausing, broken_mouse, panels, tools, approving, long_approval,
-    questions, compacting, resuming, resizing,
+    dialogs, questions, compacting, resuming, resizing,
 )}
 
 

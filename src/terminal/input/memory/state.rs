@@ -149,6 +149,14 @@ impl ManagerState {
         Ok(())
     }
 
+    /// Whether letters are text here, not commands.
+    pub(super) fn takes_text(&self) -> bool {
+        matches!(
+            self.mode,
+            InputMode::Search | InputMode::AddKey(_) | InputMode::AddText { .. }
+        )
+    }
+
     /// Tell the state how tall the screen is, so the list scrolls to fit it.
     pub(super) fn fit(&mut self, rows: u16) {
         self.window = layout(rows).1;

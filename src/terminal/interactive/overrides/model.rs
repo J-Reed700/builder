@@ -1,7 +1,7 @@
 //! Interactive `/model` command handling, catalog listing, and model switching.
 
 use super::args::split_args;
-use super::gate::prewarm_gate_if_needed;
+use super::gate::{cancelled_by_key, prewarm_gate_if_needed};
 use crate::commands;
 use crate::interactive::{TerminalSession, model_menu, session_commands};
 use anyhow::{Context, Result, bail, ensure};
@@ -140,7 +140,13 @@ async fn show_or_pick_model(
 ) -> Result<()> {
     let catalog = {
         let _busy = builder::terminal::tui::start_working_task("Loading models…");
-        agent.provider.discover_models().await?
+        tokio::select! {
+            found = agent.provider.discover_models() => found?,
+            () = cancelled_by_key() => {
+                tui_println!("Model unchanged ({}).", ui::safe(&agent.profile.model));
+                return Ok(());
+            }
+        }
     };
     let config_model = state
         .overrides()

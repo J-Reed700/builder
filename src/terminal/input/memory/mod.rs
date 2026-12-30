@@ -23,10 +23,7 @@ use crate::terminal::tui::render::{
 use crate::terminal::ui::{safe, theme};
 use builder_app::memory::ops::Memories;
 use builder_config::MemorySettings;
-use crossterm::{
-    event::{self, Event, KeyEventKind},
-    terminal,
-};
+use crossterm::terminal;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style as RStyle;
@@ -45,7 +42,8 @@ pub fn manage(notes: &mut dyn Memories, settings: &MemorySettings, plain: bool) 
     let _screen = Screen::enter()?;
     loop {
         let (columns, rows) = terminal::size()?;
-        state.fit(rows.saturating_sub(4).max(8));
+        let body = menu::dialog_area(columns, rows);
+        state.fit(body.height.saturating_sub(2).max(8));
         let paint = |area: Rect, buf: &mut Buffer, active_theme: theme::Theme, styled: bool| {
             let surfaces = active_theme.surfaces();
             let modal_bg = rcolor(surfaces.card_bg, active_theme);
@@ -87,21 +85,13 @@ pub fn manage(notes: &mut dyn Memories, settings: &MemorySettings, plain: bool) 
             let active_theme = theme::current();
             let styled = console::colors_enabled();
             menu::paint_standalone_backdrop(area, &mut buf, active_theme, styled);
-            let body = if area.height >= 12 {
-                Rect::new(0, 2, area.width, area.height.saturating_sub(2))
-            } else {
-                area
-            };
             paint(body, &mut buf, active_theme, styled);
             menu::flush_standalone_buffer(&buf, None, styled)?;
         }
 
-        let Event::Key(key) = event::read()? else {
+        let Some(key) = menu::read_key(state.takes_text())? else {
             continue;
         };
-        if key.kind == KeyEventKind::Release {
-            continue;
-        }
         if state.handle_key(key, notes) {
             return Ok(());
         }

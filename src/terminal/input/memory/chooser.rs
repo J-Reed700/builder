@@ -3,7 +3,7 @@
 use super::super::menu::{self, Screen, Value, View};
 use crate::terminal::ui::{memory as present, safe};
 use builder_config::{EmbeddingBackend, MemorySettings};
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::io::{self, Write};
 
 /// A change to the memory settings.
@@ -123,12 +123,9 @@ pub fn choose_with_counts(
             },
             &mut scroll,
         )?;
-        let Event::Key(key) = event::read()? else {
+        let Some(key) = menu::read_key(false)? else {
             continue;
         };
-        if key.kind == KeyEventKind::Release {
-            continue;
-        }
         match action(key, CHOICES.len()) {
             Action::Move(delta) => {
                 selected = (selected + CHOICES.len()).saturating_add_signed(delta) % CHOICES.len()

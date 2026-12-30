@@ -9,6 +9,7 @@
 //! the exact same Ratatui Studio dialog renders over the themed canvas + top bar.
 
 use super::layout::{clip, ellipsize, wrap};
+use crate::terminal::tui::events;
 use crate::terminal::tui::markdown_lines::{fit_cells, rcolor};
 use crate::terminal::tui::render::{
     fill_rect_bg,
@@ -17,7 +18,9 @@ use crate::terminal::tui::render::{
 };
 use crate::terminal::ui::{fx::buffer_to_ansi_lines, safe, theme};
 use crossterm::{
-    cursor, execute, queue,
+    cursor,
+    event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    execute, queue,
     terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ratatui::buffer::Buffer;
@@ -136,6 +139,48 @@ pub struct View<'a> {
     pub selected: usize,
 }
 
+/// The next key for a menu, or `None` when it only has to be drawn again. The
+/// wheel moves the highlight as the arrow keys do. A paste is typed where the
+/// menu is taking text, and dropped where its letters would be commands.
+pub fn read_key(taking_text: bool) -> io::Result<Option<KeyEvent>> {
+    loop {
+        let event = events::wait()?;
+        if let Some(lines) = events::wheel(&event)? {
+            let code = match lines {
+                0 => continue,
+                1.. => KeyCode::Down,
+                _ => KeyCode::Up,
+            };
+            return Ok(Some(KeyEvent::new(code, KeyModifiers::NONE)));
+        }
+        match event {
+            Event::Key(key) if key.kind != KeyEventKind::Release => return Ok(Some(key)),
+            Event::Paste(text) if taking_text => {
+                let line = text.trim().lines().next().unwrap_or("").to_owned();
+                let typed: Vec<Event> = line
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .map(|c| Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)))
+                    .collect();
+                events::unread(typed.into_iter());
+            }
+            Event::Resize(..) => return Ok(None),
+            _ => {}
+        }
+    }
+}
+
+/// Where a dialog may draw: all of the workspace, or what the top bar of the
+/// standalone canvas leaves.
+pub(super) fn dialog_area(columns: u16, rows: u16) -> Rect {
+    let (columns, rows) = (columns.max(20), rows.max(8));
+    if crate::terminal::tui::is_active() || rows < 12 {
+        Rect::new(0, 0, columns, rows)
+    } else {
+        Rect::new(0, 2, columns, rows - 2)
+    }
+}
+
 /// Repaint the menu as a centered Ratatui Studio dialog, keeping the
 /// highlighted row inside the body with a two-row margin.
 pub fn draw(view: &View<'_>, scroll: &mut usize) -> io::Result<()> {
@@ -155,11 +200,7 @@ pub fn draw(view: &View<'_>, scroll: &mut usize) -> io::Result<()> {
     let styled = console::colors_enabled();
 
     paint_standalone_backdrop(area, &mut buf, active_theme, styled);
-    let body = if h >= 12 {
-        Rect::new(0, 2, w, h.saturating_sub(2))
-    } else {
-        area
-    };
+    let body = dialog_area(columns, rows);
     paint_studio_menu(view, scroll, body, &mut buf, active_theme, styled);
     flush_standalone_buffer(&buf, None, styled)
 }

@@ -8,7 +8,7 @@
 use super::menu::{self, Row, Screen, Value, View};
 use crate::terminal::ui::safe;
 use builder_config::{Api, ModelSettings, Profile, ReasoningEffort, ReasoningHistory};
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::io;
 
 /// What the editor returns when closed.
@@ -283,7 +283,7 @@ impl ModelSettingsMenu {
         let _screen = Screen::enter()?;
         loop {
             self.draw()?;
-            let Event::Key(key) = event::read()? else {
+            let Some(key) = menu::read_key(self.editing.is_some())? else {
                 continue;
             };
             if let Some(outcome) = self.key(key) {

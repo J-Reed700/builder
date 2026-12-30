@@ -6,7 +6,7 @@ use super::{
 };
 use crate::terminal::ui::safe;
 use builder_core::domain::session::Session;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::io::{self, Write};
 
 /// How many chats the numbered prompt lists. Older ones resume by ID.
@@ -73,12 +73,9 @@ pub fn choose(sessions: &[Session], plain: bool) -> io::Result<Option<usize>> {
             },
             &mut scroll,
         )?;
-        let Event::Key(key) = event::read()? else {
+        let Some(key) = menu::read_key(filter_mode)? else {
             continue;
         };
-        if key.kind == KeyEventKind::Release {
-            continue;
-        }
         if filter_mode {
             match filter_action(key) {
                 FilterAction::Char(c) => {

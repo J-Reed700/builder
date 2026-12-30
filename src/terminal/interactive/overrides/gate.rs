@@ -1,11 +1,15 @@
 //! `llama-gate` model-swap wait and pre-warm helpers.
 
 use anyhow::Result;
-use builder::terminal::ui;
+use builder::terminal::{
+    tui::{self, events},
+    ui,
+};
 use builder_provider::{Endpoint, GateStatus, GateSwitchError, Provider};
 use console::style;
+use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use std::future::Future;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Await `swap`, the load of `model` on a `llama-gate`, telling the user it is
 /// under way. Ctrl+C abandons the wait: `None`, with the swap dropped. That is
@@ -30,39 +34,53 @@ pub(crate) async fn await_gate_swap_with_label<T>(
         ui::safe(model)
     );
     tui_eprintln!("  {msg}");
-    let _busy = builder::terminal::tui::start_working_task(msg);
-    let cancel_raw = async {
-        if !builder::terminal::tui::is_active() {
-            std::future::pending::<()>().await;
-        }
-        loop {
-            builder::terminal::tui::tick_working();
-            let cancelled = tokio::task::spawn_blocking(|| {
-                use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-                if event::poll(std::time::Duration::from_millis(60)).unwrap_or(false)
-                    && let Ok(Event::Key(key)) = event::read()
-                    && key.kind != KeyEventKind::Release
-                {
-                    let ctrl_c = key.modifiers.contains(KeyModifiers::CONTROL)
-                        && matches!(key.code, KeyCode::Char('c' | 'C'));
-                    return ctrl_c || key.code == KeyCode::Esc;
-                }
-                false
-            })
-            .await
-            .unwrap_or(false);
-            if cancelled {
-                return;
-            }
-        }
-    };
+    let _busy = tui::start_working_task(msg);
     tokio::select! {
         result = swap => Ok(Some(result)),
-        _ = cancel_raw => Ok(None),
+        () = cancelled_by_key() => Ok(None),
         signal = tokio::signal::ctrl_c() => {
             signal?;
             Ok(None)
         }
+    }
+}
+
+/// Resolves when Ctrl+C or Esc is pressed in the full-screen chat, where Ctrl+C
+/// is a key and not a signal, and keeps the working banner moving meanwhile.
+/// What else is typed is left for the message box.
+pub(super) async fn cancelled_by_key() {
+    if !tui::is_active() {
+        return std::future::pending().await;
+    }
+    let mut typed = Typed(Vec::new());
+    loop {
+        tui::tick_working();
+        // Only polls off this thread: dropped halfway, that loses no key.
+        let ready = tokio::task::spawn_blocking(|| events::poll(Duration::from_millis(60)));
+        if !matches!(ready.await, Ok(Ok(true))) {
+            continue;
+        }
+        match events::read() {
+            Ok(Some(Event::Key(key))) if key.kind != KeyEventKind::Release => {
+                let ctrl_c = key.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(key.code, KeyCode::Char('c' | 'C'));
+                if ctrl_c || key.code == KeyCode::Esc {
+                    return;
+                }
+                typed.0.push(Event::Key(key));
+            }
+            Ok(Some(event @ Event::Paste(_))) => typed.0.push(event),
+            _ => {}
+        }
+    }
+}
+
+/// Keys read while waiting, given back when the wait ends.
+struct Typed(Vec<Event>);
+
+impl Drop for Typed {
+    fn drop(&mut self) {
+        events::unread(self.0.drain(..));
     }
 }
 

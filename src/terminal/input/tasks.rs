@@ -8,15 +8,16 @@ use crate::terminal::input::{
     menu::{self, Row, Screen, Value, View},
     subagents::{compact_tokens, format_context, format_elapsed},
 };
+use crate::terminal::tui::{events, render::modals::centered_rect};
 use crate::terminal::ui::{safe, short_id, theme};
 use crossterm::{
     cursor,
     event::{
-        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind,
-        KeyModifiers,
+        DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind, KeyModifiers,
     },
     execute, terminal,
 };
+use ratatui::layout::Rect;
 use std::io::{self, Write};
 use unicode_width::UnicodeWidthStr;
 
@@ -155,12 +156,9 @@ pub fn browse_tasks(entries: &[TaskEntry], plain: bool) -> io::Result<TasksOutco
         };
         menu::draw(&view, &mut scroll)?;
 
-        let Event::Key(key) = event::read()? else {
+        let Some(key) = menu::read_key(false)? else {
             continue;
         };
-        if key.kind == KeyEventKind::Release {
-            continue;
-        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => return Ok(TasksOutcome::Close),
@@ -201,7 +199,10 @@ impl PasteModeGuard {
 
 impl Drop for PasteModeGuard {
     fn drop(&mut self) {
-        let _ = execute!(io::stdout(), DisableBracketedPaste, cursor::Hide);
+        // The chat underneath takes pastes too, and goes on needing them.
+        if !crate::terminal::tui::is_active() {
+            let _ = execute!(io::stdout(), DisableBracketedPaste, cursor::Hide);
+        }
     }
 }
 
@@ -347,29 +348,21 @@ pub fn view_transcript(view: &TranscriptView, plain: bool) -> io::Result<Transcr
 
     loop {
         let (cols, rows) = terminal::size()?;
-        let width = (cols as usize).clamp(24, 140);
-        let body_lines = build_transcript_lines(&view.messages, width.saturating_sub(4));
-        let header_rows = 3usize;
-        let footer_rows = if composing { 3usize } else { 2usize };
-        let viewport = (rows as usize)
-            .saturating_sub(header_rows + footer_rows)
-            .max(1);
+        let (dialog, viewport) = transcript_layout(menu::dialog_area(cols, rows), composing);
+        let width = usize::from(dialog.width).saturating_sub(6);
+        let body_lines = build_transcript_lines(&view.messages, width);
         let max_scroll = body_lines.len().saturating_sub(viewport);
         if scroll > max_scroll {
             scroll = max_scroll;
         }
 
-        draw_transcript(
-            view,
-            &body_lines,
-            scroll,
-            viewport,
-            width,
-            composing,
-            &draft,
-        )?;
+        draw_transcript(view, &body_lines, scroll, composing, &draft)?;
 
-        let event = event::read()?;
+        let event = events::wait()?;
+        if let Some(lines) = events::wheel(&event)? {
+            scroll = scroll.saturating_add_signed(lines).min(max_scroll);
+            continue;
+        }
         if composing {
             match handle_compose_event(&mut draft, event) {
                 ComposeAction::Continue => {}
@@ -412,6 +405,16 @@ pub fn view_transcript(view: &TranscriptView, plain: bool) -> io::Result<Transcr
     }
 }
 
+/// The transcript dialog inside `area`, and how many transcript rows it shows:
+/// what its border, the two header rows and the footer leave.
+fn transcript_layout(area: Rect, composing: bool) -> (Rect, usize) {
+    let width = area.width.saturating_sub(4).clamp(44, 114);
+    let height = area.height.saturating_sub(2).clamp(10, 42);
+    let rect = centered_rect(area, width, height);
+    let chrome = if composing { 7 } else { 6 };
+    (rect, usize::from(rect.height.saturating_sub(chrome)).max(1))
+}
+
 fn build_transcript_lines(messages: &[(String, String)], width: usize) -> Vec<String> {
     let mut out = Vec::new();
     for (role, body) in messages {
@@ -441,18 +444,12 @@ fn draw_transcript(
     view: &TranscriptView,
     body_lines: &[String],
     scroll: usize,
-    viewport: usize,
-    _width: usize,
     composing: bool,
     draft: &Buffer,
 ) -> io::Result<()> {
     use crate::terminal::tui::markdown_lines::{ansi_to_ratatui_line, fit_cells, rcolor};
-    use crate::terminal::tui::render::{
-        fill_rect_bg,
-        modals::{centered_rect, paint_modal_shadow},
-    };
+    use crate::terminal::tui::render::{fill_rect_bg, modals::paint_modal_shadow};
     use ratatui::buffer::Buffer as RBuf;
-    use ratatui::layout::Rect;
     use ratatui::style::{Modifier, Style as RStyle};
     use ratatui::text::{Line, Span};
     use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Widget};
@@ -491,15 +488,13 @@ fn draw_transcript(
             st
         };
 
-        let modal_w = area.width.saturating_sub(4).clamp(44, 114);
-        let modal_h = area.height.saturating_sub(2).clamp(10, 42);
-        let rect = centered_rect(area, modal_w, modal_h);
+        let (rect, body_h) = transcript_layout(area, composing);
         if styled {
             paint_modal_shadow(buf, rect, area, active_theme);
             fill_rect_bg(buf, rect, modal_bg);
         }
 
-        let title = fit_cells(&view.description, usize::from(modal_w) / 2);
+        let title = fit_cells(&view.description, usize::from(rect.width) / 2);
         let sid = safe(short_id(&view.session_id));
         let block = Block::default()
             .borders(Borders::ALL)
@@ -538,14 +533,8 @@ fn draw_transcript(
         .render(Rect::new(inner.x, inner.y + 1, inner.width, 1), buf);
 
         let footer_h: u16 = if composing { 3 } else { 2 };
-        let body_h = usize::from(inner.height.saturating_sub(2 + footer_h)).max(1);
         let base_body = s(secondary_fg, code_bg, false);
-        for (idx, line) in body_lines
-            .iter()
-            .skip(scroll)
-            .take(viewport.min(body_h))
-            .enumerate()
-        {
+        for (idx, line) in body_lines.iter().skip(scroll).take(body_h).enumerate() {
             let rrect = Rect::new(inner.x, inner.y + 2 + idx as u16, inner.width, 1);
             if styled {
                 fill_rect_bg(buf, rrect, code_bg);
@@ -609,11 +598,7 @@ fn draw_transcript(
     let active_theme = theme::current();
     let styled = console::colors_enabled();
     menu::paint_standalone_backdrop(area, &mut buf, active_theme, styled);
-    let body = if area.height >= 12 {
-        Rect::new(0, 2, area.width, area.height.saturating_sub(2))
-    } else {
-        area
-    };
+    let body = menu::dialog_area(cols, rows);
     let cursor = paint(body, &mut buf, active_theme, styled);
     menu::flush_standalone_buffer(&buf, cursor, styled)
 }
