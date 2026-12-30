@@ -482,9 +482,9 @@ async fn handle_session_load<F: ProviderFactory>(
                 continue;
             }
             let kind = match msg.role {
-                Role::User => "user_message_chunk",
+                Role::User if msg.is_from_user() => "user_message_chunk",
                 Role::Assistant => "agent_message_chunk",
-                Role::System | Role::Tool => continue,
+                Role::User | Role::System | Role::Tool => continue,
             };
             client.send(update(
                 &resolved_id,

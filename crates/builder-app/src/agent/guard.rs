@@ -13,7 +13,7 @@ pub(super) fn failed_tool_streak(
     let mut failures = 0;
     for message in history {
         match message.role {
-            Role::User => failures = 0,
+            Role::User if message.is_from_user() => failures = 0,
             Role::Tool => {
                 match message
                     .tool_call_id
@@ -126,7 +126,7 @@ pub(super) fn tool_phase(
 ) -> builder_core::domain::research::Phase {
     let start = history
         .iter()
-        .rposition(|message| message.role == Role::User)
+        .rposition(Message::is_from_user)
         .map_or(0, |position| position + 1);
     phase_of(&history[start..], outcomes)
 }
@@ -360,7 +360,7 @@ pub(super) fn tool_guard_state(
     let mut pending = std::collections::HashMap::new();
     let mut state = ToolGuardState::default();
     for message in history {
-        if message.role == Role::User {
+        if message.is_from_user() {
             pending.clear();
             state = ToolGuardState::default();
         }

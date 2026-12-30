@@ -14,6 +14,9 @@ use builder_core::domain::{
 use builder_provider::Provider;
 use std::sync::Arc;
 
+/// What the model is told about the report of a subagent in the background.
+const REPORT_ARRIVES: &str = "Its report is delivered to you automatically when it finishes, also while you are working. Do not redo its work or look for the report; if nothing else is left to do, end your turn and it will arrive.";
+
 /// Parameters for dispatching a worktree-isolated subagent action.
 pub(super) struct WorktreeDispatch<'a> {
     pub(super) description: &'a str,
@@ -136,7 +139,7 @@ impl<P: Provider> Agent<P> {
         if mode == SubagentMode::Background {
             return Ok(Some((
                 format!(
-                    "Subagent started in background · {} · session {short_id}{pin_note}. Its report will be delivered automatically when it finishes. You can continue working.",
+                    "Subagent started in background · {} · session {short_id}{pin_note}. {REPORT_ARRIVES}",
                     description.trim()
                 ),
                 ToolOutcome::Succeeded,
@@ -235,7 +238,7 @@ async fn await_foreground_subagent(
             Ok(done) => (done.output, done.outcome),
             Err(_) if *detach_rx.borrow() => (
                 format!(
-                    "Subagent moved to background · {} · session {short_id}. Its report will be delivered automatically when it finishes.",
+                    "Subagent moved to background · {} · session {short_id}. {REPORT_ARRIVES}",
                     description.trim()
                 ),
                 ToolOutcome::Succeeded,
@@ -250,7 +253,7 @@ async fn await_foreground_subagent(
         },
         _ = detached => (
             format!(
-                "Subagent moved to background · {} · session {short_id}. Its report will be delivered automatically when it finishes.",
+                "Subagent moved to background · {} · session {short_id}. {REPORT_ARRIVES}",
                 description.trim()
             ),
             ToolOutcome::Succeeded,

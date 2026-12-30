@@ -2,11 +2,15 @@
 
 use super::{
     SubagentCompletion, SubagentManager,
-    format::{COMPLETION_SEPARATOR, format_completion_prompt},
+    format::{COMPLETION_SEPARATOR, format_completion_prompt, format_turn_note},
     types::Deliveries,
 };
 use anyhow::Result;
-use builder_core::domain::subagent::SubagentRepository;
+use builder_core::domain::{
+    protocol::{Message, Role},
+    session::JournalRepository,
+    subagent::SubagentRepository,
+};
 use std::collections::VecDeque;
 
 impl SubagentManager {
@@ -63,6 +67,35 @@ impl SubagentManager {
             bytes += size;
             true
         })
+    }
+
+    /// Add `parent`'s queued reports, as many as [`Self::take_batch`] gives
+    /// for `max_bytes`, to its journal as a note to the turn it is running.
+    /// Returns the descriptions of the subagents they came from.
+    pub(in crate::agent) fn deliver_to_turn(
+        &self,
+        store: &mut (impl JournalRepository + SubagentRepository),
+        parent: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<String>> {
+        let items = self.take_batch(parent, max_bytes);
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let note = Message::text(Role::User, format_turn_note(&items));
+        if let Err(error) = store.append(parent, &note) {
+            self.requeue(items);
+            return Err(error);
+        }
+        let (ids, descriptions): (Vec<_>, Vec<_>) = items
+            .into_iter()
+            .map(|item| (item.session_id, item.description))
+            .unzip();
+        // In the journal now: delivered, whether or not it can be marked so.
+        let marked = store.set_subagents_delivered(&ids, true);
+        self.settle(&ids);
+        marked?;
+        Ok(descriptions)
     }
 
     /// Move the queued reports `pick` accepts, in order, to the caller; it is

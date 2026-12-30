@@ -104,14 +104,19 @@ function entrySignature(entry, pairedResults, rewindTurns) {
   ]);
 }
 
+// A note the runtime wrote in the user's role, such as a subagent's report. It belongs
+// to the turn it arrives in: `Message::is_from_user` is the host's side of this rule.
+const isNote = m => m.role === 'user' && !!m.content?.startsWith('[Builder runtime');
+const isActiveTurn = entry => entry.active && entry.message.role === 'user' && !isNote(entry.message);
+
 function renderArticle(entry, pairedResults, expanded, options, rewindTurns) {
-  const m = entry.message;
-  const article = el('article', 'message ' + m.role);
+  const m = entry.message, note = isNote(m);
+  const article = el('article', 'message ' + (note ? 'system' : m.role));
   article.dataset.seq = String(entry.seq);
   if (!entry.active) article.setAttribute('aria-disabled', 'true');
 
   const label = el('div', 'message-label');
-  label.append(document.createTextNode((m.role === 'assistant' ? 'BUILDER' : m.role.toUpperCase()) + (entry.active ? '' : ' · REWOUND')));
+  label.append(document.createTextNode((m.role === 'assistant' ? 'BUILDER' : note ? 'NOTE' : m.role.toUpperCase()) + (entry.active ? '' : ' · REWOUND')));
 
   if ((m.role === 'assistant' || m.role === 'user') && m.content?.trim() && options.actions !== false) {
     const actions = el('div', 'message-actions');
@@ -143,6 +148,8 @@ function renderArticle(entry, pairedResults, expanded, options, rewindTurns) {
       m.tool_calls.forEach((call, index) => steps.append(renderStepCard(entry.seq, index, call, pairedResults[index], expanded)));
       article.append(steps);
     }
+  } else if (note) {
+    article.append(fold(`${entry.seq}:note`, 'result', 'Background subagent report', el('pre', '', m.content), '', expanded));
   } else if (m.role === 'tool' || m.role === 'system') {
     const content = m.content || '', lineCount = content ? content.split('\n').length : 0;
     const failed = m.role === 'tool' && TOOL_FAIL_RX.test(content.trim());
@@ -165,7 +172,7 @@ function renderArticle(entry, pairedResults, expanded, options, rewindTurns) {
 // text selection, horizontal scroll inside code blocks, and open/closed details state.
 export function patchMessages(container, entries, options = {}) {
   const { toolByCallId, pairedSeqs } = buildPairing(entries);
-  const activeUserSeqs = entries.filter(e => e.active && e.message.role === 'user').map(e => e.seq);
+  const activeUserSeqs = entries.filter(isActiveTurn).map(e => e.seq);
 
   const existing = new Map();
   for (const child of Array.from(container.children)) {
@@ -178,7 +185,7 @@ export function patchMessages(container, entries, options = {}) {
     const pairedResults = m.role === 'assistant' && m.tool_calls?.length
       ? m.tool_calls.map(c => (c.id ? toolByCallId.get(`${Boolean(entry.active)}:${c.id}`) || null : null))
       : [];
-    const userPos = m.role === 'user' && entry.active ? activeUserSeqs.indexOf(entry.seq) : -1;
+    const userPos = activeUserSeqs.indexOf(entry.seq);
     const rewindTurns = userPos >= 0 ? activeUserSeqs.length - userPos : 0;
     const key = String(entry.seq);
     const sig = entrySignature(entry, pairedResults, rewindTurns);

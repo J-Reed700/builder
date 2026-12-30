@@ -3,7 +3,7 @@ use anyhow::Result;
 use builder_core::domain::research::{Request as ResearchRequest, ResearchRepository};
 use builder_core::{
     domain::execution::{ExecutionRepository, ToolOutcome},
-    domain::protocol::{Message, Role, ToolCall},
+    domain::protocol::{Message, ToolCall},
     domain::session::JournalRepository,
 };
 use builder_tools::{Action, Workspace};
@@ -221,7 +221,7 @@ fn empty_assessment(outcome: Outcome) -> Assessment {
 fn active_turn_slice(history: &[Message]) -> &[Message] {
     let start = history
         .iter()
-        .rposition(|m| m.role == Role::User)
+        .rposition(Message::is_from_user)
         .map_or(0, |i| i + 1);
     &history[start..]
 }

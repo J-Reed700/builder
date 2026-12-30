@@ -76,10 +76,13 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
                 self.access.finish_turn(self.store)?;
                 return Ok(());
             }
-            let messages = self.store.messages(&self.access.agent().session)?;
+            let mut messages = self.store.messages(&self.access.agent().session)?;
             if !pending(&messages) {
                 self.access.finish_turn(self.store)?;
                 return Ok(());
+            }
+            if self.deliver_reports().await? {
+                messages = self.store.messages(&self.access.agent().session)?;
             }
             let history = self.store.history_messages(&self.access.agent().session)?;
             let outcomes = self.store.tool_outcomes(&self.access.agent().session)?;
@@ -162,6 +165,33 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
             "Stopped at the requested limit of {} model rounds. Work remains pending and saved; /retry continues it.",
             self.access.agent().max_rounds.unwrap_or_default()
         )
+    }
+
+    /// Give the model the reports of the background subagents that finished
+    /// since its last request; those of an idle chat start a turn of their
+    /// own. Whether there were any.
+    async fn deliver_reports(&mut self) -> Result<bool> {
+        let agent = self.access.agent();
+        let Some(subagents) = self
+            .config
+            .subagents
+            .as_ref()
+            .filter(|manager| manager.has_pending_completions(Some(&agent.session)))
+        else {
+            return Ok(false);
+        };
+        // A quarter of the window, at two bytes a token.
+        let room = agent.effective_context().await / 2;
+        let from = subagents.deliver_to_turn(self.store, &agent.session, room)?;
+        if from.is_empty() {
+            return Ok(false);
+        }
+        (self.emit)(AgentEvent::SubagentNotice(format!(
+            "Subagent report{} received: {}",
+            if from.len() == 1 { "" } else { "s" },
+            from.join(", ")
+        )));
+        Ok(true)
     }
 
     /// The accepted report of a panel's reviewer, which ends its run. The panel

@@ -1,6 +1,6 @@
 //! Conversation journal reads, history paging, compaction checkpoints, and
 //! message-derived projections.
-use crate::{Store, insert_message, now, touch};
+use crate::{Store, from_user, insert_message, now, touch};
 use anyhow::{Context, Result, ensure};
 use builder_core::domain::{
     execution::ExecutionRepository,
@@ -203,11 +203,12 @@ impl JournalRepository for Store {
     }
 
     fn user_sources(&self, id: &str) -> Result<Vec<(i64, Message)>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare(&format!(
             "SELECT seq,body FROM messages
-             WHERE session_id=?1 AND active=1 AND json_extract(body, '$.role')='user'
+             WHERE session_id=?1 AND active=1 AND {}
              ORDER BY seq",
-        )?;
+            from_user()
+        ))?;
         let mut rows = stmt.query([id])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
@@ -220,8 +221,11 @@ impl JournalRepository for Store {
 
     fn latest_user_seq(&self, session: &str) -> Result<i64> {
         Ok(self.conn.query_row(
-            "SELECT COALESCE(MAX(seq),0) FROM messages
-             WHERE session_id=?1 AND active=1 AND json_extract(body,'$.role')='user'",
+            &format!(
+                "SELECT COALESCE(MAX(seq),0) FROM messages
+                 WHERE session_id=?1 AND active=1 AND {}",
+                from_user()
+            ),
             [session],
             |r| r.get(0),
         )?)
@@ -244,9 +248,12 @@ impl JournalRepository for Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT body FROM turn_context WHERE session_id=?1 AND user_seq=(
-                   SELECT MAX(seq) FROM messages WHERE session_id=?1 AND active=1
-                   AND json_extract(body,'$.role')='user')",
+                &format!(
+                    "SELECT body FROM turn_context WHERE session_id=?1 AND user_seq=(
+                       SELECT MAX(seq) FROM messages
+                       WHERE session_id=?1 AND active=1 AND {})",
+                    from_user()
+                ),
                 [session],
                 |row| row.get(0),
             )

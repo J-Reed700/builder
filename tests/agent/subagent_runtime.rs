@@ -1027,6 +1027,10 @@ async fn managed_background_subagent_returns_immediately_and_queues_completion_r
     std::fs::write(f.root.path().join("notes.txt"), "secret-finding-42\n").unwrap();
 
     let manager = SubagentManager::new(true);
+    // Held until the parent has answered: a report that finishes sooner goes
+    // into the running turn instead of the queue.
+    let answered = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let parent_answered = std::sync::Arc::clone(&answered);
     let provider = ManagedProvider::new(
         vec![
             calls(&[(
@@ -1041,7 +1045,10 @@ async fn managed_background_subagent_returns_immediately_and_queues_completion_r
             Message::text(Role::Assistant, "Continuing while background agent works."),
         ],
         vec![
-            Box::new(|_| Ok(calls(&[("r1", "read_file", json!({"path": "notes.txt"}))]))),
+            Box::new(move |_| {
+                parent_answered.wait();
+                Ok(calls(&[("r1", "read_file", json!({"path": "notes.txt"}))]))
+            }),
             Box::new(|msgs| {
                 let saw_file = msgs.iter().any(|m| {
                     m.content
@@ -1079,6 +1086,8 @@ async fn managed_background_subagent_returns_immediately_and_queues_completion_r
         .await
         .unwrap();
 
+    answered.wait();
+
     let tool_out = f.store.tool_result(&f.session, "bg-1").unwrap().unwrap();
     assert!(
         tool_out.contains("Subagent started in background"),
@@ -1100,6 +1109,94 @@ async fn managed_background_subagent_returns_immediately_and_queues_completion_r
     let persisted = f.store.list_subagents(&f.session).unwrap();
     assert_eq!(persisted.len(), 1);
     assert_eq!(persisted[0].status, SubagentStatus::Completed);
+}
+
+#[tokio::test]
+async fn a_report_that_finishes_during_a_turn_reaches_its_next_request() {
+    use builder_app::agent::{RunOptions, SubagentManager};
+    use builder_core::domain::{
+        session::TurnRepository,
+        subagent::{SavedReport, SubagentFinishMeta, SubagentRepository, SubagentStatus},
+    };
+
+    let mut f = Fixture::new();
+    let request = f.store.latest_user_seq(&f.session).unwrap();
+    let router = Router::new(
+        vec![
+            calls(&[("read", "read_file", json!({"path": "notes.txt"}))]),
+            Message::text(Role::Assistant, "The lock is the cause."),
+        ],
+        vec![],
+    );
+    let mut agent = f.agent(Profile::default(), router);
+    let manager = SubagentManager::new(true);
+    let mut notices = Vec::new();
+    let (home, session) = (f.home.path().to_owned(), f.session.clone());
+    agent
+        .run_with_options(
+            &mut f.store,
+            &mut |event| match event {
+                AgentEvent::ToolFinished { .. } => {
+                    let mut store = Store::open(&home).unwrap();
+                    let child = store
+                        .create_subagent(&session, "sub", "find the cause", "system")
+                        .unwrap();
+                    let report = SavedReport {
+                        text: "lock.rs:7 holds the lock.",
+                        delivered: false,
+                    };
+                    store
+                        .finish_subagent(
+                            &child,
+                            &SubagentFinishMeta {
+                                status: SubagentStatus::Completed,
+                                actions: 1,
+                                context_used: 0,
+                                context_window: None,
+                                total_tokens: 0,
+                                elapsed_ms: 0,
+                                summary: None,
+                                error: None,
+                                report: Some(report),
+                            },
+                        )
+                        .unwrap();
+                    assert_eq!(manager.recover(&mut store, &session).unwrap(), 1);
+                }
+                AgentEvent::SubagentNotice(notice) => notices.push(notice),
+                _ => {}
+            },
+            &mut |_| true,
+            RunOptions {
+                router: None,
+                subagents: Some(std::sync::Arc::clone(&manager)),
+            },
+        )
+        .await
+        .unwrap();
+
+    let requests = agent.provider.parent_requests();
+    assert_eq!(requests.len(), 2);
+    let has_report = |messages: &[Message]| {
+        messages.iter().any(|message| {
+            message
+                .content
+                .as_deref()
+                .is_some_and(|text| text.contains("lock.rs:7 holds the lock."))
+        })
+    };
+    assert!(!has_report(&requests[0].0));
+    assert!(has_report(&requests[1].0));
+    assert_eq!(notices, ["Subagent report received: find the cause"]);
+
+    // Delivered once, and still the turn the user started.
+    assert!(!manager.has_pending_completions(None));
+    assert!(f.store.undelivered_reports(&f.session).unwrap().is_empty());
+    assert_eq!(f.store.latest_user_seq(&f.session).unwrap(), request);
+    assert_eq!(
+        f.store.active_user_turn_seqs(&f.session).unwrap(),
+        [request]
+    );
 }
 
 #[tokio::test]
@@ -1368,8 +1465,7 @@ async fn managed_gate_model_switch_defers_while_subagent_runs_and_pins_subsequen
         "expected pinning note in tool output, got: {after_out}"
     );
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !manager.has_pending_completions(Some(&f.session)) && std::time::Instant::now() < deadline
-    {
+    while manager.active_count(Some(&f.session)) > 0 && std::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
     let models_seen = agent

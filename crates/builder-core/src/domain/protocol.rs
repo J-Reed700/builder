@@ -103,6 +103,18 @@ impl Message {
             ..self.clone()
         }
     }
+    /// Whether the user put this message in the chat. The runtime also writes
+    /// notes in the user's role ([`RUNTIME_PREFIX`]); a note belongs to the
+    /// turn it arrives in and never starts one.
+    ///
+    /// [`RUNTIME_PREFIX`]: crate::domain::markers::RUNTIME_PREFIX
+    pub fn is_from_user(&self) -> bool {
+        self.role == Role::User
+            && !self
+                .content
+                .as_deref()
+                .is_some_and(|text| text.starts_with(crate::domain::markers::RUNTIME_PREFIX))
+    }
     pub fn tool(id: &str, content: String) -> Self {
         Self {
             tool_call_id: Some(id.into()),
