@@ -6,6 +6,7 @@ fn main() {
         "page_ready",
         "page_theme",
         "page_activity",
+        "update_install",
         "preview_open",
         "preview_close",
         "preview_reload",

@@ -43,6 +43,19 @@ its component and source file when the page's development build names them.
 
 ## Install
 
+### Desktop app
+
+| System | Download |
+| --- | --- |
+| macOS, Apple silicon | [Buildog-macOS.dmg](https://github.com/J-Reed700/buildog/releases/latest/download/Buildog-macOS.dmg) |
+| Windows | [Buildog-Windows.exe](https://github.com/J-Reed700/buildog/releases/latest/download/Buildog-Windows.exe) |
+| Linux | [Buildog-Linux.AppImage](https://github.com/J-Reed700/buildog/releases/latest/download/Buildog-Linux.AppImage) or [Buildog-Linux.deb](https://github.com/J-Reed700/buildog/releases/latest/download/Buildog-Linux.deb) |
+
+It downloads new versions by itself and installs them when you restart it. On
+Windows, choose **More info**, then **Run anyway** the first time.
+
+### Terminal
+
 You need Git and [Rust 1.95+](https://rustup.rs). On Linux, also install a C/C++
 toolchain and `pkg-config` (`build-essential pkg-config` on Debian and Ubuntu).
 
@@ -55,7 +68,7 @@ cd buildog
 This installs `buildog` to `~/.local/bin`. Set `BUILDOG_INSTALL_DIR` to change
 that. On Windows, run `cargo install --path . --bin buildog --locked` instead.
 
-To build the desktop app you also need Node.js 22+ and
+To build the desktop app yourself you also need Node.js 22+ and
 [Tauri's system packages](https://v2.tauri.app/start/prerequisites/):
 
 ```sh

@@ -10,6 +10,7 @@ mod projects;
 mod saved;
 #[cfg(unix)]
 pub mod shell_env;
+mod updates;
 
 use anyhow::{Context, Result};
 use projects::Desktop;
@@ -27,7 +28,9 @@ pub fn run() -> Result<()> {
             },
         ))
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(desktop)
+        .manage(updates::Updates::default())
         .menu(menu::build)
         .on_menu_event(|app, event| menu::chosen(app, event.id().as_ref()))
         .invoke_handler(tauri::generate_handler![
@@ -36,6 +39,7 @@ pub fn run() -> Result<()> {
             commands::page_ready,
             commands::page_theme,
             commands::page_activity,
+            commands::update_install,
             commands::preview_open,
             commands::preview_close,
             commands::preview_reload,
@@ -47,6 +51,7 @@ pub fn run() -> Result<()> {
         .on_window_event(projects::on_window_event)
         .setup(|app| {
             open_first(app.handle());
+            updates::watch(app.handle());
             Ok(())
         })
         .build(tauri::generate_context!())

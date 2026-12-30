@@ -52,6 +52,11 @@ function addElement({ element, url }) {
   $('prompt').focus();
 }
 
+function showUpdate(version) {
+  $('app-update').hidden = !version;
+  $('app-update').title = `Buildog ${version} is ready`;
+}
+
 // What the app tells the page, by type: the menu's commands and the preview's news.
 const MESSAGES = {
   'new-chat': () => $('new').click(),
@@ -61,6 +66,7 @@ const MESSAGES = {
   picked: addElement,
   'pick-ended': () => { setPicking(false); $('prompt').focus(); },
   notice: ({ text }) => notice(text),
+  update: ({ version }) => showUpdate(version),
 };
 
 // The app moves the divider, which resizes this page, so only the latest position is sent, one at a time.
@@ -82,6 +88,7 @@ export const followRuns = guard(async () => {
     ready = true;
     const before = await ask('page_ready');
     address.value = short(before.last_preview || '');
+    showUpdate(before.update);
     if (before.preview) { setBar(true); setOpen(before.preview); }
   }
   const now = new Set(app.states.filter(active).map(s => s.run_id));
@@ -110,6 +117,7 @@ function start() {
     guard(pick)(false);
   }, true);
 
+  $('app-update').onclick = guard(() => ask('update_install'));
   $('app-preview-toggle').onclick = guard(togglePreview);
   bar.onsubmit = event => { event.preventDefault(); guard(openPreview)(); };
   pickButton.onclick = guard(() => pick(!picking));

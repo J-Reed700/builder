@@ -16,5 +16,11 @@
     "shortDescription": "Buildog in a native window",
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"],
     "macOS": { "signingIdentity": "-" }
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": ["https://github.com/J-Reed700/buildog/releases/latest/download/latest.json"],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDQ3NUM5MjdBRUMxOEJFMEEKUldRS3ZoanNlcEpjUnpUQmlKQzJvbG5MSDVvVmUwWjNaZEkvL1hrUUwrdHVhNVRQeWJicHBFd3EK"
+    }
   }
 }
