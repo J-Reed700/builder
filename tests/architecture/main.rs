@@ -421,15 +421,6 @@ fn workspace_dependencies_follow_the_inward_rule() {
                 "builder-embedding",
             ],
             "builder-gateway" => &["builder-remote-protocol"],
-            "builder-desktop" => &[
-                "builder-core",
-                "builder-config",
-                "builder-store",
-                "builder-provider",
-                "builder-tools",
-                "builder-app",
-                "builder-remote-protocol",
-            ],
             _ => panic!("Declare the dependency boundary for new crate {name}"),
         };
         for (kind, package) in manifest_dependencies(&manifest) {
