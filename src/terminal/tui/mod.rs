@@ -128,37 +128,6 @@ impl Drop for TuiSession {
     }
 }
 
-/// RAII guard suspending the TUI while an in-process alternate-screen subscreen
-/// (`/settings`, `/routing`, `/memory`, `/model`, `/tasks`) runs.
-pub struct SubscreenGuard {
-    was_active: bool,
-}
-
-impl Drop for SubscreenGuard {
-    fn drop(&mut self) {
-        if !self.was_active {
-            return;
-        }
-        let mut guard = slot().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(active) = guard.as_mut() {
-            let _ = active.screen.resume_from_subscreen();
-            flush_locked(active);
-        }
-    }
-}
-
-/// Suspend the TUI for an in-process alternate-screen menu without leaving alt-screen.
-pub fn suspend_for_subscreen() -> SubscreenGuard {
-    let mut guard = slot().lock().unwrap_or_else(|e| e.into_inner());
-    let was_active = if let Some(active) = guard.as_mut() {
-        active.screen.suspend_for_subscreen();
-        true
-    } else {
-        false
-    };
-    SubscreenGuard { was_active }
-}
-
 /// RAII guard suspending the TUI completely (leaving alt-screen and raw mode)
 /// for an external terminal program such as `$EDITOR` (`Ctrl+G`) or cooked prompts.
 pub struct ExternalGuard {
@@ -193,6 +162,88 @@ pub fn suspend_for_external() -> ExternalGuard {
 /// Whether the full-screen Ratatui workspace is currently active.
 pub fn is_active() -> bool {
     slot().lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
+/// Render a full-screen Ratatui Studio dialog layered over the dimmed live
+/// workspace (used by `/model`, `/routing`, `/settings`, `/memory`, `/tasks`,
+/// and `/review --panel` so every interactive screen shares one design system).
+pub fn render_overlay<F>(paint: F) -> io::Result<()>
+where
+    F: FnOnce(
+        Rect,
+        &mut ratatui::buffer::Buffer,
+        crate::terminal::ui::theme::Theme,
+        bool,
+    ) -> Option<(u16, u16)>,
+{
+    let mut guard = slot().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(active) = guard.as_mut() else {
+        return Ok(());
+    };
+    let (w, h) = active.screen.size();
+    let area = Rect::new(0, 0, w, h);
+    let mut buf = ratatui::buffer::Buffer::empty(area);
+    let styled = console::colors_enabled();
+    let theme = active.state.theme();
+    if styled {
+        let _ = render::render_workspace(&active.state, &mut buf, true);
+        render::dim_backdrop(&mut buf, area, theme);
+    }
+    let cursor = paint(area, &mut buf, theme, styled);
+    active.screen.flush(&buf, cursor, styled)?;
+    active.painted_at = Instant::now();
+    Ok(())
+}
+
+/// Restore the live workspace immediately after an in-process overlay closes.
+pub fn restore_after_overlay() {
+    with_active(|active| {
+        active.screen.invalidate();
+        flush_locked(active);
+    });
+}
+
+/// RAII guard showing a live animated working banner during async interactive
+/// commands (model discovery, profile switch, llama-gate swap) and clearing it
+/// automatically on drop.
+pub struct WorkingTaskGuard {
+    active: bool,
+}
+
+impl Drop for WorkingTaskGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        with_active(|active| {
+            active.state.working = None;
+            flush_locked(active);
+        });
+    }
+}
+
+/// Display a live animated working banner for an async interactive command.
+pub fn start_working_task(label: impl Into<String>) -> WorkingTaskGuard {
+    let label = label.into();
+    let mut active = false;
+    with_active(|tui| {
+        tui.state.working = Some(state::WorkingBanner::new(label, false));
+        flush_locked(tui);
+        active = true;
+    });
+    WorkingTaskGuard { active }
+}
+
+/// Advance the working spinner and repaint (used while awaiting network/gate work).
+pub fn tick_working() {
+    with_active(|active| {
+        if active.state.working.is_some()
+            && active.painted_at.elapsed() >= Duration::from_millis(60)
+        {
+            active.state.tick = active.state.tick.wrapping_add(1);
+            flush_locked(active);
+        }
+    });
 }
 
 /// Update top-bar and Mission Control sidebar session metadata.
@@ -322,6 +373,13 @@ pub fn finish_turn(interrupted: bool) {
         active.state.live_turn_input.clear();
         sync_live_subagent_dock(active);
         flush_locked(active);
+    });
+}
+
+/// Update whether the pinned composer is currently accepting user input.
+pub fn set_composer_active(flag: bool) {
+    with_active(|active| {
+        active.state.composer_active = flag;
     });
 }
 
@@ -557,7 +615,8 @@ mod tests {
         let out = render_workspace(&state, &mut buf, true);
         let text = buffer_plain_text(&buf);
         assert!(text.contains("BUILDOG"));
-        assert!(text.contains("Workspace"));
+        assert!(text.contains("WORKFLOWS"));
+        assert!(text.contains("ENVIRONMENT"));
         assert!(text.contains("SESSION"));
         assert!(text.contains("CONTEXT"));
         assert!(text.contains("ROUTING"));

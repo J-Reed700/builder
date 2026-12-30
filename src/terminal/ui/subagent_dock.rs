@@ -123,7 +123,9 @@ pub struct SubagentProgressInput<'a> {
 }
 
 /// Ordered monitor state tracking active and recent subagents/research runs.
-#[derive(Debug, Default)]
+/// Defaults to minimized (`collapsed: true`) so the subagent drawer stays a
+/// compact 1-line strip below the chat box until the user expands it with `^T`.
+#[derive(Debug)]
 pub struct SubagentMonitor {
     entries: Vec<MonitorEntry>,
     started_at: HashMap<String, Instant>,
@@ -132,6 +134,20 @@ pub struct SubagentMonitor {
     slot_summary: Vec<SlotSummaryRow>,
     collapsed: bool,
     spinner_frame: usize,
+}
+
+impl Default for SubagentMonitor {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            started_at: HashMap::new(),
+            queued_at: HashMap::new(),
+            manager_ids: HashSet::new(),
+            slot_summary: Vec::new(),
+            collapsed: true,
+            spinner_frame: 0,
+        }
+    }
 }
 
 impl SubagentMonitor {
@@ -1190,6 +1206,16 @@ mod tests {
         assert!(mon.entries()[1].activity.contains("reading auth.rs"));
 
         let dark = Theme::dark_truecolor();
+        // Defaults to minimized so the drawer starts as a 1-row strip.
+        assert!(mon.collapsed());
+        let initial_collapsed = mon.render_lines(110, dark, false);
+        assert_eq!(initial_collapsed.len(), 1);
+        assert!(
+            initial_collapsed[0].contains("[^T expand]"),
+            "{initial_collapsed:?}"
+        );
+        assert!(!mon.toggle_collapsed());
+
         let expanded = mon.render_lines(110, dark, false);
         assert!(expanded.len() >= 4, "{expanded:?}");
         assert!(
@@ -1229,6 +1255,7 @@ mod tests {
     #[test]
     fn control_center_distinguishes_waiting_for_slot_from_working_and_freezes_work_timer() {
         let mut mon = SubagentMonitor::new();
+        mon.toggle_collapsed();
         mon.sync_slot_summary(&[SlotSummaryRow {
             endpoint_key: "local".into(),
             in_use: 1,
@@ -1294,6 +1321,7 @@ mod tests {
     #[test]
     fn control_center_sanitizes_controls_and_aligns_borders_to_exact_width() {
         let mut mon = SubagentMonitor::new();
+        mon.toggle_collapsed();
         mon.sync_slot_summary(&[SlotSummaryRow {
             endpoint_key: "local".into(),
             in_use: 1,
@@ -1531,6 +1559,7 @@ mod tests {
     #[test]
     fn the_selected_subagent_is_always_shown() {
         let mut mon = SubagentMonitor::new();
+        mon.toggle_collapsed();
         let rows: Vec<_> = (0..9)
             .map(|i| {
                 row(

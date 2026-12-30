@@ -25,12 +25,40 @@ pub(crate) async fn await_gate_swap_with_label<T>(
     cancel_label: &str,
     swap: impl Future<Output = T>,
 ) -> Result<Option<T>> {
-    tui_eprintln!(
-        "  Switching llama-gate to {} (~1–2 min; Ctrl+C to {cancel_label})…",
+    let msg = format!(
+        "Switching llama-gate to {} (~1–2 min; Ctrl+C to {cancel_label})…",
         ui::safe(model)
     );
+    tui_eprintln!("  {msg}");
+    let _busy = builder::terminal::tui::start_working_task(msg);
+    let cancel_raw = async {
+        if !builder::terminal::tui::is_active() {
+            std::future::pending::<()>().await;
+        }
+        loop {
+            builder::terminal::tui::tick_working();
+            let cancelled = tokio::task::spawn_blocking(|| {
+                use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+                if event::poll(std::time::Duration::from_millis(60)).unwrap_or(false)
+                    && let Ok(Event::Key(key)) = event::read()
+                    && key.kind != KeyEventKind::Release
+                {
+                    let ctrl_c = key.modifiers.contains(KeyModifiers::CONTROL)
+                        && matches!(key.code, KeyCode::Char('c' | 'C'));
+                    return ctrl_c || key.code == KeyCode::Esc;
+                }
+                false
+            })
+            .await
+            .unwrap_or(false);
+            if cancelled {
+                return;
+            }
+        }
+    };
     tokio::select! {
         result = swap => Ok(Some(result)),
+        _ = cancel_raw => Ok(None),
         signal = tokio::signal::ctrl_c() => {
             signal?;
             Ok(None)

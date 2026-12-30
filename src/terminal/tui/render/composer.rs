@@ -1,8 +1,9 @@
-//! Pinned bottom composer dock: live working activity strip, subagent panel,
-//! queued steering prompts, elevated `/` & `@file` autocomplete popover,
-//! left-accented multiline editor, collapsible tool timeline, and status/keymap bar.
+//! Pinned bottom studio composer dock: live working activity strip, subagent
+//! panel, collapsible tool timeline, queued steering prompts, elevated `/` &
+//! `@file` autocomplete popover, left-accented multiline editor, and quiet
+//! Linear/OpenCode-style status & keymap bar.
 
-use super::{SIDEBAR_MIN_COLS, fill_rect_bg};
+use super::{SIDEBAR_MIN_COLS, fill_rect_bg, tint_surface};
 use crate::terminal::tui::markdown_lines::{ansi_to_ratatui_line, fit_cells, fit_tail, rcolor};
 use crate::terminal::tui::state::{ClickTarget, HitRegion, TuiState, format_duration};
 use crate::terminal::ui::{
@@ -38,7 +39,6 @@ pub fn measure_height(state: &TuiState, _width: u16, max_height: u16) -> u16 {
     let panel_rows = f.panel_lines.len().min(9);
 
     let editor_lines = f.editor_lines.len().clamp(1, 6);
-    // 1 top hairline + editor_lines + 1 bottom detail/spacer + 1 hint + 1 status bar = editor_lines + 4.
     let base = editor_lines + 4;
     let total = working_rows + dock_rows + queued_rows + popup_rows + base + panel_rows;
     total.min(max_dock).max(4) as u16
@@ -71,14 +71,10 @@ pub fn render_dock(
     let muted_fg = rcolor(surfaces.text_muted, theme);
     let success_fg = rcolor(theme.palette.success, theme);
     let warning_fg = rcolor(theme.palette.warning, theme);
-    let danger_fg = rcolor(theme.palette.danger, theme);
-    let _ = danger_fg;
     let selected_fg = rcolor(theme.palette.selected_fg, theme);
     let selected_bg = rcolor(theme.palette.selected_bg, theme);
     let paste_fg = rcolor(theme.palette.paste_fg, theme);
     let paste_bg = rcolor(theme.palette.paste_bg, theme);
-    let keycap_bg = rcolor(surfaces.keycap_bg, theme);
-    let keycap_fg = rcolor(surfaces.keycap_fg, theme);
 
     let s = |fg: RColor, bg: RColor, bold: bool| -> RStyle {
         if !styled {
@@ -189,38 +185,23 @@ pub fn render_dock(
         y += 1;
     }
 
-    // 2. Subagent monitor dock above composer (preserving its rich semantic colors).
-    for raw in f.subagent_dock_lines.iter().take(dock_rows) {
-        if y >= area.bottom() {
-            break;
-        }
-        let rect = Rect::new(area.x, y, area.width, 1);
-        if styled {
-            fill_rect_bg(buf, rect, card_bg);
-        }
-        let base = s(secondary_fg, card_bg, false);
-        let parsed = ansi_to_ratatui_line(raw, base, styled);
-        Paragraph::new(parsed).render(rect, buf);
-        y += 1;
-    }
-
-    // 3. Collapsible Tool Timeline / Panel Card (`^O`) cleanly above the composer.
+    // 2. Collapsible Tool Timeline / Panel Card (`^O`) cleanly docked on `sidebar_bg`.
     for raw in f.panel_lines.iter().take(panel_rows) {
         if y >= area.bottom() {
             break;
         }
         let rect = Rect::new(area.x, y, area.width, 1);
         if styled {
-            fill_rect_bg(buf, rect, card_bg);
+            fill_rect_bg(buf, rect, sidebar_bg);
         }
-        let base = s(secondary_fg, card_bg, false);
+        let base = s(secondary_fg, sidebar_bg, false);
         let mut parsed = ansi_to_ratatui_line(raw, base, styled);
         parsed.spans.insert(0, Span::styled("  ", base));
         Paragraph::new(parsed).render(rect, buf);
         y += 1;
     }
 
-    // 4. Queued steering prompts strip (`↳ Queued: ...`).
+    // 3. Queued steering prompts strip (`↳ Queued: ...`).
     for queued in f.queued_prompts.iter().take(queued_rows) {
         if y >= area.bottom() {
             break;
@@ -259,16 +240,16 @@ pub fn render_dock(
         y += 1;
     }
 
-    // 6. Top hairline divider separating transcript from the elevated composer card.
+    // 6. Top architectural hairline separating transcript from the elevated composer.
+    let (accent_bar_color, accent_theme_color) = composer_accent(state, theme);
     if y < area.bottom() {
         let sep_rect = Rect::new(area.x, y, area.width, 1);
-        let accent_bar_color = composer_accent_color(state, theme);
         let title_str = if state.meta.plan_mode {
-            " PLAN MODE "
+            " ◈ PLAN MODE "
         } else if state.meta.paused {
-            " PAUSED "
+            " ⏸ PAUSED "
         } else if state.working.is_some() {
-            " TYPE AHEAD TO QUEUE "
+            " ↳ TYPE AHEAD TO QUEUE "
         } else {
             ""
         };
@@ -280,10 +261,8 @@ pub fn render_dock(
         let rule_fill = w.saturating_sub(2 + title_str.width() + detail.width());
         let mut sep_spans = vec![Span::styled("──", s(hairline_fg, canvas_bg, false))];
         if !title_str.is_empty() {
-            sep_spans.push(Span::styled(
-                title_str,
-                s(accent_bar_color, canvas_bg, true),
-            ));
+            let pill_bg = tint_surface(accent_theme_color, surfaces.canvas_bg, theme);
+            sep_spans.push(Span::styled(title_str, s(accent_bar_color, pill_bg, true)));
         }
         sep_spans.push(Span::styled(
             "─".repeat(rule_fill),
@@ -296,12 +275,11 @@ pub fn render_dock(
         y += 1;
     }
 
-    // 7. Pinned Elevated Multiline Composer Body (Surface 2 `card_bg` + left accent bar `▌`).
+    // 7. Pinned Elevated Multiline Composer Body (`card_bg` + electric left accent rail `▌`).
     let editor_top_y = y;
     // The end of a long draft is what is being typed, so that is what shows.
     let turn_draft = (!state.composer_active && !state.live_turn_input.is_empty())
         .then(|| fit_tail(&state.live_turn_input, w.saturating_sub(8)));
-    let accent_bar_color = composer_accent_color(state, theme);
     for row_idx in 0..visible_editor {
         if y >= area.bottom() {
             break;
@@ -328,6 +306,10 @@ pub fn render_dock(
                 "Type to queue next prompt · Esc or ^C to pause…",
                 s(muted_fg, card_bg, false),
             ));
+        } else if !state.composer_active {
+            if row_idx == 0 {
+                spans.push(Span::styled("Working…", s(muted_fg, card_bg, false)));
+            }
         } else if f.is_empty && row_idx == 0 {
             spans.push(Span::styled("Ask Buildog…", s(muted_fg, card_bg, false)));
         } else if let Some(segments) = f.editor_lines.get(line_idx) {
@@ -345,8 +327,8 @@ pub fn render_dock(
         y += 1;
     }
 
-    // 8. Context Hint Row (`/ commands · @ files · ↑ history · ctrl+r search`).
-    if y + 1 < area.bottom() {
+    // 8. Quiet Context Hint Row inside the composer surface (`card_bg`).
+    if y + 1 + dock_rows as u16 <= area.bottom() {
         let hint_rect = Rect::new(area.x, y, area.width, 1);
         if styled {
             fill_rect_bg(buf, hint_rect, card_bg);
@@ -360,7 +342,35 @@ pub fn render_dock(
         y += 1;
     }
 
-    // 9. Bottom Status & Keymap Strip (Surface 1 `sidebar_bg`).
+    // 9. Subagent Module View cleanly positioned BELOW the chat composer
+    //    (minimized to a 1-row clickable bar by default; `^T` or click expands).
+    if dock_rows > 0 && y < area.bottom().saturating_sub(1) {
+        let dock_start_y = y;
+        for raw in f.subagent_dock_lines.iter().take(dock_rows) {
+            if y >= area.bottom().saturating_sub(1) {
+                break;
+            }
+            let rect = Rect::new(area.x, y, area.width, 1);
+            if styled {
+                fill_rect_bg(buf, rect, sidebar_bg);
+            }
+            let base = s(secondary_fg, sidebar_bg, false);
+            let parsed = ansi_to_ratatui_line(raw, base, styled);
+            Paragraph::new(parsed).render(rect, buf);
+            y += 1;
+        }
+        if y > dock_start_y {
+            hit_regions.push(HitRegion {
+                x: area.x,
+                y: dock_start_y,
+                width: area.width,
+                height: 1,
+                target: ClickTarget::ToggleAgents,
+            });
+        }
+    }
+
+    // 10. Quiet Studio Status & Keymap Strip (`sidebar_bg` — refined typographic hints).
     if y < area.bottom() {
         let bar_y = area.bottom().saturating_sub(1);
         let bar_rect = Rect::new(area.x, bar_y, area.width, 1);
@@ -407,20 +417,20 @@ pub fn render_dock(
         let mut cursor_x = 0usize;
         for (idx, (key, label, target)) in shortcuts.iter().enumerate() {
             if idx > 0 {
-                right_spans.push(Span::styled("  ", s(muted_fg, sidebar_bg, false)));
-                cursor_x += 2;
+                right_spans.push(Span::styled("   ", s(hairline_fg, sidebar_bg, false)));
+                cursor_x += 3;
             }
             let start = cursor_x;
             if styled {
                 right_spans.push(Span::styled(
-                    format!(" {key} "),
-                    s(keycap_fg, keycap_bg, true),
+                    (*key).to_owned(),
+                    s(secondary_fg, sidebar_bg, true),
                 ));
                 right_spans.push(Span::styled(
                     format!(" {label}"),
                     s(muted_fg, sidebar_bg, false),
                 ));
-                cursor_x += key.width() + 2 + 1 + label.width();
+                cursor_x += key.width() + 1 + label.width();
             } else {
                 let plain = format!("{key} {label}");
                 cursor_x += plain.width();
@@ -460,7 +470,7 @@ pub fn render_dock(
             cy.min(area.bottom().saturating_sub(1)),
         ))
     } else {
-        turn_draft.map(|draft| (area.x + 5 + draft.width() as u16, editor_top_y))
+        None
     };
 
     (cursor_pos, working_rect)
@@ -626,41 +636,48 @@ fn render_popup_row(row: &PopupRow, rect: Rect, buf: &mut Buffer, colors: PopupC
     Paragraph::new(Line::from(spans)).render(rect, buf);
 }
 
-fn composer_accent_color(state: &TuiState, theme: Theme) -> RColor {
+fn composer_accent(state: &TuiState, theme: Theme) -> (RColor, crate::terminal::ui::theme::Color) {
     let surfaces = theme.surfaces();
-    if state.meta.plan_mode {
-        rcolor(surfaces.accent_secondary, theme)
+    let c = if state.meta.plan_mode {
+        surfaces.accent_secondary
     } else if state.meta.paused {
-        rcolor(theme.palette.warning, theme)
+        theme.palette.warning
     } else if state.working.is_some() {
-        rcolor(theme.palette.success, theme)
+        theme.palette.success
     } else {
-        rcolor(theme.palette.accent, theme)
-    }
+        theme.palette.accent
+    };
+    (rcolor(c, theme), c)
 }
 
 fn build_status_left(state: &TuiState) -> String {
     let f = &state.composer;
+    // Always derive live context percentage from `state.meta` when a limit is
+    // known so micro-compaction and compaction update the bar immediately.
+    let live_pct = state
+        .meta
+        .context_limit
+        .filter(|&l| l > 0)
+        .map(|l| state.meta.context_used.saturating_mul(100) / l);
+
     if !f.status_label.is_empty() {
-        let pct = f
-            .context_percent
+        let pct = live_pct
+            .or_else(|| f.context_percent.map(usize::from))
             .map(|p| format!(" · {p}% ctx"))
             .unwrap_or_default();
         format!("● {}{pct}", f.status_label)
     } else if !f.status.is_empty() {
-        format!("● {}", f.status)
+        let mut status = f.status.clone();
+        if let Some(pct) = live_pct
+            && let Some(pos) = status.rfind(" · ")
+            && status[pos + " · ".len()..].ends_with("% context")
+        {
+            status.truncate(pos);
+            status.push_str(&format!(" · {pct}% context"));
+        }
+        format!("● {status}")
     } else if !state.meta.profile.is_empty() {
-        let pct = state
-            .meta
-            .context_limit
-            .filter(|&l| l > 0)
-            .map(|l| {
-                format!(
-                    " · {}% ctx",
-                    state.meta.context_used.saturating_mul(100) / l
-                )
-            })
-            .unwrap_or_default();
+        let pct = live_pct.map(|p| format!(" · {p}% ctx")).unwrap_or_default();
         format!(
             "● {} · {}{pct}",
             state.meta.profile, state.meta.approval_label

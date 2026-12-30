@@ -1,26 +1,15 @@
-//! Owns terminal modes (including Kitty keyboard enhancement) and repaints the
-//! responsive inline viewport region directly from `Buffer` atoms and
-//! [`crate::terminal::ui::viewport`].
+//! Bridges the interactive composer buffer and [`crate::terminal::tui`]
+//! full-screen Ratatui workspace.
 use super::{
     buffer::{self, AtomKind, Buffer},
     commands::MAX_VISIBLE_ROWS,
-    layout::{Layout, wrap},
+    layout::Layout,
 };
 use crate::terminal::ui::{
     image_render::ImagePreview,
-    safe, theme,
-    viewport::{EditorSegment, PopupRow, SegmentKind, ViewportFrame, render_inline_viewport},
+    viewport::{EditorSegment, PopupRow, SegmentKind, ViewportFrame},
 };
-use crossterm::{
-    cursor,
-    event::{
-        DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
-        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
-    },
-    execute, queue,
-    terminal::{self, Clear, ClearType, DisableLineWrap, EnableLineWrap},
-};
-use std::io::{self, Write};
+use std::io;
 
 pub(super) struct FrameInput<'a> {
     pub(super) buffer: &'a Buffer,
@@ -38,102 +27,34 @@ pub(super) struct FrameInput<'a> {
 }
 
 pub(super) struct Screen {
-    row: u16,
-    rows: u16,
-    kitty_keyboard: bool,
-    tui_mode: bool,
     pub(super) width: u16,
     pub(super) content_width: usize,
 }
 
 impl Screen {
     pub(super) fn enter() -> io::Result<Self> {
-        if crate::terminal::tui::is_active() {
-            crate::terminal::tui::invalidate_composer();
-            let (width, height) = crate::terminal::tui::terminal_size();
-            return Ok(Self {
-                row: 0,
-                rows: 0,
-                kitty_keyboard: false,
-                tui_mode: true,
-                width: width.max(1),
-                content_width: content_width(width, height),
-            });
-        }
-        terminal::enable_raw_mode()?;
-        // Construct the guard before fallible setup, so errors restore raw mode.
-        let mut screen = Self {
-            row: 0,
-            rows: 0,
-            kitty_keyboard: false,
-            tui_mode: false,
-            width: 80,
-            content_width: 70,
-        };
-        execute!(io::stdout(), EnableBracketedPaste, DisableLineWrap)?;
-        // Push Kitty keyboard disambiguation and alternate-key reporting so
-        // Shift+Enter and modified keys report reliably; terminals without support ignore it.
-        screen.kitty_keyboard = execute!(
-            io::stdout(),
-            PushKeyboardEnhancementFlags(
-                KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
-                    | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
-            )
-        )
-        .is_ok();
-        let (width, height) = terminal::size()?;
-        screen.width = width.max(1);
-        screen.content_width = content_width(width, height);
-        screen.rows = height.saturating_sub(1).clamp(1, 8);
-        for _ in 0..screen.rows {
-            write!(io::stdout(), "\r\n")?;
-        }
-        execute!(
-            io::stdout(),
-            cursor::MoveUp(screen.rows),
-            cursor::MoveToColumn(0)
-        )?;
-        Ok(screen)
+        crate::terminal::tui::invalidate_composer();
+        let (width, height) = crate::terminal::tui::terminal_size();
+        Ok(Self {
+            width: width.max(1),
+            content_width: content_width(width, height),
+        })
     }
 
     pub(super) fn clear(&mut self) -> io::Result<()> {
-        if self.tui_mode {
-            return Ok(());
-        }
-        let mut out = io::stdout().lock();
-        queue!(out, cursor::MoveToColumn(0))?;
-        if self.row > 0 {
-            queue!(out, cursor::MoveUp(self.row))?;
-        }
-        queue!(out, Clear(ClearType::FromCursorDown))?;
-        self.row = 0;
-        out.flush()
+        Ok(())
     }
 
-    /// Leave `lines` in the scrollback where the composer was; the next
-    /// [`Self::draw`] puts it below them.
+    /// Post notices into the active transcript above the composer.
     pub(super) fn print_above(&mut self, lines: &[String]) -> io::Result<()> {
-        if self.tui_mode {
-            for line in lines {
-                crate::terminal::tui::out::notice(line);
-            }
-            return Ok(());
-        }
-        self.clear()?;
-        let mut out = io::stdout().lock();
         for line in lines {
-            write!(out, "\r\n")?;
-            // The terminal does not wrap while the composer is up.
-            for row in wrap(&safe(line), self.width.saturating_sub(4).max(1) as usize) {
-                write!(out, "  {}\r\n", theme::muted(&row))?;
-            }
+            crate::terminal::tui::out::notice(line);
         }
-        write!(out, "\r\n")?;
-        out.flush()
+        Ok(())
     }
 
     pub(super) fn draw(&mut self, frame: &FrameInput<'_>) -> io::Result<()> {
-        let (width, height) = terminal::size()?;
+        let (width, height) = crate::terminal::tui::terminal_size();
         self.width = width.max(1);
         self.content_width = content_width(width, height);
 
@@ -204,58 +125,8 @@ impl Screen {
             context_percent: frame.context_percent,
         };
 
-        if self.tui_mode {
-            crate::terminal::tui::draw_composer(viewport_frame);
-            return Ok(());
-        }
-
-        let styled = console::colors_enabled();
-        let active_theme = theme::current();
-        let rendered = render_inline_viewport(
-            &viewport_frame,
-            self.width,
-            height.max(1),
-            active_theme,
-            styled,
-        );
-
-        let lines = rendered.buffer.to_ansi_lines(styled);
-        self.rows = lines.len().max(1) as u16;
-        let target_row = rendered.cursor.1;
-        let target_column = rendered.cursor.0;
-
-        let mut out = io::stdout().lock();
-        // One synchronized write per input burst; terminals without support
-        // safely ignore synchronized-update mode.
-        queue!(
-            out,
-            terminal::BeginSynchronizedUpdate,
-            cursor::Hide,
-            cursor::MoveToColumn(0)
-        )?;
-        if self.row > 0 {
-            queue!(out, cursor::MoveUp(self.row))?;
-        }
-        queue!(out, Clear(ClearType::FromCursorDown))?;
-        for (index, line) in lines.iter().enumerate() {
-            if index > 0 {
-                write!(out, "\r\n")?;
-            }
-            write!(out, "{line}")?;
-        }
-        self.row = target_row;
-        let up = (lines.len() as u16)
-            .saturating_sub(1)
-            .saturating_sub(self.row);
-        if up > 0 {
-            queue!(out, cursor::MoveUp(up))?;
-        }
-        queue!(out, cursor::MoveToColumn(target_column))?;
-        if !frame.panel_focused {
-            queue!(out, cursor::Show)?;
-        }
-        queue!(out, terminal::EndSynchronizedUpdate)?;
-        out.flush()
+        crate::terminal::tui::draw_composer(viewport_frame);
+        Ok(())
     }
 }
 
@@ -295,25 +166,6 @@ fn frame_detail(buffer: &Buffer, layout: &Layout, offset: usize, visible: usize)
         String::new()
     } else {
         format!(" {} ", parts.join(" · "))
-    }
-}
-
-impl Drop for Screen {
-    fn drop(&mut self) {
-        if self.tui_mode {
-            return;
-        }
-        if self.kitty_keyboard {
-            let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
-        }
-        let _ = execute!(
-            io::stdout(),
-            terminal::EndSynchronizedUpdate,
-            cursor::Show,
-            EnableLineWrap,
-            DisableBracketedPaste
-        );
-        let _ = terminal::disable_raw_mode();
     }
 }
 

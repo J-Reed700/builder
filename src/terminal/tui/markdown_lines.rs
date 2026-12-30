@@ -1,7 +1,9 @@
 //! Converts Markdown and pre-styled ANSI lines into native `ratatui::text::Line`
-//! lists with elevated code blocks, syntax highlighting, clean headings, and
-//! surface-aware background preservation.
+//! lists with Zed/OpenCode-style studio code panels (elevated header bar,
+//! syntax-highlighted recessed well, crisp line-number gutter), clean headings,
+//! and surface-aware background preservation.
 
+use super::render::TRANSCRIPT_MEASURE;
 use crate::terminal::ui::{
     fx::to_ratatui_color,
     markdown::{self, Mode},
@@ -13,94 +15,57 @@ use ratatui::text::{Line, Span};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Convert a Markdown document into styled Ratatui lines fitted to `width`,
-/// preserving the active `canvas_bg` while giving fenced code blocks their own
-/// elevated `code_bg` surface.
+/// preserving the active `canvas_bg` while transforming fenced code blocks
+/// into full-measure studio code panels with header bars and line numbers.
 pub fn render_markdown_lines(
     markdown_text: &str,
     width: usize,
     theme: Theme,
     styled: bool,
 ) -> Vec<Line<'static>> {
-    let w = width.max(16);
+    let measure = width.min(TRANSCRIPT_MEASURE.saturating_sub(2)).max(16);
     let mode = if styled { Mode::Styled } else { Mode::Plain };
     let mut md = markdown::Markdown::new(mode);
-    let mut raw = md.push(markdown_text, w);
-    raw.push_str(&md.finish(w));
+    let mut raw = md.push(markdown_text, measure);
+    raw.push_str(&md.finish(measure));
 
     let surfaces = theme.surfaces();
     let canvas_bg = to_ratatui_color(surfaces.canvas_bg, theme.depth);
-    let code_bg = to_ratatui_color(surfaces.code_bg, theme.depth);
     let text_fg = to_ratatui_color(surfaces.text_primary, theme.depth);
+    let base_text_style = if styled {
+        RStyle::default().fg(text_fg).bg(canvas_bg)
+    } else {
+        RStyle::default()
+    };
 
-    let mut in_code_box = false;
-    let mut raw_lines: Vec<(String, bool)> = Vec::new();
-    for raw_line in raw.lines() {
-        let stripped = console::strip_ansi_codes(raw_line);
-        let trimmed = stripped.trim_start();
-        let is_code_top = trimmed.starts_with("╭─") && trimmed.len() > 4;
-        let is_code_bot = trimmed.starts_with("╰─");
-        if is_code_top {
-            in_code_box = true;
-        }
-        let is_code = in_code_box || is_code_top || is_code_bot;
-        raw_lines.push((raw_line.to_owned(), is_code));
-        if is_code_bot {
-            in_code_box = false;
-        }
-    }
-
-    // Measure each contiguous code block's max width so its elevated `code_bg`
-    // surface hugs the frame evenly with symmetric padding.
-    let mut block_widths = vec![0usize; raw_lines.len()];
+    let raw_lines: Vec<&str> = raw.lines().collect();
+    let mut out = Vec::with_capacity(raw_lines.len());
     let mut i = 0;
+
     while i < raw_lines.len() {
-        if raw_lines[i].1 {
-            let start = i;
-            let mut max_w = 0usize;
-            while i < raw_lines.len() && raw_lines[i].1 {
-                let plain = console::strip_ansi_codes(&raw_lines[i].0);
-                max_w = max_w.max(plain.width());
+        let stripped = console::strip_ansi_codes(raw_lines[i]);
+        let trimmed = stripped.trim_start();
+        if trimmed.starts_with("╭─") && trimmed.chars().count() >= 4 {
+            let lang = extract_code_lang(trimmed);
+            let mut body: Vec<&str> = Vec::new();
+            i += 1;
+            while i < raw_lines.len() {
+                let b_stripped = console::strip_ansi_codes(raw_lines[i]);
+                let b_trimmed = b_stripped.trim_start();
+                if b_trimmed.starts_with("╰─") {
+                    i += 1;
+                    break;
+                }
+                body.push(raw_lines[i]);
                 i += 1;
             }
-            let target = (max_w + 2).min(w.min(104));
-            for slot in &mut block_widths[start..i] {
-                *slot = target;
-            }
-        } else {
-            i += 1;
+            render_studio_code_panel(lang.as_deref(), &body, measure, theme, styled, &mut out);
+            continue;
         }
+        out.push(ansi_to_ratatui_line(raw_lines[i], base_text_style, styled));
+        i += 1;
     }
 
-    let mut out = Vec::with_capacity(raw_lines.len());
-    for ((raw_line, is_code), target_w) in raw_lines.into_iter().zip(block_widths) {
-        let line_bg = if styled && is_code {
-            Some(code_bg)
-        } else if styled {
-            Some(canvas_bg)
-        } else {
-            None
-        };
-        let default_style = if styled {
-            let mut s = RStyle::default().fg(text_fg);
-            if let Some(bg) = line_bg {
-                s = s.bg(bg);
-            }
-            s
-        } else {
-            RStyle::default()
-        };
-        let mut parsed = ansi_to_ratatui_line(&raw_line, default_style, styled);
-        if styled && is_code {
-            let used = parsed.width();
-            if used < target_w {
-                parsed.spans.push(Span::styled(
-                    " ".repeat(target_w - used),
-                    RStyle::default().bg(code_bg),
-                ));
-            }
-        }
-        out.push(parsed);
-    }
     // Trim leading/trailing empty lines so surrounding cards control spacing cleanly.
     while out
         .first()
@@ -115,6 +80,148 @@ pub fn render_markdown_lines(
         out.pop();
     }
     out
+}
+
+fn extract_code_lang(trimmed_top: &str) -> Option<String> {
+    let inner = trimmed_top
+        .trim_start_matches('╭')
+        .trim_start_matches('─')
+        .trim_start();
+    let lang = inner.split(['─', '╮']).next().map(str::trim).unwrap_or("");
+    if lang.is_empty() {
+        None
+    } else {
+        Some(lang.to_owned())
+    }
+}
+
+/// Strip the markdown box's leading indent + `│ ` gutter while preserving all
+/// ANSI syntax-highlighting sequences inside the code body.
+fn strip_markdown_code_prefix(raw: &str) -> String {
+    let mut out = String::new();
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    let mut removed_bar = false;
+    let mut skipped_space_after_bar = false;
+
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            let mut j = i + 2;
+            while j < bytes.len() && !(0x40..=0x7e).contains(&bytes[j]) {
+                j += 1;
+            }
+            if j < bytes.len() {
+                if removed_bar {
+                    out.push_str(&raw[i..=j]);
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        let Some(ch) = raw[i..].chars().next() else {
+            break;
+        };
+        if !removed_bar {
+            if ch == ' ' {
+                i += ch.len_utf8();
+                continue;
+            }
+            if ch == '│' {
+                removed_bar = true;
+                i += ch.len_utf8();
+                continue;
+            }
+            out.push_str(&raw[i..]);
+            break;
+        }
+        if !skipped_space_after_bar && ch == ' ' {
+            skipped_space_after_bar = true;
+            i += ch.len_utf8();
+            continue;
+        }
+        out.push_str(&raw[i..]);
+        break;
+    }
+    out
+}
+
+fn render_studio_code_panel(
+    lang: Option<&str>,
+    body: &[&str],
+    panel_w: usize,
+    theme: Theme,
+    styled: bool,
+    out: &mut Vec<Line<'static>>,
+) {
+    let surfaces = theme.surfaces();
+    let card_bg = to_ratatui_color(surfaces.card_bg, theme.depth);
+    let code_bg = to_ratatui_color(surfaces.code_bg, theme.depth);
+    let accent_fg = to_ratatui_color(theme.palette.accent, theme.depth);
+    let hairline_fg = to_ratatui_color(surfaces.hairline, theme.depth);
+    let muted_fg = to_ratatui_color(surfaces.text_muted, theme.depth);
+    let text_fg = to_ratatui_color(surfaces.text_primary, theme.depth);
+
+    let s = |fg: RColor, bg: RColor, bold: bool| -> RStyle {
+        if !styled {
+            return RStyle::default();
+        }
+        let mut st = RStyle::default().fg(fg).bg(bg);
+        if bold {
+            st = st.add_modifier(Modifier::BOLD);
+        }
+        st
+    };
+
+    // 1. Studio Header Bar (`card_bg`): `▎ rust                     6 lines `
+    let label = lang.unwrap_or("code");
+    let count_str = format!(
+        "{} line{}",
+        body.len(),
+        if body.len() == 1 { "" } else { "s" }
+    );
+    let left_w = 2 + label.width();
+    let right_w = count_str.width() + 1;
+    let gap = panel_w.saturating_sub(left_w + right_w);
+    out.push(Line::from(vec![
+        Span::styled("▎ ", s(accent_fg, card_bg, true)),
+        Span::styled(label.to_owned(), s(accent_fg, card_bg, true)),
+        Span::styled(" ".repeat(gap), s(muted_fg, card_bg, false)),
+        Span::styled(format!("{count_str} "), s(muted_fg, card_bg, false)),
+    ]));
+
+    // 2. Recessed Syntax-Highlighted Code Body (`code_bg`) with line-number gutter.
+    let num_digits = body.len().max(1).to_string().len().max(2);
+    let base_code_style = if styled {
+        RStyle::default().fg(text_fg).bg(code_bg)
+    } else {
+        RStyle::default()
+    };
+    let gutter_style = s(muted_fg, code_bg, false);
+    let bar_style = s(hairline_fg, code_bg, false);
+
+    for (idx, raw_line) in body.iter().enumerate() {
+        let stripped_code = strip_markdown_code_prefix(raw_line);
+        let mut parsed = ansi_to_ratatui_line(&stripped_code, base_code_style, styled);
+        let num = format!(" {:>width$} ", idx + 1, width = num_digits);
+        parsed.spans.insert(0, Span::styled("│ ", bar_style));
+        parsed.spans.insert(0, Span::styled(num, gutter_style));
+        let used = parsed.width();
+        if styled && used < panel_w {
+            parsed.spans.push(Span::styled(
+                " ".repeat(panel_w - used),
+                RStyle::default().bg(code_bg),
+            ));
+        }
+        out.push(parsed);
+    }
+
+    // 3. Subtle bottom hairline closing the recessed code well.
+    if styled {
+        out.push(Line::from(Span::styled(
+            "─".repeat(panel_w),
+            RStyle::default().fg(hairline_fg).bg(code_bg),
+        )));
+    }
 }
 
 /// Parse a single ANSI SGR-encoded string into a `ratatui::text::Line<'static>`,
@@ -133,7 +240,6 @@ pub fn ansi_to_ratatui_line(input: &str, base: RStyle, styled: bool) -> Line<'st
 
     while i < bytes.len() {
         if bytes[i] == 0x1b && i + 1 < bytes.len() {
-            // CSI sequence: ESC [ ... m
             if bytes[i + 1] == b'[' {
                 let mut j = i + 2;
                 while j < bytes.len() && !(0x40..=0x7e).contains(&bytes[j]) {
@@ -151,7 +257,6 @@ pub fn ansi_to_ratatui_line(input: &str, base: RStyle, styled: bool) -> Line<'st
                     continue;
                 }
             } else if bytes[i + 1] == b']' {
-                // OSC sequence (e.g. OSC-8 hyperlink): skip until BEL or ST.
                 let mut j = i + 2;
                 while j < bytes.len() {
                     if bytes[j] == 0x07 {

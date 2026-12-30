@@ -968,6 +968,16 @@ mod spacing_tests {
 
         assert!(renderer.read_group.is_empty());
         assert!(!renderer.after_tool);
+        let collapsed = crate::terminal::ui::subagent_dock::render_session_dock_lines(
+            110,
+            crate::terminal::ui::theme::Theme::dark_truecolor(),
+            false,
+        );
+        assert_eq!(collapsed.len(), 1);
+        assert!(collapsed[0].contains("Subagents · 2 done"), "{collapsed:?}");
+        assert!(collapsed[0].contains("[^T expand]"), "{collapsed:?}");
+
+        let _ = crate::terminal::ui::subagent_dock::toggle_session_collapsed();
         let dock_lines = crate::terminal::ui::subagent_dock::render_session_dock_lines(
             110,
             crate::terminal::ui::theme::Theme::dark_truecolor(),

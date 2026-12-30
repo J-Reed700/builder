@@ -15,8 +15,7 @@ use crossterm::{
         self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind,
         KeyModifiers,
     },
-    execute, queue,
-    terminal::{self, Clear, ClearType},
+    execute, terminal,
 };
 use std::io::{self, Write};
 use unicode_width::UnicodeWidthStr;
@@ -443,18 +442,21 @@ fn draw_transcript(
     body_lines: &[String],
     scroll: usize,
     viewport: usize,
-    width: usize,
+    _width: usize,
     composing: bool,
     draft: &Buffer,
 ) -> io::Result<()> {
-    let mut out = io::stdout().lock();
-    queue!(
-        out,
-        terminal::BeginSynchronizedUpdate,
-        cursor::Hide,
-        cursor::MoveTo(0, 0),
-        Clear(ClearType::All)
-    )?;
+    use crate::terminal::tui::markdown_lines::{ansi_to_ratatui_line, fit_cells, rcolor};
+    use crate::terminal::tui::render::{
+        fill_rect_bg,
+        modals::{centered_rect, paint_modal_shadow},
+    };
+    use ratatui::buffer::Buffer as RBuf;
+    use ratatui::layout::Rect;
+    use ratatui::style::{Modifier, Style as RStyle};
+    use ratatui::text::{Line, Span};
+    use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Widget};
+
     let ctx = format_context(view.context_used, view.context_window)
         .map(|c| format!(" · {c}"))
         .unwrap_or_default();
@@ -465,57 +467,155 @@ fn draw_transcript(
         view.actions,
         format_elapsed(view.elapsed_ms)
     );
-    write!(
-        out,
-        "  {} {}\r\n  {}\r\n  {}\r\n",
-        theme::title(&safe(&view.description)),
-        theme::muted(&format!("({})", safe(short_id(&view.session_id)))),
-        theme::muted(&safe(&meta)),
-        theme::border(&"─".repeat(width.saturating_sub(4)))
-    )?;
-    let mut printed_body = 0usize;
-    for line in body_lines.iter().skip(scroll).take(viewport) {
-        write!(out, "{line}\r\n")?;
-        printed_body += 1;
+
+    let paint = |area: Rect, buf: &mut RBuf, active_theme: theme::Theme, styled: bool| {
+        let surfaces = active_theme.surfaces();
+        let modal_bg = rcolor(surfaces.card_bg, active_theme);
+        let code_bg = rcolor(surfaces.code_bg, active_theme);
+        let input_bg = rcolor(surfaces.elevated_bg, active_theme);
+        let border_fg = rcolor(surfaces.border_focus, active_theme);
+        let hairline_fg = rcolor(surfaces.hairline, active_theme);
+        let accent_fg = rcolor(active_theme.palette.accent, active_theme);
+        let primary_fg = rcolor(surfaces.text_primary, active_theme);
+        let secondary_fg = rcolor(surfaces.text_secondary, active_theme);
+        let muted_fg = rcolor(surfaces.text_muted, active_theme);
+
+        let s = |fg, bg, bold| -> RStyle {
+            if !styled {
+                return RStyle::default();
+            }
+            let mut st = RStyle::default().fg(fg).bg(bg);
+            if bold {
+                st = st.add_modifier(Modifier::BOLD);
+            }
+            st
+        };
+
+        let modal_w = area.width.saturating_sub(4).clamp(44, 114);
+        let modal_h = area.height.saturating_sub(2).clamp(10, 42);
+        let rect = centered_rect(area, modal_w, modal_h);
+        if styled {
+            paint_modal_shadow(buf, rect, area, active_theme);
+            fill_rect_bg(buf, rect, modal_bg);
+        }
+
+        let title = fit_cells(&view.description, usize::from(modal_w) / 2);
+        let sid = safe(short_id(&view.session_id));
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(s(border_fg, modal_bg, false))
+            .title_top(Line::from(vec![
+                Span::styled(" ◈ ", s(accent_fg, modal_bg, true)),
+                Span::styled(format!("{title} "), s(primary_fg, modal_bg, true)),
+            ]))
+            .title_top(
+                Line::from(Span::styled(
+                    format!(" #{sid} "),
+                    s(muted_fg, modal_bg, false),
+                ))
+                .right_aligned(),
+            );
+        let inner = block.inner(rect);
+        block.render(rect, buf);
+        if inner.height < 4 {
+            return None;
+        }
+
+        // Meta bar + hairline.
+        Paragraph::new(Line::from(Span::styled(
+            format!(
+                "  {}",
+                fit_cells(&meta, usize::from(inner.width).saturating_sub(3))
+            ),
+            s(muted_fg, modal_bg, false),
+        )))
+        .render(Rect::new(inner.x, inner.y, inner.width, 1), buf);
+        Paragraph::new(Line::from(Span::styled(
+            "─".repeat(usize::from(inner.width)),
+            s(hairline_fg, modal_bg, false),
+        )))
+        .render(Rect::new(inner.x, inner.y + 1, inner.width, 1), buf);
+
+        let footer_h: u16 = if composing { 3 } else { 2 };
+        let body_h = usize::from(inner.height.saturating_sub(2 + footer_h)).max(1);
+        let base_body = s(secondary_fg, code_bg, false);
+        for (idx, line) in body_lines
+            .iter()
+            .skip(scroll)
+            .take(viewport.min(body_h))
+            .enumerate()
+        {
+            let rrect = Rect::new(inner.x, inner.y + 2 + idx as u16, inner.width, 1);
+            if styled {
+                fill_rect_bg(buf, rrect, code_bg);
+            }
+            let parsed = ansi_to_ratatui_line(line, base_body, styled);
+            Paragraph::new(parsed).render(rrect, buf);
+        }
+
+        let sep_y = inner.bottom().saturating_sub(footer_h);
+        Paragraph::new(Line::from(Span::styled(
+            "─".repeat(usize::from(inner.width)),
+            s(hairline_fg, modal_bg, false),
+        )))
+        .render(Rect::new(inner.x, sep_y, inner.width, 1), buf);
+
+        if composing {
+            let prompt_label = "Message agent › ";
+            let input_y = sep_y + 1;
+            let input_rect = Rect::new(inner.x, input_y, inner.width, 1);
+            if styled {
+                fill_rect_bg(buf, input_rect, input_bg);
+            }
+            let input_w = usize::from(inner.width)
+                .saturating_sub(prompt_label.width() + 4)
+                .max(8);
+            let layout = Layout::new(draft, input_w);
+            let visible_line = layout.lines.get(layout.cursor.0).map_or("", String::as_str);
+            Paragraph::new(Line::from(vec![
+                Span::styled(format!("  {prompt_label}"), s(accent_fg, input_bg, true)),
+                Span::styled(safe(visible_line), s(primary_fg, input_bg, false)),
+            ]))
+            .render(input_rect, buf);
+            let hint_y = inner.bottom().saturating_sub(1);
+            Paragraph::new(Line::from(Span::styled(
+                "  enter send · ←/→ edit · ctrl+z undo · esc cancel",
+                s(muted_fg, modal_bg, false),
+            )))
+            .render(Rect::new(inner.x, hint_y, inner.width, 1), buf);
+            let cx = (inner.x + 2 + prompt_label.width() as u16 + layout.cursor.1 as u16)
+                .min(inner.right().saturating_sub(1));
+            Some((cx, input_y))
+        } else {
+            let stop_hint = if view.is_active { " · x stop" } else { "" };
+            let hint_y = inner.bottom().saturating_sub(1);
+            Paragraph::new(Line::from(Span::styled(
+                format!("  ↑/↓ scroll · m message agent{stop_hint} · esc back"),
+                s(muted_fg, modal_bg, false),
+            )))
+            .render(Rect::new(inner.x, hint_y, inner.width, 1), buf);
+            None
+        }
+    };
+
+    if crate::terminal::tui::is_active() {
+        return crate::terminal::tui::render_overlay(paint);
     }
-    write!(
-        out,
-        "  {}\r\n",
-        theme::border(&"─".repeat(width.saturating_sub(4)))
-    )?;
-    if composing {
-        let prompt_label = "Message agent ›";
-        let prefix_cells = 2 + prompt_label.width() + 1;
-        let input_width = width.saturating_sub(prefix_cells + 1).max(8);
-        let layout = Layout::new(draft, input_width);
-        let cursor_row = layout.cursor.0;
-        let visible_line = layout.lines.get(cursor_row).map_or("", String::as_str);
-        let prompt_screen_row = (3 + printed_body + 1) as u16;
-        let cursor_col = (prefix_cells + layout.cursor.1).min(width.saturating_sub(1)) as u16;
-        write!(
-            out,
-            "  {} {}\r\n  {}",
-            theme::accent(prompt_label),
-            safe(visible_line),
-            theme::muted("enter send · ←/→ edit · ctrl+z undo · esc cancel")
-        )?;
-        queue!(
-            out,
-            cursor::MoveTo(cursor_col, prompt_screen_row),
-            cursor::Show
-        )?;
+
+    let (cols, rows) = terminal::size()?;
+    let area = Rect::new(0, 0, cols.max(20), rows.max(8));
+    let mut buf = RBuf::empty(area);
+    let active_theme = theme::current();
+    let styled = console::colors_enabled();
+    menu::paint_standalone_backdrop(area, &mut buf, active_theme, styled);
+    let body = if area.height >= 12 {
+        Rect::new(0, 2, area.width, area.height.saturating_sub(2))
     } else {
-        let stop_hint = if view.is_active { " · x stop" } else { "" };
-        write!(
-            out,
-            "  {}",
-            theme::muted(&format!(
-                "↑/↓ scroll · m message agent{stop_hint} · esc back"
-            ))
-        )?;
-    }
-    queue!(out, terminal::EndSynchronizedUpdate)?;
-    out.flush()
+        area
+    };
+    let cursor = paint(body, &mut buf, active_theme, styled);
+    menu::flush_standalone_buffer(&buf, cursor, styled)
 }
 
 #[cfg(test)]

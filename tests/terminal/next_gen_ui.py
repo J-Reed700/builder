@@ -368,7 +368,7 @@ subagent_parallel = 1
                 after = terminal.expect(answer, mark)
                 terminal.expect("Ask Buildog", after)
 
-            # 5. The subagent panel: working, waiting for a slot, folded with Ctrl+T
+            # 5. The subagent panel: starts minimized below chat, expands with Ctrl+T
             mark = len(terminal.output)
             terminal.send("delegate parallel work\r")
             terminal.expect("Subagents ·", mark, timeout=12)
@@ -376,12 +376,18 @@ subagent_parallel = 1
             terminal.expect("Ask Buildog", after)
             terminal.expect("Subagents ·", after)
             terminal.expect("1/1 slots busy", after)
-            terminal.expect("waiting for slot", after)
-            terminal.expect("working", after)
-            terminal.expect("tok", after)
-            terminal.expect("Subagent", after)
-            terminal.expect("Research", after)
+            terminal.expect("[^T expand]", after)
             terminal.expect("^T Agents", after)
+
+            # Expand with Ctrl+T to inspect individual subagents & slot wait
+            expand_mark = len(terminal.output)
+            terminal.send(b"\x14")
+            terminal.expect("[^T toggle", expand_mark)
+            terminal.expect("waiting for slot", expand_mark)
+            terminal.expect("working", expand_mark)
+            terminal.expect("tok", expand_mark)
+            terminal.expect("Subagent", expand_mark)
+            terminal.expect("Research", expand_mark)
 
             clean_seg = ANSI_RE.sub(
                 "", terminal.output[mark:].decode("utf-8", errors="replace")
@@ -394,12 +400,13 @@ subagent_parallel = 1
                 f"Static inline ✓ Research leaked into chat scrollback:\n{clean_seg}"
             )
 
-            toggle_mark = len(terminal.output)
+            # Collapse back to 1 row, then expand again for section 6
+            collapse_mark = len(terminal.output)
             terminal.send(b"\x14")
-            terminal.expect("[^T expand]", toggle_mark)
-            expand_mark = len(terminal.output)
+            terminal.expect("[^T expand]", collapse_mark)
+            reopen_mark = len(terminal.output)
             terminal.send(b"\x14")
-            terminal.expect("[^T toggle", expand_mark)
+            terminal.expect("[^T toggle", reopen_mark)
             Endpoint.panel_seen.set()
 
             # 6. Two foreground subagents share one slot: the second waits, and its

@@ -138,7 +138,10 @@ async fn show_or_pick_model(
     store: &mut Store,
     state: &mut session::Session,
 ) -> Result<()> {
-    let catalog = agent.provider.discover_models().await?;
+    let catalog = {
+        let _busy = builder::terminal::tui::start_working_task("Loading models…");
+        agent.provider.discover_models().await?
+    };
     let config_model = state
         .overrides()
         .get("model")
@@ -159,6 +162,10 @@ async fn show_or_pick_model(
         .await?
         {
             ModelPick::Selected { profile, model } => {
+                let _busy = builder::terminal::tui::start_working_task(format!(
+                    "Switching to {}…",
+                    ui::safe(&model)
+                ));
                 select_model(
                     ModelChoice { profile, model },
                     Some(&catalog),
@@ -171,6 +178,8 @@ async fn show_or_pick_model(
                 .await?;
             }
             ModelPick::ResetToConfig => {
+                let _busy =
+                    builder::terminal::tui::start_working_task("Restoring model from config…");
                 reset_model_override(agent, store, state).await?;
             }
             ModelPick::Cancelled => {

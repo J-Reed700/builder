@@ -25,7 +25,7 @@ pub fn render_active_modal(
 ) -> Option<(u16, u16)> {
     if let Some(modal) = &state.modal {
         if styled {
-            dim_backdrop(buf, area);
+            dim_backdrop(buf, area, theme);
         }
         return match modal {
             ModalState::Approval(app) => render_approval_modal(app, area, buf, theme, styled),
@@ -35,7 +35,7 @@ pub fn render_active_modal(
 
     if state.composer.palette_open {
         if styled {
-            dim_backdrop(buf, area);
+            dim_backdrop(buf, area, theme);
         }
         return render_command_palette(state, area, buf, theme, styled);
     }
@@ -51,23 +51,25 @@ fn render_command_palette(
     styled: bool,
 ) -> Option<(u16, u16)> {
     let surfaces = theme.surfaces();
-    let modal_bg = rcolor(surfaces.elevated_bg, theme);
-    let input_bg = rcolor(surfaces.card_bg, theme);
+    let modal_bg = rcolor(surfaces.card_bg, theme);
+    let input_bg = rcolor(surfaces.code_bg, theme);
     let border_fg = rcolor(surfaces.border_focus, theme);
     let hairline_fg = rcolor(surfaces.hairline, theme);
     let accent_fg = rcolor(theme.palette.accent, theme);
+    let sec_accent = rcolor(surfaces.accent_secondary, theme);
     let primary_fg = rcolor(surfaces.text_primary, theme);
     let secondary_fg = rcolor(surfaces.text_secondary, theme);
     let muted_fg = rcolor(surfaces.text_muted, theme);
+    let badge_bg = rcolor(surfaces.badge_bg, theme);
     let selected_fg = rcolor(theme.palette.selected_fg, theme);
     let selected_bg = rcolor(theme.palette.selected_bg, theme);
 
     let f = &state.composer;
     let visible_rows = f.popup_rows.len().clamp(1, 10);
-    let modal_w = area.width.saturating_sub(6).clamp(36, 82);
-    let modal_h = (visible_rows as u16 + 6)
+    let modal_w = area.width.saturating_sub(6).clamp(40, 84);
+    let modal_h = (visible_rows as u16 + 7)
         .min(area.height.saturating_sub(2))
-        .max(7);
+        .max(8);
     let rect = centered_rect(area, modal_w, modal_h);
 
     if styled {
@@ -138,8 +140,9 @@ fn render_command_palette(
     )))
     .render(Rect::new(inner.x, sep_y, inner.width, 1), buf);
 
-    // Command rows.
-    let list_h = usize::from(inner.height.saturating_sub(3));
+    // Command rows with right-aligned semantic category tags.
+    let list_h = usize::from(inner.height.saturating_sub(4));
+    let iw = usize::from(inner.width);
     for (idx, row) in f.popup_rows.iter().take(list_h).enumerate() {
         let ry = inner.y + 2 + idx as u16;
         let rrect = Rect::new(inner.x, ry, inner.width, 1);
@@ -147,25 +150,44 @@ fn render_command_palette(
         if styled {
             fill_rect_bg(buf, rrect, rbg);
         }
-        let text = fit_cells(&row.text, usize::from(inner.width).saturating_sub(4));
+        let cat = command_category(&row.text);
+        let cat_w = if cat.is_empty() { 0 } else { cat.width() + 3 };
+        let text = fit_cells(&row.text, iw.saturating_sub(4 + cat_w));
         let st = if row.selected {
             s(selected_fg, selected_bg, true)
         } else {
             s(secondary_fg, modal_bg, false)
         };
-        Paragraph::new(Line::from(vec![
+        let mut spans = vec![
             Span::styled(
                 if row.selected { " ▌ " } else { "   " },
                 s(accent_fg, rbg, true),
             ),
-            Span::styled(text, st),
-        ]))
-        .render(rrect, buf);
+            Span::styled(text.clone(), st),
+        ];
+        if !cat.is_empty() {
+            let used = 3 + text.width();
+            let gap = iw.saturating_sub(used + cat_w);
+            let tag_bg = if row.selected { selected_bg } else { badge_bg };
+            let tag_fg = if row.selected { accent_fg } else { sec_accent };
+            spans.push(Span::styled(" ".repeat(gap), s(muted_fg, rbg, false)));
+            spans.push(Span::styled(format!(" {cat} "), s(tag_fg, tag_bg, false)));
+            spans.push(Span::styled(" ", s(muted_fg, rbg, false)));
+        }
+        Paragraph::new(Line::from(spans)).render(rrect, buf);
     }
 
-    // Footer hint row.
+    // Bottom hairline + footer hint row.
+    let foot_sep_y = inner.bottom().saturating_sub(2);
+    if foot_sep_y > inner.y + 2 {
+        Paragraph::new(Line::from(Span::styled(
+            "─".repeat(iw),
+            s(hairline_fg, modal_bg, false),
+        )))
+        .render(Rect::new(inner.x, foot_sep_y, inner.width, 1), buf);
+    }
     let foot_y = inner.bottom().saturating_sub(1);
-    let hint = fit_cells(&f.hint, usize::from(inner.width).saturating_sub(2));
+    let hint = fit_cells(&f.hint, iw.saturating_sub(2));
     Paragraph::new(Line::from(Span::styled(
         format!(" {hint}"),
         s(muted_fg, modal_bg, false),
@@ -174,6 +196,23 @@ fn render_command_palette(
 
     let cx = (inner.x + 3 + f.cursor_col as u16).min(inner.right().saturating_sub(1));
     Some((cx, inner.y))
+}
+
+fn command_category(row_text: &str) -> &'static str {
+    let cmd = row_text
+        .trim_start_matches([' ', '›', '▸'])
+        .split_whitespace()
+        .next()
+        .unwrap_or("");
+    match cmd {
+        "/model" | "/profile" | "/connect" | "/effort" | "/routing" | "/escalate" => "Model",
+        "/plan" | "/review" | "/approval" | "/settings" => "Workflow",
+        "/theme" | "/help" | "/status" | "/cost" => "View",
+        "/compact" | "/clear" | "/rewind" | "/undo" | "/fork" | "/resume" | "/rename" | "/exit"
+        | "/quit" => "Session",
+        "/tasks" | "/memory" | "/mcp" | "/hooks" | "/skills" => "Tools",
+        _ => "",
+    }
 }
 
 fn render_approval_modal(
@@ -483,12 +522,12 @@ fn more_rows(
     }
 }
 
-fn paint_modal_shadow(buf: &mut Buffer, modal: Rect, bounds: Rect, theme: Theme) {
+pub(crate) fn paint_modal_shadow(buf: &mut Buffer, modal: Rect, bounds: Rect, theme: Theme) {
     let shadow_bg = match (theme.polarity, theme.depth) {
         (
             crate::terminal::ui::theme::Polarity::Dark,
             crate::terminal::ui::theme::ColorDepth::TrueColor,
-        ) => RColor::Rgb(5, 7, 11),
+        ) => RColor::Rgb(3, 5, 8),
         (
             crate::terminal::ui::theme::Polarity::Dark,
             crate::terminal::ui::theme::ColorDepth::Color256,
@@ -496,7 +535,7 @@ fn paint_modal_shadow(buf: &mut Buffer, modal: Rect, bounds: Rect, theme: Theme)
         (
             crate::terminal::ui::theme::Polarity::Light,
             crate::terminal::ui::theme::ColorDepth::TrueColor,
-        ) => RColor::Rgb(203, 213, 225),
+        ) => RColor::Rgb(186, 198, 214),
         (
             crate::terminal::ui::theme::Polarity::Light,
             crate::terminal::ui::theme::ColorDepth::Color256,
@@ -504,10 +543,11 @@ fn paint_modal_shadow(buf: &mut Buffer, modal: Rect, bounds: Rect, theme: Theme)
     };
     let right_x = modal.right();
     if right_x < bounds.right() {
+        let shadow_w = 2u16.min(bounds.right().saturating_sub(right_x));
         let shadow_r = Rect::new(
             right_x,
             modal.y.saturating_add(1),
-            1,
+            shadow_w,
             modal
                 .height
                 .min(bounds.bottom().saturating_sub(modal.y.saturating_add(1))),
@@ -528,7 +568,7 @@ fn paint_modal_shadow(buf: &mut Buffer, modal: Rect, bounds: Rect, theme: Theme)
     }
 }
 
-fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
+pub(crate) fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
     let w = width.min(area.width);
     let h = height.min(area.height);
     let x = area.x + (area.width.saturating_sub(w)) / 2;

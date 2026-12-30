@@ -98,9 +98,20 @@ impl ThemePreset {
             Self::Daylight => DAYLIGHT_SURFACES,
         }
     }
+
+    /// Signature swatch dot color representing this theme in theme strips.
+    pub fn swatch(self) -> Color {
+        match self {
+            Self::Obsidian => Color::new(125, 207, 255, 117),
+            Self::TokyoNight => Color::new(122, 162, 247, 111),
+            Self::Catppuccin => Color::new(203, 166, 247, 183),
+            Self::Nord => Color::new(136, 192, 208, 116),
+            Self::Daylight => Color::new(245, 158, 11, 214),
+        }
+    }
 }
 
-/// 4-tier layered surface and chrome palette for the full-screen Ratatui TUI.
+/// 5-tier layered surface and chrome palette for the full-screen Ratatui TUI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SurfaceTokens {
     pub canvas_bg: Color,
@@ -121,93 +132,93 @@ pub struct SurfaceTokens {
 }
 
 pub const OBSIDIAN_SURFACES: SurfaceTokens = SurfaceTokens {
-    canvas_bg: Color::new(11, 14, 20, 233),           // #0b0e14
-    sidebar_bg: Color::new(15, 20, 30, 234),          // #0f141e
-    card_bg: Color::new(21, 27, 40, 235),             // #151b28
-    elevated_bg: Color::new(29, 38, 56, 236),         // #1d2638
-    code_bg: Color::new(14, 18, 27, 234),             // #0e121b
-    user_bg: Color::new(19, 27, 42, 235),             // #131b2a
-    hairline: Color::new(40, 50, 72, 238),            // #283248
-    border_focus: Color::new(108, 140, 255, 75),      // #6c8cff
-    accent_secondary: Color::new(167, 139, 250, 183), // #a78bfa
-    badge_bg: Color::new(25, 34, 52, 236),            // #192234
-    keycap_bg: Color::new(31, 41, 61, 237),           // #1f293d
-    keycap_fg: Color::new(196, 212, 240, 189),        // #c4d4f0
-    text_primary: Color::new(236, 241, 252, 255),     // #ecf1fc
-    text_secondary: Color::new(182, 194, 218, 250),   // #b6c2da
-    text_muted: Color::new(118, 130, 156, 244),       // #76829c
+    canvas_bg: Color::new(9, 12, 18, 232), // #090c12 deep studio void
+    sidebar_bg: Color::new(14, 18, 27, 233), // #0e121b chrome rail
+    card_bg: Color::new(20, 26, 38, 235),  // #141a26 elevated card
+    elevated_bg: Color::new(27, 35, 52, 236), // #1b2334 modal / popover
+    code_bg: Color::new(13, 17, 25, 234),  // #0d1119 recessed code well
+    user_bg: Color::new(17, 25, 40, 235),  // #111928 cool user tint
+    hairline: Color::new(37, 46, 66, 238), // #252e42 architectural hairline
+    border_focus: Color::new(108, 140, 255, 75), // #6c8cff electric focus
+    accent_secondary: Color::new(167, 139, 250, 183), // #a78bfa studio violet
+    badge_bg: Color::new(24, 33, 50, 236), // #182132 quiet chip
+    keycap_bg: Color::new(28, 37, 56, 237), // #1c2538 tactile keycap
+    keycap_fg: Color::new(200, 214, 242, 189), // #c8d6f2 crisp key label
+    text_primary: Color::new(237, 242, 252, 255), // #edf2fc warm alabaster
+    text_secondary: Color::new(180, 193, 218, 250), // #b4c1da secondary copy
+    text_muted: Color::new(112, 125, 152, 244), // #707d98 quiet metadata
 };
 
 pub const TOKYO_NIGHT_SURFACES: SurfaceTokens = SurfaceTokens {
-    canvas_bg: Color::new(22, 24, 34, 234),           // #161822
-    sidebar_bg: Color::new(28, 31, 46, 235),          // #1c1f2e
-    card_bg: Color::new(34, 38, 56, 236),             // #222638
-    elevated_bg: Color::new(44, 50, 74, 237),         // #2c324a
-    code_bg: Color::new(25, 28, 41, 235),             // #191c29
-    user_bg: Color::new(32, 38, 58, 236),             // #20263a
-    hairline: Color::new(56, 63, 92, 239),            // #383f5c
+    canvas_bg: Color::new(20, 22, 32, 233),           // #141620
+    sidebar_bg: Color::new(26, 29, 43, 234),          // #1a1d2b
+    card_bg: Color::new(33, 37, 55, 236),             // #212537
+    elevated_bg: Color::new(43, 49, 73, 237),         // #2b3149
+    code_bg: Color::new(23, 26, 38, 234),             // #171a26
+    user_bg: Color::new(30, 36, 56, 236),             // #1e2438
+    hairline: Color::new(54, 61, 89, 239),            // #363d59
     border_focus: Color::new(122, 162, 247, 111),     // #7aa2f7
     accent_secondary: Color::new(187, 154, 247, 183), // #bb9af7
-    badge_bg: Color::new(39, 45, 68, 237),
-    keycap_bg: Color::new(48, 55, 82, 238),
-    keycap_fg: Color::new(192, 202, 245, 189),
-    text_primary: Color::new(212, 220, 248, 255),
+    badge_bg: Color::new(38, 44, 66, 237),
+    keycap_bg: Color::new(46, 53, 80, 238),
+    keycap_fg: Color::new(196, 206, 248, 189),
+    text_primary: Color::new(214, 222, 250, 255),
     text_secondary: Color::new(169, 177, 214, 250),
-    text_muted: Color::new(115, 122, 162, 244),
+    text_muted: Color::new(112, 120, 160, 244),
 };
 
 pub const CATPPUCCIN_SURFACES: SurfaceTokens = SurfaceTokens {
-    canvas_bg: Color::new(17, 17, 27, 233),   // #11111b
-    sidebar_bg: Color::new(24, 24, 37, 234),  // #181825
-    card_bg: Color::new(30, 30, 46, 235),     // #1e1e2e
-    elevated_bg: Color::new(49, 50, 68, 237), // #313244
+    canvas_bg: Color::new(17, 17, 27, 233),   // #11111b crust
+    sidebar_bg: Color::new(24, 24, 37, 234),  // #181825 mantle
+    card_bg: Color::new(30, 30, 46, 235),     // #1e1e2e base
+    elevated_bg: Color::new(44, 45, 64, 237), // #2c2d40 surface0+
     code_bg: Color::new(21, 21, 33, 234),
     user_bg: Color::new(34, 35, 54, 236),
-    hairline: Color::new(69, 71, 90, 239),            // #45475a
+    hairline: Color::new(66, 68, 88, 239),            // #424458
     border_focus: Color::new(137, 180, 250, 111),     // #89b4fa
     accent_secondary: Color::new(203, 166, 247, 183), // #cba6f7
-    badge_bg: Color::new(40, 41, 60, 236),
-    keycap_bg: Color::new(54, 56, 77, 237),
+    badge_bg: Color::new(39, 40, 58, 236),
+    keycap_bg: Color::new(50, 52, 72, 237),
     keycap_fg: Color::new(205, 214, 244, 189),
     text_primary: Color::new(205, 214, 244, 255), // #cdd6f4
     text_secondary: Color::new(186, 194, 222, 250), // #bac2de
-    text_muted: Color::new(127, 132, 156, 244),   // #7f849c
+    text_muted: Color::new(124, 129, 154, 244),   // #7c819a
 };
 
 pub const NORD_SURFACES: SurfaceTokens = SurfaceTokens {
-    canvas_bg: Color::new(36, 41, 51, 235),   // #242933
-    sidebar_bg: Color::new(43, 48, 60, 236),  // #2b303c
+    canvas_bg: Color::new(34, 39, 49, 235),   // #222731
+    sidebar_bg: Color::new(41, 46, 58, 236),  // #292e3a
     card_bg: Color::new(46, 52, 64, 236),     // #2e3440
     elevated_bg: Color::new(59, 66, 82, 238), // #3b4252
-    code_bg: Color::new(38, 43, 54, 235),
-    user_bg: Color::new(51, 58, 72, 237),
+    code_bg: Color::new(37, 42, 53, 235),
+    user_bg: Color::new(50, 57, 71, 237),
     hairline: Color::new(67, 76, 94, 239),            // #434c5e
     border_focus: Color::new(136, 192, 208, 116),     // #88c0d0
     accent_secondary: Color::new(180, 142, 173, 139), // #b48ead
-    badge_bg: Color::new(56, 63, 78, 237),
-    keycap_bg: Color::new(67, 76, 94, 239),
+    badge_bg: Color::new(55, 62, 77, 237),
+    keycap_bg: Color::new(65, 74, 92, 239),
     keycap_fg: Color::new(229, 233, 240, 254),
     text_primary: Color::new(236, 239, 244, 255), // #eceff4
     text_secondary: Color::new(216, 222, 233, 252), // #d8dee9
-    text_muted: Color::new(136, 146, 166, 245),
+    text_muted: Color::new(134, 144, 165, 245),
 };
 
 pub const DAYLIGHT_SURFACES: SurfaceTokens = SurfaceTokens {
-    canvas_bg: Color::new(248, 250, 252, 255),      // #f8fafc
-    sidebar_bg: Color::new(241, 245, 249, 254),     // #f1f5f9
-    card_bg: Color::new(255, 255, 255, 231),        // #ffffff
-    elevated_bg: Color::new(226, 232, 240, 253),    // #e2e8f0
-    code_bg: Color::new(243, 246, 250, 254),        // #f3f6fa
-    user_bg: Color::new(237, 244, 255, 254),        // #edf4ff
-    hairline: Color::new(203, 213, 225, 251),       // #cbd5e1
-    border_focus: Color::new(37, 99, 235, 26),      // #2563eb
-    accent_secondary: Color::new(109, 40, 217, 91), // #6d28d9
-    badge_bg: Color::new(234, 240, 248, 254),
-    keycap_bg: Color::new(226, 232, 240, 253),
+    canvas_bg: Color::new(245, 247, 250, 255), // #f5f7fa alabaster canvas
+    sidebar_bg: Color::new(236, 240, 246, 254), // #ecf0f6 studio chrome
+    card_bg: Color::new(255, 255, 255, 231),   // #ffffff crisp paper card
+    elevated_bg: Color::new(230, 236, 245, 253), // #e6ecf5 elevated chip/popover
+    code_bg: Color::new(240, 243, 248, 254),   // #f0f3f8 recessed code well
+    user_bg: Color::new(235, 243, 255, 254),   // #ebf3ff sky-tinted prompt
+    hairline: Color::new(209, 217, 229, 251),  // #d1d9e5 architectural hairline
+    border_focus: Color::new(37, 99, 235, 26), // #2563eb cobalt focus
+    accent_secondary: Color::new(109, 40, 217, 91), // #6d28d9 royal violet
+    badge_bg: Color::new(228, 235, 246, 254),
+    keycap_bg: Color::new(224, 231, 242, 253),
     keycap_fg: Color::new(30, 41, 59, 236),
-    text_primary: Color::new(15, 23, 42, 234),   // #0f172a
-    text_secondary: Color::new(51, 65, 85, 238), // #334155
-    text_muted: Color::new(100, 116, 139, 244),  // #64748b
+    text_primary: Color::new(15, 23, 42, 234), // #0f172a deep slate ink
+    text_secondary: Color::new(51, 65, 85, 238), // #334155 secondary ink
+    text_muted: Color::new(100, 116, 139, 244), // #64748b quiet metadata
 };
 
 /// Background polarity of the host terminal.
@@ -358,12 +369,12 @@ pub const LIGHT_PALETTE: Palette = Palette {
     selected_fg: Color::new(14, 62, 122, 18),
     selected_bg: Color::new(219, 234, 254, 253),
 
-    diff_add_fg: Color::new(22, 108, 52, 28),
-    diff_add_bg: Color::new(226, 246, 232, 194),
-    diff_add_emph_bg: Color::new(182, 232, 198, 151),
-    diff_del_fg: Color::new(178, 30, 53, 160),
-    diff_del_bg: Color::new(252, 230, 234, 224),
-    diff_del_emph_bg: Color::new(244, 189, 198, 217),
+    diff_add_fg: Color::new(21, 128, 61, 28),
+    diff_add_bg: Color::new(220, 252, 231, 194),
+    diff_add_emph_bg: Color::new(167, 243, 208, 151),
+    diff_del_fg: Color::new(185, 28, 28, 160),
+    diff_del_bg: Color::new(254, 226, 226, 224),
+    diff_del_emph_bg: Color::new(252, 165, 165, 217),
     diff_hunk: Color::new(18, 97, 181, 25),
     diff_gutter: Color::new(124, 132, 146, 245),
 

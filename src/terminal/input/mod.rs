@@ -769,15 +769,9 @@ impl Composer {
         poll: &mut dyn ComposerPoll,
     ) -> io::Result<Screen> {
         let original = self.buffer.content();
-        let edited = if crate::terminal::tui::is_active() {
+        let edited = {
             let _ext = crate::terminal::tui::suspend_for_external();
             run_external_editor(&original)
-        } else {
-            screen.clear()?;
-            drop(screen);
-            let res = run_external_editor(&original);
-            screen = Screen::enter()?;
-            res
         };
         match edited {
             Ok(Some(updated)) => {
@@ -807,7 +801,6 @@ impl Composer {
         let expanded = file_picker::expand_attached_files(&workspace, &attached_files);
         screen.clear()?;
         let preview_width = screen.content_width;
-        drop(screen);
         self.print_submitted_preview(&text, &expanded, preview_width);
         self.remember();
         self.buffer.restore(self.palette.take().unwrap_or_default());

@@ -107,7 +107,7 @@ impl<'a> Chat<'a> {
             .profile
             .reasoning_effort
             .map(|level| level.to_string());
-        let plain = plain_requested
+        let mut plain = plain_requested
             || std::env::var("TERM").is_ok_and(|term| term == "dumb")
             || !io::stdout().is_terminal()
             || !io::stdin().is_terminal();
@@ -120,7 +120,13 @@ impl<'a> Chat<'a> {
                 agent.profile.context_tokens,
                 pending(&existing),
             );
-            tui::TuiSession::enter(meta).ok()
+            match tui::TuiSession::enter(meta) {
+                Ok(session) => Some(session),
+                Err(_) => {
+                    plain = true;
+                    None
+                }
+            }
         } else {
             None
         };
@@ -277,7 +283,6 @@ impl<'a> Chat<'a> {
                         continue;
                     }
                     Input::InspectSubagent(session_id) => {
-                        let _sub = tui::suspend_for_subscreen();
                         if let Err(error) = inspect_subagent_transcript(
                             self.agent,
                             self.store,
@@ -397,11 +402,11 @@ impl<'a> Chat<'a> {
 
     /// Carry out one line from the person: a command, or a message.
     async fn carry_out(&mut self, prompt: &str) -> Result<Flow> {
+        tui::set_composer_active(false);
         let line = prompt.trim();
         match line {
             "/exit" | "/quit" => return Ok(Flow::Leave),
             "/tasks" => {
-                let _sub = tui::suspend_for_subscreen();
                 reported(handle_tasks_command(
                     self.agent,
                     self.store,
@@ -415,7 +420,6 @@ impl<'a> Chat<'a> {
             }
             "/settings" | "/pipeline" => {
                 self.pause_upkeep().await;
-                let _sub = tui::suspend_for_subscreen();
                 reported(
                     handle_settings_command(self.agent, self.store, &mut self.state, self.plain)
                         .await,
@@ -478,11 +482,6 @@ impl<'a> Chat<'a> {
             }
             _ if let Some(args) = arguments(line, "/memory") => {
                 self.pause_upkeep().await;
-                let _sub = if args.trim().is_empty() {
-                    Some(tui::suspend_for_subscreen())
-                } else {
-                    None
-                };
                 handle_memory_command(
                     args.trim(),
                     self.agent,
@@ -494,11 +493,6 @@ impl<'a> Chat<'a> {
             }
             _ if let Some(args) = arguments(line, "/model") => {
                 self.pause_upkeep().await;
-                let _sub = if args.trim().is_empty() {
-                    Some(tui::suspend_for_subscreen())
-                } else {
-                    None
-                };
                 let before = self.agent.profile.model.clone();
                 let chosen =
                     handle_model_command(args, self.plain, self.agent, self.store, &mut self.state)
@@ -544,11 +538,6 @@ impl<'a> Chat<'a> {
             }
             _ if let Some(args) = arguments(line, "/routing") => {
                 self.pause_upkeep().await;
-                let _sub = if args.trim().is_empty() {
-                    Some(tui::suspend_for_subscreen())
-                } else {
-                    None
-                };
                 reported(
                     handle_routing_command(
                         args,
