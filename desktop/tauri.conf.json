@@ -19,7 +19,7 @@
   },
   "plugins": {
     "updater": {
-      "endpoints": ["https://github.com/J-Reed700/builder/releases/latest/download/latest.json"],
+      "endpoints": ["https://github.com/J-Reed700/solder/releases/latest/download/latest.json"],
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDQ3NUM5MjdBRUMxOEJFMEEKUldRS3ZoanNlcEpjUnpUQmlKQzJvbG5MSDVvVmUwWjNaZEkvL1hrUUwrdHVhNVRQeWJicHBFd3EK"
     }
   }

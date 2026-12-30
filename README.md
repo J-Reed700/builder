@@ -47,9 +47,9 @@ its component and source file when the page's development build names them.
 
 | System | Download |
 | --- | --- |
-| macOS, Apple silicon | [Builder-macOS.dmg](https://github.com/J-Reed700/builder/releases/latest/download/Builder-macOS.dmg) |
-| Windows | [Builder-Windows.exe](https://github.com/J-Reed700/builder/releases/latest/download/Builder-Windows.exe) |
-| Linux | [Builder-Linux.AppImage](https://github.com/J-Reed700/builder/releases/latest/download/Builder-Linux.AppImage) or [Builder-Linux.deb](https://github.com/J-Reed700/builder/releases/latest/download/Builder-Linux.deb) |
+| macOS, Apple silicon | [Builder-macOS.dmg](https://github.com/J-Reed700/solder/releases/latest/download/Builder-macOS.dmg) |
+| Windows | [Builder-Windows.exe](https://github.com/J-Reed700/solder/releases/latest/download/Builder-Windows.exe) |
+| Linux | [Builder-Linux.AppImage](https://github.com/J-Reed700/solder/releases/latest/download/Builder-Linux.AppImage) or [Builder-Linux.deb](https://github.com/J-Reed700/solder/releases/latest/download/Builder-Linux.deb) |
 
 It downloads new versions by itself and installs them when you restart it. On
 Windows, choose **More info**, then **Run anyway** the first time.
