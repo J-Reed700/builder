@@ -351,6 +351,7 @@ pub enum ModalState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClickTarget {
     ToggleSidebar,
+    TogglePalette,
     ToggleTools,
     ToggleAgents,
     JumpLatest,

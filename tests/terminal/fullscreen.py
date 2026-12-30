@@ -342,12 +342,13 @@ def panels(start):
         app.hides("SESSION")
         toggle()
         app.shows("SESSION")
-    app.press(CTRL_K)
-    app.shows("Command Palette")
-    app.press("theme")
-    app.shows("/theme")
-    app.press(ESC)
-    app.hides("Command Palette")
+    for open_palette in (lambda: app.press(CTRL_K), lambda: app.click("^K")):
+        open_palette()
+        app.shows("Command Palette")
+        app.press("theme")
+        app.shows("/theme")
+        app.press(ESC)
+        app.hides("Command Palette")
     app.press(CTRL_U)
     app.shows("Ask Buildog")
 
@@ -363,12 +364,15 @@ def panels(start):
         app.press(CTRL_U)
     for name in ("daylight", "nord", "obsidian"):
         app.press(f"/theme {name}\r")
+        app.shows(f"({name})")
         app.shows("Ask Buildog")
         app.shows("SESSION")
     # A screen of its own, and back.
     app.press("/settings\r")
+    app.shows("Pipeline settings")
     app.hides("SESSION")
     app.press(ESC)
+    app.hides("Pipeline settings")
     app.shows("SESSION")
     app.shows("Ask Buildog")
     app.wheel(WHEEL_UP, 5)
@@ -388,6 +392,11 @@ def tools(start):
         app.press(key)
         app.watch(0.2)
         assert app.box() == "draft", app.screen.text()
+    app.click("^O")
+    app.shows("[^O collapse]")
+    app.click("^O")
+    app.shows("[^O expand]")
+    assert app.box() == "draft", app.screen.text()
 
 
 def approving(start, work):

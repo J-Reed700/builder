@@ -460,7 +460,18 @@ fn poll_tui_turn_events() -> TuiTurnPoll {
         };
         match &ev {
             Event::Mouse(mouse) => {
-                tui::handle_mouse(*mouse);
+                if let Some(target) = tui::handle_mouse(*mouse) {
+                    match target {
+                        tui::state::ClickTarget::ToggleTools => {
+                            ui::timeline::toggle_session_collapsed();
+                            tui::tick_turn();
+                        }
+                        tui::state::ClickTarget::ToggleAgents => {
+                            out.toggle_panel = true;
+                        }
+                        _ => {}
+                    }
+                }
                 repaint = true;
             }
             Event::Resize(_, _) => {

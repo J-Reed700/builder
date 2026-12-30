@@ -1111,6 +1111,13 @@ pub fn toggle_session_collapsed() -> bool {
     }
 }
 
+/// Whether the session monitor currently tracks any active or recent subagents.
+pub fn has_session_entries() -> bool {
+    session_monitor_slot()
+        .lock()
+        .is_ok_and(|mon| !mon.is_empty())
+}
+
 /// Leave out the calls of a turn that has ended.
 pub fn end_calls() {
     if let Ok(mut mon) = session_monitor_slot().lock() {

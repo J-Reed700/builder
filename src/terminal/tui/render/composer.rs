@@ -186,19 +186,29 @@ pub fn render_dock(
     }
 
     // 2. Collapsible Tool Timeline / Panel Card (`^O`) cleanly docked on `sidebar_bg`.
-    for raw in f.panel_lines.iter().take(panel_rows) {
-        if y >= area.bottom() {
-            break;
+    if panel_rows > 0 && y < area.bottom() {
+        let panel_start_y = y;
+        for raw in f.panel_lines.iter().take(panel_rows) {
+            if y >= area.bottom() {
+                break;
+            }
+            let rect = Rect::new(area.x, y, area.width, 1);
+            if styled {
+                fill_rect_bg(buf, rect, sidebar_bg);
+            }
+            let base = s(secondary_fg, sidebar_bg, false);
+            let mut parsed = ansi_to_ratatui_line(raw, base, styled);
+            parsed.spans.insert(0, Span::styled("  ", base));
+            Paragraph::new(parsed).render(rect, buf);
+            y += 1;
         }
-        let rect = Rect::new(area.x, y, area.width, 1);
-        if styled {
-            fill_rect_bg(buf, rect, sidebar_bg);
-        }
-        let base = s(secondary_fg, sidebar_bg, false);
-        let mut parsed = ansi_to_ratatui_line(raw, base, styled);
-        parsed.spans.insert(0, Span::styled("  ", base));
-        Paragraph::new(parsed).render(rect, buf);
-        y += 1;
+        hit_regions.push(HitRegion {
+            x: area.x,
+            y: panel_start_y,
+            width: area.width,
+            height: 1,
+            target: ClickTarget::ToggleTools,
+        });
     }
 
     // 3. Queued steering prompts strip (`↳ Queued: ...`).
@@ -401,14 +411,14 @@ pub fn render_dock(
             &[
                 ("^T", "Agents", Some(ClickTarget::ToggleAgents)),
                 ("^O", "Tools", Some(ClickTarget::ToggleTools)),
-                ("^K", "Palette", None),
+                ("^K", "Palette", Some(ClickTarget::TogglePalette)),
                 ("^B", "Sidebar", Some(ClickTarget::ToggleSidebar)),
                 ("Shift+⏎", "Newline", None),
             ]
         } else {
             &[
                 ("^T", "Agents", Some(ClickTarget::ToggleAgents)),
-                ("^K", "Palette", None),
+                ("^K", "Palette", Some(ClickTarget::TogglePalette)),
                 ("Shift+⏎", "Newline", None),
             ]
         };

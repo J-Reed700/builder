@@ -15,7 +15,6 @@ pub mod state;
 use crate::terminal::ui::{
     subagent_dock,
     theme::{self, ThemePreset},
-    timeline,
     viewport::ViewportFrame,
 };
 use builder_app::agent::AgentEvent;
@@ -452,7 +451,8 @@ pub fn scroll_to_bottom() {
 /// Handle a mouse wheel or click event on the full-screen workspace. The
 /// caller repaints: a trackpad sends far more events than there are frames,
 /// and painting each one leaves the view trailing behind the fingers.
-pub fn handle_mouse(ev: MouseEvent) {
+pub fn handle_mouse(ev: MouseEvent) -> Option<ClickTarget> {
+    let mut clicked = None;
     with_active(|active| match ev.kind {
         MouseEventKind::ScrollUp => {
             active.state.scroll_up(3);
@@ -468,14 +468,15 @@ pub fn handle_mouse(ev: MouseEvent) {
                 .find(|r| r.contains(ev.column, ev.row))
                 .map(|r| r.target);
             if let Some(target) = target {
+                clicked = Some(target);
                 match target {
-                    ClickTarget::ToggleSidebar => active.state.toggle_sidebar(),
-                    ClickTarget::ToggleTools => {
-                        timeline::toggle_session_collapsed();
+                    ClickTarget::ToggleSidebar => {
+                        active.state.toggle_sidebar();
+                        active.screen.invalidate();
                     }
-                    ClickTarget::ToggleAgents => {
-                        subagent_dock::toggle_session_collapsed();
-                    }
+                    ClickTarget::TogglePalette
+                    | ClickTarget::ToggleTools
+                    | ClickTarget::ToggleAgents => {}
                     ClickTarget::JumpLatest => active.state.scroll_to_bottom(),
                     ClickTarget::CycleTheme => {
                         let cur = theme::current_preset();
@@ -488,6 +489,7 @@ pub fn handle_mouse(ev: MouseEvent) {
         }
         _ => {}
     });
+    clicked
 }
 
 /// Switch active terminal theme preset and immediately redraw the workspace.
