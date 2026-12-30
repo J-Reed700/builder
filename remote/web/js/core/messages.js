@@ -117,7 +117,7 @@ function renderArticle(entry, pairedResults, expanded, options, rewindTurns) {
   if (!entry.active) article.setAttribute('aria-disabled', 'true');
 
   const label = el('div', 'message-label');
-  label.append(document.createTextNode((m.role === 'assistant' ? 'BUILDER' : note ? 'NOTE' : m.role.toUpperCase()) + (entry.active ? '' : ' · REWOUND')));
+  label.append(document.createTextNode((m.role === 'assistant' ? 'BUILDOG' : note ? 'NOTE' : m.role.toUpperCase()) + (entry.active ? '' : ' · REWOUND')));
 
   if ((m.role === 'assistant' || m.role === 'user') && m.content?.trim() && options.actions !== false) {
     const actions = el('div', 'message-actions');

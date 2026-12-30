@@ -77,7 +77,7 @@ impl Drop for SessionContextGuard {
     }
 }
 
-/// Bind the workspace root and Builder data directory for interactive composers
+/// Bind the workspace root and Buildog data directory for interactive composers
 /// constructed within the returned guard's lifetime.
 pub fn enter_session_context(workspace: PathBuf, data_dir: PathBuf) -> SessionContextGuard {
     let previous = session_context_slot().lock().ok().and_then(|mut slot| {
@@ -331,7 +331,7 @@ impl Default for Composer {
 
 impl Composer {
     /// Construct a composer wired to an optional workspace root (for `@file`
-    /// completion and relative image path detection) and Builder data dir (for
+    /// completion and relative image path detection) and Buildog data dir (for
     /// persistent prompt history).
     pub fn with_context(workspace: Option<PathBuf>, data_dir: Option<PathBuf>) -> Self {
         let file_index = workspace.map(FileIndex::new).unwrap_or_default();

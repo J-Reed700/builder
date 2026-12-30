@@ -2,7 +2,7 @@
 //!
 //! Coordinates [`TuiState`], [`TuiScreen`], and the modular render pipeline
 //! (`render::*`) behind a clean session-scoped handle. When no interactive
-//! full-screen session is active (`--plain`, piped I/O, headless `builder run`,
+//! full-screen session is active (`--plain`, piped I/O, headless `buildog run`,
 //! or unit tests), every hook degrades cleanly to a no-op or standard stdio.
 
 pub mod events;
@@ -218,7 +218,7 @@ pub fn push_user_message(text: impl Into<String>) {
     });
 }
 
-/// Append a restored assistant answer from disk (used on `builder resume`).
+/// Append a restored assistant answer from disk (used on `buildog resume`).
 pub fn push_restored_assistant(markdown: impl Into<String>) {
     let markdown = markdown.into();
     with_active(|active| {
@@ -556,12 +556,12 @@ mod tests {
         let mut buf = Buffer::empty(Rect::new(0, 0, 140, 40));
         let out = render_workspace(&state, &mut buf, true);
         let text = buffer_plain_text(&buf);
-        assert!(text.contains("BUILDER"));
+        assert!(text.contains("BUILDOG"));
         assert!(text.contains("Workspace"));
         assert!(text.contains("SESSION"));
         assert!(text.contains("CONTEXT"));
         assert!(text.contains("ROUTING"));
-        assert!(text.contains("Ask Builder"));
+        assert!(text.contains("Ask Buildog"));
         assert!(!out.hit_regions.is_empty());
     }
 

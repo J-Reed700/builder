@@ -11,7 +11,7 @@ use std::sync::{
     atomic::{AtomicU8, Ordering},
 };
 
-/// Named curated theme presets supported by Builder's terminal UI.
+/// Named curated theme presets supported by Buildog's terminal UI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ThemePreset {

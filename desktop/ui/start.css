@@ -16,7 +16,7 @@ body {
   background: var(--bg); color: var(--ink); cursor: default; user-select: none; -webkit-user-select: none;
 }
 header { text-align: center; }
-svg { width: 44px; height: 44px; fill: none; stroke: var(--accent); stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+svg { width: 56px; height: 56px; }
 h1 { margin: 8px 0 4px; font-size: 24px; letter-spacing: -0.02em; }
 h2 { margin: 0 0 8px; font-size: 12px; font-weight: 600; color: var(--muted); }
 p { margin: 0; color: var(--muted); }

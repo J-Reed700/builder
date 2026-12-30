@@ -7,7 +7,7 @@
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-1.95%2B-ea8d55.svg" alt="Rust 1.95+"></a>
 </p>
 
-![Buildog in a browser](docs/design/screenshots/browser.png)
+![Buildog in a terminal](docs/design/screenshots/terminal.png)
 
 Buildog reads and edits code, runs commands, and reviews changes. It works with
 llama.cpp, Ollama, LM Studio, vLLM and other OpenAI-compatible servers, and with
@@ -18,17 +18,20 @@ your machine, so you can stop, resume and undo.
 
 ### Terminal
 
-Runs in your normal scrollback. Below the chat you see the running subagents and
-the tools the last turn used. Type while a turn runs to queue the next message,
-use `@` to attach a file, and choose which parts of an edit to accept.
+Fills the terminal window, with the chat on the left and the session, context use,
+tasks and changed files in a sidebar. Scroll with the mouse wheel or PgUp and PgDn.
+Type while a turn runs to queue the next message, use `@` to attach a file, and
+choose which parts of an edit to accept.
 
-![Buildog in a terminal](docs/design/screenshots/terminal.png)
+`buildog --plain` prints to your normal scrollback instead.
 
 ### Browser
 
 `buildog remote` serves the same chats to a browser. It shows each subagent and
 what it has changed in its worktree, side-by-side diffs you can comment on, and a
 slider to look back at earlier turns and fork from one.
+
+![Buildog in a browser](docs/design/screenshots/browser.png)
 
 ### Desktop app
 

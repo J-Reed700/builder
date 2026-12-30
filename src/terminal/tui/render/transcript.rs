@@ -254,10 +254,10 @@ fn render_assistant_header(
 
     let rule_w = width.min(108);
 
-    // Assistant header row: ◆ Builder  [model]  [▸ Thought 1.2s]  ────────
+    // Assistant header row: ◆ Buildog  [model]  [▸ Thought 1.2s]  ────────
     let mut hdr_spans: Vec<Span<'static>> = vec![
         Span::styled("◆ ", style_fg_bg(accent_fg, canvas_bg, true, styled)),
-        Span::styled("Builder", style_fg_bg(accent_fg, canvas_bg, true, styled)),
+        Span::styled("Buildog", style_fg_bg(accent_fg, canvas_bg, true, styled)),
     ];
     if !block.model.is_empty() {
         let m = fit_cells(&block.model, 32);

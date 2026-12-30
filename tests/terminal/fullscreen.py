@@ -2,7 +2,7 @@
 """Uses the full-screen interface as a person does, and checks what is on the
 screen and how soon it is there.
 
-Run after cargo build: python3 tests/terminal/fullscreen.py [path/to/builder] [scenario...]
+Run after cargo build: python3 tests/terminal/fullscreen.py [path/to/buildog] [scenario...]
 Every scenario is a process of its own, and they run side by side.
 """
 import http.server
@@ -190,13 +190,13 @@ class App:
     # Things several scenarios start with
 
     def ready(self):
-        self.shows("Ask Builder", 20)
+        self.shows("Ask Buildog", 20)
         return self
 
     def fill(self, first, last):
         self.ask(f"rows {first} {last}")
         self.shows(f"row {last:04}", 20)
-        self.shows("Ask Builder", 8)
+        self.shows("Ask Buildog", 8)
 
 
 def moved(app, before, lines, what):
@@ -286,7 +286,7 @@ def pausing(start):
         app.shows("PAUSED", 4)
         app.until("the draft after a pause", lambda: app.box() == "a thought")
         app.press(CTRL_U)
-        app.shows("Ask Builder")
+        app.shows("Ask Buildog")
         app.press("/cancel\r")
         app.shows("Pending turn cancelled")
 
@@ -329,12 +329,12 @@ def panels(start):
     app.press(ESC)
     app.hides("Command Palette")
     app.press(CTRL_U)
-    app.shows("Ask Builder")
+    app.shows("Ask Buildog")
 
     app.press("/mod")
     app.shows("/model")
     app.press(CTRL_U)
-    app.shows("Ask Builder")
+    app.shows("Ask Buildog")
     for command, shown in (("/help", "/compact"), ("/status", "Compaction")):
         app.press(command + "\r")
         app.shows(shown)
@@ -343,14 +343,14 @@ def panels(start):
         app.press(CTRL_U)
     for name in ("daylight", "nord", "obsidian"):
         app.press(f"/theme {name}\r")
-        app.shows("Ask Builder")
+        app.shows("Ask Buildog")
         app.shows("SESSION")
     # A screen of its own, and back.
     app.press("/settings\r")
     app.hides("SESSION")
     app.press(ESC)
     app.shows("SESSION")
-    app.shows("Ask Builder")
+    app.shows("Ask Buildog")
     app.wheel(WHEEL_UP, 5)
     app.shows(JUMP)
 
@@ -360,7 +360,7 @@ def tools(start):
     app = start().ready()
     app.ask("edit 20")
     app.shows("Edit answered.", 8)
-    app.shows("Ask Builder")
+    app.shows("Ask Buildog")
     app.shows("+1")
     app.press("draft")
     app.until("typing", lambda: app.box() == "draft")
@@ -380,7 +380,7 @@ def approving(start, work):
     assert target.read_text() == SOURCE, "edited before it was allowed"
     app.press("n\r")
     app.shows("Edit answered.", 8)
-    app.shows("Ask Builder")
+    app.shows("Ask Buildog")
     assert target.read_text() == SOURCE, "edited after a no"
 
     app.ask("edit 30")
@@ -390,7 +390,7 @@ def approving(start, work):
     app.press("y\r")
     app.until("the edit", lambda: "30" in target.read_text(), 8)
     app.hides("Type a letter, then Enter")
-    app.shows("Ask Builder", 8)
+    app.shows("Ask Buildog", 8)
     app.press("after")
     app.until("typing after an approval", lambda: app.box() == "after")
 
@@ -466,7 +466,9 @@ def resuming(start):
     app.leave()
     for mode in (1000, 1006, 1049, 2004):
         app.until(f"mode {mode} is off after leaving", lambda: mode not in app.screen.modes)
-    session = re.search(rb"resume (\w+)", bytes(app.terminal.output)).group(1).decode()
+    printed = lambda: re.search(rb"resume (\w+)\s", bytes(app.terminal.output))
+    app.until("how to resume is printed", printed)
+    session = printed().group(1).decode()
     app = start(args=("resume", session, "--auto")).ready()
     app.shows("row 0200")
     bottom = app.top()
@@ -537,7 +539,7 @@ max_output_tokens = 4096
 
 
 def main():
-    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/builder").resolve())
+    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/buildog").resolve())
     names = sys.argv[2:] or list(SCENARIOS)
     if len(names) == 1:
         run(binary, names[0])

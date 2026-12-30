@@ -1,8 +1,8 @@
 # Interface captures
 
 These screenshots show Buildog's terminal and browser interfaces at several
-window sizes. They are reference captures rather than generated product assets;
-the terminal keeps the user's font, background, scrollback, and color settings.
+window sizes. They are reference captures from before the full-screen terminal
+and the new name. The README has current pictures.
 
 ## Terminal
 

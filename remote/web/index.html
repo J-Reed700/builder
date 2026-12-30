@@ -8,12 +8,20 @@
 <script type="module" src="/js/app.js"></script>
 </head>
 <body>
+<svg class="marks" width="0" height="0" aria-hidden="true"><symbol id="buildog-mark" viewBox="0 0 96 96">
+<rect width="96" height="96" rx="24" fill="#151515"/>
+<path d="M27 27 15 22q-3 12 5 21ZM69 27l12-5q3 12-5 21Z" fill="#9a87f4" stroke="#9a87f4" stroke-width="4" stroke-linejoin="round"/>
+<path d="M30 22h36q12 0 12 14v5q0 11-10 14H28Q18 52 18 41v-5q0-14 12-14Z" fill="#9a87f4"/>
+<circle cx="33" cy="41" r="4.5" fill="#151515"/>
+<circle cx="63" cy="41" r="4.5" fill="#151515"/>
+<path d="M48 46c-20 0-32 7-32 18 0 8 6 13 15 13h34c9 0 15-5 15-13 0-11-12-18-32-18Z" fill="#f4f2ff"/>
+<path d="M41 50h14q3 0 1 3l-5 5q-3 2-6 0l-5-5q-2-3 1-3Z" fill="#151515"/>
+<path d="M48 58v6M28 69q10-5 20-5t20 5" fill="none" stroke="#151515" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="m34 65 3.500-7 3.500 6ZM62 65l-3.500-7-3.500 6Z" fill="#fff" stroke="#151515" stroke-width="2" stroke-linejoin="round"/>
+</symbol></svg>
 <section id="gateway-setup" class="login" hidden>
 <div class="brand">
-<svg class="icon brand-icon" viewBox="0 0 24 24" aria-hidden="true">
-<path d="m12 3 9 5-9 5-9-5 9-5Z"/>
-<path d="m3 12 9 5 9-5M3 16l9 5 9-5"/>
-</svg>buildog <span class="brand-tag">MISSION CONTROL</span>
+<svg class="brand-icon" aria-hidden="true"><use href="#buildog-mark"/></svg>buildog <span class="brand-tag">MISSION CONTROL</span>
 </div>
 <div class="login-intro">
 <h1>Connect your computer</h1>
@@ -33,10 +41,7 @@
 
 <section id="login" class="login" hidden>
 <div class="brand">
-<svg class="icon brand-icon" viewBox="0 0 24 24" aria-hidden="true">
-<path d="m12 3 9 5-9 5-9-5 9-5Z"/>
-<path d="m3 12 9 5 9-5M3 16l9 5 9-5"/>
-</svg>buildog <span class="brand-tag">MISSION CONTROL</span>
+<svg class="brand-icon" aria-hidden="true"><use href="#buildog-mark"/></svg>buildog <span class="brand-tag">MISSION CONTROL</span>
 </div>
 <div class="login-intro">
 <h1>Connect to your workspace</h1>
@@ -64,10 +69,7 @@
 <aside id="side" data-open="false">
 <div class="side-top" id="side-top">
 <div class="brand">
-<svg class="icon brand-icon" viewBox="0 0 24 24" aria-hidden="true">
-<path d="m12 3 9 5-9 5-9-5 9-5Z"/>
-<path d="m3 12 9 5 9-5M3 16l9 5 9-5"/>
-</svg>buildog <span class="brand-tag">MISSION CONTROL</span>
+<svg class="brand-icon" aria-hidden="true"><use href="#buildog-mark"/></svg>buildog <span class="brand-tag">MISSION CONTROL</span>
 </div>
 <button id="menu" class="quiet" type="button" aria-controls="drawer" aria-expanded="false">
 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
@@ -205,7 +207,7 @@
 <ol id="todo-list"></ol>
 </section>
 <section id="live" hidden>
-<div class="message-label">BUILDER <span>LIVE PREVIEW · NOT YET SAVED</span></div>
+<div class="message-label">BUILDOG <span>LIVE PREVIEW · NOT YET SAVED</span></div>
 <details id="thinking-live" class="thinking" hidden>
 <summary><svg class="icon fold-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg><span>Thinking</span></summary>
 <pre id="thinking"></pre>

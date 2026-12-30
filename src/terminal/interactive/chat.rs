@@ -751,7 +751,7 @@ impl<'a> Chat<'a> {
         }
     }
 
-    /// `/trust`: the same review and question as `builder trust`.
+    /// `/trust`: the same review and question as `buildog trust`.
     fn trust(&mut self) {
         use crate::commands::trust;
         let said = trust::grant(

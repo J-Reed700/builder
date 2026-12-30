@@ -83,7 +83,7 @@ pub fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Desktop {
-    /// Find Builder's folders and tidy them, as the command line does.
+    /// Find Buildog's folders and tidy them, as the command line does.
     pub fn load() -> Result<Self> {
         let chosen = std::env::var_os("BUILDER_HOME").map(PathBuf::from);
         let home = builder_config::home(chosen.clone())?;

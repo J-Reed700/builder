@@ -1,4 +1,4 @@
-//! Builder in a native window. Each project has a window, and the window shows
+//! Buildog in a native window. Each project has a window, and the window shows
 //! the browser client served by a `RemoteControl` host inside this process, so
 //! chats behave as they do in a browser. This package adds what a browser tab
 //! lacks: opening projects, menus, the Dock, and a live preview of the user's app.
