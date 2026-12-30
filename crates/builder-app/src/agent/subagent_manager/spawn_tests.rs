@@ -158,7 +158,7 @@ fn finish_releases_session_lock_and_endpoint_before_completion_is_visible() {
         model: profile.model.clone(),
         isolation: SubagentIsolation::ReadOnly,
         context_window: profile.context_tokens,
-        started_at: Instant::now(),
+        active_started_at: Some(Instant::now()),
         fg_tx: None,
         detach_rx,
         session_lock: Some(Box::new(held)),

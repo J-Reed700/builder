@@ -7,7 +7,7 @@
 //! plain text when `styled == false` or `NO_COLOR` is active.
 
 use super::{
-    reveal,
+    ansi, reveal,
     theme::{Color, Theme},
 };
 use builder_tools::{Action, FileEdit};
@@ -26,6 +26,7 @@ pub struct DiffOptions {
     pub width: usize,
     pub theme: Theme,
     pub styled: bool,
+    pub hyperlinks: bool,
 }
 
 impl DiffOptions {
@@ -35,8 +36,24 @@ impl DiffOptions {
             width: width.max(24),
             theme: active_theme,
             styled,
+            hyperlinks: false,
         }
     }
+
+    pub fn with_hyperlinks(mut self, hyperlinks: bool) -> Self {
+        self.hyperlinks = hyperlinks;
+        self
+    }
+}
+
+/// One reviewable diff hunk extracted from a file-mutating [`Action`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffHunk {
+    pub header: String,
+    pub old_start: usize,
+    pub new_start: usize,
+    pub lines: Vec<String>,
+    pub accepted: bool,
 }
 
 /// Rendered diff preview along with its `+N / -M` line delta counts.
@@ -252,6 +269,41 @@ fn render_file_edits(edits: &[FileEdit], opts: &DiffOptions) -> DiffRender {
 /// A line about the change rather than of it, wrapped to the diff's width.
 fn header_rows(line: &str, opts: &DiffOptions) -> Vec<String> {
     let text = shown(line);
+    if opts.styled
+        && opts.hyperlinks
+        && let Some(path_part) = text
+            .strip_prefix("+++ b/")
+            .or_else(|| text.strip_prefix("--- a/"))
+            .or_else(|| text.strip_prefix("+++ "))
+            .or_else(|| text.strip_prefix("--- "))
+            .filter(|p| !p.is_empty() && *p != "/dev/null")
+        && let Some(url) = ansi::file_url(None, path_part, None)
+    {
+        let prefix_len = text.len() - path_part.len();
+        return wrap_ranges(&text, opts.width)
+            .into_iter()
+            .map(|row| {
+                let segment = if row.end <= prefix_len {
+                    text[row].to_owned()
+                } else if row.start >= prefix_len {
+                    ansi::hyperlink(&url, &text[row], opts.styled, opts.hyperlinks)
+                } else {
+                    format!(
+                        "{}{}",
+                        &text[row.start..prefix_len],
+                        ansi::hyperlink(
+                            &url,
+                            &text[prefix_len..row.end],
+                            opts.styled,
+                            opts.hyperlinks
+                        )
+                    )
+                };
+                opts.theme
+                    .paint_fg(opts.theme.palette.diff_hunk, &segment, opts.styled)
+            })
+            .collect();
+    }
     wrap_ranges(&text, opts.width)
         .into_iter()
         .map(|row| {
@@ -700,6 +752,294 @@ fn paint_diff_body(
     format!("\x1b[{fg_sgr};{bg_sgr}m{sign}{text}\x1b[0m")
 }
 
+/// Split a file-mutating [`Action`] into reviewable [`DiffHunk`] items.
+pub fn split_action_hunks(action: &Action) -> Vec<DiffHunk> {
+    match action {
+        Action::EditFile {
+            old,
+            new,
+            replace_all,
+            start_anchor,
+            ..
+        } => {
+            if *replace_all == Some(true) {
+                return single_edit_hunk(
+                    old,
+                    new,
+                    anchor_line(start_anchor.as_deref()).unwrap_or(1),
+                );
+            }
+            split_pair_hunks(old, new, anchor_line(start_anchor.as_deref()).unwrap_or(1))
+        }
+        Action::MultiEdit { edits, .. }
+        | Action::ApplyPatch {
+            edits: Some(edits), ..
+        } => {
+            let mut all = Vec::new();
+            for edit in edits {
+                let start = edit.line_range().map_or(1, |(s, _)| s);
+                let old = edit.old.as_deref().unwrap_or("");
+                let hunks = if edit.replace_all || edit.old.is_none() {
+                    single_edit_hunk(old, &edit.new, start)
+                } else {
+                    split_pair_hunks(old, &edit.new, start)
+                };
+                // An edit with nothing to show, such as the removal of lines
+                // given by number, could not be chosen: all of them go in or none.
+                if hunks.is_empty() {
+                    return Vec::new();
+                }
+                all.extend(hunks);
+            }
+            all
+        }
+        Action::ApplyPatch {
+            patch: Some(patch), ..
+        } => split_unified_patch_hunks(patch),
+        _ => Vec::new(),
+    }
+}
+
+/// Reconstruct a partial [`Action`] applying only the hunks whose slot in
+/// `accepted` is `true`. Returns `None` when no hunks are accepted.
+pub fn apply_accepted_hunks(action: &Action, accepted: &[bool]) -> Option<Action> {
+    if !accepted.iter().any(|&ok| ok) {
+        return None;
+    }
+    match action {
+        Action::EditFile {
+            path,
+            old,
+            new,
+            replace_all,
+            start_anchor,
+            end_anchor,
+        } => {
+            if *replace_all == Some(true) {
+                return accepted
+                    .first()
+                    .copied()
+                    .unwrap_or(false)
+                    .then(|| action.clone());
+            }
+            let start = anchor_line(start_anchor.as_deref()).unwrap_or(1);
+            let partial_new = reconstruct_pair_with_hunks(old, new, start, accepted)?;
+            Some(Action::EditFile {
+                path: path.clone(),
+                old: old.clone(),
+                new: partial_new,
+                replace_all: *replace_all,
+                start_anchor: start_anchor.clone(),
+                end_anchor: end_anchor.clone(),
+            })
+        }
+        Action::MultiEdit { path, edits } => {
+            let partial_edits = filter_file_edits_by_hunks(edits, accepted);
+            (!partial_edits.is_empty()).then(|| Action::MultiEdit {
+                path: path.clone(),
+                edits: partial_edits,
+            })
+        }
+        Action::ApplyPatch {
+            path,
+            edits: Some(edits),
+            patch,
+        } => {
+            let partial_edits = filter_file_edits_by_hunks(edits, accepted);
+            (!partial_edits.is_empty()).then(|| Action::ApplyPatch {
+                path: path.clone(),
+                edits: Some(partial_edits),
+                patch: patch.clone(),
+            })
+        }
+        Action::ApplyPatch {
+            path,
+            patch: Some(patch),
+            edits: None,
+        } => {
+            let filtered = filter_unified_patch_hunks(patch, accepted)?;
+            Some(Action::ApplyPatch {
+                path: path.clone(),
+                patch: Some(filtered),
+                edits: None,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn anchor_line(anchor: Option<&str>) -> Option<usize> {
+    let raw = anchor?;
+    let digits: String = raw.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse::<usize>().ok().filter(|&n| n > 0)
+}
+
+fn split_pair_hunks(old: &str, new: &str, start_line: usize) -> Vec<DiffHunk> {
+    let old_lines = split_lines(old);
+    let new_lines = split_lines(new);
+    let ops = compute_ops(&old_lines, &new_lines, start_line.max(1));
+    let ranges = build_hunks(&ops, 3);
+    ranges
+        .into_iter()
+        .map(|range| ops_to_hunk(&ops[range]))
+        .collect()
+}
+
+fn single_edit_hunk(old: &str, new: &str, start_line: usize) -> Vec<DiffHunk> {
+    let old_lines = split_lines(old);
+    let new_lines = split_lines(new);
+    let ops = compute_ops(&old_lines, &new_lines, start_line.max(1));
+    if ops.is_empty() {
+        return Vec::new();
+    }
+    vec![ops_to_hunk(&ops)]
+}
+
+fn ops_to_hunk(slice: &[DiffOp<'_>]) -> DiffHunk {
+    let old_start = slice.iter().find_map(|o| o.old_line).unwrap_or(1);
+    let new_start = slice.iter().find_map(|o| o.new_line).unwrap_or(1);
+    let lines = slice
+        .iter()
+        .map(|op| match op.kind {
+            OpKind::Context => format!(" {}", op.text),
+            OpKind::Delete => format!("-{}", op.text),
+            OpKind::Insert => format!("+{}", op.text),
+        })
+        .collect();
+    DiffHunk {
+        header: format_hunk_header(slice),
+        old_start,
+        new_start,
+        lines,
+        accepted: true,
+    }
+}
+
+fn reconstruct_pair_with_hunks(
+    old: &str,
+    new: &str,
+    start_line: usize,
+    accepted: &[bool],
+) -> Option<String> {
+    let old_lines = split_lines(old);
+    let new_lines = split_lines(new);
+    let ops = compute_ops(&old_lines, &new_lines, start_line.max(1));
+    let ranges = build_hunks(&ops, 3);
+    if ranges.is_empty() {
+        return None;
+    }
+    let mut out: Vec<&str> = Vec::new();
+    let mut hunk_idx = 0usize;
+    for (op_idx, op) in ops.iter().enumerate() {
+        while hunk_idx < ranges.len() && op_idx >= ranges[hunk_idx].end {
+            hunk_idx += 1;
+        }
+        let in_accepted_hunk = hunk_idx < ranges.len()
+            && ranges[hunk_idx].contains(&op_idx)
+            && accepted.get(hunk_idx).copied().unwrap_or(false);
+        if in_accepted_hunk {
+            if op.kind != OpKind::Delete {
+                out.push(op.text);
+            }
+        } else if op.kind != OpKind::Insert {
+            out.push(op.text);
+        }
+    }
+    let result = out.join("\n");
+    (result != old).then_some(result)
+}
+
+fn filter_file_edits_by_hunks(edits: &[FileEdit], accepted: &[bool]) -> Vec<FileEdit> {
+    let mut offset = 0usize;
+    let mut kept = Vec::new();
+    for edit in edits {
+        let start = edit.line_range().map_or(1, |(s, _)| s);
+        let old = edit.old.as_deref().unwrap_or("");
+        if edit.replace_all || edit.old.is_none() {
+            let count = usize::from(
+                !compute_ops(&split_lines(old), &split_lines(&edit.new), start).is_empty(),
+            );
+            if count > 0 && accepted.get(offset).copied().unwrap_or(false) {
+                kept.push(edit.clone());
+            }
+            offset += count;
+            continue;
+        }
+        let hunks = split_pair_hunks(old, &edit.new, start);
+        let count = hunks.len();
+        let slice = if offset < accepted.len() {
+            &accepted[offset..(offset + count).min(accepted.len())]
+        } else {
+            &[]
+        };
+        if let Some(partial_new) = reconstruct_pair_with_hunks(old, &edit.new, start, slice) {
+            let mut updated = edit.clone();
+            updated.new = partial_new;
+            kept.push(updated);
+        }
+        offset += count;
+    }
+    kept
+}
+
+fn split_unified_patch_hunks(patch: &str) -> Vec<DiffHunk> {
+    let mut hunks = Vec::new();
+    let mut current: Option<DiffHunk> = None;
+    for line in patch.lines() {
+        if line.starts_with("@@") {
+            if let Some(done) = current.take() {
+                hunks.push(done);
+            }
+            let (old_start, new_start) = parse_hunk_header(line).unwrap_or((1, 1));
+            current = Some(DiffHunk {
+                header: line.to_owned(),
+                old_start,
+                new_start,
+                lines: Vec::new(),
+                accepted: true,
+            });
+        } else if let Some(hunk) = &mut current {
+            hunk.lines.push(line.to_owned());
+        }
+    }
+    if let Some(done) = current {
+        hunks.push(done);
+    }
+    hunks
+}
+
+fn filter_unified_patch_hunks(patch: &str, accepted: &[bool]) -> Option<String> {
+    let mut preamble = Vec::new();
+    let mut hunks: Vec<Vec<&str>> = Vec::new();
+    let mut in_hunk = false;
+    for line in patch.lines() {
+        if line.starts_with("@@") {
+            in_hunk = true;
+            hunks.push(vec![line]);
+        } else if !in_hunk {
+            preamble.push(line);
+        } else if let Some(cur) = hunks.last_mut() {
+            cur.push(line);
+        }
+    }
+    let mut kept_lines: Vec<&str> = preamble;
+    let mut kept_any = false;
+    for (idx, hunk_lines) in hunks.into_iter().enumerate() {
+        if accepted.get(idx).copied().unwrap_or(false) {
+            kept_any = true;
+            kept_lines.extend(hunk_lines);
+        }
+    }
+    if !kept_any {
+        return None;
+    }
+    let mut out = kept_lines.join("\n");
+    if patch.ends_with('\n') {
+        out.push('\n');
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -715,6 +1055,7 @@ mod tests {
             width: 80,
             theme,
             styled: true,
+            hyperlinks: false,
         };
         let rendered = render_pair(old, new, 1, &opts);
         assert_eq!(rendered.added, 2);
@@ -883,5 +1224,103 @@ mod tests {
             }
         }
         assert_eq!(removed, old);
+    }
+
+    #[test]
+    fn split_and_apply_hunks_supports_partial_edit_file_and_patch() {
+        let old = (1..=15)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let new = old
+            .replace("line 2", "LINE 2")
+            .replace("line 14", "LINE 14");
+        let action = Action::EditFile {
+            path: "src/lib.rs".into(),
+            old: old.clone(),
+            new: new.clone(),
+            replace_all: None,
+            start_anchor: None,
+            end_anchor: None,
+        };
+        let hunks = split_action_hunks(&action);
+        assert_eq!(hunks.len(), 2, "{hunks:?}");
+
+        let first_only = apply_accepted_hunks(&action, &[true, false]).expect("partial edit");
+        if let Action::EditFile { new: partial, .. } = first_only {
+            assert!(partial.contains("LINE 2"));
+            assert!(partial.contains("line 14"));
+            assert!(!partial.contains("LINE 14"));
+        } else {
+            panic!("expected EditFile");
+        }
+        assert!(apply_accepted_hunks(&action, &[false, false]).is_none());
+
+        let patch = Action::ApplyPatch {
+            path: "src/lib.rs".into(),
+            patch: Some(
+                "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n-a\n+A\n@@ -10,2 +10,2 @@\n-b\n+B\n"
+                    .into(),
+            ),
+            edits: None,
+        };
+        let patch_hunks = split_action_hunks(&patch);
+        assert_eq!(patch_hunks.len(), 2);
+        let kept_second = apply_accepted_hunks(&patch, &[false, true]).unwrap();
+        if let Action::ApplyPatch { patch: Some(p), .. } = kept_second {
+            assert!(!p.contains("-a\n+A"));
+            assert!(p.contains("-b\n+B"));
+        } else {
+            panic!("expected ApplyPatch");
+        }
+    }
+
+    #[test]
+    fn multi_edit_partial_hunks_handle_short_accepted_slices_and_wrap_long_headers() {
+        let edit1 = FileEdit {
+            start_line: Some(1),
+            end_line: Some(2),
+            start_anchor: None,
+            end_anchor: None,
+            old: Some("a1\na2".into()),
+            new: "A1\na2".into(),
+            replace_all: false,
+        };
+        let mut lines_b: Vec<String> = (1..=15).map(|i| format!("b{i}")).collect();
+        let old_b = lines_b.join("\n");
+        lines_b[1] = "B2".into();
+        lines_b[13] = "B14".into();
+        let edit2 = FileEdit {
+            start_line: Some(1),
+            end_line: Some(15),
+            start_anchor: None,
+            end_anchor: None,
+            old: Some(old_b),
+            new: lines_b.join("\n"),
+            replace_all: false,
+        };
+        let multi = Action::MultiEdit {
+            path: "src/lib.rs".into(),
+            edits: vec![edit1, edit2],
+        };
+        assert_eq!(split_action_hunks(&multi).len(), 3);
+        let partial = apply_accepted_hunks(&multi, &[true, true]).expect("partial MultiEdit");
+        if let Action::MultiEdit { edits, .. } = partial {
+            assert_eq!(edits.len(), 2);
+            assert!(edits[1].new.contains("B2"));
+            assert!(!edits[1].new.contains("B14"));
+        } else {
+            panic!("expected MultiEdit");
+        }
+
+        let opts = DiffOptions::with_theme(28, Theme::dark_truecolor(), true).with_hyperlinks(true);
+        let patch = "--- a/very/long/nested/directory/module.rs\n+++ b/very/long/nested/directory/module.rs\n@@ -1,1 +1,1 @@\n-x\n+y\n";
+        let rendered = render_unified_patch(patch, &opts);
+        assert!(rendered.lines.len() >= 6, "{:?}", rendered.lines);
+        for line in &rendered.lines {
+            assert!(Sgr::of(line).is_plain(), "unclosed SGR/OSC8: {line:?}");
+            let plain = console::strip_ansi_codes(line);
+            assert!(plain.width() <= 28, "overflowed 28 cols: {plain:?}");
+        }
     }
 }

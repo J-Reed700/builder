@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     any::Any,
     collections::{HashMap, VecDeque},
+    path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -38,9 +39,26 @@ pub struct SubagentSnapshot {
     pub context_window: Option<usize>,
     pub total_tokens: u64,
     pub elapsed_ms: u64,
+    #[serde(default)]
+    pub slot_in_use: Option<usize>,
+    #[serde(default)]
+    pub slot_limit: Option<usize>,
+    #[serde(default)]
+    pub queue_position: Option<usize>,
+    #[serde(default)]
+    pub wait_elapsed_ms: u64,
     pub finished_at_epoch_ms: Option<u64>,
     pub summary: Option<String>,
     pub error: Option<String>,
+}
+
+/// Per-endpoint slot utilization summary for the active agents control center.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EndpointSlotSummary {
+    pub endpoint_key: String,
+    pub in_use: usize,
+    pub limit: usize,
+    pub queued: usize,
 }
 
 /// Completion payload queued when a background subagent finishes, used to
@@ -104,8 +122,12 @@ pub struct FollowupSubagentRequest {
 
 pub(super) struct LiveEntry {
     pub snapshot: SubagentSnapshot,
+    pub queued_at: Instant,
+    pub active_started_at: Option<Instant>,
     pub started_at: Instant,
     pub finished_at: Option<Instant>,
+    /// The folder a worktree subagent works in, for as long as it exists.
+    pub checkout: Option<PathBuf>,
     pub cancel: watch::Sender<bool>,
     pub detach: watch::Sender<bool>,
     /// The last run of this subagent is over, and its report is saved and
@@ -182,7 +204,7 @@ pub(super) struct ActiveWorkerGuard {
     pub model: String,
     pub isolation: SubagentIsolation,
     pub context_window: Option<usize>,
-    pub started_at: Instant,
+    pub active_started_at: Option<Instant>,
     pub fg_tx: Option<oneshot::Sender<ForegroundWaitOutcome>>,
     pub detach_rx: watch::Receiver<bool>,
     pub session_lock: Option<Box<dyn Any + Send>>,
@@ -269,7 +291,9 @@ impl ActiveWorkerGuard {
             context_used,
             context_window,
             total_tokens,
-            elapsed: self.started_at.elapsed(),
+            elapsed: self
+                .active_started_at
+                .map_or(Duration::ZERO, |started| started.elapsed()),
             summary: end.summary,
             error: end.error,
             report: end.report,

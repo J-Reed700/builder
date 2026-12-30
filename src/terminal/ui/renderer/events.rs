@@ -122,22 +122,28 @@ impl Renderer {
             AgentEvent::SubagentProgress {
                 call_id,
                 description,
+                model,
                 actions,
                 round,
                 reporting,
                 context_used,
                 context_window,
+                total_tokens,
+                elapsed_ms,
                 activity,
                 ..
             } => self.handle_subagent_progress(
                 call_id,
                 SubagentStatus {
                     description,
+                    model,
                     actions,
                     round,
                     reporting,
                     context_used,
                     context_window,
+                    total_tokens,
+                    elapsed_ms,
                     activity,
                 },
             ),
@@ -214,6 +220,7 @@ impl Renderer {
     /// live. Printing over the status line leaves parts of it in the
     /// scrollback, so it steps aside and redraws below them.
     pub(super) fn print_rows(&mut self, lines: &[String]) {
+        self.clear_monitor_dock();
         let print = || {
             for line in lines {
                 eprintln!("{line}");
@@ -336,6 +343,8 @@ impl Renderer {
             self.clear_spinner();
             self.start_summary_bar();
         }
+        let pct = (fraction.clamp(0.0, 1.0) * 100.0).round() as u8;
+        self.osc_progress.set_normal(pct);
         if let Some(bar) = &self.spinner {
             bar.set_position((fraction.clamp(0.0, 1.0) * 1000.0) as u64);
             bar.set_message(summary_stage(fragment, stage));
@@ -363,6 +372,9 @@ impl Renderer {
         self.settle_retries();
         self.finish_stream();
         self.clear_spinner();
+        if self.sync_session_monitor && is_monitored_tool(&name) {
+            super::subagent_dock::record_tool_started(&name, &detail);
+        }
         if self.interactive {
             if self.started {
                 println!();
@@ -406,12 +418,48 @@ impl Renderer {
         let elapsed = self
             .tool_started_at
             .map_or(0.0, |time| time.elapsed().as_secs_f64());
+        let parallel = !self.running.is_empty();
+        let wall_ms = (elapsed * 1000.0).round() as u64;
+        if self.sync_session_timeline {
+            crate::terminal::ui::timeline::record_session_entry(
+                self.tool_batch_id,
+                crate::terminal::ui::timeline::TimelineEntry {
+                    name: name.clone(),
+                    detail: detail.clone(),
+                    note: note.clone(),
+                    failed,
+                    elapsed_ms: wall_ms,
+                },
+                wall_ms,
+                parallel,
+            );
+        }
+        let monitored = is_monitored_tool(&name);
+        if self.sync_session_monitor && monitored {
+            super::subagent_dock::record_tool_finished(
+                &name,
+                &detail,
+                note.as_deref(),
+                failed,
+                wall_ms,
+            );
+        }
+        if failed {
+            self.osc_progress.set_error(None);
+        }
         if self.running.is_empty() {
             self.tool_started_at = None;
             self.subagents.clear();
         }
         // A recorded todo list is shown as its board instead.
-        if failed || name != builder_core::domain::todo::TOOL {
+        // In interactive dock mode, subagent and research runs live in the
+        // dedicated monitor tray below chat rather than static scrollback rows.
+        if monitored && self.sync_session_monitor {
+            if failed {
+                let rows = self.tool_result_rows(&name, &detail, note.as_deref(), true, elapsed);
+                self.print_rows(&rows);
+            }
+        } else if failed || name != builder_core::domain::todo::TOOL {
             if !failed && is_read_only_tool(&name) {
                 self.read_group.push(ReadEntry {
                     name,
@@ -436,11 +484,42 @@ impl Renderer {
         // a live status line.
         if !self.running.is_empty() {
             self.start_running_spinner();
+        } else if self.sync_session_monitor && monitored {
+            self.draw_monitor_dock();
         }
     }
 
     fn handle_subagent_progress(&mut self, call_id: String, status: SubagentStatus) {
         let live = status.activity.is_live();
+        if self.sync_session_monitor {
+            let activity = crate::presentation::subagent_activity(&status.activity);
+            let slot_wait = match status.activity {
+                builder_app::agent::SubagentActivity::WaitingForSlot {
+                    in_use,
+                    limit,
+                    queue_position,
+                } => Some((in_use, limit, queue_position)),
+                _ => None,
+            };
+            super::subagent_dock::record_subagent_progress(
+                super::subagent_dock::SubagentProgressInput {
+                    call_id: &call_id,
+                    description: &status.description,
+                    model: &status.model,
+                    activity: &activity,
+                    actions: status.actions,
+                    round: status.round,
+                    reporting: status.reporting,
+                    context_used: status.context_used,
+                    context_window: status.context_window,
+                    total_tokens: status.total_tokens,
+                    elapsed_ms: status.elapsed_ms,
+                    waiting_approval: false,
+                    slot_wait,
+                },
+            );
+            self.draw_monitor_dock();
+        }
         self.subagents.insert(call_id, status);
         if live {
             self.record_model_activity();
@@ -533,6 +612,10 @@ impl Renderer {
 
     fn handle_prompt_progress(&mut self, processed: u64, total: u64) {
         self.record_model_activity();
+        if self.interactive && !self.compacting && total > 0 {
+            let pct = ((processed.saturating_mul(100)) / total).min(100) as u8;
+            self.osc_progress.set_normal(pct);
+        }
         if !self.compacting
             && let Some(spinner) = &self.spinner
         {
@@ -668,6 +751,7 @@ impl Renderer {
             eprintln!("  {}", retry_line(reason, delay_ms));
             return;
         }
+        self.osc_progress.set_error(None);
         if std::mem::take(&mut self.started) {
             // Part of this reply is on screen and the next try writes it anew.
             println!();
@@ -714,4 +798,8 @@ pub(super) fn append_thinking_preview(buf: &mut String, chunk: &str) {
         let trimmed = buf.trim_start().to_owned();
         *buf = trimmed;
     }
+}
+
+fn is_monitored_tool(name: &str) -> bool {
+    name == builder_tools::SUBAGENT_TOOL || name == super::subagent_dock::RESEARCH_TOOL
 }

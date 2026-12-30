@@ -175,6 +175,13 @@ async fn drive_with_options(
     };
     let approval_mode = agent.approval;
     let mut interrupted = false;
+    let subagents_for_poll = subagents.clone();
+    let parent_session = agent.session.clone();
+    if interactive {
+        // The panels under the composer show this turn, not the last one.
+        ui::timeline::clear_session_timeline();
+        ui::subagent_dock::drop_finished();
+    }
     let result = {
         let mut emit = |event: AgentEvent| {
             permissions.borrow_mut().end_grants_on(&event);
@@ -188,6 +195,7 @@ async fn drive_with_options(
             let prompts = will_prompt(&permissions.borrow(), approval_mode, approval);
             if prompts {
                 renderer.borrow_mut().suspend();
+                renderer.borrow_mut().pause_progress();
                 esc_guard
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -197,16 +205,16 @@ async fn drive_with_options(
             let answer = dispatch_approval(
                 &mut permissions.borrow_mut(),
                 approval,
-                |permissions, action, reason| {
+                |permissions, _action, reason| {
                     // The prompt that follows shows the call; this says why it
                     // is being asked about.
                     eprintln!("{}", ui::reveal(&format!("Asking because {reason}.")));
-                    permissions.ask_interactive(action, plain, &mut refusal.borrow_mut())
+                    permissions.ask_interactive_approval(approval, plain, &mut refusal.borrow_mut())
                 },
-                |permissions, action| {
-                    permissions.authorize_interactive(
+                |permissions, _action| {
+                    permissions.authorize_interactive_approval(
                         approval_mode,
-                        action,
+                        approval,
                         plain,
                         &mut refusal.borrow_mut(),
                     )
@@ -228,8 +236,6 @@ async fn drive_with_options(
             }
             answer
         };
-        let subagents_for_poll = subagents.clone();
-        let parent_session = agent.session.clone();
         let task = agent.run_with_options(
             store,
             &mut emit,
@@ -239,6 +245,8 @@ async fn drive_with_options(
         tokio::pin!(task);
         let mut frames = tokio::time::interval(std::time::Duration::from_millis(16));
         frames.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_subagent_version: Option<u64> = None;
+        let mut last_subagent_poll = std::time::Instant::now();
         // One listener for the whole turn: with a new one for each frame, a
         // Ctrl+C that arrived together with a frame was lost.
         let interrupt = tokio::signal::ctrl_c();
@@ -259,11 +267,38 @@ async fn drive_with_options(
                 result = &mut task => break result,
                 _ = frames.tick(), if interactive => {
                     renderer.borrow_mut().flush();
-                    if esc_guard
+                    if let Some(manager) = &subagents_for_poll {
+                        let ver = manager.version();
+                        let active = manager.active_count(Some(&parent_session)) > 0;
+                        if last_subagent_version != Some(ver)
+                            || (active
+                                && last_subagent_poll.elapsed()
+                                    >= std::time::Duration::from_millis(100))
+                        {
+                            last_subagent_version = Some(ver);
+                            last_subagent_poll = std::time::Instant::now();
+                            let rows: Vec<_> = manager
+                                .snapshots_for_parent(&parent_session)
+                                .into_iter()
+                                .map(super::tasks::snapshot_to_row)
+                                .collect();
+                            let slots = super::tasks::slot_summary_rows(manager);
+                            renderer.borrow_mut().sync_manager_snapshots(&rows, &slots);
+                        }
+                    }
+                    let typed = esc_guard
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .poll_interrupt()
-                    {
+                        .poll_interrupt();
+                    for queued in typed.queued {
+                        let preview = ui::safe(&queued.split_whitespace().collect::<Vec<_>>().join(" "));
+                        renderer.borrow_mut().notice(&format!("↳ Queued: {preview} · next turn"));
+                    }
+                    if typed.toggle_panel {
+                        ui::subagent_dock::toggle_session_collapsed();
+                        last_subagent_version = None;
+                    }
+                    if typed.interrupt {
                         interrupted = true;
                         break Err(Paused.into());
                     }
@@ -272,6 +307,7 @@ async fn drive_with_options(
                         && !req.is_cancelled()
                     {
                         renderer.borrow_mut().suspend();
+                        renderer.borrow_mut().pause_progress();
                         esc_guard.lock().unwrap_or_else(|e| e.into_inner()).suspend();
                         let mut refusal = Refusal::default();
                         let allowed = prompt_subagent_approval(&req, plain, &mut refusal);
@@ -290,8 +326,21 @@ async fn drive_with_options(
     if let Some(original) = saved_question_handler {
         agent.set_question_handler(original);
     }
-    drop(esc_owner);
+    if interactive && let Some(manager) = &subagents_for_poll {
+        let rows: Vec<_> = manager
+            .snapshots_for_parent(&parent_session)
+            .into_iter()
+            .map(super::tasks::snapshot_to_row)
+            .collect();
+        let slots = super::tasks::slot_summary_rows(manager);
+        renderer.borrow_mut().sync_manager_snapshots(&rows, &slots);
+    }
+    if interactive {
+        ui::subagent_dock::end_calls();
+    }
     renderer.borrow_mut().finish();
+    // After the last of the answer, which its control codes would split.
+    drop(esc_owner);
     if interrupted {
         store.interrupt_attempts(&agent.session)?;
     }
@@ -407,6 +456,9 @@ impl EscInterruptGuard {
         {
             let saved = read_stty_state();
             let active = saved.is_some() && apply_cbreak();
+            if active {
+                mark_pastes(true);
+            }
             Self {
                 enabled: active,
                 active,
@@ -415,6 +467,7 @@ impl EscInterruptGuard {
         }
         #[cfg(not(unix))]
         {
+            mark_pastes(true);
             Self {
                 enabled: true,
                 active: true,
@@ -429,6 +482,7 @@ impl EscInterruptGuard {
         // A prompt that follows ignores what was typed before it.
         self.poll_interrupt();
         self.active = false;
+        mark_pastes(false);
         #[cfg(unix)]
         if let Some(state) = &self.saved_stty {
             restore_stty_state(state);
@@ -447,13 +501,38 @@ impl EscInterruptGuard {
         {
             self.active = true;
         }
+        if self.active {
+            mark_pastes(true);
+        }
     }
 
-    /// Whether the user asked to stop. What else they typed is kept for the
-    /// next draft.
-    fn poll_interrupt(&self) -> bool {
-        self.active && read_typed(&mut TerminalKeys)
+    /// Whether the user asked to stop, plus any mid-stream prompts committed
+    /// with `Enter`. What else they typed stays in the partial draft.
+    fn poll_interrupt(&self) -> TypedOutcome {
+        if self.active {
+            read_typed(&mut TerminalKeys)
+        } else {
+            TypedOutcome::default()
+        }
     }
+}
+
+/// Have the terminal say what is pasted, so that the lines of a paste are one
+/// prompt rather than one each.
+fn mark_pastes(on: bool) {
+    let _ = if on {
+        crossterm::execute!(io::stdout(), event::EnableBracketedPaste)
+    } else {
+        crossterm::execute!(io::stdout(), event::DisableBracketedPaste)
+    };
+}
+
+#[derive(Default)]
+struct TypedOutcome {
+    interrupt: bool,
+    /// Ctrl+T, which collapses or expands the subagent panel.
+    toggle_panel: bool,
+    queued: Vec<String>,
 }
 
 /// Where typed keys come from.
@@ -476,16 +555,29 @@ impl Keys for TerminalKeys {
 /// How long the rest of a key's escape sequence may take to follow its Esc.
 const ESCAPE_GAP: Duration = Duration::from_millis(50);
 
-/// Take in what was typed; `true` at Ctrl+C or a press of Esc alone.
-fn read_typed(keys: &mut impl Keys) -> bool {
+/// Take in what was typed; `interrupt` is `true` at Ctrl+C or a press of Esc alone.
+fn read_typed(keys: &mut impl Keys) -> TypedOutcome {
+    let mut outcome = TypedOutcome::default();
     while let Some(event) = keys.next(Duration::ZERO) {
-        if !is_interrupt_event(&event) {
-            type_ahead(&event);
+        if is_ctrl_t(&event) {
+            outcome.toggle_panel = !outcome.toggle_panel;
+        } else if !is_interrupt_event(&event) {
+            if let Some(queued) = type_ahead(&event) {
+                outcome.queued.push(queued);
+            }
         } else if !is_escape(&event) || !skip_escape_sequence(keys) {
-            return true;
+            outcome.interrupt = true;
+            return outcome;
         }
     }
-    false
+    outcome
+}
+
+fn is_ctrl_t(event: &Event) -> bool {
+    matches!(event, Event::Key(key)
+        if key.code == KeyCode::Char('t')
+            && key.modifiers == KeyModifiers::CONTROL
+            && key.kind != KeyEventKind::Release)
 }
 
 fn is_escape(event: &Event) -> bool {
@@ -761,6 +853,7 @@ mod tests {
                     .map(|code| Event::Key(KeyEvent::new(*code, KeyModifiers::NONE)))
                     .collect(),
             ))
+            .interrupt
         };
         let c = KeyCode::Char;
         assert!(!stops(&[KeyCode::Esc, c('['), c('A')]));

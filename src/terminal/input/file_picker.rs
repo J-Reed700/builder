@@ -3,7 +3,7 @@
 //! Uses `ignore::WalkBuilder` so `.gitignore` rules are respected and large
 //! build directories are skipped automatically. Canonicalization uses
 //! `dunce::canonicalize` so Windows extended-length paths stay clean.
-use super::fuzzy::fuzzy_path_score;
+use super::fuzzy::fuzzy_path_match;
 use ignore::WalkBuilder;
 use std::{
     collections::BTreeSet,
@@ -23,6 +23,59 @@ const INDEX_TTL: Duration = Duration::from_secs(10);
 const MAX_EXPANDED_FILE_BYTES: usize = 128 * 1024;
 /// Total byte cap across all inline `@file` chips in one prompt.
 const MAX_TOTAL_EXPANDED_BYTES: usize = 512 * 1024;
+
+/// Ranked workspace file completion match with optional `#start-end` anchor and
+/// matched character indices for highlight rendering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileMatch {
+    pub path: String,
+    pub line_anchor: Option<String>,
+    pub match_indices: Vec<usize>,
+    pub score: i32,
+}
+
+impl FileMatch {
+    pub fn display_token(&self) -> String {
+        match &self.line_anchor {
+            Some(anchor) => format!("{}#{anchor}", self.path),
+            None => self.path.clone(),
+        }
+    }
+}
+
+/// Split an `@query` string like `auth.rs#42-55` into `("auth.rs", Some("42-55"))`.
+pub fn parse_query_anchor(query: &str) -> (&str, Option<String>) {
+    let trimmed = query.trim();
+    if let Some((path_part, anchor)) = trimmed.split_once('#')
+        && !path_part.is_empty()
+        && is_valid_line_anchor(anchor)
+    {
+        return (path_part, Some(anchor.to_owned()));
+    }
+    (trimmed, None)
+}
+
+fn is_valid_line_anchor(anchor: &str) -> bool {
+    if anchor.is_empty() {
+        return false;
+    }
+    if let Some((start, end)) = anchor.split_once('-') {
+        start.parse::<usize>().is_ok_and(|n| n > 0) && end.parse::<usize>().is_ok_and(|n| n > 0)
+    } else {
+        anchor.parse::<usize>().is_ok_and(|n| n > 0)
+    }
+}
+
+fn parse_anchor_range(anchor: &str) -> Option<(usize, usize)> {
+    if let Some((start_s, end_s)) = anchor.split_once('-') {
+        let s = start_s.parse::<usize>().ok().filter(|&n| n > 0)?;
+        let e = end_s.parse::<usize>().ok().filter(|&n| n >= s)?;
+        Some((s, e))
+    } else {
+        let s = anchor.parse::<usize>().ok().filter(|&n| n > 0)?;
+        Some((s, s))
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct FileIndex {
@@ -54,25 +107,49 @@ impl FileIndex {
 
     /// Return up to `limit` workspace-relative POSIX paths matching `query`.
     pub fn search(&mut self, query: &str, limit: usize) -> Vec<String> {
+        self.search_matches(query, limit)
+            .into_iter()
+            .map(|m| m.display_token())
+            .collect()
+    }
+
+    /// Return up to `limit` ranked matches with optional `#start-end` anchor
+    /// hints and character match highlight indices.
+    pub fn search_matches(&mut self, query: &str, limit: usize) -> Vec<FileMatch> {
         self.ensure_fresh();
         if self.files.is_empty() || limit == 0 {
             return Vec::new();
         }
-        let query = query.trim();
-        if query.is_empty() {
-            return self.files.iter().take(limit).cloned().collect();
+        let (path_query, anchor) = parse_query_anchor(query);
+        if path_query.is_empty() {
+            return self
+                .files
+                .iter()
+                .take(limit)
+                .map(|path| FileMatch {
+                    path: path.clone(),
+                    line_anchor: anchor.clone(),
+                    match_indices: Vec::new(),
+                    score: 0,
+                })
+                .collect();
         }
-        let mut scored: Vec<(i32, &str)> = self
+        let mut scored: Vec<FileMatch> = self
             .files
             .iter()
-            .filter_map(|path| fuzzy_path_score(query, path).map(|score| (score, path.as_str())))
+            .filter_map(|path| {
+                let (score, match_indices) = fuzzy_path_match(path_query, path)?;
+                Some(FileMatch {
+                    path: path.clone(),
+                    line_anchor: anchor.clone(),
+                    match_indices,
+                    score,
+                })
+            })
             .collect();
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        scored.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.path.cmp(&b.path)));
+        scored.truncate(limit);
         scored
-            .into_iter()
-            .take(limit)
-            .map(|(_, path)| path.to_owned())
-            .collect()
     }
 
     fn ensure_fresh(&mut self) {
@@ -164,18 +241,20 @@ pub fn expand_attached_files(root: &Path, paths: &[String]) -> ExpandedFiles {
     let mut seen = BTreeSet::new();
     let mut total_bytes = 0usize;
 
-    for rel in paths {
-        if !seen.insert(rel.clone()) {
+    for raw_ref in paths {
+        let (rel, anchor) = parse_query_anchor(raw_ref);
+        let rel = rel.to_owned();
+        if !seen.insert(raw_ref.clone()) {
             continue;
         }
         // Valid workspace images are inserted as `Atom::Image` chips at pick
         // time; anything left here with an image extension is invalid/unreadable.
-        if builder_core::domain::image::has_image_extension(Path::new(rel)) {
+        if builder_core::domain::image::has_image_extension(Path::new(&rel)) {
             out.warnings
                 .push(format!("@{rel} is not a valid image and was skipped"));
             continue;
         }
-        let candidate = canonical_root.join(rel);
+        let candidate = canonical_root.join(&rel);
         let Ok(canonical_file) = dunce::canonicalize(&candidate) else {
             out.warnings.push(format!("@{rel} could not be found"));
             continue;
@@ -218,7 +297,7 @@ pub fn expand_attached_files(root: &Path, paths: &[String]) -> ExpandedFiles {
                 .push(format!("@{rel} appears to be binary and was skipped"));
             continue;
         }
-        let text = match String::from_utf8(buf) {
+        let mut text = match String::from_utf8(buf) {
             Ok(s) => s,
             Err(err) => {
                 // If we truncated mid-UTF-8 codepoint, trim back to the valid prefix.
@@ -232,10 +311,23 @@ pub fn expand_attached_files(root: &Path, paths: &[String]) -> ExpandedFiles {
                 }
             }
         };
+        if let Some((start_ln, end_ln)) = anchor.as_deref().and_then(parse_anchor_range) {
+            let sliced: Vec<&str> = text
+                .lines()
+                .enumerate()
+                .filter_map(|(i, line)| {
+                    let ln = i + 1;
+                    (ln >= start_ln && ln <= end_ln).then_some(line)
+                })
+                .collect();
+            if !sliced.is_empty() {
+                text = sliced.join("\n");
+            }
+        }
         total_bytes += text.len();
-        out.attached.push(rel.clone());
+        out.attached.push(raw_ref.clone());
         out.appendix
-            .push_str(&format!("{ATTACHED_FILE}\"{rel}\">\n{text}"));
+            .push_str(&format!("{ATTACHED_FILE}\"{raw_ref}\">\n{text}"));
         if !text.ends_with('\n') {
             out.appendix.push('\n');
         }
@@ -289,6 +381,15 @@ mod tests {
         assert_eq!(
             hits.first().map(String::as_str),
             Some("src/terminal/input/buffer.rs")
+        );
+
+        let anchored = index.search_matches("buf#1-1", 5);
+        assert_eq!(anchored[0].path, "src/terminal/input/buffer.rs");
+        assert_eq!(anchored[0].line_anchor.as_deref(), Some("1-1"));
+        assert!(!anchored[0].match_indices.is_empty());
+        assert_eq!(
+            anchored[0].display_token(),
+            "src/terminal/input/buffer.rs#1-1"
         );
     }
 

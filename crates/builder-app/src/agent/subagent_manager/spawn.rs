@@ -147,7 +147,7 @@ impl SubagentManager {
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let (detach_tx, detach_rx) = watch::channel(req.mode == SubagentMode::Background);
         let slot_budget = Self::background_slot_budget(&req.profile, req.parallel_capacity);
-        let started_at = Instant::now();
+        let queued_at = Instant::now();
 
         let snapshot = SubagentSnapshot {
             call_id: req.call_id.clone(),
@@ -157,8 +157,8 @@ impl SubagentManager {
             model: profile.model.clone(),
             isolation: req.isolation,
             mode: req.mode,
-            status: SubagentStatus::Running,
-            activity: "starting".to_owned(),
+            status: SubagentStatus::WaitingForSlot,
+            activity: "waiting for slot".to_owned(),
             actions: 0,
             round: 0,
             reporting: false,
@@ -166,6 +166,10 @@ impl SubagentManager {
             context_window: profile.context_tokens,
             total_tokens: 0,
             elapsed_ms: 0,
+            slot_in_use: None,
+            slot_limit: None,
+            queue_position: None,
+            wait_elapsed_ms: 0,
             finished_at_epoch_ms: None,
             summary: None,
             error: None,
@@ -176,8 +180,11 @@ impl SubagentManager {
             forget_finished(&mut entries);
             entries.push(LiveEntry {
                 snapshot,
-                started_at,
+                queued_at,
+                active_started_at: None,
+                started_at: queued_at,
                 finished_at: None,
+                checkout: None,
                 cancel: cancel_tx,
                 detach: detach_tx,
                 settled: false,
@@ -222,7 +229,7 @@ impl SubagentManager {
                     model: profile.model.clone(),
                     isolation: req.isolation,
                     context_window,
-                    started_at,
+                    active_started_at: None,
                     fg_tx,
                     detach_rx: detach_for_thread,
                     session_lock: Some(Box::new(held)),
@@ -275,7 +282,7 @@ impl SubagentManager {
                     context_used: 0,
                     context_window,
                     total_tokens: 0,
-                    elapsed_ms: started_at.elapsed().as_millis() as u64,
+                    elapsed_ms: 0,
                     summary: None,
                     error: Some(&msg),
                     report: Some(SavedReport {
@@ -343,7 +350,7 @@ impl SubagentManager {
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let (detach_tx, detach_rx) = watch::channel(true);
-        let started_at = Instant::now();
+        let queued_at = Instant::now();
         let call_id = format!("followup-{}", &uuid::Uuid::new_v4().to_string()[..8]);
 
         {
@@ -352,14 +359,21 @@ impl SubagentManager {
                 .iter_mut()
                 .find(|e| e.snapshot.session_id == req.child_session)
             {
-                existing.snapshot.status = SubagentStatus::Running;
+                existing.snapshot.status = SubagentStatus::WaitingForSlot;
                 existing.snapshot.mode = SubagentMode::Background;
                 existing.snapshot.model = child_profile.model.clone();
-                existing.snapshot.activity = "answering follow-up".to_owned();
+                existing.snapshot.activity = "waiting for slot".to_owned();
                 existing.snapshot.reporting = false;
                 existing.snapshot.error = None;
+                existing.snapshot.elapsed_ms = 0;
+                existing.snapshot.slot_in_use = None;
+                existing.snapshot.slot_limit = None;
+                existing.snapshot.queue_position = None;
+                existing.snapshot.wait_elapsed_ms = 0;
                 existing.finished_at = None;
-                existing.started_at = started_at;
+                existing.queued_at = queued_at;
+                existing.active_started_at = None;
+                existing.started_at = queued_at;
                 existing.cancel = cancel_tx;
                 existing.detach = detach_tx;
                 existing.settled = false;
@@ -374,8 +388,8 @@ impl SubagentManager {
                         model: child_profile.model.clone(),
                         isolation: SubagentIsolation::ReadOnly,
                         mode: SubagentMode::Background,
-                        status: SubagentStatus::Running,
-                        activity: "answering follow-up".to_owned(),
+                        status: SubagentStatus::WaitingForSlot,
+                        activity: "waiting for slot".to_owned(),
                         actions: 0,
                         round: 0,
                         reporting: false,
@@ -383,12 +397,19 @@ impl SubagentManager {
                         context_window: child_profile.context_tokens,
                         total_tokens: 0,
                         elapsed_ms: 0,
+                        slot_in_use: None,
+                        slot_limit: None,
+                        queue_position: None,
+                        wait_elapsed_ms: 0,
                         finished_at_epoch_ms: None,
                         summary: None,
                         error: None,
                     },
-                    started_at,
+                    queued_at,
+                    active_started_at: None,
+                    started_at: queued_at,
                     finished_at: None,
+                    checkout: None,
                     cancel: cancel_tx,
                     detach: detach_tx,
                     settled: false,
@@ -418,7 +439,7 @@ impl SubagentManager {
                     isolation: SubagentIsolation::ReadOnly,
                     // Until the worker measures the window it is what the profile sets.
                     context_window: child_profile.context_tokens,
-                    started_at,
+                    active_started_at: None,
                     fg_tx: None,
                     detach_rx,
                     session_lock: Some(Box::new(held)),

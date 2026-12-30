@@ -38,6 +38,8 @@ async function boot(options = {}) {
     listeners.push(args); add(...args);
   });
   const mediaListeners = new Map();
+  let resized;
+  window.ResizeObserver = class { constructor(fn) { resized = fn; } observe() {} };
   window.matchMedia = jest.fn(query => ({
     matches: (query === '(pointer: coarse)' && !!options.touch) || (query === '(prefers-color-scheme: light)' && !!options.prefersLight),
     addEventListener: (_, handler) => mediaListeners.set(query, handler),
@@ -86,6 +88,9 @@ async function boot(options = {}) {
     if (url.pathname === '/api/folders') return response({ path: '', parent: null, folders: ['src', 'docs'], limited: false });
     if (url.pathname === '/api/files/search') return response({ query: url.searchParams.get('q') || '', files: [], truncated: false });
     if (url.pathname === '/api/changes') return response({ is_git: true, files: [], summary: { files: 0, added: 0, removed: 0 }, truncated: false });
+    if (url.pathname === '/api/worktrees') return response({ worktrees: [] });
+    if (url.pathname === '/api/mcp/apps') return response({ apps: [] });
+    if (/^\/api\/sessions\/[^/]+\/timeline$/.test(url.pathname)) return response({ turns: [], current_turn: 0 });
     throw new Error(`Unexpected ${method} ${url.pathname}`);
   });
   // Node's structuredClone is absent in some jsdom environments.
@@ -103,6 +108,7 @@ async function boot(options = {}) {
     async submit(id) { get(id).dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); await flush(); },
     async login(remember = false) { get('token').value = '  fixture-token  '; get('remember').checked = remember; await app.submit('connect'); },
     async open(id = 'one') { const index = chats.findIndex(c => c.id === id); get('sessions').querySelectorAll('button.session-btn')[index].click(); await flush(); },
+    resizeComposer() { resized(); },
     async poll() { await jest.advanceTimersByTimeAsync(1200); },
     posts(path = '/api/run') { return calls.filter(c => c.method === 'POST' && c.path === path); },
     cleanup() { listeners.forEach(args => document.removeEventListener(...args)); jest.clearAllTimers(); jest.useRealTimers(); },

@@ -62,6 +62,11 @@ pub const WEB_CLIENT: &[(&str, &str, &str)] = &[
         include_str!("../../../remote/web/js/areas/manage.js"),
     ),
     (
+        "/js/areas/mcp_apps.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../../../remote/web/js/areas/mcp_apps.js"),
+    ),
+    (
         "/js/areas/memories.js",
         "text/javascript; charset=utf-8",
         include_str!("../../../remote/web/js/areas/memories.js"),
@@ -97,9 +102,19 @@ pub const WEB_CLIENT: &[(&str, &str, &str)] = &[
         include_str!("../../../remote/web/js/areas/subagents.js"),
     ),
     (
+        "/js/areas/timeline.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../../../remote/web/js/areas/timeline.js"),
+    ),
+    (
         "/js/areas/transcript.js",
         "text/javascript; charset=utf-8",
         include_str!("../../../remote/web/js/areas/transcript.js"),
+    ),
+    (
+        "/js/areas/worktrees.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../../../remote/web/js/areas/worktrees.js"),
     ),
     (
         "/js/core/api.js",

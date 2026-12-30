@@ -10,10 +10,13 @@ mod diagnostics;
 mod error;
 mod execution;
 mod files;
+mod mcp_apps;
 mod memory;
 mod schedules;
 mod session;
 mod subagents;
+mod timeline;
+mod worktrees;
 
 use self::auth::{authenticate, headers, load_token};
 use anyhow::{Context, Result, ensure};
@@ -24,6 +27,7 @@ use builder_app::agent::{
 };
 use builder_config::{Config, PermissionsConfig, ProfileOverrides, TypedFlags};
 use builder_remote_protocol::WEB_CLIENT;
+use builder_tools::extensions::mcp::McpManager;
 use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -335,6 +339,10 @@ struct Shared {
     events_tx: watch::Sender<u64>,
     /// Concurrent `/api/events` SSE client limit (separate from short-lived `readers`).
     sse_clients: Arc<Semaphore>,
+    /// Lazily initialized MCP manager for sandboxed MCP App widgets.
+    mcp_manager: tokio::sync::Mutex<Option<Arc<McpManager>>>,
+    /// Pending `ApprovalMode::Ask` approvals for MCP App tool calls.
+    mcp_app_approvals: Mutex<HashMap<String, mcp_apps::McpAppApprovalPending>>,
 }
 
 impl Shared {
@@ -459,6 +467,8 @@ impl RemoteControl {
             subagent_wake: Arc::new(Notify::new()),
             events_tx,
             sse_clients: Arc::new(Semaphore::new(16)),
+            mcp_manager: tokio::sync::Mutex::new(None),
+            mcp_app_approvals: Mutex::new(HashMap::new()),
         });
         subagents::ensure_background_pump(&shared);
         Ok(Self { shared })
@@ -482,8 +492,11 @@ impl RemoteControl {
             .merge(memory::router())
             .merge(diagnostics::router())
             .merge(files::router())
+            .merge(mcp_apps::router())
             .merge(schedules::router())
             .merge(subagents::router())
+            .merge(timeline::router())
+            .merge(worktrees::router())
             .layer(DefaultBodyLimit::max(128 * 1024))
             .route_layer(middleware::from_fn_with_state(
                 self.shared.clone(),
@@ -496,9 +509,12 @@ impl RemoteControl {
         // The client's files are routes on the API router, not a second router
         // merged in: merging would replace the fallback that answers an
         // unknown API path with a JSON error.
+        let base = Router::new()
+            .merge(api)
+            .route("/api/mcp/apps/frame", get(mcp_apps::sandbox_frame));
         WEB_CLIENT
             .iter()
-            .fold(Router::new().merge(api), |router, &(path, kind, body)| {
+            .fold(base, |router, &(path, kind, body)| {
                 router.route(
                     path,
                     get(move || async move { ([("content-type", kind)], body) }),
@@ -519,7 +535,16 @@ impl RemoteControl {
             .shared
             .subagents
             .wait_until_idle(Duration::from_secs(5));
-        let _ = tokio::join!(runs, subagents);
+        let mcp = async {
+            let cached = {
+                let mut slot = self.shared.mcp_manager.lock().await;
+                slot.take()
+            };
+            if let Some(cached) = cached {
+                cached.shutdown_all().await;
+            }
+        };
+        let _ = tokio::join!(runs, subagents, mcp);
     }
     fn cancel(&self) {
         self.shared.closing.store(true, Ordering::Release);

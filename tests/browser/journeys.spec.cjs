@@ -346,3 +346,40 @@ test('developer drawer opens syntax-highlighted files, shows changes, and inline
   await page.getByRole('tab', { name: /^Changes/ }).click();
   await expect(page.locator('#changes-list')).toContainText('not a git repository');
 });
+
+test('time-travel scrubber forks from an earlier turn and split diff comments reach the next message', async ({ page, host }) => {
+  const { execFileSync } = require('node:child_process');
+  execFileSync('git', ['-C', host.workspace, 'init', '-q']);
+  execFileSync('git', ['-C', host.workspace, 'config', 'user.email', 'test@example.com']);
+  execFileSync('git', ['-C', host.workspace, 'config', 'user.name', 'Test']);
+  execFileSync('git', ['-C', host.workspace, 'add', '.']);
+  execFileSync('git', ['-C', host.workspace, 'commit', '-q', '-m', 'init']);
+  const { writeFileSync } = require('node:fs');
+  writeFileSync(join(host.workspace, 'src', 'example.txt'), 'updated fixture source\n');
+
+  await login(page, host);
+  await send(page, 'Turn one instruction'); await finished(page);
+  await send(page, 'Turn two instruction'); await finished(page);
+
+  await expect(page.locator('#timeline-panel')).toBeVisible();
+  await expect(page.locator('#tt-label')).toContainText('Turn 2 / 2');
+
+  // Scrub back to turn 1 and fork.
+  await page.locator('#tt-slider').fill('1');
+  await expect(page.locator('#tt-label')).toContainText('Turn 1 / 2');
+  await page.getByRole('button', { name: 'Fork from this turn' }).click();
+  await expect(page.locator('#title')).toContainText('Fork of');
+  await expect(page.locator('#tt-label')).toContainText('Turn 1 / 1');
+
+  // Open Changes tab in Split mode, click added line, attach inline comment, and send.
+  await page.getByRole('button', { name: /^Activity/ }).click();
+  await page.getByRole('tab', { name: /^Changes/ }).click();
+  await expect(page.locator('#changes-list .diff-split')).toBeVisible();
+  await page.locator('#changes-list .diff-split-cell.diff-add').first().click();
+  await page.locator('#changes-list .inline-comment-input').fill('Keep original comment');
+  await page.locator('#changes-list .inline-comment-attach').click();
+  await page.getByRole('button', { name: 'Close activity panel' }).click();
+  await expect(page.locator('#attached-comments')).toContainText('src/example.txt:1: Keep original comment');
+  await send(page, 'Review feedback applied'); await finished(page);
+  expect(host.requests.at(-1).messages.at(-1).content).toContain('src/example.txt:1: Keep original comment');
+});

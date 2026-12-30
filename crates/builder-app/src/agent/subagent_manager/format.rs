@@ -9,8 +9,19 @@ const SUMMARY_EXCERPT_BYTES: usize = 240;
 
 pub(super) fn live_snapshot(entry: &LiveEntry) -> SubagentSnapshot {
     let mut snap = entry.snapshot.clone();
-    if snap.status.is_active() {
-        snap.elapsed_ms = entry.started_at.elapsed().as_millis() as u64;
+    match snap.status {
+        SubagentStatus::WaitingForSlot => {
+            snap.elapsed_ms = 0;
+            snap.wait_elapsed_ms = entry.queued_at.elapsed().as_millis() as u64;
+        }
+        SubagentStatus::Running | SubagentStatus::WaitingApproval => {
+            snap.elapsed_ms = entry
+                .active_started_at
+                .unwrap_or(entry.started_at)
+                .elapsed()
+                .as_millis() as u64;
+        }
+        SubagentStatus::Completed | SubagentStatus::Failed | SubagentStatus::Stopped => {}
     }
     snap
 }
@@ -32,6 +43,17 @@ pub(super) fn excerpt(text: &str) -> String {
 /// Human-readable one-line summary of a subagent's current activity.
 pub fn format_activity(activity: &SubagentActivity) -> String {
     match activity {
+        SubagentActivity::WaitingForSlot {
+            in_use,
+            limit,
+            queue_position,
+        } => {
+            if *queue_position > 1 {
+                format!("waiting for slot (#{queue_position}, {in_use}/{limit} busy)")
+            } else {
+                format!("waiting for slot ({in_use}/{limit} busy)")
+            }
+        }
         SubagentActivity::Tool { name, detail } if detail.is_empty() => name.clone(),
         SubagentActivity::Tool { name, detail } => format!("{name} {detail}"),
         SubagentActivity::Waiting => "waiting".to_owned(),

@@ -171,6 +171,20 @@ impl Policy {
                 "Folder resolves outside the host workspace".into(),
             ));
         }
+        Ok(Self::within(options, host_root, root))
+    }
+
+    /// The policy of a subagent's checkout, which Builder makes at the top of
+    /// the repository: outside the host's folder when that is a part of it.
+    pub(super) fn for_checkout(
+        options: &RemoteOptions,
+        checkout: &Path,
+    ) -> Result<Self, FileError> {
+        let root = dunce::canonicalize(checkout)?;
+        Ok(Self::within(options, root.clone(), root))
+    }
+
+    fn within(options: &RemoteOptions, host_root: PathBuf, root: PathBuf) -> Self {
         let ignore_root = root
             .ancestors()
             .take_while(|folder| folder.starts_with(&host_root))
@@ -178,7 +192,7 @@ impl Policy {
             .find(|folder| std::fs::symlink_metadata(folder.join(".git")).is_ok())
             .unwrap_or(&host_root)
             .to_owned();
-        Ok(Self {
+        Self {
             host_root,
             root,
             ignore_root,
@@ -188,7 +202,7 @@ impl Policy {
                 .collect(),
             global: Gitignore::global().0,
             rules: Mutex::new(HashMap::new()),
-        })
+        }
     }
 
     /// The canonical chat folder root guarded by this policy.

@@ -44,6 +44,7 @@ pub(super) async fn proxy(State(shared): State<Arc<Shared>>, request: Request) -
     {
         return *response;
     }
+    let is_mcp_frame = method == Method::GET && request.uri().path() == "/api/mcp/apps/frame";
     let path = request
         .uri()
         .path_and_query()
@@ -123,9 +124,14 @@ pub(super) async fn proxy(State(shared): State<Arc<Shared>>, request: Request) -
         Ok(Ok(device_response)) => {
             let status =
                 StatusCode::from_u16(device_response.status).unwrap_or(StatusCode::BAD_GATEWAY);
+            let content_type = if is_mcp_frame && status == StatusCode::OK {
+                "text/html; charset=utf-8"
+            } else {
+                "application/json; charset=utf-8"
+            };
             (
                 status,
-                [("content-type", "application/json; charset=utf-8")],
+                [("content-type", content_type)],
                 Body::from(device_response.body),
             )
                 .into_response()

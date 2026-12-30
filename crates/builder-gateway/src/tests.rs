@@ -1182,3 +1182,94 @@ async fn duplicate_auth_secret_or_origin_headers_are_rejected() {
     );
     server.abort();
 }
+
+#[tokio::test]
+async fn mcp_apps_frame_uses_html_content_type_and_isolated_csp_while_main_page_stays_locked() {
+    let (_data, origin, server) = start().await;
+    let client = Client::new();
+
+    // Main page keeps x-frame-options: DENY, frame-ancestors 'none', and adds frame-src 'self'.
+    let index = client
+        .get(&origin)
+        .header("Remote-User", "owner")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(index.status(), StatusCode::OK);
+    assert_eq!(index.headers()["x-frame-options"], "DENY");
+    let main_csp = index.headers()["content-security-policy"].to_str().unwrap();
+    assert!(main_csp.contains("frame-ancestors 'none'"), "{main_csp}");
+    assert!(main_csp.contains("frame-src 'self'"), "{main_csp}");
+
+    // Connect a mock host so the gateway proxies /api/mcp/apps/frame cleanly.
+    let code = invitation(&client, &origin).await;
+    let socket_url = origin.replace("http://", "ws://") + "/api/gateway/connect";
+    let (mut host, _) = connect_async(&socket_url).await.unwrap();
+    host.send(ClientMessage::Text(
+        serde_json::to_string(&HostMessage::Hello {
+            protocol: PROTOCOL_VERSION,
+            device_id: Uuid::new_v4().to_string(),
+            device_name: "test computer".into(),
+            credential: Credential::Enroll { code },
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let _ = host.next().await.unwrap().unwrap();
+
+    let req_client = client.clone();
+    let req_origin = origin.clone();
+    let browser = tokio::spawn(async move {
+        req_client
+            .get(format!("{req_origin}/api/mcp/apps/frame"))
+            .header("Remote-User", "owner")
+            .send()
+            .await
+            .unwrap()
+    });
+    let req: GatewayMessage = serde_json::from_str(
+        host.next()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap()
+            .as_str(),
+    )
+    .unwrap();
+    let GatewayMessage::Request {
+        request_id, path, ..
+    } = req
+    else {
+        panic!("expected gateway request");
+    };
+    assert_eq!(path, "/api/mcp/apps/frame");
+    host.send(ClientMessage::Text(
+        serde_json::to_string(&HostMessage::Response {
+            request_id,
+            status: 200,
+            body: "<!doctype html><html><body>frame</body></html>".into(),
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    let frame = browser.await.unwrap();
+    assert_eq!(frame.status(), StatusCode::OK);
+    assert_eq!(frame.headers()["content-type"], "text/html; charset=utf-8");
+    assert!(
+        !frame.headers().contains_key("x-frame-options"),
+        "frame must omit x-frame-options: DENY"
+    );
+    let frame_csp = frame.headers()["content-security-policy"].to_str().unwrap();
+    assert!(frame_csp.contains("frame-ancestors 'self'"), "{frame_csp}");
+    assert!(frame_csp.contains("default-src 'none'"), "{frame_csp}");
+    assert!(frame_csp.contains("form-action 'none'"), "{frame_csp}");
+
+    drop(host);
+    server.abort();
+}

@@ -27,6 +27,7 @@ pub struct McpManager {
     config: McpConfig,
     slots: Mutex<HashMap<String, ClientSlot>>,
     tool_cache: Mutex<BTreeMap<String, Vec<McpToolSpec>>>,
+    ui_tools_cache: Mutex<HashMap<String, BTreeMap<String, String>>>,
     info_cache: Mutex<HashMap<String, McpServerInfo>>,
     last_errors: Mutex<HashMap<String, String>>,
     tool_warnings: Mutex<HashMap<String, Vec<String>>>,
@@ -40,6 +41,7 @@ impl McpManager {
             config,
             slots: Mutex::new(HashMap::new()),
             tool_cache: Mutex::new(BTreeMap::new()),
+            ui_tools_cache: Mutex::new(HashMap::new()),
             info_cache: Mutex::new(HashMap::new()),
             last_errors: Mutex::new(HashMap::new()),
             tool_warnings: Mutex::new(HashMap::new()),
@@ -72,6 +74,11 @@ impl McpManager {
     /// Returns true when no enabled MCP servers are configured.
     pub fn is_empty(&self) -> bool {
         self.config.is_empty()
+    }
+
+    /// Returns true when at least one configured MCP server is enabled.
+    pub fn has_enabled_servers(&self) -> bool {
+        self.config.enabled_servers().next().is_some()
     }
 
     async fn get_or_create_slot(&self, server_name: &str) -> ClientSlot {
@@ -141,14 +148,18 @@ impl McpManager {
 
     /// List tools for one configured server (lazily connecting it if needed).
     pub async fn list_tools(&self, server_name: &str) -> Result<Vec<McpToolSpec>> {
-        let listing: McpToolList = self
-            .with_connected_client(server_name, |client| Box::pin(client.list_tools()))
+        let (listing, ui_links): (McpToolList, BTreeMap<String, String>) = self
+            .with_connected_client(server_name, |client| Box::pin(client.list_tools_with_ui()))
             .await?;
         let McpToolList { tools, warnings } = listing;
         self.tool_warnings
             .lock()
             .await
             .insert(server_name.to_owned(), warnings);
+        self.ui_tools_cache
+            .lock()
+            .await
+            .insert(server_name.to_owned(), ui_links);
         self.tool_cache
             .lock()
             .await
@@ -208,6 +219,28 @@ impl McpManager {
         }
         all.sort_by(|a, b| a.server.cmp(&b.server).then_with(|| a.uri.cmp(&b.uri)));
         (all, errors)
+    }
+
+    /// Discover `ui://` MCP App resources across all enabled servers.
+    pub async fn discover_ui_apps(&self) -> (Vec<McpResource>, Vec<(String, String)>) {
+        let (resources, errors) = self.discover_all_resources().await;
+        let apps = resources
+            .into_iter()
+            .filter(McpResource::is_ui_app)
+            .collect();
+        (apps, errors)
+    }
+
+    /// Cached `(server, tool_name) -> ui://...` links observed from `tools/list`.
+    pub async fn ui_tool_links(&self) -> BTreeMap<(String, String), String> {
+        let cache = self.ui_tools_cache.lock().await;
+        let mut out = BTreeMap::new();
+        for (server, tools) in cache.iter() {
+            for (tool, uri) in tools {
+                out.insert((server.clone(), tool.clone()), uri.clone());
+            }
+        }
+        out
     }
 
     /// Read one resource URI from a named MCP server via `resources/read`.

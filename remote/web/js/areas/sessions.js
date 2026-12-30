@@ -1,6 +1,6 @@
 // The chat list (date-grouped with hover quick actions), and opening a chat.
 import { api } from '../core/api.js';
-import { autoGrowPrompt, controls, drafts, saveDraft } from '../core/composer.js';
+import { autoGrowPrompt, controls, drafts, renderDiffComments, saveDraft } from '../core/composer.js';
 import { $, el, error, guard, notice, setChildren, setText } from '../core/dom.js';
 import { setDrawer } from '../core/drawer.js';
 import { icon } from '../core/icons.js';
@@ -8,7 +8,7 @@ import { setInspectorTab } from '../core/inspector.js';
 import { resetChanges } from './changes.js';
 import { renderAttachments, resetDrawerFiles } from './files.js';
 import { syncComposerModels } from './models.js';
-import { active, app, draftKey, phaseLabel } from '../core/state.js';
+import { active, app, draftKey, notifySessionOpen, phaseLabel } from '../core/state.js';
 import { history, renderMessages, scrollToEnd } from './transcript.js';
 
 let listVersion = 0, nextSessions = null, searchTimer, sessionActionHandler = null;
@@ -130,9 +130,10 @@ export async function openSession(id, title) {
   $('chat-tools').open = false;
   if (!id) { app.planMode = false; app.planFor = ''; }
   app.selected = id; app.epoch++; app.info = null; app.newModel = ''; app.viewLimited = false; app.items = []; app.nextBefore = null; app.historyKey = ''; app.metaKey = ''; app.attachments = []; renderAttachments();
-  resetDrawerFiles(); resetChanges();
+  resetDrawerFiles(); resetChanges(); renderDiffComments();
   $('prompt').value = drafts.get(draftKey()) || ''; autoGrowPrompt(); $('title').textContent = title || 'New conversation';
   renderMessages(); renderSessions();
+  notifySessionOpen(id);
   try {
     if (id) {
       const version = app.epoch; await Promise.all([history(), metadata()]); if (version !== app.epoch) return;

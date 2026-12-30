@@ -202,8 +202,9 @@ pub fn fit_for_models(data: &[u8]) -> Result<Cow<'_, [u8]>, String> {
     })
 }
 
-fn shrink(data: &[u8]) -> image::ImageResult<Vec<u8>> {
-    use image::{ImageDecoder, ImageFormat, ImageReader, Limits, imageops::FilterType};
+/// The picture turned the right way up, within the decoding limits.
+fn decode(data: &[u8]) -> image::ImageResult<(image::DynamicImage, Option<image::ImageFormat>)> {
+    use image::{ImageDecoder, ImageReader, Limits};
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_SIDE);
     limits.max_image_height = Some(MAX_SIDE);
@@ -215,6 +216,42 @@ fn shrink(data: &[u8]) -> image::ImageResult<Vec<u8>> {
     let orientation = decoder.orientation()?;
     let mut picture = image::DynamicImage::from_decoder(decoder)?;
     picture.apply_orientation(orientation);
+    Ok((picture, format))
+}
+
+/// A small copy of a picture, to draw in a terminal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Thumbnail {
+    pub width: u32,
+    pub height: u32,
+    /// Four bytes a pixel, row by row.
+    pub rgba: Vec<u8>,
+}
+
+/// `data` scaled to fit `side` pixels each way, or `None` when it cannot be
+/// decoded or is larger than a message accepts.
+pub fn thumbnail(data: &[u8], side: u32) -> Option<Thumbnail> {
+    let (width, height) = dimensions(data)?;
+    if u64::from(width) * u64::from(height) > MAX_PIXELS {
+        return None;
+    }
+    let (picture, _) = decode(data).ok()?;
+    let small = if picture.width().max(picture.height()) > side {
+        picture.thumbnail(side, side)
+    } else {
+        picture
+    }
+    .into_rgba8();
+    Some(Thumbnail {
+        width: small.width(),
+        height: small.height(),
+        rgba: small.into_raw(),
+    })
+}
+
+fn shrink(data: &[u8]) -> image::ImageResult<Vec<u8>> {
+    use image::{ImageFormat, imageops::FilterType};
+    let (picture, format) = decode(data)?;
     let (w, h) = (f64::from(picture.width()), f64::from(picture.height()));
     let scale = (f64::from(FIT_LONG_SIDE) / w.max(h))
         .min((FIT_AREA as f64 / (w * h)).sqrt())
@@ -567,6 +604,16 @@ pub(crate) mod tests {
                 ..saved.clone()
             }
         );
+    }
+
+    #[test]
+    fn a_thumbnail_is_small_and_an_unreadable_or_huge_picture_has_none() {
+        let jpeg = encode(&screenshot(600, 300), image::ImageFormat::Jpeg);
+        let small = thumbnail(&jpeg, 64).unwrap();
+        assert_eq!((small.width, small.height), (64, 32));
+        assert_eq!(small.rgba.len(), 64 * 32 * 4);
+        assert_eq!(thumbnail(&png(4, 3), 64), None, "no pixels");
+        assert_eq!(thumbnail(&png(16_000, 16_000), 64), None, "too large");
     }
 
     fn gif(width: u16, height: u16) -> Vec<u8> {

@@ -7,12 +7,28 @@
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-1.95%2B-ea8d55.svg" alt="Rust 1.95+"></a>
 </p>
 
-![Builder in a browser](docs/design/refinement/browser.png)
+![Builder in a browser](docs/design/screenshots/browser.png)
 
 Builder reads and edits code, runs commands, and reviews changes. It works with
 llama.cpp, Ollama, LM Studio, vLLM and other OpenAI-compatible servers, and with
 OpenAI, Anthropic, Gemini, OpenRouter, DeepSeek and xAI. Sessions are saved on
 your machine, so you can stop, resume and undo.
+
+## Interfaces
+
+### Terminal
+
+Runs in your normal scrollback. Below the chat you see the running subagents and
+the tools the last turn used. Type while a turn runs to queue the next message,
+use `@` to attach a file, and choose which parts of an edit to accept.
+
+![Builder in a terminal](docs/design/screenshots/terminal.png)
+
+### Browser
+
+`builder remote` serves the same chats to a browser. It shows each subagent and
+what it has changed in its worktree, side-by-side diffs you can comment on, and a
+slider to look back at earlier turns and fork from one.
 
 ## Install
 

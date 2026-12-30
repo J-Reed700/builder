@@ -215,53 +215,70 @@ impl<'a> Chat<'a> {
     /// compaction the line has to wait for. `None` once they leave.
     async fn next_prompt(&mut self) -> Result<Option<String>> {
         loop {
-            let prompt = match self.read().await? {
-                Input::Submit(prompt) => {
-                    self.deliveries_held = false;
-                    prompt
-                }
-                Input::SubagentApproval => {
-                    self.answer_approval();
-                    continue;
-                }
-                Input::SubagentCompleted => {
-                    self.deliver_reports().await;
-                    continue;
-                }
-                Input::InspectSubagent(session_id) => {
-                    if let Err(error) = inspect_subagent_transcript(
-                        self.agent,
-                        self.store,
-                        &self.subagents,
-                        &session_id,
-                        self.plain,
-                    ) {
-                        report(&error);
+            // What was queued behind a turn that stopped goes back to the
+            // composer: whether it still applies is the person's to say.
+            if self
+                .store
+                .messages(&self.agent.session)
+                .is_ok_and(|messages| pending(&messages))
+            {
+                builder::terminal::input::recall_queued_prompts();
+            }
+            let prompt = if let Some(queued) = builder::terminal::input::pop_queued_prompt() {
+                self.deliveries_held = false;
+                self.editor.remember_text(&queued);
+                let preview = ui::safe(&queued.split_whitespace().collect::<Vec<_>>().join(" "));
+                eprintln!("\n  {} {}", style("↳ Running queued:").cyan(), preview);
+                queued
+            } else {
+                match self.read().await? {
+                    Input::Submit(prompt) => {
+                        self.deliveries_held = false;
+                        prompt
                     }
-                    continue;
-                }
-                Input::StopSubagent(call_id) => {
-                    if self.subagents.stop(&self.agent.session, &call_id) {
-                        println!("\n  Stopped subagent.");
+                    Input::SubagentApproval => {
+                        self.answer_approval();
+                        continue;
                     }
-                    continue;
-                }
-                Input::Exit => {
-                    self.cancel_compaction().await;
-                    return Ok(None);
-                }
-                // An interrupt stops a running compaction, or else leaves.
-                Input::Interrupt => {
-                    if self
-                        .compaction
-                        .as_ref()
-                        .is_none_or(CompactionTask::finished)
-                    {
+                    Input::SubagentCompleted => {
+                        self.deliver_reports().await;
+                        continue;
+                    }
+                    Input::InspectSubagent(session_id) => {
+                        if let Err(error) = inspect_subagent_transcript(
+                            self.agent,
+                            self.store,
+                            &self.subagents,
+                            &session_id,
+                            self.plain,
+                        ) {
+                            report(&error);
+                        }
+                        continue;
+                    }
+                    Input::StopSubagent(call_id) => {
+                        if self.subagents.stop(&self.agent.session, &call_id) {
+                            println!("\n  Stopped subagent.");
+                        }
+                        continue;
+                    }
+                    Input::Exit => {
                         self.cancel_compaction().await;
                         return Ok(None);
                     }
-                    self.cancel_compaction().await;
-                    continue;
+                    // An interrupt stops a running compaction, or else leaves.
+                    Input::Interrupt => {
+                        if self
+                            .compaction
+                            .as_ref()
+                            .is_none_or(CompactionTask::finished)
+                        {
+                            self.cancel_compaction().await;
+                            return Ok(None);
+                        }
+                        self.cancel_compaction().await;
+                        continue;
+                    }
                 }
             };
             let line = prompt.trim();
@@ -777,6 +794,8 @@ impl<'a> Chat<'a> {
     /// ([`session::Session::clear`]).
     async fn clear(&mut self) {
         self.pause_upkeep().await;
+        ui::timeline::clear_session_timeline();
+        ui::subagent_dock::clear_session_monitor();
         let session::Cleared {
             archived,
             uncertain,

@@ -16,9 +16,11 @@ function atEnd() {
 export function scrollToEnd() {
   const pane = document.querySelector('.conversation'), page = document.scrollingElement;
   pane.scrollTop = pane.scrollHeight; if (page) page.scrollTop = page.scrollHeight;
-  $('jump-latest').hidden = true;
+  $('jump-latest').hidden = true; following = true;
 }
-function updateJumpButton() { $('jump-latest').hidden = !app.items.length || atEnd(); }
+// Whether the latest message was in view when the reader last scrolled.
+let following = true;
+function updateJumpButton() { following = atEnd(); $('jump-latest').hidden = !app.items.length || following; }
 
 export function renderMessages() {
   const bottom = atEnd();
@@ -48,5 +50,8 @@ export async function history(older = false) {
 
 $('jump-latest').onclick = () => scrollToEnd();
 document.querySelector('.conversation').addEventListener('scroll', updateJumpButton);
+document.addEventListener('scroll', updateJumpButton);
+// A message box that grows, as with an attached comment, takes its room from the chat.
+new ResizeObserver(() => { if (following) scrollToEnd(); }).observe(document.querySelector('footer'));
 $('older').onclick = guard(() => history(true));
 $('archived').onchange = () => { app.epoch++; app.viewLimited = false; app.items = []; app.nextBefore = null; renderMessages(); guard(() => history())(); };

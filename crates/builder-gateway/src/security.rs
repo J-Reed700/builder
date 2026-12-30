@@ -177,20 +177,34 @@ pub(super) fn constant_time_equal(left: &str, right: &str) -> bool {
 }
 
 pub(super) async fn security_headers(request: Request, next: Next) -> Response {
+    let is_mcp_frame = request.uri().path() == "/api/mcp/apps/frame";
     let mut response = next.run(request).await;
     for (key, value) in [
         ("cache-control", "no-store"),
         ("x-content-type-options", "nosniff"),
         ("referrer-policy", "no-referrer"),
-        ("x-frame-options", "DENY"),
-        (
-            "content-security-policy",
-            "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
-        ),
     ] {
         response
             .headers_mut()
             .insert(key, HeaderValue::from_static(value));
+    }
+    if is_mcp_frame {
+        response.headers_mut().insert(
+            "content-security-policy",
+            HeaderValue::from_static(
+                "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'",
+            ),
+        );
+    } else {
+        response
+            .headers_mut()
+            .insert("x-frame-options", HeaderValue::from_static("DENY"));
+        response.headers_mut().insert(
+            "content-security-policy",
+            HeaderValue::from_static(
+                "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; frame-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+            ),
+        );
     }
     response
 }

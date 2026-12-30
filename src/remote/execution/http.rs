@@ -49,7 +49,20 @@ pub(crate) fn router() -> Router<Arc<Shared>> {
         .route("/api/events", get(events))
         .route("/api/run", post(start))
         .route("/api/pause", post(pause))
-        .route("/api/approval", post(approval))
+        .route("/api/approval", post(approval_dispatch))
+}
+
+async fn approval_dispatch(
+    State(shared): State<Arc<Shared>>,
+    bytes: axum::body::Bytes,
+) -> Response {
+    if let Some(response) = crate::remote::mcp_apps::try_answer_approval(&shared, &bytes).await {
+        return response;
+    }
+    match Json::<super::approvals::ApprovalReply>::from_bytes(&bytes) {
+        Ok(reply) => approval(State(shared), reply).await,
+        Err(rejection) => rejection.into_response(),
+    }
 }
 
 /// Build the pure read-only status snapshot shared by `GET /api/status` and
@@ -86,7 +99,8 @@ pub(super) fn status_payload(shared: &Shared) -> Value {
             })
             .collect()
     };
-    json!({
+    let mcp_app_approvals = crate::remote::mcp_apps::pending_approvals(shared);
+    let mut payload = json!({
         "workspace": shared.options.workspace,
         "root": shared.options.workspace,
         "approval_mode": shared.options.approval.name(),
@@ -97,8 +111,15 @@ pub(super) fn status_payload(shared: &Shared) -> Value {
         "subagents": subagents,
         "subagent_version": subagent_version,
         "subagent_approvals": subagent_approvals,
+        "subagent_slots": shared.subagents.slot_summary(),
         "max_concurrent_runs": MAX_RUNS
-    })
+    });
+    if !mcp_app_approvals.is_empty()
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("mcp_app_approvals".into(), Value::Array(mcp_app_approvals));
+    }
+    payload
 }
 
 /// Pure read-only status snapshot. Subagent approval draining and completion

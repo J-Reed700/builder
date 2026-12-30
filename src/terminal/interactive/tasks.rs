@@ -4,7 +4,7 @@ use super::compaction::CompactionTask;
 use anyhow::Result;
 use builder::terminal::input::{
     ComposerPoll,
-    subagents::{AgentRow, AgentRowStatus},
+    subagents::{AgentRow, AgentRowStatus, SlotSummaryRow},
     tasks::{
         TaskEntry, TasksOutcome, TranscriptOutcome, TranscriptView, browse_tasks, view_transcript,
     },
@@ -55,11 +55,17 @@ impl ComposerPoll for InteractivePoll<'_> {
             id: "main".into(),
             session_id: self.parent_session.clone(),
             description: "Main session".into(),
+            model: String::new(),
             activity: "ready".into(),
             actions: 0,
             context_used: self.main_context_used,
             context_window: Some(self.main_context_window),
+            total_tokens: 0,
             elapsed_ms: 0,
+            wait_elapsed_ms: 0,
+            slot_in_use: None,
+            slot_limit: None,
+            queue_position: None,
             status: AgentRowStatus::Idle,
             is_main: true,
         });
@@ -67,6 +73,10 @@ impl ComposerPoll for InteractivePoll<'_> {
             rows.push(snapshot_to_row(snap));
         }
         Some((version, rows))
+    }
+
+    fn slot_summary(&mut self) -> Vec<SlotSummaryRow> {
+        slot_summary_rows(&self.subagents)
     }
 
     fn has_pending_approval(&mut self) -> bool {
@@ -97,8 +107,22 @@ impl ComposerPoll for InteractivePoll<'_> {
     }
 }
 
-fn snapshot_to_row(snap: SubagentSnapshot) -> AgentRow {
+pub(super) fn slot_summary_rows(subagents: &SubagentManager) -> Vec<SlotSummaryRow> {
+    subagents
+        .slot_summary()
+        .into_iter()
+        .map(|s| SlotSummaryRow {
+            endpoint_key: s.endpoint_key,
+            in_use: s.in_use,
+            limit: s.limit,
+            queued: s.queued,
+        })
+        .collect()
+}
+
+pub(super) fn snapshot_to_row(snap: SubagentSnapshot) -> AgentRow {
     let status = match snap.status {
+        SubagentStatus::WaitingForSlot => AgentRowStatus::WaitingForSlot,
         SubagentStatus::Running => AgentRowStatus::Running,
         SubagentStatus::WaitingApproval => AgentRowStatus::WaitingApproval,
         SubagentStatus::Failed => AgentRowStatus::Failed,
@@ -109,11 +133,17 @@ fn snapshot_to_row(snap: SubagentSnapshot) -> AgentRow {
         id: snap.call_id,
         session_id: snap.session_id,
         description: snap.description,
+        model: snap.model,
         activity: snap.activity,
         actions: snap.actions,
         context_used: snap.context_used,
         context_window: snap.context_window,
+        total_tokens: snap.total_tokens,
         elapsed_ms: snap.elapsed_ms,
+        wait_elapsed_ms: snap.wait_elapsed_ms,
+        slot_in_use: snap.slot_in_use,
+        slot_limit: snap.slot_limit,
+        queue_position: snap.queue_position,
         status,
         is_main: false,
     }

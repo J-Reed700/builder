@@ -95,23 +95,59 @@ impl Renderer {
                 )
                 .map(|c| format!(" · {c}"))
                 .unwrap_or_default();
+                let tok = if status.total_tokens > 0 {
+                    format!(
+                        " · {} tok",
+                        crate::terminal::ui::compact_count(status.total_tokens)
+                    )
+                } else {
+                    String::new()
+                };
+                let stage = if matches!(
+                    status.activity,
+                    builder_app::agent::SubagentActivity::WaitingForSlot { .. }
+                ) {
+                    "waiting for slot".to_owned()
+                } else {
+                    subagent_round(status.round, status.reporting)
+                };
                 format!(
-                    "Subagent  {} · {} · {} actions{ctx} · {}",
+                    "Subagent  {} · {stage} · {} actions{ctx}{tok} · {}",
                     status.description,
-                    subagent_round(status.round, status.reporting),
                     status.actions,
                     subagent_activity(&status.activity)
                 )
             }
             (running, Some(status)) => {
+                let waiting = self
+                    .subagents
+                    .values()
+                    .filter(|s| {
+                        matches!(
+                            s.activity,
+                            builder_app::agent::SubagentActivity::WaitingForSlot { .. }
+                        )
+                    })
+                    .count();
+                let total_tok: u64 = self.subagents.values().map(|s| s.total_tokens).sum();
                 let ctx = crate::terminal::input::subagents::format_context(
                     status.context_used,
                     status.context_window,
                 )
                 .map(|c| format!(" · {c}"))
                 .unwrap_or_default();
+                let tok = if total_tok > 0 {
+                    format!(" · {} tok", crate::terminal::ui::compact_count(total_tok))
+                } else {
+                    String::new()
+                };
+                let wait_note = if waiting > 0 {
+                    format!(", {waiting} waiting for slot")
+                } else {
+                    String::new()
+                };
                 format!(
-                    "{} running ({subagents} subagents, {} actions) · {}: {}{ctx}",
+                    "{} running ({subagents} subagents{wait_note}, {} actions){tok} · {}: {}{ctx}",
                     running.len(),
                     self.subagents.values().map(|s| s.actions).sum::<usize>(),
                     status.description,
@@ -150,6 +186,7 @@ impl Renderer {
     }
 
     pub(super) fn clear_spinner(&mut self) {
+        self.clear_monitor_dock();
         if let Some(spinner) = self.spinner.take() {
             spinner.finish_and_clear();
         }
@@ -158,6 +195,7 @@ impl Renderer {
     }
 
     pub(super) fn start_summary_bar(&mut self) {
+        self.clear_monitor_dock();
         let palette = theme::current().palette;
         let fill = palette.accent.ansi256;
         let track = palette.border.ansi256;
@@ -174,9 +212,11 @@ impl Renderer {
         bar.enable_steady_tick(std::time::Duration::from_millis(120));
         self.spinner = Some(bar);
         self.summary_bar = true;
+        self.osc_progress.set_indeterminate();
     }
 
     pub(super) fn start_spinner(&mut self, message: String, tracks_activity: bool) {
+        self.clear_monitor_dock();
         let accent = theme::current().palette.accent.ansi256;
         let spinner = indicatif::ProgressBar::new_spinner();
         let style = if tracks_activity {
@@ -202,6 +242,10 @@ impl Renderer {
         spinner.set_message(self.spinner_fit(&message));
         spinner.enable_steady_tick(std::time::Duration::from_millis(120));
         self.spinner = Some(spinner);
+        self.osc_progress.set_indeterminate();
+        if self.sync_session_monitor && !self.running.is_empty() {
+            self.draw_monitor_dock();
+        }
     }
 
     pub(super) fn record_model_activity(&self) {

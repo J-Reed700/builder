@@ -10,6 +10,11 @@ use builder_store::Session;
 /// What a subagent is doing, as a lowercase phrase.
 pub fn subagent_activity(activity: &SubagentActivity) -> String {
     match activity {
+        SubagentActivity::WaitingForSlot {
+            in_use,
+            limit,
+            queue_position,
+        } => format!("waiting for slot ({in_use}/{limit} slots busy · #{queue_position})"),
         SubagentActivity::Tool { name, detail } => format!("{} {detail}", name.replace('_', " ")),
         SubagentActivity::Waiting => "waiting for the model".into(),
         SubagentActivity::Reading { processed, total } => format!(
@@ -274,6 +279,14 @@ mod tests {
         assert_eq!(
             subagent_activity(&SubagentActivity::Waiting),
             "waiting for the model"
+        );
+        assert_eq!(
+            subagent_activity(&SubagentActivity::WaitingForSlot {
+                in_use: 1,
+                limit: 1,
+                queue_position: 2,
+            }),
+            "waiting for slot (1/1 slots busy · #2)"
         );
         assert_eq!(subagent_activity(&SubagentActivity::Thinking), "thinking");
         assert_eq!(

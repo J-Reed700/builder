@@ -3,6 +3,7 @@ import { $, el, error, folderLabel, setText } from './dom.js';
 import { icon } from './icons.js';
 import { renderInspector } from './inspector.js';
 import { prose } from './markdown.js';
+import { isActiveTurn } from './messages.js';
 import { active, app, busy, compacting, draftKey, phaseLabel, state } from './state.js';
 
 export const drafts = new Map();
@@ -21,6 +22,42 @@ export function saveDraft() {
   if (value && !drafts.has(key) && drafts.size >= 64) { error('64 unsent chat drafts are open. Send or clear a draft before opening another.'); return false; }
   if (value) drafts.set(key, value); else drafts.delete(key);
   return true;
+}
+
+// Comments on lines of a diff, waiting to go with the next message of their chat.
+const diffComments = new Map();
+export const attachedComments = () => diffComments.get(draftKey()) || [];
+
+export function setDiffComments(comments, key = draftKey()) {
+  if (comments.length) diffComments.set(key, comments); else diffComments.delete(key);
+  renderDiffComments();
+}
+
+export function clearDiffComments() {
+  diffComments.clear();
+  renderDiffComments();
+}
+
+/** A comment as the agent reads it: which line, of which version of the file. */
+export function commentText({ path, line, removed, text, worktree, comment }) {
+  const quoted = removed ? ` (removed line, was \`${text.trim().slice(0, 200)}\`)` : '';
+  const place = worktree ? ` in the worktree of subagent "${worktree}"` : '';
+  return `${path}:${line}${quoted}${place}: ${comment}`;
+}
+
+export function renderDiffComments() {
+  const box = $('attached-comments'), comments = attachedComments();
+  box.hidden = !comments.length;
+  box.replaceChildren(...comments.map(item => {
+    const chip = el('span', 'comment-chip');
+    const remove = el('button', 'quiet');
+    remove.type = 'button';
+    remove.setAttribute('aria-label', `Remove comment ${item.path}:${item.line}`);
+    remove.append(icon('close'));
+    remove.onclick = () => setDiffComments(attachedComments().filter(c => c.id !== item.id));
+    chip.append(el('span', '', commentText(item)), remove);
+    return chip;
+  }));
 }
 
 const previewCache = new WeakMap(), todoCache = new WeakMap();
@@ -64,7 +101,7 @@ export function controls() {
   $('archive-option').hidden = !app.selected;
   $('empty').hidden = app.items.length > 0 || busy(); $('chat-tools').hidden = !app.selected;
   for (const id of ['rename', 'archive-chat', 'rewind', 'undo', 'clear-chat', 'compact']) $(id).disabled = pending || busy() || s.phase === 'maintaining' || !app.info;
-  const noUserTurn = !!archived || !app.items.some(e => e.active && e.message.role === 'user');
+  const noUserTurn = !!archived || !app.items.some(isActiveTurn);
   $('rewind').disabled ||= noUserTurn;
   $('undo').disabled ||= noUserTurn;
   $('clear-chat').disabled ||= noUserTurn;
@@ -116,7 +153,9 @@ export function controls() {
 
 // The card says what each choice grants, in the host's own words, as visible text.
 function renderApproval(approval, runId) {
-  const activeApproval = approval || app.subagentApprovals.find(a => a.session_id === app.selected);
+  const activeApproval = approval
+    || app.subagentApprovals.find(a => a.session_id === app.selected)
+    || app.mcpAppApprovals.find(a => !a.session_id || a.session_id === app.selected);
   const card = $('approval');
   card.hidden = !activeApproval;
   if (!activeApproval) {
@@ -129,8 +168,13 @@ function renderApproval(approval, runId) {
   card.dataset.runId = approval ? (runId || '') : '';
   card.dataset.isRunApproval = approval ? '1' : '';
   const source = $('approval-source');
-  source.hidden = !activeApproval.subagent_description;
-  source.textContent = activeApproval.subagent_description ? `Subagent: ${activeApproval.subagent_description}` : '';
+  const sourceLabel = activeApproval.subagent_description
+    ? `Subagent: ${activeApproval.subagent_description}`
+    : activeApproval.server
+      ? `MCP App: ${activeApproval.server}`
+      : '';
+  source.hidden = !sourceLabel;
+  source.textContent = sourceLabel;
   $('action').textContent = activeApproval.description;
   $('allow-grant').hidden = !activeApproval.grant;
   if (activeApproval.grant) setText($('allow-grant'), `Allow ${activeApproval.grant.label} for this chat`);
