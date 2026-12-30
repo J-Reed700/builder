@@ -52,7 +52,7 @@ class Endpoint(http.server.BaseHTTPRequestHandler):
 
 
 def main():
-    binary = Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/builder").resolve()
+    binary = Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/solder").resolve()
     endpoint = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Endpoint)
     with tempfile.TemporaryDirectory(prefix="builder-interrupt-") as directory:
         root = Path(directory)

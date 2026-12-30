@@ -29,7 +29,7 @@ fn export_returns_original_active_messages_after_compaction() {
             ],
         )
         .unwrap();
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_builder"))
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_solder"))
         .arg("--home")
         .arg(home.path())
         .args(["export", &id, "--json"])

@@ -10,7 +10,7 @@ use std::process::Command;
 fn explicit_home_remains_self_contained_even_with_xdg_set() {
     let portable = tempfile::tempdir().unwrap();
     let other = tempfile::tempdir().unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_builder"))
+    let output = Command::new(env!("CARGO_BIN_EXE_solder"))
         .env("XDG_CONFIG_HOME", other.path())
         .args([
             "--home",
@@ -54,7 +54,7 @@ fn default_cli_migrates_config_and_keeps_sessions_in_existing_data_directory() {
         .unwrap();
     drop(store);
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_builder"))
+        Command::new(env!("CARGO_BIN_EXE_solder"))
             .env_remove("BUILDER_HOME")
             .env("HOME", user.path())
             .env("XDG_CONFIG_HOME", &xdg)

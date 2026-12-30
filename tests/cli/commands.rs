@@ -128,7 +128,7 @@ impl Cli {
 }
 
 async fn builder(home: &Path, workspace: &Path, args: &[&str]) -> Output {
-    tokio::process::Command::new(env!("CARGO_BIN_EXE_builder"))
+    tokio::process::Command::new(env!("CARGO_BIN_EXE_solder"))
         .env_remove("BUILDER_HOME")
         .arg("--home")
         .arg(home)
@@ -513,7 +513,7 @@ async fn config_connect_anthropic_reads_the_api_key_and_not_a_subscription_token
     let run = |var: (&'static str, &'static str)| {
         let home = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
-        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_builder"));
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_solder"));
         command
             .env_remove("BUILDER_HOME")
             .env_remove("ANTHROPIC_API_KEY")
@@ -551,7 +551,7 @@ async fn config_token_refuses_a_subscription_token_and_stores_an_api_key() {
         .run(&["config", "connect", "anthropic"])
         .await);
     let token = |value: &'static str| {
-        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_builder"));
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_solder"));
         command
             .env_remove("BUILDER_HOME")
             .arg("--home")
@@ -1281,7 +1281,7 @@ async fn run_loads_workspace_instructions_fits_the_context_and_reads_stdin_promp
     );
     drop(store);
 
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_builder"))
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_solder"))
         .env_remove("BUILDER_HOME")
         .args([
             "--home",
@@ -1378,7 +1378,7 @@ async fn resume_and_daemon_report_missing_sessions_and_misused_flags() {
     // Templates escape and canonicalize paths per format (systemd doubles
     // backslashes; Windows canonical paths gain a `\\?\` prefix), so match
     // the components that survive every rendering.
-    let exe_name = Path::new(env!("CARGO_BIN_EXE_builder"))
+    let exe_name = Path::new(env!("CARGO_BIN_EXE_solder"))
         .file_name()
         .unwrap()
         .to_str()

@@ -998,7 +998,7 @@ async fn config_shell_prefix_allowlist_works_in_ask_mode_but_never_overrides_rea
     config.save(home.path()).unwrap();
 
     // 1) --approval ask (non-TTY): allowlisted `printf` runs automatically!
-    let ask_out = tokio::process::Command::new(env!("CARGO_BIN_EXE_builder"))
+    let ask_out = tokio::process::Command::new(env!("CARGO_BIN_EXE_solder"))
         .args([
             "--home",
             home.path().to_str().unwrap(),
@@ -1024,7 +1024,7 @@ async fn config_shell_prefix_allowlist_works_in_ask_mode_but_never_overrides_rea
     );
 
     // 2) --approval read-only: ReadOnly is an ABSOLUTE CEILING -> denied despite allowlist!
-    let ro_out = tokio::process::Command::new(env!("CARGO_BIN_EXE_builder"))
+    let ro_out = tokio::process::Command::new(env!("CARGO_BIN_EXE_solder"))
         .args([
             "--home",
             home.path().to_str().unwrap(),
@@ -1083,7 +1083,7 @@ async fn a_trusted_projects_deny_rule_refuses_a_tool_in_a_chat_run() {
                 ));
         }
         config.save(home.path()).unwrap();
-        tokio::process::Command::new(env!("CARGO_BIN_EXE_builder"))
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_solder"))
             .args([
                 "--home",
                 home.path().to_str().unwrap(),
@@ -1234,7 +1234,7 @@ sys.exit(proc.wait())
         .arg("-u")
         .arg("-c")
         .arg(PTY_BRIDGE_PY)
-        .arg(env!("CARGO_BIN_EXE_builder"))
+        .arg(env!("CARGO_BIN_EXE_solder"))
         .args([
             "--home",
             home.path().to_str().unwrap(),
@@ -1409,7 +1409,7 @@ sys.exit(proc.wait())
         .arg("-u")
         .arg("-c")
         .arg(PTY_BRIDGE_PY)
-        .arg(env!("CARGO_BIN_EXE_builder"))
+        .arg(env!("CARGO_BIN_EXE_solder"))
         .args([
             "--home",
             home.path().to_str().unwrap(),

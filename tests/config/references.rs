@@ -13,7 +13,7 @@ profile = "clod"
 "#;
 
 fn builder(home: &Path, args: &[&str]) -> Output {
-    std::process::Command::new(env!("CARGO_BIN_EXE_builder"))
+    std::process::Command::new(env!("CARGO_BIN_EXE_solder"))
         .env_remove("BUILDER_HOME")
         .arg("--home")
         .arg(home)

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(
-    name = "builder",
+    name = "solder",
     version,
     about = "A terminal coding agent for OpenAI-compatible model servers."
 )]

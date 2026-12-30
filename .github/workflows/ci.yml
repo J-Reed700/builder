@@ -127,7 +127,7 @@ jobs:
         run: python3 tests/terminal/next_gen_ui.py
       - name: Docker remote-to-host regression
         if: runner.os == 'Linux'
-        run: python3 tests/remote/container.py target/debug/builder
+        run: python3 tests/remote/container.py target/debug/solder
       - uses: actions/upload-artifact@v4
         if: always() && matrix.rest
         with:
@@ -195,11 +195,11 @@ jobs:
         working-directory: desktop
       - name: Real windows (Linux)
         if: runner.os == 'Linux'
-        run: dbus-run-session -- xvfb-run --auto-servernum python3 tests/desktop/smoke.py desktop/target/debug/builder-desktop
+        run: dbus-run-session -- xvfb-run --auto-servernum python3 tests/desktop/smoke.py desktop/target/debug/solder-desktop
       - name: Real windows
         if: runner.os != 'Linux'
         shell: bash
-        run: python tests/desktop/smoke.py desktop/target/debug/builder-desktop${{ runner.os == 'Windows' && '.exe' || '' }}
+        run: python tests/desktop/smoke.py desktop/target/debug/solder-desktop${{ runner.os == 'Windows' && '.exe' || '' }}
   audit:
     runs-on: ubuntu-latest
     steps:

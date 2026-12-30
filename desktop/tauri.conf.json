@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Builder",
+  "productName": "Solder",
   "identifier": "dev.builder.desktop",
   "build": { "frontendDist": "ui" },
   "app": {
@@ -13,7 +13,7 @@
     "active": true,
     "targets": ["app", "dmg", "nsis", "deb", "appimage"],
     "category": "DeveloperTool",
-    "shortDescription": "Builder in a native window",
+    "shortDescription": "Solder in a native window",
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"],
     "macOS": { "signingIdentity": "-" }
   }

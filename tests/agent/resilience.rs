@@ -2261,7 +2261,7 @@ async fn cli_runs_and_resumes_with_complete_context() {
     .await;
     let home = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
-    let exe = env!("CARGO_BIN_EXE_builder");
+    let exe = env!("CARGO_BIN_EXE_solder");
     let config = tokio::process::Command::new(exe)
         .args([
             "--home",
@@ -2356,7 +2356,7 @@ async fn cli_auto_approves_mutations_while_default_denies_without_a_terminal() {
         }
         .save(home.path())
         .unwrap();
-        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_builder"));
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_solder"));
         command
             .arg("--home")
             .arg(home.path())

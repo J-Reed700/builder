@@ -27,7 +27,7 @@ fn definition(home: &Path) -> Definition {
 }
 
 fn cli(home: &Path, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_builder"))
+    Command::new(env!("CARGO_BIN_EXE_solder"))
         .arg("--home")
         .arg(home)
         .arg("-C")
@@ -391,7 +391,7 @@ async fn sigterm_stops_an_active_daemon_and_records_interruption() {
     store
         .schedule_enqueue(&schedule.id, builder_app::scheduling::now())
         .unwrap();
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_builder"))
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_solder"))
         .arg("--home")
         .arg(home.path())
         .arg("daemon")

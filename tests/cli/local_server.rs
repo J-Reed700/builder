@@ -93,7 +93,7 @@ impl Setup {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_builder"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_solder"));
         command
             .arg("--home")
             .arg(self.path("home"))

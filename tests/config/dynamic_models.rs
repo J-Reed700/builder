@@ -374,7 +374,7 @@ fn write_config(
 }
 
 async fn run_cli(home: &Path, workspace: &Path, args: &[&str]) -> Output {
-    tokio::process::Command::new(env!("CARGO_BIN_EXE_builder"))
+    tokio::process::Command::new(env!("CARGO_BIN_EXE_solder"))
         .env_remove("BUILDER_HOME")
         .arg("--home")
         .arg(home)
@@ -404,7 +404,7 @@ impl PtySession {
             .arg("-u")
             .arg("-c")
             .arg(PTY_BRIDGE_PY)
-            .arg(env!("CARGO_BIN_EXE_builder"))
+            .arg(env!("CARGO_BIN_EXE_solder"))
             .arg("--home")
             .arg(home)
             .arg("-C")

@@ -40,7 +40,7 @@ impl Env {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_builder"))
+        Command::new(env!("CARGO_BIN_EXE_solder"))
             .env_remove("BUILDER_HOME")
             .arg("--home")
             .arg(self.home.path())
@@ -307,7 +307,7 @@ fn a_fresh_config_init_in_a_workspace_with_a_project_layer_saves_defaults_only()
         "[aliases]\nsecret = \"local/x\"",
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_builder"))
+    let output = Command::new(env!("CARGO_BIN_EXE_solder"))
         .env_remove("BUILDER_HOME")
         .arg("--home")
         .arg(home.path())

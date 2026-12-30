@@ -9,7 +9,7 @@ fn validate(ask_tools: &[&str]) -> String {
     let mut config = Config::default();
     config.permissions.ask_tools = ask_tools.iter().map(|tool| (*tool).into()).collect();
     config.save(home.path()).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_builder"))
+    let output = Command::new(env!("CARGO_BIN_EXE_solder"))
         .env_remove("BUILDER_HOME")
         .arg("--home")
         .arg(home.path())

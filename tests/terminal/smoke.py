@@ -134,7 +134,7 @@ class Terminal:
 
 
 def main():
-    binary = Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/builder").resolve()
+    binary = Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/solder").resolve()
     clipboard = "--clipboard" in sys.argv[2:]
     if clipboard:
         assert sys.platform == "darwin", "Direct clipboard test requires macOS"
