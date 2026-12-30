@@ -180,9 +180,11 @@ class App:
 
     def box(self):
         """What the message box holds."""
-        found = self.screen.find(" › ")
-        assert found, f"no message box:\n{self.screen.text()}"
-        return self.screen.lines()[found[1] - 1].split("› ", 1)[1].strip()
+        lines = self.screen.lines()
+        for line in reversed(lines):
+            if " › " in line:
+                return line.split("› ", 1)[1].strip()
+        assert False, f"no message box:\n{self.screen.text()}"
 
     # Hands
 
@@ -282,16 +284,72 @@ def streaming(start):
     app.until("typing during an answer", lambda: app.box() == "what next")
     app.press("\r")
     app.shows("Queued: what next")
+    app.shows("↑ edit · next turn")
+    app.press("\x1b[A")
+    app.until("up arrow recalls queued prompt", lambda: app.box() == "what next")
+    app.hides("Queued: what next")
+    app.press("\x1b[D" * 4 + "is ")
+    app.until("editing recalled prompt mid-line", lambda: app.box() == "what is next")
+    app.press("\r")
+    app.shows("Queued: what is next")
     app.press("x")
     app.until("the box after queueing", lambda: app.box() == "x")
     app.press("\x7f")
+    app.press("/rou")
+    app.shows("/routing")
+    app.press("\t")
+    app.until("tab completed during turn", lambda: app.box() == "/routing")
+    app.press(CTRL_U)
+    app.hides("/routing")
 
     app.click(JUMP)
     app.hides(JUMP)
     newest = app.rows()[-1]
     app.until("following the answer again", lambda: app.rows() and app.rows()[-1] > newest)
     Endpoint.release.set()
-    app.shows("Answer to what next.", 8)
+    app.shows("Answer to what is next.", 8)
+
+
+def queueing(start):
+    """A draft typed during a turn completes, scrolls and outlives the turn."""
+    app = start(size=(80, 24)).ready()
+    app.ask("trickle")
+    app.shows("row 5005", 8)
+    app.press("/rou")
+    app.shows("› /routing")
+    app.press("\r")
+    app.until("Enter completing", lambda: app.box() == "/routing")
+    app.press(CTRL_U + "/mo")
+    app.shows("› /model")
+    app.press("\x1b[B")
+    app.hides("› /model")
+    app.press(CTRL_U)
+
+    app.press("start " + "word " * 30 + "end")
+    app.until("the end of a long draft", lambda: app.box().endswith("end"))
+    app.press("\x1b[H" + "re")
+    app.until("its start", lambda: app.box().startswith("restart word"))
+    app.press(CTRL_U)
+
+    # The first of two starts while the second is taken back to be edited.
+    app.press("trickle\r")
+    app.shows("Queued: trickle")
+    app.press("second\r")
+    app.shows("Queued: second")
+    app.press("\x1b[A")
+    app.until("taking back", lambda: app.box() == "second")
+    asked = len(Endpoint.prompts)
+    while len(Endpoint.prompts) == asked:
+        Endpoint.release.set()
+        Endpoint.release.clear()
+        app.look()
+    app.shows("Running queued: trickle")
+    app.shows("TYPE AHEAD")
+    app.hides("Queued: trickle")
+    assert app.box() == "second", app.screen.text()
+    app.press("\r")
+    Endpoint.release.set()
+    app.shows("Answer to second.", 8)
 
 
 def pausing(start):
@@ -345,6 +403,15 @@ def panels(start):
     for open_palette in (lambda: app.press(CTRL_K), lambda: app.click("^K")):
         open_palette()
         app.shows("Command Palette")
+        app.press("/rou")
+        app.shows("/routing")
+        app.press(CTRL_U)
+        app.press("nothing like it")
+        app.shows("No matching commands")
+        app.press("\r")
+        app.watch(0.2)
+        app.shows("Command Palette")
+        app.press(CTRL_U)
         app.press("theme")
         app.shows("/theme")
         app.press(ESC)
@@ -582,7 +649,7 @@ def resizing(start):
 
 
 SCENARIOS = {f.__name__: f for f in (
-    scroll, streaming, pausing, broken_mouse, panels, tools, approving, long_approval,
+    scroll, streaming, queueing, pausing, broken_mouse, panels, tools, approving, long_approval,
     dialogs, questions, compacting, resuming, resizing,
 )}
 

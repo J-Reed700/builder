@@ -2,6 +2,7 @@
 //! 8–10 visible rows, and subcommand/argument completion for key commands.
 use super::fuzzy::fuzzy_score;
 use crate::presentation::command_table::COMMANDS;
+use crate::terminal::ui::viewport::PopupRow;
 use unicode_width::UnicodeWidthStr;
 
 /// Maximum visible rows shown in the composer autocomplete popup.
@@ -22,6 +23,7 @@ pub struct Suggestion {
 
 /// Compute matching `/` command or subcommand completions for `input`.
 pub fn command_suggestions(input: &str) -> Vec<Suggestion> {
+    let input = input.trim_start_matches(' ');
     if !input.starts_with('/') || input.contains('\n') || input.len() > 128 {
         return Vec::new();
     }
@@ -110,6 +112,20 @@ pub fn format_menu(suggestions: &[Suggestion], selected: usize, max_rows: usize)
                     item.description
                 )
             }
+        })
+        .collect()
+}
+
+/// Format ranked command suggestions as [`PopupRow`]s for the autocomplete menu
+/// and floating Command Palette.
+pub fn format_popup_rows(options: &[Suggestion], selected: usize) -> Vec<PopupRow> {
+    format_menu(options, selected, MAX_VISIBLE_ROWS)
+        .into_iter()
+        .map(|text| PopupRow {
+            selected: text.starts_with('›'),
+            text,
+            anchor_hint: None,
+            match_indices: Vec::new(),
         })
         .collect()
 }
@@ -268,6 +284,9 @@ mod tests {
 
         let routing = command_suggestions("/rtg");
         assert_eq!(routing[0].label, "/routing");
+
+        let leading_space = command_suggestions(" /rou");
+        assert_eq!(leading_space[0].label, "/routing");
     }
 
     #[test]

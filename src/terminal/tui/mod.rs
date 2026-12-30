@@ -313,7 +313,9 @@ pub fn discard_cancelled_turn() {
 pub fn start_turn() {
     with_active(|active| {
         active.state.composer_active = false;
-        active.state.live_turn_input.clear();
+        // A queued prompt can start a turn while another is being typed.
+        load_typeahead(&mut active.state);
+        active.state.composer.palette_open = false;
         active.state.composer.subagent_dock_lines.clear();
         active.state.composer.panel_lines.clear();
         active.state.start_turn();
@@ -338,12 +340,19 @@ pub fn on_agent_event(event: AgentEvent) {
 }
 
 /// Update live turn type-ahead input & queued prompt previews while a turn runs.
-pub fn sync_turn_typeahead(draft_preview: String, queued: Vec<String>) {
+pub fn sync_turn_typeahead() {
     with_active(|active| {
-        active.state.live_turn_input = draft_preview;
-        active.state.composer.queued_prompts = queued;
+        load_typeahead(&mut active.state);
         flush_locked(active);
     });
+}
+
+fn load_typeahead(state: &mut TuiState) {
+    let (draft, cursor, menu) = crate::terminal::input::typed_ahead();
+    state.live_turn_input = draft;
+    state.live_turn_cursor = cursor;
+    state.composer.popup_rows = menu;
+    state.composer.queued_prompts = crate::terminal::input::peek_queued_prompts();
 }
 
 /// Advance spinner / TachyonFX animation clock and refresh live subagent dock during a turn.
@@ -369,7 +378,7 @@ pub fn set_compaction(progress: Option<(String, f64)>) {
 pub fn finish_turn(interrupted: bool) {
     with_active(|active| {
         active.state.finish_turn(interrupted);
-        active.state.live_turn_input.clear();
+        active.state.clear_typeahead();
         sync_live_subagent_dock(active);
         flush_locked(active);
     });

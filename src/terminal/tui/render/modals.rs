@@ -143,6 +143,13 @@ fn render_command_palette(
     // Command rows with right-aligned semantic category tags.
     let list_h = usize::from(inner.height.saturating_sub(4));
     let iw = usize::from(inner.width);
+    if f.popup_rows.is_empty() && list_h > 0 {
+        Paragraph::new(Line::from(Span::styled(
+            "   No matching commands",
+            s(muted_fg, modal_bg, false),
+        )))
+        .render(Rect::new(inner.x, inner.y + 2, inner.width, 1), buf);
+    }
     for (idx, row) in f.popup_rows.iter().take(list_h).enumerate() {
         let ry = inner.y + 2 + idx as u16;
         let rrect = Rect::new(inner.x, ry, inner.width, 1);
