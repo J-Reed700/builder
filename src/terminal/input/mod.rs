@@ -409,7 +409,7 @@ impl Composer {
                 safe(&self.buffer.content())
             );
         }
-        print!("builder › ");
+        print!("buildog › ");
         io::stdout().flush()?;
         let mut text = String::new();
         if io::stdin().read_line(&mut text)? == 0 {

@@ -39,11 +39,11 @@ read-only mode. Copies of the project run with your user's rights unless the
 Change these in `/settings`, or from the shell:
 
 ```sh
-builder config pipeline show
-builder config pipeline set review=false completion_retries=1
-builder config pipeline set enabled=false       # turn research off
-builder config pipeline reset
-builder --pipeline review=false run "Refactor the parser"    # this run only
+buildog config pipeline show
+buildog config pipeline set review=false completion_retries=1
+buildog config pipeline set enabled=false       # turn research off
+buildog config pipeline reset
+buildog --pipeline review=false run "Refactor the parser"    # this run only
 ```
 
 These switches are all on by default: `enabled`, `guidance`, `planning`,

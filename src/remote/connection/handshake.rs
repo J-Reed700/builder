@@ -121,7 +121,7 @@ fn decode(text: &str) -> Result<GatewayMessage, Undecodable> {
     serde_json::from_str(text).map_err(|error| {
         if error.is_data() {
             Undecodable::Unknown(Failure::misconfigured(anyhow!(
-                "Gateway sent a message this version does not understand ({error}); upgrade Builder or the gateway"
+                "Gateway sent a message this version does not understand ({error}); upgrade Buildog or the gateway"
             )))
         } else {
             Undecodable::Malformed(Failure::transient(anyhow!(

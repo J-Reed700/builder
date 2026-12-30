@@ -86,7 +86,7 @@ fn bare_trust_warnings(trusted: &[TrustedWorkspace]) -> Vec<String> {
         .iter()
         .filter_map(|entry| match entry {
             TrustedWorkspace::Path(path) => Some(format!(
-                "trusted_workspaces lists `{}` as a bare path, which trusts whatever is there later; run `builder trust` in it to replace the entry with a pin",
+                "trusted_workspaces lists `{}` as a bare path, which trusts whatever is there later; run `buildog trust` in it to replace the entry with a pin",
                 path.display()
             )),
             TrustedWorkspace::Pinned { .. } => None,
@@ -193,7 +193,7 @@ async fn stopped_local_server(profile: &Profile, home: &Path) -> Result<Option<S
             format!("loading '{model_alias}'; try again when it is ready")
         }
         DaemonStatus::Unresponsive { .. } => {
-            "running, but it does not answer; `builder local stop` stops it".into()
+            "running, but it does not answer; `buildog local stop` stops it".into()
         }
         DaemonStatus::Running {
             model_alias,
@@ -201,7 +201,7 @@ async fn stopped_local_server(profile: &Profile, home: &Path) -> Result<Option<S
             ..
         } => {
             let then = if in_use {
-                "a Builder session is using it, so this profile's cannot start until that session closes"
+                "a Buildog session is using it, so this profile's cannot start until that session closes"
             } else {
                 "no session is using it, so the next session replaces it with this profile's"
             };
@@ -256,7 +256,7 @@ pub(crate) async fn run(
         )
         .await;
         let endpoint = match &profile.local_server {
-            Some(_) => "a local llama-server that Builder manages",
+            Some(_) => "a local llama-server that Buildog manages",
             None => &profile.base_url,
         };
         for check in &report.checks {
@@ -455,7 +455,7 @@ mod tests {
         let bare = TrustedWorkspace::Path("/work/repo".into());
         let warnings = bare_trust_warnings(&[bare]);
         assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].contains("/work/repo") && warnings[0].contains("builder trust"));
+        assert!(warnings[0].contains("/work/repo") && warnings[0].contains("buildog trust"));
         let pinned = TrustedWorkspace::Pinned {
             path: "/work/repo".into(),
             fingerprint: "abc".into(),

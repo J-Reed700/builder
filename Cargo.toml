@@ -1,18 +1,18 @@
 [package]
 name = "builder"
-default-run = "solder"
+default-run = "buildog"
 version.workspace = true
 edition.workspace = true
-description = "Solder — a terminal coding agent for local models and hosted APIs."
+description = "Buildog — a terminal coding agent for local models and hosted APIs."
 license.workspace = true
-repository = "https://github.com/J-Reed700/solder"
+repository = "https://github.com/J-Reed700/buildog"
 readme = "README.md"
 rust-version.workspace = true
 keywords = ["agent", "cli", "coding", "llm"]
 categories = ["command-line-utilities", "development-tools"]
 
 [[bin]]
-name = "solder"
+name = "buildog"
 path = "src/main.rs"
 
 [workspace]

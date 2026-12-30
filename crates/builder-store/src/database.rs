@@ -84,7 +84,7 @@ fn open_index(path: &Path) -> Result<Connection> {
     let mut version: u32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     ensure!(
         version <= 1,
-        "Code index database was created by a newer Builder version; upgrade Builder"
+        "Code index database was created by a newer Buildog version; upgrade Buildog"
     );
     if version == 0 {
         // journal_mode cannot change inside a transaction. It is established
@@ -95,7 +95,7 @@ fn open_index(path: &Path) -> Result<Connection> {
         version = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         ensure!(
             version <= 1,
-            "Code index database was created by a newer Builder version; upgrade Builder"
+            "Code index database was created by a newer Buildog version; upgrade Buildog"
         );
         if version == 0 {
             tx.execute_batch(super::code_index::SCHEMA)?;

@@ -23,7 +23,7 @@ const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 /// TCP + TLS connect timeout.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Explicit User-Agent sent by built-in web tools.
-pub(crate) const USER_AGENT: &str = "Builder/0.1 (+https://github.com/J-Reed700/builder)";
+pub(crate) const USER_AGENT: &str = "Buildog/0.1 (+https://github.com/J-Reed700/buildog)";
 
 /// Controls whether loopback addresses are permitted (test-only for local mock
 /// HTTP servers). Production code always uses [`SsrfPolicy::Strict`].

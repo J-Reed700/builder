@@ -102,7 +102,7 @@ impl ScheduleRepository for Store {
     fn scheduler_lock(&self) -> Result<SchedulerGuard> {
         let file = private_lock_options().open(self.home.join("scheduler.lock"))?;
         file.try_lock_exclusive()
-            .context("A Builder scheduler is already running for this home")?;
+            .context("A Buildog scheduler is already running for this home")?;
         Ok(SchedulerGuard { _file: file })
     }
 

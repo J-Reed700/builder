@@ -1,6 +1,6 @@
 # Scheduling
 
-Builder can run a prompt once, at an interval or on a cron schedule. Each run is a
+Buildog can run a prompt once, at an interval or on a cron schedule. Each run is a
 normal session you can open later.
 
 ## Add a task
@@ -12,7 +12,7 @@ normal session you can open later.
 ```
 
 ```sh
-builder schedule add --cron '0 9 * * MON-FRI' --timezone America/Chicago \
+buildog schedule add --cron '0 9 * * MON-FRI' --timezone America/Chicago \
   --name "Morning review" "Review recent commits"
 ```
 
@@ -31,8 +31,8 @@ followed by the start of the task's ID.
 Tasks only run while the daemon does:
 
 ```sh
-builder daemon           # keep running
-builder daemon --once    # run one due task and exit
+buildog daemon           # keep running
+buildog daemon --once    # run one due task and exit
 ```
 
 To start it at login, generate a service file. Use the same `--home` as for the
@@ -41,7 +41,7 @@ tasks, if you set one.
 macOS:
 
 ```sh
-builder daemon --service launchd > ~/Library/LaunchAgents/ai.builder.scheduler.plist
+buildog daemon --service launchd > ~/Library/LaunchAgents/ai.builder.scheduler.plist
 launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/ai.builder.scheduler.plist
 # stop: launchctl bootout "gui/$(id -u)" ~/Library/LaunchAgents/ai.builder.scheduler.plist
 ```
@@ -50,7 +50,7 @@ Linux:
 
 ```sh
 mkdir -p ~/.config/systemd/user
-builder daemon --service systemd > ~/.config/systemd/user/builder-scheduler.service
+buildog daemon --service systemd > ~/.config/systemd/user/builder-scheduler.service
 systemctl --user daemon-reload
 systemctl --user enable --now builder-scheduler.service
 loginctl enable-linger "$USER"    # keep running after logout

@@ -52,7 +52,7 @@ class Endpoint(http.server.BaseHTTPRequestHandler):
 
 
 def main():
-    binary = Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/solder").resolve()
+    binary = Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/buildog").resolve()
     endpoint = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Endpoint)
     with tempfile.TemporaryDirectory(prefix="builder-interrupt-") as directory:
         root = Path(directory)
@@ -69,17 +69,17 @@ max_output_tokens = 1024
         terminal = Terminal(binary, home, root)
         threading.Thread(target=endpoint.serve_forever, daemon=True).start()
         try:
-            terminal.expect("Ask Builder")
+            terminal.expect("Ask Buildog")
             mark = len(terminal.output)
             terminal.send("implement change\r")
             terminal.expect("unfinished visible only", mark)
             terminal.send(b"\x03")
             after = terminal.expect("Paused. Send a follow-up", mark)
-            terminal.expect("Ask Builder", after)
+            terminal.expect("Ask Buildog", after)
             mark = len(terminal.output)
             terminal.send("write a document instead\r")
             after = terminal.expect("Handoff completed.", mark)
-            terminal.expect("Ask Builder", after)
+            terminal.expect("Ask Buildog", after)
             assert len(Endpoint.requests) == 3
             context = Endpoint.requests[-1]["messages"]
             assert [m for m in context if m["role"] != "system" and not (m.get("content") or "").startswith("[Builder runtime")][-1]["content"] == "write a document instead"
@@ -95,7 +95,7 @@ max_output_tokens = 1024
             mark = len(terminal.output)
             terminal.send(b"\x15revised handoff\r")
             after = terminal.expect("Handoff completed.", mark)
-            terminal.expect("Ask Builder", after)
+            terminal.expect("Ask Buildog", after)
             context = Endpoint.requests[-1]["messages"]
             assert [m for m in context if m["role"] != "system" and not (m.get("content") or "").startswith("[Builder runtime")][-1]["content"] == "revised handoff"
             assert not any(m.get("content") == "write a document instead" for m in context)
@@ -106,7 +106,7 @@ max_output_tokens = 1024
             terminal.expect("unfinished visible only", mark)
             terminal.send(b"\x03")
             after = terminal.expect("Paused. Send a follow-up", mark)
-            terminal.expect("Ask Builder", after)
+            terminal.expect("Ask Buildog", after)
             terminal.send("/exit\r")
             terminal.expect("Saved. Continue with", mark)
             terminal.close()
@@ -118,17 +118,17 @@ max_output_tokens = 1024
                 "Resume presented an answer from the previous turn as current"
             assert b"unfinished visible only" not in terminal.output, \
                 "Resume presented provisional output from the interrupted turn"
-            terminal.expect("Ask Builder")
+            terminal.expect("Ask Buildog")
             count = len(Endpoint.requests)
             time.sleep(0.1)
             assert count == len(Endpoint.requests), "Resume restarted cancelled generation"
             mark = len(terminal.output)
             terminal.send("/cancel\r")
             after = terminal.expect("Pending turn cancelled", mark)
-            terminal.expect("Ask Builder", after)
+            terminal.expect("Ask Buildog", after)
             mark = len(terminal.output)
             terminal.send("/retry\r")
-            terminal.expect("Ask Builder", mark)
+            terminal.expect("Ask Buildog", mark)
             assert count == len(Endpoint.requests), "Cancelled turn retried itself"
             mark = len(terminal.output)
             terminal.send("/rewind\r")
@@ -146,14 +146,14 @@ max_output_tokens = 1024
             mark = len(terminal.output)
             terminal.send(b"\x15fresh direction\r")
             after = terminal.expect("Handoff completed.", mark)
-            terminal.expect("Ask Builder", after)
+            terminal.expect("Ask Buildog", after)
             assert [m for m in Endpoint.requests[-1]["messages"] if m["role"] != "system" and not (m.get("content") or "").startswith("[Builder runtime")][-1]["content"] == "fresh direction"
             assert not any(m.get("content") == "cancel this" for m in Endpoint.requests[-1]["messages"])
             mark = len(terminal.output)
             terminal.send("/history archived\r")
             terminal.expect("write a document instead", mark)
             after = terminal.expect("cancel this", mark)
-            terminal.expect("Ask Builder", after)
+            terminal.expect("Ask Buildog", after)
             terminal.send("/exit\r")
             terminal.expect("Saved. Continue with", mark)
             terminal.close()
@@ -162,7 +162,7 @@ max_output_tokens = 1024
             # One press is enough whenever it comes. The screen is redrawn
             # every 16 ms, and a press that met a redraw used to be lost.
             terminal = Terminal(binary, home, root)
-            terminal.expect("Ask Builder")
+            terminal.expect("Ask Buildog")
             for press in range(40):
                 mark = len(terminal.output)
                 terminal.send("cancel this\r")
@@ -170,7 +170,7 @@ max_output_tokens = 1024
                 time.sleep(press % 20 / 1000)
                 terminal.send(b"\x03")
                 after = terminal.expect("Paused. Send a follow-up", mark)
-                terminal.expect("Ask Builder", after)
+                terminal.expect("Ask Buildog", after)
             mark = len(terminal.output)
             terminal.send("/exit\r")
             terminal.expect("Saved. Continue with", mark)

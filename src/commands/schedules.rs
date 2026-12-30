@@ -290,7 +290,7 @@ fn render(report: &Report) -> String {
             if running {
                 "Connected · local background runner"
             } else {
-                "Offline · start builder daemon to execute saved tasks"
+                "Offline · start buildog daemon to execute saved tasks"
             },
         ));
     }

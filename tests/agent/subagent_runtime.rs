@@ -99,7 +99,7 @@ impl Provider for Router {
                 && message
                     .content
                     .as_deref()
-                    .is_some_and(|text| text.contains("Builder research subagent"))
+                    .is_some_and(|text| text.contains("Buildog research subagent"))
         });
         let first_child_request = child
             && !messages

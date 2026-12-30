@@ -183,7 +183,7 @@ impl LocalServerConfig {
         if let Some(port) = self.port {
             ensure!(
                 port > 0,
-                "local_server.port must be between 1 and 65535 (omit it and Builder picks a free one)"
+                "local_server.port must be between 1 and 65535 (omit it and Buildog picks a free one)"
             );
         }
         if let Some(ctx) = self.ctx_size {
@@ -240,14 +240,14 @@ fn validate_extra_arg(arg: &str) -> Result<()> {
     for flag in RESERVED_LONG_FLAGS {
         if lowered == *flag || lowered.starts_with(&format!("{flag}=")) {
             bail!(
-                "local_server.extra_args cannot pass '{flag}': Builder manages binding, authentication, and model paths directly"
+                "local_server.extra_args cannot pass '{flag}': Buildog manages binding, authentication, and model paths directly"
             );
         }
     }
     for flag in RESERVED_SHORT_FLAGS {
         if lowered == *flag {
             bail!(
-                "local_server.extra_args cannot pass '{flag}': Builder manages the model path directly"
+                "local_server.extra_args cannot pass '{flag}': Buildog manages the model path directly"
             );
         }
     }

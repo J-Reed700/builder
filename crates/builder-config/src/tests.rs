@@ -141,7 +141,7 @@ fn check_references_names_the_setting_the_profile_and_the_fix() {
     assert!(
         message.contains("profiles.local.routing.planner.profile")
             && message.contains("'clod'")
-            && message.contains("builder config add clod")
+            && message.contains("buildog config add clod")
             && message.contains("claude, local"),
         "{message}"
     );

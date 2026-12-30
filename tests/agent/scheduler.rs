@@ -27,7 +27,7 @@ fn definition(home: &Path) -> Definition {
 }
 
 fn cli(home: &Path, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_solder"))
+    Command::new(env!("CARGO_BIN_EXE_buildog"))
         .arg("--home")
         .arg(home)
         .arg("-C")
@@ -64,7 +64,7 @@ async fn serve_once(home: &Path) -> anyhow::Result<()> {
             Ok(()) => return Ok(()),
             Err(error)
                 if format!("{error:#}")
-                    .contains("A Builder scheduler is already running for this home")
+                    .contains("A Buildog scheduler is already running for this home")
                     && Instant::now() < deadline =>
             {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -391,7 +391,7 @@ async fn sigterm_stops_an_active_daemon_and_records_interruption() {
     store
         .schedule_enqueue(&schedule.id, builder_app::scheduling::now())
         .unwrap();
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_solder"))
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_buildog"))
         .arg("--home")
         .arg(home.path())
         .arg("daemon")

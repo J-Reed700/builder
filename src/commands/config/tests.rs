@@ -6,13 +6,13 @@ use clap::Parser;
 #[test]
 fn transient_override_scope_rejects_unsupported_subcommands() {
     for bad in [
-        vec!["builder", "--model", "qwen4", "config", "show"],
-        vec!["builder", "--pick-model", "remote"],
-        vec!["builder", "--base-url", "http://127.0.0.1:1/v1", "sessions"],
-        vec!["builder", "--pick-model", "config", "show"],
-        vec!["builder", "--pick-model", "models"],
-        vec!["builder", "--pick-model", "doctor"],
-        vec!["builder", "--model", "qwen4", "config", "pipeline", "show"],
+        vec!["buildog", "--model", "qwen4", "config", "show"],
+        vec!["buildog", "--pick-model", "remote"],
+        vec!["buildog", "--base-url", "http://127.0.0.1:1/v1", "sessions"],
+        vec!["buildog", "--pick-model", "config", "show"],
+        vec!["buildog", "--pick-model", "models"],
+        vec!["buildog", "--pick-model", "doctor"],
+        vec!["buildog", "--model", "qwen4", "config", "pipeline", "show"],
     ] {
         let cli = Cli::try_parse_from(bad.clone()).unwrap();
         assert!(
@@ -22,29 +22,29 @@ fn transient_override_scope_rejects_unsupported_subcommands() {
     }
 
     for good in [
-        vec!["builder", "--model", "qwen4", "models"],
+        vec!["buildog", "--model", "qwen4", "models"],
         vec![
-            "builder",
+            "buildog",
             "--model",
             "qwen4",
             "config",
             "show",
             "--effective",
         ],
-        vec!["builder", "--set", "stream=false", "config", "validate"],
-        vec!["builder", "--set", "stream=false", "doctor"],
+        vec!["buildog", "--set", "stream=false", "config", "validate"],
+        vec!["buildog", "--set", "stream=false", "doctor"],
         vec![
-            "builder",
+            "buildog",
             "--model",
             "qwen4",
             "--set",
             "stream=false",
             "remote",
         ],
-        vec!["builder", "--pipeline", "subagents=false", "remote"],
-        vec!["builder", "--pick-model", "chat"],
+        vec!["buildog", "--pipeline", "subagents=false", "remote"],
+        vec!["buildog", "--pick-model", "chat"],
         vec![
-            "builder",
+            "buildog",
             "--pipeline",
             "enabled=false",
             "config",

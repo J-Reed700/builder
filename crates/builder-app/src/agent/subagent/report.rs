@@ -152,7 +152,7 @@ pub(super) fn evidence(
         }
     }
     let mut text = format!(
-        "{} · {} · {calls} tool calls · session {}\n\nThe subagent did not write a report ({}). Builder returns the evidence it gathered so the work need not be repeated. Excerpts are clipped; read cited paths for exact current source.\n",
+        "{} · {} · {calls} tool calls · session {}\n\nThe subagent did not write a report ({}). Buildog returns the evidence it gathered so the work need not be repeated. Excerpts are clipped; read cited paths for exact current source.\n",
         builder_tools::SUBAGENT_EVIDENCE,
         description.trim(),
         crate::short_id(session),

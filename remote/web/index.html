@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Builder · Mission Control</title>
+<title>Buildog · Mission Control</title>
 <link rel="stylesheet" href="/style.css">
 <script type="module" src="/js/app.js"></script>
 </head>
@@ -13,14 +13,14 @@
 <svg class="icon brand-icon" viewBox="0 0 24 24" aria-hidden="true">
 <path d="m12 3 9 5-9 5-9-5 9-5Z"/>
 <path d="m3 12 9 5 9-5M3 16l9 5 9-5"/>
-</svg>builder <span class="brand-tag">MISSION CONTROL</span>
+</svg>buildog <span class="brand-tag">MISSION CONTROL</span>
 </div>
 <div class="login-intro">
 <h1>Connect your computer</h1>
-<p id="gateway-state">Builder is waiting for a computer.</p>
+<p id="gateway-state">Buildog is waiting for a computer.</p>
 </div>
 <div class="connect-card">
-<p>Open a terminal in the project you want Builder to control, then run the generated command.</p>
+<p>Open a terminal in the project you want Buildog to control, then run the generated command.</p>
 <button id="create-invitation">Generate connect command <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 17 17 7M7 7h10v10"/></svg></button>
 <div id="invitation" hidden>
 <label for="connect-command">This command expires in 10 minutes</label>
@@ -36,7 +36,7 @@
 <svg class="icon brand-icon" viewBox="0 0 24 24" aria-hidden="true">
 <path d="m12 3 9 5-9 5-9-5 9-5Z"/>
 <path d="m3 12 9 5 9-5M3 16l9 5 9-5"/>
-</svg>builder <span class="brand-tag">MISSION CONTROL</span>
+</svg>buildog <span class="brand-tag">MISSION CONTROL</span>
 </div>
 <div class="login-intro">
 <h1>Connect to your workspace</h1>
@@ -49,7 +49,7 @@
 <input id="remember" type="checkbox" checked> Remember this browser</label>
 <button>Connect to workspace <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 17 17 7M7 7h10v10"/></svg></button>
 </form>
-<p class="hint">Find the token in the file printed by <code>builder remote</code>. Remembered tokens stay in this browser until you disconnect.</p>
+<p class="hint">Find the token in the file printed by <code>buildog remote</code>. Remembered tokens stay in this browser until you disconnect.</p>
 </section>
 
 <section id="desktop-error" class="login" hidden>
@@ -67,7 +67,7 @@
 <svg class="icon brand-icon" viewBox="0 0 24 24" aria-hidden="true">
 <path d="m12 3 9 5-9 5-9-5 9-5Z"/>
 <path d="m3 12 9 5 9-5M3 16l9 5 9-5"/>
-</svg>builder <span class="brand-tag">MISSION CONTROL</span>
+</svg>buildog <span class="brand-tag">MISSION CONTROL</span>
 </div>
 <button id="menu" class="quiet" type="button" aria-controls="drawer" aria-expanded="false">
 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
@@ -282,7 +282,7 @@
 <div class="composer-wrap">
 <div id="composer-popover" class="composer-popover" role="listbox" aria-label="Suggestions" hidden></div>
 <form id="composer">
-<label for="prompt" class="sr-only">Message Builder</label>
+<label for="prompt" class="sr-only">Message Buildog</label>
 <textarea id="prompt" rows="2" maxlength="65536" placeholder="What would you like to build or change? Type / for commands or @ for files"></textarea>
 <div id="attached-comments" hidden></div>
 <div id="attachments" hidden></div>
@@ -540,7 +540,7 @@ Automated review cycles <input id="routing-cycles" type="number" min="1" max="10
 <form id="schedule-add-form" class="stack">
 <div class="section-label">NEW SCHEDULE</div>
 <label for="sched-cadence">Cadence <input id="sched-cadence" required placeholder="every 1h"></label>
-<label for="sched-prompt">Prompt <input id="sched-prompt" required maxlength="4000" placeholder="What should Builder do?"></label>
+<label for="sched-prompt">Prompt <input id="sched-prompt" required maxlength="4000" placeholder="What should Buildog do?"></label>
 <label for="sched-profile">Profile <select id="sched-profile"><option value="">Host default</option></select></label>
 <button type="submit">Create schedule</button>
 </form>

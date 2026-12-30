@@ -141,7 +141,7 @@ fn start(
     request: Relayed,
 ) {
     let Ok(permit) = requests.clone().try_acquire_owned() else {
-        let response = refusal(request.request_id, 503, "Builder host is busy; try again");
+        let response = refusal(request.request_id, 503, "Buildog host is busy; try again");
         let _ = outbound.try_send(Message::Text(encode(&response).into()));
         return;
     };

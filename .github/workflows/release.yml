@@ -30,13 +30,13 @@ jobs:
         run: cargo test --locked --example retrieval_eval
       - run: cargo build --locked
       - name: Real terminal paste and resize regression
-        run: python3 tests/terminal/smoke.py target/debug/solder
+        run: python3 tests/terminal/smoke.py target/debug/buildog
       - name: Real terminal interruption and rewind regression
-        run: python3 tests/terminal/interrupt.py target/debug/solder
+        run: python3 tests/terminal/interrupt.py target/debug/buildog
       - name: Real terminal compaction regression
-        run: python3 tests/terminal/compact.py target/debug/solder
+        run: python3 tests/terminal/compact.py target/debug/buildog
       - name: Docker remote-to-host regression
-        run: python3 tests/remote/container.py target/debug/solder
+        run: python3 tests/remote/container.py target/debug/buildog
 
   binary:
     needs: quality
@@ -54,31 +54,31 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --locked --bin solder
+      - run: cargo build --release --locked --bin buildog
       - name: Package Unix archive
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          mkdir -p dist/solder
-          cp target/release/solder install.sh LICENSE README.md ARCHITECTURE.md dist/solder/
-          cp -R remote docs examples dist/solder/
-          tar -czf solder-${{ matrix.target }}.tar.gz -C dist solder
-          shasum -a 256 solder-${{ matrix.target }}.tar.gz > solder-${{ matrix.target }}.tar.gz.sha256
+          mkdir -p dist/buildog
+          cp target/release/buildog install.sh LICENSE README.md ARCHITECTURE.md dist/buildog/
+          cp -R remote docs examples dist/buildog/
+          tar -czf buildog-${{ matrix.target }}.tar.gz -C dist buildog
+          shasum -a 256 buildog-${{ matrix.target }}.tar.gz > buildog-${{ matrix.target }}.tar.gz.sha256
       - name: Package Windows archive
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Path dist/solder -Force
-          Copy-Item target/release/solder.exe,LICENSE,README.md,ARCHITECTURE.md dist/solder/
-          Copy-Item remote,docs,examples dist/solder/ -Recurse
-          Compress-Archive -Path dist/solder -DestinationPath solder-${{ matrix.target }}.zip
-          (Get-FileHash solder-${{ matrix.target }}.zip -Algorithm SHA256).Hash + '  solder-' + '${{ matrix.target }}' + '.zip' | Out-File solder-${{ matrix.target }}.zip.sha256
+          New-Item -ItemType Directory -Path dist/buildog -Force
+          Copy-Item target/release/buildog.exe,LICENSE,README.md,ARCHITECTURE.md dist/buildog/
+          Copy-Item remote,docs,examples dist/buildog/ -Recurse
+          Compress-Archive -Path dist/buildog -DestinationPath buildog-${{ matrix.target }}.zip
+          (Get-FileHash buildog-${{ matrix.target }}.zip -Algorithm SHA256).Hash + '  buildog-' + '${{ matrix.target }}' + '.zip' | Out-File buildog-${{ matrix.target }}.zip.sha256
       - uses: actions/upload-artifact@v4
         with:
-          name: solder-${{ matrix.target }}
+          name: buildog-${{ matrix.target }}
           path: |
-            solder-*.tar.gz*
-            solder-*.zip*
+            buildog-*.tar.gz*
+            buildog-*.zip*
   github-release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [quality, binary]
@@ -88,7 +88,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: solder-*
+          pattern: buildog-*
           path: release-assets
           merge-multiple: true
       - uses: softprops/action-gh-release@v2
@@ -114,7 +114,7 @@ jobs:
       - uses: docker/metadata-action@v5
         id: metadata
         with:
-          images: ghcr.io/j-reed700/solder-gateway
+          images: ghcr.io/j-reed700/builder-gateway
           tags: |
             type=semver,pattern={{version}}
             type=raw,value=latest

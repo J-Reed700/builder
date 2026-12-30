@@ -559,7 +559,7 @@ pub fn clip(text: &str, limit: usize) -> String {
 /// A command's output within `limit` bytes. A cut leaves out the middle: the
 /// exit status comes first, and test results and errors come last.
 pub fn clip_output(output: &str, limit: usize) -> String {
-    builder_core::text::excerpt(output, limit, "\n[middle left out by Builder]\n").into_owned()
+    builder_core::text::excerpt(output, limit, "\n[middle left out by Buildog]\n").into_owned()
 }
 
 pub fn symbols(workspace: &Workspace, query: &str, glob: Option<&str>) -> Result<Value> {

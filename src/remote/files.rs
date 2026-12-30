@@ -358,7 +358,7 @@ impl Policy {
             .any(|excluded| resolved.starts_with(excluded))
         {
             return Err(FileError::Forbidden(
-                "That is inside Builder's configuration or data directory".into(),
+                "That is inside Buildog's configuration or data directory".into(),
             ));
         }
         let inside = inside.to_owned();
@@ -888,7 +888,7 @@ pub(super) async fn with_policy<T: Send + 'static>(
     tokio::task::spawn_blocking(move || {
         let options = &shared.options;
         let store = Store::open(&options.home)
-            .map_err(|_| FileError::Io("Could not open Builder's data".into()))?;
+            .map_err(|_| FileError::Io("Could not open Buildog's data".into()))?;
         let folder = resolve_chat_folder(&store, options, workspace.as_deref()).map_err(
             |error| match error {
                 FolderError::Invalid(message) => FileError::Invalid(message),

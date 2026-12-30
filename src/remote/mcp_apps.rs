@@ -58,7 +58,7 @@ const SANDBOX_FRAME_HTML: &str = r#"<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Builder MCP App</title>
+<title>Buildog MCP App</title>
 <style>
   :root {
     color-scheme: dark;

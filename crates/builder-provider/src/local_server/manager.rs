@@ -334,7 +334,7 @@ impl LocalServerManager {
                 )
             };
             bail!(
-                "The local llama-server is in use by a Builder session that is still open, maybe this one: {has_it}. Only one local model runs at a time, so '{}' was not started. Close that session, or run `builder local stop` to stop the server anyway, then try again",
+                "The local llama-server is in use by a Buildog session that is still open, maybe this one: {has_it}. Only one local model runs at a time, so '{}' was not started. Close that session, or run `buildog local stop` to stop the server anyway, then try again",
                 spec.model_alias
             );
         };
@@ -399,7 +399,7 @@ impl LocalServerManager {
         save_state(&self.runtime_dir, &state)?;
         let lease = lease::hold(&self.runtime_dir, pid)
             .await?
-            .context("Another Builder process took the local server while it was starting")?;
+            .context("Another Buildog process took the local server while it was starting")?;
 
         let deadline = Instant::now() + spec.startup_timeout;
         loop {
@@ -415,7 +415,7 @@ impl LocalServerManager {
             }
             ensure!(
                 health != Health::Foreign,
-                "Port {port} answers, but not as the llama-server Builder started for '{}'; another program may be using it{}",
+                "Port {port} answers, but not as the llama-server Buildog started for '{}'; another program may be using it{}",
                 spec.model_alias,
                 self.startup_log()
             );
@@ -573,7 +573,7 @@ fn ensure_port_free(port: u16) -> Result<()> {
             .is_err_and(|error| error.kind() == std::io::ErrorKind::AddrInUse);
     ensure!(
         !taken,
-        "Port {port} is already in use by another program, so the local llama-server cannot use it. Free that port, or remove local_server.port so Builder picks a free one"
+        "Port {port} is already in use by another program, so the local llama-server cannot use it. Free that port, or remove local_server.port so Buildog picks a free one"
     );
     Ok(())
 }
@@ -902,7 +902,7 @@ server.serve_forever()
         let refused = manager.ensure_running(&theirs).await.unwrap_err();
         let said = format!("{refused:#}");
         assert!(said.contains("it runs 'ours'"), "{said}");
-        assert!(said.contains("`builder local stop`"), "{said}");
+        assert!(said.contains("`buildog local stop`"), "{said}");
         assert!(process_alive(in_use.pid));
         assert_eq!(
             manager.attach(&ours).await.map(|server| server.pid),

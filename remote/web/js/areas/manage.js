@@ -110,13 +110,13 @@ $('manage-form').onsubmit = async e => {
 $('archive-chat').onclick = guard(() => changeChat(app.selected, { action: 'archive', archived: !app.info.archived }));
 
 $('export').onclick = async () => {
-  const id = app.selected, title = app.info?.title || 'Builder chat', version = app.connection, include = $('archived').checked; $('export').disabled = true;
+  const id = app.selected, title = app.info?.title || 'Buildog chat', version = app.connection, include = $('archived').checked; $('export').disabled = true;
   try {
     let before = null, entries = [], bytes = 0;
     do {
       const page = await api(`sessions/${id}/messages?include_archived=${include}${before === null ? '' : '&before=' + before}`);
       entries = [...page.entries, ...entries]; bytes += JSON.stringify(page.entries).length;
-      if (entries.length > 5000 || bytes > 32 * 1024 * 1024) throw new Error('Browser export limit reached (5,000 messages / 32 MiB). Use builder export on the host for the full transcript.');
+      if (entries.length > 5000 || bytes > 32 * 1024 * 1024) throw new Error('Browser export limit reached (5,000 messages / 32 MiB). Use buildog export on the host for the full transcript.');
       before = page.next_before;
     } while (before !== null);
     const text = JSON.stringify({ title, session: id, includes_rewound: include, entries }, null, 2);

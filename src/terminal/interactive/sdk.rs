@@ -166,7 +166,7 @@ impl Costs {
 /// Why a budget cannot be kept on `model`.
 pub(crate) fn unpriced(model: &str) -> anyhow::Error {
     anyhow::anyhow!(
-        "--max-budget-usd cannot be kept: Builder does not know the price of '{model}'. Limit the run with --max-rounds instead"
+        "--max-budget-usd cannot be kept: Buildog does not know the price of '{model}'. Limit the run with --max-rounds instead"
     )
 }
 
@@ -260,7 +260,7 @@ pub(crate) fn load_json_schema(spec: &str) -> Result<Value> {
     inspect_schema(&schema, &schema, &mut unchecked, 0)?;
     if !unchecked.is_empty() {
         eprintln!(
-            "  ! --json-schema: Builder does not check {}; the model is told, but an answer that breaks it is accepted",
+            "  ! --json-schema: Buildog does not check {}; the model is told, but an answer that breaks it is accepted",
             unchecked.into_iter().collect::<Vec<_>>().join(", ")
         );
     }

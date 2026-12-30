@@ -300,7 +300,7 @@ fn plain_menu(sessions: &[Session]) -> io::Result<Option<usize>> {
     }
     if sessions.len() > shown {
         println!(
-            "    … {} older; run builder sessions, then builder resume ID",
+            "    … {} older; run buildog sessions, then buildog resume ID",
             sessions.len() - shown
         );
     }

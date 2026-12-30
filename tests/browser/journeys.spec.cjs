@@ -67,7 +67,7 @@ test('a lost run acknowledgement preserves the draft and never duplicates a comm
   await page.route('**/api/run', async route => { posts++; await route.fetch(); await route.abort('connectionfailed'); });
   await send(page, 'only once');
   await expect(page.getByRole('alert')).toContainText('Check this chat before sending again');
-  await expect(page.getByRole('textbox', { name: 'Message Builder' })).toHaveValue('only once');
+  await expect(page.getByRole('textbox', { name: 'Message Buildog' })).toHaveValue('only once');
   await expect.poll(() => host.requests.length).toBe(1);
   const sessions = await host.api('sessions'); const transcript = await host.api(`sessions/${sessions.sessions[0].id}/messages`);
   expect(transcript.entries.filter(e => e.message.role === 'user')).toHaveLength(1);
@@ -80,7 +80,7 @@ test('a lost run acknowledgement preserves the draft and never duplicates a comm
 test('rapid Enter presses during a running request cannot duplicate a turn', async ({ page, host }) => {
   host.replies.push({ hold: true }); await login(page, host); await send(page, 'single prompt');
   await expect.poll(() => host.requests.length).toBe(1);
-  const prompt = page.getByRole('textbox', { name: 'Message Builder' }); await prompt.fill('wait for the first');
+  const prompt = page.getByRole('textbox', { name: 'Message Buildog' }); await prompt.fill('wait for the first');
   await prompt.press('Enter'); await prompt.press('Enter');
   await expect(page.locator('#send')).toHaveAttribute('data-mode', 'stop');
   await expect(page.locator('#send-label')).toHaveText('Stop');
@@ -114,10 +114,10 @@ test('rename, search, archive and restore operate on the persisted chat', async 
   await drawer(page); await page.getByLabel('Search chats').fill('does not exist');
   await expect(page.locator('#sessions')).toHaveText('No matching chats.');
   await page.getByLabel('Search chats').fill('named'); await page.locator('#sessions button').first().click();
-  await option(page, 'Archive'); await expect(page.getByRole('textbox', { name: 'Message Builder' })).toBeDisabled();
+  await option(page, 'Archive'); await expect(page.getByRole('textbox', { name: 'Message Buildog' })).toBeDisabled();
   await drawer(page); await page.getByLabel('Chat list').selectOption('true');
   await page.locator('#sessions button').first().click(); await option(page, 'Restore chat');
-  await expect(page.getByRole('textbox', { name: 'Message Builder' })).toBeEnabled();
+  await expect(page.getByRole('textbox', { name: 'Message Buildog' })).toBeEnabled();
   const sessions = await host.api('sessions'); expect(sessions.sessions[0].title).toBe('A named conversation 🦀');
 });
 
@@ -126,7 +126,7 @@ test('rewind restores the prompt while retaining exportable archived history', a
   await option(page, 'Rewind last turn and restore files');
   await expect(page.getByRole('dialog')).toContainText('Files it changed will be restored.');
   await page.getByRole('button', { name: 'Rewind turn', exact: true }).click();
-  await expect(page.getByRole('textbox', { name: 'Message Builder' })).toHaveValue('original instruction');
+  await expect(page.getByRole('textbox', { name: 'Message Buildog' })).toHaveValue('original instruction');
   await page.getByText('Conversation options', { exact: true }).click();
   await page.getByLabel('Include rewound and cleared messages').check();
   await expect(page.locator('#messages')).toContainText('REWOUND');
@@ -181,13 +181,13 @@ test('untrusted model HTML renders as text without executing and code stays read
 
 test('drafts remain separate across saved chats and new conversations', async ({ page, host }) => {
   await login(page, host); await send(page, 'saved chat'); await finished(page);
-  await page.getByRole('textbox', { name: 'Message Builder' }).fill('saved-chat draft');
+  await page.getByRole('textbox', { name: 'Message Buildog' }).fill('saved-chat draft');
   await page.getByRole('button', { name: 'New conversation', exact: true }).click();
-  await page.getByRole('textbox', { name: 'Message Builder' }).fill('new-chat draft');
+  await page.getByRole('textbox', { name: 'Message Buildog' }).fill('new-chat draft');
   await drawer(page); await page.locator('#sessions button').first().click();
-  await expect(page.getByRole('textbox', { name: 'Message Builder' })).toHaveValue('saved-chat draft');
+  await expect(page.getByRole('textbox', { name: 'Message Buildog' })).toHaveValue('saved-chat draft');
   await page.getByRole('button', { name: 'New conversation', exact: true }).click();
-  await expect(page.getByRole('textbox', { name: 'Message Builder' })).toHaveValue('new-chat draft');
+  await expect(page.getByRole('textbox', { name: 'Message Buildog' })).toHaveValue('new-chat draft');
   expect(host.requests).toHaveLength(1);
 });
 
@@ -213,7 +213,7 @@ test('compaction queues the latest edited draft and preserves the original trans
   await option(page, 'Compact context'); await page.getByRole('button', { name: 'Compact', exact: true }).click();
   await expect.poll(() => host.requests.length).toBe(5);
   await send(page, 'queued while compacting'); await expect(page.locator('#phase')).toHaveText('Queued · sends after compaction');
-  await page.getByRole('textbox', { name: 'Message Builder' }).fill('edited queued instruction');
+  await page.getByRole('textbox', { name: 'Message Buildog' }).fill('edited queued instruction');
   expect(host.requests).toHaveLength(5); host.release();
   await expect.poll(() => host.requests.length).toBe(6); await finished(page);
   expect(host.requests[5].messages.at(-1).content).toBe('edited queued instruction');
@@ -329,7 +329,7 @@ test('the model dialog lists the profile catalog for the open chat', async ({ pa
 test('developer drawer opens syntax-highlighted files, shows changes, and inline @file popover attaches', async ({ page, host }) => {
   await login(page, host);
   // Inline @file fuzzy mention popover backed by GET /api/files/search
-  const prompt = page.getByRole('textbox', { name: 'Message Builder' });
+  const prompt = page.getByRole('textbox', { name: 'Message Buildog' });
   await prompt.fill('Inspect @example');
   await expect(page.locator('#composer-popover')).toBeVisible();
   await expect(page.locator('#composer-popover')).toContainText('@src/example.txt');

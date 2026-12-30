@@ -92,7 +92,7 @@ impl Config {
         let known = self.profiles.keys().cloned().collect::<Vec<_>>().join(", ");
         let (setting, name) = (&reference.setting, reference.profile);
         Some(anyhow::anyhow!(
-            "{setting} names unknown profile '{name}'. Add it with `builder config add {name} --base-url <URL> --model <MODEL>`, or point the setting at one of: {known}"
+            "{setting} names unknown profile '{name}'. Add it with `buildog config add {name} --base-url <URL> --model <MODEL>`, or point the setting at one of: {known}"
         ))
     }
 

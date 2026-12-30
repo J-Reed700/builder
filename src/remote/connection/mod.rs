@@ -250,7 +250,7 @@ fn device_name() -> String {
         .iter()
         .filter_map(|name| std::env::var(name).ok())
         .find(|value| !value.trim().is_empty() && value.len() <= 128)
-        .unwrap_or_else(|| "Builder computer".into())
+        .unwrap_or_else(|| "Buildog computer".into())
 }
 
 #[cfg(test)]

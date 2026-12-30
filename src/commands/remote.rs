@@ -160,7 +160,7 @@ mod tests {
         // `--model` on the default profile sets and canonicalizes the requested model
         // (not the default profile's model).
         let cli = Cli::try_parse_from([
-            "builder",
+            "buildog",
             "--workspace",
             workspace.path().to_str().unwrap(),
             "--model",
@@ -188,7 +188,7 @@ mod tests {
 
         // `--model <profile>/<model>` selects that profile and pins flags to it.
         let cli_cross = Cli::try_parse_from([
-            "builder",
+            "buildog",
             "--workspace",
             workspace.path().to_str().unwrap(),
             "--model",
@@ -223,7 +223,7 @@ mod tests {
         // `--profile cloud --model local/qwen3-32b` moves to `local`, pins
         // `profile` and `flags.on` to `local`, and preserves the model override.
         let cli_override_profile = Cli::try_parse_from([
-            "builder",
+            "buildog",
             "--workspace",
             workspace.path().to_str().unwrap(),
             "--profile",

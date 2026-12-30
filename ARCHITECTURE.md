@@ -1,6 +1,6 @@
 # Architecture
 
-Builder is a Rust workspace of ten packages. The main rule: the SQLite journal owns
+Buildog is a Rust workspace of ten packages. The main rule: the SQLite journal owns
 the conversation. A model connection can fail at any point without losing or
 corrupting it.
 
@@ -32,7 +32,7 @@ Domain          builder-core
 
 `builder-app` works against the traits in `builder-core`, not `builder-store`. The
 frontend opens the `Store` and passes it in. The terminal, the browser host and
-`builder acp` all use the same `session::Session`, so profile, routing and undo
+`buildog acp` all use the same `session::Session`, so profile, routing and undo
 behave the same in each.
 
 The desktop app in `desktop/` is a workspace of its own, because Tauri needs system
@@ -76,7 +76,7 @@ These rules must hold:
 8. Hold the session's file lock for as long as the agent lives.
 9. Never drop history silently to make a request fit.
 
-SQLite can't make a shell command atomic, so rule 7 is the guarantee: Builder may
+SQLite can't make a shell command atomic, so rule 7 is the guarantee: Buildog may
 not know whether an interrupted command finished, but it won't run it twice.
 
 ## Failures
@@ -152,7 +152,7 @@ reads each file once, compares it with the accepted hash and passes on those exa
 bytes.
 
 Undo restores files from copies the edit tools save. For shell commands in a git
-repository, Builder compares a snapshot from before the command with one from after.
+repository, Buildog compares a snapshot from before the command with one from after.
 
 A subagent is a child `Agent` with its own session. Its changes from a worktree are
 all checked before any are applied.
@@ -179,6 +179,6 @@ own pages.
 - **A frontend:** use `session::Session`, handle `AgentEvent`, and supply an approval
   callback.
 - **A migration:** a step in `builder-store/src/migrations.rs` and an upgrade test.
-  Builder must refuse a database newer than itself.
+  Buildog must refuse a database newer than itself.
 - **A sandbox:** a backend in `builder-tools/src/security/sandbox/` that refuses to
   run commands when it isn't available.

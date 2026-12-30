@@ -51,7 +51,7 @@ pub fn render(
                 .collect::<Vec<_>>()
                 .join(" ");
             Ok(format!(
-                "[Unit]\nDescription=Builder local automation runner\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nExecStart={args}\nRestart=on-failure\nRestartSec=10\nTimeoutStopSec=30\nUMask=0077\n\n[Install]\nWantedBy=default.target\n"
+                "[Unit]\nDescription=Buildog local automation runner\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nExecStart={args}\nRestart=on-failure\nRestartSec=10\nTimeoutStopSec=30\nUMask=0077\n\n[Install]\nWantedBy=default.target\n"
             ))
         }
         ServiceFormat::Launchd => {

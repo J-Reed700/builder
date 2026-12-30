@@ -38,7 +38,7 @@ where
             .profiles
             .get(&name)
             .cloned()
-            .with_context(|| format!("Unknown profile '{name}'. Use builder config add."))?;
+            .with_context(|| format!("Unknown profile '{name}'. Use buildog config add."))?;
         let output = mutate(&mut profile)?;
         profile.validate()?;
         latest.profiles.insert(name.clone(), profile);
@@ -84,7 +84,7 @@ pub(crate) fn run(
             handlers::model(model, cli, config, baseline, config_home)
         }
         ConfigCommand::Presets => {
-            print_presets("builder config connect");
+            print_presets("buildog config connect");
             Ok(())
         }
         ConfigCommand::Connect {
@@ -177,7 +177,7 @@ pub(crate) fn connect_report(preset: &config::ProviderPreset, name: &str) -> Str
             many => format!("{}, none of which is set; export one", many.join(" or ")),
         };
         report.push_str(&format!(
-            "\n  It reads its key from {unset}, or store a key with `builder config token -p {}`.",
+            "\n  It reads its key from {unset}, or store a key with `buildog config token -p {}`.",
             ui::safe(name)
         ));
     }

@@ -13,7 +13,7 @@ profile = "clod"
 "#;
 
 fn builder(home: &Path, args: &[&str]) -> Output {
-    std::process::Command::new(env!("CARGO_BIN_EXE_solder"))
+    std::process::Command::new(env!("CARGO_BIN_EXE_buildog"))
         .env_remove("BUILDER_HOME")
         .arg("--home")
         .arg(home)
@@ -69,7 +69,7 @@ fn starting_an_agent_fails_with_the_setting_and_the_fix() {
     assert!(
         error.contains("profiles.local.routing.planner.profile")
             && error.contains("'clod'")
-            && error.contains("builder config add clod"),
+            && error.contains("buildog config add clod"),
         "{error}"
     );
 }

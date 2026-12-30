@@ -1,7 +1,7 @@
 # Code index
 
-Builder indexes each checkout so the model can find code with `code_search` instead
-of listing and reading files. The index updates while Builder is idle and before
+Buildog indexes each checkout so the model can find code with `code_search` instead
+of listing and reading files. The index updates while Buildog is idle and before
 each search. It lives in its own database, so a damaged index never affects your
 sessions.
 
@@ -26,7 +26,7 @@ that matters.
 
 ## Settings
 
-Change these in `/settings`, or with `builder config pipeline set KEY=VALUE`.
+Change these in `/settings`, or with `buildog config pipeline set KEY=VALUE`.
 
 | Setting | Default | Meaning |
 | --- | ---: | --- |

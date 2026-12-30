@@ -284,7 +284,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(dir.path()).unwrap();
         let parent = store
-            .create("Original chat", "local", dir.path(), "You are Builder.")
+            .create("Original chat", "local", dir.path(), "You are Buildog.")
             .unwrap();
         store
             .append(&parent, &Message::text(Role::User, "first prompt"))

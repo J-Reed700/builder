@@ -43,7 +43,7 @@ class Endpoint(http.server.BaseHTTPRequestHandler):
 
 
 def main():
-    binary = Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/solder").resolve()
+    binary = Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/buildog").resolve()
     endpoint = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Endpoint)
     with tempfile.TemporaryDirectory(prefix="builder-compact-") as directory:
         root = Path(directory)
@@ -60,14 +60,14 @@ max_output_tokens = 4096
         terminal = Terminal(binary, home, root)
         threading.Thread(target=endpoint.serve_forever, daemon=True).start()
         try:
-            terminal.expect("Ask Builder")
+            terminal.expect("Ask Buildog")
             terminal.send("/status\r")
             terminal.expect_row("Compaction", "auto at 75%")
-            terminal.expect("Ask Builder", terminal.output.find(b"auto at 75%"))
+            terminal.expect("Ask Buildog", terminal.output.find(b"auto at 75%"))
             mark = len(terminal.output)
             terminal.send("inspect source\r")
             after = terminal.expect("evidence evidence", mark)
-            terminal.expect("Ask Builder", after)
+            terminal.expect("Ask Buildog", after)
             mark = len(terminal.output)
             terminal.send("continue inspection\r")
             terminal.expect("Summarizing", mark)
@@ -85,11 +85,11 @@ max_output_tokens = 4096
             assert summary_requests[0]["messages"] == summary_requests[1]["messages"]
             assert summary_requests[1]["messages"][1] == summary_requests[2]["messages"][1]
             assert shortening == retry, shortening
-            terminal.expect("Ask Builder", after)
+            terminal.expect("Ask Buildog", after)
             mark = len(terminal.output)
             terminal.send("/compact\r")
             started = terminal.expect("Compaction started", mark)
-            terminal.expect("Ask Builder", started)
+            terminal.expect("Ask Buildog", started)
             terminal.send("draft while compacting")
             terminal.expect("draft while compacting", started)
             after = terminal.expect("Compacted ·", started)
@@ -99,23 +99,23 @@ max_output_tokens = 4096
             terminal.expect("draft while compacting", after)
             cleared = len(terminal.output)
             terminal.send("\x15")
-            terminal.expect("Ask Builder", cleared)
+            terminal.expect("Ask Buildog", cleared)
             assert Endpoint.normal == 2, "Manual compaction executed the task"
             mark = len(terminal.output)
             terminal.send("/history archived\r")
             terminal.expect("inspect source", mark)
             after = terminal.expect("evidence evidence", mark)
-            terminal.expect("Ask Builder", after)
+            terminal.expect("Ask Buildog", after)
             terminal.send("/exit\r")
             terminal.expect("Saved. Continue with", mark)
             terminal.close()
             terminal = None
             terminal = Terminal(binary, home, root, args=("resume",))
-            terminal.expect("Ask Builder")
+            terminal.expect("Ask Buildog")
             mark = len(terminal.output)
             terminal.send("finish now\r")
             after = terminal.expect("Task completed.", mark)
-            terminal.expect("Ask Builder", after)
+            terminal.expect("Ask Buildog", after)
             context = Endpoint.requests[-1]["messages"]
             assert any("Compacted handoff" in (m.get("content") or "") for m in context)
             assert context[-1]["content"] == "finish now"

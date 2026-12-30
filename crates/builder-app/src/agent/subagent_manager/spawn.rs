@@ -345,7 +345,7 @@ impl SubagentManager {
 
         let held = child_store
             .lock(&req.child_session)
-            .context("This subagent is running in another Builder process")?;
+            .context("This subagent is running in another Buildog process")?;
         child_store.append(&req.child_session, &Message::text(Role::User, &req.message))?;
 
         let (cancel_tx, cancel_rx) = watch::channel(false);

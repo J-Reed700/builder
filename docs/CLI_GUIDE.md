@@ -15,20 +15,20 @@
 
 | Command | Purpose |
 | --- | --- |
-| `builder` | Start a chat |
-| `builder run PROMPT` | Run one task and exit (`-` reads the prompt from stdin) |
-| `builder resume [ID]` | Reopen a session; `--fork` continues in a copy |
-| `builder sessions` | List saved sessions |
-| `builder export ID [--json]` | Print a session as Markdown or JSON |
-| `builder models [--all]` | List the server's models (`--all`: every profile) |
-| `builder doctor` | Check configuration, storage and the model server |
-| `builder config ...` | Manage profiles and settings (see [Configuration](#configuration)) |
-| `builder local ...` | Manage a [local `llama-server`](#local-llama-server) |
-| `builder trust [PATH]`, `untrust [PATH]` | Allow or stop using a repository's [own settings](#trusting-a-repository) |
-| `builder memory ...` | Manage [memory](MEMORY.md) |
-| `builder schedule ...`, `builder daemon` | Manage and run [scheduled tasks](SCHEDULING.md) |
-| `builder remote`, `builder remote connect URL` | Use Builder in a [browser](REMOTE_CONTROL.md) |
-| `builder acp` | Serve an editor over the Agent Client Protocol (stdin/stdout) |
+| `buildog` | Start a chat |
+| `buildog run PROMPT` | Run one task and exit (`-` reads the prompt from stdin) |
+| `buildog resume [ID]` | Reopen a session; `--fork` continues in a copy |
+| `buildog sessions` | List saved sessions |
+| `buildog export ID [--json]` | Print a session as Markdown or JSON |
+| `buildog models [--all]` | List the server's models (`--all`: every profile) |
+| `buildog doctor` | Check configuration, storage and the model server |
+| `buildog config ...` | Manage profiles and settings (see [Configuration](#configuration)) |
+| `buildog local ...` | Manage a [local `llama-server`](#local-llama-server) |
+| `buildog trust [PATH]`, `untrust [PATH]` | Allow or stop using a repository's [own settings](#trusting-a-repository) |
+| `buildog memory ...` | Manage [memory](MEMORY.md) |
+| `buildog schedule ...`, `buildog daemon` | Manage and run [scheduled tasks](SCHEDULING.md) |
+| `buildog remote`, `buildog remote connect URL` | Use Buildog in a [browser](REMOTE_CONTROL.md) |
+| `buildog acp` | Serve an editor over the Agent Client Protocol (stdin/stdout) |
 
 Options for any command:
 
@@ -50,7 +50,7 @@ Options for any command:
 
 ### Scripting
 
-`builder run` prints the answer to stdout and progress to stderr. It exits with
+`buildog run` prints the answer to stdout and progress to stderr. It exits with
 1 if the task failed or was blocked.
 
 | Option | Purpose |
@@ -60,7 +60,7 @@ Options for any command:
 | `--json-schema FILE_OR_JSON` | Require an answer that matches this schema |
 | `--allowed-tools`, `--disallowed-tools` | Limit the tools (comma-separated or repeated) |
 | `--append-system-prompt TEXT` | Add instructions |
-| `--max-budget-usd AMOUNT` | Stop at this estimated cost; an error for a model whose price Builder doesn't know |
+| `--max-budget-usd AMOUNT` | Stop at this estimated cost; an error for a model whose price Buildog doesn't know |
 | `--session ID` | Continue a session |
 | `--image PATH` | Attach an image (repeatable) |
 
@@ -122,7 +122,7 @@ allow specific tools and commands under [Permissions](#permissions).
 
 ### Undo
 
-`/undo` and `/rewind` put back files that Builder's edit tools changed. In a git
+`/undo` and `/rewind` put back files that Buildog's edit tools changed. In a git
 repository they also put back what shell commands changed, except ignored files,
 symlinks, nested repositories and very large files. If you edited a file since,
 your version is copied to `.builder/backups/` first. File permissions are not
@@ -132,7 +132,7 @@ restored.
 
 Drag an image into the prompt, type `@`, or use `/image` or `--image`. PNG, JPEG,
 GIF and WebP work, up to 5 MiB each and 20 per message. Large images are scaled
-down. If the model doesn't accept images, Builder says so and sends the text only.
+down. If the model doesn't accept images, Buildog says so and sends the text only.
 
 Unused images are deleted after `image_retention_days` (default 30; 0 keeps them).
 
@@ -144,16 +144,16 @@ Unused images are deleted after `image_retention_days` (default 30; 0 keeps them
 | Sessions, indexes, local models | `~/Library/Application Support/dev.builder.builder` (macOS), `~/.local/share/builder` (Linux) |
 
 ```sh
-builder config init | validate | show [--effective]
-builder config presets
-builder config connect PRESET [--name NAME] [--default]
-builder config add NAME --model ID [--api API] [--base-url URL]
-builder config set KEY=VALUE ...      # save settings to the profile
-builder config model MODEL            # change the profile's model
-builder config use NAME               # change the default profile
-builder config remove NAME
-builder config token [--clear]        # read an API key from stdin and save it
-builder config import FILE --format continue|opencode
+buildog config init | validate | show [--effective]
+buildog config presets
+buildog config connect PRESET [--name NAME] [--default]
+buildog config add NAME --model ID [--api API] [--base-url URL]
+buildog config set KEY=VALUE ...      # save settings to the profile
+buildog config model MODEL            # change the profile's model
+buildog config use NAME               # change the default profile
+buildog config remove NAME
+buildog config token [--clear]        # read an API key from stdin and save it
+buildog config import FILE --format continue|opencode
 ```
 
 `config show --effective` prints the settings in use and where each came from.
@@ -283,7 +283,7 @@ Set `reasoning_effort`, `--effort` or `/effort`. A level the model doesn't have
 becomes the nearest one it does, and `/effort` alone shows what is sent. Where the
 API takes a number of tokens instead, `reasoning_budget_tokens` sets it.
 
-Builder leaves out sampling settings the API would reject, such as `temperature`
+Buildog leaves out sampling settings the API would reject, such as `temperature`
 on models that reason, and tells you once.
 
 `reasoning_history` decides how much earlier reasoning is sent back on Chat
@@ -293,7 +293,7 @@ llama.cpp, also set `preserve_thinking` under `extra_body.chat_template_kwargs`:
 
 ### `extra_body`
 
-`extra_body` adds fields to each request. Fields Builder sets itself, such as
+`extra_body` adds fields to each request. Fields Buildog sets itself, such as
 `model`, `messages`, `tools` and the token limit, are refused when the
 configuration loads.
 
@@ -330,14 +330,14 @@ failed isn't tried again until you pick it with `/profile`.
 ## Local llama-server
 
 ```sh
-builder local models                      # find .gguf files and llama-server
-builder local setup MODEL.gguf --ctx-size 32768 --default
-builder local status | start | stop | logs
+buildog local models                      # find .gguf files and llama-server
+buildog local setup MODEL.gguf --ctx-size 32768 --default
+buildog local status | start | stop | logs
 ```
 
 The server starts when a session needs it, is shared between sessions, and keeps
 running after they exit. Its model can't be changed while another session is using
-it. `builder local setup --help` lists the options for GPU layers, slots, the port
+it. `buildog local setup --help` lists the options for GPU layers, slots, the port
 and image support.
 
 ## Tools
@@ -401,8 +401,8 @@ limit.
 
 A repository can contain settings that run commands: `.builder.toml` and
 `.builder/` files for configuration, hooks, MCP servers, skills, commands and
-agents. Builder ignores them until you accept them, at startup or with
-`builder trust`. If the settings, hooks or MCP file changes, you are asked again.
+agents. Buildog ignores them until you accept them, at startup or with
+`buildog trust`. If the settings, hooks or MCP file changes, you are asked again.
 
 ### Sandbox
 
@@ -430,7 +430,7 @@ Files in `~/.config/builder` apply everywhere. The same files under a project's
 
 ### Instructions
 
-Builder reads `AGENTS.md` and `CLAUDE.md` from the project root, and from other
+Buildog reads `AGENTS.md` and `CLAUDE.md` from the project root, and from other
 directories when it touches files there. No trust is needed. Rules in
 `.builder/rules/*.md` apply to matching files:
 
@@ -552,9 +552,9 @@ appear as `mcp__SERVER__TOOL`.
 
 ## Context and retries
 
-Builder uses the context size the server reports, or 65,536 tokens if it reports
+Buildog uses the context size the server reports, or 65,536 tokens if it reports
 none. `context_tokens` lowers it. When a request would pass `compact_at_percent` of
-that, Builder first shortens old tool output, then has the model summarize older
+that, Buildog first shortens old tool output, then has the model summarize older
 messages. Your latest message and recent work stay as they are, and nothing is
 deleted: `/history archived` shows the originals.
 
@@ -570,5 +570,5 @@ A failed request is tried up to `max_attempts` times:
 - If the reply was cut off by `max_output_tokens`, it gets one more try with a
   higher limit.
 
-If Builder is stopped while a command or an edit is running, it does not run it
+If Buildog is stopped while a command or an edit is running, it does not run it
 again. It shows you what was interrupted and waits.

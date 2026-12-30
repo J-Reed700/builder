@@ -933,7 +933,7 @@ pub(super) const DESCRIPTOR: Descriptor = Descriptor {
                 level,
                 match mode {
                     effort::ClaudeMode::Off => "this model has no extended thinking",
-                    _ => "the model id is not one Builder can tell has extended thinking; set extra_body.thinking for a thinking block of your own",
+                    _ => "the model id is not one Buildog can tell has extended thinking; set extra_body.thinking for a thinking block of your own",
                 },
             )
         })
@@ -954,7 +954,7 @@ pub(super) const DESCRIPTOR: Descriptor = Descriptor {
                 }
                 effort::ClaudeMode::Off => "this model has no extended thinking".into(),
                 effort::ClaudeMode::Unknown => {
-                    "the model id is not one Builder can tell has extended thinking".into()
+                    "the model id is not one Buildog can tell has extended thinking".into()
                 }
             }),
         }
@@ -997,7 +997,7 @@ fn describe_effort(model: &str, effort: ReasoningEffort, max_output_tokens: usiz
         None => match effort::claude_mode(model) {
             effort::ClaudeMode::Off => format!("no effect: {model} has no extended thinking"),
             effort::ClaudeMode::Unknown => format!(
-                "no effect: Builder cannot tell from the id {model} that it has extended thinking (extra_body.thinking sets a block of your own)"
+                "no effect: Buildog cannot tell from the id {model} that it has extended thinking (extra_body.thinking sets a block of your own)"
             ),
             effort::ClaudeMode::Budget { .. } => format!(
                 "sends no thinking block: max_tokens ({max_output_tokens}) leaves no room for the 1024-token minimum"

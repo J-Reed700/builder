@@ -215,7 +215,7 @@ pub fn show_start(app: &AppHandle) {
 async fn start_window(app: &AppHandle) -> Option<Window> {
     if app.get_window(START).is_none() {
         let built = tauri::WebviewWindowBuilder::new(app, START, WebviewUrl::default())
-            .title("Builder")
+            .title("Buildog")
             .inner_size(560.0, 520.0)
             .resizable(false)
             .center()
@@ -462,7 +462,7 @@ fn confirm_stop(window: &Window, name: &str, stop: &str, then: impl FnOnce() + S
         .message(
             "The run stops. Everything finished so far is saved, and you can continue it later.",
         )
-        .title(format!("Builder is still working in {name}"))
+        .title(format!("Buildog is still working in {name}"))
         .kind(MessageDialogKind::Warning)
         .parent(window)
         .buttons(MessageDialogButtons::OkCancelCustom(

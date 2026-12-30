@@ -772,7 +772,7 @@ async fn untrusted_workspace_ignores_its_hooks_and_says_so() {
     let notices = untrusted.notices();
     assert_eq!(notices.len(), 1, "{notices:?}");
     assert!(notices[0].contains(".builder/hooks.toml"), "{notices:?}");
-    assert!(notices[0].contains("builder trust"), "{notices:?}");
+    assert!(notices[0].contains("buildog trust"), "{notices:?}");
     untrusted
         .execute(&Action::WriteFile {
             path: "secrets/a.txt".into(),
@@ -850,7 +850,7 @@ async fn file_tools_refuse_a_configuration_directory_that_does_not_exist_yet() {
         .unwrap_err()
         .to_string();
     assert!(
-        write.contains("Builder's configuration directory"),
+        write.contains("Buildog's configuration directory"),
         "{write}"
     );
     assert!(!config_dir.exists());
@@ -880,7 +880,7 @@ async fn file_tools_refuse_builders_config_directory_inside_the_workspace() {
         .await
         .unwrap_err()
         .to_string();
-    assert!(read.contains("Builder's configuration directory"), "{read}");
+    assert!(read.contains("Buildog's configuration directory"), "{read}");
     let write = workspace
         .execute(&Action::WriteFile {
             path: "custom/builder-home/hooks.toml".into(),
@@ -890,7 +890,7 @@ async fn file_tools_refuse_builders_config_directory_inside_the_workspace() {
         .unwrap_err()
         .to_string();
     assert!(
-        write.contains("Builder's configuration directory"),
+        write.contains("Buildog's configuration directory"),
         "{write}"
     );
     assert!(!config_dir.join("hooks.toml").exists());

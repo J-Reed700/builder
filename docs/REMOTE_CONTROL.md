@@ -1,14 +1,14 @@
 # Remote control
 
-To set this up, start with [Builder Remote](../remote/README.md). This page has the
+To set this up, start with [Buildog Remote](../remote/README.md). This page has the
 details: proxy requirements, connection behavior, limits and the HTTP API.
 
 ```text
-Browser ──HTTPS──> your proxy or tunnel ──> Builder Gateway (:8080)
+Browser ──HTTPS──> your proxy or tunnel ──> Buildog Gateway (:8080)
                                                   ▲
                                                   │ WebSocket opened by your computer
                                                   │
-                                             Builder on your computer
+                                             Buildog on your computer
 ```
 
 The gateway only passes requests on. Your files, model keys and sessions stay on your
@@ -21,7 +21,7 @@ Any proxy or tunnel that supports WebSockets works. It must:
 - handle HTTPS and forward requests and WebSocket upgrades to port `8080`
 - sign users in, and set the header named in `BUILDER_GATEWAY_AUTH_HEADER` to a fixed
   user ID, replacing any value the client sent
-- let `/api/gateway/connect` through without a login, since Builder checks a pairing
+- let `/api/gateway/connect` through without a login, since Buildog checks a pairing
   code or saved key there
 
 Set `BUILDER_GATEWAY_ORIGIN` to the address you open in the browser, without a path or
@@ -49,9 +49,9 @@ can use a different folder under the workspace.
 
 ## Connection lifecycle
 
-Builder reconnects by itself:
+Buildog reconnects by itself:
 
-| Problem | What Builder does |
+| Problem | What Buildog does |
 | --- | --- |
 | Network error, timeout, `408`, `425`, `429`, `5xx` | Retries after 1 to 60 seconds |
 | Login page, `401`, `403`, `404`, TLS error | Retries after 15 seconds to 5 minutes, and says what to fix |
@@ -82,7 +82,7 @@ outside the folder.
 ## HTTP API
 
 Every `/api/*` route needs sign-in: the proxy's user header through the gateway, or the
-token printed by `builder remote` locally. Requests that change something also need the
+token printed by `buildog remote` locally. Requests that change something also need the
 exact `Origin`. Errors are returned as `{"error": "..."}`.
 
 ### Gateway
@@ -138,13 +138,13 @@ Send the request again with `confirm: true`.
 | `GET /api/schedules`, `POST /api/schedules` | List or add tasks (read-only tasks; 50 per folder, 200 in all) |
 | `POST /api/schedules/{id}` | `pause`, `resume` or `delete` |
 | `GET /api/memories`, `POST /api/memories` | Show project notes, or `pin`, `unpin`, `forget`, `consolidate` |
-| `GET /api/diagnostics` | The checks from `builder doctor` that don't contact a model |
+| `GET /api/diagnostics` | The checks from `buildog doctor` that don't contact a model |
 
 ## Troubleshooting
 
 | Problem | Fix |
 | --- | --- |
-| Computer shows as offline | Check the output of `builder remote connect`, or `systemctl --user status builder-remote` |
+| Computer shows as offline | Check the output of `buildog remote connect`, or `systemctl --user status builder-remote` |
 | Service stopped with status `78` | Create a new code and pair again |
 | Connecting gives `302`, `401` or `403` | Exempt `/api/gateway/connect` from your proxy's login |
 | Browser gets `401` | Your proxy isn't sending the user header |

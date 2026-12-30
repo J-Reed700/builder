@@ -84,7 +84,7 @@ pub(super) async fn proxy(State(shared): State<Arc<Shared>>, request: Request) -
             .cloned()
     };
     let Some(connection) = connection else {
-        return problem(StatusCode::SERVICE_UNAVAILABLE, "Builder host is offline");
+        return problem(StatusCode::SERVICE_UNAVAILABLE, "Buildog host is offline");
     };
     let request_id = Uuid::new_v4().to_string();
     let (reply, response) = oneshot::channel();
@@ -117,7 +117,7 @@ pub(super) async fn proxy(State(shared): State<Arc<Shared>>, request: Request) -
     if connection.outgoing.try_send(message).is_err() {
         return problem(
             StatusCode::SERVICE_UNAVAILABLE,
-            "Builder host connection is busy",
+            "Buildog host connection is busy",
         );
     }
     match tokio::time::timeout(REQUEST_TIMEOUT, response).await {
@@ -144,12 +144,12 @@ fn uncertain_response(method: &Method) -> Response {
     if *method == Method::POST {
         problem(
             StatusCode::BAD_GATEWAY,
-            "Connection lost before Builder acknowledged this request; inspect the chat before trying again",
+            "Connection lost before Buildog acknowledged this request; inspect the chat before trying again",
         )
     } else {
         problem(
             StatusCode::BAD_GATEWAY,
-            "Connection to the Builder host was lost",
+            "Connection to the Buildog host was lost",
         )
     }
 }

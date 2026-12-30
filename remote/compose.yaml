@@ -1,5 +1,5 @@
 # Image-only by design: this file can be merged into any reverse-proxy Compose
-# project without requiring a Builder source checkout. Source developers can
+# project without requiring a Buildog source checkout. Source developers can
 # additionally pass compose.build.yaml.
 services:
   builder-gateway:
@@ -18,7 +18,7 @@ services:
       - builder-gateway-data:/data
     security_opt:
       - no-new-privileges:true
-    # No host filesystem, model credential, Builder database, tool runtime, or Docker socket.
+    # No host filesystem, model credential, Buildog database, tool runtime, or Docker socket.
 
 volumes:
   builder-gateway-data:

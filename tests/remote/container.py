@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Outbound Builder-to-gateway smoke test. Requires Docker and a built Builder.
+"""Outbound Builder-to-gateway smoke test. Requires Docker and a built Buildog.
 
 Uses only disposable state, mock model responses, and a uniquely named Compose
 project. Covers pairing, relay failure semantics, approvals, and durable history.
@@ -20,7 +20,7 @@ import urllib.request
 import uuid
 
 REPO = Path(__file__).resolve().parents[2]
-BINARY = Path(sys.argv[1] if len(sys.argv) > 1 else REPO / 'target/debug/solder').resolve()
+BINARY = Path(sys.argv[1] if len(sys.argv) > 1 else REPO / 'target/debug/buildog').resolve()
 
 
 def port():

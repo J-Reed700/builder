@@ -233,9 +233,9 @@ impl Gate {
                 "untrusted"
             };
             let command = match shell_quote(&self.root) {
-                Some(path) => format!("run `builder trust {path}`"),
+                Some(path) => format!("run `buildog trust {path}`"),
                 // A path that cannot be quoted faithfully is not printed as a command.
-                None => "run `builder trust` from inside that directory".to_owned(),
+                None => "run `buildog trust` from inside that directory".to_owned(),
             };
             format!(
                 "Ignoring {} in this {why} workspace; {command} to honor it.",

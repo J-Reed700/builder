@@ -277,7 +277,7 @@ pub(super) fn identity(
         SingleHeader::Missing => {
             return Err(Box::new(problem(
                 StatusCode::UNAUTHORIZED,
-                "Sign in through the configured gateway before using Builder",
+                "Sign in through the configured gateway before using Buildog",
             )));
         }
         SingleHeader::DuplicateOrInvalid => {
@@ -290,7 +290,7 @@ pub(super) fn identity(
     if value.is_empty() || value.len() > 256 {
         return Err(Box::new(problem(
             StatusCode::UNAUTHORIZED,
-            "Sign in through the configured gateway before using Builder",
+            "Sign in through the configured gateway before using Buildog",
         )));
     }
     Ok(value.into())

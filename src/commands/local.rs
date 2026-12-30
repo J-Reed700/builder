@@ -124,7 +124,7 @@ async fn status(config: &Config, home: &Path) -> Result<()> {
             println!(
                 "  in use:   {}",
                 if in_use {
-                    "by a Builder session"
+                    "by a Buildog session"
                 } else {
                     "by no session"
                 }
@@ -145,7 +145,7 @@ async fn status(config: &Config, home: &Path) -> Result<()> {
             );
             print_model(&model_alias, &model_path);
             println!(
-                "  `builder local logs` shows its last output; `builder local start` restarts it."
+                "  `buildog local logs` shows its last output; `buildog local start` restarts it."
             );
         }
         DaemonStatus::Starting {
@@ -167,7 +167,7 @@ async fn status(config: &Config, home: &Path) -> Result<()> {
             );
             print_model(&model_alias, &model_path);
             println!(
-                "  `builder local stop` stops it; `builder local logs` shows its last output."
+                "  `buildog local stop` stops it; `buildog local logs` shows its last output."
             );
         }
         DaemonStatus::Stopped => {
@@ -180,11 +180,11 @@ async fn status(config: &Config, home: &Path) -> Result<()> {
                 .collect();
             if configured.is_empty() {
                 println!(
-                    "No profile has [profiles.<name>.local_server] configured yet. Run `builder local setup`."
+                    "No profile has [profiles.<name>.local_server] configured yet. Run `buildog local setup`."
                 );
             } else {
                 println!(
-                    "Configured managed profile(s): {}. Run `builder local start` or `builder --profile {}`.",
+                    "Configured managed profile(s): {}. Run `buildog local start` or `buildog --profile {}`.",
                     configured.join(", "),
                     configured[0]
                 );
@@ -240,7 +240,7 @@ async fn stop(home: &Path) -> Result<()> {
                 style("✓").green()
             );
             if in_use {
-                println!("  A Builder session was using it; its next message starts it again.");
+                println!("  A Buildog session was using it; its next message starts it again.");
             }
         }
         StopOutcome::CleanedStale { pid } => {
@@ -284,7 +284,7 @@ fn list_models(home: &Path) -> Result<()> {
     let models = discover_gguf_models(&dirs);
     if models.is_empty() {
         println!("No local .gguf models found in standard directories.");
-        println!("Run `builder local setup /path/to/model.gguf` to configure one.");
+        println!("Run `buildog local setup /path/to/model.gguf` to configure one.");
         return Ok(());
     }
     println!("Discovered local .gguf models:");
@@ -323,7 +323,7 @@ fn existing_setup(config: &Config, name: &str) -> Result<Option<Profile>> {
     }
     ensure!(
         toml::to_string(profile)? == toml::to_string(&Profile::default())?,
-        "Profile '{name}' already exists and connects to {}, so setup leaves it as it is. Pick another name for the local model: `builder --profile NAME local setup`",
+        "Profile '{name}' already exists and connects to {}, so setup leaves it as it is. Pick another name for the local model: `buildog --profile NAME local setup`",
         profile.base_url
     );
     Ok(None)
@@ -431,7 +431,7 @@ fn setup(
                 None => {
                     ensure!(
                         interactive,
-                        "Pass a .gguf model path: `builder local setup /path/to/model.gguf`"
+                        "Pass a .gguf model path: `buildog local setup /path/to/model.gguf`"
                     );
                     prompt_for_model(home)?
                 }
@@ -509,7 +509,7 @@ fn setup(
         }
     }
     println!(
-        "Run `builder --profile {}` (starts automatically) or `builder local start`.",
+        "Run `buildog --profile {}` (starts automatically) or `buildog local start`.",
         ui::safe(profile_name)
     );
     Ok(())
@@ -637,7 +637,7 @@ fn select_managed_profile<'a>(
         ensure!(
             profile.local_server.is_some(),
             "Profile '{name}' does not have [profiles.{name}.local_server] configured, so it runs no local model. \
-             See the profiles that do with `builder local`, or set one up with `builder --profile NAME local setup`."
+             See the profiles that do with `buildog local`, or set one up with `buildog --profile NAME local setup`."
         );
         return Ok((key, profile));
     }
@@ -652,7 +652,7 @@ fn select_managed_profile<'a>(
     }
     bail!(
         "No profile has [profiles.<name>.local_server] configured. \
-         Run `builder local setup` first."
+         Run `buildog local setup` first."
     )
 }
 
@@ -685,7 +685,7 @@ mod tests {
 
     fn args(argv: &[&str]) -> LocalSetupArgs {
         use clap::Parser;
-        let argv = ["builder", "local", "setup"].iter().chain(argv);
+        let argv = ["buildog", "local", "setup"].iter().chain(argv);
         match Cli::try_parse_from(argv).unwrap().command {
             Some(crate::cli::Command::Local {
                 command: Some(LocalCommand::Setup(args)),

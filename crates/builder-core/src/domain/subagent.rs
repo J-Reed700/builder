@@ -171,7 +171,7 @@ pub struct UndeliveredReport {
 }
 
 /// The report saved for a subagent that a restart cut short.
-pub const INTERRUPTED_REPORT: &str = "ERROR: Builder stopped before this subagent finished, so it did not report. Start it again if its work is still needed.";
+pub const INTERRUPTED_REPORT: &str = "ERROR: Buildog stopped before this subagent finished, so it did not report. Start it again if its work is still needed.";
 
 /// Durable subagent task ledger: listing and updating a parent session's child
 /// subagents.

@@ -1510,7 +1510,7 @@ mod tests {
             ),
         );
         let messages = [
-            Message::text(Role::System, "You are Builder."),
+            Message::text(Role::System, "You are Buildog."),
             Message::text(Role::User, "Turn 1"),
             prior_assistant,
             Message::text(Role::User, "Turn 2"),

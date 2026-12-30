@@ -38,7 +38,7 @@ impl Workspace {
                 })
             }) && !builder_config::trust::is_gated_path(rel)
                 && !builder_config::trust::is_protected_git_path(rel),
-            "Builder metadata and .git internals are protected"
+            "Buildog metadata and .git internals are protected"
         );
         ensure!(
             !policy::is_sensitive_path(rel),
@@ -47,7 +47,7 @@ impl Workspace {
         );
         ensure!(
             !policy::is_user_config_path(&resolved, &self.config_dir),
-            "Access denied: '{}' is inside Builder's configuration directory, which holds credentials and the trusted-workspace list",
+            "Access denied: '{}' is inside Buildog's configuration directory, which holds credentials and the trusted-workspace list",
             rel.display()
         );
         Ok(resolved)

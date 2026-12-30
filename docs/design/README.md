@@ -1,6 +1,6 @@
 # Interface captures
 
-These screenshots show Builder's terminal and browser interfaces at several
+These screenshots show Buildog's terminal and browser interfaces at several
 window sizes. They are reference captures rather than generated product assets;
 the terminal keeps the user's font, background, scrollback, and color settings.
 

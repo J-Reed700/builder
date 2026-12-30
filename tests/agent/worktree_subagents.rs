@@ -98,8 +98,8 @@ impl Provider for WorktreeRouter {
         let is_child = messages.iter().any(|message| {
             message.role == Role::System
                 && message.content.as_deref().is_some_and(|text| {
-                    text.contains("Builder research subagent")
-                        || text.contains("Builder worktree subagent")
+                    text.contains("Buildog research subagent")
+                        || text.contains("Buildog worktree subagent")
                 })
         });
         self.requests.lock().unwrap().push(RecordedRequest {

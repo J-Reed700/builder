@@ -289,7 +289,7 @@ pub(crate) fn describe_transport_error(
     };
     if is_refused && !managed_local && builder_config::host::is_local_url(base_url) {
         format!(
-            "{base} — no local model server is listening; start one or run `builder local setup`"
+            "{base} — no local model server is listening; start one or run `buildog local setup`"
         )
     } else {
         base
@@ -340,7 +340,7 @@ mod transport_error_tests {
         let described = describe_transport_error(err, &url, false);
         // Every system words the refusal its own way, and gives its number.
         assert!(described.contains("(os error "), "{described}");
-        assert!(described.contains("builder local setup"), "{described}");
+        assert!(described.contains("buildog local setup"), "{described}");
         assert!(!described.contains(&port.to_string()), "{described}");
         assert!(!described.contains("never"), "{described}");
     }

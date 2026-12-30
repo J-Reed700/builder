@@ -204,7 +204,7 @@ impl<'a> Chat<'a> {
             report(&error);
         }
         eprintln!(
-            "\n  {} builder resume {}\n",
+            "\n  {} buildog resume {}\n",
             style("Saved. Continue with").dim(),
             ui::short_id(&self.agent.session)
         );
@@ -702,7 +702,7 @@ impl<'a> Chat<'a> {
         let width = ui::markdown_width();
         for message in history.iter().filter(|m| m.role != Role::System) {
             let header = match message.role {
-                Role::Assistant => ui::theme::accent("Builder"),
+                Role::Assistant => ui::theme::accent("Buildog"),
                 Role::User if message.is_from_user() => ui::theme::title("You"),
                 Role::User => ui::theme::muted("note"),
                 _ => ui::theme::muted(&message.role.to_string()),

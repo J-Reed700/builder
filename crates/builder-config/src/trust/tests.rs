@@ -631,7 +631,7 @@ fn the_notice_names_the_present_files_the_cause_and_builder_trust() {
         notice.contains(MCP_FILE) && !notice.contains("hooks.toml"),
         "{notice}"
     );
-    assert!(notice.contains("builder trust"), "{notice}");
+    assert!(notice.contains("buildog trust"), "{notice}");
     assert!(notice.contains("untrusted workspace"), "{notice}");
     assert!(!notice.contains('\n'));
     let stale = vec![TrustedWorkspace::Pinned {
@@ -664,7 +664,7 @@ fn the_notice_names_ignored_skills_even_without_a_gated_file() {
     let notice = untrusted.notice().unwrap();
     assert!(
         notice.contains("Ignoring .builder/skills in this untrusted workspace")
-            && notice.contains("builder trust")
+            && notice.contains("buildog trust")
             && !notice.contains(".agents"),
         "{notice}"
     );
@@ -683,7 +683,7 @@ fn the_notices_command_quotes_the_path_so_a_copy_cannot_run_it() {
         let notice = gate(&root, &[]).notice().unwrap();
         let quoted = format!("'{}'", root.display().to_string().replace('\'', "'\\''"));
         assert!(
-            notice.contains(&format!("`builder trust {quoted}`")),
+            notice.contains(&format!("`buildog trust {quoted}`")),
             "{notice}"
         );
     }

@@ -58,14 +58,14 @@ async function startHost() {
     // an existing app or another test's data.
     const reservation = createServer(); const port = await listen(reservation); await close(reservation);
     const url = `http://127.0.0.1:${port}`;
-    const binary = process.env.BUILDER_TEST_BINARY || resolve(process.env.CARGO_TARGET_DIR || 'target', 'debug', process.platform === 'win32' ? 'builder.exe' : 'builder');
+    const binary = process.env.BUILDER_TEST_BINARY || resolve(process.env.CARGO_TARGET_DIR || 'target', 'debug', process.platform === 'win32' ? 'buildog.exe' : 'buildog');
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('BUILDER_')));
     child = spawn(binary, ['--home', home, '-C', workspace, 'remote', '--listen', `127.0.0.1:${port}`], { env, stdio: ['ignore', 'pipe', 'pipe'] });
     exited = new Promise(resolve => { child.once('exit', resolve); child.once('error', error => { logs += String(error); resolve(); }); });
     child.stdout.on('data', chunk => { logs += chunk; }); child.stderr.on('data', chunk => { logs += chunk; });
     const deadline = Date.now() + 15_000;
     while (!logs.includes('Token file:')) {
-      if (child.exitCode !== null || Date.now() > deadline) throw new Error(`Builder did not start:\n${logs}`);
+      if (child.exitCode !== null || Date.now() > deadline) throw new Error(`Buildog did not start:\n${logs}`);
       await delay(25);
     }
     const token = await readFile(join(home, 'remote-token'), 'utf8');
@@ -116,7 +116,7 @@ async function login(page, host, remember = false) {
   await expect(page.locator('#app')).toBeVisible();
 }
 async function send(page, prompt) {
-  await page.getByRole('textbox', { name: 'Message Builder' }).fill(prompt);
+  await page.getByRole('textbox', { name: 'Message Buildog' }).fill(prompt);
   await page.getByRole('button', { name: 'Send', exact: true }).click();
 }
 async function finished(page) { await expect(page.locator('#phase')).toHaveText('Answer saved'); }

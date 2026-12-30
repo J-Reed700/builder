@@ -111,7 +111,7 @@ pub fn help(width: usize) -> String {
         panel::note("You can send a message while compacting to queue it."),
     ]);
     panel::render(
-        concat!("builder ", env!("CARGO_PKG_VERSION")),
+        concat!("buildog ", env!("CARGO_PKG_VERSION")),
         "commands and keys",
         &rows,
         width,
@@ -341,6 +341,6 @@ mod tests {
             .map(|command| command.name.trim_start_matches('/'))
             .collect();
         assert_eq!(listed, table, "/help lists a command the table lacks");
-        assert!(panel.contains("builder "), "{panel}");
+        assert!(panel.contains("buildog "), "{panel}");
     }
 }
