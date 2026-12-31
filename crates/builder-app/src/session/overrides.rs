@@ -91,8 +91,11 @@ impl Session {
         for (key, _) in snapshot.iter() {
             self.overrides_mut().reset_key(&key)?;
         }
+        self.sync_router_profiles();
         let effective = self.home_profile()?;
         self.refresh_agent(agent, effective).await?;
+        let profile_name = self.profile_name.clone();
+        self.sync_router_home_for(&profile_name);
         self.save_record(store, &agent.session)?;
         Ok(warning)
     }
@@ -112,6 +115,9 @@ impl Session {
             },
         )?;
         self.stack = self.stack.clone().with_base(base);
+        self.sync_router_profiles();
+        let profile_name = self.profile_name.clone();
+        self.sync_router_home_for(&profile_name);
         Ok(warning)
     }
 
@@ -173,13 +179,7 @@ impl Session {
             warning
         };
 
-        self.router.refresh_profiles(self.config.profiles.clone());
-        self.router.set_admission(targets::admission(
-            &self.stack,
-            &self.config,
-            self.inputs.clone(),
-            self.fixed.as_deref(),
-        ));
+        self.sync_router_profiles();
         let running = self.home_profile()?;
         let taken = if profile_name == self.profile_name {
             self.refresh_agent(agent, running).await
@@ -188,6 +188,21 @@ impl Session {
             self.route_utility_for(agent, &running)
         };
         taken.context("Saved to config.toml, but this session could not take the settings")?;
+        self.sync_router_home_for(profile_name);
+        Ok(warning)
+    }
+
+    fn sync_router_profiles(&mut self) {
+        self.router.refresh_profiles(self.config.profiles.clone());
+        self.router.set_admission(targets::admission(
+            &self.stack,
+            &self.config,
+            self.inputs.clone(),
+            self.fixed.as_deref(),
+        ));
+    }
+
+    fn sync_router_home_for(&mut self, profile_name: &str) {
         if profile_name == self.router.home_profile_name()
             && let Err(error) = self.refresh_router_home()
         {
@@ -195,7 +210,6 @@ impl Session {
                 "Saved, but the profile routing returns to could not be refreshed",
             )));
         }
-        Ok(warning)
     }
 
     /// Give the router its home profile as `config.toml` has it now, on the

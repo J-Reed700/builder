@@ -76,6 +76,9 @@ pub(super) fn canonicalize_key(raw: &str) -> Result<String> {
 }
 
 fn ensure_known_pipeline_key(sub: &str) -> Result<()> {
+    if let Some(reason) = PipelineSettings::retired_reason(sub) {
+        bail!("pipeline.{sub} was removed: {reason}");
+    }
     let value = serde_json::to_value(PipelineSettings::default())?;
     ensure!(value.get(sub).is_some(), "Unknown pipeline setting '{sub}'");
     Ok(())
@@ -141,21 +144,11 @@ pub(super) fn format_api(api: &Api) -> String {
 }
 
 pub(super) fn parse_reasoning_history(_: &str, s: &str) -> Result<ReasoningHistory> {
-    match s.to_ascii_lowercase().as_str() {
-        "send" => Ok(ReasoningHistory::Send),
-        "current_turn" | "current-turn" => Ok(ReasoningHistory::CurrentTurn),
-        "strip" => Ok(ReasoningHistory::Strip),
-        _ => bail!("reasoning_history must be 'current_turn', 'send', or 'strip'"),
-    }
+    s.parse()
 }
 
 pub(super) fn format_reasoning_history(h: &ReasoningHistory) -> String {
-    match h {
-        ReasoningHistory::Send => "send",
-        ReasoningHistory::CurrentTurn => "current_turn",
-        ReasoningHistory::Strip => "strip",
-    }
-    .into()
+    h.as_str().into()
 }
 
 pub(super) fn parse_bool(key: &str, s: &str) -> Result<bool> {

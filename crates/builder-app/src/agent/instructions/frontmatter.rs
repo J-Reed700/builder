@@ -1,5 +1,6 @@
 //! YAML frontmatter parser for `.builder/rules/*.md` files.
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail};
+use builder_core::frontmatter::{ParseOptions, parse_document};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedRule {
@@ -20,220 +21,50 @@ pub struct ParsedRule {
 /// block scalar), so rule files written for other tools still load. Malformed
 /// values of the supported keys are errors.
 pub fn parse_rule_frontmatter(raw: &str) -> Result<ParsedRule> {
-    /// Where an indented line or `- item` belongs.
-    enum Open {
-        Nothing,
-        Globs,
-        /// A `>` or `|` block scalar and whether lines join with spaces.
-        Description {
-            folded: bool,
-            lines: Vec<String>,
+    let parsed = parse_document(
+        raw,
+        &ParseOptions {
+            required: false,
+            known_keys: &[
+                "globs",
+                "paths",
+                "always_apply",
+                "alwaysApply",
+                "description",
+            ],
+            list_keys: &["globs", "paths"],
+            reject_stray_indented: true,
+            reject_empty_list_items: true,
+            label: "rule file",
         },
-        Ignored,
-    }
-
-    let normalized = raw.replace("\r\n", "\n");
-    let Some(rest) = normalized
-        .strip_prefix("---\n")
-        .or_else(|| (normalized == "---").then_some(""))
-    else {
-        return Ok(ParsedRule {
-            globs: Vec::new(),
-            always_apply: false,
-            description: None,
-            body: normalized.trim().to_owned(),
-        });
-    };
-
-    let mut lines = rest.lines();
-    let mut frontmatter_lines = Vec::new();
-    let mut found_closing = false;
-    for line in &mut lines {
-        if line.trim() == "---" {
-            found_closing = true;
-            break;
-        }
-        frontmatter_lines.push(line);
-    }
-    ensure!(found_closing, "Unclosed YAML frontmatter in rule file");
-    let body_lines: Vec<&str> = lines.collect();
+    )?;
 
     let mut globs = Vec::new();
-    let mut always_apply = false;
-    let mut description = None;
-    let mut open = Open::Nothing;
-    let finish = |open: &mut Open, description: &mut Option<String>| {
-        if let Open::Description { folded, lines } = std::mem::replace(open, Open::Nothing) {
-            *description = Some(lines.join(if folded { " " } else { "\n" }));
-        }
-    };
-
-    for raw_line in frontmatter_lines {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let indented = raw_line.starts_with([' ', '\t']);
-        if indented || trimmed.starts_with("- ") || trimmed == "-" {
-            match &mut open {
-                Open::Globs => {
-                    let item = trimmed
-                        .strip_prefix("- ")
-                        .context("Expected a `- item` entry under globs/paths")?;
-                    let value = parse_yaml_scalar(item.trim())?;
-                    ensure!(!value.is_empty(), "Empty glob entry in rule frontmatter");
-                    globs.push(value);
-                }
-                Open::Description { lines, .. } => lines.push(trimmed.to_owned()),
-                Open::Ignored => {}
-                Open::Nothing => bail!("Unexpected indented line in YAML frontmatter: {trimmed}"),
-            }
-            continue;
-        }
-
-        finish(&mut open, &mut description);
-        let Some((key, value)) = trimmed.split_once(':') else {
-            bail!("Invalid YAML frontmatter line: {trimmed}");
-        };
-        let (key, value) = (key.trim(), value.trim());
-        ensure!(!key.is_empty(), "Empty key in YAML frontmatter");
-
-        match key {
-            "globs" | "paths" => {
-                if value.is_empty() {
-                    open = Open::Globs;
-                } else if value.starts_with('[') {
-                    globs.extend(parse_inline_yaml_list(value)?);
-                } else {
-                    let single = parse_yaml_scalar(value)?;
-                    ensure!(!single.is_empty(), "Empty glob value in rule frontmatter");
-                    globs.push(single);
-                }
-            }
-            "always_apply" | "alwaysApply" => {
-                always_apply = match value.to_ascii_lowercase().as_str() {
-                    "true" => true,
-                    "false" => false,
-                    _ => bail!("Invalid boolean for {key}: {value}"),
-                };
-            }
-            "description" => {
-                let block = value.trim_start_matches(['>', '|']);
-                if !value.is_empty() && block.chars().all(|c| matches!(c, '+' | '-' | '0'..='9')) {
-                    open = Open::Description {
-                        folded: value.starts_with('>'),
-                        lines: Vec::new(),
-                    };
-                } else {
-                    description = Some(parse_yaml_scalar(value)?);
-                }
-            }
-            _ => open = Open::Ignored,
+    for key in ["globs", "paths"] {
+        if let Some(items) = parsed.list(&[key]) {
+            globs.extend(items);
         }
     }
-    finish(&mut open, &mut description);
+
+    let mut always_apply = false;
+    for key in ["always_apply", "alwaysApply"] {
+        if let Some(val) = parsed.scalar(&[key]) {
+            always_apply = match val.to_ascii_lowercase().as_str() {
+                "true" => true,
+                "false" => false,
+                _ => bail!("Invalid boolean for {key}: {val}"),
+            };
+        }
+    }
+
+    let description = parsed.scalar(&["description"]).map(str::to_owned);
 
     Ok(ParsedRule {
         globs,
         always_apply,
         description,
-        body: body_lines.join("\n").trim().to_owned(),
+        body: parsed.body.trim().to_owned(),
     })
-}
-
-fn parse_inline_yaml_list(raw: &str) -> Result<Vec<String>> {
-    let inner = raw
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .context("Unclosed inline YAML list in rule frontmatter")?
-        .trim();
-    if inner.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut items = Vec::new();
-    let mut current = String::new();
-    let mut quote: Option<char> = None;
-    let mut escape = false;
-
-    for ch in inner.chars() {
-        if let Some(q) = quote {
-            if escape {
-                current.push(ch);
-                escape = false;
-            } else if ch == '\\' && q == '"' {
-                escape = true;
-            } else if ch == q {
-                quote = None;
-                current.push(ch);
-            } else {
-                current.push(ch);
-            }
-            continue;
-        }
-        match ch {
-            '"' | '\'' => {
-                quote = Some(ch);
-                current.push(ch);
-            }
-            ',' => {
-                let parsed = parse_yaml_scalar(current.trim())?;
-                ensure!(!parsed.is_empty(), "Empty item in inline YAML list");
-                items.push(parsed);
-                current.clear();
-            }
-            _ => current.push(ch),
-        }
-    }
-    ensure!(quote.is_none(), "Unclosed quote in inline YAML list");
-    if !current.trim().is_empty() {
-        let parsed = parse_yaml_scalar(current.trim())?;
-        ensure!(!parsed.is_empty(), "Empty item in inline YAML list");
-        items.push(parsed);
-    }
-    Ok(items)
-}
-
-fn parse_yaml_scalar(raw: &str) -> Result<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(String::new());
-    }
-    if let Some(rest) = trimmed.strip_prefix('"') {
-        let inner = rest
-            .strip_suffix('"')
-            .context("Unclosed double-quoted string in YAML frontmatter")?;
-        let mut out = String::with_capacity(inner.len());
-        let mut chars = inner.chars();
-        while let Some(ch) = chars.next() {
-            if ch == '\\' {
-                match chars.next() {
-                    Some('n') => out.push('\n'),
-                    Some('t') => out.push('\t'),
-                    Some('"') => out.push('"'),
-                    Some('\\') => out.push('\\'),
-                    Some(other) => {
-                        out.push('\\');
-                        out.push(other);
-                    }
-                    None => bail!("Trailing backslash in double-quoted YAML string"),
-                }
-            } else {
-                out.push(ch);
-            }
-        }
-        return Ok(out);
-    }
-    if let Some(rest) = trimmed.strip_prefix('\'') {
-        let inner = rest
-            .strip_suffix('\'')
-            .context("Unclosed single-quoted string in YAML frontmatter")?;
-        return Ok(inner.replace("''", "'"));
-    }
-    // Strip trailing inline comment on unquoted scalars (e.g. `src/*.rs # rust`).
-    let without_comment = trimmed
-        .split_once(" #")
-        .map_or(trimmed, |(before, _)| before.trim_end());
-    Ok(without_comment.to_owned())
 }
 
 #[cfg(test)]

@@ -57,6 +57,8 @@ pub(super) struct Lexed {
     /// The text of every substitution found, to be resolved as lines.
     pub(super) nested: Vec<String>,
     pub(super) malformed: bool,
+    pub(super) has_heredoc: bool,
+    pub(super) has_unquoted_cr: bool,
 }
 
 pub(super) fn lex(input: &str) -> Lexed {
@@ -106,7 +108,11 @@ impl Lexer {
     fn run(&mut self) {
         while let Some(c) = self.peek() {
             match c {
-                ' ' | '\t' | '\r' => self.at += 1,
+                ' ' | '\t' => self.at += 1,
+                '\r' => {
+                    self.out.has_unquoted_cr = true;
+                    self.at += 1;
+                }
                 '\\' if self.peek_at(1) == Some('\n') => self.at += 2,
                 '\n' => {
                     self.op(Op::Newline, 1);
@@ -175,6 +181,7 @@ impl Lexer {
 
     /// After `<<`: the delimiter word, whose body follows the next newline.
     fn heredoc_header(&mut self) {
+        self.out.has_heredoc = true;
         let strip_tabs = self.peek() == Some('-');
         if strip_tabs {
             self.at += 1;

@@ -37,8 +37,6 @@ pub use bg_shell::{BgJobInfo, BgJobStatus, BgShellManager};
 pub use patch::{FileEdit, MAX_PATCH_EDITS};
 pub use policy::is_sensitive_path;
 pub(crate) use read::{NO_FILES, NO_MATCHES};
-#[cfg(unix)]
-pub(crate) use shell::ProcessGroup;
 pub use shell::{ShellFailure, ShellFailureKind};
 pub(crate) use spill::maybe_spill;
 pub use spill::{SPILL_THRESHOLD_BYTES, SpilledOutput};

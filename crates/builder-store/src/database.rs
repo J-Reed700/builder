@@ -166,24 +166,34 @@ impl Store {
     /// never make the authoritative journal unavailable: failure to open is
     /// reported to the caller, which degrades, and the next use retries.
     pub(super) fn index(&self, scope: &str) -> Result<RefMut<'_, Connection>> {
-        let mut indexes = self
+        let mut pool = self
             .indexes
             .try_borrow_mut()
             .context("Code index connection is already in use")?;
-        if !indexes.contains_key(scope) {
-            if indexes.len() >= MAX_OPEN_INDEXES
-                && let Some(evict) = indexes.keys().next().cloned()
+        let tick = pool.next_tick();
+        if let Some((_, last_used)) = pool.connections.get_mut(scope) {
+            *last_used = tick;
+        } else {
+            if pool.connections.len() >= MAX_OPEN_INDEXES
+                && let Some(evict) = pool
+                    .connections
+                    .iter()
+                    .min_by_key(|(_, (_, last_used))| *last_used)
+                    .map(|(key, _)| key.clone())
             {
-                indexes.remove(&evict);
+                pool.connections.remove(&evict);
             }
             let path = self.index_path(scope, "sqlite3")?;
             let connection = open_index(&path).context("Derived code index unavailable")?;
-            indexes.insert(scope.to_owned(), connection);
+            pool.connections
+                .insert(scope.to_owned(), (connection, tick));
         }
-        Ok(RefMut::map(indexes, |indexes| {
-            indexes
+        Ok(RefMut::map(pool, |pool| {
+            &mut pool
+                .connections
                 .get_mut(scope)
                 .expect("index connection opened above")
+                .0
         }))
     }
 }
@@ -305,9 +315,9 @@ mod tests {
             let _conn = store.index(&scope).unwrap();
         }
         assert!(
-            store.indexes.borrow().len() <= MAX_OPEN_INDEXES,
+            store.indexes.borrow().connections.len() <= MAX_OPEN_INDEXES,
             "index pool grew past {MAX_OPEN_INDEXES}: {}",
-            store.indexes.borrow().len()
+            store.indexes.borrow().connections.len()
         );
 
         // Hold an active read transaction on a second connection so TRUNCATE reports busy=1.

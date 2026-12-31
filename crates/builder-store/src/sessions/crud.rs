@@ -349,23 +349,33 @@ impl ChatListRepository for Store {
                 && !title.chars().any(char::is_control),
             "Chat title must contain 1–80 characters without control characters"
         );
+        let tx = self.journal_transaction()?;
         ensure!(
-            self.conn.execute(
+            tx.execute(
                 "UPDATE sessions SET title=?2 WHERE id=?1",
                 params![id, title.trim()]
             )? == 1,
             "Chat not found"
         );
+        tx.commit()?;
         Ok(())
     }
 
     fn archive_chat(&mut self, id: &str, archived: bool) -> Result<()> {
-        self.session(id)?;
-        self.conn.execute(
+        uuid::Uuid::parse_str(id).context("Use a complete session ID")?;
+        let tx = self.journal_transaction()?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)",
+            [id],
+            |r| r.get(0),
+        )?;
+        ensure!(exists, "Chat not found");
+        tx.execute(
             "INSERT INTO chat_metadata(session_id,archived) VALUES (?1,?2)
              ON CONFLICT(session_id) DO UPDATE SET archived=excluded.archived",
             params![id, archived],
         )?;
+        tx.commit()?;
         Ok(())
     }
 }

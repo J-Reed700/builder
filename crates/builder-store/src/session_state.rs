@@ -18,8 +18,7 @@ CREATE TABLE IF NOT EXISTS session_state (
     approval TEXT,
     observed TEXT,
     updated_at TEXT NOT NULL
-);
-PRAGMA user_version=25;";
+);";
 
 /// Schema 27: persist pinned outbound observation masks per session so fresh
 /// agents (remote runs, manual `/compact` workers, `buildog resume`) share the
@@ -33,7 +32,6 @@ pub(super) fn add_mask_watermark(tx: &rusqlite::Transaction<'_>) -> Result<()> {
     if !present {
         tx.execute_batch("ALTER TABLE session_state ADD COLUMN mask_watermark TEXT;")?;
     }
-    tx.execute_batch("PRAGMA user_version=27;")?;
     Ok(())
 }
 
@@ -193,7 +191,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 27);
+        assert_eq!(version, 28);
 
         let session = store
             .create("wm", "local", dir.path(), "You are Buildog.")

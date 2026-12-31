@@ -1893,17 +1893,12 @@ mod tests {
             prompt_tokens: Some(3_333),
             completion_tokens: Some(222),
             cached_tokens: Some(1_111),
-            cache_creation_tokens: None,
-            timings: None,
+            ..Usage::default()
         }));
         assert_eq!(state.meta.context_used, 80_000);
 
         // 5. Timings-only main Usage populates turn telemetry via Usage::effective().
         state.apply_agent_event(AgentEvent::Model(ModelEvent::Usage(Usage {
-            prompt_tokens: None,
-            completion_tokens: None,
-            cached_tokens: None,
-            cache_creation_tokens: None,
             timings: Some(Timings {
                 cache_n: Some(1_500),
                 prompt_n: Some(500),
@@ -1911,6 +1906,7 @@ mod tests {
                 prompt_per_second: None,
                 predicted_per_second: Some(61.5),
             }),
+            ..Usage::default()
         })));
 
         // 6. OutputRecovery distinguishes normal responses from compaction summaries.

@@ -160,6 +160,43 @@ pub trait CodeIndexRepository {
         fingerprint: &str,
         limit: usize,
     ) -> Result<Vec<(CodeChunk, Vec<f32>)>>;
+    /// Score stored embeddings for `scope` + `fingerprint` against `query`,
+    /// returning up to `top_k` chunks with cosine similarity at least
+    /// `min_similarity`, sorted by descending similarity then
+    /// `(path, start_line, id)`.
+    fn code_index_dense_top_k(
+        &self,
+        scope: &str,
+        fingerprint: &str,
+        query: &[f32],
+        min_similarity: f64,
+        scan_limit: usize,
+        top_k: usize,
+    ) -> Result<Vec<(CodeChunk, f64)>> {
+        if top_k == 0 {
+            return Ok(Vec::new());
+        }
+        let mut dense = self
+            .code_index_dense(scope, fingerprint, scan_limit)?
+            .into_iter()
+            .filter_map(|(chunk, vector)| {
+                crate::domain::vector::vector_similarity(query, &vector)
+                    .ok()
+                    .map(|score| (chunk, score))
+            })
+            .filter(|(_, score)| *score >= min_similarity)
+            .collect::<Vec<_>>();
+        dense.sort_by(|left, right| {
+            right
+                .1
+                .total_cmp(&left.1)
+                .then_with(|| left.0.path.cmp(&right.0.path))
+                .then_with(|| left.0.start_line.cmp(&right.0.start_line))
+                .then_with(|| left.0.id.cmp(&right.0.id))
+        });
+        dense.truncate(top_k);
+        Ok(dense)
+    }
     /// How many distinct chunk contents have an embedding from `fingerprint`,
     /// and how many there are.
     fn code_index_vector_coverage(&self, scope: &str, fingerprint: &str) -> Result<(usize, usize)>;

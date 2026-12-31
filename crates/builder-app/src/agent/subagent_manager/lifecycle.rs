@@ -5,16 +5,15 @@ use super::{
     ForegroundWaitOutcome, SubagentCompletion, SubagentManager,
     types::{FinalizePayload, FinalizeResources},
 };
-use crate::agent::Repositories;
 use anyhow::Result;
 use builder_core::domain::subagent::{
-    SavedReport, SubagentFinishMeta, SubagentMode, SubagentStatus,
+    SavedReport, SubagentFinishMeta, SubagentMode, SubagentRepository, SubagentStatus,
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{oneshot, watch};
 
 impl SubagentManager {
-    pub(super) fn finalize_entry<S: Repositories>(
+    pub(super) fn finalize_entry<S: SubagentRepository>(
         &self,
         child_store: &mut S,
         payload: FinalizePayload<'_>,
@@ -47,21 +46,25 @@ impl SubagentManager {
                 delivered: will_hand,
             }),
         };
-        if let Err(error) =
+        let persist_error =
             with_retries(|| child_store.finish_subagent(payload.session_id, &finish_meta))
-        {
-            // The report still reaches the parent from the queue; the record
-            // stays as it was, and a later process reports it interrupted.
-            eprintln!(
-                "  Subagent {} could not be saved as finished: {error:#}",
-                crate::short_id(payload.session_id)
-            );
-        }
+                .err()
+                .map(|error| {
+                    format!(
+                        "Subagent {} could not be saved as finished: {error:#}",
+                        crate::short_id(payload.session_id)
+                    )
+                });
         drop(resources.session_lock);
         drop(resources.endpoint_run);
 
         self.close_entry(&payload);
         let session_id = payload.session_id.to_owned();
+        if let Some(warning) = persist_error {
+            self.update_entry(&session_id, |entry| {
+                entry.snapshot.error.get_or_insert(warning);
+            });
+        }
         let handed = self.hand_to_foreground(&payload, resources.fg_tx, detach_rx);
         if will_hand && !handed {
             if *detach_rx.borrow() {
@@ -155,7 +158,6 @@ impl SubagentManager {
             tx.send(ForegroundWaitOutcome {
                 output: payload.report.clone(),
                 outcome: payload.tool_outcome,
-                detached_to_background: false,
             })
             .is_ok()
         })

@@ -12,15 +12,25 @@ use super::{
 use crate::security::sandbox::SandboxPolicy;
 use anyhow::{Context, Result, bail, ensure};
 use builder_config::Gated;
+use futures_util::future::join_all;
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     sync::Arc,
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 
 type ClientSlot = Arc<Mutex<Option<McpClient>>>;
+
+#[derive(Default)]
+struct McpMetadataCache {
+    tools: BTreeMap<String, Vec<McpToolSpec>>,
+    ui_tools: HashMap<String, BTreeMap<String, String>>,
+    info: HashMap<String, McpServerInfo>,
+    last_errors: HashMap<String, String>,
+    tool_warnings: HashMap<String, Vec<String>>,
+}
 
 /// Lazy connection pool and namespaced dispatcher across configured MCP servers.
 pub struct McpManager {
@@ -28,11 +38,7 @@ pub struct McpManager {
     config: McpConfig,
     sandbox: SandboxPolicy,
     slots: Mutex<HashMap<String, ClientSlot>>,
-    tool_cache: Mutex<BTreeMap<String, Vec<McpToolSpec>>>,
-    ui_tools_cache: Mutex<HashMap<String, BTreeMap<String, String>>>,
-    info_cache: Mutex<HashMap<String, McpServerInfo>>,
-    last_errors: Mutex<HashMap<String, String>>,
-    tool_warnings: Mutex<HashMap<String, Vec<String>>>,
+    metadata: RwLock<McpMetadataCache>,
 }
 
 impl McpManager {
@@ -43,11 +49,7 @@ impl McpManager {
             config,
             sandbox: SandboxPolicy::default(),
             slots: Mutex::new(HashMap::new()),
-            tool_cache: Mutex::new(BTreeMap::new()),
-            ui_tools_cache: Mutex::new(HashMap::new()),
-            info_cache: Mutex::new(HashMap::new()),
-            last_errors: Mutex::new(HashMap::new()),
-            tool_warnings: Mutex::new(HashMap::new()),
+            metadata: RwLock::new(McpMetadataCache::default()),
         }
     }
 
@@ -156,17 +158,16 @@ impl McpManager {
             }
         };
 
-        if let Some(info) = client.server_info().cloned() {
-            self.info_cache
-                .lock()
-                .await
-                .insert(server_name.to_owned(), info);
-        }
+        let info = client.server_info().cloned();
         if client.is_alive() {
             *guard = Some(client);
         }
         drop(guard);
-        self.last_errors.lock().await.remove(server_name);
+        let mut meta = self.metadata.write().await;
+        if let Some(info) = info {
+            meta.info.insert(server_name.to_owned(), info);
+        }
+        meta.last_errors.remove(server_name);
         Ok(result)
     }
 
@@ -176,43 +177,46 @@ impl McpManager {
             .with_connected_client(server_name, |client| Box::pin(client.list_tools_with_ui()))
             .await?;
         let McpToolList { tools, warnings } = listing;
-        self.tool_warnings
-            .lock()
-            .await
-            .insert(server_name.to_owned(), warnings);
-        self.ui_tools_cache
-            .lock()
-            .await
-            .insert(server_name.to_owned(), ui_links);
-        self.tool_cache
-            .lock()
-            .await
-            .insert(server_name.to_owned(), tools.clone());
+        let mut meta = self.metadata.write().await;
+        meta.tool_warnings.insert(server_name.to_owned(), warnings);
+        meta.ui_tools.insert(server_name.to_owned(), ui_links);
+        meta.tools.insert(server_name.to_owned(), tools.clone());
         Ok(tools)
     }
 
-    /// Discover tools across all enabled servers. Failures on individual servers
-    /// are captured in the returned error list without blocking healthy servers.
+    /// Discover tools across all enabled servers concurrently. Failures on
+    /// individual servers are captured in the returned error list without
+    /// blocking healthy servers.
     pub async fn discover_all_tools(&self) -> (Vec<McpToolSpec>, Vec<(String, String)>) {
-        let mut all_tools = Vec::new();
-        let mut errors = Vec::new();
         let server_names: Vec<String> = self
             .config
             .enabled_servers()
             .map(|(name, _)| name.to_owned())
             .collect();
 
-        for name in server_names {
-            match self.list_tools(&name).await {
+        let results = join_all(server_names.into_iter().map(|name| async move {
+            let res = self.list_tools(&name).await;
+            (name, res)
+        }))
+        .await;
+
+        let mut all_tools = Vec::new();
+        let mut errors = Vec::new();
+        let mut error_updates = Vec::new();
+        for (name, result) in results {
+            match result {
                 Ok(tools) => all_tools.extend(tools),
                 Err(err) => {
                     let msg = format!("{err:#}");
-                    self.last_errors
-                        .lock()
-                        .await
-                        .insert(name.clone(), msg.clone());
+                    error_updates.push((name.clone(), msg.clone()));
                     errors.push((name, msg));
                 }
+            }
+        }
+        if !error_updates.is_empty() {
+            let mut meta = self.metadata.write().await;
+            for (name, msg) in error_updates {
+                meta.last_errors.insert(name, msg);
             }
         }
         all_tools.sort_by(|a, b| a.server.cmp(&b.server).then_with(|| a.name.cmp(&b.name)));
@@ -225,18 +229,24 @@ impl McpManager {
             .await
     }
 
-    /// Discover resources across all enabled servers.
+    /// Discover resources across all enabled servers concurrently.
     pub async fn discover_all_resources(&self) -> (Vec<McpResource>, Vec<(String, String)>) {
-        let mut all = Vec::new();
-        let mut errors = Vec::new();
         let server_names: Vec<String> = self
             .config
             .enabled_servers()
             .map(|(name, _)| name.to_owned())
             .collect();
 
-        for name in server_names {
-            match self.list_resources(&name).await {
+        let results = join_all(server_names.into_iter().map(|name| async move {
+            let res = self.list_resources(&name).await;
+            (name, res)
+        }))
+        .await;
+
+        let mut all = Vec::new();
+        let mut errors = Vec::new();
+        for (name, result) in results {
+            match result {
                 Ok(items) => all.extend(items),
                 Err(err) => errors.push((name, format!("{err:#}"))),
             }
@@ -257,9 +267,9 @@ impl McpManager {
 
     /// Cached `(server, tool_name) -> ui://...` links observed from `tools/list`.
     pub async fn ui_tool_links(&self) -> BTreeMap<(String, String), String> {
-        let cache = self.ui_tools_cache.lock().await;
+        let meta = self.metadata.read().await;
         let mut out = BTreeMap::new();
-        for (server, tools) in cache.iter() {
+        for (server, tools) in &meta.ui_tools {
             for (tool, uri) in tools {
                 out.insert((server.clone(), tool.clone()), uri.clone());
             }
@@ -287,18 +297,24 @@ impl McpManager {
             .await
     }
 
-    /// Discover prompts across all enabled servers.
+    /// Discover prompts across all enabled servers concurrently.
     pub async fn discover_all_prompts(&self) -> (Vec<McpPrompt>, Vec<(String, String)>) {
-        let mut all = Vec::new();
-        let mut errors = Vec::new();
         let server_names: Vec<String> = self
             .config
             .enabled_servers()
             .map(|(name, _)| name.to_owned())
             .collect();
 
-        for name in server_names {
-            match self.list_prompts(&name).await {
+        let results = join_all(server_names.into_iter().map(|name| async move {
+            let res = self.list_prompts(&name).await;
+            (name, res)
+        }))
+        .await;
+
+        let mut all = Vec::new();
+        let mut errors = Vec::new();
+        for (name, result) in results {
+            match result {
                 Ok(items) => all.extend(items),
                 Err(err) => errors.push((name, format!("{err:#}"))),
             }
@@ -323,7 +339,8 @@ impl McpManager {
         .await
     }
 
-    /// Return OpenAI/Builder [`ToolDefinition`] schemas for all enabled servers.
+    /// Return OpenAI/Builder [`ToolDefinition`] schemas for all enabled servers,
+    /// fetching any uncached servers concurrently.
     pub async fn tool_definitions(&self) -> Vec<ToolDefinition> {
         let enabled: Vec<String> = self
             .config
@@ -332,22 +349,37 @@ impl McpManager {
             .collect();
 
         let mut specs = Vec::new();
-        for name in enabled {
-            let cached = self.tool_cache.lock().await.get(&name).cloned();
-            let server_specs = match cached {
-                Some(list) => list,
-                None => match self.list_tools(&name).await {
-                    Ok(list) => list,
-                    Err(err) => {
-                        self.last_errors
-                            .lock()
-                            .await
-                            .insert(name.clone(), format!("{err:#}"));
-                        continue;
-                    }
-                },
-            };
-            specs.extend(server_specs);
+        let mut missing = Vec::new();
+        {
+            let meta = self.metadata.read().await;
+            for name in enabled {
+                if let Some(list) = meta.tools.get(&name) {
+                    specs.extend(list.iter().cloned());
+                } else {
+                    missing.push(name);
+                }
+            }
+        }
+
+        if !missing.is_empty() {
+            let fetched = join_all(missing.into_iter().map(|name| async move {
+                let res = self.list_tools(&name).await;
+                (name, res)
+            }))
+            .await;
+            let mut error_updates = Vec::new();
+            for (name, result) in fetched {
+                match result {
+                    Ok(list) => specs.extend(list),
+                    Err(err) => error_updates.push((name, format!("{err:#}"))),
+                }
+            }
+            if !error_updates.is_empty() {
+                let mut meta = self.metadata.write().await;
+                for (name, msg) in error_updates {
+                    meta.last_errors.insert(name, msg);
+                }
+            }
         }
 
         specs.sort_by(|a, b| a.server.cmp(&b.server).then_with(|| a.name.cmp(&b.name)));
@@ -390,9 +422,10 @@ impl McpManager {
                         let out = fresh.call_tool(tool_name, arguments).await?;
                         (fresh, out)
                     } else {
-                        self.last_errors
-                            .lock()
+                        self.metadata
+                            .write()
                             .await
+                            .last_errors
                             .insert(server_name.to_owned(), format!("{first_err:#}"));
                         return Err(first_err);
                     }
@@ -407,18 +440,17 @@ impl McpManager {
             }
         };
 
-        if let Some(info) = client.server_info().cloned() {
-            self.info_cache
-                .lock()
-                .await
-                .insert(server_name.to_owned(), info);
-        }
+        let info = client.server_info().cloned();
         if client.is_alive() {
             *guard = Some(client);
         }
         drop(guard);
 
-        self.last_errors.lock().await.remove(server_name);
+        let mut meta = self.metadata.write().await;
+        if let Some(info) = info {
+            meta.info.insert(server_name.to_owned(), info);
+        }
+        meta.last_errors.remove(server_name);
         Ok(output)
     }
 
@@ -447,10 +479,7 @@ impl McpManager {
     pub async fn server_statuses(&self) -> Vec<McpServerStatus> {
         let mut statuses = Vec::with_capacity(self.config.mcp_servers.len());
         let slots_snapshot: HashMap<String, ClientSlot> = self.slots.lock().await.clone();
-        let tool_cache = self.tool_cache.lock().await.clone();
-        let info_cache = self.info_cache.lock().await.clone();
-        let last_errors = self.last_errors.lock().await.clone();
-        let tool_warnings = self.tool_warnings.lock().await.clone();
+        let meta = self.metadata.read().await;
 
         for (name, cfg) in &self.config.mcp_servers {
             let connected = if let Some(slot) = slots_snapshot.get(name) {
@@ -462,7 +491,7 @@ impl McpManager {
             } else {
                 false
             };
-            let mut warnings = tool_warnings.get(name).cloned().unwrap_or_default();
+            let mut warnings = meta.tool_warnings.get(name).cloned().unwrap_or_default();
             let shadow_marker = format!("'{name}'");
             for w in self.config.warnings() {
                 if w.contains(&shadow_marker) {
@@ -477,9 +506,9 @@ impl McpManager {
                 enabled: cfg.enabled,
                 connected,
                 timeout_secs: cfg.timeout().as_secs(),
-                tool_count: tool_cache.get(name).map_or(0, Vec::len),
-                server_info: info_cache.get(name).cloned(),
-                last_error: last_errors.get(name).cloned(),
+                tool_count: meta.tools.get(name).map_or(0, Vec::len),
+                server_info: meta.info.get(name).cloned(),
+                last_error: meta.last_errors.get(name).cloned(),
                 warnings,
             });
         }

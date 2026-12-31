@@ -5,9 +5,9 @@
 //! (`include: ["reasoning.encrypted_content"]`) that this protocol stores as
 //! the turn's [`ProviderState`] and sends again with the history.
 use super::{
-    Descriptor, Options, Progress, Request, check_error_field, emit_tool_progress, in_stream_error,
-    merge_extra_body, normalize_tool_calls, orphan_tool_result_text, read_events, split_system,
-    tool_parts,
+    Descriptor, MAX_TOOL_CALLS, Options, Progress, Request, check_error_field, emit_tool_progress,
+    in_stream_error, merge_extra_body, normalize_tool_calls, orphan_tool_result_text, read_events,
+    split_system, tool_parts,
 };
 use crate::{
     Activity, Event, OutputLimit,
@@ -15,7 +15,7 @@ use crate::{
     protocol::effort,
     protocol::reply::{Reply, validate},
 };
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use builder_config::{Api, ReasoningEffort, SessionRuntimeConfig, ToolChoice};
 use builder_core::domain::protocol::{Function, Message, ProviderState, Role, ToolCall, Usage};
 use serde_json::{Value, json};
@@ -129,9 +129,8 @@ pub(super) fn encode(
             }
             Role::Tool => {
                 let id = message.tool_call_id.as_deref().unwrap_or_default();
-                ensure!(!id.is_empty(), "A tool result has no tool_call_id");
                 let output = message.content.as_deref().unwrap_or("");
-                if seen_call_ids.contains(id) {
+                if !id.is_empty() && seen_call_ids.contains(id) {
                     input.push(json!({
                         "type": "function_call_output",
                         "call_id": id,
@@ -256,6 +255,9 @@ fn parse_usage(value: &Value) -> Option<Usage> {
     let usage = Usage {
         prompt_tokens: value.get("input_tokens").and_then(Value::as_u64),
         completion_tokens: value.get("output_tokens").and_then(Value::as_u64),
+        reasoning_tokens: value
+            .pointer("/output_tokens_details/reasoning_tokens")
+            .and_then(Value::as_u64),
         cached_tokens: value
             .pointer("/input_tokens_details/cached_tokens")
             .and_then(Value::as_u64),
@@ -426,8 +428,6 @@ pub(super) fn parse(
                 parts.thinking = true;
                 let text = reasoning_text(item);
                 if !text.is_empty() {
-                    emit(Event::Activity(Activity::Thinking));
-                    emit(Event::Reasoning(text.clone()));
                     parts.reasoning.push_str(&text);
                 }
                 parts.items.insert(out_idx, item.clone());
@@ -441,7 +441,6 @@ pub(super) fn parse(
                         _ => None,
                     };
                     if let Some(text) = text.filter(|t| !t.is_empty()) {
-                        emit(Event::Delta(text.to_owned()));
                         parts.content.push_str(text);
                         msg_text.push_str(text);
                     }
@@ -451,12 +450,23 @@ pub(super) fn parse(
                 }
             }
             Some("function_call") => {
+                if parts.calls.len() >= MAX_TOOL_CALLS {
+                    return Err(Failure::permanent("Too many tool calls"));
+                }
                 parts.calls.insert(out_idx, function_call(item)?);
             }
             _ => {}
         }
     }
-    parts.finish(emit)
+    let reply = parts.finish(emit)?;
+    if let Some(text) = reply.message.reasoning.as_deref().filter(|t| !t.is_empty()) {
+        emit(Event::Activity(Activity::Thinking));
+        emit(Event::Reasoning(text.to_owned()));
+    }
+    if let Some(text) = reply.message.content.as_deref().filter(|t| !t.is_empty()) {
+        emit(Event::Delta(text.to_owned()));
+    }
+    Ok(reply)
 }
 
 /// Stack-only index key for deduplicating streamed `.delta` / `.done` parts
@@ -523,16 +533,23 @@ impl StreamState {
             .is_some_and(|ids| ids.iter().any(|existing| existing.as_deref() == item_id))
     }
 
-    fn call(&mut self, index: u64, emit: &mut dyn FnMut(Event)) -> &mut ToolCall {
+    fn call(
+        &mut self,
+        index: u64,
+        emit: &mut dyn FnMut(Event),
+    ) -> std::result::Result<&mut ToolCall, Failure> {
+        if !self.parts.calls.contains_key(&index) && self.parts.calls.len() >= MAX_TOOL_CALLS {
+            return Err(Failure::permanent("Too many tool calls"));
+        }
         if !self.preparing_tools {
             self.preparing_tools = true;
             emit(Event::Activity(Activity::PreparingTools));
         }
-        self.parts.calls.entry(index).or_insert_with(|| ToolCall {
+        Ok(self.parts.calls.entry(index).or_insert_with(|| ToolCall {
             id: String::new(),
             kind: "function".into(),
             function: Function::default(),
-        })
+        }))
     }
 
     fn progress(&self, emit: &mut dyn FnMut(Event)) {
@@ -569,11 +586,15 @@ impl StreamState {
                 return Err(in_stream_error("OpenAI", &value["response"]["error"]));
             }
             Some("response.completed") => {
-                self.parts.usage = parse_usage(&value["response"]["usage"]);
+                if let Some(u) = parse_usage(&value["response"]["usage"]) {
+                    self.parts.usage.get_or_insert_with(Usage::default).merge(u);
+                }
                 return Ok(Progress::Terminal);
             }
             Some("response.incomplete") => {
-                self.parts.usage = parse_usage(&value["response"]["usage"]);
+                if let Some(u) = parse_usage(&value["response"]["usage"]) {
+                    self.parts.usage.get_or_insert_with(Usage::default).merge(u);
+                }
                 self.parts.incomplete = Some(incomplete(&value["response"]));
                 return Ok(Progress::Terminal);
             }
@@ -593,7 +614,7 @@ impl StreamState {
                     Some("function_call") => {
                         // Whole once the item is done; named already so a
                         // response that never says so still dispatches.
-                        *self.call(index, emit) = function_call(item)?;
+                        *self.call(index, emit)? = function_call(item)?;
                     }
                     _ => {}
                 }
@@ -659,7 +680,7 @@ impl StreamState {
             Some("response.function_call_arguments.delta") => {
                 if let Some(delta) = value["delta"].as_str() {
                     let index = self.index(&value)?;
-                    self.call(index, emit).function.arguments.push_str(delta);
+                    self.call(index, emit)?.function.arguments.push_str(delta);
                     self.progress(emit);
                 }
             }
@@ -691,7 +712,7 @@ impl StreamState {
                     }
                     Some("function_call") => {
                         let index = self.index(&value)?;
-                        *self.call(index, emit) = function_call(item)?;
+                        *self.call(index, emit)? = function_call(item)?;
                         self.progress(emit);
                     }
                     _ => {}
@@ -1086,9 +1107,15 @@ mod tests {
         assert!(!sent.contains("ENC"));
         let orphan = Message {
             tool_call_id: None,
-            ..Message::text(Role::Tool, "x")
+            ..Message::text(Role::Tool, "orphan-output")
         };
-        assert!(encode(&runtime("o3", None), &[orphan], &[], &options()).is_err());
+        let encoded = body(&runtime("o3", None), &[orphan], &[]).to_string();
+        assert!(!encoded.contains("function_call_output"), "{encoded}");
+        assert!(encoded.contains("orphan-output"), "{encoded}");
+        assert!(
+            encoded.contains("no longer in the conversation"),
+            "{encoded}"
+        );
     }
 
     #[test]

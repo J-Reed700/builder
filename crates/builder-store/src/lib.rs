@@ -32,13 +32,26 @@ pub use builder_core::domain::usage::{ModelUsage, UsageSample};
 pub use schedules::SchedulerGuard;
 
 pub const INTERRUPTED_SIDE_EFFECT_FREE: &str = "ERROR: Interrupted before this result was saved. The call has no side effects; repeat it if the result is still needed.";
+#[derive(Default)]
+struct IndexPool {
+    connections: HashMap<String, (Connection, u64)>,
+    tick: u64,
+}
+
+impl IndexPool {
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+}
+
 pub struct Store {
     conn: Connection,
     /// Derived repository indexes live outside the authoritative conversation
     /// journal, one database per checkout, opened on first use. A bulk index
     /// write can never take the writer lock needed to save a user message,
     /// tool claim, or tool result, nor block another checkout's index.
-    indexes: RefCell<HashMap<String, Connection>>,
+    indexes: RefCell<IndexPool>,
     home: PathBuf,
 }
 
@@ -147,18 +160,28 @@ fn encode_vector_into(vector: &[f32], out: &mut Vec<u8>) {
     }
 }
 
-/// Decode and validate a stored little-endian `f32` embedding vector blob.
-fn decode_vector(bytes: &[u8], invalid_msg: &str) -> Result<Vec<f32>> {
+/// Decode and validate a stored little-endian `f32` embedding vector blob into `out`.
+fn decode_vector_into(bytes: &[u8], invalid_msg: &str, out: &mut Vec<f32>) -> Result<()> {
     anyhow::ensure!(
         bytes.len().is_multiple_of(4) && bytes.len() <= 32768,
         "{invalid_msg}"
     );
-    let vector = bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|part| f32::from_le_bytes(*part))
-        .collect::<Vec<_>>();
-    builder_core::domain::memory::validate_vector(&vector)?;
+    out.clear();
+    out.reserve(bytes.len() / 4);
+    out.extend(
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|part| f32::from_le_bytes(*part)),
+    );
+    builder_core::domain::memory::validate_vector(out)?;
+    Ok(())
+}
+
+/// Decode and validate a stored little-endian `f32` embedding vector blob.
+fn decode_vector(bytes: &[u8], invalid_msg: &str) -> Result<Vec<f32>> {
+    let mut vector = Vec::new();
+    decode_vector_into(bytes, invalid_msg, &mut vector)?;
     Ok(vector)
 }

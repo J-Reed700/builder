@@ -3,4 +3,5 @@
 //! to a byte budget ([`text`]). It depends on no other workspace crate, and on
 //! no storage, transport, runtime or terminal crate (ARCHITECTURE.md).
 pub mod domain;
+pub mod frontmatter;
 pub mod text;

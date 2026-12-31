@@ -215,11 +215,7 @@ fn check_completion_gates<P: Provider>(
         }
     }
     if agent.review.is_some()
-        && !crate::review::report::standing(
-            &store.history_messages(&agent.session)?,
-            &store.tool_outcomes(&agent.session)?,
-        )
-        .1
+        && !crate::review::report::standing(response.history, response.outcomes).1
     {
         state.review_answers_rejected += 1;
         return reject_completion_gate(

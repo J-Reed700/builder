@@ -7,6 +7,7 @@
 //! addresses are pinned into the `reqwest::Client` so a DNS rebinding reply
 //! between validation and TCP connect can never reach an internal host.
 
+pub use crate::security::net::{is_blocked_ip, is_blocked_ipv4, is_blocked_ipv6};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -85,12 +86,6 @@ pub(crate) fn parse_and_validate_url_with_policy(raw: &str, policy: SsrfPolicy) 
     Ok(url)
 }
 
-/// Returns `true` if `ip` is loopback, private, link-local, metadata,
-/// multicast, CGNAT, documentation, or otherwise non-globally-routable.
-pub fn is_blocked_ip(ip: IpAddr) -> bool {
-    is_blocked_ip_with_policy(ip, SsrfPolicy::Strict)
-}
-
 pub(crate) fn is_blocked_ip_with_policy(ip: IpAddr, policy: SsrfPolicy) -> bool {
     match ip {
         IpAddr::V4(v4) => is_blocked_ipv4_with_policy(v4, policy),
@@ -107,27 +102,6 @@ fn is_blocked_ipv4_with_policy(ip: Ipv4Addr, policy: SsrfPolicy) -> bool {
     is_blocked_ipv4(ip)
 }
 
-pub fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
-    let o = ip.octets();
-    ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_unspecified()
-        || ip.is_broadcast()
-        || ip.is_multicast()
-        || ip.is_documentation()
-        // 0.0.0.0/8 ("this network")
-        || o[0] == 0
-        // 100.64.0.0/10 (RFC 6598 CGNAT / shared address space & cloud metadata 100.100.100.200)
-        || (o[0] == 100 && (o[1] & 0b1100_0000) == 64)
-        // 192.0.0.0/24 (IETF protocol assignments)
-        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
-        // 198.18.0.0/15 (benchmarking)
-        || (o[0] == 198 && (o[1] & 0b1111_1110) == 18)
-        // 240.0.0.0/4 (reserved for future use)
-        || o[0] >= 240
-}
-
 fn is_blocked_ipv6_with_policy(ip: Ipv6Addr, policy: SsrfPolicy) -> bool {
     #[cfg(test)]
     if policy == SsrfPolicy::AllowLoopbackForTest && ip.is_loopback() {
@@ -138,63 +112,6 @@ fn is_blocked_ipv6_with_policy(ip: Ipv6Addr, policy: SsrfPolicy) -> bool {
     }
     let _ = policy;
     is_blocked_ipv6(ip)
-}
-
-pub fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
-    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
-        return true;
-    }
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return is_blocked_ipv4(v4);
-    }
-    let seg = ip.segments();
-    // Unique Local Addresses: fc00::/7
-    if (seg[0] & 0xfe00) == 0xfc00 {
-        return true;
-    }
-    // Link-Local Addresses: fe80::/10
-    if (seg[0] & 0xffc0) == 0xfe80 {
-        return true;
-    }
-    // Deprecated Site-Local: fec0::/10
-    if (seg[0] & 0xffc0) == 0xfec0 {
-        return true;
-    }
-    // Documentation: 2001:db8::/32
-    if seg[0] == 0x2001 && seg[1] == 0x0db8 {
-        return true;
-    }
-    // Discard-only: 100::/64
-    if seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 {
-        return true;
-    }
-    // IPv4-compatible (deprecated ::a.b.c.d)
-    if seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0 {
-        let v4 = Ipv4Addr::from(((seg[6] as u32) << 16) | (seg[7] as u32));
-        return is_blocked_ipv4(v4);
-    }
-    // Well-known NAT64 prefix: 64:ff9b::/96 -> inspect embedded IPv4
-    if seg[0] == 0x0064
-        && seg[1] == 0xff9b
-        && seg[2] == 0
-        && seg[3] == 0
-        && seg[4] == 0
-        && seg[5] == 0
-    {
-        let v4 = Ipv4Addr::from(((seg[6] as u32) << 16) | (seg[7] as u32));
-        return is_blocked_ipv4(v4);
-    }
-    // Local-use NAT64 prefix: 64:ff9b:1::/48
-    if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001 {
-        return true;
-    }
-    // 6to4 prefix: 2002::/16 -> inspect embedded IPv4
-    if seg[0] == 0x2002 {
-        let v4 = Ipv4Addr::from(((seg[1] as u32) << 16) | (seg[2] as u32));
-        return is_blocked_ipv4(v4);
-    }
-    // Teredo tunneling: 2001:0000::/32 (can tunnel private IPv4)
-    seg[0] == 0x2001 && seg[1] == 0x0000
 }
 
 /// Returns `true` if `host` is a forbidden internal/local/metadata hostname.

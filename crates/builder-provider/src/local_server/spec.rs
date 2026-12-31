@@ -164,6 +164,14 @@ fn compute_spec_hash(spec: &LaunchSpec) -> String {
     }
     if let Some(mmproj) = &spec.mmproj_path {
         feed(&mut hasher, "mmproj", mmproj.to_string_lossy().as_bytes());
+        if let Ok(meta) = std::fs::metadata(mmproj) {
+            feed(&mut hasher, "mmproj_len", &meta.len().to_le_bytes());
+            if let Ok(mtime) = meta.modified()
+                && let Ok(dur) = mtime.duration_since(UNIX_EPOCH)
+            {
+                feed(&mut hasher, "mmproj_mtime", &dur.as_secs().to_le_bytes());
+            }
+        }
     }
     feed(&mut hasher, "alias", spec.model_alias.as_bytes());
     feed(&mut hasher, "ctx", &spec.ctx_size.to_le_bytes());

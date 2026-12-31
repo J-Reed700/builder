@@ -6,7 +6,7 @@ use super::{
     fields::{FIELD_SPECS, Group, Header, find_spec},
     parsers::{canonicalize_key, is_clear_sampling_token, parse_env_var_name},
 };
-use crate::{Api, ModelSettings, PipelineSettings, ReasoningEffort, Secret};
+use crate::{PipelineSettings, ReasoningEffort, Secret};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 
@@ -18,22 +18,6 @@ impl ProfileOverrides {
     /// Set the reasoning effort without going through `KEY=VALUE` text.
     pub fn set_reasoning_effort(&mut self, level: ReasoningEffort) {
         self.patch.reasoning_effort = Some(FieldPatch::Set(level));
-    }
-    /// Set the limits a `models` entry puts on its model: the window, output
-    /// budget and reasoning it names.
-    pub(crate) fn set_model_limits(&mut self, entry: &ModelSettings) {
-        if let Some(window) = entry.context_tokens {
-            self.patch.context_tokens = Some(FieldPatch::Set(window));
-        }
-        if let Some(output) = entry.max_output_tokens {
-            self.patch.max_output_tokens = Some(output);
-        }
-        if let Some(level) = entry.reasoning_effort {
-            self.set_reasoning_effort(level);
-        }
-        if let Some(budget) = entry.reasoning_budget_tokens {
-            self.patch.reasoning_budget_tokens = Some(FieldPatch::Set(budget));
-        }
     }
     pub fn set_base_url(&mut self, url: impl Into<String>) -> Result<()> {
         self.parse_and_apply(&format!("base_url={}", url.into()))?;
@@ -106,10 +90,6 @@ impl ProfileOverrides {
                 ensure!(
                     !trimmed.is_empty(),
                     "{key} value cannot be empty (use unset to remove)"
-                );
-                ensure!(
-                    !Api::is_reserved_body_key_anywhere(sub),
-                    "extra_body cannot override '{sub}': a request sets it itself"
                 );
                 let json_val = serde_json::from_str::<Value>(trimmed)
                     .unwrap_or_else(|_| Value::String(trimmed.to_owned()));
@@ -226,10 +206,6 @@ impl ProfileOverrides {
             }
             OverrideAction::Set(val) => {
                 if let Some(sub) = canonical.strip_prefix("extra_body.") {
-                    ensure!(
-                        !Api::is_reserved_body_key_anywhere(sub),
-                        "extra_body cannot override '{sub}': a request sets it itself"
-                    );
                     let parsed: Value = serde_json::from_str(&val)
                         .with_context(|| format!("Invalid JSON override for extra_body.{sub}"))?;
                     self.patch

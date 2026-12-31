@@ -130,6 +130,57 @@ pub fn is_git_subcommand(name: &str) -> bool {
         || (cfg!(windows) && GIT_FOR_WINDOWS_SUBCOMMANDS.contains(&name))
 }
 
+/// One shell word lexed from a simple (single-command) line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SimpleWord {
+    /// Word text after quote removal.
+    pub text: String,
+    /// True if any part of the word was quoted or backslash-escaped.
+    pub quoted: bool,
+    /// True if the word contains an expansion or glob metacharacter.
+    pub dynamic: bool,
+    /// True if the word is an unquoted `NAME=value` assignment.
+    pub assignment: bool,
+}
+
+/// Returns `true` if `line` contains any unquoted shell control/chaining
+/// operator (`;`, `&&`, `||`, `|`, `&`, `(`, `)`, newline, carriage return),
+/// redirection/heredoc (`<`, `>`, `<<`), or command/process substitution
+/// (`$(...)`, `` `...` ``, `<(...)`, `>(...)`), using the shared POSIX lexer.
+pub fn has_unquoted_control_operator(line: &str) -> bool {
+    let lexed = lexer::lex(line);
+    !lexed.nested.is_empty()
+        || lexed.has_heredoc
+        || lexed.has_unquoted_cr
+        || lexed
+            .tokens
+            .iter()
+            .any(|token| matches!(token, lexer::Token::Op(_)))
+}
+
+/// Lex `line` as a single simple shell command (no control operators,
+/// redirections, substitutions, or malformed quoting). Returns `None` if the
+/// line is empty, compound, or malformed.
+pub fn simple_command_words(line: &str) -> Option<Vec<SimpleWord>> {
+    let lexed = lexer::lex(line);
+    if lexed.malformed || !lexed.nested.is_empty() || lexed.has_heredoc || lexed.has_unquoted_cr {
+        return None;
+    }
+    let mut words = Vec::with_capacity(lexed.tokens.len());
+    for token in lexed.tokens {
+        match token {
+            lexer::Token::Op(_) => return None,
+            lexer::Token::Word(word) => words.push(SimpleWord {
+                text: word.text,
+                quoted: word.quoted,
+                dynamic: word.dynamic,
+                assignment: word.assignment,
+            }),
+        }
+    }
+    (!words.is_empty()).then_some(words)
+}
+
 /// Whether `program` is a command-line tool whose subcommand follows its global
 /// options (`git`, `cargo`, `docker`).
 pub fn is_subcommand_cli(program: &str) -> bool {

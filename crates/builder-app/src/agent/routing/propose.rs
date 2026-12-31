@@ -402,11 +402,8 @@ impl MacroPhaseRouter {
                     // Without an implementer the home profile's own model
                     // implements, and it is also where a phase that leaves the
                     // reviewer returns to.
-                    let is_cross_profile = self.is_cross_profile(
-                        &self.home_profile_name,
-                        &self.home_profile.base_url,
-                        self.home_profile.api,
-                    );
+                    let is_cross_profile =
+                        self.is_cross_profile(&self.home_profile_name, &self.home_profile);
                     Ok(Some(ResolvedTarget {
                         profile_name: self.home_profile_name.clone(),
                         profile: self.home_profile.clone(),
@@ -435,7 +432,7 @@ impl MacroPhaseRouter {
             &self.home_profile,
             &self.available_profiles,
         )?;
-        let is_cross_profile = self.is_cross_profile(&profile_name, &profile.base_url, profile.api);
+        let is_cross_profile = self.is_cross_profile(&profile_name, &profile);
         Ok(ResolvedTarget {
             profile_name,
             profile,

@@ -9,7 +9,9 @@ use crate::structured::{self, Answer, Entries, Problem};
 use anyhow::{Context, Result};
 use builder_config::Profile;
 use builder_core::domain::{
-    memory::{Evidence, EvidenceKind, Memory, MemoryKind, MemoryRepository, TaskState},
+    memory::{
+        Evidence, EvidenceKind, Memory, MemoryKind, MemoryReader, MemoryRepository, TaskState,
+    },
     protocol::{Message, Role, ToolCall},
     usage::UsageRepository,
 };
@@ -127,7 +129,7 @@ struct ExtractionEvidenceStore<'a> {
 }
 
 impl<'a> ExtractionEvidenceStore<'a> {
-    fn new(inner: &'a dyn MemoryRepository, reads: &'a [(i64, Message, ToolCall)]) -> Self {
+    fn new(inner: &'a dyn MemoryReader, reads: &'a [(i64, Message, ToolCall)]) -> Self {
         let mut reads_by_call_id = HashMap::with_capacity(reads.len());
         for entry in reads {
             reads_by_call_id.insert(entry.2.id.as_str(), entry);
@@ -139,7 +141,7 @@ impl<'a> ExtractionEvidenceStore<'a> {
     }
 }
 
-impl MemoryRepository for ExtractionEvidenceStore<'_> {
+impl MemoryReader for ExtractionEvidenceStore<'_> {
     fn memory_source_reads(
         &self,
         session: &str,
@@ -207,14 +209,6 @@ impl MemoryRepository for ExtractionEvidenceStore<'_> {
         self.inner.memory_list(scope)
     }
 
-    fn memory_put(&mut self, _: &str, _: i64, _: Memory) -> Result<Memory> {
-        anyhow::bail!("ExtractionEvidenceStore does not support writes")
-    }
-
-    fn memory_forget(&mut self, _: &str, _: &str, _: i64) -> Result<()> {
-        anyhow::bail!("ExtractionEvidenceStore does not support writes")
-    }
-
     fn memory_keywords(&self, scope: &str, query: &str) -> Result<Vec<String>> {
         self.inner.memory_keywords(scope, query)
     }
@@ -229,24 +223,12 @@ impl MemoryRepository for ExtractionEvidenceStore<'_> {
         self.inner.memory_vector(scope, key, revision, fingerprint)
     }
 
-    fn memory_set_vector(&mut self, _: &str, _: &str, _: i64, _: &str, _: &[f32]) -> Result<()> {
-        anyhow::bail!("ExtractionEvidenceStore does not support writes")
-    }
-
-    fn memory_save_task(&mut self, _: &str, _: &TaskState) -> Result<()> {
-        anyhow::bail!("ExtractionEvidenceStore does not support writes")
-    }
-
     fn memory_task(&self, session: &str) -> Result<Option<TaskState>> {
         self.inner.memory_task(session)
     }
 
     fn memory_extraction_cursor(&self, session: &str) -> Result<i64> {
         self.inner.memory_extraction_cursor(session)
-    }
-
-    fn memory_extraction_done(&mut self, _: &str, _: i64) -> Result<()> {
-        anyhow::bail!("ExtractionEvidenceStore does not support writes")
     }
 }
 
@@ -350,11 +332,11 @@ impl MemoryRuntime {
     }
 
     fn record_extraction_failure(&self, through: i64) {
-        let prev = self.extraction_backoff.get();
+        let prev = self.backoff();
         let failures = prev.failures.saturating_add(1);
         let next_retry = (failures < MAX_CONSECUTIVE_EXTRACTION_FAILURES)
             .then(|| Instant::now() + extraction_retry_delay(failures));
-        self.extraction_backoff.set(ExtractionBackoff {
+        self.set_backoff(ExtractionBackoff {
             attempted_through: through,
             failures,
             next_retry,
@@ -375,7 +357,7 @@ impl MemoryRuntime {
         // Check backoff before querying reads, shell runs, user messages, and
         // hashing files on disk so backed-off idle ticks do near-zero work.
         let through = store.memory_latest_seq(session)?;
-        let backoff = self.extraction_backoff.get();
+        let backoff = self.backoff();
         if !force && backoff.attempted_through >= through {
             let may_retry = backoff
                 .next_retry
@@ -468,7 +450,7 @@ impl MemoryRuntime {
             self.record_extraction_failure(through);
             return Err(error);
         }
-        self.extraction_backoff.set(ExtractionBackoff {
+        self.set_backoff(ExtractionBackoff {
             attempted_through: through,
             failures: 0,
             next_retry: None,
@@ -613,7 +595,7 @@ struct ExtractionBatch {
 }
 
 fn gather_extraction_batch(
-    store: &dyn MemoryRepository,
+    store: &dyn MemoryReader,
     session: &str,
     workspace: &Workspace,
 ) -> Result<Option<ExtractionBatch>> {
@@ -735,7 +717,7 @@ fn build_extraction_payload(
 }
 
 fn rank_existing_notes_for_batch(
-    store: &dyn MemoryRepository,
+    store: &dyn MemoryReader,
     scope: &str,
     workspace: &Workspace,
     latest_user: Option<&str>,
@@ -819,6 +801,7 @@ mod tests {
     use super::*;
     use builder_core::domain::{
         embedding::{BoxedEmbedding, Embedder},
+        memory::MemoryWriter,
         protocol::Function,
         session::{JournalRepository, SessionRepository},
     };
@@ -933,7 +916,7 @@ mod tests {
                 Box::new(FlakyEmbedder(AtomicUsize::new(0))),
                 "flaky",
             ),
-            extraction_backoff: std::cell::Cell::new(ExtractionBackoff::default()),
+            extraction_backoff: std::sync::Mutex::new(ExtractionBackoff::default()),
         };
         // First pass fails transiently.
         memory.maintain_index(&mut store, &workspace).await;
@@ -963,7 +946,7 @@ mod tests {
             source_read_calls: AtomicUsize,
             event_active_calls: AtomicUsize,
         }
-        impl MemoryRepository for CountingRepo<'_> {
+        impl MemoryReader for CountingRepo<'_> {
             fn memory_source_reads(
                 &self,
                 session: &str,
@@ -1021,12 +1004,6 @@ mod tests {
             fn memory_list(&self, scope: &str) -> Result<Vec<Memory>> {
                 self.inner.memory_list(scope)
             }
-            fn memory_put(&mut self, _: &str, _: i64, _: Memory) -> Result<Memory> {
-                anyhow::bail!("read-only test repo")
-            }
-            fn memory_forget(&mut self, _: &str, _: &str, _: i64) -> Result<()> {
-                anyhow::bail!("read-only test repo")
-            }
             fn memory_keywords(&self, scope: &str, query: &str) -> Result<Vec<String>> {
                 self.inner.memory_keywords(scope, query)
             }
@@ -1039,27 +1016,11 @@ mod tests {
             ) -> Result<Option<Vec<f32>>> {
                 self.inner.memory_vector(scope, key, revision, fingerprint)
             }
-            fn memory_set_vector(
-                &mut self,
-                _: &str,
-                _: &str,
-                _: i64,
-                _: &str,
-                _: &[f32],
-            ) -> Result<()> {
-                anyhow::bail!("read-only test repo")
-            }
-            fn memory_save_task(&mut self, _: &str, _: &TaskState) -> Result<()> {
-                anyhow::bail!("read-only test repo")
-            }
             fn memory_task(&self, session: &str) -> Result<Option<TaskState>> {
                 self.inner.memory_task(session)
             }
             fn memory_extraction_cursor(&self, session: &str) -> Result<i64> {
                 self.inner.memory_extraction_cursor(session)
-            }
-            fn memory_extraction_done(&mut self, _: &str, _: i64) -> Result<()> {
-                anyhow::bail!("read-only test repo")
             }
         }
 

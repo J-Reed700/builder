@@ -6,7 +6,7 @@
 use super::propose::phase_target;
 use super::{MacroPhase, MacroPhaseRouter, Standing};
 use crate::agent::AutomatedPlanWorkflow;
-use builder_config::{Api, Profile, ROUTING_ROLES, RoleRouting, RoleTarget};
+use builder_config::{Api, EndpointIdentity, Profile, ROUTING_ROLES, RoleRouting, RoleTarget};
 use std::collections::BTreeMap;
 
 impl MacroPhaseRouter {
@@ -19,10 +19,10 @@ impl MacroPhaseRouter {
     /// The router's transitions compare targets with this endpoint, so a copy
     /// that lags would see the session as having left it.
     pub fn sync_external_endpoint(&mut self, base_url: &str, api: Api) {
-        if self.active_base_url != base_url || self.active_api != api {
+        let next_key = EndpointIdentity::from_api_and_url(api, base_url).endpoint_key();
+        if self.active_endpoint_key != next_key {
             self.generation += 1;
-            base_url.clone_into(&mut self.active_base_url);
-            self.active_api = api;
+            self.active_endpoint_key = next_key;
         }
     }
 
@@ -108,9 +108,8 @@ impl MacroPhaseRouter {
         self.home_profile_name = profile_name.clone();
         self.home_profile = profile.clone();
         self.active_profile_name = profile_name;
+        self.active_endpoint_key = profile.endpoint_key();
         self.active_model = profile.model;
-        self.active_base_url = profile.base_url;
-        self.active_api = profile.api;
         self.standing = Standing {
             phase: Self::starting_phase(&self.home_profile, self.standing.plan_mode),
             escalated: false,

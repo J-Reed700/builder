@@ -8,7 +8,7 @@ use builder_app::memory::{
 use builder_config::{
     self as config, Config, ConfigBaseline, Profile, ProfileOverrides, SessionInputs,
 };
-use builder_core::domain::memory::MemoryRepository;
+use builder_core::domain::memory::MemoryReader;
 use builder_core::domain::session::{SessionLocks, SessionRepository};
 use builder_store::Store;
 use builder_tools::Workspace;

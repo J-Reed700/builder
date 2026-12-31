@@ -74,7 +74,11 @@ pub fn system_prompt(
         prompt.push_str("\n\n");
         prompt.push_str(text);
     }
-    InstructionLoader::new(workspace, Some(config_home)).append_static_instructions(&mut prompt);
+    for warning in
+        InstructionLoader::new(workspace, Some(config_home)).append_static_instructions(&mut prompt)
+    {
+        eprintln!("warning: {warning}");
+    }
     prompt
 }
 

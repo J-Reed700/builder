@@ -220,6 +220,8 @@ pub struct Usage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completion_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_creation_tokens: Option<u64>,
@@ -231,6 +233,7 @@ impl Usage {
     pub fn is_empty(&self) -> bool {
         self.prompt_tokens.is_none()
             && self.completion_tokens.is_none()
+            && self.reasoning_tokens.is_none()
             && self.cached_tokens.is_none()
             && self.cache_creation_tokens.is_none()
             && self.timings.as_ref().is_none_or(Timings::is_empty)
@@ -287,6 +290,9 @@ impl Usage {
         if other.completion_tokens.is_some() {
             self.completion_tokens = other.completion_tokens;
         }
+        if other.reasoning_tokens.is_some() {
+            self.reasoning_tokens = other.reasoning_tokens;
+        }
         if other.cached_tokens.is_some() {
             self.cached_tokens = other.cached_tokens;
         }
@@ -321,7 +327,7 @@ impl Usage {
 }
 
 /// The request/response protocol a profile's endpoint speaks.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Api {
     /// OpenAI-compatible `/chat/completions` (llama.cpp, Ollama, vLLM, gateways).
     #[default]
@@ -575,6 +581,7 @@ mod tests {
         let timings_only = Usage {
             prompt_tokens: None,
             completion_tokens: None,
+            reasoning_tokens: None,
             cached_tokens: None,
             cache_creation_tokens: None,
             timings: Some(Timings {

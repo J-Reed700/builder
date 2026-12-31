@@ -284,9 +284,8 @@ impl Session {
     /// error and leaves the config, the stack and the router as they were.
     ///
     /// The session's own base profile is kept (it is what `/set save` checks
-    /// the file against, and `/profile` reloads it), and so are its
-    /// permissions (read once, at start); the stack that reads aliases and
-    /// favorites follows the file.
+    /// the file against, and `/profile` reloads it); the stack, router, and
+    /// permission policy all follow the reloaded file.
     pub fn reload_config(&mut self) -> Result<()> {
         let latest = Config::load(&self.config_home)?;
         let stack = self
@@ -303,6 +302,7 @@ impl Session {
             targets::admission(&stack, &latest, self.inputs.clone(), self.fixed.as_deref());
         self.router.refresh_profiles(latest.profiles.clone());
         self.router.set_admission(admission);
+        self.permissions.reload_config(&stack.config().permissions);
         self.config = latest;
         self.stack = stack;
         Ok(())

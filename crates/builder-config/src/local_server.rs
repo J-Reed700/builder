@@ -48,11 +48,16 @@ const RESERVED_LONG_FLAGS: &[&str] = &[
     "--public-path",
     "--ssl-key-file",
     "--ssl-cert-file",
+    "--ctx-size",
+    "--parallel",
+    "--n-gpu-layers",
 ];
 
-/// Short forms of the flags above. llama.cpp takes their value as a separate
-/// argument, so only the exact spelling is one of them.
-const RESERVED_SHORT_FLAGS: &[&str] = &["-m", "-mu", "-a", "-mm", "-mmu", "-hf", "-hfr", "-hff"];
+/// Short forms of the flags above. Checked for exact, `=value`, and glued
+/// value forms (`-m/other.gguf`, `-c8192`, `-np4`, `-ngl99`).
+const RESERVED_SHORT_FLAGS: &[&str] = &[
+    "-m", "-mu", "-a", "-mm", "-mmu", "-hf", "-hfr", "-hff", "-c", "-np", "-ngl",
+];
 
 fn default_true() -> bool {
     true
@@ -164,10 +169,10 @@ impl LocalServerConfig {
     #[must_use]
     pub fn endpoint_identity(&self) -> String {
         let model = self.model_path.to_string_lossy();
-        let trimmed = model.trim();
+        let canonical = canonicalize_local_model_path(model.trim());
         match self.port {
-            Some(port) => format!("127.0.0.1:{port}:{trimmed}"),
-            None => trimmed.to_owned(),
+            Some(port) => format!("127.0.0.1:{port}:{canonical}"),
+            None => canonical,
         }
     }
 
@@ -245,13 +250,54 @@ fn validate_extra_arg(arg: &str) -> Result<()> {
         }
     }
     for flag in RESERVED_SHORT_FLAGS {
-        if lowered == *flag {
-            bail!(
-                "local_server.extra_args cannot pass '{flag}': Buildog manages the model path directly"
-            );
+        if let Some(rest) = lowered.strip_prefix(flag) {
+            let glued_conflict = if *flag == "-c" {
+                // Allow unrelated single-dash llama-server flags like `-ctk`/`-ctv`,
+                // while rejecting `-c`, `-c=8192`, and `-c8192`.
+                rest.is_empty()
+                    || rest.starts_with('=')
+                    || rest.starts_with(|ch: char| ch.is_ascii_digit())
+            } else {
+                true
+            };
+            if glued_conflict {
+                bail!(
+                    "local_server.extra_args cannot pass '{flag}': Buildog manages the model path, context size, slots, and GPU offload directly"
+                );
+            }
         }
     }
     Ok(())
+}
+
+fn canonicalize_local_model_path(trimmed: &str) -> String {
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(canon) = dunce::canonicalize(trimmed) {
+        return canon.to_string_lossy().into_owned();
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+        && let Some(dirs) = directories::BaseDirs::new()
+        && let Ok(canon) = dunce::canonicalize(dirs.home_dir().join(rest))
+    {
+        return canon.to_string_lossy().into_owned();
+    }
+    // Lexical cleanup when the path does not exist on disk yet.
+    let mut normalized = PathBuf::new();
+    for component in std::path::Path::new(trimmed).components() {
+        if !matches!(component, std::path::Component::CurDir) {
+            normalized.push(component.as_os_str());
+        }
+    }
+    let out = normalized.to_string_lossy();
+    if out.is_empty() {
+        trimmed.to_owned()
+    } else {
+        out.into_owned()
+    }
 }
 
 #[cfg(test)]
@@ -318,15 +364,27 @@ mod tests {
             "--api-key=secret",
             "--api-key-file",
             "-m",
+            "-m/other.gguf",
+            "-m=/other.gguf",
             "--model",
             "--mmproj=/tmp/mm.gguf",
             "--webui",
             "--alias=foo",
             "-a",
+            "-afoo",
             "-mm",
             "-hf",
             "--hf-repo=someone/model",
             "--model-url",
+            "--ctx-size",
+            "--ctx-size=8192",
+            "-c",
+            "-c=8192",
+            "-c8192",
+            "-np",
+            "-np4",
+            "-ngl",
+            "-ngl99",
         ] {
             let mut cfg = sample_local();
             cfg.extra_args = vec![forbidden.to_owned()];
@@ -342,6 +400,8 @@ mod tests {
             "--threads".to_owned(),
             "8".to_owned(),
             "--cache-prompt".to_owned(),
+            "-ctk".to_owned(),
+            "q8_0".to_owned(),
         ];
         safe.validate().unwrap();
     }

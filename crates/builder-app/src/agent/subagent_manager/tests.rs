@@ -691,7 +691,6 @@ fn crashed_worker_marks_failed_and_notifies_background_and_foreground() {
         .unwrap();
     let fg_outcome = fg_rx.unwrap().blocking_recv().unwrap();
     assert_eq!(fg_outcome.outcome, ToolOutcome::Failed);
-    assert!(!fg_outcome.detached_to_background);
     assert!(fg_outcome.output.contains("foreground panic"));
 }
 

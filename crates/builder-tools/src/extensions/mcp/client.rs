@@ -19,6 +19,7 @@ use super::{
     transport::{read_json_frame, write_json_line},
 };
 use crate::{
+    process::ManagedChild,
     security::{
         redact,
         sandbox::{self, SandboxPolicy},
@@ -36,7 +37,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncWriteExt, BufReader},
-    process::{Child, ChildStdin, ChildStdout},
+    process::{ChildStdin, ChildStdout},
 };
 use url::Url;
 
@@ -50,9 +51,7 @@ const SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
 const MAX_RESOURCE_TEXT_BYTES: usize = 64 * 1024;
 
 struct StdioTransport {
-    child: Child,
-    #[cfg(unix)]
-    group: crate::workspace::ProcessGroup,
+    child: ManagedChild,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
 }
@@ -253,15 +252,7 @@ impl McpClient {
     /// Returns true if the transport is still alive and usable.
     pub fn is_alive(&mut self) -> bool {
         match &mut self.transport {
-            ClientTransport::Stdio(stdio) => match stdio.child.try_wait() {
-                Ok(None) => true,
-                Ok(Some(_)) => {
-                    #[cfg(unix)]
-                    stdio.group.release();
-                    false
-                }
-                Err(_) => false,
-            },
+            ClientTransport::Stdio(stdio) => stdio.child.is_alive(),
             ClientTransport::StreamableHttp(http) => !http.session_ended(),
             ClientTransport::LegacySse(sse) => sse.is_alive(),
         }
@@ -856,20 +847,8 @@ impl McpClient {
                     tokio::time::timeout(SHUTDOWN_GRACE, stdio.child.wait()).await,
                     Ok(Ok(_))
                 );
-                if reaped {
-                    #[cfg(unix)]
-                    stdio.group.release();
-                } else {
-                    let _ = stdio.child.start_kill();
-                    #[cfg(unix)]
-                    stdio.group.kill_now();
-                    if matches!(
-                        tokio::time::timeout(SHUTDOWN_GRACE, stdio.child.wait()).await,
-                        Ok(Ok(_))
-                    ) {
-                        #[cfg(unix)]
-                        stdio.group.release();
-                    }
+                if !reaped {
+                    let _ = stdio.child.kill_and_reap(SHUTDOWN_GRACE).await;
                 }
             }
             ClientTransport::StreamableHttp(http) => http.shutdown().await,
@@ -895,36 +874,24 @@ fn spawn_stdio(
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    command.process_group(0);
+        .stderr(Stdio::null());
 
-    let mut child = command.spawn().with_context(|| {
-        format!(
-            "Failed to spawn MCP server '{}' (command '{}')",
-            server_name, config.command
-        )
-    })?;
-    #[cfg(unix)]
-    let group = crate::workspace::ProcessGroup::new(
-        child
-            .id()
-            .with_context(|| format!("Missing PID for MCP server '{server_name}'"))?,
-    );
+    let mut child = ManagedChild::spawn(&mut command, &format!("MCP server '{server_name}'"))
+        .with_context(|| {
+            format!(
+                "Failed to spawn MCP server '{}' (command '{}')",
+                server_name, config.command
+            )
+        })?;
     let stdin = child
-        .stdin
-        .take()
+        .take_stdin()
         .with_context(|| format!("Missing stdin for MCP server '{server_name}'"))?;
     let stdout = child
-        .stdout
-        .take()
+        .take_stdout()
         .with_context(|| format!("Missing stdout for MCP server '{server_name}'"))?;
 
     Ok(StdioTransport {
         child,
-        #[cfg(unix)]
-        group,
         stdin,
         stdout: BufReader::new(stdout),
     })

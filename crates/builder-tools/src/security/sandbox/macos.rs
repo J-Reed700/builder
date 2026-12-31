@@ -22,6 +22,7 @@ use super::{
     canonicalize_existing_prefix, egress::EgressProxyEndpoint, ensure_workspace_outside_hidden,
     submodule_git_dirs,
 };
+use crate::security::credentials::{MACOS_HIDDEN_HOME_DIRS, MACOS_HIDDEN_SYSTEM_DIRS};
 use crate::security::env;
 use anyhow::{Result, bail, ensure};
 use builder_config::trust;
@@ -29,18 +30,6 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
 };
-
-/// Additional macOS-specific credential directories under `$HOME`.
-const MACOS_HIDDEN_HOME_DIRS: &[&str] = &[
-    "Library/Keychains",
-    "Library/Application Support/gcloud",
-    "Library/Application Support/gh",
-    "Library/Cookies",
-    "Library/Accounts",
-];
-
-/// System-wide macOS credential directories outside `$HOME`.
-const MACOS_HIDDEN_SYSTEM_DIRS: &[&str] = &["/Library/Keychains"];
 
 /// Native macOS Seatbelt (`sandbox-exec`) sandbox backend.
 #[derive(Debug, Clone, Copy, Default)]

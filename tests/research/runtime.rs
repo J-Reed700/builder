@@ -4,7 +4,7 @@ use builder_app::{
     research,
 };
 use builder_config::{PipelineSettings, Profile};
-use builder_core::domain::memory::MemoryRepository;
+use builder_core::domain::memory::MemoryReader;
 use builder_core::domain::research::ResearchRepository;
 use builder_core::domain::{
     execution::{ExecutionRepository, ToolOutcome},

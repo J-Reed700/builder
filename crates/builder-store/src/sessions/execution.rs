@@ -9,11 +9,14 @@ use rusqlite::{OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
 
 impl Store {
-    fn claim(&self, session: &str, call: &str, side_effect_free: bool) -> Result<bool> {
-        Ok(self.conn.execute(
+    fn claim(&mut self, session: &str, call: &str, side_effect_free: bool) -> Result<bool> {
+        let tx = self.journal_transaction()?;
+        let inserted = tx.execute(
             "INSERT OR IGNORE INTO tool_runs(session_id,call_id,state,side_effect_free) VALUES (?1,?2,'started',?3)",
             params![session, call, side_effect_free],
-        )? == 1)
+        )? == 1;
+        tx.commit()?;
+        Ok(inserted)
     }
 }
 
@@ -38,27 +41,34 @@ impl ExecutionRepository for Store {
     }
 
     fn interrupt_attempts(&mut self, id: &str) -> Result<()> {
-        self.conn.execute(
+        let tx = self.journal_transaction()?;
+        tx.execute(
             "UPDATE attempts SET status='failed',detail='Interrupted by user'
              WHERE session_id=?1 AND status='running'",
             [id],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
     fn begin_attempt(&mut self, id: &str) -> Result<i64> {
-        self.conn.execute(
+        let tx = self.journal_transaction()?;
+        tx.execute(
             "INSERT INTO attempts(session_id,started_at,status) VALUES (?1,?2,'running')",
             params![id, now()],
         )?;
-        Ok(self.conn.last_insert_rowid())
+        let attempt = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(attempt)
     }
 
     fn finish_attempt(&mut self, attempt: i64, status: AttemptOutcome, detail: &str) -> Result<()> {
-        self.conn.execute(
+        let tx = self.journal_transaction()?;
+        tx.execute(
             "UPDATE attempts SET status=?2,detail=?3 WHERE id=?1",
             params![attempt, status.as_str(), detail],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -204,6 +214,7 @@ impl ExecutionRepository for Store {
                 serde_json::to_string(&Message::tool(call, result.into()))?
             ],
         )?;
+        touch(&tx, session)?;
         tx.commit()?;
         Ok(())
     }

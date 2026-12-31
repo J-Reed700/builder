@@ -103,10 +103,13 @@ impl Config {
     /// is not selected) never blocks it. The error names the setting and how
     /// to fix it.
     pub fn check_references(&self, profile_name: &str) -> anyhow::Result<()> {
-        match self.profiles.get(profile_name) {
-            Some(profile) => self.check_profile_references(profile_name, profile),
-            None => self.check_profile_references(profile_name, &Profile::default()),
-        }
+        let profile = self.profiles.get(profile_name).ok_or_else(|| {
+            let known = self.profiles.keys().cloned().collect::<Vec<_>>().join(", ");
+            anyhow::anyhow!(
+                "Unknown profile '{profile_name}'. Available profiles: {known}. Use buildog config add."
+            )
+        })?;
+        self.check_profile_references(profile_name, profile)
     }
 
     /// What an agent starting on `profile`, as it will run, needs from the
@@ -285,7 +288,10 @@ impl Config {
         }
         for favorite in &self.favorites {
             match favorite.split_once('/') {
-                Some((profile, model)) if !model.is_empty() => {
+                Some((profile, model))
+                    if !profile.trim().is_empty() && !model.trim().is_empty() =>
+                {
+                    let profile = profile.trim();
                     if !self.profiles.contains_key(profile) {
                         report(
                             error,

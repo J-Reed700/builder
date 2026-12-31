@@ -701,8 +701,7 @@ mod tests {
             prompt_tokens: Some(18_400),
             completion_tokens: Some(420),
             cached_tokens: Some(8_000),
-            cache_creation_tokens: None,
-            timings: None,
+            ..Usage::default()
         })));
         state.finish_turn(false);
 

@@ -54,6 +54,16 @@ fn family(model: &str) -> Family {
     }
 }
 
+/// Whether `model` thinks by default when no explicit `reasoning_effort` is configured.
+pub(crate) fn gemini_thinks_by_default(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    match family(model) {
+        Family::None => false,
+        Family::Level { .. } => true,
+        Family::Budget { .. } => !lower.contains("flash-lite"),
+    }
+}
+
 /// A Gemini `thinkingConfig`.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Thinking {

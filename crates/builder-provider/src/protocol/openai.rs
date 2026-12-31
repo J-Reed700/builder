@@ -1,6 +1,6 @@
 //! OpenAI-compatible `/chat/completions` (llama.cpp, Strata, Ollama, vLLM, gateways).
 use super::{
-    Descriptor, Options, Progress, Request, check_error_field, emit_tool_progress,
+    Descriptor, MAX_TOOL_CALLS, Options, Progress, Request, check_error_field, emit_tool_progress,
     has_explicit_auth, insert_sensitive_header, merge_extra_body, normalize_tool_calls,
     orphan_tool_result_text, read_events, resolve_credential,
 };
@@ -272,6 +272,9 @@ fn parse_usage_and_timings(value: &Value) -> Option<Usage> {
     if let Some(u) = value.get("usage").filter(|v| v.is_object()) {
         usage.prompt_tokens = u.get("prompt_tokens").and_then(Value::as_u64);
         usage.completion_tokens = u.get("completion_tokens").and_then(Value::as_u64);
+        usage.reasoning_tokens = u
+            .pointer("/completion_tokens_details/reasoning_tokens")
+            .and_then(Value::as_u64);
         usage.cached_tokens = u
             .pointer("/prompt_tokens_details/cached_tokens")
             .and_then(Value::as_u64)
@@ -583,6 +586,9 @@ pub(super) fn parse(
     check_finish(choice["finish_reason"].as_str())?;
     let mut message: Message = serde_json::from_value(choice["message"].clone())
         .map_err(|e| Failure::permanent(e.to_string()))?;
+    if message.tool_calls.len() > MAX_TOOL_CALLS {
+        return Err(Failure::permanent("Too many tool calls"));
+    }
     normalize_tool_calls(&mut message.tool_calls);
 
     let mut reasoning = reasoning_text(&choice["message"]).map(str::to_owned);
@@ -721,7 +727,7 @@ impl StreamAccumulator {
                 let index = part["index"]
                     .as_u64()
                     .ok_or_else(|| Failure::permanent("Tool delta has no index"))?;
-                if index >= 128 {
+                if !self.calls.contains_key(&index) && self.calls.len() >= MAX_TOOL_CALLS {
                     return Err(Failure::permanent("Too many tool calls"));
                 }
                 let call = self.calls.entry(index).or_insert_with(|| ToolCall {

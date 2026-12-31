@@ -8,7 +8,7 @@ use builder_core::domain::subagent::{
 use rusqlite::{OptionalExtension, ToSql, params};
 use std::collections::HashSet;
 
-const SUBAGENT_SELECT: &str = "SELECT
+const SUBAGENT_COLUMNS: &str = "
     sa.session_id,
     sa.parent_id,
     sa.call_id,
@@ -25,10 +25,9 @@ const SUBAGENT_SELECT: &str = "SELECT
     sa.finished_at,
     sa.elapsed_ms,
     sa.summary,
-    sa.error,
-    sa.report
- FROM subagent_sessions sa
- JOIN sessions s ON s.id = sa.session_id";
+    sa.error";
+
+const SUBAGENT_FROM: &str = " FROM subagent_sessions sa JOIN sessions s ON s.id = sa.session_id";
 
 fn subagent_record_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SubagentRecord> {
     let isolation = r.get_ref(5)?.as_str()?;
@@ -62,14 +61,16 @@ fn subagent_record_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SubagentRecord
 
 impl SubagentRepository for Store {
     fn list_subagents(&self, parent: &str) -> Result<Vec<SubagentRecord>> {
-        let sql = format!("{SUBAGENT_SELECT} WHERE sa.parent_id=?1 ORDER BY sa.rowid DESC");
+        let sql = format!(
+            "SELECT {SUBAGENT_COLUMNS}{SUBAGENT_FROM} WHERE sa.parent_id=?1 ORDER BY sa.rowid DESC"
+        );
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map([parent], subagent_record_row)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     fn subagent(&self, session_id: &str) -> Result<Option<SubagentRecord>> {
-        let sql = format!("{SUBAGENT_SELECT} WHERE sa.session_id=?1");
+        let sql = format!("SELECT {SUBAGENT_COLUMNS}{SUBAGENT_FROM} WHERE sa.session_id=?1");
         Ok(self
             .conn
             .query_row(&sql, [session_id], subagent_record_row)
@@ -213,7 +214,8 @@ impl SubagentRepository for Store {
 
     fn undelivered_reports(&self, parent: &str) -> Result<Vec<UndeliveredReport>> {
         let sql = format!(
-            "{SUBAGENT_SELECT} WHERE sa.parent_id=?1 AND sa.delivered=0 AND sa.status IN (?2, ?3, ?4)
+            "SELECT {SUBAGENT_COLUMNS}, sa.report{SUBAGENT_FROM}
+             WHERE sa.parent_id=?1 AND sa.delivered=0 AND sa.status IN (?2, ?3, ?4)
              ORDER BY sa.rowid ASC"
         );
         let mut stmt = self.conn.prepare(&sql)?;

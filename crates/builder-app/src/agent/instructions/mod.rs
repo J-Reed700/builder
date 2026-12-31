@@ -212,16 +212,15 @@ impl InstructionLoader {
     }
 
     /// Append static instructions (if any) directly onto a system prompt
-    /// string, reporting each skipped file on stderr. A skipped file never
-    /// prevents the session from starting.
-    pub fn append_static_instructions(&self, system: &mut String) {
+    /// string and return any warnings for skipped files so callers decide how
+    /// to surface them without writing to stderr from library code. A skipped
+    /// file never prevents the session from starting.
+    pub fn append_static_instructions(&self, system: &mut String) -> Vec<String> {
         let loaded = self.load_static();
-        for warning in &loaded.warnings {
-            eprintln!("warning: {warning}");
-        }
         for section in loaded.sections {
             system.push_str(&format!("\n\n{}:\n{}", section.label, section.content));
         }
+        loaded.warnings
     }
 
     /// Load dynamic subdirectory instructions and glob-matched `.builder/rules/*.md`

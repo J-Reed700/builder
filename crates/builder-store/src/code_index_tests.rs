@@ -565,3 +565,33 @@ fn an_index_whose_chunks_were_renumbered_is_rebuilt() {
     }
     assert_eq!(rows(&store, "code_index_fts"), 2);
 }
+
+#[test]
+fn dense_top_k_ranks_and_filters_in_two_phases() {
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let writer = store.try_code_index_lock("repo").unwrap().unwrap();
+    let snap = checkout(&["alpha", "beta"], &["gamma"]);
+    assert!(store.code_index_replace(&writer, &snap).unwrap());
+    let vectors: Vec<(String, Vec<f32>)> = vec![
+        (snap.chunks[0].content_hash.clone(), vec![1.0, 0.0]),
+        (snap.chunks[1].content_hash.clone(), vec![0.6, 0.8]),
+        (snap.chunks[2].content_hash.clone(), vec![0.0, 1.0]),
+    ];
+    store
+        .code_index_set_vectors(&writer, "fp-1", &vectors)
+        .unwrap();
+
+    let hits = store
+        .code_index_dense_top_k("repo", "fp-1", &[1.0, 0.0], 0.5, 100, 2)
+        .unwrap();
+    let contents: Vec<&str> = hits.iter().map(|(c, _)| c.content.as_str()).collect();
+    assert_eq!(contents, vec!["alpha", "beta"]);
+    assert!(hits[0].1 > hits[1].1);
+
+    let top1 = store
+        .code_index_dense_top_k("repo", "fp-1", &[1.0, 0.0], 0.5, 100, 1)
+        .unwrap();
+    assert_eq!(top1.len(), 1);
+    assert_eq!(top1[0].0.content, "alpha");
+}

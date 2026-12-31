@@ -27,13 +27,15 @@ impl Store {
             report.len() <= 16 * 1024,
             "Provider conformance report exceeds storage bound"
         );
-        self.conn.execute(
+        let tx = self.journal_transaction()?;
+        tx.execute(
             "INSERT INTO provider_conformance(fingerprint,profile,endpoint,model,checked_at,report)
              VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(fingerprint) DO UPDATE SET
              profile=excluded.profile,endpoint=excluded.endpoint,model=excluded.model,
              checked_at=excluded.checked_at,report=excluded.report",
             params![fingerprint, profile, endpoint, model, now(), report],
         )?;
+        tx.commit()?;
         Ok(())
     }
 }

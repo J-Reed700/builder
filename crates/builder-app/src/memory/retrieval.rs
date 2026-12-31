@@ -2,7 +2,7 @@
 use super::{MemoryRuntime, bounded, consolidation::EventActiveCache};
 use anyhow::{Result, ensure};
 use builder_core::{
-    domain::memory::{Memory, MemoryRepository, vector_similarity},
+    domain::memory::{Memory, MemoryReader, vector_similarity},
     domain::protocol::{Message, Role},
     domain::session::JournalRepository,
 };
@@ -42,7 +42,7 @@ fn serialized_json_len(value: &Value) -> usize {
 impl MemoryRuntime {
     pub async fn search(
         &self,
-        store: &dyn MemoryRepository,
+        store: &dyn MemoryReader,
         workspace: &Workspace,
         query: &str,
     ) -> Result<Value> {
@@ -51,7 +51,7 @@ impl MemoryRuntime {
     }
     pub async fn search_with_settings(
         &self,
-        store: &dyn MemoryRepository,
+        store: &dyn MemoryReader,
         workspace: &Workspace,
         query: &str,
         settings: &builder_config::PipelineSettings,
@@ -67,7 +67,7 @@ impl MemoryRuntime {
     }
     async fn search_with_thresholds(
         &self,
-        store: &dyn MemoryRepository,
+        store: &dyn MemoryReader,
         workspace: &Workspace,
         query: &str,
         minimum_similarity_percent: usize,
@@ -99,7 +99,7 @@ impl MemoryRuntime {
     }
     pub(super) fn search_lexical(
         &self,
-        store: &dyn MemoryRepository,
+        store: &dyn MemoryReader,
         workspace: &Workspace,
         query: &str,
     ) -> Result<Value> {
@@ -127,7 +127,7 @@ impl MemoryRuntime {
     }
     fn rank(
         &self,
-        store: &dyn MemoryRepository,
+        store: &dyn MemoryReader,
         workspace: &Workspace,
         query: &str,
         input: RankInput<'_>,
@@ -236,7 +236,7 @@ impl MemoryRuntime {
     }
     pub async fn packet(
         &self,
-        store: &(impl MemoryRepository + JournalRepository),
+        store: &(impl MemoryReader + JournalRepository),
         session: &str,
         workspace: &Workspace,
     ) -> Result<Message> {
@@ -248,7 +248,7 @@ impl MemoryRuntime {
     /// is unfinished, an extracted next-action proposal would compete with it.
     pub async fn packet_with_todos(
         &self,
-        store: &(impl MemoryRepository + JournalRepository),
+        store: &(impl MemoryReader + JournalRepository),
         session: &str,
         workspace: &Workspace,
         todos: bool,
@@ -381,7 +381,9 @@ mod tests {
     use super::semantic_confidence;
     use crate::memory::MemoryRuntime;
     use builder_core::domain::{
-        memory::{Evidence, EvidenceKind, Memory, MemoryKind, MemoryRepository, TaskState},
+        memory::{
+            Evidence, EvidenceKind, Memory, MemoryKind, MemoryReader, MemoryWriter, TaskState,
+        },
         protocol::{Message, Role, ToolCall},
         session::{HistoryPage, JournalRepository, SessionRepository},
         todo::{Item as TodoItem, List as TodoList, Status as TodoStatus},
@@ -411,7 +413,7 @@ mod tests {
         }
     }
 
-    impl MemoryRepository for CountingStore<'_> {
+    impl MemoryReader for CountingStore<'_> {
         fn memory_source_reads(
             &self,
             session: &str,
@@ -469,12 +471,6 @@ mod tests {
         fn memory_list(&self, scope: &str) -> anyhow::Result<Vec<Memory>> {
             self.inner.memory_list(scope)
         }
-        fn memory_put(&mut self, _: &str, _: i64, _: Memory) -> anyhow::Result<Memory> {
-            anyhow::bail!("read-only test wrapper")
-        }
-        fn memory_forget(&mut self, _: &str, _: &str, _: i64) -> anyhow::Result<()> {
-            anyhow::bail!("read-only test wrapper")
-        }
         fn memory_keywords(&self, scope: &str, query: &str) -> anyhow::Result<Vec<String>> {
             self.inner.memory_keywords(scope, query)
         }
@@ -487,28 +483,12 @@ mod tests {
         ) -> anyhow::Result<Option<Vec<f32>>> {
             self.inner.memory_vector(scope, key, revision, fingerprint)
         }
-        fn memory_set_vector(
-            &mut self,
-            _: &str,
-            _: &str,
-            _: i64,
-            _: &str,
-            _: &[f32],
-        ) -> anyhow::Result<()> {
-            anyhow::bail!("read-only test wrapper")
-        }
-        fn memory_save_task(&mut self, _: &str, _: &TaskState) -> anyhow::Result<()> {
-            anyhow::bail!("read-only test wrapper")
-        }
         fn memory_task(&self, session: &str) -> anyhow::Result<Option<TaskState>> {
             self.task_calls.fetch_add(1, Ordering::SeqCst);
             self.inner.memory_task(session)
         }
         fn memory_extraction_cursor(&self, session: &str) -> anyhow::Result<i64> {
             self.inner.memory_extraction_cursor(session)
-        }
-        fn memory_extraction_done(&mut self, _: &str, _: i64) -> anyhow::Result<()> {
-            anyhow::bail!("read-only test wrapper")
         }
     }
 

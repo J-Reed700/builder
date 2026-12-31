@@ -1,6 +1,6 @@
 //! Offline CPU embeddings. Only explicit installation performs network I/O.
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use builder_core::domain::{
     embedding::{BoxedEmbedding, Embedder},
     memory::{DigestHasher, digest, validate_vector},
@@ -10,12 +10,13 @@ use fastembed::{
 };
 use futures_util::StreamExt;
 use std::{
-    io::{Read, Write},
+    fs::OpenOptions,
+    io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, OnceCell, mpsc};
 
 pub const MODEL: &str = "all-MiniLM-L6-v2";
 pub const REVISION: &str = "5f1b8cd78bc4fb444dd171e59b18f3a3af89a079";
@@ -56,6 +57,90 @@ const FILES: &[Asset] = &[
     ),
 ];
 
+/// Platform `O_NOFOLLOW` flag for `OpenOptionsExt::custom_flags` without extra crates.
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const O_NOFOLLOW: i32 = 0x0100;
+
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "riscv32",
+        target_arch = "riscv64"
+    )
+))]
+const O_NOFOLLOW: i32 = 0o400000;
+
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+const O_NOFOLLOW: i32 = 0o100000;
+
+/// Open `root/name` as a regular file without following symlinks.
+/// Returns `Ok(None)` only when the path does not exist (`ErrorKind::NotFound`);
+/// symlinks, directories/special files, and other I/O errors are propagated.
+fn open_regular_asset(root: &Path, name: &str) -> Result<Option<std::fs::File>> {
+    let path = root.join(name);
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("Could not inspect local embedding asset: {name}"));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        bail!("Local embedding asset cannot be a symlink: {name}");
+    }
+    if !meta.file_type().is_file() {
+        bail!("Local embedding asset must be a regular file: {name}");
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "riscv32",
+                target_arch = "riscv64",
+                target_arch = "aarch64",
+                target_arch = "arm"
+            )
+        )
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(O_NOFOLLOW);
+    }
+    let file = match options.open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("Could not open local embedding asset: {name}"));
+        }
+    };
+    ensure!(
+        file.metadata()?.file_type().is_file(),
+        "Local embedding asset must be a regular file: {name}"
+    );
+    Ok(Some(file))
+}
+
 fn checked_file(root: &Path, name: &str) -> Result<Vec<u8>> {
     checked_asset(FILES, root, name)
 }
@@ -66,7 +151,7 @@ fn checked_asset(files: &[Asset], root: &Path, name: &str) -> Result<Vec<u8>> {
         .iter()
         .find(|(file, _, _)| *file == name)
         .context("Unknown model asset")?;
-    let file = std::fs::File::open(root.join(name))
+    let file = open_regular_asset(root, name)?
         .context("Local embedding model missing; open /memory and choose local setup")?;
     ensure!(
         file.metadata()?.len() == *size,
@@ -81,15 +166,21 @@ fn checked_asset(files: &[Asset], root: &Path, name: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Verify an on-disk asset's size and SHA-256 by streaming in fixed chunks
-/// without loading the entire file into memory.
-fn verify_asset_on_disk(root: &Path, (name, size, hash): Asset) -> Result<()> {
-    let mut file = std::fs::File::open(root.join(name))
-        .context("Local embedding model missing; open /memory and choose local setup")?;
-    ensure!(
-        file.metadata()?.len() == size,
-        "Local embedding asset size mismatch: {name}; run local setup again"
-    );
+#[derive(Debug, PartialEq, Eq)]
+enum DiskAssetStatus {
+    Valid,
+    Missing,
+    SizeMismatch,
+    ChecksumMismatch,
+}
+
+fn inspect_asset_on_disk(root: &Path, (name, size, hash): Asset) -> Result<DiskAssetStatus> {
+    let Some(mut file) = open_regular_asset(root, name)? else {
+        return Ok(DiskAssetStatus::Missing);
+    };
+    if file.metadata()?.len() != size {
+        return Ok(DiskAssetStatus::SizeMismatch);
+    }
     let mut hasher = DigestHasher::new();
     let mut buf = [0u8; 64 * 1024];
     let mut read_total = 0u64;
@@ -100,17 +191,36 @@ fn verify_asset_on_disk(root: &Path, (name, size, hash): Asset) -> Result<()> {
             break;
         }
         read_total = read_total.saturating_add(n as u64);
-        ensure!(
-            read_total <= size,
-            "Local embedding asset size mismatch: {name}; run local setup again"
-        );
+        if read_total > size {
+            return Ok(DiskAssetStatus::SizeMismatch);
+        }
         hasher.update(&buf[..n]);
     }
-    ensure!(
-        read_total == size && hasher.finish() == hash,
-        "Local embedding asset checksum mismatch: {name}; run local setup again"
-    );
-    Ok(())
+    if read_total != size {
+        return Ok(DiskAssetStatus::SizeMismatch);
+    }
+    if hasher.finish() != hash {
+        return Ok(DiskAssetStatus::ChecksumMismatch);
+    }
+    Ok(DiskAssetStatus::Valid)
+}
+
+/// Verify an on-disk asset's size and SHA-256 by streaming in fixed chunks
+/// without loading the entire file into memory.
+#[cfg(test)]
+fn verify_asset_on_disk(root: &Path, asset @ (name, _, _): Asset) -> Result<()> {
+    match inspect_asset_on_disk(root, asset)? {
+        DiskAssetStatus::Valid => Ok(()),
+        DiskAssetStatus::Missing => {
+            bail!("Local embedding model missing; open /memory and choose local setup")
+        }
+        DiskAssetStatus::SizeMismatch => {
+            bail!("Local embedding asset size mismatch: {name}; run local setup again")
+        }
+        DiskAssetStatus::ChecksumMismatch => {
+            bail!("Local embedding asset checksum mismatch: {name}; run local setup again")
+        }
+    }
 }
 
 enum DownloadChunk {
@@ -136,12 +246,12 @@ async fn install_from(root: &Path, base: &str, files: &[Asset]) -> Result<()> {
         .build()?;
     for &(name, size, hash) in files {
         let check_root = root.to_path_buf();
-        let valid = tokio::task::spawn_blocking(move || {
-            verify_asset_on_disk(&check_root, (name, size, hash)).is_ok()
+        let status = tokio::task::spawn_blocking(move || {
+            inspect_asset_on_disk(&check_root, (name, size, hash))
         })
         .await
-        .context("Local embedding asset check failed")?;
-        if valid {
+        .context("Local embedding asset check failed")??;
+        if status == DiskAssetStatus::Valid {
             continue;
         }
         let url = format!("{base}/{name}");
@@ -214,19 +324,55 @@ async fn install_from(root: &Path, base: &str, files: &[Asset]) -> Result<()> {
     Ok(())
 }
 
+/// Verify pinned assets under `root` and construct the ONNX embedding session.
+fn load_model(root: &Path) -> Result<TextEmbedding> {
+    let tokenizer = TokenizerFiles {
+        tokenizer_file: checked_file(root, "tokenizer.json")?,
+        config_file: checked_file(root, "config.json")?,
+        special_tokens_map_file: checked_file(root, "special_tokens_map.json")?,
+        tokenizer_config_file: checked_file(root, "tokenizer_config.json")?,
+    };
+    let model = UserDefinedEmbeddingModel::new(checked_file(root, "model.onnx")?, tokenizer)
+        .with_pooling(Pooling::Mean);
+    Ok(TextEmbedding::try_new_from_user_defined(
+        model,
+        InitOptionsUserDefined::new()
+            .with_max_length(256)
+            .with_intra_threads(2),
+    )?)
+}
+
 pub struct LocalEmbedding {
     root: Option<PathBuf>,
-    // The owned guard stays with any in-flight blocking inference on cancellation.
-    // Subsequent callers cannot queue additional model loads/inferences behind it.
-    model: Arc<Mutex<Option<TextEmbedding>>>,
+    // One-time initialization (`OnceCell`) is separated from serialized
+    // inference (`Mutex<TextEmbedding>`). A failed load leaves the cell empty
+    // so later calls retry, and the owned mutex guard stays with any in-flight
+    // blocking inference on cancellation.
+    model: Arc<OnceCell<Arc<Mutex<TextEmbedding>>>>,
 }
 
 impl LocalEmbedding {
     pub fn new(root: Option<PathBuf>) -> Self {
         Self {
             root,
-            model: Arc::new(Mutex::new(None)),
+            model: Arc::new(OnceCell::new()),
         }
+    }
+
+    async fn ensure_model(&self) -> Result<Arc<Mutex<TextEmbedding>>> {
+        let model = self
+            .model
+            .get_or_try_init(|| async {
+                let root = self.root.clone().context(
+                    "Local embeddings are not installed; open /memory and choose local setup",
+                )?;
+                let loaded = tokio::task::spawn_blocking(move || load_model(&root))
+                    .await
+                    .context("Local embedding initializer failed")??;
+                Ok::<_, anyhow::Error>(Arc::new(Mutex::new(loaded)))
+            })
+            .await?;
+        Ok(Arc::clone(model))
     }
 
     pub async fn embed(&self, text: &str) -> Result<Vec<f32>> {
@@ -243,34 +389,11 @@ impl LocalEmbedding {
                     .all(|text| !text.is_empty() && text.len() <= 8192),
             "Embedding batch must contain 1–128 inputs of 1–8192 bytes"
         );
-        let root = self
-            .root
-            .clone()
-            .context("Local embeddings are not installed; open /memory and choose local setup")?;
+        let model = self.ensure_model().await?;
         let expected = texts.len();
-        let mut guard = self.model.clone().lock_owned().await;
+        let mut guard = model.lock_owned().await;
         tokio::task::spawn_blocking(move || -> Result<Vec<Vec<f32>>> {
-            if guard.is_none() {
-                let tokenizer = TokenizerFiles {
-                    tokenizer_file: checked_file(&root, "tokenizer.json")?,
-                    config_file: checked_file(&root, "config.json")?,
-                    special_tokens_map_file: checked_file(&root, "special_tokens_map.json")?,
-                    tokenizer_config_file: checked_file(&root, "tokenizer_config.json")?,
-                };
-                let model =
-                    UserDefinedEmbeddingModel::new(checked_file(&root, "model.onnx")?, tokenizer)
-                        .with_pooling(Pooling::Mean);
-                *guard = Some(TextEmbedding::try_new_from_user_defined(
-                    model,
-                    InitOptionsUserDefined::new()
-                        .with_max_length(256)
-                        .with_intra_threads(2),
-                )?);
-            }
-            let vectors = guard
-                .as_mut()
-                .context("Local model unavailable")?
-                .embed(texts, Some(32))?;
+            let vectors = guard.embed(texts, Some(32))?;
             ensure!(
                 vectors.len() == expected,
                 "Local model returned an unexpected batch"

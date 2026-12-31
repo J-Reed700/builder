@@ -19,9 +19,16 @@
 //! You are a senior application security engineer...
 //! ```
 
+use super::discovery::{
+    collapse_whitespace, format_display_path as shared_display_path, is_contained_in,
+    validate_extension_root,
+};
 use crate::{safe_io::read_validated_utf8, security::redact};
 use anyhow::{Result, bail, ensure};
-use builder_core::text::{ELLIPSIS, clip_marked};
+use builder_core::{
+    frontmatter::{ParseOptions, parse_document},
+    text::{ELLIPSIS, clip_marked},
+};
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
@@ -222,39 +229,15 @@ impl AgentRegistry {
     }
 
     fn scan_root(&mut self, agents_root: &Path, scope: AgentScope, workspace_root: Option<&Path>) {
-        if !agents_root.exists() && std::fs::symlink_metadata(agents_root).is_err() {
-            return;
-        }
-        if let Some(parent) = agents_root.parent()
-            && workspace_root.is_some()
-            && let Ok(meta) = std::fs::symlink_metadata(parent)
-            && meta.file_type().is_symlink()
-        {
-            self.warnings.push(AgentWarning {
-                path: parent.to_path_buf(),
-                reason: "Skipped symlinked agent container directory".into(),
-            });
-            return;
-        }
-        match std::fs::symlink_metadata(agents_root) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    self.warnings.push(AgentWarning {
-                        path: agents_root.to_path_buf(),
-                        reason: "Skipped symlinked agents directory".into(),
-                    });
+        let canonical_root =
+            match validate_extension_root(agents_root, workspace_root, "agent", "agents") {
+                Ok(Some(root)) => root,
+                Ok(None) => return,
+                Err((path, reason)) => {
+                    self.warnings.push(AgentWarning { path, reason });
                     return;
                 }
-                if !meta.is_dir() {
-                    return;
-                }
-            }
-            Err(_) => return,
-        }
-
-        let Ok(canonical_root) = dunce::canonicalize(agents_root) else {
-            return;
-        };
+            };
         let Ok(entries) = std::fs::read_dir(&canonical_root) else {
             return;
         };
@@ -428,136 +411,64 @@ struct ParsedAgentDoc {
 }
 
 fn parse_agent_document(raw: &str) -> Result<ParsedAgentDoc> {
-    let text = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    let normalized = text.replace("\r\n", "\n");
-    let mut lines = normalized.split('\n');
-    let Some(first) = lines.next() else {
-        bail!("Empty agent file");
+    let parsed = parse_document(
+        raw,
+        &ParseOptions {
+            required: false,
+            known_keys: &[
+                "name",
+                "description",
+                "model",
+                "read_only",
+                "read-only",
+                "readonly",
+                "tools",
+            ],
+            list_keys: &["tools"],
+            reject_stray_indented: false,
+            reject_empty_list_items: false,
+            label: "agent file",
+        },
+    )?;
+    let mut fm = AgentFrontmatter {
+        name: parsed.scalar(&["name"]).map(str::to_owned),
+        description: parsed.scalar(&["description"]).map(str::to_owned),
+        model: parsed.scalar(&["model"]).map(str::to_owned),
+        tools: None,
+        read_only: None,
     };
-    if first.trim() != "---" {
-        return Ok(ParsedAgentDoc {
-            frontmatter: AgentFrontmatter::default(),
-            body: normalized,
-        });
-    }
-    let mut fm_lines = Vec::new();
-    let mut closed = false;
-    for line in lines.by_ref() {
-        let trimmed = line.trim();
-        if trimmed == "---" || trimmed == "..." {
-            closed = true;
+    for key in ["read_only", "read-only", "readonly"] {
+        if let Some(val) = parsed.scalar(&[key]) {
+            let bool_val = match val.to_ascii_lowercase().as_str() {
+                "true" | "yes" => true,
+                "false" | "no" => false,
+                other => bail!("Invalid boolean for '{key}': '{other}'"),
+            };
+            fm.read_only = Some(bool_val);
             break;
         }
-        fm_lines.push(line);
     }
-    ensure!(
-        closed,
-        "Unterminated YAML frontmatter in agent file (missing closing '---')"
-    );
-    let body = lines.collect::<Vec<_>>().join("\n");
-    let frontmatter = parse_frontmatter_lines(&fm_lines)?;
-    Ok(ParsedAgentDoc { frontmatter, body })
-}
-
-fn parse_frontmatter_lines(lines: &[&str]) -> Result<AgentFrontmatter> {
-    let mut fm = AgentFrontmatter::default();
-    let mut i = 0usize;
-    while i < lines.len() {
-        let line = lines[i];
-        let trimmed = line.trim();
-        if trimmed.is_empty()
-            || trimmed.starts_with('#')
-            || line.starts_with(' ')
-            || line.starts_with('\t')
-        {
-            i += 1;
-            continue;
-        }
-        let Some((raw_key, raw_val)) = line.split_once(':') else {
-            bail!(
-                "Invalid YAML frontmatter line: '{}'",
-                clip_marked(trimmed, 80, ELLIPSIS)
-            );
-        };
-        let key = raw_key.trim();
-        let val = raw_val.trim();
-        i += 1;
-        match key {
-            "name" if !val.is_empty() => fm.name = Some(unquote_scalar(val)),
-            "description" if !val.is_empty() => fm.description = Some(unquote_scalar(val)),
-            "model" if !val.is_empty() => fm.model = Some(unquote_scalar(val)),
-            "read_only" | "read-only" | "readonly" => {
-                let parsed = match unquote_scalar(val).to_ascii_lowercase().as_str() {
-                    "true" | "yes" => true,
-                    "false" | "no" => false,
-                    other => bail!("Invalid boolean for '{key}': '{other}'"),
-                };
-                fm.read_only = Some(parsed);
-            }
-            "tools" => {
-                let items = if val.is_empty() {
-                    collect_block_list(lines, &mut i)
-                } else if val.starts_with('[') && val.ends_with(']') {
-                    parse_inline_list(val)
-                } else {
-                    val.split(',')
-                        .map(|part| unquote_scalar(part.trim()))
-                        .filter(|s| !s.is_empty())
-                        .collect()
-                };
-                fm.tools = Some(items);
-            }
-            _ => {
-                while i < lines.len() {
-                    let next = lines[i];
-                    if next.trim().is_empty()
-                        || next.starts_with(' ')
-                        || next.starts_with('\t')
-                        || next.trim_start().starts_with('-')
-                    {
-                        i += 1;
-                    } else {
-                        break;
-                    }
+    if let Some(raw_tools) = parsed.list(&["tools"]) {
+        // Support comma-separated scalar (`tools: read_file, "search"`) as well as lists.
+        let mut expanded = Vec::new();
+        for item in raw_tools {
+            for part in item.split(',') {
+                let trimmed = part.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let unquoted = builder_core::frontmatter::parse_yaml_scalar(trimmed)?;
+                if !unquoted.is_empty() {
+                    expanded.push(unquoted);
                 }
             }
         }
+        fm.tools = Some(expanded);
     }
-    Ok(fm)
-}
-
-fn collect_block_list(lines: &[&str], idx: &mut usize) -> Vec<String> {
-    let mut items = Vec::new();
-    while *idx < lines.len() {
-        let line = lines[*idx];
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            *idx += 1;
-            continue;
-        }
-        if let Some(rest) = trimmed.strip_prefix('-') {
-            let item = unquote_scalar(rest.trim());
-            if !item.is_empty() {
-                items.push(item);
-            }
-            *idx += 1;
-        } else if line.starts_with(' ') || line.starts_with('\t') {
-            *idx += 1;
-        } else {
-            break;
-        }
-    }
-    items
-}
-
-fn parse_inline_list(val: &str) -> Vec<String> {
-    val.strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(val)
-        .split(',')
-        .map(|s| unquote_scalar(s.trim()))
-        .filter(|s| !s.is_empty())
-        .collect()
+    Ok(ParsedAgentDoc {
+        frontmatter: fm,
+        body: parsed.body,
+    })
 }
 
 fn sanitize_tools(tools: Vec<String>) -> Result<Vec<String>> {
@@ -601,40 +512,14 @@ fn validate_agent_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn unquote_scalar(s: &str) -> String {
-    let trimmed = s.trim();
-    if trimmed.len() >= 2
-        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
-            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
-    {
-        return trimmed[1..trimmed.len() - 1].to_owned();
-    }
-    trimmed.to_owned()
-}
-
-fn is_contained_in(path: &Path, canonical_root: &Path) -> bool {
-    dunce::canonicalize(path).is_ok_and(|canon| canon.starts_with(canonical_root))
-}
-
-fn collapse_whitespace(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 fn format_display_path(file: &Path, workspace_root: Option<&Path>, scope: AgentScope) -> String {
-    if scope == AgentScope::UserGlobal {
-        let name = file
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("agent.md");
-        return format!("~/.config/builder/agents/{name}");
-    }
-    if let Some(ws) = workspace_root
-        && let Ok(canon_ws) = dunce::canonicalize(ws)
-        && let Ok(rel) = file.strip_prefix(&canon_ws)
-    {
-        return rel.to_string_lossy().replace('\\', "/");
-    }
-    file.to_string_lossy().replace('\\', "/")
+    shared_display_path(
+        file,
+        workspace_root,
+        scope == AgentScope::UserGlobal,
+        "agents",
+        "agent.md",
+    )
 }
 
 #[cfg(test)]

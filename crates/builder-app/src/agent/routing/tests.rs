@@ -1,5 +1,6 @@
 use super::*;
 use builder_config::RoleTarget;
+use builder_core::domain::protocol::Api;
 use builder_core::domain::routing::{WorkflowRecord, WorkflowStage};
 
 fn local_and_cloud_profiles() -> (Profile, BTreeMap<String, Profile>) {

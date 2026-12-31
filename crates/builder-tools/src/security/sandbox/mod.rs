@@ -29,45 +29,17 @@ pub mod macos;
 mod tests;
 
 pub(crate) use crate::paths::canonicalize_existing_prefix;
+pub(crate) use crate::security::credentials::{
+    HIDDEN_CARGO_FILES, HIDDEN_HOME_DIRS, HIDDEN_HOME_FILES, HIDDEN_XDG_CONFIG_DIRS,
+};
 use crate::security::env;
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use builder_config::{SandboxConfig, trust};
 use std::path::{Path, PathBuf};
 
 pub use egress::{EgressProxy, EgressProxyEndpoint, EgressProxyGuard, is_blocked_ip};
 pub use linux::{BwrapBackend, bwrap_args, bwrap_program_args};
 pub use macos::{SeatbeltBackend, seatbelt_args, seatbelt_profile, seatbelt_program_args};
-
-/// Credential directories under `$HOME` that sandboxed commands must not read.
-pub(crate) const HIDDEN_HOME_DIRS: &[&str] = &[
-    ".ssh",
-    ".aws",
-    ".config/gcloud",
-    ".config/gh",
-    ".config/hub",
-    ".kube",
-    ".docker",
-    ".gnupg",
-    ".azure",
-    ".terraform.d",
-];
-
-/// Credential directories under `$XDG_CONFIG_HOME` when set outside `$HOME/.config`.
-pub(crate) const HIDDEN_XDG_CONFIG_DIRS: &[&str] = &["gcloud", "gh", "hub"];
-
-/// Credential files under `$CARGO_HOME` when set outside `$HOME/.cargo`.
-pub(crate) const HIDDEN_CARGO_FILES: &[&str] = &["credentials.toml", "credentials"];
-
-/// Credential files under `$HOME`, hidden or replaced with an empty read-only file.
-pub(crate) const HIDDEN_HOME_FILES: &[&str] = &[
-    ".netrc",
-    ".git-credentials",
-    ".npmrc",
-    ".pypirc",
-    ".config/hub",
-    ".cargo/credentials.toml",
-    ".cargo/credentials",
-];
 
 /// Every workspace-relative path that stays read-only inside the sandbox.
 pub(crate) fn protected_relative_paths() -> Vec<&'static str> {
@@ -763,18 +735,50 @@ async fn wrap_command_async(
         None
     };
     let temp_dir = if cfg!(target_os = "macos") && policy.mode == SandboxMode::Enabled {
-        Some(tempfile::Builder::new().prefix("builder-sbx-").tempdir()?)
+        Some(
+            tokio::task::spawn_blocking(|| {
+                tempfile::Builder::new().prefix("builder-sbx-").tempdir()
+            })
+            .await
+            .context("Sandbox tempdir task panicked")??,
+        )
     } else {
         None
     };
-    let process = prepare_with_backend(
-        platform_backend(),
-        workspace_root,
-        policy,
-        spec,
-        temp_dir.as_ref().map(tempfile::TempDir::path),
-        egress.as_ref().map(EgressProxyGuard::endpoint),
-    )?;
+    let ws_owned = workspace_root.to_path_buf();
+    let policy_owned = policy.clone();
+    let temp_path = temp_dir.as_ref().map(|dir| dir.path().to_path_buf());
+    let egress_ep = egress.as_ref().map(|g| g.endpoint().clone());
+    enum OwnedSpec {
+        Shell(String),
+        Program { program: String, args: Vec<String> },
+    }
+    let owned_spec = match spec {
+        SandboxCommandSpec::Shell(cmd) => OwnedSpec::Shell((*cmd).to_owned()),
+        SandboxCommandSpec::Program { program, args } => OwnedSpec::Program {
+            program: (*program).to_owned(),
+            args: args.to_vec(),
+        },
+    };
+    let process = tokio::task::spawn_blocking(move || {
+        let spec_ref = match &owned_spec {
+            OwnedSpec::Shell(cmd) => SandboxCommandSpec::Shell(cmd.as_str()),
+            OwnedSpec::Program { program, args } => SandboxCommandSpec::Program {
+                program: program.as_str(),
+                args: args.as_slice(),
+            },
+        };
+        prepare_with_backend(
+            platform_backend(),
+            &ws_owned,
+            &policy_owned,
+            &spec_ref,
+            temp_path.as_deref(),
+            egress_ep.as_ref(),
+        )
+    })
+    .await
+    .context("Sandbox prepare task panicked")??;
     match process {
         Some(command) => Ok(SandboxedCommand {
             command,

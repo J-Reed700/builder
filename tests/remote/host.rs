@@ -10,7 +10,7 @@ use builder_app::agent::ApprovalMode;
 use builder_config::{Config, Profile, SessionProfileRepository};
 use builder_core::domain::execution::ExecutionRepository;
 use builder_core::domain::image::ImageRepository;
-use builder_core::domain::memory::MemoryRepository;
+use builder_core::domain::memory::{MemoryReader, MemoryWriter};
 use builder_core::domain::protocol::{Message, Role};
 use builder_core::domain::schedule::ScheduleRepository;
 use builder_core::domain::session::{

@@ -8,57 +8,11 @@
 //! permissions and can still `cat` any of these files; only the optional
 //! sandbox (`sandbox.rs`) hides credential files and directories from commands.
 
+use crate::security::credentials::{
+    BACKUP_EXTENSIONS, PROTECTED_DIR_NAMES, SAFE_ENV_SUFFIXES, SENSITIVE_EXACT_NAMES,
+    SENSITIVE_EXTENSIONS, SSH_KEY_PREFIXES, is_sensitive_path_pair,
+};
 use std::path::Path;
-
-const SAFE_ENV_SUFFIXES: &[&str] = &[
-    ".example",
-    ".sample",
-    ".template",
-    ".dist",
-    ".schema",
-    ".defaults",
-    ".default",
-];
-
-const SENSITIVE_EXACT_NAMES: &[&str] = &[
-    ".netrc",
-    "_netrc",
-    ".npmrc",
-    ".pypirc",
-    ".pgpass",
-    ".my.cnf",
-    ".htpasswd",
-    ".git-credentials",
-    "credentials.json",
-    "service-account.json",
-    "service_account.json",
-    "secrets.json",
-    "secrets.yaml",
-    "secrets.yml",
-    "secrets.toml",
-    "secrets.env",
-    "vault.json",
-    "master.key",
-    "credentials.yml.enc",
-    ".envrc",
-    ".vault-token",
-    // Terraform state holds every resource attribute, secrets included.
-    "terraform.tfstate",
-    "terraform.tfstate.backup",
-];
-
-/// OpenSSH private-key file name prefixes: `id_rsa`, `id_ed25519_sk`,
-/// `id_rsa_github`, and so on (public `.pub` halves are allowed earlier). A
-/// name that continues past the prefix with a dotted extension is a source
-/// file or note about keys (`id_ed25519.rs`), except for backup copies.
-const SSH_KEY_PREFIXES: &[&str] = &["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "id_xmss"];
-
-const SENSITIVE_EXTENSIONS: &[&str] = &[
-    "pem", "key", "p12", "pfx", "jks", "keystore", "ppk", "kdbx", "gpg",
-];
-
-/// Extensions that mark a copy of a private key (`id_rsa.bak`).
-const BACKUP_EXTENSIONS: &[&str] = &["bak", "old", "orig", "backup"];
 
 /// Whether `path` (absolute and canonical) is Builder's user configuration
 /// directory `config_dir` or inside it. Wherever that directory lives
@@ -80,40 +34,20 @@ pub fn is_sensitive_path(relative: &Path) -> bool {
         return false;
     }
 
-    // Protect `.gnupg`, `.azure`, `.terraform.d` in full (matching sandbox.rs).
+    // Protect `.gnupg`, `.azure`, `.terraform.d` in full (matching sandbox).
     if components
         .iter()
-        .any(|c| matches!(c.as_str(), ".gnupg" | ".azure" | ".terraform.d"))
+        .any(|c| PROTECTED_DIR_NAMES.contains(&c.as_str()))
     {
         return true;
     }
 
-    // Protect `.aws/credentials` and its SSO token cache, `.docker/config.json`
-    // (registry auth), `.kube/config` (cluster tokens), `.config/gh/hosts.yml`
-    // (GitHub tokens), `.config/gcloud` and `.config/hub` (matching sandbox.rs),
-    // `.cargo/credentials*` (registry tokens), Builder's
-    // `.builder/{config.local.toml,hooks.toml,mcp.json}` and `.ssh/*`
-    // except public keys, `known_hosts`, and `config`.
+    // Protect credential subpaths such as `.aws/*`, `.docker/config.json`,
+    // `.kube/config`, `.config/gh/hosts.yml`, `.config/gcloud`, `.cargo/credentials*`,
+    // `.builder/{config.local.toml,hooks.toml,mcp.json}`, and `.ssh/*` private keys.
     for pair in components.windows(2) {
-        if matches!(
-            (pair[0].as_str(), pair[1].as_str()),
-            (".aws", "credentials" | "config" | "sso")
-                | (".docker", "config.json")
-                | (".kube", "config")
-                | (".config", "gcloud" | "hub")
-                | ("gh", "hosts.yml")
-                | (".cargo", "credentials" | "credentials.toml")
-                // Builder's own project files: a local profile may hold an
-                // `api_key`, and hooks and MCP servers carry commands and tokens.
-                | (".builder", "config.local.toml" | "hooks.toml" | "mcp.json")
-        ) {
+        if is_sensitive_path_pair(pair[0].as_str(), pair[1].as_str()) {
             return true;
-        }
-        if pair[0] == ".ssh" {
-            let name = &pair[1];
-            if !name.ends_with(".pub") && name != "known_hosts" && name != "config" {
-                return true;
-            }
         }
     }
 

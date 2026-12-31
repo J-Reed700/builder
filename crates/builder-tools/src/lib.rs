@@ -2,6 +2,7 @@
 
 mod jsonrpc;
 mod paths;
+mod process;
 mod registry;
 mod safe_io;
 mod text;

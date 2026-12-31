@@ -185,7 +185,7 @@ impl ToolRuleMatcher {
     pub fn matches(&self, action: &Action, workspace_root: Option<&Path>) -> Option<&str> {
         let tool = action.tool_name().to_ascii_lowercase();
         let covering = covering_names(action, &tool);
-        self.first_match(&covering, action, workspace_root)
+        self.first_match(&covering, action, workspace_root, false)
             .map(|matched| match matched {
                 ToolRuleMatch::Exact { covering } => covering,
                 ToolRuleMatch::Pattern { entry } => entry,
@@ -197,11 +197,12 @@ impl ToolRuleMatcher {
         covering: &[&str],
         action: &Action,
         workspace_root: Option<&Path>,
+        root_is_canonical: bool,
     ) -> Option<ToolRuleMatch<'a>> {
         let tool = action.tool_name().to_ascii_lowercase();
         let normalized_path = action
             .target_path()
-            .and_then(|raw| normalize_action_path(raw, workspace_root));
+            .and_then(|raw| normalize_action_path_inner(raw, workspace_root, root_is_canonical));
 
         for rule in &self.rules {
             match rule {
@@ -252,23 +253,21 @@ pub(crate) enum ParsedRuleKind {
     ScopedFile(FileScope),
 }
 
-pub(crate) fn classify_tool_rule(entry: &str) -> Option<ParsedRuleKind> {
-    if PermissionsConfig::validate_tool_entry(entry).is_err() {
-        return None;
-    }
-    let trimmed = entry.trim();
-    if let Some((head, _)) = trimmed.split_once('(') {
-        let scope = FileScope::parse(head)?;
-        return Some(ParsedRuleKind::ScopedFile(scope));
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("mcp__") && lower.contains('*') {
-        return Some(ParsedRuleKind::McpWildcard);
-    }
-    Some(ParsedRuleKind::Exact(lower))
+enum ParsedRule<'a> {
+    Exact(String),
+    McpWildcard {
+        entry: &'a str,
+        server: Option<String>,
+        tool_pattern: String,
+    },
+    ScopedFile {
+        entry: &'a str,
+        scope: FileScope,
+        glob_raw: &'a str,
+    },
 }
 
-fn compile_tool_rule(entry: &str) -> Option<CompiledToolRule> {
+fn parse_tool_rule(entry: &str) -> Option<ParsedRule<'_>> {
     if PermissionsConfig::validate_tool_entry(entry).is_err() {
         return None;
     }
@@ -276,55 +275,90 @@ fn compile_tool_rule(entry: &str) -> Option<CompiledToolRule> {
     if let Some((head, rest)) = trimmed.split_once('(') {
         let glob_raw = rest.strip_suffix(')')?;
         let scope = FileScope::parse(head)?;
-        let glob = GlobBuilder::new(glob_raw)
-            .literal_separator(true)
-            .build()
-            .ok()?
-            .compile_matcher();
-        return Some(CompiledToolRule::ScopedFile {
-            entry: trimmed.to_owned(),
+        return Some(ParsedRule::ScopedFile {
+            entry: trimmed,
             scope,
-            glob,
+            glob_raw,
         });
     }
-
     let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with("mcp__") && lower.contains('*') {
         let rest = lower.strip_prefix("mcp__")?;
         let (server, tool_pattern) = if rest == "*" {
-            (None, "*")
+            (None, "*".to_owned())
         } else {
             let (srv, pat) = rest.split_once("__")?;
-            (Some(srv.to_owned()), pat)
+            (Some(srv.to_owned()), pat.to_owned())
         };
-        let tool_glob = GlobBuilder::new(tool_pattern)
-            .build()
-            .ok()?
-            .compile_matcher();
-        return Some(CompiledToolRule::McpWildcard {
-            entry: trimmed.to_owned(),
+        return Some(ParsedRule::McpWildcard {
+            entry: trimmed,
             server,
-            tool_glob,
+            tool_pattern,
         });
     }
-
-    Some(CompiledToolRule::Exact(lower))
+    Some(ParsedRule::Exact(lower))
 }
 
-/// Normalize a tool's target path into a forward-slash workspace-relative path
-/// for safe glob matching.
-///
-/// When `workspace_root` is supplied, the path is resolved against it and
-/// followed one component at a time, as the file tools open it, so symlinks (e.g. `safe.txt -> .env`), `.`, `..`, and absolute paths inside
-/// the workspace cannot bypass path-scoped rules. Paths outside `workspace_root`
-/// return `None`.
-pub(crate) fn normalize_action_path(raw: &str, workspace_root: Option<&Path>) -> Option<String> {
+pub(crate) fn classify_tool_rule(entry: &str) -> Option<ParsedRuleKind> {
+    match parse_tool_rule(entry)? {
+        ParsedRule::Exact(name) => Some(ParsedRuleKind::Exact(name)),
+        ParsedRule::McpWildcard { .. } => Some(ParsedRuleKind::McpWildcard),
+        ParsedRule::ScopedFile { scope, .. } => Some(ParsedRuleKind::ScopedFile(scope)),
+    }
+}
+
+fn compile_tool_rule(entry: &str) -> Option<CompiledToolRule> {
+    match parse_tool_rule(entry)? {
+        ParsedRule::ScopedFile {
+            entry,
+            scope,
+            glob_raw,
+        } => {
+            let glob = GlobBuilder::new(glob_raw)
+                .literal_separator(true)
+                .build()
+                .ok()?
+                .compile_matcher();
+            Some(CompiledToolRule::ScopedFile {
+                entry: entry.to_owned(),
+                scope,
+                glob,
+            })
+        }
+        ParsedRule::McpWildcard {
+            entry,
+            server,
+            tool_pattern,
+        } => {
+            let tool_glob = GlobBuilder::new(&tool_pattern)
+                .build()
+                .ok()?
+                .compile_matcher();
+            Some(CompiledToolRule::McpWildcard {
+                entry: entry.to_owned(),
+                server,
+                tool_glob,
+            })
+        }
+        ParsedRule::Exact(lower) => Some(CompiledToolRule::Exact(lower)),
+    }
+}
+
+fn normalize_action_path_inner(
+    raw: &str,
+    workspace_root: Option<&Path>,
+    root_is_canonical: bool,
+) -> Option<String> {
     if raw.is_empty() || raw.contains('\0') {
         return None;
     }
     let normalized_input = raw.replace('\\', "/");
     if let Some(root) = workspace_root {
-        let canonical_root = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let canonical_root: Cow<'_, Path> = if root_is_canonical {
+            Cow::Borrowed(root)
+        } else {
+            Cow::Owned(dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()))
+        };
         let candidate = Path::new(&normalized_input);
         let joined = if candidate.is_absolute() {
             candidate.to_path_buf()
@@ -332,7 +366,7 @@ pub(crate) fn normalize_action_path(raw: &str, workspace_root: Option<&Path>) ->
             canonical_root.join(candidate)
         };
         let resolved = crate::paths::canonicalize_existing_prefix(&joined);
-        let rel = resolved.strip_prefix(&canonical_root).ok()?;
+        let rel = resolved.strip_prefix(canonical_root.as_ref()).ok()?;
         return path_to_forward_slashes(rel);
     }
 
@@ -411,12 +445,12 @@ impl PermissionRules {
 
     /// Judge one action using the configured workspace root (if any). Deny outranks ask.
     pub fn verdict(&self, action: &Action) -> Verdict {
-        self.verdict_with_root(action, self.workspace_root.as_deref())
+        self.verdict_with_root(action, self.workspace_root.as_deref(), true)
     }
 
     /// Judge one action against an explicit workspace root. Deny outranks ask.
     pub fn verdict_in_workspace(&self, action: &Action, workspace_root: &Path) -> Verdict {
-        self.verdict_with_root(action, Some(workspace_root))
+        self.verdict_with_root(action, Some(workspace_root), false)
     }
 
     /// Whether a `Read(...)` deny covers the file at `relative`, a path inside
@@ -429,12 +463,17 @@ impl PermissionRules {
         })
     }
 
-    fn verdict_with_root(&self, action: &Action, workspace_root: Option<&Path>) -> Verdict {
+    fn verdict_with_root(
+        &self,
+        action: &Action,
+        workspace_root: Option<&Path>,
+        root_is_canonical: bool,
+    ) -> Verdict {
         let tool = action.tool_name().to_ascii_lowercase();
         let covering = covering_names(action, &tool);
-        if let Some(matched) = self
-            .deny_tools
-            .first_match(&covering, action, workspace_root)
+        if let Some(matched) =
+            self.deny_tools
+                .first_match(&covering, action, workspace_root, root_is_canonical)
         {
             return match matched {
                 ToolRuleMatch::Exact { covering: entry } => Verdict::Deny(format!(
@@ -457,9 +496,9 @@ impl PermissionRules {
                 rule.entry
             ));
         }
-        if let Some(matched) = self
-            .ask_tools
-            .first_match(&covering, action, workspace_root)
+        if let Some(matched) =
+            self.ask_tools
+                .first_match(&covering, action, workspace_root, root_is_canonical)
         {
             return match matched {
                 ToolRuleMatch::Exact { covering: entry } => Verdict::Ask(format!(

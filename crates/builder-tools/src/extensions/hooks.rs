@@ -34,7 +34,7 @@
 //! Hook output is untrusted text bound for the model, so it is redacted before
 //! it leaves this module.
 
-use crate::{safe_io, security::env, security::redact};
+use crate::{process::ManagedChild, safe_io, security::env, security::redact};
 use anyhow::{Context, Result, ensure};
 use builder_config::{Gated, trust::HOOKS_FILE};
 use builder_core::text::{ELLIPSIS, clip_marked};
@@ -1028,17 +1028,13 @@ async fn run_hook_command(
         .current_dir(workspace_root)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    process.process_group(0);
+        .stderr(Stdio::piped());
 
-    let mut child = process.spawn().context("Failed to spawn hook process")?;
-    #[cfg(unix)]
-    let mut group = crate::workspace::ProcessGroup::new(child.id().context("Missing hook PID")?);
-    let mut stdin = child.stdin.take().context("Missing hook stdin")?;
-    let mut stdout = child.stdout.take().context("Missing hook stdout")?;
-    let mut stderr = child.stderr.take().context("Missing hook stderr")?;
+    let mut child =
+        ManagedChild::spawn(&mut process, "hook").context("Failed to spawn hook process")?;
+    let mut stdin = child.take_stdin().context("Missing hook stdin")?;
+    let mut stdout = child.take_stdout().context("Missing hook stdout")?;
+    let mut stderr = child.take_stderr().context("Missing hook stderr")?;
 
     let payload = stdin_payload.to_vec();
     let work = async {
@@ -1056,8 +1052,6 @@ async fn run_hook_command(
 
     match tokio::time::timeout(Duration::from_secs(timeout_secs), work).await {
         Ok(Ok((status, (out_bytes, out_truncated), (err_bytes, _err_truncated)))) => {
-            #[cfg(unix)]
-            group.release();
             Ok(HookExecOutcome {
                 exit_code: status.code(),
                 timed_out: false,
@@ -1068,19 +1062,7 @@ async fn run_hook_command(
         }
         Ok(Err(error)) => Err(error),
         Err(_) => {
-            let _ = child.start_kill();
-            #[cfg(unix)]
-            group.kill_now();
-            let reaped = matches!(
-                tokio::time::timeout(Duration::from_millis(250), child.wait()).await,
-                Ok(Ok(_))
-            );
-            #[cfg(unix)]
-            if reaped {
-                group.release();
-            }
-            #[cfg(not(unix))]
-            let _ = reaped;
+            let _ = child.kill_and_reap(Duration::from_millis(250)).await;
             Ok(HookExecOutcome {
                 exit_code: None,
                 timed_out: true,

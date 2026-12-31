@@ -4,7 +4,7 @@ use super::{MemoryRuntime, bounded};
 use anyhow::{Context, Result, ensure};
 use builder_core::{
     domain::markers::is_runtime_synthesized,
-    domain::memory::{Evidence, EvidenceKind, Memory, MemoryKind, MemoryRepository, digest},
+    domain::memory::{Evidence, EvidenceKind, Memory, MemoryKind, MemoryReader, digest},
     domain::protocol::{Message, Role, ToolCall},
 };
 use builder_tools::{Action, Workspace, security::redact};
@@ -32,7 +32,7 @@ pub(super) struct ShellResolutionEvidence {
 impl MemoryRuntime {
     pub(super) fn evidence(
         &self,
-        store: &dyn MemoryRepository,
+        store: &dyn MemoryReader,
         session: &str,
         workspace: &Workspace,
         ids: &[String],
@@ -65,7 +65,7 @@ impl MemoryRuntime {
     /// an error.
     pub(super) fn resolve_extraction_evidence(
         &self,
-        store: &dyn MemoryRepository,
+        store: &dyn MemoryReader,
         session: &str,
         workspace: &Workspace,
         ids: &[String],
@@ -246,7 +246,7 @@ impl MemoryRuntime {
 
     /// Whether `memory`'s evidence still supports it. See [`EvidenceStatus`].
     pub(super) fn evidence_status(
-        store: &dyn MemoryRepository,
+        store: &dyn MemoryReader,
         workspace: &Workspace,
         memory: &Memory,
         hashes: &mut HashMap<String, Option<String>>,
@@ -298,7 +298,7 @@ impl MemoryRuntime {
     }
 
     pub(super) fn fresh(
-        store: &dyn MemoryRepository,
+        store: &dyn MemoryReader,
         workspace: &Workspace,
         memory: &Memory,
         hashes: &mut HashMap<String, Option<String>>,
@@ -563,18 +563,12 @@ mod tests {
         use builder_core::domain::memory::TaskState;
 
         struct FailingEventStore;
-        impl MemoryRepository for FailingEventStore {
+        impl MemoryReader for FailingEventStore {
             fn memory_list(&self, _: &str) -> Result<Vec<Memory>> {
                 Ok(Vec::new())
             }
             fn memory_get(&self, _: &str, _: &str, _: Option<i64>) -> Result<Option<Memory>> {
                 Ok(None)
-            }
-            fn memory_put(&mut self, _: &str, _: i64, m: Memory) -> Result<Memory> {
-                Ok(m)
-            }
-            fn memory_forget(&mut self, _: &str, _: &str, _: i64) -> Result<()> {
-                Ok(())
             }
             fn memory_keywords(&self, _: &str, _: &str) -> Result<Vec<String>> {
                 Ok(Vec::new())
@@ -582,21 +576,8 @@ mod tests {
             fn memory_vector(&self, _: &str, _: &str, _: i64, _: &str) -> Result<Option<Vec<f32>>> {
                 Ok(None)
             }
-            fn memory_set_vector(
-                &mut self,
-                _: &str,
-                _: &str,
-                _: i64,
-                _: &str,
-                _: &[f32],
-            ) -> Result<()> {
-                Ok(())
-            }
             fn memory_task(&self, _: &str) -> Result<Option<TaskState>> {
                 Ok(None)
-            }
-            fn memory_save_task(&mut self, _: &str, _: &TaskState) -> Result<()> {
-                Ok(())
             }
             fn memory_events(&self, _: &str, _: i64, _: usize) -> Result<Vec<(i64, Message)>> {
                 Ok(Vec::new())
@@ -638,9 +619,6 @@ mod tests {
             }
             fn memory_extraction_cursor(&self, _: &str) -> Result<i64> {
                 Ok(0)
-            }
-            fn memory_extraction_done(&mut self, _: &str, _: i64) -> Result<()> {
-                Ok(())
             }
         }
 

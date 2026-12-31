@@ -20,7 +20,7 @@ mod tests;
 use super::{MemoryRuntime, evidence::EvidenceStatus};
 use anyhow::Result;
 use builder_core::domain::{
-    memory::{Memory, MemoryRepository, TaskState},
+    memory::{Memory, MemoryReader, MemoryRepository, TaskState},
     protocol::{Message, ToolCall},
 };
 use builder_tools::Workspace;
@@ -92,17 +92,17 @@ impl ConsolidationReport {
     }
 }
 
-/// Read-only [`MemoryRepository`] wrapper that memoizes successful
+/// Read-only [`MemoryReader`] wrapper that memoizes successful
 /// `memory_event_active(session, seq)` lookups within a single pass so batch
 /// freshness checks do not repeat identical SQLite queries. Errors are never
 /// cached so transient store failures propagate identically.
 pub(super) struct EventActiveCache<'a> {
-    inner: &'a dyn MemoryRepository,
+    inner: &'a dyn MemoryReader,
     cache: RefCell<HashMap<String, HashMap<i64, bool>>>,
 }
 
 impl<'a> EventActiveCache<'a> {
-    pub(super) fn new(inner: &'a dyn MemoryRepository) -> Self {
+    pub(super) fn new(inner: &'a dyn MemoryReader) -> Self {
         Self {
             inner,
             cache: RefCell::new(HashMap::new()),
@@ -132,7 +132,7 @@ impl<'a> EventActiveCache<'a> {
     }
 }
 
-impl MemoryRepository for EventActiveCache<'_> {
+impl MemoryReader for EventActiveCache<'_> {
     fn memory_source_reads(
         &self,
         session: &str,
@@ -192,14 +192,6 @@ impl MemoryRepository for EventActiveCache<'_> {
         self.inner.memory_list(scope)
     }
 
-    fn memory_put(&mut self, _: &str, _: i64, _: Memory) -> Result<Memory> {
-        anyhow::bail!("EventActiveCache does not support writes")
-    }
-
-    fn memory_forget(&mut self, _: &str, _: &str, _: i64) -> Result<()> {
-        anyhow::bail!("EventActiveCache does not support writes")
-    }
-
     fn memory_keywords(&self, scope: &str, query: &str) -> Result<Vec<String>> {
         self.inner.memory_keywords(scope, query)
     }
@@ -214,24 +206,12 @@ impl MemoryRepository for EventActiveCache<'_> {
         self.inner.memory_vector(scope, key, revision, fingerprint)
     }
 
-    fn memory_set_vector(&mut self, _: &str, _: &str, _: i64, _: &str, _: &[f32]) -> Result<()> {
-        anyhow::bail!("EventActiveCache does not support writes")
-    }
-
-    fn memory_save_task(&mut self, _: &str, _: &TaskState) -> Result<()> {
-        anyhow::bail!("EventActiveCache does not support writes")
-    }
-
     fn memory_task(&self, session: &str) -> Result<Option<TaskState>> {
         self.inner.memory_task(session)
     }
 
     fn memory_extraction_cursor(&self, session: &str) -> Result<i64> {
         self.inner.memory_extraction_cursor(session)
-    }
-
-    fn memory_extraction_done(&mut self, _: &str, _: i64) -> Result<()> {
-        anyhow::bail!("EventActiveCache does not support writes")
     }
 }
 
@@ -294,7 +274,7 @@ pub fn consolidate_memories_at(
 /// Score each note once (precomputing evidence status, decayed confidence,
 /// normalized text, and token sets) and rank preferred survivors first.
 fn score_and_rank_records(
-    store: &dyn MemoryRepository,
+    store: &dyn MemoryReader,
     workspace: &Workspace,
     memories: Vec<Memory>,
     now: DateTime<Utc>,

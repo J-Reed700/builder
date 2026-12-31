@@ -144,27 +144,6 @@ pub fn format_diagnostics(
 /// files can never block or stall the async executor.
 pub const SYNTAX_CHECK_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// Run automatic post-edit diagnostics for a freshly written file:
-/// 1. Bounded `tree-sitter` syntax validation for bundled grammars, offloaded
-///    via `tokio::task::spawn_blocking` so parsing never blocks the async executor.
-/// 2. Version-matched error diagnostics from an LSP session in `LspPool`,
-///    restarting one that an approved call already used in the background
-///    within a tight bounded wait so edits never stall.
-pub async fn collect_post_edit_diagnostics(
-    workspace_root: &Path,
-    resolved_path: &Path,
-    source: &str,
-) -> Option<String> {
-    collect_with_policy(
-        workspace_root,
-        resolved_path,
-        source,
-        &SandboxPolicy::default(),
-        true,
-    )
-    .await
-}
-
 /// Workspace-aware post-edit diagnostics respecting `[permissions]` (`deny_tools = ["lsp"]`)
 /// and the workspace's [`SandboxPolicy`].
 pub async fn collect_post_edit_diagnostics_for_workspace(

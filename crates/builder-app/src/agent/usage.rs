@@ -20,6 +20,11 @@ use std::cell::RefCell;
 pub struct Tally(Vec<Usage>);
 
 impl Tally {
+    /// Whether any non-empty usage reports were recorded.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// Note `event` if it is a usage report.
     pub fn observe(&mut self, event: &Event) {
         if let Event::Usage(usage) = event

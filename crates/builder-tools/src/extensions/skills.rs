@@ -17,9 +17,13 @@
 //!   companion files (`scripts/`, `references/`, `examples/`) on demand, applying
 //!   symlink-escape checks, size caps, and mechanical secret redaction.
 
+use super::discovery::{collapse_whitespace, validate_extension_root};
 use crate::{safe_io::read_validated_utf8, security::redact};
-use anyhow::{Context, Result, bail, ensure};
-use builder_core::text::{ELLIPSIS, clip, clip_marked};
+use anyhow::{Context, Result, ensure};
+use builder_core::{
+    frontmatter::{ParseOptions, parse_document},
+    text::{ELLIPSIS, clip, clip_marked},
+};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
@@ -359,40 +363,15 @@ impl SkillRegistry {
     }
 
     fn scan_root(&mut self, skills_root: &Path, scope: SkillScope, workspace_root: Option<&Path>) {
-        if !skills_root.exists() && std::fs::symlink_metadata(skills_root).is_err() {
-            return;
-        }
-        // Reject symlinked container directories (e.g. `.builder`, `.agents`, `skills`).
-        if let Some(parent) = skills_root.parent()
-            && workspace_root.is_some()
-            && let Ok(meta) = std::fs::symlink_metadata(parent)
-            && meta.file_type().is_symlink()
-        {
-            self.warnings.push(SkillWarning {
-                path: parent.to_path_buf(),
-                reason: "Skipped symlinked skill container directory".into(),
-            });
-            return;
-        }
-        match std::fs::symlink_metadata(skills_root) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    self.warnings.push(SkillWarning {
-                        path: skills_root.to_path_buf(),
-                        reason: "Skipped symlinked skills directory".into(),
-                    });
+        let canonical_root =
+            match validate_extension_root(skills_root, workspace_root, "skill", "skills") {
+                Ok(Some(root)) => root,
+                Ok(None) => return,
+                Err((path, reason)) => {
+                    self.warnings.push(SkillWarning { path, reason });
                     return;
                 }
-                if !meta.is_dir() {
-                    return;
-                }
-            }
-            Err(_) => return,
-        }
-
-        let Ok(canonical_root) = dunce::canonicalize(skills_root) else {
-            return;
-        };
+            };
         let Ok(entries) = std::fs::read_dir(&canonical_root) else {
             return;
         };
@@ -547,257 +526,26 @@ struct ParsedSkillDoc {
 }
 
 fn parse_skill_document(raw: &str) -> Result<ParsedSkillDoc> {
-    let text = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    let normalized = text.replace("\r\n", "\n");
-    let mut lines = normalized.split('\n');
-
-    let Some(first) = lines.next() else {
-        bail!("Empty SKILL.md file");
-    };
-    ensure!(
-        first.trim() == "---",
-        "SKILL.md must begin with YAML frontmatter delimited by '---'"
-    );
-
-    let mut fm_lines = Vec::new();
-    let mut closed = false;
-    for line in lines.by_ref() {
-        let trimmed = line.trim();
-        if trimmed == "---" || trimmed == "..." {
-            closed = true;
-            break;
-        }
-        fm_lines.push(line);
-    }
-    ensure!(
-        closed,
-        "Unterminated YAML frontmatter in SKILL.md (missing closing '---')"
-    );
-
-    let body = lines.collect::<Vec<_>>().join("\n");
-    let frontmatter = parse_frontmatter_lines(&fm_lines)?;
-    Ok(ParsedSkillDoc { frontmatter, body })
-}
-
-fn parse_frontmatter_lines(lines: &[&str]) -> Result<Frontmatter> {
-    let mut fm = Frontmatter::default();
-    let mut i = 0usize;
-
-    while i < lines.len() {
-        let line = lines[i];
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            i += 1;
-            continue;
-        }
-
-        // Only top-level (unindented) keys are parsed directly.
-        if line.starts_with(' ') || line.starts_with('\t') {
-            i += 1;
-            continue;
-        }
-
-        let Some((raw_key, raw_val)) = line.split_once(':') else {
-            bail!(
-                "Invalid YAML frontmatter line: '{}'",
-                clip_marked(trimmed, 80, ELLIPSIS)
-            );
-        };
-        let key = raw_key.trim();
-        let val = raw_val.trim();
-        i += 1;
-
-        match key {
-            "name" => {
-                if !val.is_empty() {
-                    fm.name = Some(unquote_yaml_scalar(val));
-                }
-            }
-            "description" => {
-                if matches!(val, ">" | ">-" | ">+" | "|" | "|-" | "|+") {
-                    let folded = val.starts_with('>');
-                    let block = collect_indented_block(lines, &mut i, folded);
-                    fm.description = Some(block);
-                } else if !val.is_empty() {
-                    fm.description = Some(unquote_yaml_scalar(val));
-                }
-            }
-            "globs" | "tags" => {
-                let items = if val.is_empty() {
-                    collect_block_list(lines, &mut i)
-                } else if val.starts_with('[') && val.ends_with(']') {
-                    parse_inline_list(val)
-                } else {
-                    vec![unquote_yaml_scalar(val)]
-                };
-                if key == "globs" {
-                    fm.globs = items;
-                } else {
-                    fm.tags = items;
-                }
-            }
-            _ => {
-                // Skip unknown nested blocks gracefully for forward compatibility.
-                while i < lines.len() {
-                    let next = lines[i];
-                    if next.trim().is_empty()
-                        || next.starts_with(' ')
-                        || next.starts_with('\t')
-                        || next.trim_start().starts_with('-')
-                    {
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(fm)
-}
-
-fn collect_indented_block(lines: &[&str], idx: &mut usize, folded: bool) -> String {
-    let mut collected = Vec::new();
-    let mut base_indent: Option<usize> = None;
-
-    while *idx < lines.len() {
-        let line = lines[*idx];
-        if line.trim().is_empty() {
-            collected.push(String::new());
-            *idx += 1;
-            continue;
-        }
-        let indent = line
-            .bytes()
-            .take_while(|&b| b == b' ' || b == b'\t')
-            .count();
-        if indent == 0 {
-            break;
-        }
-        let strip = *base_indent.get_or_insert(indent);
-        // `indent` counts leading ASCII whitespace bytes, so `indent.min(strip)`
-        // is always a valid UTF-8 character boundary and never trims content.
-        let stripped = &line[indent.min(strip)..];
-        collected.push(stripped.to_owned());
-        *idx += 1;
-    }
-
-    while collected.last().is_some_and(String::is_empty) {
-        collected.pop();
-    }
-
-    if folded {
-        collected
-            .into_iter()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ")
-    } else {
-        collected.join("\n")
-    }
-}
-
-fn collect_block_list(lines: &[&str], idx: &mut usize) -> Vec<String> {
-    let mut items = Vec::new();
-    while *idx < lines.len() {
-        let line = lines[*idx];
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            *idx += 1;
-            continue;
-        }
-        if let Some(rest) = trimmed.strip_prefix('-') {
-            let item = unquote_yaml_scalar(rest.trim());
-            if !item.is_empty() {
-                items.push(item);
-            }
-            *idx += 1;
-        } else if line.starts_with(' ') || line.starts_with('\t') {
-            *idx += 1;
-        } else {
-            break;
-        }
-    }
-    items
-}
-
-fn parse_inline_list(val: &str) -> Vec<String> {
-    let inner = val
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(val);
-    let mut items = Vec::new();
-    let mut current = String::new();
-    let mut in_quote: Option<char> = None;
-    let mut escaped = false;
-
-    for ch in inner.chars() {
-        if escaped {
-            current.push(ch);
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' && in_quote == Some('"') {
-            escaped = true;
-            current.push(ch);
-            continue;
-        }
-        if let Some(q) = in_quote {
-            if ch == q {
-                in_quote = None;
-            }
-            current.push(ch);
-        } else if ch == '"' || ch == '\'' {
-            in_quote = Some(ch);
-            current.push(ch);
-        } else if ch == ',' {
-            let item = unquote_yaml_scalar(current.trim());
-            if !item.is_empty() {
-                items.push(item);
-            }
-            current.clear();
-        } else {
-            current.push(ch);
-        }
-    }
-    let last = unquote_yaml_scalar(current.trim());
-    if !last.is_empty() {
-        items.push(last);
-    }
-    items
-}
-
-fn unquote_yaml_scalar(s: &str) -> String {
-    let trimmed = s.trim();
-    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
-        let inner = &trimmed[1..trimmed.len() - 1];
-        let mut out = String::with_capacity(inner.len());
-        let mut chars = inner.chars();
-        while let Some(ch) = chars.next() {
-            if ch == '\\' {
-                match chars.next() {
-                    Some('n') => out.push('\n'),
-                    Some('t') => out.push('\t'),
-                    Some('"') => out.push('"'),
-                    Some('\\') => out.push('\\'),
-                    Some(other) => {
-                        out.push('\\');
-                        out.push(other);
-                    }
-                    None => out.push('\\'),
-                }
-            } else {
-                out.push(ch);
-            }
-        }
-        return out;
-    }
-    if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
-        return trimmed[1..trimmed.len() - 1].replace("''", "'");
-    }
-    trimmed.to_owned()
+    let parsed = parse_document(
+        raw,
+        &ParseOptions {
+            required: true,
+            known_keys: &["name", "description", "globs", "tags"],
+            list_keys: &["globs", "tags"],
+            reject_stray_indented: false,
+            reject_empty_list_items: false,
+            label: "SKILL.md",
+        },
+    )?;
+    Ok(ParsedSkillDoc {
+        frontmatter: Frontmatter {
+            name: parsed.scalar(&["name"]).map(str::to_owned),
+            description: parsed.scalar(&["description"]).map(str::to_owned),
+            globs: parsed.list(&["globs"]).unwrap_or_default(),
+            tags: parsed.list(&["tags"]).unwrap_or_default(),
+        },
+        body: parsed.body,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -968,10 +716,6 @@ fn redact_and_bound(text: &str) -> (String, bool) {
     let redacted = redact::redact_secrets(text);
     let (kept, cut) = clip(&redacted, MAX_SKILL_BODY_BYTES);
     (kept.to_owned(), cut)
-}
-
-fn collapse_whitespace(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(all(test, unix))]

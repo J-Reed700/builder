@@ -31,7 +31,6 @@ CREATE TABLE IF NOT EXISTS turn_file_checkpoints (
 );
 CREATE INDEX IF NOT EXISTS turn_file_checkpoints_session_turn
     ON turn_file_checkpoints(session_id, turn_id);
-PRAGMA user_version=17;
 ";
 
 /// Request context that belongs to one user turn without being part of what
@@ -40,8 +39,7 @@ pub(crate) const TURN_CONTEXT_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS turn_co
     session_id TEXT NOT NULL REFERENCES sessions(id),
     user_seq INTEGER NOT NULL,
     body TEXT NOT NULL,
-    PRIMARY KEY(session_id, user_seq));
-PRAGMA user_version=21;";
+    PRIMARY KEY(session_id, user_seq));";
 
 fn add_columns_if_missing(
     tx: &Transaction<'_>,
@@ -80,7 +78,6 @@ pub(crate) fn add_subagent_metadata(tx: &Transaction<'_>) -> Result<()> {
         ("error", "TEXT"),
     ];
     add_columns_if_missing(tx, "subagent_sessions", COLUMNS)?;
-    tx.execute_batch("PRAGMA user_version=24;")?;
     Ok(())
 }
 

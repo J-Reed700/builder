@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 pub(super) const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-const PROBE_BODY_LIMIT: usize = 1024 * 1024;
+pub(crate) const PROBE_BODY_LIMIT: usize = 1024 * 1024;
 const PROPS_CACHE_CAPACITY: usize = 16;
 
 /// Public hosted cloud API domains that never expose llama.cpp `/props` or
@@ -53,9 +53,31 @@ pub(super) fn is_known_cloud_vendor_url(url: &reqwest::Url) -> bool {
 
 /// What one `/props` / `/gate/status` probe learned about a server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct ServerProps {
-    pub(super) slots: Option<usize>,
-    pub(super) context: Option<usize>,
+pub(crate) struct ServerProps {
+    pub(crate) slots: Option<usize>,
+    pub(crate) context: Option<usize>,
+}
+
+/// Shared parser for llama.cpp `/props` JSON payloads.
+/// Preserves `n_ctx` when `total_slots` is absent, while rejecting payloads
+/// whose `total_slots` field is present with an invalid/non-positive value.
+pub(crate) fn parse_props_json(value: &Value) -> Option<ServerProps> {
+    let slots = match value.get("total_slots") {
+        None | Some(Value::Null) => None,
+        Some(raw) => {
+            let parsed = raw
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|&n| n > 0)?;
+            Some(parsed)
+        }
+    };
+    let context = value
+        .pointer("/default_generation_settings/n_ctx")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|&n| n > 0);
+    (slots.is_some() || context.is_some()).then_some(ServerProps { slots, context })
 }
 
 /// Normalized `(endpoint, model)` key for cached server capability probes.
@@ -316,10 +338,7 @@ impl Endpoint {
         Ok(result)
     }
 
-    pub(super) async fn probe_props_endpoint(
-        &self,
-        model: &str,
-    ) -> HttpProbe<(usize, Option<usize>)> {
+    pub(super) async fn probe_props_endpoint(&self, model: &str) -> HttpProbe<ServerProps> {
         let Ok(root) = self.effective_root_url() else {
             return HttpProbe::Unsupported;
         };
@@ -335,21 +354,10 @@ impl Endpoint {
             HttpProbe::Unsupported => return HttpProbe::Unsupported,
             HttpProbe::Transient => return HttpProbe::Transient,
         };
-        let Some(slots) = value
-            .get("total_slots")
-            .and_then(Value::as_u64)
-            .and_then(|n| usize::try_from(n).ok())
-            .filter(|&n| n > 0)
-        else {
-            return HttpProbe::Unsupported;
-        };
-        let context = value
-            .get("default_generation_settings")
-            .and_then(|settings| settings.get("n_ctx"))
-            .and_then(Value::as_u64)
-            .and_then(|n| usize::try_from(n).ok())
-            .filter(|&n| n > 0);
-        HttpProbe::Ok((slots, context))
+        match parse_props_json(&value) {
+            Some(props) => HttpProbe::Ok(props),
+            None => HttpProbe::Unsupported,
+        }
     }
 
     // Probe server capabilities for `model`. Never cache transient timeouts or
@@ -375,7 +383,7 @@ impl Endpoint {
                 }
                 let props_failed = matches!(raw_props, HttpProbe::Transient);
                 let (props_slots, props_context) = match raw_props {
-                    HttpProbe::Ok((slots, context)) => (Some(slots), context),
+                    HttpProbe::Ok(props) => (props.slots, props.context),
                     HttpProbe::Unsupported | HttpProbe::Transient => (None, None),
                 };
                 let context = match (props_context, gate.per_slot_context) {
@@ -395,10 +403,7 @@ impl Endpoint {
             }
             HttpProbe::Transient => ProbeOutcome::Transient(None),
             HttpProbe::Unsupported => match raw_props {
-                HttpProbe::Ok((slots, context)) => ProbeOutcome::Resolved(Some(ServerProps {
-                    slots: Some(slots),
-                    context,
-                })),
+                HttpProbe::Ok(props) => ProbeOutcome::Resolved(Some(props)),
                 HttpProbe::Unsupported => ProbeOutcome::Resolved(None),
                 HttpProbe::Transient => ProbeOutcome::Transient(None),
             },
@@ -607,11 +612,23 @@ mod tests {
         assert_eq!(props_hits.load(AtomicOrdering::SeqCst), 2);
         assert_eq!(endpoint.props.read().await.len(), 2);
 
-        // Reconfiguring to another model cleanly invalidates cached props.
+        // Reconfiguring to another model on the SAME endpoint preserves the
+        // `(endpoint, model)` cache entries so concurrent subagents don't thrash.
         endpoint
             .reconfigure_in_place(&Profile {
                 base_url: format!("http://{addr}/v1"),
                 model: "subagent-model".into(),
+                ..Profile::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(endpoint.props.read().await.len(), 2);
+
+        // Reconfiguring to a DIFFERENT endpoint (rebuilding transport) clears props.
+        endpoint
+            .reconfigure_in_place(&Profile {
+                base_url: "http://127.0.0.1:1/v1".into(),
+                model: "other-model".into(),
                 ..Profile::default()
             })
             .await

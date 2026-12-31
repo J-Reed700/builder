@@ -1,5 +1,5 @@
 //! Current-source observations and isolated, bounded experiments.
-use crate::{Action, Workspace};
+use crate::{Action, Workspace, code::EXCLUDED_BUILD_DIRS, safe_io};
 use anyhow::{Context, Result, ensure};
 use builder_config::PipelineSettings;
 use builder_core::{
@@ -290,10 +290,10 @@ impl Snapshot {
             .require_git(false)
             .follow_links(false)
             .filter_entry(|entry| {
-                !matches!(
-                    entry.file_name().to_str(),
-                    Some(".git" | ".builder" | "target" | "node_modules" | "__pycache__")
-                )
+                !entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| EXCLUDED_BUILD_DIRS.contains(&name))
             })
             .build();
         for entry in walker {
@@ -323,17 +323,16 @@ impl Snapshot {
                 continue;
             }
             let source = workspace.resolve(&path)?;
-            let file = match std::fs::File::open(&source) {
-                Ok(file) => file,
-                // Deleted since the walk listed it: the manifest describes
-                // the source as it now is.
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
+            let (file, metadata) = match safe_io::open_regular_file_no_follow(
+                &source,
+                None,
+                "Snapshot file too large",
+            ) {
+                Ok(opened) => opened,
+                // Deleted or replaced with a non-regular entry since the walk
+                // listed it: skip cleanly rather than following symlinks.
+                Err(_) => continue,
             };
-            let metadata = file.metadata()?;
-            if !metadata.is_file() {
-                continue;
-            }
             let permissions = metadata.permissions();
             let digest = digest_reader(file)?;
             entries.insert(
@@ -388,11 +387,16 @@ impl Snapshot {
                     digest,
                     permissions,
                 } => {
-                    let mut input = std::fs::File::open(source)?;
-                    ensure!(
-                        input.metadata()?.is_file(),
-                        "{path} is no longer a regular file; run the candidate again"
-                    );
+                    let (mut input, _) = safe_io::open_regular_file_no_follow(
+                        source,
+                        None,
+                        "Candidate file too large",
+                    )
+                    .map_err(|_| {
+                        anyhow::anyhow!(
+                            "{path} is no longer a regular file; run the candidate again"
+                        )
+                    })?;
                     let mut output = std::fs::File::create(&dest)?;
                     let copied_digest = copy_and_digest(&mut input, &mut output)?;
                     ensure!(

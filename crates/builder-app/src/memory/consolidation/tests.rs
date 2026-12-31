@@ -2,7 +2,7 @@ use super::*;
 use builder_core::domain::session::JournalRepository;
 use builder_core::domain::session::TurnRepository;
 use builder_core::{
-    domain::memory::{Evidence, EvidenceKind, MemoryKind, MemoryRepository, digest},
+    domain::memory::{Evidence, EvidenceKind, MemoryKind, MemoryReader, MemoryWriter, digest},
     domain::protocol::{Message, Role},
     domain::session::SessionRepository,
 };

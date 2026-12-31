@@ -77,6 +77,7 @@ mod progress_tests {
         let timings_only = Usage {
             prompt_tokens: None,
             completion_tokens: None,
+            reasoning_tokens: None,
             cached_tokens: None,
             cache_creation_tokens: None,
             timings: Some(Timings {
