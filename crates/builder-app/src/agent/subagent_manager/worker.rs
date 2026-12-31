@@ -8,7 +8,7 @@ use super::{
     types::{ActiveWorkerGuard, WorkerEnd, WorkerMetrics},
 };
 use crate::agent::{
-    Agent, AgentEvent, Approval, ApprovalMode, Repositories, SubagentActivity,
+    Agent, AgentEvent, Approval, ApprovalMode, Repositories, SubagentActivity, ToolFilter,
     allowance::OutputAllowance,
     run::BudgetEnd,
     subagent::{
@@ -333,6 +333,7 @@ pub(super) struct FollowupWorkerContext<'a> {
     pub(super) description: &'a str,
     pub(super) child_profile: &'a Profile,
     pub(super) workspace: &'a Workspace,
+    pub(super) tool_filter: Option<ToolFilter>,
     pub(super) provider: Box<dyn DynProvider + Send + Sync>,
     pub(super) endpoint_key: &'a str,
     pub(super) cancel_rx: watch::Receiver<bool>,
@@ -382,19 +383,22 @@ pub(super) fn run_followup_worker<S: Repositories>(
             }
         };
 
+        let tools = ToolAllowlist::Static(&INSPECTION_TOOLS[..]).narrowed(ctx.tool_filter.as_ref());
+        let filter = tools.filter();
         let child = Agent::new(
             Delegated::owned(
                 ctx.provider,
                 ctx.child_profile.model.clone(),
                 ctx.child_profile.max_output_tokens,
-                ToolAllowlist::Static(&INSPECTION_TOOLS[..]),
+                tools,
             ),
             ctx.child_profile.clone(),
             child_ws,
             ctx.child_session.to_owned(),
             ApprovalMode::ReadOnly,
             None,
-        );
+        )
+        .with_tool_filter(Some(filter));
         let context_window = tokio::select! {
             window = child.effective_context() => (!*ctx.cancel_rx.borrow()).then_some(window),
             () = wait_cancelled(&mut ctx.cancel_rx) => None,
@@ -403,6 +407,9 @@ pub(super) fn run_followup_worker<S: Repositories>(
             guard.stop(child_store, None);
             return;
         };
+        manager.update_entry(ctx.child_session, |entry| {
+            entry.snapshot.context_window = Some(context_window);
+        });
         let mut allowance = OutputAllowance::new(child.profile.max_output_tokens);
         let mut progress = Progress::new();
         let mut forward = make_progress_forwarder(manager, ctx.child_session, &mut progress);

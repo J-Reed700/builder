@@ -343,7 +343,7 @@ fn v11_upgrade_preserves_journal_and_archives_legacy_index_in_place() {
     assert_eq!(
         main.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
             .unwrap(),
-        27
+        28
     );
     assert_eq!(
         main.query_row("SELECT COUNT(*) FROM code_index_state", [], |row| {
@@ -1175,7 +1175,7 @@ fn v17_upgrade_adds_usage_samples_and_keeps_conversations() {
     let version: u32 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 27);
+    assert_eq!(version, 28);
 }
 
 /// What resuming a session does to its record: read the overrides and, when
@@ -1389,7 +1389,7 @@ fn a_journal_from_the_build_that_priced_calls_still_opens_and_resumes() {
 fn a_runtime_note_belongs_to_the_turn_it_arrives_in() {
     use builder_core::domain::{
         markers::{ATTACHMENT_HEADER, RUNTIME_PREFIX},
-        memory::MemoryRepository,
+        memory::MemoryReader,
         protocol::{Message, Role},
         research::ResearchRepository,
     };
@@ -1508,7 +1508,7 @@ fn a_version_19_journal_upgrades_with_turn_context_and_schedule_requests() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
             .unwrap(),
-        27
+        28
     );
     db.query_row("SELECT COUNT(*) FROM schedule_requests", [], |r| {
         r.get::<_, u32>(0)
@@ -1648,6 +1648,7 @@ fn session_state_round_trips_and_belongs_to_a_session() {
         escalated: true,
         reviewing: true,
         review_profile: Some("claude".into()),
+        role_pending: false,
         stall_handoff: 7,
         workflow: Some(WorkflowRecord {
             stage: WorkflowStage::Reviewing { cycle: 2 },
@@ -2126,7 +2127,7 @@ fn schema_v25_upgrades_to_v26_with_missing_indexes() {
     let version: u32 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 27);
+    assert_eq!(version, 28);
     let has_mask_watermark: bool = db
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('session_state') WHERE name='mask_watermark')",
@@ -2142,6 +2143,7 @@ fn schema_v25_upgrades_to_v26_with_missing_indexes() {
         "context_checkpoints_session_id",
         "attempts_session_status",
         "schedule_runs_status_occurrence",
+        "sessions_workspace_updated",
     ] {
         let present: bool = db
             .query_row(

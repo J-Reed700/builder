@@ -7,7 +7,7 @@
 //! (`{"text": signature, "calls": {call id: signature}}`) and put back on the
 //! same parts when the history is sent again.
 use super::{
-    Descriptor, Options, Progress, Request, check_error_field, has_explicit_auth,
+    Descriptor, MAX_TOOL_CALLS, Options, Progress, Request, check_error_field, has_explicit_auth,
     insert_sensitive_header, merge_extra_body, normalize_tool_calls, orphan_tool_result_text,
     read_events, resolve_credential, split_system, tool_parts,
 };
@@ -336,14 +336,16 @@ pub(super) fn encode(
 
 fn parse_usage(meta: &Value) -> Option<Usage> {
     let count = |key: &str| meta.get(key).and_then(Value::as_u64);
+    let thoughts = count("thoughtsTokenCount");
     // Thinking tokens are billed and limited as output.
-    let completion_tokens = match (count("candidatesTokenCount"), count("thoughtsTokenCount")) {
+    let completion_tokens = match (count("candidatesTokenCount"), thoughts) {
         (None, None) => None,
         (visible, thoughts) => Some(visible.unwrap_or(0).saturating_add(thoughts.unwrap_or(0))),
     };
     let usage = Usage {
         prompt_tokens: count("promptTokenCount"),
         completion_tokens,
+        reasoning_tokens: thoughts,
         cached_tokens: count("cachedContentTokenCount"),
         cache_creation_tokens: None,
         timings: None,
@@ -404,7 +406,7 @@ impl Accumulator {
     ) -> std::result::Result<Progress, Failure> {
         check_error_field("Gemini", payload)?;
         if let Some(usage) = payload.get("usageMetadata").and_then(parse_usage) {
-            self.usage = Some(usage);
+            self.usage.get_or_insert_with(Usage::default).merge(usage);
         }
         if let Some(block) = payload["promptFeedback"]["blockReason"].as_str() {
             self.block = Some(block.to_owned());
@@ -418,7 +420,7 @@ impl Accumulator {
                 .into_iter()
                 .flatten()
             {
-                self.process_part(part, emit);
+                self.process_part(part, emit)?;
             }
         }
         Ok(if self.finish.is_some() {
@@ -428,9 +430,16 @@ impl Accumulator {
         })
     }
 
-    fn process_part(&mut self, part: &Value, emit: &mut dyn FnMut(Event)) {
+    fn process_part(
+        &mut self,
+        part: &Value,
+        emit: &mut dyn FnMut(Event),
+    ) -> std::result::Result<(), Failure> {
         let signature = part.get("thoughtSignature").filter(|s| s.is_string());
         if let Some(call) = part.get("functionCall").filter(|call| call.is_object()) {
+            if self.calls.len() >= MAX_TOOL_CALLS {
+                return Err(Failure::permanent("Too many tool calls"));
+            }
             if !self.preparing_tools {
                 self.preparing_tools = true;
                 emit(Event::Activity(Activity::PreparingTools));
@@ -460,13 +469,13 @@ impl Accumulator {
                 calls: self.calls.len(),
                 bytes: self.calls.iter().map(|c| c.function.arguments.len()).sum(),
             });
-            return;
+            return Ok(());
         }
         if let Some(signature) = signature {
             self.text_signature = Some(signature.clone());
         }
         let Some(text) = part["text"].as_str().filter(|t| !t.is_empty()) else {
-            return;
+            return Ok(());
         };
         if part["thought"] == true {
             if !self.thinking {
@@ -479,6 +488,7 @@ impl Accumulator {
             self.content.push_str(text);
             emit(Event::Delta(text.to_owned()));
         }
+        Ok(())
     }
 
     fn finish(mut self, emit: &mut dyn FnMut(Event)) -> std::result::Result<Reply, Failure> {
@@ -524,8 +534,16 @@ pub(super) fn parse(
     emit: &mut dyn FnMut(Event),
 ) -> std::result::Result<Reply, Failure> {
     let mut accumulator = Accumulator::default();
-    accumulator.process_payload(value, emit)?;
-    accumulator.finish(emit)
+    accumulator.process_payload(value, &mut |_| {})?;
+    let reply = accumulator.finish(emit)?;
+    if let Some(text) = reply.message.reasoning.as_deref().filter(|t| !t.is_empty()) {
+        emit(Event::Activity(Activity::Thinking));
+        emit(Event::Reasoning(text.to_owned()));
+    }
+    if let Some(text) = reply.message.content.as_deref().filter(|t| !t.is_empty()) {
+        emit(Event::Delta(text.to_owned()));
+    }
+    Ok(reply)
 }
 
 /// Decode a streamed response.
@@ -560,7 +578,13 @@ pub(super) const DESCRIPTOR: Descriptor = Descriptor {
     unsupported_sampling: &["min_p", "presence_penalty", "frequency_penalty"],
     rejected_sampling: |_, _| &[],
     rejection_why: |_| String::new(),
-    reasoning_on: |_, _, _, _| false,
+    reasoning_on: |model, effort, max_output_tokens, _| match effort {
+        Some(level) => matches!(
+            effort::gemini(model, level, max_output_tokens),
+            Some(effort::Thinking::Level(_) | effort::Thinking::Budget(1..))
+        ),
+        None => effort::gemini_thinks_by_default(model),
+    },
     effort_note: |model, level, _| {
         effort::gemini(model, level, usize::MAX / 2)
             .is_none()

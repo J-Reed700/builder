@@ -1323,9 +1323,7 @@ async fn calibrated_checkpoint_succeeds_at_80_percent_real_context_and_isolates_
             emit(Event::Usage(Usage {
                 prompt_tokens: Some(4_500),
                 completion_tokens: Some(120),
-                cached_tokens: None,
-                cache_creation_tokens: None,
-                timings: None,
+                ..Usage::default()
             }));
             Ok(Message::text(
                 Role::Assistant,

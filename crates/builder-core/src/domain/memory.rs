@@ -133,11 +133,11 @@ pub struct TaskState {
     pub source_seq: i64,
 }
 
-/// Versioned memories, their keyword index and embeddings, the task state
-/// of each session, and the journal queries memory extraction reads its
-/// evidence from. Those journal queries return at most 64 rows, however many
-/// a caller asks for, so an extraction prompt stays small.
-pub trait MemoryRepository {
+/// Read-only view of versioned memories, their keyword index and embeddings,
+/// the task state of each session, and the journal queries memory extraction
+/// reads its evidence from. Those journal queries return at most 64 rows,
+/// however many a caller asks for, so an extraction prompt stays small.
+pub trait MemoryReader {
     /// Select source reads independently of intervening shell results and prose.
     /// Both halves of the tool exchange must still be active and durable.
     fn memory_source_reads(
@@ -178,15 +178,6 @@ pub trait MemoryRepository {
     fn memory_get(&self, scope: &str, key: &str, revision: Option<i64>) -> Result<Option<Memory>>;
     /// The current revision of every memory in `scope`, newest first.
     fn memory_list(&self, scope: &str) -> Result<Vec<Memory>>;
-    /// Save `memory` as the next revision after `expected` (0 for a new key)
-    /// and return it as saved. The memory's origin and evidence must still be
-    /// active. A forgotten key or a full scope is refused, and a stale
-    /// `expected` fails with [`RevisionConflict::Update`].
-    fn memory_put(&mut self, scope: &str, expected: i64, memory: Memory) -> Result<Memory>;
-    /// Forget the memory under `key` if its current revision is `expected`,
-    /// else fail with [`RevisionConflict::Forget`]. A forgotten key is never
-    /// reused.
-    fn memory_forget(&mut self, scope: &str, key: &str, expected: i64) -> Result<()>;
     /// Keys in `scope` whose text matches any word of `query`, best first.
     fn memory_keywords(&self, scope: &str, query: &str) -> Result<Vec<String>>;
     /// The embedding of a memory revision made by the embedder `fingerprint`.
@@ -197,6 +188,24 @@ pub trait MemoryRepository {
         revision: i64,
         fingerprint: &str,
     ) -> Result<Option<Vec<f32>>>;
+    /// The session's task state, unless its source message was rewound.
+    fn memory_task(&self, session: &str) -> Result<Option<TaskState>>;
+    /// The sequence number through which extraction last completed, 0 when never.
+    fn memory_extraction_cursor(&self, session: &str) -> Result<i64>;
+}
+
+/// Write operations on versioned memories, embeddings, task state, and
+/// extraction cursors.
+pub trait MemoryWriter {
+    /// Save `memory` as the next revision after `expected` (0 for a new key)
+    /// and return it as saved. The memory's origin and evidence must still be
+    /// active. A forgotten key or a full scope is refused, and a stale
+    /// `expected` fails with [`RevisionConflict::Update`].
+    fn memory_put(&mut self, scope: &str, expected: i64, memory: Memory) -> Result<Memory>;
+    /// Forget the memory under `key` if its current revision is `expected`,
+    /// else fail with [`RevisionConflict::Forget`]. A forgotten key is never
+    /// reused.
+    fn memory_forget(&mut self, scope: &str, key: &str, expected: i64) -> Result<()>;
     /// Save the embedding of a memory revision made by the embedder
     /// `fingerprint`. Refused when that revision is no longer current.
     fn memory_set_vector(
@@ -209,10 +218,11 @@ pub trait MemoryRepository {
     ) -> Result<()>;
     /// Replace the session's task state. Its source message must still be active.
     fn memory_save_task(&mut self, session: &str, state: &TaskState) -> Result<()>;
-    /// The session's task state, unless its source message was rewound.
-    fn memory_task(&self, session: &str) -> Result<Option<TaskState>>;
-    /// The sequence number through which extraction last completed, 0 when never.
-    fn memory_extraction_cursor(&self, session: &str) -> Result<i64>;
     /// Record that extraction completed through the message `seq`.
     fn memory_extraction_done(&mut self, session: &str, seq: i64) -> Result<()>;
 }
+
+/// Full read-write memory repository port (blanket-implemented for any type
+/// implementing both [`MemoryReader`] and [`MemoryWriter`]).
+pub trait MemoryRepository: MemoryReader + MemoryWriter {}
+impl<T: MemoryReader + MemoryWriter + ?Sized> MemoryRepository for T {}

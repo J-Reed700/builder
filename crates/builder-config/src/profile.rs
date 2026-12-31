@@ -246,19 +246,47 @@ impl Profile {
         Ok(())
     }
 
+    /// Canonical identity of this profile's target endpoint and wire protocol.
+    #[must_use]
+    pub fn endpoint_identity(&self) -> EndpointIdentity {
+        EndpointIdentity::from_profile(self)
+    }
+
     /// A stable identity of the server this profile talks to: the scheme and
-    /// host (lowercased), port and path of `base_url`, without a trailing
-    /// slash, query or credentials. Two profiles with the same key reach the
-    /// same server, whatever they are named. The protocol leads, so a profile
-    /// pointed at the same URL over another API is a different endpoint: a
-    /// session saves the key with its profile, and a resume can tell that the
-    /// profile has been pointed somewhere else since.
+    /// host (lowercased, with `localhost`, `127.0.0.1` and `::1` unified),
+    /// non-default port and path of `base_url`, without a trailing slash, query
+    /// or credentials. Two profiles with the same key reach the same server,
+    /// whatever they are named. The protocol leads, so a profile pointed at
+    /// the same URL over another API is a different endpoint: a session saves
+    /// the key with its profile, and a resume can tell that the profile has
+    /// been pointed somewhere else since.
     #[must_use]
     pub fn endpoint_key(&self) -> String {
-        if let Some(local) = &self.local_server {
-            return format!("local-server {}", local.endpoint_identity());
+        self.endpoint_identity().endpoint_key()
+    }
+
+    /// Whether `saved`, an endpoint key a chat was stored with, names this
+    /// profile's server. Keys saved before loopback spellings were unified
+    /// hold `127.0.0.1` where [`Self::endpoint_key`] now says `localhost`.
+    #[must_use]
+    pub fn is_saved_endpoint(&self, saved: &str) -> bool {
+        let current = self.endpoint_key();
+        if saved == current {
+            return true;
         }
-        format!("{} {}", self.api.as_str(), self.base_url_key())
+        self.local_server.is_none()
+            && saved.split_once(' ').is_some_and(|(api, server)| {
+                format!("{api} {}", EndpointIdentity::normalize_url(server)) == current
+            })
+    }
+
+    /// Canonical host/server identity (independent of wire protocol when
+    /// comparing raw servers, or `local-server <model-path>` for managed
+    /// daemons). Two profiles with the same `server_key` share the same
+    /// backend server (e.g. for KV-cache / slot-sharing checks).
+    #[must_use]
+    pub fn server_key(&self) -> String {
+        self.endpoint_identity().server_key().to_owned()
     }
 
     /// The managed server this profile runs on, with what it is launched for
@@ -294,24 +322,6 @@ impl Profile {
             launch.model
         );
         Ok(())
-    }
-
-    fn base_url_key(&self) -> String {
-        match url::Url::parse(self.base_url.trim()) {
-            Ok(url) => {
-                let mut key = format!("{}://{}", url.scheme(), url.host_str().unwrap_or_default());
-                if let Some(port) = url.port() {
-                    key.push_str(&format!(":{port}"));
-                }
-                key.push_str(url.path().trim_end_matches('/'));
-                key
-            }
-            Err(_) => self
-                .base_url
-                .trim()
-                .trim_end_matches('/')
-                .to_ascii_lowercase(),
-        }
     }
 
     /// This profile with its credentials hidden, for printing: a stored key,
@@ -445,6 +455,92 @@ impl Profile {
 
     pub fn endpoint(&self, suffix: &str) -> String {
         format!("{}/{}", self.base_url.trim_end_matches('/'), suffix)
+    }
+}
+
+/// Canonical identity of a profile's target server and wire protocol.
+///
+/// Normalizes scheme/host case, loopback spellings (`localhost`, `127.0.0.1`,
+/// `::1`), default HTTP/HTTPS ports and trailing slashes so every subsystem shares one identity
+/// model:
+/// - [`Self::server_key`]: host/server identity (for KV-cache / slot sharing).
+/// - [`Self::endpoint_key`]: trust boundary identity (API protocol + server).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct EndpointIdentity {
+    api: Api,
+    server: String,
+    is_local_server: bool,
+}
+
+impl EndpointIdentity {
+    #[must_use]
+    pub fn from_profile(profile: &Profile) -> Self {
+        if let Some(local) = &profile.local_server {
+            return Self {
+                api: profile.api,
+                server: format!("local-server {}", local.endpoint_identity()),
+                is_local_server: true,
+            };
+        }
+        Self::from_api_and_url(profile.api, &profile.base_url)
+    }
+
+    #[must_use]
+    pub fn from_api_and_url(api: Api, base_url: &str) -> Self {
+        Self {
+            api,
+            server: Self::normalize_url(base_url),
+            is_local_server: false,
+        }
+    }
+
+    /// Normalize a raw server URL to its canonical server key:
+    /// lowercased scheme/host, `localhost`/`127.0.0.1`/`::1` unified to
+    /// `localhost`, default port omitted, trailing slashes stripped, path
+    /// case-sensitive. Non-URL strings are trimmed of whitespace and trailing
+    /// slashes as-is.
+    #[must_use]
+    pub fn normalize_url(raw: &str) -> String {
+        match url::Url::parse(raw.trim()) {
+            Ok(url) => {
+                let host = match url.host() {
+                    Some(url::Host::Domain("localhost")) => "localhost".to_owned(),
+                    Some(url::Host::Ipv4(ip)) if ip == std::net::Ipv4Addr::LOCALHOST => {
+                        "localhost".to_owned()
+                    }
+                    Some(url::Host::Ipv6(ip)) if ip == std::net::Ipv6Addr::LOCALHOST => {
+                        "localhost".to_owned()
+                    }
+                    Some(other) => other.to_string(),
+                    None => String::new(),
+                };
+                let mut key = format!("{}://{host}", url.scheme());
+                if let Some(port) = url.port() {
+                    key.push_str(&format!(":{port}"));
+                }
+                key.push_str(url.path().trim_end_matches('/'));
+                key
+            }
+            Err(_) => raw.trim().trim_end_matches('/').to_owned(),
+        }
+    }
+
+    /// Host/server identity (independent of wire protocol for HTTP URLs, or
+    /// `local-server <model-path>` for managed daemons).
+    #[must_use]
+    pub fn server_key(&self) -> &str {
+        &self.server
+    }
+
+    /// Trust-boundary identity: wire protocol + server (or
+    /// `local-server <model-path>` for managed daemons).
+    #[must_use]
+    pub fn endpoint_key(&self) -> String {
+        if self.is_local_server {
+            self.server.clone()
+        } else {
+            format!("{} {}", self.api.as_str(), self.server)
+        }
     }
 }
 

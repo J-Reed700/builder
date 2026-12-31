@@ -1,6 +1,8 @@
 //! Typed tool registry, workspace boundaries, and bounded execution.
 
 mod jsonrpc;
+mod paths;
+mod process;
 mod registry;
 mod safe_io;
 mod text;

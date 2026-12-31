@@ -1,5 +1,6 @@
 use super::*;
 use builder_config::RoleTarget;
+use builder_core::domain::protocol::Api;
 use builder_core::domain::routing::{WorkflowRecord, WorkflowStage};
 
 fn local_and_cloud_profiles() -> (Profile, BTreeMap<String, Profile>) {
@@ -897,10 +898,34 @@ fn the_router_follows_the_agent_to_an_endpoint_the_session_moved_it_to() {
     assert!(router.on_active_endpoint("local", &running));
     running.base_url = "http://127.0.0.1:7/v1".into();
     assert!(!router.on_active_endpoint("local", &running));
-    router.sync_external_endpoint(&running.base_url, running.api);
+    router.sync_external_endpoint(&running);
     assert!(router.on_active_endpoint("local", &running));
     // The config's own copy is now the one that looks like a move.
     assert!(!router.on_active_endpoint("local", &router.home_profile));
+}
+
+#[test]
+fn sync_external_endpoint_preserves_local_server_identity() {
+    let managed = Profile {
+        model: "qwen3-8b".into(),
+        local_server: Some(builder_config::LocalServerConfig {
+            model_path: std::path::PathBuf::from("~/models/qwen3-8b.gguf"),
+            ..builder_config::LocalServerConfig::default()
+        }),
+        ..Profile::default()
+    };
+    let profiles = BTreeMap::from([("local".into(), managed.clone())]);
+    let mut router = MacroPhaseRouter::new("local".into(), managed.clone(), profiles);
+    assert!(router.on_active_endpoint("local", &managed));
+    assert!(!router.is_cross_profile("local", &managed));
+
+    // Re-syncing after a non-endpoint `/set` (e.g. context_tokens) must keep
+    // the managed `local-server <path>` endpoint key intact.
+    let mut updated = managed.clone();
+    updated.context_tokens = Some(65_536);
+    router.sync_external_endpoint(&updated);
+    assert!(router.on_active_endpoint("local", &managed));
+    assert!(!router.is_cross_profile("local", &managed));
 }
 
 fn with_routing(router: &MacroPhaseRouter, edit: impl FnOnce(&mut RoleRouting)) -> RoleRouting {
@@ -1204,6 +1229,7 @@ fn a_record_from_a_profile_with_more_roles_resumes_as_implementation() {
         escalated: true,
         reviewing: true,
         review_profile: None,
+        role_pending: false,
         stall_handoff: 4,
         workflow: Some(WorkflowRecord {
             stage: WorkflowStage::Reviewing { cycle: 1 },
@@ -1312,6 +1338,7 @@ fn a_workflow_stage_whose_switch_did_not_happen_is_routed_to_again() {
         escalated,
         reviewing: false,
         review_profile: None,
+        role_pending: false,
         stall_handoff: 0,
         workflow: workflow(stage),
     };

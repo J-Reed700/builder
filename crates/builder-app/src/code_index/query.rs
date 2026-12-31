@@ -15,7 +15,6 @@ use builder_core::domain::{
     },
     protocol::{Message, Role},
     session::{JournalRepository, Reopen},
-    vector::vector_similarity,
 };
 use builder_tools::Workspace;
 use serde_json::json;
@@ -254,11 +253,10 @@ fn rank_lexical(
     ranked: &mut Candidates,
 ) -> Result<()> {
     let lexical = store.code_index_lexical(scope, terms, settings.code_index_lexical_candidates)?;
-    for (rank, (chunk, text_score)) in lexical.into_iter().enumerate() {
+    for (rank, (chunk, _)) in lexical.into_iter().enumerate() {
         let entry = candidate(ranked, chunk);
         entry.score += rank_score(rank, 1.0);
         entry.lexical_rank = Some(rank + 1);
-        entry.text_score = Some(text_score);
     }
     let symbols =
         store.code_index_symbol_chunks(scope, terms, settings.code_index_exact_candidates)?;
@@ -352,25 +350,14 @@ async fn rank_semantic(
         return Ok(None);
     };
     let minimum = settings.code_index_min_similarity_percent as f64 / 100.0;
-    let mut dense = store
-        .code_index_dense(scope, fingerprint, settings.code_index_max_chunks)?
-        .into_iter()
-        .filter_map(|(chunk, vector)| {
-            vector_similarity(&query_vector, &vector)
-                .ok()
-                .map(|score| (chunk, score))
-        })
-        .filter(|(_, score)| *score >= minimum)
-        .collect::<Vec<_>>();
-    dense.sort_by(|left, right| {
-        right
-            .1
-            .total_cmp(&left.1)
-            .then_with(|| left.0.path.cmp(&right.0.path))
-            .then_with(|| left.0.start_line.cmp(&right.0.start_line))
-            .then_with(|| left.0.id.cmp(&right.0.id))
-    });
-    dense.truncate(settings.code_index_dense_candidates);
+    let dense = store.code_index_dense_top_k(
+        scope,
+        fingerprint,
+        &query_vector,
+        minimum,
+        settings.code_index_max_chunks,
+        settings.code_index_dense_candidates,
+    )?;
     let seed = dense
         .iter()
         .take(4)
@@ -628,7 +615,6 @@ struct Ranked {
     graph_symbol: Option<String>,
     graph_role: Option<String>,
     history_rank: Option<usize>,
-    text_score: Option<f64>,
     similarity: Option<f64>,
 }
 impl Ranked {
@@ -647,7 +633,6 @@ impl Ranked {
             graph_symbol: None,
             graph_role: None,
             history_rank: None,
-            text_score: None,
             similarity: None,
         }
     }

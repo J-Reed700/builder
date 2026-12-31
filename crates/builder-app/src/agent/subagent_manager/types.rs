@@ -1,11 +1,11 @@
 //! Public DTOs and internal lifecycle types for [`super::SubagentManager`].
 
 use super::{SubagentManager, endpoint::EndpointRunGuard};
-use crate::agent::{Repositories, ToolFilter};
+use crate::agent::ToolFilter;
 use builder_config::Profile;
 use builder_core::domain::{
     execution::ToolOutcome,
-    subagent::{SubagentIsolation, SubagentMode, SubagentStatus},
+    subagent::{SubagentIsolation, SubagentMode, SubagentRepository, SubagentStatus},
 };
 use builder_provider::DynProvider;
 use builder_tools::Workspace;
@@ -81,11 +81,10 @@ pub struct SubagentCompletion {
 }
 
 /// Outcome returned to the parent's tool execution when a subagent was awaited
-/// in the foreground (or detached to background via Ctrl+B).
+/// in the foreground.
 pub struct ForegroundWaitOutcome {
     pub output: String,
     pub outcome: ToolOutcome,
-    pub detached_to_background: bool,
 }
 
 /// Request parameters for launching a subagent through [`SubagentManager`].
@@ -116,6 +115,8 @@ pub struct FollowupSubagentRequest {
     pub message: String,
     pub profile: Profile,
     pub workspace: Workspace,
+    /// The parent's own tool filter, which the follow-up turn stays within.
+    pub tool_filter: Option<ToolFilter>,
     pub provider: Box<dyn DynProvider + Send + Sync>,
     pub gate_active: bool,
 }
@@ -227,7 +228,7 @@ pub(super) struct WorkerEnd<'a> {
 impl ActiveWorkerGuard {
     /// Record how the worker ended and hand its report to whoever waits for
     /// it; the guard has nothing left to do when it drops.
-    pub(super) fn finish<S: Repositories>(&mut self, store: &mut S, end: WorkerEnd<'_>) {
+    pub(super) fn finish<S: SubagentRepository>(&mut self, store: &mut S, end: WorkerEnd<'_>) {
         let resources = FinalizeResources {
             fg_tx: self.fg_tx.take(),
             session_lock: self.session_lock.take(),
@@ -239,7 +240,7 @@ impl ActiveWorkerGuard {
     }
 
     /// The worker failed before it did any work.
-    pub(super) fn fail<S: Repositories>(&mut self, store: &mut S, error: &str) {
+    pub(super) fn fail<S: SubagentRepository>(&mut self, store: &mut S, error: &str) {
         self.finish(
             store,
             WorkerEnd {
@@ -254,7 +255,11 @@ impl ActiveWorkerGuard {
     }
 
     /// The person stopped the worker after it used `metrics`.
-    pub(super) fn stop<S: Repositories>(&mut self, store: &mut S, metrics: Option<WorkerMetrics>) {
+    pub(super) fn stop<S: SubagentRepository>(
+        &mut self,
+        store: &mut S,
+        metrics: Option<WorkerMetrics>,
+    ) {
         let report = format!("Subagent stopped by user · {}", self.description);
         self.finish(
             store,

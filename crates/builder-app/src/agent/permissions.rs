@@ -325,19 +325,25 @@ impl PermissionPolicy {
     }
 
     fn matches_session_or_config_shell_grant(&self, command: &str) -> bool {
-        if has_unquoted_shell_control_operator(command) {
+        let trimmed = command.trim();
+        if trimmed.is_empty() {
             return false;
         }
-        let command = command.trim();
-        if command.is_empty() {
+        let Some(words) = command_words::simple_command_words(trimmed) else {
+            return false;
+        };
+        if self.session_exact_commands.contains(trimmed) {
+            return true;
+        }
+        // Only match prefix allowlists when the leading command word is an
+        // unquoted, static literal word (so `"rm"` or `$CMD` never slip past).
+        if words[0].quoted || words[0].dynamic || words[0].assignment {
             return false;
         }
-        self.session_exact_commands.contains(command)
-            || self
-                .config_shell_prefixes
-                .iter()
-                .chain(self.session_shell_prefixes.iter())
-                .any(|prefix| starts_with_words(command.split_whitespace(), prefix))
+        self.config_shell_prefixes
+            .iter()
+            .chain(self.session_shell_prefixes.iter())
+            .any(|prefix| starts_with_words(words.iter().map(|w| w.text.as_str()), prefix))
     }
 }
 
@@ -367,73 +373,42 @@ fn normalize_prefix(prefix: &str) -> String {
 /// `"sh"`, `\sh` and `/bin/sh` are all `sh`. An exact grant keeps the command
 /// as written, trimmed at both ends and nothing else.
 pub fn shell_grant(command: &str) -> Option<ShellGrant> {
-    if has_unquoted_shell_control_operator(command) {
+    let command = command.trim();
+    let words = command_words::simple_command_words(command)?;
+    let first = &words[0];
+    if first.dynamic || first.assignment {
         return None;
     }
-    let command = command.trim();
-    let mut tokens = command.split_whitespace();
-    let first = tokens.next()?;
-    let binary = command_words::literal_program(first)?;
+    let binary = command_words::literal_program(&first.text)?;
     let exact = || ShellGrant::Exact(command.to_owned());
-    if first.contains(['"', '\'', '\\']) || is_unprefixable(&binary) {
+    if first.quoted || is_unprefixable(&binary) {
         return Some(exact());
     }
     if command_words::is_subcommand_cli(&binary) {
-        return Some(match tokens.next() {
+        return Some(match words.get(1) {
             Some(second)
-                if second
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-                    && !second.starts_with('-')
-                    && !runs_code(&binary, second) =>
+                if !second.quoted
+                    && !second.dynamic
+                    && second
+                        .text
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                    && !second.text.starts_with('-')
+                    && !runs_code(&binary, &second.text) =>
             {
-                ShellGrant::Prefix(format!("{first} {second}"))
+                ShellGrant::Prefix(format!("{} {}", first.text, second.text))
             }
             _ => exact(),
         });
     }
-    Some(ShellGrant::Prefix(first.to_owned()))
+    Some(ShellGrant::Prefix(first.text.clone()))
 }
 
 /// Returns true if `command` contains unquoted shell control/chaining or
 /// redirection operators (`;`, `&&`, `||`, `|`, `&`, `` ` ``, `$(`, `<`, `>`,
 /// newline). Compound commands are never auto-approved by prefix allowlists.
 pub fn has_unquoted_shell_control_operator(command: &str) -> bool {
-    let mut chars = command.chars().peekable();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    while let Some(ch) = chars.next() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-            continue;
-        }
-        if in_double {
-            match ch {
-                '\\' => escaped = true,
-                '"' => in_double = false,
-                '`' => return true,
-                '$' if matches!(chars.peek(), Some('(')) => return true,
-                _ => {}
-            }
-            continue;
-        }
-        match ch {
-            '\\' => escaped = true,
-            '\'' => in_single = true,
-            '"' => in_double = true,
-            ';' | '|' | '&' | '`' | '<' | '>' | '\n' | '\r' => return true,
-            '$' if matches!(chars.peek(), Some('(')) => return true,
-            _ => {}
-        }
-    }
-    false
+    command_words::has_unquoted_control_operator(command)
 }
 
 /// Parse an answer to the approval prompt. `[a]lways` and `[p]refix` count

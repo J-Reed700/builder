@@ -91,14 +91,15 @@ impl TuiSession {
         let screen = TuiScreen::enter()?;
         hold_panics();
         let state = TuiState::new(meta);
-        {
+        let previous = {
             let mut guard = slot().lock().unwrap_or_else(|e| e.into_inner());
-            *guard = Some(ActiveTui {
+            guard.replace(ActiveTui {
                 state,
                 screen,
                 painted_at: Instant::now(),
-            });
-        }
+            })
+        };
+        drop(previous);
         let session = Self { active: true };
         redraw();
         Ok(session)
@@ -115,9 +116,11 @@ impl TuiSession {
             return;
         }
         self.active = false;
-        let mut guard = slot().lock().unwrap_or_else(|e| e.into_inner());
-        *guard = None;
-        drop(guard);
+        let dropped = {
+            let mut guard = slot().lock().unwrap_or_else(|e| e.into_inner());
+            guard.take()
+        };
+        drop(dropped);
         report_held_panics();
     }
 }
@@ -149,13 +152,14 @@ impl Drop for ExternalGuard {
 
 /// Leave alternate screen & raw mode temporarily for an external program.
 pub fn suspend_for_external() -> ExternalGuard {
-    let mut guard = slot().lock().unwrap_or_else(|e| e.into_inner());
-    let was_active = if let Some(active) = guard.as_mut() {
-        active.screen.suspend_for_external();
-        true
-    } else {
-        false
+    let detached_screen = {
+        let mut guard = slot().lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_mut()
+            .and_then(|active| active.screen.suspend_for_external())
     };
+    let was_active = detached_screen.is_some();
+    drop(detached_screen);
     ExternalGuard { was_active }
 }
 
@@ -727,8 +731,7 @@ mod tests {
             prompt_tokens: Some(18_400),
             completion_tokens: Some(420),
             cached_tokens: Some(8_000),
-            cache_creation_tokens: None,
-            timings: None,
+            ..Usage::default()
         })));
         state.finish_turn(false);
 
@@ -843,5 +846,71 @@ mod tests {
         state.scroll_to_bottom();
         assert_ne!(frame(&mut state), reading);
         assert_eq!(state.scroll_from_bottom, 0);
+    }
+
+    #[test]
+    fn close_inner_and_suspend_for_external_never_deadlock_when_menu_depth_is_two() {
+        use super::{ActiveTui, TuiScreen, TuiSession, is_active, slot, suspend_for_external};
+        use crate::terminal::input::menu;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            // 1. Exercise `suspend_for_external` while `menu::DEPTH == 2`.
+            {
+                let outer = menu::Screen::synthetic_for_test();
+                let _overlay = menu::Screen::synthetic_for_test();
+                {
+                    let mut guard = slot().lock().unwrap_or_else(|e| e.into_inner());
+                    *guard = Some(ActiveTui {
+                        state: TuiState::new(sample_meta()),
+                        screen: TuiScreen::synthetic_for_test(outer),
+                        painted_at: Instant::now(),
+                    });
+                }
+                let ext = suspend_for_external();
+                assert!(ext.was_active);
+                // A nested suspend while already suspended must be a no-op so
+                // dropping the inner guard does not prematurely resume the TUI.
+                let nested = suspend_for_external();
+                assert!(!nested.was_active);
+                drop(nested);
+                assert!(
+                    slot()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .is_some_and(|active| active.screen.is_suspended()),
+                    "dropping an inner ExternalGuard must leave the TUI suspended"
+                );
+                // Clear `ACTIVE` before `ext` drops so headless test does not call enable_raw_mode.
+                let dropped = slot().lock().unwrap_or_else(|e| e.into_inner()).take();
+                drop(dropped);
+                drop(ext);
+            }
+
+            // 2. Exercise `TuiSession::close_inner` while `menu::DEPTH == 2`.
+            {
+                let outer = menu::Screen::synthetic_for_test();
+                let _overlay = menu::Screen::synthetic_for_test();
+                {
+                    let mut guard = slot().lock().unwrap_or_else(|e| e.into_inner());
+                    *guard = Some(ActiveTui {
+                        state: TuiState::new(sample_meta()),
+                        screen: TuiScreen::synthetic_for_test(outer),
+                        painted_at: Instant::now(),
+                    });
+                }
+                let mut session = TuiSession { active: true };
+                session.close_inner();
+                assert!(!is_active());
+            }
+            let _ = done_tx.send(());
+        });
+
+        done_rx.recv_timeout(Duration::from_secs(3)).expect(
+            "TUI close_inner / suspend_for_external deadlocked on ACTIVE lock with menu DEPTH == 2",
+        );
     }
 }

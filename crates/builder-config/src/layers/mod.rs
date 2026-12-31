@@ -217,13 +217,15 @@ impl Stack {
             for favorite in &config.favorites {
                 let (profile, _) = favorite
                     .split_once('/')
-                    .filter(|(_, model)| !model.is_empty())
+                    .filter(|(profile, model)| {
+                        !profile.trim().is_empty() && !model.trim().is_empty()
+                    })
                     .ok_or_else(|| {
                         refuse(format!(
                             "favorite '{favorite}' is not in the form profile/model"
                         ))
                     })?;
-                known(profile, "favorites")?;
+                known(profile.trim(), "favorites")?;
                 if !view.favorites.contains(favorite) {
                     view.favorites.push(favorite.clone());
                 }
@@ -440,15 +442,17 @@ impl Stack {
                     .applied_on(&self.endpoint_id(), &self.endpoint_id())?;
                 let _ = flags.reset_key("model");
                 let mut session = inputs.overrides.clone();
+                if profile.model != running.model {
+                    // Model-scoped session overrides were tuned for the active
+                    // model, not the utility model: strip them so the utility
+                    // model's `models."<small>"` entry applies cleanly at layer
+                    // 2 while explicit CLI flags still win at layer 5.
+                    session.strip_model_overrides()?;
+                }
                 if profile.model == self.base.model {
                     let _ = session.reset_key("model");
                 } else {
                     session.set_model(&profile.model)?;
-                }
-                if profile.model != running.model
-                    && let Some(entry) = self.base.models.get(&profile.model)
-                {
-                    flags.set_model_limits(entry);
                 }
                 let derived = self.resolve(session, &flags)?.profile;
                 self.config.check_run(&name, &derived)?;

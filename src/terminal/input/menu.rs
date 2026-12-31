@@ -54,6 +54,12 @@ impl Screen {
         execute!(io::stdout(), EnterAlternateScreen, cursor::Hide)?;
         Ok(guard)
     }
+
+    #[cfg(test)]
+    pub(crate) fn synthetic_for_test() -> Self {
+        DEPTH.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
 }
 
 impl Drop for Screen {

@@ -12,8 +12,7 @@ use std::collections::HashSet;
 
 pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS image_blobs (
- hash TEXT PRIMARY KEY, media_type TEXT NOT NULL, data BLOB NOT NULL);
-PRAGMA user_version=22;";
+ hash TEXT PRIMARY KEY, media_type TEXT NOT NULL, data BLOB NOT NULL);";
 
 /// How stale `last_used` may get before a request that carries the picture
 /// writes it again: ordinary turns do not write.
@@ -39,8 +38,7 @@ pub(super) fn add_last_used(tx: &rusqlite::Transaction<'_>) -> Result<()> {
         tx.execute("UPDATE image_blobs SET last_used=?1", [now()])?;
     }
     tx.execute_batch(
-        "CREATE INDEX IF NOT EXISTS image_blobs_last_used ON image_blobs(last_used);
-         PRAGMA user_version=23;",
+        "CREATE INDEX IF NOT EXISTS image_blobs_last_used ON image_blobs(last_used);",
     )?;
     Ok(())
 }
@@ -150,9 +148,9 @@ impl ImageRepository for Store {
     }
 
     fn expire_images_unused_since(&mut self, cutoff: i64) -> Result<usize> {
-        let gone = self
-            .conn
-            .execute("DELETE FROM image_blobs WHERE last_used < ?1", [cutoff])?;
+        let tx = self.journal_transaction()?;
+        let gone = tx.execute("DELETE FROM image_blobs WHERE last_used < ?1", [cutoff])?;
+        tx.commit()?;
         if gone > 0 {
             // Give the freed pages back to the file and truncate the WAL, so
             // the bytes leave both (the database also runs with

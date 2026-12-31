@@ -101,6 +101,37 @@ pub enum ReasoningHistory {
     Strip,
 }
 
+impl ReasoningHistory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Send => "send",
+            Self::CurrentTurn => "current_turn",
+            Self::Strip => "strip",
+        }
+    }
+}
+
+impl std::fmt::Display for ReasoningHistory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ReasoningHistory {
+    type Err = anyhow::Error;
+
+    fn from_str(text: &str) -> Result<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "send" => Ok(Self::Send),
+            "current_turn" | "current-turn" | "auto" => Ok(Self::CurrentTurn),
+            "strip" => Ok(Self::Strip),
+            _ => anyhow::bail!(
+                "reasoning_history must be 'current_turn' (or 'auto'), 'send', or 'strip'"
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CompletionOptions {

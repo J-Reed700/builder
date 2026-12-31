@@ -15,8 +15,7 @@ pub(super) const SAMPLES_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS usage_sample
     conversation INTEGER NOT NULL,
     overhead INTEGER NOT NULL,
     accepted INTEGER NOT NULL,
-    PRIMARY KEY(session_id, source));
-PRAGMA user_version=18;";
+    PRIMARY KEY(session_id, source));";
 
 pub(super) const LEDGER_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS model_costs (
     session_id TEXT NOT NULL REFERENCES sessions(id),
@@ -25,8 +24,7 @@ pub(super) const LEDGER_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS model_costs (
     prompt_tokens INTEGER NOT NULL,
     cached_tokens INTEGER NOT NULL,
     output_tokens INTEGER NOT NULL,
-    PRIMARY KEY(session_id, model));
-PRAGMA user_version=19;";
+    PRIMARY KEY(session_id, model));";
 
 /// The session whose ledger `?1` belongs to: a subagent's own session answers
 /// with its parent's.
@@ -72,7 +70,8 @@ impl UsageRepository for Store {
     ) -> Result<()> {
         check_source(source)?;
         let field = |v: usize| i64::try_from(v).context("Usage sample exceeds storage bound");
-        self.conn.execute(
+        let tx = self.journal_transaction()?;
+        tx.execute(
             "INSERT INTO usage_samples(session_id,source,conversation,overhead,accepted)
              VALUES(?1,?2,?3,?4,?5) ON CONFLICT(session_id,source) DO UPDATE SET
              conversation=excluded.conversation,overhead=excluded.overhead,
@@ -85,6 +84,7 @@ impl UsageRepository for Store {
                 field(sample.accepted)?
             ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -92,7 +92,8 @@ impl UsageRepository for Store {
         let tokens = |count: Option<u64>| {
             i64::try_from(count.unwrap_or(0)).context("Token count exceeds storage bound")
         };
-        self.conn.execute(
+        let tx = self.journal_transaction()?;
+        tx.execute(
             &format!(
                 "INSERT INTO model_costs(session_id,model,calls,prompt_tokens,
                     cached_tokens,output_tokens)
@@ -110,6 +111,7 @@ impl UsageRepository for Store {
                 tokens(usage.effective_completion_tokens())?,
             ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 

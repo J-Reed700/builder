@@ -416,6 +416,7 @@ async fn prepare_reviewer_gate_switches_in_sequence_marks_parent_and_fails_on_tr
         profile: &parent_profile,
         endpoint: &parent_endpoint,
         subagents: &subagents,
+        plain: true,
     };
     assert!(!parent_endpoint.has_seen_gate());
 
@@ -520,6 +521,7 @@ async fn a_reviewer_named_by_an_alias_of_the_loaded_model_runs_without_a_switch(
         profile: &parent_profile,
         endpoint: &parent_endpoint,
         subagents: &subagents,
+        plain: true,
     };
     let alias = Profile {
         model: "qwen3.8-flash-next-alias".into(),
@@ -622,6 +624,7 @@ async fn a_switch_on_the_sessions_server_waits_for_its_subagents() {
         profile: &parent_profile,
         endpoint: &parent_endpoint,
         subagents: &subagents,
+        plain: true,
     };
     let mut known_gate_hosts = HashSet::new();
     let prepared = prepare_reviewer_gate(&child, &reviewer, parent, &mut known_gate_hosts);

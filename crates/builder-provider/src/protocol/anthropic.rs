@@ -1,7 +1,7 @@
 //! Anthropic Messages API (`/messages`), selected by `api = "anthropic"`.
 //! Authenticates with an API key sent as `x-api-key`.
 use super::{
-    Descriptor, Options, Progress, Request, check_error_field, emit_tool_progress,
+    Descriptor, MAX_TOOL_CALLS, Options, Progress, Request, check_error_field, emit_tool_progress,
     has_explicit_auth, in_stream_error, insert_sensitive_header, merge_extra_body,
     normalize_tool_calls, orphan_tool_result_text, read_events, resolve_credential, split_system,
     tool_parts,
@@ -455,17 +455,17 @@ fn parse_usage(u: &Value) -> Option<Usage> {
     let input = u.get("input_tokens").and_then(Value::as_u64);
     let cache_read = u.get("cache_read_input_tokens").and_then(Value::as_u64);
     let cache_creation = u.get("cache_creation_input_tokens").and_then(Value::as_u64);
-    let prompt_tokens = match (input, cache_read, cache_creation) {
-        (None, None, None) => None,
-        (i, r, c) => Some(
-            i.unwrap_or(0)
-                .saturating_add(r.unwrap_or(0))
-                .saturating_add(c.unwrap_or(0)),
-        ),
-    };
+    // Only synthesize `prompt_tokens` when `input_tokens` is present (e.g. on
+    // `message_start` or buffered responses), so a `message_delta` carrying
+    // only partial cache/output fields never clobbers `message_start`'s total.
+    let prompt_tokens = input.map(|i| {
+        i.saturating_add(cache_read.unwrap_or(0))
+            .saturating_add(cache_creation.unwrap_or(0))
+    });
     let usage = Usage {
         prompt_tokens,
         completion_tokens: u.get("output_tokens").and_then(Value::as_u64),
+        reasoning_tokens: None,
         cached_tokens: cache_read,
         cache_creation_tokens: cache_creation,
         timings: None,
@@ -590,7 +590,8 @@ fn finish(
     let thinking = message
         .reasoning
         .as_deref()
-        .is_some_and(|s| !s.trim().is_empty());
+        .is_some_and(|s| !s.trim().is_empty())
+        || !parts.blocks.is_empty();
     validate(&message, thinking).map_err(Failure::validation)?;
     message.provider_state = replayable(parts.blocks, &parts.ordered, parts.interleaved);
     Ok(Reply { message, usage })
@@ -637,7 +638,6 @@ pub(super) fn parse(
                     .get_or_insert_with(String::new)
                     .push_str(text);
                 ordered.insert(idx, OrderedBlock::Text(text.to_owned()));
-                emit(Event::Delta(text.into()));
             }
             Some("thinking") => {
                 interleaved |= content_seen;
@@ -646,7 +646,6 @@ pub(super) fn parse(
                     .reasoning
                     .get_or_insert_with(String::new)
                     .push_str(text);
-                emit(Event::Reasoning(text.into()));
                 blocks.insert(
                     idx,
                     json!({
@@ -664,6 +663,9 @@ pub(super) fn parse(
             }
             Some("tool_use") => {
                 content_seen = true;
+                if calls.len() >= MAX_TOOL_CALLS {
+                    return Err(Failure::permanent("Too many tool calls"));
+                }
                 let mut call = new_call(block);
                 call.function.arguments = block["input"].to_string();
                 calls.insert(idx, call);
@@ -673,7 +675,7 @@ pub(super) fn parse(
         }
     }
     let usage = parse_usage(&value["usage"]);
-    finish(
+    let reply = finish(
         message,
         CompletedBlocks {
             calls,
@@ -684,7 +686,14 @@ pub(super) fn parse(
         value["stop_reason"].as_str(),
         usage,
         emit,
-    )
+    )?;
+    if let Some(text) = reply.message.reasoning.as_deref().filter(|t| !t.is_empty()) {
+        emit(Event::Reasoning(text.to_owned()));
+    }
+    if let Some(text) = reply.message.content.as_deref().filter(|t| !t.is_empty()) {
+        emit(Event::Delta(text.to_owned()));
+    }
+    Ok(reply)
 }
 
 struct StreamState {
@@ -750,7 +759,7 @@ impl StreamState {
                     }
                     Some("tool_use") => {
                         self.content_seen = true;
-                        if index >= 128 {
+                        if !self.calls.contains_key(&index) && self.calls.len() >= MAX_TOOL_CALLS {
                             return Err(Failure::permanent("Too many tool calls"));
                         }
                         if !self.preparing_tools {

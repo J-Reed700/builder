@@ -304,10 +304,83 @@ async function queuesMessageDuringCompaction() {
   }
 }
 
+async function planModeAndMcpApprovals() {
+  const posts = [];
+  let approvalReply = { status: 200, body: { result: { text: '3 passed' } } };
+  const reply = (body, status = 200) => ({ ok: status < 400, status, json: async () => body });
+  const chat = { id: 'chat', title: 'Plan chat', profile: 'local', model: 'qwen', archived: false, plan_mode: false };
+  const dom = createStudioDom(async (path, options) => {
+    if (path === '/api/gateway/status' || path === '/api/events') {
+      return { ...reply({}, 404), headers: { get: () => 'application/json' } };
+    }
+    if (options.method === 'POST') {
+      const body = JSON.parse(options.body);
+      posts.push({ path, body });
+      if (path === '/api/sessions/chat') return reply({ ...chat, plan_mode: body.on });
+      if (path === '/api/run') return reply({ session: 'chat' }, 202);
+      if (path === '/api/mcp/apps/call') {
+        return reply({ status: 'awaiting_approval', approval_id: `a${posts.length}`, server: 'tests', tool: 'run_suite' }, 202);
+      }
+      if (path === '/api/approval') return reply(approvalReply.body, approvalReply.status);
+    }
+    if (path === '/api/profiles') return reply({ default_profile: 'local', profiles: [{ name: 'local', model: 'qwen' }] });
+    if (path.startsWith('/api/models')) return reply({ source: 'server', configured_model: 'qwen', models: [{ id: 'qwen' }] });
+    if (path === '/api/commands') return reply({ commands: [] });
+    if (path.startsWith('/api/sessions?')) return reply({ sessions: [chat], next_offset: null });
+    if (path === '/api/sessions/chat') return reply(chat);
+    if (path.startsWith('/api/sessions/chat/messages')) return reply({ entries: [], next_before: null });
+    if (path.startsWith('/api/sessions/chat/timeline')) return reply({ turns: [] });
+    if (path === '/api/mcp/apps') return reply({ apps: [{ server: 'tests', uri: 'ui://suite', name: 'Suite', tools: ['run_suite'] }] });
+    if (path.startsWith('/api/mcp/apps/resource')) return reply({ html: '<p>Suite</p>' });
+    return reply({
+      states: [{ session: 'chat', run_id: 'r1', phase: 'complete', notices: [] }],
+      workspace: '/fixture',
+      approval_mode: 'ask',
+    });
+  });
+
+  try {
+    await settle(dom);
+    const { document, MessageEvent } = dom.window;
+    const sent = (path) => posts.filter((p) => p.path === path).map((p) => p.body);
+
+    document.getElementById('plan-toggle').click();
+    await settle(dom, 2);
+    assert.deepEqual(sent('/api/sessions/chat'), [{ action: 'plan_mode', on: true }], 'The toggle is saved at once');
+
+    const frame = document.querySelector('iframe[title="Suite"]');
+    assert.ok(frame, 'The MCP app is shown');
+    const told = [];
+    frame.contentWindow.postMessage = (message) => told.push({ ...message });
+    const ask = async () => {
+      dom.window.dispatchEvent(new MessageEvent('message', { source: frame.contentWindow, data: { type: 'mcp_app_action' } }));
+      await settle(dom, 2);
+      assert.equal(told.at(-1).text, 'Awaiting approval…');
+      document.getElementById('allow').click();
+      await settle(dom, 2);
+    };
+    await ask();
+    assert.equal(sent('/api/mcp/apps/call')[0].plan_mode, true);
+    assert.deepEqual(told.at(-1), { type: 'mcp_app_result', ok: true, text: '3 passed' });
+    approvalReply = { status: 403, body: { error: 'Denied by a rule' } };
+    await ask();
+    assert.deepEqual(told.at(-1), { type: 'mcp_app_result', ok: false, text: 'Denied by a rule' });
+
+    document.getElementById('auto-execute-plan').click();
+    await settle(dom, 4);
+    const [run] = sent('/api/run');
+    assert.equal(run.auto_execute, true);
+    assert.equal(run.plan_mode, false, 'The host refuses to carry out a plan in plan mode');
+  } finally {
+    dom.window.close();
+  }
+}
+
 (async () => {
   await uncertainReply('lost-acknowledgement');
   await uncertainReply('failed-before-commit');
   await queuesMessageDuringCompaction();
+  await planModeAndMcpApprovals();
   console.log(
     'Browser recovery passed: lost acknowledgements, rejected starts, and compaction queues preserve message safety.',
   );

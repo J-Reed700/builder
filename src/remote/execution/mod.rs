@@ -12,4 +12,4 @@ pub(super) mod worker;
 mod tests;
 
 pub(super) use http::{MAX_PROMPT_BYTES, router, trigger_background_followup};
-pub(super) use policy::run_approval;
+pub(super) use policy::{ForgetUngranted, run_approval};

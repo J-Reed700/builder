@@ -9,7 +9,7 @@ pub(crate) mod failure;
 pub(crate) mod gate;
 mod local;
 pub(crate) mod models;
-mod probes;
+pub(crate) mod probes;
 mod swap;
 mod transport;
 
@@ -175,8 +175,11 @@ impl Endpoint {
             self.update_runtime(next_runtime);
             false
         };
-        if !reused || !prev_model.eq_ignore_ascii_case(&profile.model) {
+        if !reused {
             self.invalidate_props().await;
+            *self.tool_choice_declined.get_mut() = false;
+            *self.state_declined.get_mut() = false;
+        } else if !prev_model.eq_ignore_ascii_case(&profile.model) {
             *self.tool_choice_declined.get_mut() = false;
             *self.state_declined.get_mut() = false;
         }

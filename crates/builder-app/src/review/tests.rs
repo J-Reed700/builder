@@ -609,3 +609,44 @@ fn entering_a_review_moves_the_tools_to_its_checkout_and_leaving_puts_them_back(
     );
     leave(&mut agent, saved);
 }
+
+#[test]
+fn review_guard_restores_workspace_and_memory_on_drop_and_unwind() {
+    let home = tempfile::tempdir().unwrap();
+    let checkout = tempfile::tempdir().unwrap();
+    let workspace = builder_tools::Workspace::unenforced(home.path()).unwrap();
+    let original = workspace.root().to_path_buf();
+    let mut agent = Agent::new(
+        Scripted::new(&[]),
+        builder_config::Profile::default(),
+        workspace,
+        "session".into(),
+        crate::agent::ApprovalMode::Trust,
+        None,
+    );
+    agent.memory = Some(crate::memory::MemoryRuntime::lexical());
+
+    // Normal scope drop restores everything.
+    {
+        let guard = ReviewGuard::enter(&mut agent, brief(), Some(checkout.path())).unwrap();
+        assert!(guard.review.is_some());
+        assert!(guard.memory.is_none());
+        assert_eq!(
+            guard.workspace.root(),
+            dunce::canonicalize(checkout.path()).unwrap()
+        );
+    }
+    assert!(agent.review.is_none());
+    assert!(agent.memory.is_some());
+    assert_eq!(agent.workspace.root(), original);
+
+    // Panic unwind also restores workspace and memory cleanly.
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = ReviewGuard::enter(&mut agent, brief(), Some(checkout.path())).unwrap();
+        panic!("simulated review abort");
+    }));
+    assert!(caught.is_err());
+    assert!(agent.review.is_none());
+    assert!(agent.memory.is_some());
+    assert_eq!(agent.workspace.root(), original);
+}

@@ -35,11 +35,8 @@ pub use backups::{
 pub(crate) use bg_shell::MAX_WAIT_SECS;
 pub use bg_shell::{BgJobInfo, BgJobStatus, BgShellManager};
 pub use patch::{FileEdit, MAX_PATCH_EDITS};
-pub(crate) use paths::canonicalize_existing_prefix;
 pub use policy::is_sensitive_path;
 pub(crate) use read::{NO_FILES, NO_MATCHES};
-#[cfg(unix)]
-pub(crate) use shell::ProcessGroup;
 pub use shell::{ShellFailure, ShellFailureKind};
 pub(crate) use spill::maybe_spill;
 pub use spill::{SPILL_THRESHOLD_BYTES, SpilledOutput};
@@ -288,8 +285,9 @@ impl Workspace {
         &self.mcp
     }
 
-    /// Startup notices for the user: ignored untrusted configuration, and a
-    /// hooks file that failed to load (which blocks every tool call).
+    /// Startup notices for the user: ignored untrusted configuration, a hooks
+    /// file that failed to load (which blocks every tool call), and what was
+    /// ignored in one that did load.
     pub fn notices(&self) -> Vec<String> {
         let mut notices = Vec::new();
         if let Some(notice) = &self.trust_notice {
@@ -300,6 +298,12 @@ impl Workspace {
                 "Hooks configuration is invalid, so every tool call is refused until it is fixed: {error}"
             ));
         }
+        notices.extend(
+            self.hooks
+                .warnings()
+                .iter()
+                .map(|warning| format!("Hooks configuration: {warning}")),
+        );
         notices
     }
 

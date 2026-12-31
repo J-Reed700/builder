@@ -4,7 +4,7 @@ use builder_app::{
 };
 use builder_config::Profile;
 use builder_core::domain::execution::ExecutionRepository;
-use builder_core::domain::memory::MemoryRepository;
+use builder_core::domain::memory::{MemoryReader, MemoryWriter};
 use builder_core::domain::protocol::{Function, Message, Role, ToolCall};
 use builder_core::domain::session::{JournalRepository, SessionRepository, TurnRepository};
 use builder_provider::{Event, Provider};

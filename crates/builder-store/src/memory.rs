@@ -1,12 +1,15 @@
 //! Versioned memory persistence and durable evidence queries.
-use super::{Store, from_user, now};
+use super::{SQLITE_IN_BATCH_SIZE, Store, from_user, now, sql_placeholders};
 use anyhow::{Result, ensure};
 use builder_core::domain::{
-    memory::{Memory, MemoryKind, MemoryRepository, RevisionConflict, TaskState, validate_vector},
+    memory::{
+        Memory, MemoryKind, MemoryReader, MemoryWriter, RevisionConflict, TaskState,
+        validate_vector,
+    },
     protocol::{Message, ToolCall},
 };
-use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::HashSet;
+use rusqlite::{Connection, OptionalExtension, ToSql, params};
+use std::collections::{HashMap, HashSet};
 
 fn event_active_on(conn: &Connection, session: &str, seq: i64) -> Result<bool> {
     Ok(conn.query_row(
@@ -33,8 +36,7 @@ CREATE TABLE IF NOT EXISTS memory_tasks (
  body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS memory_extraction (
  session TEXT PRIMARY KEY REFERENCES sessions(id), through_seq INTEGER NOT NULL,
- status TEXT NOT NULL);
-PRAGMA user_version=4;";
+ status TEXT NOT NULL);";
 
 /// The most rows any memory query returns, however many a caller asks for.
 /// Extraction runs over a session's newest unprocessed events and its prompt
@@ -98,7 +100,7 @@ impl Store {
     }
 }
 
-impl MemoryRepository for Store {
+impl MemoryReader for Store {
     fn memory_source_reads(
         &self,
         session: &str,
@@ -224,6 +226,78 @@ impl MemoryRepository for Store {
         Ok(out)
     }
 
+    fn memory_keywords(&self, scope: &str, query: &str) -> Result<Vec<String>> {
+        let words = query
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .filter(|s| !s.is_empty())
+            .take(16)
+            .map(|s| format!("\"{s}\""))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        if words.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT key FROM memory_fts WHERE scope=?1 AND memory_fts MATCH ?2
+             ORDER BY bm25(memory_fts) LIMIT 40",
+        )?;
+        Ok(stmt
+            .query_map(params![scope, words], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn memory_vector(
+        &self,
+        scope: &str,
+        key: &str,
+        revision: i64,
+        fingerprint: &str,
+    ) -> Result<Option<Vec<f32>>> {
+        let decoded: Option<Result<Vec<f32>>> = self
+            .conn
+            .query_row(
+                "SELECT vector FROM memory_vectors
+                 WHERE scope=?1 AND key=?2 AND revision=?3 AND fingerprint=?4",
+                params![scope, key, revision, fingerprint],
+                |r| {
+                    let bytes = r.get_ref(0)?.as_blob()?;
+                    Ok(super::decode_vector(bytes, "Invalid stored vector"))
+                },
+            )
+            .optional()?;
+        decoded.transpose()
+    }
+
+    fn memory_task(&self, session: &str) -> Result<Option<TaskState>> {
+        let body: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT t.body FROM memory_tasks t
+                 JOIN messages m ON m.session_id=t.session AND m.seq=t.through_seq
+                 WHERE t.session=?1 AND m.active=1",
+                [session],
+                |r| r.get(0),
+            )
+            .optional()?;
+        body.map(|s| Ok(serde_json::from_str(&s)?)).transpose()
+    }
+
+    fn memory_extraction_cursor(&self, session: &str) -> Result<i64> {
+        // Only completed batches are considered. Rows left as 'attempted' by
+        // older versions recorded a failed generation and are eligible again.
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT through_seq FROM memory_extraction WHERE session=?1 AND status='done'",
+                [session],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0))
+    }
+}
+
+impl MemoryWriter for Store {
     fn memory_put(&mut self, scope: &str, expected: i64, mut memory: Memory) -> Result<Memory> {
         ensure!(
             !memory.key.is_empty()
@@ -238,27 +312,53 @@ impl MemoryRepository for Store {
         );
         ensure!(expected < 1000, "Memory revision limit reached");
         let tx = self.journal_transaction()?;
-        let mut verified_events = HashSet::new();
         {
-            let mut active_stmt = tx.prepare(
-                "SELECT EXISTS(SELECT 1 FROM messages WHERE session_id=?1 AND seq=?2 AND active=1)",
-            )?;
             let skip_origin = memory.origin_session.is_empty() && memory.evidence.is_empty();
+            let mut by_session: HashMap<&str, HashSet<i64>> = HashMap::new();
             if !skip_origin {
-                let active: bool = active_stmt
-                    .query_row(params![&memory.origin_session, memory.origin_seq], |r| {
-                        r.get(0)
-                    })?;
-                ensure!(active, "Memory origin is missing or rewound");
-                verified_events.insert((memory.origin_session.as_str(), memory.origin_seq));
+                by_session
+                    .entry(memory.origin_session.as_str())
+                    .or_default()
+                    .insert(memory.origin_seq);
             }
             for evidence in &memory.evidence {
-                if !verified_events.insert((evidence.session.as_str(), evidence.seq)) {
-                    continue;
+                by_session
+                    .entry(evidence.session.as_str())
+                    .or_default()
+                    .insert(evidence.seq);
+            }
+            let mut active_events: HashSet<(&str, i64)> = HashSet::new();
+            for (session, seqs) in &by_session {
+                let seq_list: Vec<i64> = seqs.iter().copied().collect();
+                for chunk in seq_list.chunks(SQLITE_IN_BATCH_SIZE) {
+                    let placeholders = sql_placeholders(2, chunk.len());
+                    let sql = format!(
+                        "SELECT seq FROM messages
+                         WHERE session_id=?1 AND active=1 AND seq IN ({placeholders})"
+                    );
+                    let mut stmt = tx.prepare(&sql)?;
+                    let mut bind: Vec<&dyn ToSql> = Vec::with_capacity(chunk.len() + 1);
+                    bind.push(session);
+                    for seq in chunk {
+                        bind.push(seq);
+                    }
+                    let mut rows = stmt.query(bind.as_slice())?;
+                    while let Some(row) = rows.next()? {
+                        active_events.insert((*session, row.get::<_, i64>(0)?));
+                    }
                 }
-                let active: bool = active_stmt
-                    .query_row(params![&evidence.session, evidence.seq], |r| r.get(0))?;
-                ensure!(active, "Memory evidence is missing or rewound");
+            }
+            if !skip_origin {
+                ensure!(
+                    active_events.contains(&(memory.origin_session.as_str(), memory.origin_seq)),
+                    "Memory origin is missing or rewound"
+                );
+            }
+            for evidence in &memory.evidence {
+                ensure!(
+                    active_events.contains(&(evidence.session.as_str(), evidence.seq)),
+                    "Memory evidence is missing or rewound"
+                );
             }
         }
         let existing: Option<(i64, bool)> = tx
@@ -290,7 +390,7 @@ impl MemoryRepository for Store {
         memory.revision = expected + 1;
         memory.created_at = now();
         tx.execute(
-            "INSERT INTO memory_revisions VALUES(?1,?2,?3,?4)",
+            "INSERT INTO memory_revisions(scope,key,revision,body) VALUES(?1,?2,?3,?4)",
             params![
                 scope,
                 memory.key,
@@ -336,48 +436,6 @@ impl MemoryRepository for Store {
         Ok(())
     }
 
-    fn memory_keywords(&self, scope: &str, query: &str) -> Result<Vec<String>> {
-        let words = query
-            .split(|c: char| !c.is_alphanumeric() && c != '_')
-            .filter(|s| !s.is_empty())
-            .take(16)
-            .map(|s| format!("\"{s}\""))
-            .collect::<Vec<_>>()
-            .join(" OR ");
-        if words.is_empty() {
-            return Ok(vec![]);
-        }
-        let mut stmt = self.conn.prepare(
-            "SELECT key FROM memory_fts WHERE scope=?1 AND memory_fts MATCH ?2
-             ORDER BY bm25(memory_fts) LIMIT 40",
-        )?;
-        Ok(stmt
-            .query_map(params![scope, words], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?)
-    }
-
-    fn memory_vector(
-        &self,
-        scope: &str,
-        key: &str,
-        revision: i64,
-        fingerprint: &str,
-    ) -> Result<Option<Vec<f32>>> {
-        let decoded: Option<Result<Vec<f32>>> = self
-            .conn
-            .query_row(
-                "SELECT vector FROM memory_vectors
-                 WHERE scope=?1 AND key=?2 AND revision=?3 AND fingerprint=?4",
-                params![scope, key, revision, fingerprint],
-                |r| {
-                    let bytes = r.get_ref(0)?.as_blob()?;
-                    Ok(super::decode_vector(bytes, "Invalid stored vector"))
-                },
-            )
-            .optional()?;
-        decoded.transpose()
-    }
-
     fn memory_set_vector(
         &mut self,
         scope: &str,
@@ -389,15 +447,17 @@ impl MemoryRepository for Store {
         validate_vector(vector)?;
         let mut bytes = Vec::new();
         super::encode_vector_into(vector, &mut bytes);
+        let tx = self.journal_transaction()?;
         ensure!(
-            self.conn.execute(
-                "INSERT OR REPLACE INTO memory_vectors
+            tx.execute(
+                "INSERT OR REPLACE INTO memory_vectors(scope,key,revision,fingerprint,vector)
                  SELECT scope,key,revision,?4,?5 FROM memories
                  WHERE scope=?1 AND key=?2 AND revision=?3 AND forgotten=0",
                 params![scope, key, revision, fingerprint, bytes],
             )? == 1,
             "Embedding target revision changed or was forgotten"
         );
+        tx.commit()?;
         Ok(())
     }
 
@@ -414,7 +474,7 @@ impl MemoryRepository for Store {
             "Task origin no longer active"
         );
         tx.execute(
-            "INSERT INTO memory_tasks VALUES(?1,?2,?3)
+            "INSERT INTO memory_tasks(session,through_seq,body) VALUES(?1,?2,?3)
              ON CONFLICT(session) DO UPDATE SET through_seq=excluded.through_seq,body=excluded.body",
             params![session, state.source_seq, serde_json::to_string(state)?],
         )?;
@@ -422,40 +482,14 @@ impl MemoryRepository for Store {
         Ok(())
     }
 
-    fn memory_task(&self, session: &str) -> Result<Option<TaskState>> {
-        let body: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT t.body FROM memory_tasks t
-                 JOIN messages m ON m.session_id=t.session AND m.seq=t.through_seq
-                 WHERE t.session=?1 AND m.active=1",
-                [session],
-                |r| r.get(0),
-            )
-            .optional()?;
-        body.map(|s| Ok(serde_json::from_str(&s)?)).transpose()
-    }
-
-    fn memory_extraction_cursor(&self, session: &str) -> Result<i64> {
-        // Only completed batches are considered. Rows left as 'attempted' by
-        // older versions recorded a failed generation and are eligible again.
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT through_seq FROM memory_extraction WHERE session=?1 AND status='done'",
-                [session],
-                |r| r.get(0),
-            )
-            .optional()?
-            .unwrap_or(0))
-    }
-
     fn memory_extraction_done(&mut self, session: &str, seq: i64) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO memory_extraction VALUES(?1,?2,'done')
+        let tx = self.journal_transaction()?;
+        tx.execute(
+            "INSERT INTO memory_extraction(session,through_seq,status) VALUES(?1,?2,'done')
              ON CONFLICT(session) DO UPDATE SET through_seq=excluded.through_seq,status='done'",
             params![session, seq],
         )?;
+        tx.commit()?;
         Ok(())
     }
 }

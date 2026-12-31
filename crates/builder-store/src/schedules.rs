@@ -87,9 +87,17 @@ pub struct SchedulerGuard {
 
 impl Store {
     pub fn scheduler_running(&self) -> Result<bool> {
-        let file = private_lock_options().open(self.home.join("scheduler.lock"))?;
-        match file.try_lock_exclusive() {
-            Ok(()) => Ok(false),
+        let path = self.home.join("scheduler.lock");
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        match FileExt::try_lock_shared(&file) {
+            Ok(()) => {
+                let _ = FileExt::unlock(&file);
+                Ok(false)
+            }
             Err(error) if lock_contended(&error) => Ok(true),
             Err(error) => Err(error.into()),
         }
@@ -110,10 +118,13 @@ impl ScheduleRepository for Store {
         definition.validate()?;
         let next_due = definition.cadence.first(now)?;
         let id = uuid::Uuid::new_v4().to_string();
-        self.conn.execute(
-            "INSERT INTO schedules VALUES (?1,?2,'active',?3,?4)",
+        let tx = self.journal_transaction()?;
+        tx.execute(
+            "INSERT INTO schedules(id,definition,state,next_due,created_at)
+             VALUES (?1,?2,'active',?3,?4)",
             params![id, serde_json::to_string(definition)?, next_due, now],
         )?;
+        tx.commit()?;
         Ok(Schedule {
             id,
             definition: definition.clone(),
@@ -163,7 +174,8 @@ impl ScheduleRepository for Store {
         }
         let id = uuid::Uuid::new_v4().to_string();
         tx.execute(
-            "INSERT INTO schedules VALUES (?1,?2,'active',?3,?4)",
+            "INSERT INTO schedules(id,definition,state,next_due,created_at)
+             VALUES (?1,?2,'active',?3,?4)",
             params![id, serde_json::to_string(definition)?, next_due, now],
         )?;
         tx.execute(
@@ -283,17 +295,18 @@ impl ScheduleRepository for Store {
 
     fn schedule_enqueue(&mut self, id: &str, now: i64) -> Result<String> {
         let run = uuid::Uuid::new_v4().to_string();
+        let tx = self.journal_transaction()?;
         ensure!(
-            self.conn
-                .execute(
-                    "INSERT INTO schedule_runs(id,schedule_id,occurrence,manual,status)
-                     SELECT ?2,id,?3,1,'queued' FROM schedules WHERE id=?1 AND state!='deleted'",
-                    params![id, run, now],
-                )
-                .context("This schedule already has pending work")?
+            tx.execute(
+                "INSERT INTO schedule_runs(id,schedule_id,occurrence,manual,status)
+                 SELECT ?2,id,?3,1,'queued' FROM schedules WHERE id=?1 AND state!='deleted'",
+                params![id, run, now],
+            )
+            .context("This schedule already has pending work")?
                 == 1,
             "Schedule not found or deleted"
         );
+        tx.commit()?;
         Ok(run)
     }
 
@@ -379,14 +392,16 @@ impl ScheduleRepository for Store {
     }
 
     fn schedule_attach_session(&mut self, run: &str, session: &str) -> Result<()> {
+        let tx = self.journal_transaction()?;
         ensure!(
-            self.conn.execute(
+            tx.execute(
                 "UPDATE schedule_runs SET session_id=?2
                  WHERE id=?1 AND status='running' AND session_id IS NULL",
                 params![run, session],
             )? == 1,
             "Run is not awaiting a session"
         );
+        tx.commit()?;
         Ok(())
     }
 
@@ -503,8 +518,7 @@ CREATE TABLE IF NOT EXISTS schedule_runs (
  session_id TEXT REFERENCES sessions(id), started_at INTEGER, finished_at INTEGER, detail TEXT);
 CREATE UNIQUE INDEX IF NOT EXISTS schedule_occurrence ON schedule_runs(schedule_id,occurrence) WHERE manual=0;
 CREATE UNIQUE INDEX IF NOT EXISTS schedule_inflight ON schedule_runs(schedule_id) WHERE status IN ('queued','running');
-CREATE INDEX IF NOT EXISTS schedule_history ON schedule_runs(schedule_id,occurrence DESC);
-PRAGMA user_version=14;";
+CREATE INDEX IF NOT EXISTS schedule_history ON schedule_runs(schedule_id,occurrence DESC);";
 
 // SQLite cannot alter a CHECK constraint. Rebuild only the run table inside
 // the journal migration transaction, retaining every occurrence and index.
@@ -514,16 +528,15 @@ CREATE TABLE schedule_runs_v15 (
  occurrence INTEGER NOT NULL, manual INTEGER NOT NULL, status TEXT NOT NULL
  CHECK(status IN ('queued','running','succeeded','unverified','failed','interrupted','blocked','cancelled')),
  session_id TEXT REFERENCES sessions(id), started_at INTEGER, finished_at INTEGER, detail TEXT);
-INSERT INTO schedule_runs_v15 SELECT * FROM schedule_runs;
+INSERT INTO schedule_runs_v15(id,schedule_id,occurrence,manual,status,session_id,started_at,finished_at,detail)
+ SELECT id,schedule_id,occurrence,manual,status,session_id,started_at,finished_at,detail FROM schedule_runs;
 DROP TABLE schedule_runs;
 ALTER TABLE schedule_runs_v15 RENAME TO schedule_runs;
 CREATE UNIQUE INDEX schedule_occurrence ON schedule_runs(schedule_id,occurrence) WHERE manual=0;
 CREATE UNIQUE INDEX schedule_inflight ON schedule_runs(schedule_id) WHERE status IN ('queued','running');
-CREATE INDEX schedule_history ON schedule_runs(schedule_id,occurrence DESC);
-PRAGMA user_version=15;";
+CREATE INDEX schedule_history ON schedule_runs(schedule_id,occurrence DESC);";
 
 /// One row per `request_id` a remote client has used to create a schedule.
 pub(super) const REQUEST_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS schedule_requests (
- request_id TEXT PRIMARY KEY, schedule_id TEXT NOT NULL REFERENCES schedules(id));
-PRAGMA user_version=21;";
+ request_id TEXT PRIMARY KEY, schedule_id TEXT NOT NULL REFERENCES schedules(id));";

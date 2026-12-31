@@ -6,7 +6,7 @@ use crate::agent::{
     Agent, AgentEvent, ApprovalMode,
     guard::{tool_guard_state, tool_guard_violation},
 };
-use anyhow::{Result, bail};
+use anyhow::Result;
 use builder_core::domain::{
     execution::{ExecutionRepository, ToolOutcome},
     protocol::{Role, ToolCall},
@@ -266,17 +266,8 @@ impl<P: Provider> Agent<P> {
                 if !admitted.is_empty() {
                     break;
                 }
-                let result = store.tool_result(&self.session, &call.id)?.unwrap_or_else(|| "ERROR: Execution uncertain after interruption. This tool will NOT be rerun automatically. Ask the user to inspect any side effects before issuing further mutations.".into());
-                store.complete_tool_with_outcome(
-                    &self.session,
-                    &call.id,
-                    &result,
-                    ToolOutcome::Uncertain,
-                )?;
                 // Stop before the model can issue a replacement mutation.
-                bail!(
-                    "An interrupted tool has an uncertain outcome. Its status is saved. Inspect the workspace before /retry."
-                );
+                return self.fail_started_tool_uncertain(store, &call.id);
             }
             let detail = builder_tools::call_summary(&call.function.name, &call.function.arguments);
             emit(AgentEvent::ToolStarted {

@@ -8,7 +8,10 @@ use builder_core::domain::{embedding::Embedder, memory::digest};
 use builder_provider::Endpoint;
 use serde_json::json;
 use std::{
-    cell::{Cell, RefCell},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -23,9 +26,9 @@ pub struct EmbeddingRuntime {
     deadline: Duration,
     query_prefix: String,
     document_prefix: String,
-    embedding_failed: Cell<bool>,
-    embedding_error: RefCell<Option<String>>,
-    query_cache: RefCell<Option<(String, Vec<f32>)>>,
+    embedding_failed: AtomicBool,
+    embedding_error: Mutex<Option<String>>,
+    query_cache: Mutex<Option<(String, Vec<f32>)>>,
 }
 
 impl EmbeddingRuntime {
@@ -36,9 +39,9 @@ impl EmbeddingRuntime {
             deadline: Duration::ZERO,
             query_prefix: String::new(),
             document_prefix: String::new(),
-            embedding_failed: Cell::new(false),
-            embedding_error: RefCell::new(None),
-            query_cache: RefCell::new(None),
+            embedding_failed: AtomicBool::new(false),
+            embedding_error: Mutex::new(None),
+            query_cache: Mutex::new(None),
         }
     }
     pub fn from_config(config: &Config) -> Result<Self> {
@@ -93,18 +96,29 @@ impl EmbeddingRuntime {
         Ok(runtime)
     }
     pub fn reset(&self) {
-        self.embedding_failed.set(false);
-        self.embedding_error.borrow_mut().take();
-        self.query_cache.borrow_mut().take();
+        self.embedding_failed.store(false, Ordering::Relaxed);
+        self.embedding_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        self.query_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
     }
     pub async fn embed(&self, text: &str, query: bool) -> Option<Vec<f32>> {
-        if query
-            && let Some((cached, vector)) = &*self.query_cache.borrow()
-            && cached == text
-        {
-            return Some(vector.clone());
+        if query {
+            let cached = self
+                .query_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((cached_text, vector)) = &*cached
+                && cached_text == text
+            {
+                return Some(vector.clone());
+            }
         }
-        if self.embedding_failed.get() {
+        if self.embedding_failed.load(Ordering::Relaxed) {
             return None;
         }
         let embedder = self.embedder.as_ref()?;
@@ -123,7 +137,11 @@ impl EmbeddingRuntime {
             }) {
             Ok(vector) => {
                 if query {
-                    *self.query_cache.borrow_mut() = Some((text.into(), vector.clone()));
+                    *self
+                        .query_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some((text.into(), vector.clone()));
                 }
                 Some(vector)
             }
@@ -134,7 +152,7 @@ impl EmbeddingRuntime {
         }
     }
     pub async fn embed_batch(&self, texts: &[String], timeout_secs: u64) -> Option<Vec<Vec<f32>>> {
-        if self.embedding_failed.get() || texts.is_empty() {
+        if self.embedding_failed.load(Ordering::Relaxed) || texts.is_empty() {
             return None;
         }
         let embedder = self.embedder.as_ref()?;
@@ -164,21 +182,27 @@ impl EmbeddingRuntime {
         let bounded = builder_core::text::clip(message, MAX_EMBEDDING_ERROR_BYTES)
             .0
             .to_owned();
-        *self.embedding_error.borrow_mut() = Some(bounded);
-        self.embedding_failed.set(true);
+        *self
+            .embedding_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bounded);
+        self.embedding_failed.store(true, Ordering::Relaxed);
     }
     pub fn fingerprint(&self) -> Option<&str> {
         (!self.fingerprint.is_empty()).then_some(self.fingerprint.as_str())
     }
     pub fn error(&self) -> Option<String> {
-        self.embedding_error.borrow().clone()
+        self.embedding_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
     pub fn is_available(&self) -> bool {
-        self.embedder.is_some() && !self.embedding_failed.get()
+        self.embedder.is_some() && !self.embedding_failed.load(Ordering::Relaxed)
     }
 
     pub fn failed(&self) -> bool {
-        self.embedding_failed.get()
+        self.embedding_failed.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]

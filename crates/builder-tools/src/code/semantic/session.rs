@@ -4,7 +4,10 @@ use super::{
     LspOperation,
     protocol::{BoundedDiagnostics, MAX_CACHED_DIAGNOSTICS, read_leftovers, response, send},
 };
-use crate::security::sandbox::{self, SandboxPolicy};
+use crate::{
+    process::ManagedChild,
+    security::sandbox::{self, SandboxPolicy},
+};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -13,7 +16,7 @@ use std::{
     process::Stdio,
     time::{Duration, Instant},
 };
-use tokio::process::{Child, ChildStdin, ChildStdout};
+use tokio::process::{ChildStdin, ChildStdout};
 
 pub(super) const SHUTDOWN_GRACE: Duration = Duration::from_millis(350);
 const MAX_TRACKED_DOCUMENTS: usize = 256;
@@ -46,9 +49,7 @@ pub(super) struct QueryParams<'a> {
 }
 
 pub(super) struct LspSession {
-    child: Child,
-    #[cfg(unix)]
-    group: crate::workspace::ProcessGroup,
+    child: ManagedChild,
     pub(super) stdin: ChildStdin,
     pub(super) stdout: ChildStdout,
     /// Persistent unread-byte buffer for cancel-safe JSON-RPC framing so a
@@ -84,21 +85,12 @@ impl LspSession {
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        #[cfg(unix)]
-        command.process_group(0);
+            .stderr(Stdio::null());
 
-        let mut child = {
-            let _owner = runtime.map(tokio::runtime::Handle::enter);
-            command
-                .spawn()
-                .context("Cannot start language server; provide an installed stdio server")?
-        };
-        #[cfg(unix)]
-        let group = crate::workspace::ProcessGroup::new(child.id().context("Missing server PID")?);
-        let mut stdin = child.stdin.take().context("Missing server stdin")?;
-        let mut stdout = child.stdout.take().context("Missing server stdout")?;
+        let mut child = ManagedChild::spawn_in(&mut command, runtime, "language server")
+            .context("Cannot start language server; provide an installed stdio server")?;
+        let mut stdin = child.take_stdin().context("Missing server stdin")?;
+        let mut stdout = child.take_stdout().context("Missing server stdout")?;
 
         // A server watches this process and exits when it is gone. Inside the
         // sandbox's own PID namespace it never sees it, so it is not told of
@@ -163,8 +155,6 @@ impl LspSession {
 
         Ok(Self {
             child,
-            #[cfg(unix)]
-            group,
             stdin,
             stdout,
             read_buf,
@@ -179,15 +169,7 @@ impl LspSession {
     }
 
     pub(super) fn is_alive(&mut self) -> bool {
-        match self.child.try_wait() {
-            Ok(None) => true,
-            Ok(Some(_)) => {
-                #[cfg(unix)]
-                self.group.release();
-                false
-            }
-            Err(_) => false,
-        }
+        self.child.is_alive()
     }
 
     pub(super) async fn sync_document(
@@ -468,20 +450,8 @@ impl LspSession {
             .await,
             Ok(Ok(_))
         );
-        if reaped {
-            #[cfg(unix)]
-            self.group.release();
-        } else {
-            let _ = self.child.start_kill();
-            #[cfg(unix)]
-            self.group.kill_now();
-            if matches!(
-                tokio::time::timeout(Duration::from_millis(250), self.child.wait()).await,
-                Ok(Ok(_))
-            ) {
-                #[cfg(unix)]
-                self.group.release();
-            }
+        if !reaped {
+            let _ = self.child.kill_and_reap(Duration::from_millis(250)).await;
         }
     }
 }

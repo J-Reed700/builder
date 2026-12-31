@@ -13,9 +13,16 @@
 //! `$1`..`$N`, and `${1}`..`${N}` in a single pass (so substituted argument
 //! values are never re-expanded).
 
+use super::discovery::{
+    collapse_whitespace, format_display_path as shared_display_path, is_contained_in,
+    validate_extension_root,
+};
 use crate::{safe_io::read_validated_utf8, security::redact};
-use anyhow::{Result, bail, ensure};
-use builder_core::text::{ELLIPSIS, clip_marked};
+use anyhow::{Result, ensure};
+use builder_core::{
+    frontmatter::{ParseOptions, parse_document},
+    text::{ELLIPSIS, clip_marked},
+};
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
@@ -156,39 +163,15 @@ impl CommandRegistry {
         scope: CommandScope,
         workspace_root: Option<&Path>,
     ) {
-        if !commands_root.exists() && std::fs::symlink_metadata(commands_root).is_err() {
-            return;
-        }
-        if let Some(parent) = commands_root.parent()
-            && workspace_root.is_some()
-            && let Ok(meta) = std::fs::symlink_metadata(parent)
-            && meta.file_type().is_symlink()
-        {
-            self.warnings.push(CommandWarning {
-                path: parent.to_path_buf(),
-                reason: "Skipped symlinked command container directory".into(),
-            });
-            return;
-        }
-        match std::fs::symlink_metadata(commands_root) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    self.warnings.push(CommandWarning {
-                        path: commands_root.to_path_buf(),
-                        reason: "Skipped symlinked commands directory".into(),
-                    });
+        let canonical_root =
+            match validate_extension_root(commands_root, workspace_root, "command", "commands") {
+                Ok(Some(root)) => root,
+                Ok(None) => return,
+                Err((path, reason)) => {
+                    self.warnings.push(CommandWarning { path, reason });
                     return;
                 }
-                if !meta.is_dir() {
-                    return;
-                }
-            }
-            Err(_) => return,
-        }
-
-        let Ok(canonical_root) = dunce::canonicalize(commands_root) else {
-            return;
-        };
+            };
         let mut files = Vec::new();
         self.collect_markdown_files(&canonical_root, &canonical_root, 0, &mut files);
         files.sort();
@@ -239,9 +222,7 @@ impl CommandRegistry {
                     .and_then(|e| e.to_str())
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
             {
-                if let Ok(canon) = dunce::canonicalize(&path)
-                    && canon.starts_with(canonical_root)
-                {
+                if is_contained_in(&path, canonical_root) {
                     out.push(path);
                 } else {
                     self.warnings.push(CommandWarning {
@@ -376,66 +357,25 @@ struct ParsedCommandDoc {
 }
 
 fn parse_command_document(raw: &str) -> Result<ParsedCommandDoc> {
-    let text = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    let normalized = text.replace("\r\n", "\n");
-    let mut lines = normalized.split('\n');
-    let Some(first) = lines.next() else {
-        bail!("Empty command file");
-    };
-    if first.trim() != "---" {
-        return Ok(ParsedCommandDoc {
-            name: None,
-            description: None,
-            argument_hint: None,
-            body: normalized,
-        });
-    }
-    let mut fm_lines = Vec::new();
-    let mut closed = false;
-    for line in lines.by_ref() {
-        let trimmed = line.trim();
-        if trimmed == "---" || trimmed == "..." {
-            closed = true;
-            break;
-        }
-        fm_lines.push(line);
-    }
-    ensure!(
-        closed,
-        "Unterminated YAML frontmatter in command file (missing closing '---')"
-    );
-    let body = lines.collect::<Vec<_>>().join("\n");
-    let mut name = None;
-    let mut description = None;
-    let mut argument_hint = None;
-    for line in fm_lines {
-        let trimmed = line.trim();
-        if trimmed.is_empty()
-            || trimmed.starts_with('#')
-            || line.starts_with(' ')
-            || line.starts_with('\t')
-        {
-            continue;
-        }
-        if let Some((raw_key, raw_val)) = line.split_once(':') {
-            let key = raw_key.trim();
-            let val = unquote_scalar(raw_val.trim());
-            if val.is_empty() {
-                continue;
-            }
-            match key {
-                "name" => name = Some(val),
-                "description" => description = Some(val),
-                "argument_hint" | "argument-hint" => argument_hint = Some(val),
-                _ => {}
-            }
-        }
-    }
+    let parsed = parse_document(
+        raw,
+        &ParseOptions {
+            required: false,
+            known_keys: &["name", "description", "argument_hint", "argument-hint"],
+            list_keys: &[],
+            reject_stray_indented: false,
+            skip_unkeyed_lines: true,
+            reject_empty_list_items: false,
+            label: "command file",
+        },
+    )?;
     Ok(ParsedCommandDoc {
-        name,
-        description,
-        argument_hint,
-        body,
+        name: parsed.scalar(&["name"]).map(str::to_owned),
+        description: parsed.scalar(&["description"]).map(str::to_owned),
+        argument_hint: parsed
+            .scalar(&["argument_hint", "argument-hint"])
+            .map(str::to_owned),
+        body: parsed.body,
     })
 }
 
@@ -601,21 +541,6 @@ fn split_arguments(input: &str) -> Vec<String> {
     args
 }
 
-fn unquote_scalar(s: &str) -> String {
-    let trimmed = s.trim();
-    if trimmed.len() >= 2
-        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
-            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
-    {
-        return trimmed[1..trimmed.len() - 1].to_owned();
-    }
-    trimmed.to_owned()
-}
-
-fn collapse_whitespace(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 fn first_line_summary(template: &str) -> String {
     template
         .lines()
@@ -628,20 +553,13 @@ fn first_line_summary(template: &str) -> String {
 }
 
 fn format_display_path(file: &Path, workspace_root: Option<&Path>, scope: CommandScope) -> String {
-    if scope == CommandScope::UserGlobal {
-        let name = file
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("command.md");
-        return format!("~/.config/buildog/commands/{name}");
-    }
-    if let Some(ws) = workspace_root
-        && let Ok(canon_ws) = dunce::canonicalize(ws)
-        && let Ok(rel) = file.strip_prefix(&canon_ws)
-    {
-        return rel.to_string_lossy().replace('\\', "/");
-    }
-    file.to_string_lossy().replace('\\', "/")
+    shared_display_path(
+        file,
+        workspace_root,
+        scope == CommandScope::UserGlobal,
+        "commands",
+        "command.md",
+    )
 }
 
 #[cfg(test)]

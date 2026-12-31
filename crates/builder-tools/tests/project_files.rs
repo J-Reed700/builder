@@ -244,6 +244,14 @@ fn an_agent_takes_its_settings_in_any_usual_form() {
             "agents/commas.md",
             "---\nmodel: fast\ntools: read_file, \"search\", , read_file\nreadonly: yes\n---\nBody",
         ),
+        (
+            "agents/quoted-both.md",
+            "---\ntools: \"read_file\", \"search\"\n---\nBody",
+        ),
+        (
+            "agents/quoted-first.md",
+            "---\ntools: \"read_file\", search\n---\nBody",
+        ),
         ("agents/plain.md", "Just a prompt."),
     ]);
     let found = AgentRegistry::discover_trusted(None, Some(workspace.path()), true).unwrap();
@@ -254,6 +262,8 @@ fn an_agent_takes_its_settings_in_any_usual_form() {
     assert!(!block.read_only);
     assert_eq!(tools("block"), ["read_file", "search"]);
     assert_eq!(tools("commas"), ["read_file", "search"]);
+    assert_eq!(tools("quoted-both"), ["read_file", "search"]);
+    assert_eq!(tools("quoted-first"), ["read_file", "search"]);
     let plain = found.get("plain").unwrap();
     assert_eq!((plain.read_only, plain.tools.is_none()), (true, true));
     assert_eq!(plain.system_prompt, "Just a prompt.");

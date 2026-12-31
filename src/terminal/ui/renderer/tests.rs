@@ -150,6 +150,7 @@ mod event_tests {
             prompt_tokens: Some(1200),
             completion_tokens: Some(300),
             cached_tokens: Some(600),
+            reasoning_tokens: None,
             cache_creation_tokens: None,
             timings: Some(Timings {
                 predicted_per_second: Some(52.3),
@@ -1060,6 +1061,7 @@ mod spacing_tests {
         renderer.event(AgentEvent::Model(Event::Usage(Usage {
             prompt_tokens: None,
             completion_tokens: None,
+            reasoning_tokens: None,
             cached_tokens: None,
             cache_creation_tokens: None,
             timings: Some(Timings {

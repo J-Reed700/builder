@@ -2,7 +2,7 @@
 
 use crate::safe_io;
 use anyhow::{Context, Result, bail, ensure};
-use builder_config::{Gated, Secret, trust::MCP_FILE};
+use builder_config::{Gated, SandboxConfig, Secret, trust::MCP_FILE};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt, path::Path, time::Duration};
 use url::Url;
@@ -170,6 +170,11 @@ pub struct McpServerConfig {
     /// Optional OAuth 2.0 / Bearer token configuration for remote servers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth: Option<McpOAuthConfig>,
+    /// What this stdio server may do beyond the `[sandbox]` policy when the
+    /// sandbox is on. Only the user-global `mcp.json` can set it:
+    /// [`McpConfig::merge_workspace`] drops it from a workspace's servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<SandboxConfig>,
     #[serde(default)]
     pub timeout_secs: Option<u64>,
     #[serde(default = "default_enabled")]
@@ -186,6 +191,7 @@ impl Default for McpServerConfig {
             transport: None,
             headers: BTreeMap::new(),
             oauth: None,
+            sandbox: None,
             timeout_secs: None,
             enabled: default_enabled(),
         }
@@ -206,6 +212,7 @@ impl PartialEq for McpServerConfig {
                 .zip(other.headers.iter())
                 .all(|((k1, v1), (k2, v2))| k1 == k2 && secret_eq(v1, v2))
             && self.oauth == other.oauth
+            && self.sandbox == other.sandbox
             && self.timeout_secs == other.timeout_secs
             && self.enabled == other.enabled
     }
@@ -233,6 +240,7 @@ impl fmt::Debug for McpServerConfig {
             .field("transport", &self.transport)
             .field("headers", &redacted_headers)
             .field("oauth", &self.oauth)
+            .field("sandbox", &self.sandbox)
             .field("timeout_secs", &self.timeout_secs)
             .field("enabled", &self.enabled)
             .finish()
@@ -270,6 +278,10 @@ impl McpServerConfig {
 pub struct McpConfig {
     #[serde(rename = "mcpServers", alias = "mcp_servers")]
     pub mcp_servers: BTreeMap<String, McpServerConfig>,
+    /// Non-fatal diagnostics recorded while loading/merging (e.g. a workspace
+    /// server ignored because it would shadow a user-global server).
+    #[serde(skip)]
+    pub warnings: Vec<String>,
 }
 
 impl McpConfig {
@@ -298,11 +310,24 @@ impl McpConfig {
                         server.args.len() <= 64 && server.args.iter().all(|a| a.len() <= 4096),
                         "MCP server '{name}' arguments exceed bounds"
                     );
+                    if let Some(sandbox) = &server.sandbox {
+                        ensure!(
+                            sandbox.enabled.is_none(),
+                            "MCP server '{name}' cannot set sandbox.enabled; only [sandbox] in the config turns the sandbox on or off"
+                        );
+                        sandbox.validate().with_context(|| {
+                            format!("MCP server '{name}' has invalid sandbox settings")
+                        })?;
+                    }
                 }
                 McpTransportKind::StreamableHttp | McpTransportKind::Sse => {
                     ensure!(
                         server.command.trim().is_empty(),
                         "MCP remote server '{name}' cannot specify both 'url' and 'command'"
+                    );
+                    ensure!(
+                        server.sandbox.is_none(),
+                        "MCP remote server '{name}' cannot set 'sandbox'; it applies to a server started with 'command'"
                     );
                     let Some(url) = server.url.as_deref() else {
                         bail!(
@@ -337,6 +362,40 @@ impl McpConfig {
         for (name, server) in override_cfg.mcp_servers {
             self.mcp_servers.insert(name, server);
         }
+        self.warnings.extend(override_cfg.warnings);
+    }
+
+    /// Merge workspace entries into `self` without allowing them to shadow
+    /// existing user-global server names. Any attempted shadow is ignored and
+    /// recorded in [`Self::warnings`]. So is a workspace server's `sandbox`: a
+    /// repository, trusted or not, never loosens the user's sandbox.
+    pub fn merge_workspace(&mut self, workspace_cfg: Self) {
+        use std::collections::btree_map::Entry;
+        for (name, mut server) in workspace_cfg.mcp_servers {
+            match self.mcp_servers.entry(name) {
+                Entry::Occupied(occupied) => {
+                    self.warnings.push(format!(
+                        "Ignored workspace MCP server '{}' from {MCP_FILE} because it would shadow a user-global MCP server",
+                        occupied.key()
+                    ));
+                }
+                Entry::Vacant(vacant) => {
+                    if server.sandbox.take().is_some() {
+                        self.warnings.push(format!(
+                            "Ignored the sandbox settings of workspace MCP server '{}' in {MCP_FILE}: only your own mcp.json can give a server more than the sandbox allows",
+                            vacant.key()
+                        ));
+                    }
+                    vacant.insert(server);
+                }
+            }
+        }
+        self.warnings.extend(workspace_cfg.warnings);
+    }
+
+    /// Non-fatal warnings recorded when loading/merging MCP configuration.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
     }
 
     /// Load and merge MCP configs from the optional `user_config_dir`
@@ -345,9 +404,11 @@ impl McpConfig {
     /// [`MCP_FILE`], which is nothing for an untrusted workspace. A workspace
     /// file that was refused (a link, too large) is an error.
     ///
-    /// Missing files are ignored cleanly. Workspace entries override user-global
-    /// entries with the same server name. Untrusted repositories can never
-    /// configure or connect either stdio or remote MCP servers.
+    /// Missing files are ignored cleanly. User-global entries take precedence
+    /// and cannot be shadowed by workspace entries of the same server name
+    /// (matching skills, custom commands, and custom agents). Untrusted
+    /// repositories can never configure or connect either stdio or remote MCP
+    /// servers.
     pub fn load(user_config_dir: Option<&Path>, workspace: &Gated) -> Result<Self> {
         let mut combined = Self::default();
 
@@ -361,7 +422,7 @@ impl McpConfig {
         if let Some(raw) = workspace.text(format_args!("MCP config {MCP_FILE}"))? {
             let cfg = Self::from_json(raw)
                 .with_context(|| format!("Failed to parse MCP config {MCP_FILE}"))?;
-            combined.merge(cfg);
+            combined.merge_workspace(cfg);
         }
 
         combined.validate()?;

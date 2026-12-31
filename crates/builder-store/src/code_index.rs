@@ -1,5 +1,8 @@
 //! Atomic generations, vectors, graph lookups, and retrieval telemetry.
-use super::{CodeIndexGuard, Store, lock_contended, now, private_lock_options, sql_placeholders};
+use super::{
+    CodeIndexGuard, SQLITE_IN_BATCH_SIZE, Store, lock_contended, now, private_lock_options,
+    sql_placeholders,
+};
 use anyhow::{Context, Result, ensure};
 use builder_core::domain::{
     code_index::{
@@ -7,10 +10,14 @@ use builder_core::domain::{
         CodeIndexStatus, CodeQuerySummary, CodeQueryTelemetry,
     },
     memory::validate_vector,
+    vector::vector_similarity,
 };
 use fs2::FileExt;
 use rusqlite::{OptionalExtension, ToSql, params, params_from_iter};
-use std::collections::{HashMap, HashSet};
+use std::{
+    cmp::Ordering,
+    collections::{BinaryHeap, HashMap, HashSet},
+};
 
 pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS code_index_state (
@@ -87,21 +94,58 @@ fn to_ascii_lowercase_into(value: &str, out: &mut String) {
 fn remove_file(tx: &rusqlite::Transaction<'_>, scope: &str, path: &str) -> Result<()> {
     tx.prepare_cached("DELETE FROM code_index_symbols WHERE scope=?1 AND path=?2")?
         .execute(params![scope, path])?;
-    let chunks = tx
-        .prepare_cached("SELECT rowid,id FROM code_index_chunks WHERE scope=?1 AND path=?2")?
-        .query_map(params![scope, path], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-        })?
+    let rowids = tx
+        .prepare_cached("SELECT rowid FROM code_index_chunks WHERE scope=?1 AND path=?2")?
+        .query_map(params![scope, path], |row| row.get::<_, i64>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (rowid, id) in chunks {
-        tx.prepare_cached("DELETE FROM code_index_fts WHERE rowid=?1 AND id=?2")?
-            .execute(params![rowid, id])?;
+    for chunk in rowids.chunks(SQLITE_IN_BATCH_SIZE) {
+        let placeholders = sql_placeholders(1, chunk.len());
+        let sql = format!("DELETE FROM code_index_fts WHERE rowid IN ({placeholders})");
+        tx.execute(&sql, params_from_iter(chunk.iter()))?;
     }
     tx.prepare_cached("DELETE FROM code_index_chunks WHERE scope=?1 AND path=?2")?
         .execute(params![scope, path])?;
     tx.prepare_cached("DELETE FROM code_index_files WHERE scope=?1 AND path=?2")?
         .execute(params![scope, path])?;
     Ok(())
+}
+
+/// Min-heap entry for keeping only the top-K dense hits in memory while
+/// streaming `(id, path, vector)` rows without loading chunk JSON bodies.
+struct DenseCandidate {
+    score: f64,
+    path: String,
+    id: String,
+}
+
+impl DenseCandidate {
+    fn cmp_better(&self, other: &Self) -> Ordering {
+        self.score
+            .total_cmp(&other.score)
+            .then_with(|| other.path.cmp(&self.path))
+            .then_with(|| other.id.cmp(&self.id))
+    }
+}
+
+impl PartialEq for DenseCandidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp_better(other) == Ordering::Equal
+    }
+}
+
+impl Eq for DenseCandidate {}
+
+impl PartialOrd for DenseCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for DenseCandidate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Reverse ordering so `BinaryHeap::peek` returns the worst kept winner.
+        other.cmp_better(self)
+    }
 }
 
 /// Delete the files of the published generation that `snapshot` no longer has
@@ -480,6 +524,97 @@ impl CodeIndexRepository for Store {
         Ok(out)
     }
 
+    fn code_index_dense_top_k(
+        &self,
+        scope: &str,
+        fingerprint: &str,
+        query: &[f32],
+        min_similarity: f64,
+        scan_limit: usize,
+        top_k: usize,
+    ) -> Result<Vec<(CodeChunk, f64)>> {
+        if top_k == 0 {
+            return Ok(Vec::new());
+        }
+        let index = self.index(scope)?;
+        let scan_cap = scan_limit.min(100_000);
+        let heap_cap = top_k.min(scan_cap).min(1024).saturating_add(1);
+        // Phase 1: stream only `(id, path, vector)` and retain the top-K
+        // winners in a bounded min-heap without loading chunk JSON bodies.
+        let mut heap: BinaryHeap<DenseCandidate> = BinaryHeap::with_capacity(heap_cap);
+        {
+            let mut stmt = index.prepare(
+                "SELECT c.id,c.path,v.vector FROM code_index_chunks c JOIN code_index_vectors v
+                 ON v.content_hash=c.content_hash WHERE c.scope=?1 AND v.fingerprint=?2
+                 ORDER BY c.path,c.id LIMIT ?3",
+            )?;
+            let mut rows = stmt.query(params![scope, fingerprint, scan_cap])?;
+            let mut vector_buf = Vec::new();
+            while let Some(row) = rows.next()? {
+                let bytes = row.get_ref(2)?.as_blob()?;
+                super::decode_vector_into(bytes, "Invalid stored code vector", &mut vector_buf)?;
+                let Ok(score) = vector_similarity(query, &vector_buf) else {
+                    continue;
+                };
+                if score < min_similarity {
+                    continue;
+                }
+                let candidate = DenseCandidate {
+                    score,
+                    path: row.get(1)?,
+                    id: row.get(0)?,
+                };
+                if heap.len() < top_k {
+                    heap.push(candidate);
+                } else if let Some(worst) = heap.peek()
+                    && candidate.cmp_better(worst) == Ordering::Greater
+                {
+                    heap.pop();
+                    heap.push(candidate);
+                }
+            }
+        }
+        if heap.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Phase 2: fetch full chunk bodies only for the surviving top-K ids.
+        let winners: HashMap<String, f64> = heap
+            .into_iter()
+            .map(|candidate| (candidate.id, candidate.score))
+            .collect();
+        let winner_ids: Vec<&str> = winners.keys().map(String::as_str).collect();
+        let mut out = Vec::with_capacity(winner_ids.len());
+        for chunk in winner_ids.chunks(SQLITE_IN_BATCH_SIZE) {
+            let placeholders = sql_placeholders(2, chunk.len());
+            let sql = format!(
+                "SELECT id, body FROM code_index_chunks WHERE scope=?1 AND id IN ({placeholders})"
+            );
+            let mut stmt = index.prepare(&sql)?;
+            let mut bind: Vec<&dyn ToSql> = Vec::with_capacity(chunk.len() + 1);
+            bind.push(&scope);
+            for id in chunk {
+                bind.push(id);
+            }
+            let mut rows = stmt.query(bind.as_slice())?;
+            while let Some(row) = rows.next()? {
+                let id: String = row.get(0)?;
+                let body = row.get_ref(1)?.as_str()?;
+                if let Some(&score) = winners.get(&id) {
+                    out.push((serde_json::from_str::<CodeChunk>(body)?, score));
+                }
+            }
+        }
+        out.sort_by(|left, right| {
+            right
+                .1
+                .total_cmp(&left.1)
+                .then_with(|| left.0.path.cmp(&right.0.path))
+                .then_with(|| left.0.start_line.cmp(&right.0.start_line))
+                .then_with(|| left.0.id.cmp(&right.0.id))
+        });
+        Ok(out)
+    }
+
     fn code_index_vector_coverage(&self, scope: &str, fingerprint: &str) -> Result<(usize, usize)> {
         Ok(self.index(scope)?.query_row(
             "SELECT COUNT(DISTINCT CASE WHEN v.content_hash IS NOT NULL THEN c.content_hash END),
@@ -783,37 +918,54 @@ impl CodeIndexRepository for Store {
             return Ok(Vec::new());
         }
         let limit = limit.clamp(1, 500);
-        let index = self.index(scope)?;
-        let mut statement = index.prepare(
-            "SELECT c.id,c.body,s.symbol,s.role FROM code_index_symbols s
-             JOIN code_index_chunks c ON c.scope=s.scope AND c.id=s.chunk_id
-             WHERE s.scope=?1 AND s.normalized=?2
-             ORDER BY s.role='declaration' DESC,s.path,c.id,s.role LIMIT ?3",
-        )?;
+        let mut unique_symbols: Vec<String> = Vec::with_capacity(symbols.len());
         let mut seen_symbols = HashSet::with_capacity(symbols.len());
-        let mut seen_hits = HashSet::new();
-        let mut chunks = Vec::with_capacity(limit.min(32));
         let mut normalized = String::new();
         for symbol in symbols {
             to_ascii_lowercase_into(symbol, &mut normalized);
-            if !seen_symbols.insert(normalized.clone()) {
-                continue;
+            if seen_symbols.insert(normalized.clone()) {
+                unique_symbols.push(normalized.clone());
             }
-            let mut rows = statement.query(params![scope, normalized.as_str(), limit])?;
-            while let Some(row) = rows.next()? {
-                let id: String = row.get(0)?;
-                let role: String = row.get(3)?;
-                if !seen_hits.insert((id, role.clone())) {
-                    continue;
-                }
-                let body = row.get_ref(1)?.as_str()?;
-                let symbol_name: String = row.get(2)?;
-                let chunk: CodeChunk = serde_json::from_str(body)?;
-                chunks.push((chunk, symbol_name, role));
-                if chunks.len() == limit {
-                    return Ok(chunks);
-                }
-            }
+        }
+        let placeholders = sql_placeholders(3, unique_symbols.len());
+        // The caller lists the most telling symbols first, so a common one
+        // later in the list never crowds them out of the limit.
+        let position = (0..unique_symbols.len())
+            .map(|at| format!("WHEN ?{} THEN {at}", at + 3))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let sql = format!(
+            "SELECT c.body, s.symbol, s.role FROM (
+                SELECT s.chunk_id, s.symbol, s.role, s.path,
+                       CASE s.normalized {position} END AS position,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY s.chunk_id, s.role
+                           ORDER BY CASE s.normalized {position} END, s.symbol
+                       ) AS rn
+                FROM code_index_symbols s
+                WHERE s.scope=?1 AND s.normalized IN ({placeholders})
+             ) s
+             JOIN code_index_chunks c ON c.scope=?1 AND c.id=s.chunk_id
+             WHERE s.rn=1
+             ORDER BY s.position, s.role='declaration' DESC, s.path, c.id, s.role
+             LIMIT ?2"
+        );
+        let index = self.index(scope)?;
+        let mut statement = index.prepare(&sql)?;
+        let mut bind: Vec<&dyn ToSql> = Vec::with_capacity(unique_symbols.len() + 2);
+        bind.push(&scope);
+        bind.push(&limit);
+        for symbol in &unique_symbols {
+            bind.push(symbol);
+        }
+        let mut chunks = Vec::with_capacity(limit.min(32));
+        let mut rows = statement.query(bind.as_slice())?;
+        while let Some(row) = rows.next()? {
+            let body = row.get_ref(0)?.as_str()?;
+            let symbol_name: String = row.get(1)?;
+            let role: String = row.get(2)?;
+            let chunk: CodeChunk = serde_json::from_str(body)?;
+            chunks.push((chunk, symbol_name, role));
         }
         Ok(chunks)
     }

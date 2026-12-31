@@ -4,6 +4,7 @@ use super::{
     McpTransportKind,
     tests::{ParsedHttpReq, read_http_request, write_http_response},
 };
+use crate::security::sandbox::SandboxPolicy;
 use builder_config::{Gated, Secret};
 use serde_json::{Value, json};
 use std::{
@@ -137,11 +138,23 @@ fn manager<const N: usize>(servers: [(&str, McpServerConfig); N]) -> McpManager 
         .into_iter()
         .map(|(name, config)| (name.to_owned(), config))
         .collect();
-    McpManager::new(std::env::temp_dir(), McpConfig { mcp_servers })
+    McpManager::new(
+        std::env::temp_dir(),
+        McpConfig {
+            mcp_servers,
+            ..Default::default()
+        },
+    )
 }
 
 async fn connect(config: &McpServerConfig) -> anyhow::Result<McpClient> {
-    McpClient::connect("docs", config, &std::env::temp_dir()).await
+    McpClient::connect(
+        "docs",
+        config,
+        &std::env::temp_dir(),
+        &SandboxPolicy::default(),
+    )
+    .await
 }
 
 async fn connect_error(config: &McpServerConfig) -> String {
@@ -392,6 +405,7 @@ async fn a_long_result_is_kept_in_the_workspace_and_a_failed_one_is_an_error() {
     let workspace = tempfile::tempdir().unwrap();
     let config = McpConfig {
         mcp_servers: BTreeMap::from([("docs".to_owned(), remote(&url))]),
+        ..Default::default()
     };
     let manager = McpManager::new(workspace.path().to_path_buf(), config);
     let output = manager.call_tool("docs", "dump", json!({})).await.unwrap();

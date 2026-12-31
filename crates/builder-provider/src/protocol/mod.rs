@@ -55,6 +55,9 @@ pub(crate) fn image_payload(
 /// Upper bound on one response, streamed or buffered.
 pub(crate) const RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
 
+/// Maximum tool calls accepted in a single assistant response across all protocols.
+pub(super) const MAX_TOOL_CALLS: usize = 128;
+
 /// Per-request choices made by the endpoint, independent of wire format.
 pub(crate) struct Options {
     pub max_output_tokens: usize,
@@ -165,7 +168,7 @@ impl Protocol {
         match self {
             Self::OpenAi => Api::OpenAi,
             Self::OpenAiResponses => Api::OpenAiResponses,
-            Self::Anthropic { .. } => Api::Anthropic,
+            Self::Anthropic => Api::Anthropic,
             Self::Gemini => Api::Gemini,
         }
     }
@@ -176,7 +179,7 @@ impl Protocol {
         Ok(match self {
             Self::OpenAi => "chat/completions".into(),
             Self::OpenAiResponses => "responses".into(),
-            Self::Anthropic { .. } => "messages".into(),
+            Self::Anthropic => "messages".into(),
             Self::Gemini => gemini::generate_path(&runtime.model, runtime.stream)?,
         })
     }
@@ -249,13 +252,13 @@ impl Protocol {
         match (self, stream) {
             (Self::OpenAi, true) => openai::stream(response, emit).await,
             (Self::OpenAiResponses, true) => openai_responses::stream(response, emit).await,
-            (Self::Anthropic { .. }, true) => anthropic::stream(response, emit).await,
+            (Self::Anthropic, true) => anthropic::stream(response, emit).await,
             (Self::Gemini, true) => gemini::stream(response, emit).await,
             (Self::OpenAi, false) => openai::parse(&read_json(response).await?, emit),
             (Self::OpenAiResponses, false) => {
                 openai_responses::parse(&read_json(response).await?, emit)
             }
-            (Self::Anthropic { .. }, false) => anthropic::parse(&read_json(response).await?, emit),
+            (Self::Anthropic, false) => anthropic::parse(&read_json(response).await?, emit),
             (Self::Gemini, false) => gemini::parse(&read_json(response).await?, emit),
         }
     }

@@ -40,6 +40,7 @@ type Emit<'a, 'b> = RefCell<&'a mut (dyn FnMut(AgentEvent) + 'b)>;
 
 /// What differs between the children `delegate` and `delegate_worktree` run.
 struct ChildSetup<'a> {
+    isolation: SubagentIsolation,
     title: String,
     system: std::borrow::Cow<'static, str>,
     /// What the parent's progress line calls the subagent.
@@ -127,6 +128,7 @@ impl<P: Provider> Agent<P> {
         emit: &Emit<'_, '_>,
     ) -> Result<ChildRun<S>> {
         let ChildSetup {
+            isolation,
             title,
             system,
             progress_label,
@@ -141,11 +143,6 @@ impl<P: Provider> Agent<P> {
             let mut child_store = store.reopen()?;
             let session =
                 child_store.create_subagent(&self.session, &call.id, &title, system.as_ref())?;
-            let isolation = if approval == ApprovalMode::Trust {
-                SubagentIsolation::Worktree
-            } else {
-                SubagentIsolation::ReadOnly
-            };
             let _ = child_store.record_subagent_start(
                 &session,
                 &SubagentStartMeta {
@@ -317,7 +314,8 @@ impl<P: Provider> Agent<P> {
             .as_ref()
             .and_then(|ext| ext.resolve_custom_agent(description, prompt));
         let effective_model = model.or_else(|| custom.and_then(|c| c.model.as_deref()));
-        let spec = isolation_spec_with_custom(SubagentIsolation::ReadOnly, description, custom);
+        let spec =
+            isolation_spec_with_custom(SubagentIsolation::ReadOnly, false, description, custom);
         let ChildRun {
             written,
             calls,
@@ -329,6 +327,7 @@ impl<P: Provider> Agent<P> {
                 call,
                 effective_model,
                 ChildSetup {
+                    isolation: spec.isolation,
                     title: spec.title,
                     system: spec.system,
                     progress_label: description.to_owned(),
@@ -396,8 +395,51 @@ impl<P: Provider> Agent<P> {
         let effective_model = req
             .model
             .or_else(|| custom.and_then(|c| c.model.as_deref()));
+        let spec = isolation_spec_with_custom(
+            SubagentIsolation::Worktree,
+            req.apply_patch,
+            req.description,
+            custom,
+        );
+        if spec.isolation == SubagentIsolation::ReadOnly {
+            let ChildRun {
+                written,
+                calls,
+                session,
+                store: child_store,
+            } = self
+                .run_child(
+                    store,
+                    call,
+                    effective_model,
+                    ChildSetup {
+                        isolation: spec.isolation,
+                        title: spec.title,
+                        system: spec.system,
+                        progress_label: req.description.trim().to_owned(),
+                        prompt: req.prompt,
+                        tools: spec.tools,
+                        workspace: self.workspace.child_at(self.workspace.root())?,
+                        approval: spec.approval_mode,
+                    },
+                    emit,
+                )
+                .await?;
+            let finalized = finalize_readonly_outcome(
+                FinalizePolicy::Strict,
+                req.description,
+                &session,
+                calls,
+                written,
+                || child_store.history_messages(&session),
+            )?;
+            return Ok(WorktreeSubagentResult {
+                report: finalized.report,
+                outcome: finalized.outcome,
+            });
+        }
+
         let mut worktree = IsolatedWorktree::create(self.workspace.root())?;
-        let spec = isolation_spec_with_custom(SubagentIsolation::Worktree, req.description, custom);
         let ChildRun {
             written,
             calls,
@@ -409,6 +451,7 @@ impl<P: Provider> Agent<P> {
                 call,
                 effective_model,
                 ChildSetup {
+                    isolation: spec.isolation,
                     title: spec.title,
                     system: spec.system,
                     progress_label: format!("{} [worktree]", req.description.trim()),
@@ -427,7 +470,7 @@ impl<P: Provider> Agent<P> {
                 session: &session,
                 parent_session: &self.session,
                 calls,
-                apply_patch: req.apply_patch,
+                apply_patch: spec.apply_patch,
                 parent_workspace: &self.workspace,
             },
             &mut child_store,

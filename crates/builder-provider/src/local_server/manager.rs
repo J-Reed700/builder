@@ -12,9 +12,8 @@ use super::state::{
 use anyhow::{Context, Result, bail, ensure};
 use builder_config::MAX_STARTUP_TIMEOUT_SECS;
 use rand::{Rng, RngCore};
-use serde_json::Value;
 use std::fmt;
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
@@ -188,7 +187,8 @@ impl Drop for SpawnGuard<'_> {
         if matches!(child.try_wait(), Ok(None)) {
             kill_now(self.pid);
             let _ = child.start_kill();
-            // Collected here, so the memory is free once the caller moves on.
+            // Collected here, so the port and the memory are free once the caller
+            // moves on, even when that is this process ending.
             let deadline = Instant::now() + Duration::from_secs(2);
             while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(20));
@@ -284,7 +284,7 @@ impl LocalServerManager {
         if let Some(port) = spec.port
             && load_state(&self.runtime_dir).is_none_or(|state| state.port != port)
         {
-            ensure_port_free(port)?;
+            ensure_port_free(port).await?;
         }
         let replaced = self.make_room(spec).await?;
         self.launch(spec, replaced).await
@@ -293,8 +293,10 @@ impl LocalServerManager {
     /// Wait for the recorded server when it matches `spec` and is still coming
     /// up. `None` when there is no such server, or it has stopped answering.
     async fn adopt(&self, spec: &LaunchSpec) -> Option<RunningServer> {
-        let state = load_state(&self.runtime_dir)
-            .filter(|state| state.spec_hash == spec.spec_hash && is_running_state(state))?;
+        let state = load_state(&self.runtime_dir)?;
+        if state.spec_hash != spec.spec_hash || !is_running_state(&state).await {
+            return None;
+        }
         let client = probe_client().ok()?;
         let deadline = Instant::now() + spec.startup_timeout;
         let mut answered = Instant::now();
@@ -317,7 +319,7 @@ impl LocalServerManager {
         let Some(state) = load_state(&self.runtime_dir) else {
             return Ok(None);
         };
-        if !is_running_state(&state) {
+        if !is_running_state(&state).await {
             remove_state(&self.runtime_dir, state.pid);
             return Ok(None);
         }
@@ -346,10 +348,10 @@ impl LocalServerManager {
     async fn launch(&self, spec: &LaunchSpec, replaced: Option<String>) -> Result<RunningServer> {
         let port = match spec.port {
             Some(fixed) => {
-                ensure_port_free(fixed)?;
+                ensure_port_free(fixed).await?;
                 fixed
             }
-            None => pick_port()?,
+            None => pick_port().await?,
         };
         let api_token = generate_api_token();
         let endpoint = format!("http://127.0.0.1:{port}/v1");
@@ -453,7 +455,7 @@ impl LocalServerManager {
             return Ok(DaemonStatus::Stopped);
         };
         let (pid, model_alias, model_path) = (state.pid, state.model_alias, state.model_path);
-        if !is_running(pid, state.port, &state.binary_path) {
+        if !is_running(pid, state.port, &state.binary_path).await {
             return Ok(DaemonStatus::Stale {
                 pid,
                 model_alias,
@@ -515,7 +517,7 @@ impl LocalServerManager {
             return lock.map(|_| StopOutcome::NotRunning);
         };
         let pid = state.pid;
-        if !is_running_state(&state) {
+        if !is_running_state(&state).await {
             remove_state(&self.runtime_dir, pid);
             return Ok(StopOutcome::CleanedStale { pid });
         }
@@ -526,15 +528,28 @@ impl LocalServerManager {
     }
 }
 
-fn is_running_state(state: &DaemonState) -> bool {
-    is_running(state.pid, state.port, &state.binary_path)
+async fn is_running_state(state: &DaemonState) -> bool {
+    is_running(state.pid, state.port, &state.binary_path).await
 }
 
 /// Whether `pid` is still the server Builder recorded. A pid that now belongs
 /// to another program is not, and is never signalled. Where the system cannot
 /// tell, whoever answers on the server's port does.
-fn is_running(pid: u32, port: u16, binary: &Path) -> bool {
-    process_alive(pid) && is_our_server(pid, port, binary).unwrap_or_else(|| port_answers(port))
+async fn is_running(pid: u32, port: u16, binary: &Path) -> bool {
+    let binary = binary.to_path_buf();
+    let probe = tokio::task::spawn_blocking(move || {
+        if !process_alive(pid) {
+            return Some(false);
+        }
+        is_our_server(pid, port, &binary)
+    })
+    .await
+    .ok()
+    .flatten();
+    match probe {
+        Some(matched) => matched,
+        None => port_answers(port).await,
+    }
 }
 
 async fn stop_server(state: &DaemonState) -> Result<()> {
@@ -562,14 +577,20 @@ fn loopback(port: u16) -> SocketAddr {
 /// Whether a program answers on `port`. Binding does not show it everywhere: a
 /// program listening on every address leaves the loopback address free to bind
 /// on macOS.
-fn port_answers(port: u16) -> bool {
-    TcpStream::connect_timeout(&loopback(port), Duration::from_millis(500)).is_ok()
+async fn port_answers(port: u16) -> bool {
+    tokio::time::timeout(
+        Duration::from_millis(500),
+        tokio::net::TcpStream::connect(loopback(port)),
+    )
+    .await
+    .is_ok_and(|res| res.is_ok())
 }
 
 /// Refuse a configured port that another program has.
-fn ensure_port_free(port: u16) -> Result<()> {
-    let taken = port_answers(port)
-        || TcpListener::bind(loopback(port))
+async fn ensure_port_free(port: u16) -> Result<()> {
+    let taken = port_answers(port).await
+        || tokio::net::TcpListener::bind(loopback(port))
+            .await
             .is_err_and(|error| error.kind() == std::io::ErrorKind::AddrInUse);
     ensure!(
         !taken,
@@ -578,19 +599,25 @@ fn ensure_port_free(port: u16) -> Result<()> {
     Ok(())
 }
 
-fn pick_port() -> Result<u16> {
-    let mut rng = rand::rng();
-    (0..100)
-        .map(|_| rng.random_range(PICKED_PORTS))
+async fn pick_port() -> Result<u16> {
+    let candidates: Vec<u16> = {
+        let mut rng = rand::rng();
+        (0..100).map(|_| rng.random_range(PICKED_PORTS)).collect()
+    };
+    for port in candidates {
         // Some systems keep blocks of ports back, which only binding shows.
-        .find(|&port| TcpListener::bind(loopback(port)).is_ok() && !port_answers(port))
-        .with_context(|| {
-            format!(
-                "Could not find a free port for the local llama-server between {} and {}. Set local_server.port to one that is free",
-                PICKED_PORTS.start,
-                PICKED_PORTS.end - 1
-            )
-        })
+        if let Ok(listener) = tokio::net::TcpListener::bind(loopback(port)).await {
+            drop(listener);
+            if !port_answers(port).await {
+                return Ok(port);
+            }
+        }
+    }
+    bail!(
+        "Could not find a free port for the local llama-server between {} and {}. Set local_server.port to one that is free",
+        PICKED_PORTS.start,
+        PICKED_PORTS.end - 1
+    )
 }
 
 fn generate_api_token() -> String {
@@ -672,20 +699,22 @@ async fn probe_props(
     if !response.status().is_success() {
         return (None, None);
     }
-    let Ok(value) = response.json::<Value>().await else {
+    let Ok(bytes) = crate::Endpoint::read_bounded_bytes(
+        response,
+        crate::endpoint::probes::PROBE_BODY_LIMIT,
+        "local server /props response",
+    )
+    .await
+    else {
         return (None, None);
     };
-    let context = value
-        .pointer("/default_generation_settings/n_ctx")
-        .and_then(Value::as_u64)
-        .and_then(|n| usize::try_from(n).ok())
-        .filter(|&n| n > 0);
-    let slots = value
-        .get("total_slots")
-        .and_then(Value::as_u64)
-        .and_then(|n| usize::try_from(n).ok())
-        .filter(|&n| n > 0);
-    (context, slots)
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return (None, None);
+    };
+    match crate::endpoint::probes::parse_props_json(&value) {
+        Some(props) => (props.context, props.slots),
+        None => (None, None),
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -1010,7 +1039,7 @@ server.serve_forever()
         let dir = tempfile::tempdir().unwrap();
         let manager = LocalServerManager::new(dir.path().join("runtime"));
         for address in ["127.0.0.1:0", "0.0.0.0:0"] {
-            let taken = TcpListener::bind(address).unwrap();
+            let taken = std::net::TcpListener::bind(address).unwrap();
             let port = taken.local_addr().unwrap().port();
             let mut profile = mock_profile(dir.path(), "fixed", 32_768);
             profile.local_server.as_mut().unwrap().port = Some(port);

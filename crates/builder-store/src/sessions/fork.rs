@@ -162,19 +162,61 @@ impl Store {
             }
         }
 
-        // Copy the file checkpoints of every copied turn: the fork works in the
-        // same files, so its `/undo` puts them back as the parent's would.
+        // Copy the file checkpoints of every copied turn in a single scan:
+        // the fork works in the same files, so its `/undo` puts them back as
+        // the parent's would.
+        struct CheckpointRow {
+            new_turn_id: i64,
+            path: String,
+            existed: bool,
+            backup_path: Option<String>,
+            before_sha256: Option<String>,
+            after_sha256: Option<String>,
+            created_at: String,
+        }
+        let mut checkpoints: Vec<CheckpointRow> = Vec::new();
         {
+            let mut stmt = tx.prepare(
+                "SELECT turn_id, path, existed, backup_path,
+                        before_sha256, after_sha256, created_at
+                 FROM turn_file_checkpoints
+                 WHERE session_id=?1
+                 ORDER BY turn_id ASC, path ASC",
+            )?;
+            let mut rows = stmt.query([id])?;
+            while let Some(row) = rows.next()? {
+                let old_turn_id: i64 = row.get(0)?;
+                if let Some(&new_turn_id) = seq_map.get(&old_turn_id) {
+                    checkpoints.push(CheckpointRow {
+                        new_turn_id,
+                        path: row.get(1)?,
+                        existed: row.get(2)?,
+                        backup_path: row.get(3)?,
+                        before_sha256: row.get(4)?,
+                        after_sha256: row.get(5)?,
+                        created_at: row.get(6)?,
+                    });
+                }
+            }
+        }
+        if !checkpoints.is_empty() {
             let mut copy = tx.prepare(
                 "INSERT INTO turn_file_checkpoints(
                      session_id, turn_id, path, existed, backup_path,
                      before_sha256, after_sha256, created_at)
-                 SELECT ?1, ?2, path, existed, backup_path,
-                        before_sha256, after_sha256, created_at
-                 FROM turn_file_checkpoints WHERE session_id=?3 AND turn_id=?4",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )?;
-            for (old_seq, new_seq) in &seq_map {
-                copy.execute(params![child_id, new_seq, id, old_seq])?;
+            for row in checkpoints {
+                copy.execute(params![
+                    child_id,
+                    row.new_turn_id,
+                    row.path,
+                    row.existed,
+                    row.backup_path,
+                    row.before_sha256,
+                    row.after_sha256,
+                    row.created_at
+                ])?;
             }
         }
 
@@ -329,6 +371,7 @@ mod tests {
                     escalated: false,
                     reviewing: false,
                     review_profile: None,
+                    role_pending: false,
                     stall_handoff: 0,
                     workflow: None,
                 },

@@ -275,5 +275,42 @@ async fn a_missing_model_file_is_reported_through_the_port_and_nothing_is_loaded
         );
     }
     // A failed load leaves no model behind, so the next call tries again.
-    assert!(local.model.lock().await.is_none());
+    assert!(local.model.get().is_none());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlinked_assets_are_refused_until_setup_replaces_them() {
+    use std::os::unix::fs::symlink;
+
+    let server = Server::start(&[("a.json", A), ("b.onnx", B)]);
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("real.json");
+    std::fs::write(&target, A).unwrap();
+    symlink(&target, dir.path().join("a.json")).unwrap();
+
+    let err = checked_asset(&assets(), dir.path(), "a.json").unwrap_err();
+    assert!(
+        err.to_string().contains("cannot be a symlink"),
+        "unexpected error: {err:#}"
+    );
+    install_from(dir.path(), &server.base, &assets())
+        .await
+        .unwrap();
+    assert_eq!(checked_asset(&assets(), dir.path(), "a.json").unwrap(), A);
+    assert!(!dir.path().join("a.json").is_symlink());
+    // The link was replaced, not written through.
+    assert_eq!(std::fs::read(&target).unwrap(), A);
+
+    // A directory at the asset path is also rejected rather than silently overwritten.
+    let dir2 = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir2.path().join("a.json")).unwrap();
+    let dir_err = install_from(dir2.path(), &server.base, &assets())
+        .await
+        .unwrap_err();
+    assert!(
+        dir_err.to_string().contains("must be a regular file"),
+        "unexpected dir error: {dir_err:#}"
+    );
 }

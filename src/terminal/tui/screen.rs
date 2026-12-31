@@ -116,17 +116,40 @@ impl TuiScreen {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_suspended(&self) -> bool {
+        self.suspended
+    }
+
+    #[cfg(test)]
+    pub(crate) fn synthetic_for_test(outer: menu::Screen) -> Self {
+        Self {
+            outer: Some(outer),
+            kitty_keyboard: false,
+            mouse_enabled: false,
+            suspended: false,
+            prev_rows: Vec::new(),
+            prev_area: Rect::default(),
+        }
+    }
+
     /// Fully leave the alternate screen and raw mode so an external process
     /// such as `$EDITOR` (`Ctrl+G`) can own the terminal cleanly.
-    pub fn suspend_for_external(&mut self) {
+    ///
+    /// Returns the detached [`menu::Screen`] guard so callers holding
+    /// `ACTIVE`'s lock can drop it *after* releasing the mutex (preventing a
+    /// re-entrant deadlock with [`menu::Screen::drop`]).
+    #[must_use]
+    pub fn suspend_for_external(&mut self) -> Option<menu::Screen> {
         if self.suspended {
-            return;
+            return None;
         }
         self.disable_modes();
-        // Dropping `outer` brings `menu::Screen` depth to 0 -> LeaveAlternateScreen + disable_raw_mode.
-        self.outer = None;
+        // Taking `outer` lets the caller drop it outside `ACTIVE.lock()`.
+        let detached = self.outer.take();
         self.suspended = true;
         self.invalidate();
+        detached
     }
 
     /// Re-enter the alternate screen and raw mode after an external process finishes.

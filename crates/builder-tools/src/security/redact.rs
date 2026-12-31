@@ -4,7 +4,7 @@
 //! feedback, or spilled tool artifacts to the model so credentials never leave
 //! the local trust boundary unredacted.
 
-use regex::{Captures, Regex};
+use regex::{Captures, Regex, RegexSet};
 use std::{borrow::Cow, sync::OnceLock};
 
 /// Credential formats with a fixed shape, replaced wholesale by a label.
@@ -46,6 +46,10 @@ const TOKEN_RULES: &[(&str, &str)] = &[
 const SECRET_KEY_NAME: &str = r"(?:[A-Z0-9_][A-Z0-9_-]*)?(?:API[_-]KEY|ACCESS[_-]KEY|SECRET[_-]KEY|PRIVATE[_-]KEY|BASIC[_-]AUTH|AUTH[_-]TOKEN|SECRET|TOKEN|PASSWORD|PASSWD|KEY)";
 
 struct SecretPatterns {
+    /// Single-pass quick-reject prefilter across all secret patterns:
+    /// index `0` = PEM private key, `1..=TOKEN_RULES.len()` = token rules,
+    /// `TOKEN_RULES.len() + 1` = URL userinfo, `TOKEN_RULES.len() + 2` = env/key assignment.
+    quick_set: RegexSet,
     pem_private_key: Regex,
     pem_begin: Regex,
     pem_end: Regex,
@@ -60,39 +64,42 @@ struct SecretPatterns {
 
 fn patterns() -> &'static SecretPatterns {
     static PATTERNS: OnceLock<SecretPatterns> = OnceLock::new();
-    PATTERNS.get_or_init(|| SecretPatterns {
-        pem_private_key: Regex::new(
-            // PEM and PGP private blocks. A block with no END line (a read
-            // window that stops partway, a truncated paste) runs to the end of
-            // the text: leaking its body is worse than hiding what follows.
-            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|[\s\S]*)",
-        )
-        .expect("valid private key block regex"),
-        pem_begin: Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
-            .expect("valid private key begin regex"),
-        pem_end: Regex::new(r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
-            .expect("valid private key end regex"),
-        tokens: TOKEN_RULES
-            .iter()
-            .map(|(pattern, label)| (Regex::new(pattern).expect("valid token regex"), *label))
-            .collect(),
-        // `scheme://user:password@host`: only the password is secret. The user
-        // may be empty (`redis://:password@host`), and the password may itself
-        // hold `@`, so it runs to the last `@` before the path.
-        url_userinfo: Regex::new(r"(\b[A-Za-z][A-Za-z0-9+.-]*://[^\s/:@]*:)([^\s/]+)(@)")
-            .expect("valid URL userinfo regex"),
-        // Matches KEY=value, key: value, X-API-Key: value and JSON-style
-        // "password": "value" assignments (an optional closing quote sits
-        // between key and separator) for secret-bearing identifier names.
-        // Value filtering further rejects placeholders and source expressions.
-        env_assignment: Regex::new(&format!(
+    PATTERNS.get_or_init(|| {
+        let pem_pattern = r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|[\s\S]*)";
+        let url_pattern = r"(\b[A-Za-z][A-Za-z0-9+.-]*://[^\s/:@]*:)([^\s/]+)(@)";
+        let env_pattern = format!(
             r#"(?i)\b({SECRET_KEY_NAME})(["']?\s*[:=]\s*)(?:"([^"\r\n]{{8,}})"|'([^'\r\n]{{8,}})'|([^\s"'`,;)}}\]]{{8,}}))"#
-        ))
-        .expect("valid secret assignment regex"),
-        dangling_assignment: Regex::new(&format!(r#"(?i)\b{SECRET_KEY_NAME}["']?\s*[:=]\s*$"#))
+        );
+        let mut set_patterns: Vec<&str> = Vec::with_capacity(TOKEN_RULES.len() + 3);
+        set_patterns.push(pem_pattern);
+        set_patterns.extend(TOKEN_RULES.iter().map(|(pattern, _)| *pattern));
+        set_patterns.push(url_pattern);
+        set_patterns.push(&env_pattern);
+        // Without the word boundaries, which only ever makes the set match
+        // more: a Unicode `\b` moves the whole set to the slowest regex engine
+        // as soon as the text holds one character outside ASCII.
+        let quick_set = RegexSet::new(set_patterns.iter().map(|p| p.replace(r"\b", ""))).expect("valid secret quick-reject RegexSet");
+
+        SecretPatterns {
+            quick_set,
+            pem_private_key: Regex::new(pem_pattern).expect("valid private key block regex"),
+            pem_begin: Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
+                .expect("valid private key begin regex"),
+            pem_end: Regex::new(r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
+                .expect("valid private key end regex"),
+            tokens: TOKEN_RULES
+                .iter()
+                .map(|(pattern, label)| (Regex::new(pattern).expect("valid token regex"), *label))
+                .collect(),
+            url_userinfo: Regex::new(url_pattern).expect("valid URL userinfo regex"),
+            env_assignment: Regex::new(&env_pattern).expect("valid secret assignment regex"),
+            dangling_assignment: Regex::new(&format!(
+                r#"(?i)\b{SECRET_KEY_NAME}["']?\s*[:=]\s*$"#
+            ))
             .expect("valid dangling assignment regex"),
-        secret_key_exact: Regex::new(&format!(r"^(?i){SECRET_KEY_NAME}$"))
-            .expect("valid secret key regex"),
+            secret_key_exact: Regex::new(&format!(r"^(?i){SECRET_KEY_NAME}$"))
+                .expect("valid secret key regex"),
+        }
     })
 }
 
@@ -109,6 +116,10 @@ pub fn redact_secrets(input: &str) -> Cow<'_, str> {
         return Cow::Borrowed(input);
     }
     let p = patterns();
+    let matched = p.quick_set.matches(input);
+    if !matched.matched_any() {
+        return Cow::Borrowed(input);
+    }
     let mut current: Cow<'_, str> = Cow::Borrowed(input);
 
     macro_rules! apply {
@@ -123,44 +134,55 @@ pub fn redact_secrets(input: &str) -> Cow<'_, str> {
         };
     }
 
-    apply!(p.pem_private_key, |caps: &Captures<'_>| {
-        let lines_spanned = caps[0].matches('\n').count();
-        format!("[REDACTED:PEM_PRIVATE_KEY]{}", "\n".repeat(lines_spanned))
-    });
-    for (re, replacement) in &p.tokens {
-        apply!(re, *replacement);
-    }
-    apply!(p.url_userinfo, |caps: &Captures<'_>| {
-        if is_reference(&caps[2], "password") {
-            caps[0].to_owned()
-        } else {
-            format!("{}[REDACTED:URL_PASSWORD]{}", &caps[1], &caps[3])
-        }
-    });
-    apply!(p.env_assignment, |caps: &Captures<'_>| {
-        let key = caps.get(1).map_or("", |m| m.as_str());
-        let sep = caps.get(2).map_or("=", |m| m.as_str());
-        let (quote, val) = if let Some(m) = caps.get(3) {
-            ("\"", m.as_str())
-        } else if let Some(m) = caps.get(4) {
-            ("'", m.as_str())
-        } else if let Some(m) = caps.get(5) {
-            // `password: Option<String>,` declares a type; it holds no secret.
-            // Only a `:` annotates a type; after `=` a CamelCase word is a value.
-            if sep.contains(':') && starts_with_type_expression(&current[m.start()..]) {
-                return caps[0].to_owned();
-            }
-            ("", m.as_str())
-        } else {
-            return caps[0].to_owned();
-        };
+    let url_idx = TOKEN_RULES.len() + 1;
+    let env_idx = TOKEN_RULES.len() + 2;
 
-        if should_redact_assignment(key, val, quote.is_empty()) {
-            format!("{key}{sep}{quote}[REDACTED:SECRET]{quote}")
-        } else {
-            caps[0].to_owned()
+    if matched.matched(0) {
+        apply!(p.pem_private_key, |caps: &Captures<'_>| {
+            let lines_spanned = caps[0].matches('\n').count();
+            format!("[REDACTED:PEM_PRIVATE_KEY]{}", "\n".repeat(lines_spanned))
+        });
+    }
+    for (idx, (re, replacement)) in p.tokens.iter().enumerate() {
+        if matched.matched(idx + 1) {
+            apply!(re, *replacement);
         }
-    });
+    }
+    if matched.matched(url_idx) {
+        apply!(p.url_userinfo, |caps: &Captures<'_>| {
+            if is_reference(&caps[2], "password") {
+                caps[0].to_owned()
+            } else {
+                format!("{}[REDACTED:URL_PASSWORD]{}", &caps[1], &caps[3])
+            }
+        });
+    }
+    if matched.matched(env_idx) {
+        apply!(p.env_assignment, |caps: &Captures<'_>| {
+            let key = caps.get(1).map_or("", |m| m.as_str());
+            let sep = caps.get(2).map_or("=", |m| m.as_str());
+            let (quote, val) = if let Some(m) = caps.get(3) {
+                ("\"", m.as_str())
+            } else if let Some(m) = caps.get(4) {
+                ("'", m.as_str())
+            } else if let Some(m) = caps.get(5) {
+                // `password: Option<String>,` declares a type; it holds no secret.
+                // Only a `:` annotates a type; after `=` a CamelCase word is a value.
+                if sep.contains(':') && starts_with_type_expression(&current[m.start()..]) {
+                    return caps[0].to_owned();
+                }
+                ("", m.as_str())
+            } else {
+                return caps[0].to_owned();
+            };
+
+            if should_redact_assignment(key, val, quote.is_empty()) {
+                format!("{key}{sep}{quote}[REDACTED:SECRET]{quote}")
+            } else {
+                caps[0].to_owned()
+            }
+        });
+    }
 
     current
 }
@@ -226,9 +248,52 @@ impl LineRedactor {
     }
 }
 
-/// Returns true if `redact_secrets(input)` modifies `input`.
+/// Returns true if `redact_secrets(input)` would modify `input`, without
+/// allocating a redacted copy.
 pub fn contains_secret(input: &str) -> bool {
-    matches!(redact_secrets(input), Cow::Owned(_))
+    if input.is_empty() {
+        return false;
+    }
+    let p = patterns();
+    let matched = p.quick_set.matches(input);
+    if !matched.matched_any() {
+        return false;
+    }
+    let url_idx = TOKEN_RULES.len() + 1;
+    let env_idx = TOKEN_RULES.len() + 2;
+    // PEM blocks and fixed-shape token rules always redact unconditionally.
+    if matched.iter().any(|idx| idx < url_idx) {
+        return true;
+    }
+    if matched.matched(url_idx)
+        && p.url_userinfo
+            .captures_iter(input)
+            .any(|caps| !is_reference(&caps[2], "password"))
+    {
+        return true;
+    }
+    if matched.matched(env_idx) {
+        for caps in p.env_assignment.captures_iter(input) {
+            let key = caps.get(1).map_or("", |m| m.as_str());
+            let sep = caps.get(2).map_or("=", |m| m.as_str());
+            let (unquoted, val) = if let Some(m) = caps.get(3) {
+                (false, m.as_str())
+            } else if let Some(m) = caps.get(4) {
+                (false, m.as_str())
+            } else if let Some(m) = caps.get(5) {
+                if sep.contains(':') && starts_with_type_expression(&input[m.start()..]) {
+                    continue;
+                }
+                (true, m.as_str())
+            } else {
+                continue;
+            };
+            if should_redact_assignment(key, val, unquoted) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Recursively redact secrets in every string leaf of a JSON value in-place,

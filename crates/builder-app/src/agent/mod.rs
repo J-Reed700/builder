@@ -866,6 +866,7 @@ impl Agent<Endpoint> {
                 agent.workspace.root(),
                 agent.workspace.honored_mcp(),
                 workspace_trusted,
+                agent.workspace.sandbox().clone(),
             ) {
                 Ok(extensions) => (agent.with_extensions(extensions), None),
                 Err(error) => (agent, Some(error)),

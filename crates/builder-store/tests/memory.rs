@@ -1,4 +1,4 @@
-use builder_core::domain::memory::MemoryRepository;
+use builder_core::domain::memory::{MemoryReader, MemoryWriter};
 use builder_core::domain::{
     execution::ExecutionRepository,
     memory::{Memory, MemoryKind, TaskState, vector_similarity},

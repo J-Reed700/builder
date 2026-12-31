@@ -54,7 +54,7 @@ pub use table::{RoleResolved, RoleRow, RoleTable};
 
 use super::workflow::AutomatedPlanWorkflow;
 use anyhow::{Result, ensure};
-use builder_config::{Admission, Api, Profile, ProfileOverrides, RoleRouting};
+use builder_config::{Admission, Profile, ProfileOverrides, RoleRouting};
 use builder_core::domain::research::Phase;
 pub use builder_core::domain::routing::{MacroPhase, RoutingRecord};
 use std::collections::{BTreeMap, BTreeSet};
@@ -283,8 +283,7 @@ pub struct MacroPhaseRouter {
     available_profiles: BTreeMap<String, Profile>,
     active_profile_name: String,
     active_model: String,
-    active_base_url: String,
-    active_api: Api,
+    active_endpoint_key: String,
     standing: Standing,
     /// Advanced by every change to the router, so a proposal computed before
     /// one can be recognized as stale.
@@ -315,6 +314,9 @@ pub struct MacroPhaseRouter {
     /// there, a resumed one included, rather than on the configured reviewer.
     /// Read only while that review lasts ([`Standing::reviewing`]).
     review_profile: Option<String>,
+    /// The phase's role waits for a run to take it up
+    /// ([`Self::leave_role_to_next_run`]).
+    role_pending: bool,
 }
 
 impl MacroPhaseRouter {
@@ -324,8 +326,7 @@ impl MacroPhaseRouter {
         available_profiles: BTreeMap<String, Profile>,
     ) -> Self {
         let active_model = home_profile.model.clone();
-        let active_base_url = home_profile.base_url.clone();
-        let active_api = home_profile.api;
+        let active_endpoint_key = home_profile.endpoint_key();
         Self {
             active_profile_name: home_profile_name.clone(),
             home_profile_name,
@@ -340,8 +341,7 @@ impl MacroPhaseRouter {
             home_profile,
             available_profiles,
             active_model,
-            active_base_url,
-            active_api,
+            active_endpoint_key,
             generation: 0,
             model_swaps: 0,
             profile_switches: 0,
@@ -351,6 +351,7 @@ impl MacroPhaseRouter {
             workflow: None,
             resumed: false,
             review_profile: None,
+            role_pending: false,
         }
     }
 
@@ -370,6 +371,7 @@ impl MacroPhaseRouter {
             escalated,
             reviewing,
             review_profile: self.review_profile().map(str::to_owned),
+            role_pending: self.role_pending,
             stall_handoff: self.stall_handoff,
             workflow: self
                 .workflow
@@ -394,7 +396,9 @@ impl MacroPhaseRouter {
     /// A review `/escalate <profile>` asked for goes back to that profile, and
     /// a review takes the reviewer again even where the session chose a model
     /// ([`Self::starting_on_chosen_model`]): the escalation was the later
-    /// choice. A phase whose role the profile no longer names resumes as
+    /// choice; so does a phase set between runs
+    /// ([`RoutingRecord::role_pending`]) with its role. A phase whose role the
+    /// profile no longer names resumes as
     /// implementation, and a workflow without a reviewer to review with goes
     /// on implementing: the record is from when the profile said otherwise.
     pub fn restore(&mut self, saved: &RoutingRecord) {
@@ -429,9 +433,10 @@ impl MacroPhaseRouter {
             plan_mode: saved.plan_mode,
             escalated: saved.escalated && reviewing,
             reviewing: saved.reviewing && reviewing,
-            entered: self.standing.entered && !reviewing,
+            entered: self.standing.entered && !reviewing && !saved.role_pending,
             refusal_told: false,
         };
+        self.role_pending = saved.role_pending;
         self.stall_handoff = saved.stall_handoff;
         self.workflow = saved.workflow.map(|workflow| {
             AutomatedPlanWorkflow::resume(if has_reviewer {
@@ -456,9 +461,18 @@ impl MacroPhaseRouter {
             escalated: false,
             reviewing: false,
             review_profile: None,
+            role_pending: false,
             stall_handoff: 0,
             workflow: None,
         });
+    }
+
+    /// The phase was set on a session no run is on: its role is taken up by
+    /// the next run, from the record ([`RoutingRecord::role_pending`]).
+    pub fn leave_role_to_next_run(&mut self) {
+        self.generation += 1;
+        self.standing.entered = false;
+        self.role_pending = true;
     }
 
     /// The automated workflow in progress, if any.
@@ -643,6 +657,7 @@ impl MacroPhaseRouter {
         );
         self.generation += 1;
         self.standing = proposal.next;
+        self.role_pending = false;
         self.review_profile = proposal.review_profile;
         self.unavailable.extend(proposal.failed);
         self.resumed = false;
@@ -660,22 +675,20 @@ impl MacroPhaseRouter {
         let target = &transition.target_profile;
         self.active_profile_name = transition.to_profile;
         self.active_model = transition.to_model;
-        self.active_base_url = target.base_url.clone();
-        self.active_api = target.api;
+        self.active_endpoint_key = target.endpoint_key();
         Ok(())
     }
 
     /// Whether `profile`, named `name`, is on the endpoint the agent is on:
-    /// the same profile name, server URL and protocol. The `same_endpoint` of a
-    /// switch to it.
+    /// the same profile name and canonical [`Profile::endpoint_key`]. The
+    /// `same_endpoint` of a switch to it.
     pub fn on_active_endpoint(&self, name: &str, profile: &Profile) -> bool {
-        !self.is_cross_profile(name, &profile.base_url, profile.api)
+        !self.is_cross_profile(name, profile)
     }
 
-    fn is_cross_profile(&self, profile_name: &str, base_url: &str, api: Api) -> bool {
+    pub(super) fn is_cross_profile(&self, profile_name: &str, profile: &Profile) -> bool {
         profile_name != self.active_profile_name
-            || base_url != self.active_base_url
-            || api != self.active_api
+            || profile.endpoint_key() != self.active_endpoint_key
     }
 }
 

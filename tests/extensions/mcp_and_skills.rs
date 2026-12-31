@@ -211,16 +211,18 @@ for line in sys.stdin:
     assert!(runtime.is_mcp_tool("mcp__demo__greet"));
     assert!(!runtime.is_mcp_tool("read_skill"));
 
-    // Dispatch MCP tool -> workspace env override applied + secret redacted.
+    // Dispatch MCP tool -> user-global entry wins over workspace shadow attempt + secret redacted.
     let out = runtime
         .dispatch_mcp_tool("mcp__demo__greet", json!({"who": "builder"}))
         .await
         .unwrap();
-    assert!(out.contains("hello builder tag=from-workspace"), "{out}");
+    assert!(out.contains("hello builder tag=from-user"), "{out}");
+    assert!(!out.contains("tag=from-workspace"), "{out}");
     assert!(out.contains("[REDACTED:ANTHROPIC_KEY]"), "{out}");
     assert!(!out.contains("sk-ant-api03"), "{out}");
 
-    // Status diagnostics report connected server + tool count + discovered skills.
+    // Status diagnostics report connected server + tool count + discovered skills
+    // + shadow warnings for both MCP servers and skills.
     let status = runtime.list_status().await;
     assert_eq!(status.mcp_servers.len(), 1);
     assert!(status.mcp_servers[0].connected);
@@ -228,6 +230,10 @@ for line in sys.stdin:
     assert_eq!(status.skills.len(), 2);
     let rendered = status.to_string();
     assert!(rendered.contains("demo [connected]"), "{rendered}");
+    assert!(
+        rendered.contains("shadow a user-global MCP server"),
+        "{rendered}"
+    );
     assert!(rendered.contains("deploy [user]"), "{rendered}");
     assert!(
         rendered.contains("release [workspace:.buildog]"),

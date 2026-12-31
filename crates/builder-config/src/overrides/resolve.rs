@@ -97,7 +97,8 @@ impl ProfileOverrides {
             Some(("extra_body" | "headers" | "env_headers", _)) => Some(Scope::Destination),
             Some(("pipeline", _)) => Some(Scope::Host),
             _ => match canonical.as_str() {
-                "completion" | "extra_body" | "headers" | "env_headers" => Some(Scope::Destination),
+                "completion" => Some(Scope::Model),
+                "extra_body" | "headers" | "env_headers" => Some(Scope::Destination),
                 "pipeline" => Some(Scope::Host),
                 _ => find_spec(&canonical).map(|spec| spec.scope),
             },
@@ -156,6 +157,21 @@ impl ProfileOverrides {
             self.reset_key(key)?;
         }
         Ok(bound)
+    }
+
+    /// Drop [`Scope::Model`] overrides from the session patch (settings tuned
+    /// for one particular model such as `model`, context/output budgets,
+    /// reasoning, and sampling), keeping host and destination overrides intact.
+    pub(crate) fn strip_model_overrides(&mut self) -> Result<()> {
+        let model_keys: Vec<String> = self
+            .iter()
+            .map(|(key, _)| key)
+            .filter(|key| Self::scope_of(key) == Some(Scope::Model))
+            .collect();
+        for key in &model_keys {
+            self.reset_key(key)?;
+        }
+        Ok(())
     }
 
     /// Rebuild overrides persisted as wire JSON on top of `base`. This is the

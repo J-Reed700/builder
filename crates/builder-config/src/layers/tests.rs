@@ -1012,6 +1012,7 @@ fn utility_target_on_same_profile_preserves_layer_precedence_and_checks_stack_co
 
     let mut session = ProfileOverrides::default();
     session.parse_and_apply("temperature=0.8").unwrap();
+    session.parse_and_apply("stream=false").unwrap();
     let mut cli = ProfileOverrides::default();
     cli.set_model("cli-model").unwrap();
     let inputs = SessionInputs {
@@ -1025,14 +1026,77 @@ fn utility_target_on_same_profile_preserves_layer_precedence_and_checks_stack_co
         .unwrap()
         .expect("utility target");
     assert_eq!(small.model, "tiny");
-    // Session override (0.8) must beat the per-model preset (0.1), and project
-    // pipeline settings must still apply.
-    assert_eq!(small.completion.temperature, Some(0.8));
+    // Model-scoped session override (temperature=0.8) was tuned for the active
+    // model and must not leak onto `tiny` (whose preset sets 0.1), while
+    // host-scoped session overrides (`stream=false`) and project pipeline
+    // settings still apply.
+    assert_eq!(small.completion.temperature, Some(0.1));
+    assert!(!small.stream);
     assert!(!small.pipeline.subagents);
 }
 
+#[test]
+fn utility_target_cli_flags_win_over_small_model_preset() {
+    let mut config = user();
+    let local = config.profiles.get_mut("local").unwrap();
+    local.context_tokens = Some(131_072);
+    local.max_output_tokens = 4096;
+    local.models.insert(
+        "tiny".into(),
+        ModelSettings {
+            context_tokens: Some(16_384),
+            max_output_tokens: Some(2_048),
+            reasoning_effort: Some(crate::ReasoningEffort::Low),
+            completion: crate::CompletionOptions {
+                temperature: Some(0.2),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    local.routing.small = Some(RoleTarget {
+        profile: None,
+        model: Some("tiny".into()),
+    });
+    let stack = Stack::open(&config, &[], Some("local")).unwrap();
+
+    let mut session = ProfileOverrides::default();
+    session
+        .apply_assignments(&[
+            "max_output_tokens=8192".into(),
+            "temperature=0.9".into(),
+            "reasoning_effort=high".into(),
+        ])
+        .unwrap();
+    let mut cli = ProfileOverrides::default();
+    cli.apply_assignments(&[
+        "max_output_tokens=3072".into(),
+        "reasoning_effort=none".into(),
+    ])
+    .unwrap();
+    let inputs = SessionInputs {
+        overrides: session.clone(),
+        flags: TypedFlags::for_stack(cli.clone(), &stack),
+    };
+    let running = stack.resolve(session, &cli).unwrap().profile;
+
+    let small = stack
+        .utility_target(&config, &running, &inputs)
+        .unwrap()
+        .expect("utility target");
+    assert_eq!(small.model, "tiny");
+    // Explicit CLI flags win over models."tiny" preset values.
+    assert_eq!(small.max_output_tokens, 3_072);
+    assert_eq!(small.reasoning_effort, Some(crate::ReasoningEffort::None));
+    // Preset values not overridden by CLI flags still apply (session model
+    // overrides for the active model do not leak onto `tiny`).
+    assert_eq!(small.context_tokens, Some(16_384));
+    assert_eq!(small.completion.temperature, Some(0.2));
+}
+
 /// `/set max_output_tokens` and `/effort` are chosen for the model the session
-/// runs. A small model with limits of its own keeps them, or it could not start.
+/// runs. A small model with limits of its own keeps them, and session model
+/// overrides tuned for the foreground model do not leak onto it.
 #[test]
 fn a_utility_target_keeps_the_limits_of_its_own_entry() {
     let mut config = user();
@@ -1071,16 +1135,13 @@ fn a_utility_target_keeps_the_limits_of_its_own_entry() {
             small.reasoning_effort,
         )
     };
-    use crate::ReasoningEffort::{High, None as Off};
+    use crate::ReasoningEffort::None as Off;
     assert_eq!(
         small("context_tokens = 8192\nmax_output_tokens = 2048\nreasoning_effort = \"none\""),
         (Some(8192), 2048, Some(Off))
     );
-    // What the entry leaves out is the session's.
-    assert_eq!(
-        small("context_tokens = 32768"),
-        (Some(32_768), 16_384, Some(High))
-    );
-    // Without limits of its own it runs with the session's.
-    assert_eq!(small(""), (Some(131_072), 16_384, Some(High)));
+    // What the entry leaves out falls back to the profile base, not the
+    // foreground model's session overrides.
+    assert_eq!(small("context_tokens = 32768"), (Some(32_768), 4096, None));
+    assert_eq!(small(""), (Some(131_072), 4096, None));
 }

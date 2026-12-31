@@ -118,6 +118,8 @@ import {
   subscribeDesktopEvents,
   updateInstall,
 } from '../lib/desktop';
+import { approvalResult } from '../lib/mcpApps';
+import { PlanModeSaver } from '../lib/planMode';
 import {
   MarkdownProse,
   UnifiedDiffView,
@@ -143,6 +145,7 @@ import type {
   InlineImageDraft,
   LauncherProject,
   McpAppApprovalView,
+  McpAppCallResponse,
   McpAppDescriptor,
   ModelCatalogEntry,
   ModelSource,
@@ -404,6 +407,34 @@ export function MissionControlApp() {
 
   const selectedSessionRef = useRef<string | null>(null);
   selectedSessionRef.current = selectedSessionId;
+  /** The app that waits for each approval. */
+  const mcpApprovalFramesRef = useRef<Map<string, HTMLIFrameElement>>(
+    new Map(),
+  );
+  const runStatesRef = useRef<RunSnapshot[]>([]);
+  const [planSaver] = useState(
+    () =>
+      new PlanModeSaver({
+        save: (id, on) => manageSession(id, { action: 'plan_mode', on }),
+        working: (id) => {
+          const run = runStatesRef.current.find((s) => s.session === id);
+          return isRunActive(run) || run?.phase === 'maintaining';
+        },
+        saved: (id, info) => {
+          if (selectedSessionRef.current === id) {
+            setSessionInfo(info as SessionInfoResponse);
+          }
+        },
+        failed: setBannerError,
+        isBusy: (err) => err instanceof ApiError && err.status === 409,
+        epoch: getConnectionEpoch,
+      }),
+  );
+  /** A new chat has no place to save it until its first run. */
+  const choosePlanMode = (on: boolean) => {
+    setPlanMode(on);
+    if (selectedSessionId && !demoMode) planSaver.choose(selectedSessionId, on);
+  };
   const includeArchivedRef = useRef(includeArchivedMessages);
   includeArchivedRef.current = includeArchivedMessages;
   const historySyncKeyRef = useRef('');
@@ -589,7 +620,7 @@ export function MissionControlApp() {
         setSessionInfo(info);
         if (planForSession !== sessionId) {
           setPlanForSession(sessionId);
-          setPlanMode(Boolean(info.plan_mode));
+          setPlanMode(planSaver.pending(sessionId) ?? Boolean(info.plan_mode));
         }
         if (info.approval_locked) {
           setUnlockedApproval((prev) => prev ?? approvalMode);
@@ -730,6 +761,8 @@ export function MissionControlApp() {
   const applyStatusSnapshot = useCallback(
     async (result: HostStatusResponse) => {
       setHostStatus(result);
+      runStatesRef.current = result.states ?? [];
+      void planSaver.flush();
       setWorkspacePath(result.workspace);
       const ceiling =
         result.approval_ceiling ||
@@ -896,6 +929,9 @@ export function MissionControlApp() {
     setQueuedByKey({});
     setPostingKeys({});
     postingRef.current.clear();
+    planSaver.clear();
+    mcpApprovalFramesRef.current.clear();
+    runStatesRef.current = [];
     setCommentsByKey({});
     setAttachments([]);
     setImagesByKey({});
@@ -1232,6 +1268,10 @@ export function MissionControlApp() {
       setBannerError(null);
 
       try {
+        // A change of the chat still on its way would refuse the run.
+        await planSaver.flush();
+        if (epoch !== getConnectionEpoch()) return;
+        if (sid) planSaver.sent(sid);
         const res = await startRun({
           request_id: requestId,
           session: sid,
@@ -1240,7 +1280,8 @@ export function MissionControlApp() {
           approval: effectiveApprovalMode,
           operation: effectiveOperation,
           ...(!sid && newModel ? { model: newModel } : {}),
-          plan_mode: planMode,
+          // Carrying a plan out leaves plan mode, which this render still has.
+          plan_mode: planMode && !opts?.autoExecute,
           ...(opts?.autoExecute ? { auto_execute: true } : {}),
           ...(sendsMessage && attachments.length > 0
             ? { attachments: [...attachments] }
@@ -1404,20 +1445,26 @@ export function MissionControlApp() {
             !Array.isArray(msg.arguments)
               ? (msg.arguments as Record<string, unknown>)
               : {};
+          const session = selectedSessionRef.current;
+          // The host goes by the chat's saved plan mode too.
+          await planSaver.flush();
           const res = await callMcpAppTool({
             server: matched.app.desc.server,
             tool,
             arguments: args,
-            session: selectedSessionRef.current,
+            session,
             approval: effectiveApprovalMode,
             plan_mode: planMode,
           });
           if (res.status === 'awaiting_approval' && res.approval_id) {
+            if (matched.iframe) {
+              mcpApprovalFramesRef.current.set(res.approval_id, matched.iframe);
+            }
             setLocalMcpApprovals((prev) => [
               ...prev.filter((a) => a.id !== res.approval_id),
               {
                 id: res.approval_id!,
-                session_id: selectedSessionRef.current,
+                session_id: session,
                 server: res.server || matched!.app.desc.server,
                 tool: res.tool || tool,
                 description: res.description || `${tool}`,
@@ -1722,7 +1769,7 @@ export function MissionControlApp() {
           setSettingsOpen(true);
           break;
         case '/plan':
-          setPlanMode((v) => !v);
+          choosePlanMode(!planMode);
           break;
         case '/escalate':
           if (selectedSessionId) {
@@ -2158,13 +2205,25 @@ export function MissionControlApp() {
 
   const handleDecision = async (allow: boolean, scope?: 'once' | 'grant') => {
     if (!activeApproval) return;
+    const tellApp = (
+      response: McpAppCallResponse | null,
+      failure?: string,
+    ) => {
+      const app = mcpApprovalFramesRef.current.get(activeApproval.id);
+      app?.contentWindow?.postMessage(
+        approvalResult(allow, response, failure),
+        '*',
+      );
+    };
     try {
-      await answerApproval({
+      const answer = await answerApproval({
         run_id: isMainRunApproval ? activeRunState?.run_id || '' : '',
         approval_id: activeApproval.id,
         allow,
         ...(allow && isMainRunApproval && scope ? { scope } : {}),
       });
+      tellApp(answer);
+      mcpApprovalFramesRef.current.delete(activeApproval.id);
       if (!isMainRunApproval) {
         setLocalMcpApprovals((prev) =>
           prev.filter((a) => a.id !== activeApproval.id),
@@ -2173,7 +2232,9 @@ export function MissionControlApp() {
       const snap = await getStatus();
       await applyStatusSnapshot(snap);
     } catch (err) {
-      setBannerError(err instanceof Error ? err.message : 'Approval failed');
+      const message = err instanceof Error ? err.message : 'Approval failed';
+      setBannerError(message);
+      tellApp(null, message);
     }
   };
 
@@ -4063,7 +4124,7 @@ export function MissionControlApp() {
                       id="execute-plan"
                       variant="ghost"
                       size="xs"
-                      onClick={() => setPlanMode(false)}
+                      onClick={() => choosePlanMode(false)}
                     >
                       Leave plan mode
                     </Button>
@@ -4499,7 +4560,7 @@ export function MissionControlApp() {
                         variant={planMode ? 'primary' : 'secondary'}
                         size="xs"
                         aria-pressed={planMode}
-                        onClick={() => setPlanMode((v) => !v)}
+                        onClick={() => choosePlanMode(!planMode)}
                       >
                         Plan
                       </Button>

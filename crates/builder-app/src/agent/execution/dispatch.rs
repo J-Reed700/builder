@@ -12,7 +12,8 @@ use crate::agent::{
 };
 use anyhow::{Result, bail};
 use builder_core::domain::{
-    execution::ToolOutcome, protocol::ToolCall, subagent::SubagentIsolation, usage::UsageRepository,
+    execution::ToolOutcome, protocol::ToolCall, session::FileCheckpointRepository,
+    subagent::SubagentIsolation, usage::UsageRepository,
 };
 use builder_provider::Provider;
 use builder_tools::{Action, FileMutationRecord, Risk, security::permission_rules::UserApproval};
@@ -297,9 +298,10 @@ impl<P: Provider> Agent<P> {
                         "Memory is disabled; procedural learning/recall is unavailable"
                     ))
                 } else {
+                    let metered = usage::Metered::new(&self.provider);
                     let context_tokens = self.effective_context().await;
-                    Box::pin(crate::research::execute_with_settings(
-                        &self.provider,
+                    let result = Box::pin(crate::research::execute_with_settings(
+                        &metered,
                         store,
                         &self.session,
                         &self.workspace,
@@ -307,7 +309,18 @@ impl<P: Provider> Agent<P> {
                         context_tokens,
                         &self.profile.pipeline,
                     ))
-                    .await
+                    .await;
+                    let tally = metered.into_tally();
+                    if tally.is_empty() {
+                        result
+                    } else {
+                        match store.reopen().and_then(|mut reopened| {
+                            usage::record_usage(&mut reopened, &self.session, &self.profile, tally)
+                        }) {
+                            Ok(()) => result,
+                            Err(error) => result.and(Err(error)),
+                        }
+                    }
                 }
             }
             Ok(action) => {
@@ -595,7 +608,7 @@ impl<P: Provider> Agent<P> {
 
     /// Snapshot the workspace for `/undo`, off the async thread: the first one
     /// reads every file. A failure is kept with the records, so undo reports it.
-    async fn snapshot_before_shell(&self, store: &impl Repositories, turn_id: i64) {
+    async fn snapshot_before_shell(&self, store: &impl FileCheckpointRepository, turn_id: i64) {
         let edited_first = store
             .turn_file_checkpoints_from(&self.session, turn_id)
             .map(|edits| edits.into_iter().map(|edit| edit.path).collect())

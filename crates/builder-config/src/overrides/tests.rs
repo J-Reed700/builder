@@ -214,19 +214,40 @@ fn extra_body_distinguishes_none_string_from_unset_and_blocks_protocol_fields() 
             .contains_key("reasoning_effort")
     );
 
+    assert!(overrides.parse_and_apply("extra_body.=1").is_err());
+
     for blocked in [
         "extra_body.model=foo",
         "extra_body.messages=[]",
         "extra_body.tools=[]",
         "extra_body.stream=false",
         "extra_body.system=hi",
-        "extra_body.=1",
     ] {
+        let mut candidate = ProfileOverrides::default();
+        candidate.parse_and_apply(blocked).unwrap();
         assert!(
-            overrides.parse_and_apply(blocked).is_err(),
-            "{blocked} should be rejected"
+            candidate.apply_to(&base).is_err(),
+            "{blocked} should be rejected for openai API"
         );
     }
+
+    // Keys reserved only on another API (e.g. `store`/`include` on Responses)
+    // are accepted for `api = "openai"` and rejected for `api = "openai-responses"`.
+    let mut store_ov = ProfileOverrides::default();
+    store_ov.parse_and_apply("extra_body.store=false").unwrap();
+    store_ov
+        .parse_and_apply("extra_body.include=[\"usage\"]")
+        .unwrap();
+    let openai_effective = store_ov.apply_to(&base).unwrap();
+    assert_eq!(
+        openai_effective.extra_body.get("store"),
+        Some(&serde_json::json!(false))
+    );
+    let responses_base = Profile {
+        api: Api::OpenAiResponses,
+        ..base.clone()
+    };
+    assert!(store_ov.apply_to(&responses_base).is_err());
 }
 
 #[test]
@@ -255,7 +276,14 @@ fn pipeline_overrides_validate_immediately_and_apply() {
             .parse_and_apply("pipeline.unknown_flag=true")
             .is_err()
     );
-    assert!(overrides.parse_and_apply("pipeline.max_rounds=10").is_err());
+    let retired_err = overrides
+        .parse_and_apply("pipeline.max_rounds=10")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        retired_err.contains("was removed"),
+        "expected retired reason, got: {retired_err}"
+    );
     assert!(overrides.unset_field("pipeline.enabled").is_err());
 }
 
@@ -287,7 +315,7 @@ fn rejects_invalid_values_and_preserves_state_on_atomic_batch_error() {
         "max_attempts=0",
         "max_attempts=21",
         "idle_timeout_secs=0",
-        "reasoning_history=auto",
+        "reasoning_history=never",
         "temperature=2.5",
         "top_p=-0.1",
         "presence_penalty=3.0",
@@ -522,7 +550,6 @@ fn remote_clients_may_set_model_and_host_keys_but_no_destination_key() {
         "base_url",
         "api",
         "api_key_env",
-        "completion",
         "headers.X-Org",
         "env_headers.X-Org",
         "extra_body.a",
@@ -534,6 +561,7 @@ fn remote_clients_may_set_model_and_host_keys_but_no_destination_key() {
     for key in [
         "stream",
         "tools",
+        "completion",
         "temperature",
         "completion.top_p",
         "reasoning_effort",

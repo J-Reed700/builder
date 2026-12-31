@@ -28,47 +28,18 @@ pub mod macos;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use crate::paths::canonicalize_existing_prefix;
+pub(crate) use crate::security::credentials::{
+    HIDDEN_CARGO_FILES, HIDDEN_HOME_DIRS, HIDDEN_HOME_FILES, HIDDEN_XDG_CONFIG_DIRS,
+};
 use crate::security::env;
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use builder_config::{SandboxConfig, trust};
 use std::path::{Path, PathBuf};
 
 pub use egress::{EgressProxy, EgressProxyEndpoint, EgressProxyGuard, is_blocked_ip};
 pub use linux::{BwrapBackend, bwrap_args, bwrap_program_args};
 pub use macos::{SeatbeltBackend, seatbelt_args, seatbelt_profile, seatbelt_program_args};
-
-/// Credential directories under `$HOME` that sandboxed commands must not read.
-pub(crate) const HIDDEN_HOME_DIRS: &[&str] = &[
-    ".ssh",
-    ".aws",
-    ".config/gcloud",
-    ".config/gh",
-    ".config/hub",
-    // Provider keys that `buildog migrate` leaves in Builder's old directory.
-    ".config/builder",
-    ".kube",
-    ".docker",
-    ".gnupg",
-    ".azure",
-    ".terraform.d",
-];
-
-/// Credential directories under `$XDG_CONFIG_HOME` when set outside `$HOME/.config`.
-pub(crate) const HIDDEN_XDG_CONFIG_DIRS: &[&str] = &["gcloud", "gh", "hub", "builder"];
-
-/// Credential files under `$CARGO_HOME` when set outside `$HOME/.cargo`.
-pub(crate) const HIDDEN_CARGO_FILES: &[&str] = &["credentials.toml", "credentials"];
-
-/// Credential files under `$HOME`, hidden or replaced with an empty read-only file.
-pub(crate) const HIDDEN_HOME_FILES: &[&str] = &[
-    ".netrc",
-    ".git-credentials",
-    ".npmrc",
-    ".pypirc",
-    ".config/hub",
-    ".cargo/credentials.toml",
-    ".cargo/credentials",
-];
 
 /// Every workspace-relative path that stays read-only inside the sandbox.
 pub(crate) fn protected_relative_paths() -> Vec<&'static str> {
@@ -239,31 +210,6 @@ pub(crate) fn create_protected_dirs(workspace_root: &Path) -> Result<()> {
 /// consistent with canonical `starts_with` checks.
 pub(crate) fn canonical_mount_path(path: &Path) -> PathBuf {
     dunce::canonicalize(path).unwrap_or_else(|_| canonicalize_existing_prefix(path))
-}
-
-/// Canonicalize the deepest existing ancestor of `path` with `dunce::canonicalize`
-/// and re-append any non-existent trailing components. Critical on macOS where
-/// `/var` -> `/private/var` and `/tmp` -> `/private/tmp` even for paths that do
-/// not exist yet.
-pub(crate) fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
-    let mut existing = path.to_path_buf();
-    let mut tail = Vec::new();
-    while !existing.exists() {
-        match existing.file_name() {
-            Some(name) => {
-                tail.push(name.to_os_string());
-                if !existing.pop() {
-                    return path.to_owned();
-                }
-            }
-            None => return path.to_owned(),
-        }
-    }
-    let mut canonical = dunce::canonicalize(&existing).unwrap_or(existing);
-    for component in tail.into_iter().rev() {
-        canonical.push(component);
-    }
-    canonical
 }
 
 /// The existing workspace paths to re-bind read-only on top of the writable workspace.
@@ -444,6 +390,27 @@ impl SandboxPolicy {
     pub fn with_config_dir(mut self, dir: PathBuf) -> Self {
         self.config_dir = Some(dir);
         self
+    }
+
+    /// This policy with what `extra` adds for one program: its `allow_network`
+    /// decides over this policy's, and its binds and domains come on top of
+    /// this policy's. Whether there is a sandbox at all, and what it hides,
+    /// stay as they are.
+    pub fn with_extra(&self, extra: &SandboxConfig) -> Self {
+        let mut policy = self.clone();
+        if let Some(allow_network) = extra.allow_network {
+            policy.allow_network = allow_network;
+        }
+        policy
+            .extra_ro_binds
+            .extend(extra.extra_ro_binds.iter().map(PathBuf::from));
+        policy
+            .extra_rw_binds
+            .extend(extra.extra_rw_binds.iter().map(PathBuf::from));
+        policy
+            .allowed_domains
+            .extend(extra.allowed_domains.iter().cloned());
+        policy
     }
 
     /// Whether this policy asks for domain-allowlisted egress proxying (sandbox
@@ -805,18 +772,50 @@ async fn wrap_command_async(
         None
     };
     let temp_dir = if cfg!(target_os = "macos") && policy.mode == SandboxMode::Enabled {
-        Some(tempfile::Builder::new().prefix("builder-sbx-").tempdir()?)
+        Some(
+            tokio::task::spawn_blocking(|| {
+                tempfile::Builder::new().prefix("builder-sbx-").tempdir()
+            })
+            .await
+            .context("Sandbox tempdir task panicked")??,
+        )
     } else {
         None
     };
-    let process = prepare_with_backend(
-        platform_backend(),
-        workspace_root,
-        policy,
-        spec,
-        temp_dir.as_ref().map(tempfile::TempDir::path),
-        egress.as_ref().map(EgressProxyGuard::endpoint),
-    )?;
+    let ws_owned = workspace_root.to_path_buf();
+    let policy_owned = policy.clone();
+    let temp_path = temp_dir.as_ref().map(|dir| dir.path().to_path_buf());
+    let egress_ep = egress.as_ref().map(|g| g.endpoint().clone());
+    enum OwnedSpec {
+        Shell(String),
+        Program { program: String, args: Vec<String> },
+    }
+    let owned_spec = match spec {
+        SandboxCommandSpec::Shell(cmd) => OwnedSpec::Shell((*cmd).to_owned()),
+        SandboxCommandSpec::Program { program, args } => OwnedSpec::Program {
+            program: (*program).to_owned(),
+            args: args.to_vec(),
+        },
+    };
+    let process = tokio::task::spawn_blocking(move || {
+        let spec_ref = match &owned_spec {
+            OwnedSpec::Shell(cmd) => SandboxCommandSpec::Shell(cmd.as_str()),
+            OwnedSpec::Program { program, args } => SandboxCommandSpec::Program {
+                program: program.as_str(),
+                args: args.as_slice(),
+            },
+        };
+        prepare_with_backend(
+            platform_backend(),
+            &ws_owned,
+            &policy_owned,
+            &spec_ref,
+            temp_path.as_deref(),
+            egress_ep.as_ref(),
+        )
+    })
+    .await
+    .context("Sandbox prepare task panicked")??;
     match process {
         Some(command) => Ok(SandboxedCommand {
             command,

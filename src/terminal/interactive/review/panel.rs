@@ -4,7 +4,7 @@
 use super::{DIFF_BYTES, render::print_styled_comparison, select::resolve_members};
 use crate::interactive::{
     driver::{Paused, drive_isolated},
-    overrides::await_gate_swap_with_label,
+    overrides::{StashedKeys, await_gate_swap_with_label, poll_cancel_key},
     permissions::{Refusal, prompt_subagent_approval},
     start_idle_work,
 };
@@ -53,15 +53,18 @@ pub(super) struct Parent<'a> {
     pub(super) profile: &'a Profile,
     pub(super) endpoint: &'a Endpoint,
     pub(super) subagents: &'a SubagentManager,
+    pub(super) plain: bool,
 }
 
 /// Wait until no subagent runs on the `llama-gate` server whose model is about
 /// to be switched. What they ask to run is put to the user here, since the chat
-/// does not read it meanwhile. `false` when the user pressed Ctrl+C.
+/// does not read it meanwhile. `false` when the user pressed Ctrl+C (either as
+/// a process signal in plain mode or as a raw-mode key event in the TUI).
 async fn wait_for_subagents(
     parent: Parent<'_>,
     target_profile: &Profile,
     same_host: bool,
+    plain: bool,
 ) -> Result<bool> {
     let target_key = target_profile.endpoint_key();
     let parent_key = same_host.then(|| parent.profile.endpoint_key());
@@ -69,6 +72,7 @@ async fn wait_for_subagents(
         .as_deref()
         .filter(|key| *key != target_key.as_str());
     let mut said = false;
+    let mut stashed = StashedKeys::new();
     let interrupt = tokio::signal::ctrl_c();
     tokio::pin!(interrupt);
     loop {
@@ -87,22 +91,38 @@ async fn wait_for_subagents(
         if let Some(request) = parent.subagents.take_approval(Some(parent.session))
             && !request.is_cancelled()
         {
-            let plain = !std::io::IsTerminal::is_terminal(&std::io::stdout())
-                || std::env::var("TERM").is_ok_and(|term| term == "dumb");
+            // Return any stashed keys before the synchronous approval prompt reads stdin.
+            stashed.flush();
             let mut refusal = Refusal::default();
             let allowed = prompt_subagent_approval(&request, plain, &mut refusal);
             let _ = request.respond(allowed);
             if refusal.pause {
                 return Ok(false);
             }
+            continue;
         }
-        tokio::select! {
-            biased;
-            signal = &mut interrupt => {
-                signal?;
-                return Ok(false);
+        if builder::terminal::tui::is_active() {
+            tokio::select! {
+                biased;
+                signal = &mut interrupt => {
+                    signal?;
+                    return Ok(false);
+                }
+                cancelled = poll_cancel_key(Duration::from_millis(60), &mut stashed) => {
+                    if cancelled {
+                        return Ok(false);
+                    }
+                }
             }
-            () = tokio::time::sleep(Duration::from_millis(250)) => {}
+        } else {
+            tokio::select! {
+                biased;
+                signal = &mut interrupt => {
+                    signal?;
+                    return Ok(false);
+                }
+                () = tokio::time::sleep(Duration::from_millis(250)) => {}
+            }
         }
     }
 }
@@ -187,7 +207,7 @@ pub(super) async fn prepare_reviewer_gate(
         });
     }
 
-    if !wait_for_subagents(parent, run_profile, same_host).await? {
+    if !wait_for_subagents(parent, run_profile, same_host, parent.plain).await? {
         return Ok(GatePreparation::Interrupted {
             on_parent_host: false,
         });
@@ -517,6 +537,7 @@ async fn run_reviewer(
             profile: &agent.profile,
             endpoint: &agent.provider,
             subagents,
+            plain: run.plain,
         },
         known_gate_hosts,
     )

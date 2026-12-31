@@ -6,7 +6,7 @@ use builder_app::agent::{Agent, ApprovalMode, SYSTEM};
 use builder_app::maintenance::{IdleWorker, reap, start, stop};
 use builder_config::{Config, Profile};
 use builder_core::domain::execution::ExecutionRepository;
-use builder_core::domain::memory::MemoryRepository;
+use builder_core::domain::memory::{MemoryReader, MemoryWriter};
 use builder_core::domain::protocol::{Message, Role};
 use builder_core::domain::session::JournalRepository;
 use builder_core::domain::session::SessionRepository;

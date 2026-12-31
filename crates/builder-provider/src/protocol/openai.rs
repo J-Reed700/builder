@@ -1,6 +1,6 @@
 //! OpenAI-compatible `/chat/completions` (llama.cpp, Strata, Ollama, vLLM, gateways).
 use super::{
-    Descriptor, Options, Progress, Request, check_error_field, emit_tool_progress,
+    Descriptor, MAX_TOOL_CALLS, Options, Progress, Request, check_error_field, emit_tool_progress,
     has_explicit_auth, insert_sensitive_header, merge_extra_body, normalize_tool_calls,
     orphan_tool_result_text, read_events, resolve_credential,
 };
@@ -139,11 +139,16 @@ pub(super) fn encode(
         wire.push(value);
     }
     let prompt_bytes = builder_core::text::json_byte_len(&wire)?;
+    let max_tokens_key = if effort::is_reasoning_family(&runtime.model) {
+        "max_completion_tokens"
+    } else {
+        "max_tokens"
+    };
     let mut body = json!({
         "model": runtime.model,
         "messages": wire,
         "stream": runtime.stream,
-        "max_tokens": options.max_output_tokens,
+        max_tokens_key: options.max_output_tokens,
     });
     if runtime.stream && runtime.stream_usage {
         // Streams carry usage only on request; it calibrates the context budget.
@@ -204,14 +209,42 @@ pub(super) fn encode(
     }
     // OpenAI's reasoning families reject sampling; every other model behind
     // this API keeps what the user configured, `reasoning_effort` or not.
-    let template_off = body["chat_template_kwargs"]["enable_thinking"] == json!(false);
-    let reasoning_on = !template_off
-        && effort::openai_reasoning_on(
+    let reasoning_on = if options.suppress_thinking {
+        let template_off = body["chat_template_kwargs"]["enable_thinking"] == json!(false);
+        !template_off && effort::openai_reasoning_on(&runtime.model, None)
+    } else if body["chat_template_kwargs"]["enable_thinking"] == json!(false) {
+        false
+    } else {
+        effective_reasoning_on(
             &runtime.model,
-            body.get("reasoning_effort").and_then(Value::as_str),
-        );
+            runtime.reasoning_effort,
+            &runtime.extra_body,
+        )
+    };
     effort::enforce_sampling(&mut body, Api::OpenAi, &runtime.model, reasoning_on);
     Ok(Request { body, prompt_bytes })
+}
+
+/// Whether reasoning is effectively on for Chat Completions given `model`,
+/// configured `effort`, and `extra_body`. Shared by `encode()` and
+/// `DESCRIPTOR.reasoning_on` so request notes and wire encoding never disagree.
+fn effective_reasoning_on(
+    model: &str,
+    effort: Option<ReasoningEffort>,
+    extra_body: &std::collections::BTreeMap<String, Value>,
+) -> bool {
+    let template_off = extra_body
+        .get("chat_template_kwargs")
+        .and_then(|kwargs| kwargs.get("enable_thinking"))
+        == Some(&json!(false));
+    if template_off {
+        return false;
+    }
+    let wire_level = match extra_body.get("reasoning_effort") {
+        Some(val) => val.as_str(),
+        None => effort.map(|level| effort::openai_level(model, level)),
+    };
+    effort::openai_reasoning_on(model, wire_level)
 }
 
 /// Runtime-injected user-role messages (ephemeral runtime packets, memory
@@ -239,6 +272,9 @@ fn parse_usage_and_timings(value: &Value) -> Option<Usage> {
     if let Some(u) = value.get("usage").filter(|v| v.is_object()) {
         usage.prompt_tokens = u.get("prompt_tokens").and_then(Value::as_u64);
         usage.completion_tokens = u.get("completion_tokens").and_then(Value::as_u64);
+        usage.reasoning_tokens = u
+            .pointer("/completion_tokens_details/reasoning_tokens")
+            .and_then(Value::as_u64);
         usage.cached_tokens = u
             .pointer("/prompt_tokens_details/cached_tokens")
             .and_then(Value::as_u64)
@@ -550,6 +586,9 @@ pub(super) fn parse(
     check_finish(choice["finish_reason"].as_str())?;
     let mut message: Message = serde_json::from_value(choice["message"].clone())
         .map_err(|e| Failure::permanent(e.to_string()))?;
+    if message.tool_calls.len() > MAX_TOOL_CALLS {
+        return Err(Failure::permanent("Too many tool calls"));
+    }
     normalize_tool_calls(&mut message.tool_calls);
 
     let mut reasoning = reasoning_text(&choice["message"]).map(str::to_owned);
@@ -688,7 +727,7 @@ impl StreamAccumulator {
                 let index = part["index"]
                     .as_u64()
                     .ok_or_else(|| Failure::permanent("Tool delta has no index"))?;
-                if index >= 128 {
+                if !self.calls.contains_key(&index) && self.calls.len() >= MAX_TOOL_CALLS {
                     return Err(Failure::permanent("Too many tool calls"));
                 }
                 let call = self.calls.entry(index).or_insert_with(|| ToolCall {
@@ -805,12 +844,7 @@ pub(super) const DESCRIPTOR: Descriptor = Descriptor {
     unsupported_sampling: &[],
     rejected_sampling: effort::rejected_by_reasoning_family,
     rejection_why: |model| format!("{model} reasons and rejects them"),
-    reasoning_on: |model, effort, _, _| {
-        effort::openai_reasoning_on(
-            model,
-            effort.map(|level| effort::openai_level(model, level)),
-        )
-    },
+    reasoning_on: |model, effort, _, extra_body| effective_reasoning_on(model, effort, extra_body),
     effort_note: |_, _, _| None,
     describe: describe_effort,
     budget: |model, budget, _, extra_body| {
@@ -1737,6 +1771,158 @@ mod tests {
         assert!(
             content.contains("no longer in the conversation"),
             "{content}"
+        );
+    }
+
+    #[test]
+    fn reasoning_family_models_emit_max_completion_tokens_while_others_emit_max_tokens() {
+        let user = [Message::text(Role::User, "hi")];
+        for model in [
+            "o1",
+            "o3",
+            "o4-mini",
+            "gpt-5",
+            "gpt-5.1",
+            "codex-mini-latest",
+        ] {
+            let profile = Profile {
+                model: model.into(),
+                ..Default::default()
+            };
+            let rt = SessionRuntimeConfig::from(&profile);
+            let body = encode(&rt, &user, &[], &effort_options(false))
+                .unwrap()
+                .body;
+            assert_eq!(body["max_completion_tokens"], 1024, "{model}: {body}");
+            assert!(
+                body.get("max_tokens").is_none(),
+                "{model} must not emit max_tokens: {body}"
+            );
+        }
+
+        for model in ["gpt-4o", "gpt-4.1", "gpt-5-chat-latest", "qwen3-32b"] {
+            let profile = Profile {
+                model: model.into(),
+                ..Default::default()
+            };
+            let rt = SessionRuntimeConfig::from(&profile);
+            let body = encode(&rt, &user, &[], &effort_options(false))
+                .unwrap()
+                .body;
+            assert_eq!(body["max_tokens"], 1024, "{model}: {body}");
+            assert!(
+                body.get("max_completion_tokens").is_none(),
+                "{model} must not emit max_completion_tokens: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn descriptor_reasoning_on_matches_encode_with_extra_body_overrides() {
+        let user = [Message::text(Role::User, "hi")];
+
+        // 1. gpt-5.1 defaults to reasoning off, but extra_body.reasoning_effort = "high" turns it ON:
+        //    both encode() (drops temperature) and DESCRIPTOR.reasoning_on (true) must agree.
+        let mut p_on = Profile {
+            model: "gpt-5.1".into(),
+            ..Default::default()
+        };
+        p_on.completion.temperature = Some(0.7);
+        p_on.extra_body
+            .insert("reasoning_effort".into(), json!("high"));
+        let rt_on = SessionRuntimeConfig::from(&p_on);
+        let body_on = encode(&rt_on, &user, &[], &effort_options(false))
+            .unwrap()
+            .body;
+        assert!(body_on.get("temperature").is_none(), "{body_on}");
+        assert!((DESCRIPTOR.reasoning_on)(
+            "gpt-5.1",
+            None,
+            4096,
+            &p_on.extra_body
+        ));
+        assert!(
+            !effort::request_notes(
+                p_on.api,
+                &p_on.model,
+                p_on.reasoning_effort,
+                p_on.reasoning_budget_tokens,
+                4096,
+                &p_on.completion,
+                &p_on.extra_body,
+            )
+            .is_empty(),
+            "request_notes must report dropped temperature when extra_body turns reasoning on"
+        );
+
+        // 2. gpt-5.1 with effort = High, but extra_body.reasoning_effort = "none" turns it OFF:
+        //    both encode() (keeps temperature) and DESCRIPTOR.reasoning_on (false) must agree.
+        let mut p_off = Profile {
+            model: "gpt-5.1".into(),
+            reasoning_effort: Some(ReasoningEffort::High),
+            ..Default::default()
+        };
+        p_off.completion.temperature = Some(0.7);
+        p_off
+            .extra_body
+            .insert("reasoning_effort".into(), json!("none"));
+        let rt_off = SessionRuntimeConfig::from(&p_off);
+        let body_off = encode(&rt_off, &user, &[], &effort_options(false))
+            .unwrap()
+            .body;
+        assert_eq!(body_off["temperature"], json!(0.7));
+        assert!(!(DESCRIPTOR.reasoning_on)(
+            "gpt-5.1",
+            Some(ReasoningEffort::High),
+            4096,
+            &p_off.extra_body
+        ));
+        assert!(
+            effort::request_notes(
+                p_off.api,
+                &p_off.model,
+                p_off.reasoning_effort,
+                p_off.reasoning_budget_tokens,
+                4096,
+                &p_off.completion,
+                &p_off.extra_body,
+            )
+            .is_empty(),
+            "request_notes must not claim temperature was dropped when extra_body sets effort=none"
+        );
+
+        // 3. extra_body.chat_template_kwargs.enable_thinking = false turns reasoning OFF.
+        let mut p_tpl = Profile {
+            model: "o3".into(),
+            ..Default::default()
+        };
+        p_tpl.completion.temperature = Some(0.5);
+        p_tpl.extra_body.insert(
+            "chat_template_kwargs".into(),
+            json!({"enable_thinking": false}),
+        );
+        let rt_tpl = SessionRuntimeConfig::from(&p_tpl);
+        let body_tpl = encode(&rt_tpl, &user, &[], &effort_options(false))
+            .unwrap()
+            .body;
+        assert_eq!(body_tpl["temperature"], json!(0.5));
+        assert!(!(DESCRIPTOR.reasoning_on)(
+            "o3",
+            None,
+            4096,
+            &p_tpl.extra_body
+        ));
+        assert!(
+            effort::request_notes(
+                p_tpl.api,
+                &p_tpl.model,
+                p_tpl.reasoning_effort,
+                p_tpl.reasoning_budget_tokens,
+                4096,
+                &p_tpl.completion,
+                &p_tpl.extra_body,
+            )
+            .is_empty()
         );
     }
 }

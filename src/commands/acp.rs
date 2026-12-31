@@ -571,6 +571,7 @@ async fn open_active_session<F: ProviderFactory>(
         agent.workspace.root(),
         agent.workspace.honored_mcp(),
         workspace_trusted,
+        agent.workspace.sandbox().clone(),
     ) {
         agent = agent.with_extensions(extensions);
     }

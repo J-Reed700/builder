@@ -20,7 +20,7 @@ use builder_app::{
     },
 };
 use builder_config::{Api, Profile};
-use builder_core::domain::memory::MemoryRepository;
+use builder_core::domain::memory::{MemoryReader, MemoryWriter};
 use builder_core::domain::{
     execution::ExecutionRepository,
     memory::{Evidence, EvidenceKind, Memory, MemoryKind, digest},

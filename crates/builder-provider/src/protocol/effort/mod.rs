@@ -65,7 +65,7 @@ pub(crate) use anthropic::{
     ClaudeMode, anthropic_budget, claude_budget, claude_mode, claude_request, claude_thinks,
     extra_body_thinks,
 };
-pub(crate) use gemini::{Thinking, gemini, gemini_budget, is_gemini_3};
+pub(crate) use gemini::{Thinking, gemini, gemini_budget, gemini_thinks_by_default, is_gemini_3};
 pub(crate) use openai::{
     Chat, Responses, chat, is_reasoning_family, openai_level, openai_reasoning_on, responses,
 };

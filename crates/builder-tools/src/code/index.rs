@@ -7,9 +7,13 @@ use builder_core::domain::{
     memory::digest,
 };
 use ignore::WalkBuilder;
-use std::{collections::BTreeSet, io::Read, path::Path};
+use std::{collections::BTreeSet, path::Path};
 
-use crate::{Workspace, code::lang};
+use crate::{
+    Workspace,
+    code::{EXCLUDED_BUILD_DIRS, lang},
+    safe_io,
+};
 
 // Bump when extraction changes so unchanged checkouts rebuild their artifacts.
 const SNAPSHOT_FORMAT_VERSION: u32 = 3;
@@ -35,19 +39,10 @@ pub fn capture(workspace: &Workspace, settings: &PipelineSettings) -> Result<Cod
         // Path order, so the files a budget leaves out are the same each build.
         .sort_by_file_path(|a, b| a.cmp(b))
         .filter_entry(|entry| {
-            !matches!(
-                entry.file_name().to_str(),
-                Some(
-                    ".git"
-                        | ".buildog"
-                        | "target"
-                        | "node_modules"
-                        | "vendor"
-                        | "dist"
-                        | "build"
-                        | "__pycache__"
-                )
-            )
+            !entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| EXCLUDED_BUILD_DIRS.contains(&name))
         })
         .build();
     for entry in walker {
@@ -98,19 +93,29 @@ pub fn capture(workspace: &Workspace, settings: &PipelineSettings) -> Result<Cod
             continue;
         };
         let path = parts.join("/");
-        let mut bytes = Vec::with_capacity(size);
+        let max_file_bytes = settings.code_index_max_file_bytes as u64;
         let read = workspace
             .resolve(&path)
-            .and_then(|resolved| Ok(std::fs::File::open(resolved)?))
-            .and_then(|file| {
-                Ok(file
-                    .take(settings.code_index_max_file_bytes as u64 + 1)
-                    .read_to_end(&mut bytes)?)
+            .and_then(|resolved| {
+                safe_io::open_regular_file_no_follow(
+                    &resolved,
+                    Some(max_file_bytes),
+                    "Code index file exceeds size limit",
+                )
+            })
+            .and_then(|(file, opened)| {
+                safe_io::read_bounded_bytes(
+                    file,
+                    opened.len(),
+                    max_file_bytes,
+                    "Code index file exceeds size limit",
+                )
             });
-        if read.is_err()
-            || bytes.len() > settings.code_index_max_file_bytes
-            || source_bytes.saturating_add(bytes.len()) > settings.code_index_max_bytes
-        {
+        let Ok(bytes) = read else {
+            skipped += 1;
+            continue;
+        };
+        if source_bytes.saturating_add(bytes.len()) > settings.code_index_max_bytes {
             skipped += 1;
             continue;
         }

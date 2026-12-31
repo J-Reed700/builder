@@ -2,7 +2,7 @@
 //! recorded, reminds every later request, and follows rewind and compaction.
 use builder_app::agent::{Agent, AgentEvent, ApprovalMode, SYSTEM};
 use builder_config::Profile;
-use builder_core::domain::memory::MemoryRepository;
+use builder_core::domain::memory::{MemoryReader, MemoryWriter};
 use builder_core::domain::{
     execution::ExecutionRepository,
     protocol::{Function, Message, Role, ToolCall},

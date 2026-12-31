@@ -6,6 +6,8 @@
 //! the manager is dropped (normal builder exit). Nothing watches for builder
 //! itself being killed: a hard kill leaves running jobs running.
 
+#[cfg(unix)]
+use crate::process::ProcessGroup;
 use crate::{
     security::redact,
     security::sandbox::{self, SandboxPolicy},
@@ -149,7 +151,7 @@ struct BgJob {
     /// nothing signals a group id that may since have been reused. Every signal
     /// is sent under this lock.
     #[cfg(unix)]
-    group: Mutex<Option<u32>>,
+    group: Mutex<Option<ProcessGroup>>,
 }
 
 impl BgJob {
@@ -208,8 +210,8 @@ impl BgJob {
     #[cfg(unix)]
     fn signal_group(&self, signal: nix::sys::signal::Signal) {
         let group = self.group.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pgid) = *group {
-            let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pgid as i32), signal);
+        if let Some(pg) = group.as_ref() {
+            pg.signal(signal);
         }
     }
 
@@ -222,11 +224,8 @@ impl BgJob {
     #[cfg(unix)]
     fn release_group(&self) {
         let mut group = self.group.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pgid) = group.take() {
-            let _ = nix::sys::signal::killpg(
-                nix::unistd::Pid::from_raw(pgid as i32),
-                nix::sys::signal::Signal::SIGKILL,
-            );
+        if let Some(mut pg) = group.take() {
+            pg.release();
         }
     }
 
@@ -312,7 +311,7 @@ impl BgShellManager {
             logs: Arc::clone(&logs),
             stop_tx: Mutex::new(Some(stop_tx)),
             #[cfg(unix)]
-            group: Mutex::new(pid),
+            group: Mutex::new(pid.map(ProcessGroup::new)),
         });
 
         let info = job.info();

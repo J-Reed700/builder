@@ -101,18 +101,23 @@ pub fn evidence(history: &[Message], outcomes: &HashMap<String, ToolOutcome>) ->
         .collect()
 }
 
+fn standing_from_evidence(calls: &[Evidence]) -> (usize, bool) {
+    let mut rejected = 0;
+    let mut accepted = false;
+    for call in calls.iter().filter(|call| call.tool == TOOL) {
+        if call.outcome == ToolOutcome::Failed {
+            rejected += 1;
+        } else if call.outcome == ToolOutcome::Succeeded {
+            accepted = true;
+        }
+    }
+    (rejected, accepted)
+}
+
 /// Reports this review sent back so far, and whether one was accepted.
 pub fn standing(history: &[Message], outcomes: &HashMap<String, ToolOutcome>) -> (usize, bool) {
     let calls = evidence(history, outcomes);
-    let reports = calls.iter().filter(|call| call.tool == TOOL);
-    let rejected = reports
-        .clone()
-        .filter(|call| call.outcome == ToolOutcome::Failed)
-        .count();
-    let accepted = reports
-        .clone()
-        .any(|call| call.outcome == ToolOutcome::Succeeded);
-    (rejected, accepted)
+    standing_from_evidence(&calls)
 }
 
 /// The review's standing for the request: the checklist ids, the calls it
@@ -124,7 +129,7 @@ pub fn packet(
 ) -> Message {
     const LISTED: usize = 60;
     let calls = evidence(history, outcomes);
-    let (rejected, accepted) = standing(history, outcomes);
+    let (rejected, accepted) = standing_from_evidence(&calls);
     let ids = brief
         .items
         .iter()

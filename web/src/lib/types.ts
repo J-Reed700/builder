@@ -344,6 +344,7 @@ export type ChatManageRequest =
       profile: string;
       model?: string | null;
     }
+  | { action: 'plan_mode'; on: boolean }
   | { action: 'escalate' };
 
 export interface FoldersListingResponse {

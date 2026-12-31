@@ -2,12 +2,13 @@
 //! with a per-run authentication token, strict domain allowlisting, and
 //! DNS/IP anti-SSRF verification before every outbound connection.
 
+pub use crate::security::net::is_blocked_ip;
 use anyhow::{Context, Result, bail, ensure};
 use base64::Engine;
 use builder_config::SandboxConfig;
 use std::{
     fmt,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, SocketAddr},
     sync::Arc,
     time::Duration,
 };
@@ -152,59 +153,6 @@ impl DomainAllowlist {
                 .is_some_and(|prefix| prefix.ends_with('.') && prefix.len() > 1)
         })
     }
-}
-
-/// Returns `true` if `ip` belongs to a non-public, loopback, link-local,
-/// private, CGNAT, metadata, multicast, broadcast, or reserved address range
-/// that must never be dialed by the egress proxy (anti-SSRF).
-pub fn is_blocked_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_blocked_ipv4(v4),
-        IpAddr::V6(v6) => is_blocked_ipv6(v6),
-    }
-}
-
-fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
-    let [a, b, c, _] = ip.octets();
-    ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_broadcast()
-        || ip.is_multicast()
-        || ip.is_unspecified()
-        || a == 0 // 0.0.0.0/8 ("this network")
-        || (a == 100 && (b & 0xC0) == 64) // 100.64.0.0/10 (CGNAT / Tailscale)
-        || (a == 192 && b == 0 && c == 0) // 192.0.0.0/24 (IETF protocol assignments)
-        || (a == 192 && b == 0 && c == 2) // 192.0.2.0/24 (TEST-NET-1)
-        || (a == 198 && (b & 0xFE) == 18) // 198.18.0.0/15 (benchmarking)
-        || (a == 198 && b == 51 && c == 100) // 198.51.100.0/24 (TEST-NET-2)
-        || (a == 203 && b == 0 && c == 113) // 203.0.113.0/24 (TEST-NET-3)
-        || a >= 240 // 240.0.0.0/4 (reserved / Class E)
-}
-
-fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return is_blocked_ipv4(v4);
-    }
-    let segs = ip.segments();
-    // Deprecated IPv4-compatible IPv6 addresses (`::a.b.c.d`).
-    if segs[0..6] == [0, 0, 0, 0, 0, 0] && (segs[6] != 0 || segs[7] > 1) {
-        let octets = ip.octets();
-        let v4 = Ipv4Addr::new(octets[12], octets[13], octets[14], octets[15]);
-        return is_blocked_ipv4(v4);
-    }
-    ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || (segs[0] & 0xfe00) == 0xfc00 // fc00::/7 (Unique Local Addresses)
-        || (segs[0] & 0xffc0) == 0xfe80 // fe80::/10 (Link-Local)
-        || (segs[0] & 0xffc0) == 0xfec0 // fec0::/10 (Deprecated Site-Local)
-        || segs[0] == 0x2002 // 2002::/16 (6to4 tunneling)
-        || (segs[0] == 0x2001 && segs[1] == 0x0000) // 2001::/32 (Teredo tunneling)
-        || (segs[0] == 0x2001 && segs[1] == 0x0db8) // 2001:db8::/32 (Documentation)
-        || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0) // 100::/64 (Discard)
-        || (segs[0] == 0x0064 && segs[1] == 0xff9b) // 64:ff9b::/96 (NAT64)
-        || (segs[0..4] == [0, 0, 0, 0] && segs[4] == 0xffff && segs[5] == 0) // ::ffff:0:0/96 (RFC 2765 IPv4-translated)
 }
 
 #[cfg(test)]

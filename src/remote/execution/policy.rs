@@ -50,9 +50,9 @@ pub(in crate::remote) fn run_approval(
 
 /// Drops a chat's policy entry when the run ends, however it ends (finished,
 /// failed or panicked), unless the policy holds a grant.
-pub(super) struct ForgetUngranted<'a> {
-    pub(super) shared: &'a Shared,
-    pub(super) session: &'a str,
+pub(in crate::remote) struct ForgetUngranted<'a> {
+    pub(in crate::remote) shared: &'a Shared,
+    pub(in crate::remote) session: &'a str,
 }
 
 impl Drop for ForgetUngranted<'_> {

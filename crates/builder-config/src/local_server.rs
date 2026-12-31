@@ -50,9 +50,10 @@ const RESERVED_LONG_FLAGS: &[&str] = &[
     "--ssl-cert-file",
 ];
 
-/// Short forms of the flags above. llama.cpp takes their value as a separate
-/// argument, so only the exact spelling is one of them.
-const RESERVED_SHORT_FLAGS: &[&str] = &["-m", "-mu", "-a", "-mm", "-mmu", "-hf", "-hfr", "-hff"];
+/// Short forms of the flags above, sorted longest-first so longer flags
+/// (`-mmu`, `-hfr`, `-hff`, `-mu`, `-mm`, `-hf`) are matched before shorter
+/// prefixes (`-m`, `-a`). llama.cpp's short flags are case-sensitive.
+const RESERVED_SHORT_FLAGS: &[&str] = &["-mmu", "-hfr", "-hff", "-mu", "-mm", "-hf", "-m", "-a"];
 
 fn default_true() -> bool {
     true
@@ -161,6 +162,9 @@ impl LocalServerConfig {
     }
 
     /// Stable endpoint identity across restarts, independent of the port picked.
+    /// It is saved with each chat, so it is the configured path as written:
+    /// one that depended on the disk would change when a model moves behind a
+    /// symlink or its volume is not mounted, and end the chat's overrides.
     #[must_use]
     pub fn endpoint_identity(&self) -> String {
         let model = self.model_path.to_string_lossy();
@@ -245,10 +249,36 @@ fn validate_extra_arg(arg: &str) -> Result<()> {
         }
     }
     for flag in RESERVED_SHORT_FLAGS {
-        if lowered == *flag {
-            bail!(
-                "local_server.extra_args cannot pass '{flag}': Buildog manages the model path directly"
-            );
+        if let Some(rest) = trimmed.strip_prefix(flag) {
+            let conflict = if rest.is_empty() || rest.starts_with('=') {
+                true
+            } else {
+                match *flag {
+                    // Model path flag: reject path-like glued values (`-m/other.gguf`,
+                    // `-m./other.gguf`, `-m~/other.gguf`, `-mC:\...`) while allowing
+                    // unrelated `-m*` flags such as `-mg` (`--main-gpu`).
+                    "-m" | "-mm" => {
+                        rest.starts_with('/')
+                            || rest.starts_with('.')
+                            || rest.starts_with('~')
+                            || rest.starts_with('\\')
+                            || (rest.len() >= 2
+                                && rest.as_bytes()[0].is_ascii_alphabetic()
+                                && rest.as_bytes()[1] == b':')
+                    }
+                    // Other short flags (`-a`, `-mu`, `-mmu`, `-hf`, `-hfr`, `-hff`):
+                    // match exact or `=value` (already handled above) without colliding
+                    // with unrelated short flags sharing a letter prefix.
+                    _ => false,
+                }
+            };
+            if conflict {
+                bail!(
+                    "local_server.extra_args cannot pass '{flag}': Buildog manages the model path directly"
+                );
+            }
+            // Stop at the longest matching reserved prefix.
+            break;
         }
     }
     Ok(())
@@ -318,12 +348,19 @@ mod tests {
             "--api-key=secret",
             "--api-key-file",
             "-m",
+            "-m/other.gguf",
+            "-m./other.gguf",
+            "-m~/other.gguf",
+            "-m=/other.gguf",
             "--model",
             "--mmproj=/tmp/mm.gguf",
             "--webui",
             "--alias=foo",
             "-a",
+            "-a=foo",
             "-mm",
+            "-mm=/tmp/mm.gguf",
+            "-mm/tmp/mm.gguf",
             "-hf",
             "--hf-repo=someone/model",
             "--model-url",
@@ -342,6 +379,22 @@ mod tests {
             "--threads".to_owned(),
             "8".to_owned(),
             "--cache-prompt".to_owned(),
+            // Tuning flags override what Buildog passes, and `-C` is a CPU
+            // mask, not a context size.
+            "-c".to_owned(),
+            "8192".to_owned(),
+            "--ctx-size=8192".to_owned(),
+            "-np".to_owned(),
+            "2".to_owned(),
+            "-ngl".to_owned(),
+            "20".to_owned(),
+            "-C".to_owned(),
+            "0xff".to_owned(),
+            "-ctk".to_owned(),
+            "q8_0".to_owned(),
+            "-mg".to_owned(),
+            "0".to_owned(),
+            "-mg=0".to_owned(),
         ];
         safe.validate().unwrap();
     }

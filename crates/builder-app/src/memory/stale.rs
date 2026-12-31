@@ -2,7 +2,7 @@
 //! the waiting periods of [`super::consolidation`].
 
 use super::{MemoryRuntime, evidence::EvidenceStatus};
-use builder_core::domain::memory::{EvidenceKind, Memory, MemoryRepository};
+use builder_core::domain::memory::{EvidenceKind, Memory, MemoryReader};
 use builder_tools::Workspace;
 use std::{collections::HashMap, io::ErrorKind};
 
@@ -20,7 +20,7 @@ pub(super) enum Standing {
 }
 
 pub(super) fn standing(
-    store: &dyn MemoryRepository,
+    store: &dyn MemoryReader,
     workspace: &Workspace,
     memory: &Memory,
     hashes: &mut HashMap<String, Option<String>>,
@@ -40,7 +40,7 @@ pub(super) fn standing(
 /// only thing wrong is that files it cites were deleted. A failed store lookup
 /// or a file that exists but cannot be read may be temporary.
 fn cannot_recover(
-    store: &dyn MemoryRepository,
+    store: &dyn MemoryReader,
     workspace: &Workspace,
     memory: &Memory,
     hashes: &HashMap<String, Option<String>>,

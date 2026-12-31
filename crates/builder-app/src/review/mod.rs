@@ -134,15 +134,78 @@ impl Brief {
 }
 
 /// What [`enter`] set aside, for [`leave`] to put back.
+#[must_use = "Pass Saved to review::leave, or prefer ReviewGuard for automatic RAII restoration"]
 pub struct Saved {
     workspace: Option<builder_tools::Workspace>,
     memory: Option<Option<crate::memory::MemoryRuntime>>,
+}
+
+/// RAII scope guard that enters a `/review` session on an [`Agent`] and
+/// automatically restores `agent.review`, `agent.workspace`, and `agent.memory`
+/// on drop — including on early `?` returns and panic unwinds — so `agent` can
+/// never be left pointing at a deleted review worktree or with `memory = None`.
+pub struct ReviewGuard<'a, P> {
+    agent: &'a mut Agent<P>,
+    saved: Option<Saved>,
+}
+
+impl<'a, P> ReviewGuard<'a, P> {
+    /// Enter `brief` on `agent`, optionally switching `agent.workspace` to
+    /// `checkout` and setting aside `agent.memory` until this guard is dropped
+    /// or [`Self::leave`] is called.
+    pub fn enter(
+        agent: &'a mut Agent<P>,
+        brief: Brief,
+        checkout: Option<&Path>,
+    ) -> anyhow::Result<Self> {
+        let saved = enter(agent, brief, checkout)?;
+        Ok(Self {
+            agent,
+            saved: Some(saved),
+        })
+    }
+
+    /// Take the structured [`report::AcceptedReport`] captured during this review.
+    pub fn take_report(&self) -> Option<report::AcceptedReport> {
+        take_report(self.agent)
+    }
+
+    /// Explicitly end the review and restore `agent`, disarming [`Drop`].
+    pub fn leave(mut self) {
+        if let Some(saved) = self.saved.take() {
+            leave(self.agent, saved);
+        }
+    }
+}
+
+impl<P> std::ops::Deref for ReviewGuard<'_, P> {
+    type Target = Agent<P>;
+
+    fn deref(&self) -> &Self::Target {
+        self.agent
+    }
+}
+
+impl<P> std::ops::DerefMut for ReviewGuard<'_, P> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.agent
+    }
+}
+
+impl<P> Drop for ReviewGuard<'_, P> {
+    fn drop(&mut self) {
+        if let Some(saved) = self.saved.take() {
+            leave(self.agent, saved);
+        }
+    }
 }
 
 /// Starts `brief` on `agent`. With `checkout`, the agent's tools work there
 /// under the agent's own rules ([`builder_tools::Workspace::child_at`]) until
 /// [`leave`], and memory is set aside: its project scope is the workspace,
 /// and nothing learned in a disposable checkout belongs to the project.
+///
+/// Prefer [`ReviewGuard::enter`] when the borrow can stay scoped to the review.
 pub fn enter<P>(
     agent: &mut Agent<P>,
     brief: Brief,

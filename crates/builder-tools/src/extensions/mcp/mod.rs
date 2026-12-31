@@ -4,9 +4,9 @@
 //! Prompts, and client Roots.
 //!
 //! Discovers optional MCP server configurations from `~/.config/buildog/mcp.json`
-//! (user-global) and `<workspace>/.buildog/mcp.json` (workspace-local, trust-gated,
-//! overriding user-global entries by server name). When no `mcp.json` exists,
-//! discovery is a zero-overhead no-op.
+//! (user-global) and `<workspace>/.buildog/mcp.json` (workspace-local, trust-gated;
+//! user-global entries take precedence and cannot be shadowed by workspace entries).
+//! When no `mcp.json` exists, discovery is a zero-overhead no-op.
 //!
 //! Security & reliability invariants:
 //! - Workspace `.buildog/mcp.json` is strictly trust-gated so untrusted

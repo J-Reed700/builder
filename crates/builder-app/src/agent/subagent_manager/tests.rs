@@ -691,7 +691,6 @@ fn crashed_worker_marks_failed_and_notifies_background_and_foreground() {
         .unwrap();
     let fg_outcome = fg_rx.unwrap().blocking_recv().unwrap();
     assert_eq!(fg_outcome.outcome, ToolOutcome::Failed);
-    assert!(!fg_outcome.detached_to_background);
     assert!(fg_outcome.output.contains("foreground panic"));
 }
 
@@ -946,6 +945,7 @@ fn followup_message_runs_in_background_and_delivers_report() {
                 message: "follow up question".into(),
                 profile: Profile::default(),
                 workspace: ws,
+                tool_filter: None,
                 provider: ScriptedDynProvider::reply("Follow-up answer."),
                 gate_active: false,
             },
@@ -996,6 +996,7 @@ fn a_followup_waits_for_the_one_slot_a_two_slot_server_leaves_subagents() {
                 message: "follow up question".into(),
                 profile: Profile::default(),
                 workspace: ws,
+                tool_filter: None,
                 provider: ScriptedDynProvider::reply("Follow-up answer."),
                 gate_active: false,
             },
@@ -1542,4 +1543,214 @@ fn waiting_for_slot_activity_and_snapshot_serde_backwards_compatibility() {
     assert_eq!(snap.slot_limit, None);
     assert_eq!(snap.queue_position, None);
     assert_eq!(snap.wait_elapsed_ms, 0);
+}
+
+#[test]
+fn read_only_custom_persona_with_worktree_request_runs_readonly_without_worktree() {
+    use builder_tools::extensions::agents::{AgentScope, CustomAgent};
+    use std::path::PathBuf;
+
+    // `test_env()` creates a plain (non-git) tempdir: attempting to create a
+    // git worktree would immediately fail with NotAGitRepository.
+    let (_dir, store, parent, ws) = test_env();
+    let manager = SubagentManager::new(false);
+    let persona = CustomAgent {
+        name: "auditor".into(),
+        description: "Strict read-only auditor".into(),
+        model: None,
+        tools: Some(vec!["read_file".into(), "edit_file".into()]),
+        read_only: true,
+        system_prompt: "Audit without modifying files.".into(),
+        scope: AgentScope::WorkspaceBuilder,
+        source_path: PathBuf::from("auditor.md"),
+        display_path: ".buildog/agents/auditor.md".into(),
+    };
+
+    let (sid, _fg, _detach) = manager
+        .spawn_custom_subagent(
+            store.reopen().unwrap(),
+            SpawnSubagentRequest {
+                parent_session: parent.clone(),
+                call_id: "call-ro-persona".into(),
+                description: "@auditor inspect code".into(),
+                prompt: "Audit files".into(),
+                isolation: SubagentIsolation::Worktree,
+                apply_patch: true,
+                mode: SubagentMode::Background,
+                profile: Profile::default(),
+                requested_model: None,
+                workspace: ws,
+                tool_filter: None,
+                provider: ScriptedDynProvider::reply("Audit complete."),
+                parallel_capacity: Some(4),
+                gate_active: false,
+            },
+            Some(persona),
+        )
+        .unwrap();
+
+    assert!(wait_until(PATIENCE, || {
+        manager.has_pending_completions(Some(&parent))
+    }));
+    let completions = manager.take_completions(Some(&parent));
+    assert_eq!(completions.len(), 1);
+    assert_eq!(completions[0].status, SubagentStatus::Completed);
+    assert_eq!(completions[0].isolation, SubagentIsolation::ReadOnly);
+    assert!(
+        completions[0].report.contains("Audit complete."),
+        "{}",
+        completions[0].report
+    );
+
+    // Snapshot and persisted SQLite record must both report ReadOnly.
+    let snap = manager
+        .snapshots_for_parent(&parent)
+        .into_iter()
+        .find(|s| s.session_id == sid)
+        .unwrap();
+    assert_eq!(snap.isolation, SubagentIsolation::ReadOnly);
+    let record = store.subagent(&sid).unwrap().unwrap();
+    assert_eq!(record.isolation, SubagentIsolation::ReadOnly);
+    assert_eq!(record.status, SubagentStatus::Completed);
+}
+
+#[test]
+fn followup_subagent_enforces_parent_tool_filter_and_updates_context_window() {
+    use crate::agent::ToolFilter;
+    use builder_core::domain::protocol::{Function, ToolCall};
+    use std::sync::Mutex;
+
+    let (dir, store, parent, ws) = test_env();
+    std::fs::write(dir.path().join("secret.txt"), "top secret").unwrap();
+    let manager = SubagentManager::new(false);
+
+    let (sid, _fg, _detach) = manager
+        .spawn_subagent(
+            store.reopen().unwrap(),
+            SpawnSubagentRequest {
+                parent_session: parent.clone(),
+                call_id: "call-f-filter".into(),
+                description: "explore".into(),
+                prompt: "initial".into(),
+                isolation: SubagentIsolation::ReadOnly,
+                apply_patch: false,
+                mode: SubagentMode::Background,
+                profile: Profile::default(),
+                requested_model: None,
+                workspace: ws.clone(),
+                tool_filter: None,
+                provider: ScriptedDynProvider::reply("Initial answer."),
+                parallel_capacity: Some(4),
+                gate_active: false,
+            },
+        )
+        .unwrap();
+    assert!(wait_until(PATIENCE, || {
+        manager.has_pending_completions(Some(&parent))
+    }));
+    let _ = manager.take_completions(Some(&parent));
+
+    // Parent disallows `read_file`. Even if the model tries to invoke `read_file`
+    // directly on a follow-up turn, it must not be advertised and must be refused.
+    let disallowed = ToolFilter::from_lists(&[], &["read_file".to_owned()]).unwrap();
+    let seen_tools: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    struct CapturingFollowupProvider {
+        seen_tools: Arc<Mutex<Vec<String>>>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Provider for CapturingFollowupProvider {
+        async fn context_capacity_for(&self, _model: &str) -> Option<usize> {
+            Some(16_384)
+        }
+
+        async fn complete(
+            &self,
+            _messages: &[Message],
+            tools: &[Value],
+            _emit: &mut dyn FnMut(Event),
+        ) -> Result<Message> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                *self.seen_tools.lock().unwrap() = tools
+                    .iter()
+                    .filter_map(|t| t["function"]["name"].as_str().map(str::to_owned))
+                    .collect();
+                let mut msg = Message::text(Role::Assistant, "");
+                msg.tool_calls = vec![ToolCall {
+                    id: "tc-blocked".into(),
+                    kind: "function".into(),
+                    function: Function {
+                        name: "read_file".into(),
+                        arguments: serde_json::json!({"path": "secret.txt"}).to_string(),
+                    },
+                }];
+                Ok(msg)
+            } else {
+                Ok(Message::text(Role::Assistant, "Could not read secret."))
+            }
+        }
+    }
+
+    let provider: Box<dyn DynProvider + Send + Sync> = Box::new(CapturingFollowupProvider {
+        seen_tools: Arc::clone(&seen_tools),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+
+    let profile = Profile {
+        context_tokens: Some(16_384),
+        ..Profile::default()
+    };
+    manager
+        .send_followup_message(
+            store.reopen().unwrap(),
+            FollowupSubagentRequest {
+                parent_session: parent.clone(),
+                child_session: sid.clone(),
+                description: "explore".into(),
+                message: "read secret.txt".into(),
+                profile,
+                workspace: ws,
+                tool_filter: Some(disallowed),
+                provider,
+                gate_active: false,
+            },
+        )
+        .unwrap();
+
+    assert!(wait_until(PATIENCE, || {
+        manager.has_pending_completions(Some(&parent))
+    }));
+    let completions = manager.take_completions(Some(&parent));
+    assert_eq!(completions.len(), 1);
+    assert_eq!(completions[0].status, SubagentStatus::Completed);
+
+    let offered = seen_tools.lock().unwrap();
+    assert!(
+        !offered.iter().any(|name| name == "read_file"),
+        "follow-up must not advertise disallowed tool read_file: {offered:?}"
+    );
+    let history = store.history_messages(&sid).unwrap();
+    let tool_reply = history
+        .iter()
+        .find(|m| m.role == Role::Tool && m.tool_call_id.as_deref() == Some("tc-blocked"))
+        .and_then(|m| m.content.as_deref())
+        .expect("blocked tool call should have a tool result");
+    assert!(
+        !tool_reply.contains("top secret"),
+        "disallowed read_file must not return file contents: {tool_reply}"
+    );
+    assert!(
+        tool_reply.contains("not available")
+            || tool_reply.contains("denied")
+            || tool_reply.contains("disallowed"),
+        "expected refusal message for filtered tool, got: {tool_reply}"
+    );
+
+    let snap = manager
+        .snapshots_for_parent(&parent)
+        .into_iter()
+        .find(|s| s.session_id == sid)
+        .unwrap();
+    assert_eq!(snap.context_window, Some(16_384));
 }

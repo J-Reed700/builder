@@ -19,8 +19,6 @@
 use anyhow::Result;
 use builder_config::Profile;
 use builder_provider::{GateStatus, Provider, is_model_mismatch};
-use std::net::{Ipv4Addr, Ipv6Addr};
-use url::{Host, Url};
 
 /// Inputs evaluated by the pure KV-cache & swap guard policy.
 #[derive(Debug, Clone)]
@@ -68,38 +66,7 @@ pub fn resolve_extraction_profile<'a>(
 ) -> Result<(&'a Profile, bool)> {
     let chosen = named.unwrap_or(utility);
     chosen.validate_effective()?;
-    Ok((
-        chosen,
-        !same_endpoint(&chosen.base_url, &foreground.base_url),
-    ))
-}
-
-/// Whether two base URLs reach the same server: the same scheme, host, port
-/// and path once normalized. Scheme and host are case-insensitive, `localhost`,
-/// `127.0.0.1` and `::1` are one host, a missing port is the scheme's default,
-/// and a trailing slash means nothing. The path is case-sensitive. Text that
-/// is not a URL is compared as written, minus a trailing slash.
-fn same_endpoint(a: &str, b: &str) -> bool {
-    match (endpoint_key(a), endpoint_key(b)) {
-        (Some(a_key), Some(b_key)) => a_key == b_key,
-        _ => a.trim().trim_end_matches('/') == b.trim().trim_end_matches('/'),
-    }
-}
-
-fn endpoint_key(raw: &str) -> Option<(String, String, u16, String)> {
-    let url = Url::parse(raw.trim()).ok()?;
-    let host = match url.host()? {
-        Host::Domain("localhost") => "localhost".to_owned(),
-        Host::Ipv4(ip) if ip == Ipv4Addr::LOCALHOST => "localhost".to_owned(),
-        Host::Ipv6(ip) if ip == Ipv6Addr::LOCALHOST => "localhost".to_owned(),
-        other => other.to_string(),
-    };
-    Some((
-        url.scheme().to_owned(),
-        host,
-        url.port_or_known_default()?,
-        url.path().trim_end_matches('/').to_owned(),
-    ))
+    Ok((chosen, chosen.server_key() != foreground.server_key()))
 }
 
 /// Pure, unit-testable guard deciding whether background idle LLM extraction
@@ -440,6 +407,10 @@ mod tests {
 
     #[test]
     fn endpoints_are_compared_by_what_they_resolve_to() {
+        let same_endpoint = |a: &str, b: &str| {
+            builder_config::EndpointIdentity::normalize_url(a)
+                == builder_config::EndpointIdentity::normalize_url(b)
+        };
         for (a, b) in [
             ("http://localhost:8080/v1", "http://127.0.0.1:8080/v1"),
             ("http://[::1]:8080/v1", "http://localhost:8080/v1/"),

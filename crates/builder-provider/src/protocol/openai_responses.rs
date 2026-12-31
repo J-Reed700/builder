@@ -5,9 +5,9 @@
 //! (`include: ["reasoning.encrypted_content"]`) that this protocol stores as
 //! the turn's [`ProviderState`] and sends again with the history.
 use super::{
-    Descriptor, Options, Progress, Request, check_error_field, emit_tool_progress, in_stream_error,
-    merge_extra_body, normalize_tool_calls, orphan_tool_result_text, read_events, split_system,
-    tool_parts,
+    Descriptor, MAX_TOOL_CALLS, Options, Progress, Request, check_error_field, emit_tool_progress,
+    in_stream_error, merge_extra_body, normalize_tool_calls, orphan_tool_result_text, read_events,
+    split_system, tool_parts,
 };
 use crate::{
     Activity, Event, OutputLimit,
@@ -15,7 +15,7 @@ use crate::{
     protocol::effort,
     protocol::reply::{Reply, validate},
 };
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use builder_config::{Api, ReasoningEffort, SessionRuntimeConfig, ToolChoice};
 use builder_core::domain::protocol::{Function, Message, ProviderState, Role, ToolCall, Usage};
 use serde_json::{Value, json};
@@ -129,9 +129,8 @@ pub(super) fn encode(
             }
             Role::Tool => {
                 let id = message.tool_call_id.as_deref().unwrap_or_default();
-                ensure!(!id.is_empty(), "A tool result has no tool_call_id");
                 let output = message.content.as_deref().unwrap_or("");
-                if seen_call_ids.contains(id) {
+                if !id.is_empty() && seen_call_ids.contains(id) {
                     input.push(json!({
                         "type": "function_call_output",
                         "call_id": id,
@@ -222,12 +221,19 @@ pub(super) fn encode(
         }
     }
     // Judged on the final body: reasoning is off only by an explicit `none`.
-    let reasoning_on = effort::openai_reasoning_on(
-        &runtime.model,
-        body.get("reasoning")
-            .and_then(|reasoning| reasoning.get("effort"))
-            .and_then(Value::as_str),
-    );
+    let reasoning_on = if options.suppress_thinking {
+        let wire = match reasoning {
+            effort::Responses::Effort(level) => Some(level),
+            _ => None,
+        };
+        effort::openai_reasoning_on(&runtime.model, wire)
+    } else {
+        effective_reasoning_on(
+            &runtime.model,
+            runtime.reasoning_effort,
+            &runtime.extra_body,
+        )
+    };
     effort::enforce_sampling(
         &mut body,
         Api::OpenAiResponses,
@@ -249,6 +255,9 @@ fn parse_usage(value: &Value) -> Option<Usage> {
     let usage = Usage {
         prompt_tokens: value.get("input_tokens").and_then(Value::as_u64),
         completion_tokens: value.get("output_tokens").and_then(Value::as_u64),
+        reasoning_tokens: value
+            .pointer("/output_tokens_details/reasoning_tokens")
+            .and_then(Value::as_u64),
         cached_tokens: value
             .pointer("/input_tokens_details/cached_tokens")
             .and_then(Value::as_u64),
@@ -419,8 +428,6 @@ pub(super) fn parse(
                 parts.thinking = true;
                 let text = reasoning_text(item);
                 if !text.is_empty() {
-                    emit(Event::Activity(Activity::Thinking));
-                    emit(Event::Reasoning(text.clone()));
                     parts.reasoning.push_str(&text);
                 }
                 parts.items.insert(out_idx, item.clone());
@@ -434,7 +441,6 @@ pub(super) fn parse(
                         _ => None,
                     };
                     if let Some(text) = text.filter(|t| !t.is_empty()) {
-                        emit(Event::Delta(text.to_owned()));
                         parts.content.push_str(text);
                         msg_text.push_str(text);
                     }
@@ -444,12 +450,23 @@ pub(super) fn parse(
                 }
             }
             Some("function_call") => {
+                if parts.calls.len() >= MAX_TOOL_CALLS {
+                    return Err(Failure::permanent("Too many tool calls"));
+                }
                 parts.calls.insert(out_idx, function_call(item)?);
             }
             _ => {}
         }
     }
-    parts.finish(emit)
+    let reply = parts.finish(emit)?;
+    if let Some(text) = reply.message.reasoning.as_deref().filter(|t| !t.is_empty()) {
+        emit(Event::Activity(Activity::Thinking));
+        emit(Event::Reasoning(text.to_owned()));
+    }
+    if let Some(text) = reply.message.content.as_deref().filter(|t| !t.is_empty()) {
+        emit(Event::Delta(text.to_owned()));
+    }
+    Ok(reply)
 }
 
 /// Stack-only index key for deduplicating streamed `.delta` / `.done` parts
@@ -516,16 +533,23 @@ impl StreamState {
             .is_some_and(|ids| ids.iter().any(|existing| existing.as_deref() == item_id))
     }
 
-    fn call(&mut self, index: u64, emit: &mut dyn FnMut(Event)) -> &mut ToolCall {
+    fn call(
+        &mut self,
+        index: u64,
+        emit: &mut dyn FnMut(Event),
+    ) -> std::result::Result<&mut ToolCall, Failure> {
+        if !self.parts.calls.contains_key(&index) && self.parts.calls.len() >= MAX_TOOL_CALLS {
+            return Err(Failure::permanent("Too many tool calls"));
+        }
         if !self.preparing_tools {
             self.preparing_tools = true;
             emit(Event::Activity(Activity::PreparingTools));
         }
-        self.parts.calls.entry(index).or_insert_with(|| ToolCall {
+        Ok(self.parts.calls.entry(index).or_insert_with(|| ToolCall {
             id: String::new(),
             kind: "function".into(),
             function: Function::default(),
-        })
+        }))
     }
 
     fn progress(&self, emit: &mut dyn FnMut(Event)) {
@@ -562,11 +586,15 @@ impl StreamState {
                 return Err(in_stream_error("OpenAI", &value["response"]["error"]));
             }
             Some("response.completed") => {
-                self.parts.usage = parse_usage(&value["response"]["usage"]);
+                if let Some(u) = parse_usage(&value["response"]["usage"]) {
+                    self.parts.usage.get_or_insert_with(Usage::default).merge(u);
+                }
                 return Ok(Progress::Terminal);
             }
             Some("response.incomplete") => {
-                self.parts.usage = parse_usage(&value["response"]["usage"]);
+                if let Some(u) = parse_usage(&value["response"]["usage"]) {
+                    self.parts.usage.get_or_insert_with(Usage::default).merge(u);
+                }
                 self.parts.incomplete = Some(incomplete(&value["response"]));
                 return Ok(Progress::Terminal);
             }
@@ -586,7 +614,7 @@ impl StreamState {
                     Some("function_call") => {
                         // Whole once the item is done; named already so a
                         // response that never says so still dispatches.
-                        *self.call(index, emit) = function_call(item)?;
+                        *self.call(index, emit)? = function_call(item)?;
                     }
                     _ => {}
                 }
@@ -652,7 +680,7 @@ impl StreamState {
             Some("response.function_call_arguments.delta") => {
                 if let Some(delta) = value["delta"].as_str() {
                     let index = self.index(&value)?;
-                    self.call(index, emit).function.arguments.push_str(delta);
+                    self.call(index, emit)?.function.arguments.push_str(delta);
                     self.progress(emit);
                 }
             }
@@ -684,7 +712,7 @@ impl StreamState {
                     }
                     Some("function_call") => {
                         let index = self.index(&value)?;
-                        *self.call(index, emit) = function_call(item)?;
+                        *self.call(index, emit)? = function_call(item)?;
                         self.progress(emit);
                     }
                     _ => {}
@@ -713,6 +741,24 @@ pub(super) async fn stream(
     state.parts.finish(emit)
 }
 
+/// Whether reasoning is effectively on for the Responses API given `model`,
+/// configured `effort`, and `extra_body`. Shared by `encode()` and
+/// `DESCRIPTOR.reasoning_on` so request notes and wire encoding never disagree.
+fn effective_reasoning_on(
+    model: &str,
+    effort: Option<ReasoningEffort>,
+    extra_body: &std::collections::BTreeMap<String, Value>,
+) -> bool {
+    let wire = match extra_body.get("reasoning") {
+        Some(reasoning) => reasoning.get("effort").and_then(Value::as_str),
+        None => match effort::responses(model, effort, false) {
+            effort::Responses::Effort(level) => Some(level),
+            _ => None,
+        },
+    };
+    effort::openai_reasoning_on(model, wire)
+}
+
 /// How Responses carries a reasoning level and which sampling fields it takes:
 /// no `top_k`, `min_p` or penalties exist on this wire.
 pub(super) const DESCRIPTOR: Descriptor = Descriptor {
@@ -720,13 +766,7 @@ pub(super) const DESCRIPTOR: Descriptor = Descriptor {
     unsupported_sampling: &["top_k", "min_p", "presence_penalty", "frequency_penalty"],
     rejected_sampling: effort::rejected_by_reasoning_family,
     rejection_why: |model| format!("{model} reasons and rejects them"),
-    reasoning_on: |model, effort, _, _| {
-        let wire = match effort::responses(model, effort, false) {
-            effort::Responses::Effort(level) => Some(level),
-            _ => None,
-        };
-        effort::openai_reasoning_on(model, wire)
-    },
+    reasoning_on: |model, effort, _, extra_body| effective_reasoning_on(model, effort, extra_body),
     effort_note: |model, level, _| {
         (effort::responses(model, Some(level), false) == effort::Responses::NotReasoning)
             .then(|| effort::ignored(level, "this model does not reason"))
@@ -1067,9 +1107,15 @@ mod tests {
         assert!(!sent.contains("ENC"));
         let orphan = Message {
             tool_call_id: None,
-            ..Message::text(Role::Tool, "x")
+            ..Message::text(Role::Tool, "orphan-output")
         };
-        assert!(encode(&runtime("o3", None), &[orphan], &[], &options()).is_err());
+        let encoded = body(&runtime("o3", None), &[orphan], &[]).to_string();
+        assert!(!encoded.contains("function_call_output"), "{encoded}");
+        assert!(encoded.contains("orphan-output"), "{encoded}");
+        assert!(
+            encoded.contains("no longer in the conversation"),
+            "{encoded}"
+        );
     }
 
     #[test]
@@ -1509,6 +1555,75 @@ mod tests {
         assert!(
             serialized.contains("no longer in the conversation"),
             "{serialized}"
+        );
+    }
+
+    #[test]
+    fn descriptor_reasoning_on_matches_encode_with_extra_body_reasoning_overrides() {
+        // 1. gpt-5.1 defaults to reasoning off, but extra_body.reasoning.effort = "high" turns it ON.
+        let mut p_on = Profile {
+            api: Api::OpenAiResponses,
+            base_url: "https://api.openai.com/v1".into(),
+            model: "gpt-5.1".into(),
+            ..Profile::default()
+        };
+        p_on.completion.temperature = Some(0.6);
+        p_on.extra_body
+            .insert("reasoning".into(), json!({"effort": "high"}));
+        let sent_on = body(&SessionRuntimeConfig::from(&p_on), &user(), &[]);
+        assert!(sent_on.get("temperature").is_none(), "{sent_on}");
+        assert!((DESCRIPTOR.reasoning_on)(
+            "gpt-5.1",
+            None,
+            4096,
+            &p_on.extra_body
+        ));
+        assert!(
+            !effort::request_notes(
+                p_on.api,
+                &p_on.model,
+                p_on.reasoning_effort,
+                p_on.reasoning_budget_tokens,
+                4096,
+                &p_on.completion,
+                &p_on.extra_body,
+            )
+            .is_empty(),
+            "request_notes must report dropped temperature when extra_body.reasoning.effort turns reasoning on"
+        );
+
+        // 2. gpt-5.1 with effort = High, but extra_body.reasoning.effort = "none" turns it OFF.
+        let mut p_off = Profile {
+            api: Api::OpenAiResponses,
+            base_url: "https://api.openai.com/v1".into(),
+            model: "gpt-5.1".into(),
+            reasoning_effort: Some(ReasoningEffort::High),
+            ..Profile::default()
+        };
+        p_off.completion.temperature = Some(0.6);
+        p_off
+            .extra_body
+            .insert("reasoning".into(), json!({"effort": "none"}));
+        let sent_off = body(&SessionRuntimeConfig::from(&p_off), &user(), &[]);
+        assert_eq!(sent_off["temperature"], json!(0.6));
+        assert!(!(DESCRIPTOR.reasoning_on)(
+            "gpt-5.1",
+            Some(ReasoningEffort::High),
+            4096,
+            &p_off.extra_body
+        ));
+        assert!(
+            effort::request_notes(
+                p_off.api,
+                &p_off.model,
+                p_off.reasoning_effort,
+                p_off.reasoning_budget_tokens,
+                4096,
+                &p_off.completion,
+                &p_off.extra_body,
+            )
+            .is_empty(),
+            "request_notes must agree with encode() when extra_body.reasoning.effort = none"
         );
     }
 }
