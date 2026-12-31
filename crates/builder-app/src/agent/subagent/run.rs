@@ -475,9 +475,10 @@ impl<P: Provider> Agent<P> {
     /// The tool-free request for the child's report, after its tool rounds,
     /// a full context, or a failed run. Pending calls are closed first so the
     /// request is well formed. It starts from the allowance the run grew to
-    /// and, like a normal round, retries a response cut off by the output
-    /// limit once with more room: a reasoning model can spend the whole
-    /// allowance before it writes anything.
+    /// (at most half the window, so the child's work is not trimmed to make
+    /// room for it) and, like a normal round, retries a response cut off by
+    /// the output limit with more room while there is any: a reasoning model
+    /// can spend the whole allowance before it writes anything.
     pub(in crate::agent) async fn report(
         &self,
         store: &mut (impl JournalRepository + ExecutionRepository + TurnRepository + UsageRepository),
@@ -492,6 +493,7 @@ impl<P: Provider> Agent<P> {
         // retried one.
         allowance.next_response();
         allowance.fit_to(context_tokens);
+        allowance.cap(context_tokens / 2);
         // Trim oversized middle tool rounds if the child's history grew right
         // up to the context ceiling so `report()` never deadlocks on overflow.
         let max_input = context_tokens

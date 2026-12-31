@@ -27,6 +27,8 @@ use std::{
 pub const EXTRACTION_EXISTING_NOTES_LIMIT: usize = 24;
 const MAX_EXTRACTED_FINDINGS: usize = 5;
 /// Every request of one extraction, corrections included, ends within this.
+/// Tokens set aside for one extraction's answer.
+const EXTRACTION_OUTPUT: usize = 2048;
 const EXTRACTION_DEADLINE: Duration = Duration::from_secs(180);
 /// Base backoff after a failed extraction attempt (doubled on each consecutive
 /// failure) so a broken provider is not hammered on every 30-second idle tick.
@@ -418,14 +420,14 @@ impl MemoryRuntime {
         ];
         let window = profile.context_window(provider.context_capacity().await);
         let request_tokens = crate::agent::estimate_tokens(&request);
-        if request_tokens + 2048 > window {
+        if request_tokens + EXTRACTION_OUTPUT > window {
             self.record_extraction_failure(through);
             anyhow::bail!("Extraction input exceeds profile context budget; deferred");
         }
         let call = structured::Call {
             messages: &request,
-            output_tokens: 2048,
-            output_ceiling: window.saturating_sub(request_tokens).clamp(2048, 4096),
+            output_tokens: EXTRACTION_OUTPUT,
+            output_ceiling: (EXTRACTION_OUTPUT * structured::GROWTH).min(window - request_tokens),
             context_tokens: window,
         };
         let mut tally = usage::Tally::default();

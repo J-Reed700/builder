@@ -125,53 +125,74 @@ fn price_name(model: &str) -> String {
     parts.join("-")
 }
 
-/// What calls cost, tracking locality per model so mixed local ↔ cloud
-/// escalations price every entry in the session ledger against its own
-/// endpoint. A model without a known price is free on a local endpoint;
-/// anywhere else its cost is unknown, never zero.
+/// What calls cost. A model without a known price is free on a local endpoint;
+/// anywhere else its cost is unknown, never zero. The ledger names models, not
+/// endpoints, so which one a name stands for comes from what this run used,
+/// then from the profiles that name it, then from the endpoint in use.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Costs {
+    /// Whether the endpoint in use is on this machine or its own network.
     pub(crate) local: bool,
-    pub(crate) local_models: BTreeSet<String>,
+    /// The models this run has used.
+    used: Models,
+    /// The models the profiles name.
+    configured: Models,
+}
+
+/// Models by where they run. One name can be in both.
+#[derive(Debug, Clone, Default)]
+struct Models {
+    local: BTreeSet<String>,
+    hosted: BTreeSet<String>,
+}
+
+impl Models {
+    fn note(&mut self, model: &str, local: bool) {
+        if !model.is_empty() {
+            let side = if local {
+                &mut self.local
+            } else {
+                &mut self.hosted
+            };
+            side.insert(model.to_owned());
+        }
+    }
+
+    /// Whether every place `model` is known to run is local; `None` when it is
+    /// not known at all.
+    fn only_local(&self, model: &str) -> Option<bool> {
+        if self.hosted.contains(model) {
+            return Some(false);
+        }
+        self.local.contains(model).then_some(true)
+    }
 }
 
 impl Costs {
-    pub(crate) fn for_profile(profile: &builder_config::Profile) -> Self {
-        let mut costs = Self {
-            local: profile.is_local(),
-            local_models: BTreeSet::new(),
-        };
-        costs.record_local_profile(profile);
+    /// For a session on `profile`, whose ledger can hold models of the other
+    /// profiles from before a switch.
+    pub(crate) fn new(profile: &builder_config::Profile, config: &builder_config::Config) -> Self {
+        let mut costs = Self::default();
+        for configured in config.profiles.values() {
+            let local = configured.is_local();
+            costs.configured.note(&configured.model, local);
+            for model in configured.known_models() {
+                costs.configured.note(&model, local);
+            }
+        }
+        costs.note_route(&profile.model, profile.is_local());
         costs
     }
 
-    /// Seed known local models from `config` so resumed or routed sessions
-    /// price local utility/planner/implementer models at `$0` even after
-    /// escalating to a hosted cloud profile.
-    pub(crate) fn with_config(mut self, config: &builder_config::Config) -> Self {
-        for profile in config.profiles.values() {
-            self.record_local_profile(profile);
-        }
-        self
-    }
-
-    pub(crate) fn record_local_profile(&mut self, profile: &builder_config::Profile) {
-        if !profile.is_local() {
-            return;
-        }
-        if !profile.model.is_empty() {
-            self.local_models.insert(profile.model.clone());
-        }
-        for model in profile.known_models() {
-            self.local_models.insert(model);
-        }
-    }
-
+    /// The conversation goes on with `model`.
     pub(crate) fn note_route(&mut self, model: &str, local: bool) {
         self.local = local;
-        if local && !model.is_empty() {
-            self.local_models.insert(model.to_owned());
-        }
+        self.note_model(model, local);
+    }
+
+    /// A call went to `model`, which need not be the conversation's.
+    pub(crate) fn note_model(&mut self, model: &str, local: bool) {
+        self.used.note(model, local);
     }
 
     /// The estimated USD cost of these tokens on `model`, if its price is known.
@@ -180,8 +201,11 @@ impl Costs {
         let Some((_, input_price, cached_price, output_price)) =
             PRICES.iter().find(|(priced, ..)| *priced == name)
         else {
-            let free =
-                self.local_models.contains(model) || (self.local && self.local_models.is_empty());
+            let free = self
+                .used
+                .only_local(model)
+                .or_else(|| self.configured.only_local(model))
+                .unwrap_or(self.local);
             return free.then_some(0.0);
         };
         let cached = cached.min(prompt);
@@ -717,7 +741,11 @@ impl<W: Write> NdjsonEmitter<W> {
                     "text": text,
                 }));
             }
-            AgentEvent::Model(Event::Usage(usage)) => {
+            AgentEvent::Model(Event::Usage(usage)) | AgentEvent::AuxiliaryUsage { usage, .. } => {
+                let model = match event {
+                    AgentEvent::AuxiliaryUsage { model, .. } => model,
+                    _ => model,
+                };
                 let eff = usage.effective();
                 let prompt = eff.prompt_tokens.unwrap_or(0);
                 let cached = eff.cached_tokens.unwrap_or(0);
@@ -791,16 +819,13 @@ mod tests {
     use builder_core::domain::protocol::Usage;
 
     fn hosted() -> Costs {
-        Costs {
-            local: false,
-            local_models: BTreeSet::new(),
-        }
+        Costs::default()
     }
 
     fn local() -> Costs {
         Costs {
             local: true,
-            local_models: BTreeSet::new(),
+            ..Costs::default()
         }
     }
 
@@ -860,7 +885,7 @@ mod tests {
             model: "qwen3-coder".into(),
             ..builder_config::Profile::default()
         };
-        let mut costs = Costs::for_profile(&local_profile);
+        let mut costs = Costs::new(&local_profile, &builder_config::Config::default());
         assert_eq!(costs.of("qwen3-coder", 1_000_000, 0, 0), Some(0.0));
 
         // Escalate from local -> cloud (`claude-sonnet-4-6`).
@@ -877,6 +902,30 @@ mod tests {
                 .total(&[used("qwen3-coder"), used("unknown-cloud-model")])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_name_that_also_runs_on_a_hosted_endpoint_is_not_taken_for_free() {
+        let profile = |base_url: &str, model: &str| builder_config::Profile {
+            base_url: base_url.into(),
+            model: model.into(),
+            ..builder_config::Profile::default()
+        };
+        let here = profile("http://127.0.0.1:8080/v1", "qwen3-32b");
+        let hosted = profile("https://api.example.com/v1", "qwen3-32b");
+        let mut config = builder_config::Config::default();
+        config.profiles.insert("here".into(), here.clone());
+        config.profiles.insert("hosted".into(), hosted.clone());
+
+        assert_eq!(Costs::new(&hosted, &config).of("qwen3-32b", 1, 0, 0), None);
+        let mut costs = Costs::new(&here, &config);
+        assert_eq!(costs.of("qwen3-32b", 1, 0, 0), Some(0.0));
+        costs.note_route("qwen3-32b", false);
+        assert_eq!(costs.of("qwen3-32b", 1, 0, 0), None);
+
+        // A resumed session's ledger can name a model no profile has any more.
+        assert_eq!(Costs::new(&here, &config).of("removed", 1, 0, 0), Some(0.0));
+        assert_eq!(Costs::new(&hosted, &config).of("removed", 1, 0, 0), None);
     }
 
     #[test]

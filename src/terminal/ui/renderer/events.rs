@@ -26,7 +26,7 @@ impl Renderer {
             // Auxiliary calls (compaction fragments, user memory) are already
             // recorded in the session ledger and must never pollute turn
             // telemetry or the main context meter.
-            AgentEvent::AuxiliaryUsage(_) | AgentEvent::ContextUpdated(_) => {}
+            AgentEvent::AuxiliaryUsage { .. } | AgentEvent::ContextUpdated(_) => {}
             // A main request is starting, so any compaction before it is over,
             // including one that failed or was cancelled without `Compacted`.
             AgentEvent::PromptSize { tokens } => {

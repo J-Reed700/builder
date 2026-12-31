@@ -277,6 +277,27 @@ async fn an_empty_reply_is_not_shown_back_as_an_empty_turn() {
 }
 
 #[tokio::test]
+async fn a_cut_off_reply_is_given_more_until_the_ceiling() {
+    for (replies, answered) in [
+        (vec![None, None, None, Some(r#"{"add":[]}"#)], true),
+        (vec![None; 8], false),
+    ] {
+        let provider = Scripted::new(&replies);
+        let messages = task();
+        let call = Call {
+            messages: &messages,
+            output_tokens: 100,
+            output_ceiling: 700,
+            context_tokens: estimate_tokens(&messages) + 10_000,
+        };
+        let reply = ask::<Update, _>(&provider, call, none, &mut |_| {}).await;
+        assert_eq!(reply.is_ok(), answered);
+        let rooms: Vec<_> = provider.requests().iter().map(|(_, room)| *room).collect();
+        assert_eq!(rooms, vec![100, 200, 400, 700]);
+    }
+}
+
+#[tokio::test]
 async fn a_larger_retry_stays_within_the_window() {
     let provider = Scripted::new(&[None, Some(r#"{"add":[]}"#)]);
     let messages = task();

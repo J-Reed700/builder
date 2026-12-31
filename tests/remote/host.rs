@@ -3927,6 +3927,13 @@ fn zero_clocks(value: &mut Value) {
             for (key, entry) in map.iter_mut() {
                 if matches!(key.as_str(), "updated_at" | "created_at") {
                     *entry = json!(0);
+                } else if key == "context" && entry.is_object() {
+                    // The estimate covers the prompt and the tool definitions,
+                    // which name this machine's folders and shell.
+                    for size in ["conversation", "overhead"] {
+                        assert!(entry[size].is_u64(), "{entry}");
+                        entry[size] = json!(0);
+                    }
                 } else {
                     zero_clocks(entry);
                 }

@@ -480,6 +480,9 @@ pub struct TuiState {
     pub live_turn_input: String,
     pub live_turn_cursor: usize,
     active_turn: Option<ActiveTurn>,
+    /// Where in the transcript each turn of the journal starts, by the
+    /// sequence number of the message that started it.
+    turn_starts: Vec<(i64, usize)>,
 }
 
 impl Default for TuiState {
@@ -517,6 +520,7 @@ impl TuiState {
             live_turn_input: String::new(),
             live_turn_cursor: 0,
             active_turn: None,
+            turn_starts: Vec::new(),
         }
     }
 
@@ -578,6 +582,7 @@ impl TuiState {
 
     pub fn clear_transcript(&mut self) {
         self.transcript.clear();
+        self.turn_starts.clear();
         self.todos = None;
         self.modified_files.clear();
         self.rendered.take();
@@ -599,31 +604,30 @@ impl TuiState {
         if matches!(self.transcript.last(), Some(TranscriptEntry::Assistant(_))) {
             self.transcript.pop();
         }
+        let shown = self.transcript.len();
+        for (_, start) in &mut self.turn_starts {
+            *start = shown.min(*start);
+        }
         self.meta.paused = false;
         self.working = None;
         self.scroll_from_bottom = 0;
         self.snap_to_entry_top = None;
     }
 
-    /// Remove the last `turns` user turns (and everything emitted after them)
-    /// from the transcript when `/undo` or `/rewind` rewinds the journal.
-    pub fn rewind_turns(&mut self, turns: usize) {
-        if turns == 0 {
-            return;
-        }
-        let mut remaining = turns;
-        let mut cutoff = None;
-        for (idx, entry) in self.transcript.iter().enumerate().rev() {
-            if matches!(entry, TranscriptEntry::User { .. }) {
-                remaining -= 1;
-                if remaining == 0 {
-                    cutoff = Some(idx);
-                    break;
-                }
-            }
-        }
-        if let Some(idx) = cutoff {
-            self.transcript.truncate(idx);
+    /// What is shown from here on belongs to the turn that message `seq` of
+    /// the journal started. Not every turn has a card of the user's: a
+    /// background subagent's report starts one too.
+    pub fn mark_turn(&mut self, seq: i64) {
+        self.turn_starts.push((seq, self.transcript.len()));
+    }
+
+    /// `/undo` or `/rewind` took back the journal from message `cutoff` on:
+    /// remove what the turns since then showed. A turn that was never marked
+    /// leaves the transcript as it is, rather than take one that still counts.
+    pub fn rewind_to(&mut self, cutoff: i64) {
+        if let Some(at) = self.turn_starts.iter().position(|(seq, _)| *seq >= cutoff) {
+            self.transcript.truncate(self.turn_starts[at].1);
+            self.turn_starts.truncate(at);
             self.rendered.take();
         }
         self.meta.paused = false;
@@ -812,7 +816,7 @@ impl TuiState {
             // Auxiliary calls (compaction fragments, user memory) are recorded
             // in the session usage ledger and must not overwrite main-turn
             // telemetry or the context meter.
-            AgentEvent::AuxiliaryUsage(_) => {}
+            AgentEvent::AuxiliaryUsage { .. } => {}
             AgentEvent::ContextUpdated(accounting) => {
                 self.meta.set_context(accounting);
             }
@@ -1287,9 +1291,13 @@ impl TuiState {
                         }
                     }
                 }
+                // A summary request carries a part of the history, not the
+                // conversation the gauge measures.
+                let summarizing = self.active_turn.as_ref().is_some_and(|t| t.compacting);
                 if self.meta.context.is_none()
                     && let Some(prompt) = eff.prompt_tokens
                     && prompt > 0
+                    && !summarizing
                 {
                     self.meta.context_used = prompt as usize;
                 }
@@ -1780,6 +1788,26 @@ mod tests {
     use builder_app::agent::SummaryStage;
 
     #[test]
+    fn a_summary_request_does_not_move_the_context_meter() {
+        let usage = |tokens| {
+            AgentEvent::Model(ModelEvent::Usage(builder_core::domain::protocol::Usage {
+                prompt_tokens: Some(tokens),
+                ..Default::default()
+            }))
+        };
+        let mut state = TuiState::new(SessionMeta::default());
+        state.apply_agent_event(AgentEvent::Compacting {
+            before: 240_000,
+            context_tokens: 260_096,
+        });
+        state.apply_agent_event(usage(61_800));
+        assert_eq!(state.meta.context_used, 240_000);
+        state.apply_agent_event(AgentEvent::PromptSize { tokens: 90_000 });
+        state.apply_agent_event(usage(88_000));
+        assert_eq!(state.meta.context_used, 88_000);
+    }
+
+    #[test]
     fn auto_compact_reports_threshold_as_percentage_and_syncs_context_meter() {
         let mut state = TuiState::new(SessionMeta {
             context_used: 832_200,
@@ -1843,6 +1871,50 @@ mod tests {
     }
 
     #[test]
+    fn a_rewind_takes_back_only_what_its_turns_showed() {
+        let users = |state: &TuiState| -> Vec<String> {
+            state
+                .transcript
+                .iter()
+                .filter_map(|entry| match entry {
+                    TranscriptEntry::User { text } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut state = TuiState::new(SessionMeta::default());
+        state.push_output_text("Welcome", SystemTone::Info);
+        state.mark_turn(2);
+        state.push_user_message("first");
+        state.push_restored_assistant("one");
+        state.mark_turn(4);
+        state.push_user_message("second");
+        state.push_restored_assistant("two");
+        // A subagent's report starts a turn without a card of the user's.
+        state.mark_turn(6);
+        state.push_output_text("1 background subagent finished", SystemTone::Info);
+        state.push_restored_assistant("about the report");
+        let before_report = state.transcript.len() - 2;
+
+        state.rewind_to(6);
+        assert_eq!(state.transcript.len(), before_report);
+        assert_eq!(users(&state), ["first", "second"]);
+
+        // What is said about the rewind stays, and goes with an earlier one.
+        state.push_output_text("Undid last turn", SystemTone::Info);
+        assert_eq!(state.transcript.len(), before_report + 1);
+        state.rewind_to(4);
+        assert_eq!(users(&state), ["first"]);
+
+        // Nothing marked since: the transcript is left alone.
+        let shown = state.transcript.len();
+        state.rewind_to(4);
+        assert_eq!(state.transcript.len(), shown);
+        state.rewind_to(2);
+        assert_eq!(state.transcript.len(), 1, "the welcome is no turn's");
+    }
+
+    #[test]
     fn tui_state_uses_canonical_context_accounting_and_handles_all_phase1_events() {
         use builder_app::agent::{MacroPhase, TransitionReason};
         use builder_core::domain::context::{ContextAccounting, ContextLevel};
@@ -1889,13 +1961,17 @@ mod tests {
         );
 
         // 4. AuxiliaryUsage must NOT overwrite context meter or turn telemetry.
-        state.apply_agent_event(AgentEvent::AuxiliaryUsage(Usage {
-            prompt_tokens: Some(3_333),
-            completion_tokens: Some(222),
-            cached_tokens: Some(1_111),
-            cache_creation_tokens: None,
-            timings: None,
-        }));
+        state.apply_agent_event(AgentEvent::AuxiliaryUsage {
+            model: "m".into(),
+            local: true,
+            usage: Usage {
+                prompt_tokens: Some(3_333),
+                completion_tokens: Some(222),
+                cached_tokens: Some(1_111),
+                cache_creation_tokens: None,
+                timings: None,
+            },
+        });
         assert_eq!(state.meta.context_used, 80_000);
 
         // 5. Timings-only main Usage populates turn telemetry via Usage::effective().

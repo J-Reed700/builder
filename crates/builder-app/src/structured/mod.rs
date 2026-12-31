@@ -14,8 +14,8 @@
 //!   read is set aside with its reason, and the others stand.
 //!
 //! [`ask`] settles every reply by one rule. A reply cut off at its output
-//! limit is sent once more with twice the room, within the call's ceiling. A
-//! reply with a problem (no object, a required field missing or malformed, an
+//! limit is sent again with twice the room each time, up to the call's
+//! ceiling. A reply with a problem (no object, a required field missing or malformed, an
 //! entry set aside, or a refusal from the caller's check) gets a correction
 //! turn that names each problem by its JSON path and asks again only for the
 //! properties concerned; only those are taken from its reply. Corrections stop
@@ -116,13 +116,17 @@ impl fmt::Display for Unusable {
 
 impl std::error::Error for Unusable {}
 
+/// How many times its reservation a cut-off reply may grow to, where the window
+/// has the room.
+pub const GROWTH: usize = 8;
+
 /// One structured call: the conversation that asks, and its room.
 #[derive(Debug, Clone, Copy)]
 pub struct Call<'a> {
     pub messages: &'a [Message],
     /// The answer's reservation, in tokens.
     pub output_tokens: usize,
-    /// The most a cut-off reply is given when it is sent once more.
+    /// The most a cut-off reply is given when it is sent again.
     pub output_ceiling: usize,
     /// The window a correction must fit, beside its answer's reservation.
     pub context_tokens: usize,
@@ -167,7 +171,7 @@ pub async fn ask<T: Answer, P: Provider>(
     unreachable!("the last round returns")
 }
 
-/// One request, sent once more with twice the room if it is cut off, within
+/// One request, sent again with twice the room each time it is cut off, up to
 /// the ceiling and the room `messages` leave in the window.
 async fn send<P: Provider>(
     provider: &P,
@@ -175,22 +179,22 @@ async fn send<P: Provider>(
     messages: &[Message],
     emit: &mut dyn FnMut(Event),
 ) -> Result<String> {
-    let larger = call
-        .output_tokens
-        .saturating_mul(2)
-        .min(call.output_ceiling)
-        .min(
-            call.context_tokens
-                .saturating_sub(estimate_tokens(messages)),
-        );
-    let reply = match provider
-        .complete_json(messages, call.output_tokens, emit)
-        .await
-    {
-        Err(error) if error.is::<OutputLimit>() && larger > call.output_tokens => {
-            provider.complete_json(messages, larger, emit).await?
+    let most = call.output_ceiling.min(
+        call.context_tokens
+            .saturating_sub(estimate_tokens(messages)),
+    );
+    let mut output = call.output_tokens;
+    let reply = loop {
+        match provider.complete_json(messages, output, emit).await {
+            Err(error) if error.is::<OutputLimit>() => {
+                let larger = output.saturating_mul(2).min(most);
+                if larger <= output {
+                    return Err(error);
+                }
+                output = larger;
+            }
+            reply => break reply?,
         }
-        reply => reply?,
     };
     // Tool calls in reply to a tool-free request carry no answer; the reader
     // then finds no object and the correction says so.

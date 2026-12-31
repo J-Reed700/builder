@@ -641,6 +641,29 @@ describe('date-grouped sessions, hover quick actions, and sidebar persistence', 
     expect(app.get('context-fill').getAttribute('data-level')).toBe('crit');
   });
 
+  test('between runs the inspector meter uses the window the model really has', async () => {
+    const context = { conversation: 10000, images: 0, overhead: 2000, reserved_output: 16000, window: 131072, window_known: false, compact_at_percent: 80, calibrated: true };
+    const detail = (id, model) => ({ id, title: id, profile: 'local', model, overrides: [], override_warnings: [], archived: false, tip: 1, context });
+    app = await boot({
+      chats: [chat('listed', 'Listed'), chat('ran', 'Ran')],
+    });
+    route('/api/models', { profile: 'local', models: [{ id: 'listed-model', context_window: 32000 }] });
+    app.details.set('listed', detail('listed', 'listed-model'));
+    app.details.set('ran', detail('ran', 'unlisted-model'));
+    app.state.states = [{
+      session: 'ran', run_id: 'r1', phase: 'complete', notices: [], transcript_version: 1,
+      context: { ...context, window: 64000, window_known: undefined },
+    }];
+    await app.login();
+    await app.open('listed');
+    await app.click('inspector-toggle');
+    // The list says 32k, not the assumed 131k, and the reserve shrinks with it.
+    expect(app.get('context-label').textContent).toBe('20.0k / 32.0k (62%)');
+    await app.open('ran');
+    await app.poll();
+    expect(app.get('context-label').textContent).toBe('28.0k / 64.0k (43%)');
+  });
+
   test('switching model after a completed run updates inspector from app.info.context instead of stale run context', async () => {
     app = await boot({
       chats: [chat('ctx2', 'Switched chat')],

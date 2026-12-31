@@ -102,7 +102,14 @@ mod progress_tests {
         };
         assert!(
             progress
-                .observe(AgentEvent::AuxiliaryUsage(aux), now)
+                .observe(
+                    AgentEvent::AuxiliaryUsage {
+                        model: "m".into(),
+                        local: true,
+                        usage: aux
+                    },
+                    now
+                )
                 .is_none()
         );
         assert_eq!(progress.total_tokens, 1_080);

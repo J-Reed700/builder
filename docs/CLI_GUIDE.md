@@ -599,8 +599,8 @@ A failed request is tried up to `max_attempts` times:
   `idle_timeout_secs` to fail sooner.
 - If the reply was empty or its tool call was malformed, the model is told what was
   wrong.
-- If the reply was cut off by `max_output_tokens`, it gets one more try with a
-  higher limit.
+- If the reply was cut off by `max_output_tokens`, it is tried again with twice the
+  limit, and again, for as long as the context window has room.
 
 If Buildog is stopped while a command or an edit is running, it does not run it
 again. It shows you what was interrupted and waits.
