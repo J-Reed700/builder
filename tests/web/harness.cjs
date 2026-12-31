@@ -83,6 +83,10 @@ async function boot(options = {}) {
     if (history) return response({ entries: messages.get(history[1]) || [], next_before: null });
     const detail = url.pathname.match(/^\/api\/sessions\/([^/]+)$/);
     if (detail && method === 'GET') return response(details.get(detail[1]));
+    if (detail && body.action === 'plan_mode') {
+      details.set(detail[1], { ...details.get(detail[1]), plan_mode: body.on });
+      return response(details.get(detail[1]));
+    }
     if (/^\/api\/sessions\/[^/]+\/routing$/.test(url.pathname)) return response(structuredClone(options.routing ?? fixture('routing')));
     if (url.pathname === '/api/commands') return response(fixture('commands'));
     if (url.pathname === '/api/models') return response(fixture('models'));

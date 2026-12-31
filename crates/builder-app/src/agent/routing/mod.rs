@@ -315,6 +315,9 @@ pub struct MacroPhaseRouter {
     /// there, a resumed one included, rather than on the configured reviewer.
     /// Read only while that review lasts ([`Standing::reviewing`]).
     review_profile: Option<String>,
+    /// The phase's role waits for a run to take it up
+    /// ([`Self::leave_role_to_next_run`]).
+    role_pending: bool,
 }
 
 impl MacroPhaseRouter {
@@ -351,6 +354,7 @@ impl MacroPhaseRouter {
             workflow: None,
             resumed: false,
             review_profile: None,
+            role_pending: false,
         }
     }
 
@@ -370,6 +374,7 @@ impl MacroPhaseRouter {
             escalated,
             reviewing,
             review_profile: self.review_profile().map(str::to_owned),
+            role_pending: self.role_pending,
             stall_handoff: self.stall_handoff,
             workflow: self
                 .workflow
@@ -394,7 +399,9 @@ impl MacroPhaseRouter {
     /// A review `/escalate <profile>` asked for goes back to that profile, and
     /// a review takes the reviewer again even where the session chose a model
     /// ([`Self::starting_on_chosen_model`]): the escalation was the later
-    /// choice. A phase whose role the profile no longer names resumes as
+    /// choice; so does a phase set between runs
+    /// ([`RoutingRecord::role_pending`]) with its role. A phase whose role the
+    /// profile no longer names resumes as
     /// implementation, and a workflow without a reviewer to review with goes
     /// on implementing: the record is from when the profile said otherwise.
     pub fn restore(&mut self, saved: &RoutingRecord) {
@@ -429,9 +436,10 @@ impl MacroPhaseRouter {
             plan_mode: saved.plan_mode,
             escalated: saved.escalated && reviewing,
             reviewing: saved.reviewing && reviewing,
-            entered: self.standing.entered && !reviewing,
+            entered: self.standing.entered && !reviewing && !saved.role_pending,
             refusal_told: false,
         };
+        self.role_pending = saved.role_pending;
         self.stall_handoff = saved.stall_handoff;
         self.workflow = saved.workflow.map(|workflow| {
             AutomatedPlanWorkflow::resume(if has_reviewer {
@@ -456,9 +464,18 @@ impl MacroPhaseRouter {
             escalated: false,
             reviewing: false,
             review_profile: None,
+            role_pending: false,
             stall_handoff: 0,
             workflow: None,
         });
+    }
+
+    /// The phase was set on a session no run is on: its role is taken up by
+    /// the next run, from the record ([`RoutingRecord::role_pending`]).
+    pub fn leave_role_to_next_run(&mut self) {
+        self.generation += 1;
+        self.standing.entered = false;
+        self.role_pending = true;
     }
 
     /// The automated workflow in progress, if any.
@@ -643,6 +660,7 @@ impl MacroPhaseRouter {
         );
         self.generation += 1;
         self.standing = proposal.next;
+        self.role_pending = false;
         self.review_profile = proposal.review_profile;
         self.unavailable.extend(proposal.failed);
         self.resumed = false;

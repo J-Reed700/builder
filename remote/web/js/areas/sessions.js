@@ -108,6 +108,44 @@ export async function sessions(more = false) {
   renderSessions();
 }
 
+// Plan modes chosen here that the host has not saved, by chat, and the requests
+// that save them, one after the other so that the last choice wins.
+const unsavedPlans = new Map(), PLAN_SAVE_TRIES = 5;
+let planSaves = Promise.resolve();
+
+/** The plan mode was chosen: it is saved with the chat at once, since what goes by the saved mode without a run (an MCP app's tool call) has to follow it. A new chat has no place for it until its first run. */
+export function setPlanMode(on) {
+  app.planMode = on; controls();
+  if (app.selected) { unsavedPlans.set(app.selected, { on, tries: 0 }); savePlanModes(); }
+}
+
+/** Save what is not saved yet; resolves once that was tried. */
+export function savePlanModes() {
+  if (unsavedPlans.size) planSaves = planSaves.then(async () => { for (const id of [...unsavedPlans.keys()]) await savePlanMode(id); });
+  return planSaves;
+}
+
+/** A run that carries the plan mode saves it itself. */
+export function planModeSent(id) { unsavedPlans.delete(id); }
+
+async function savePlanMode(id) {
+  const version = app.connection;
+  // A running turn keeps the mode it began in: the host takes no change until it ends, and the refresh that says so tries again.
+  const working = () => ['running', 'awaiting_approval', 'maintaining'].includes(app.states.find(s => s.session === id)?.phase);
+  for (let change; (change = unsavedPlans.get(id)) && !working();) {
+    try {
+      const result = await api(`sessions/${id}`, { action: 'plan_mode', on: change.on });
+      if (id === app.selected) { app.info = result; controls(); }
+    } catch (e) {
+      if (version !== app.connection) return;
+      // Also the answer while a run goes on that this page has not seen start, or is only just over.
+      if (e.status === 409 && ++change.tries < PLAN_SAVE_TRIES) { setTimeout(savePlanModes, 1000); return; }
+      error(`Plan mode was not saved: ${e.message}`);
+    }
+    if (unsavedPlans.get(id) === change) unsavedPlans.delete(id);
+  }
+}
+
 export async function metadata() {
   if (!app.selected) return;
   const id = app.selected, version = app.epoch, result = await api(`sessions/${id}`);
@@ -116,7 +154,7 @@ export async function metadata() {
   app.info = result;
   // The chat's saved plan mode is taken when it opens; after that the toggle
   // is this tab's, and every run sends it.
-  if (app.planFor !== id) { app.planFor = id; app.planMode = Boolean(result.plan_mode); }
+  if (app.planFor !== id) { app.planFor = id; app.planMode = unsavedPlans.get(id)?.on ?? Boolean(result.plan_mode); }
   $('title').textContent = app.info.title; controls();
   // Said when the chat opens, not on every refresh of its state; together,
   // since each notice replaces the one before.
@@ -152,4 +190,4 @@ $('more-sessions').onclick = guard(() => sessions(true));
 $('search').oninput = () => { clearTimeout(searchTimer); searchTimer = setTimeout(guard(() => sessions()), 250); };
 $('chat-filter').onchange = guard(() => sessions());
 
-export function resetSessions() { clearTimeout(searchTimer); searchTimer = null; listVersion++; sessionsCache.delete($('sessions')); rowNodes.clear(); }
+export function resetSessions() { unsavedPlans.clear(); clearTimeout(searchTimer); searchTimer = null; listVersion++; sessionsCache.delete($('sessions')); rowNodes.clear(); }

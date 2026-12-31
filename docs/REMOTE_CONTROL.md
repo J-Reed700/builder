@@ -125,6 +125,7 @@ All other `/api/*` requests go to the connected computer.
 | `set_overrides` | `model`, `set`, `unset`, `clear` |
 | `switch_profile` | `profile`, `model` |
 | `escalate` | |
+| `plan_mode` | `on` |
 
 With `restore_files`, a host in `ask` mode first answers `409` with the list of files.
 Send the request again with `confirm: true`.

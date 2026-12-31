@@ -6,7 +6,7 @@ import { active, app, busy, compacting, draftKey, state, workspaceQuery } from '
 import { refresh, resetIdle } from './connection.js';
 import { renderAttachments } from './files.js';
 import { notifyMcpAppApproval } from './mcp_apps.js';
-import { openSession, renderSessions, sessions } from './sessions.js';
+import { openSession, planModeSent, renderSessions, savePlanModes, sessions, setPlanMode } from './sessions.js';
 import { getCommands, runHostCommand } from './shell.js';
 
 let popoverItems = [], popoverIndex = 0, fileSearchTimer = null, fileSearchVersion = 0;
@@ -126,7 +126,13 @@ export async function run(action, options = {}) {
     ...(options.auto_execute ? { auto_execute: true } : {}),
     ...(sendsMessage && app.attachments.length ? { attachments: [...app.attachments] } : {}),
   };
-  try { await accepted(await api('run', runBody)); }
+  try {
+    // A change of the chat still on its way would refuse the run.
+    await savePlanModes();
+    if (version !== app.connection) return;
+    planModeSent(id);
+    await accepted(await api('run', runBody));
+  }
   catch (e) {
     if (version !== app.connection) return;
     if (queuedSend) queued.delete(key);
@@ -188,15 +194,18 @@ async function approve(allow, scope) {
     if (!isRun) app.mcpAppApprovals = app.mcpAppApprovals.filter(a => a.id !== renderedId);
     if (mcpTarget) notifyMcpAppApproval(mcpTarget, allow, response);
     await refresh();
-  } catch (e) { error(e.message); }
+  } catch (e) {
+    error(e.message);
+    if (mcpTarget) notifyMcpAppApproval(mcpTarget, allow, null, e.message);
+  }
   finally { buttons.forEach(id => { $(id).disabled = false; }); }
 }
 $('allow').onclick = () => approve(true, 'once'); $('deny').onclick = () => approve(false);
 $('allow-grant').onclick = () => approve(true, 'grant');
 document.querySelectorAll('[data-prompt]').forEach(button => { button.onclick = () => { $('prompt').value = button.dataset.prompt; autoGrowPrompt(); saveDraft(); $('prompt').focus(); }; });
-// Plan mode is saved with the chat: the toggle starts from it, and each run sends it.
-$('plan-toggle').onclick = () => { app.planMode = !app.planMode; controls(); };
-$('execute-plan').onclick = () => { app.planMode = false; controls(); };
+// Plan mode is saved with the chat: the toggle starts from it and saves it, and each run sends it.
+$('plan-toggle').onclick = () => setPlanMode(!app.planMode);
+$('execute-plan').onclick = () => setPlanMode(false);
 $('auto-execute-plan').onclick = () => {
   app.planMode = false; controls();
   const extra = $('prompt').value.trim();

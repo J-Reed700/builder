@@ -7,8 +7,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     path::Path,
-    sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
 use tauri::{
     AppHandle, LogicalSize, Manager, PhysicalPosition, PhysicalSize, Rect, Webview, WebviewUrl,
@@ -23,6 +26,8 @@ const SMALLEST: (f64, f64) = (900.0, 480.0);
 const SHARES: std::ops::RangeInclusive<f64> = 0.3..=0.7;
 /// Highlights the element under the pointer and reports the one clicked.
 const PICK: &str = include_str!("pick.js");
+/// Opens links to other sites in the user's browser.
+const LINKS: &str = include_str!("links.js");
 
 /// Whether `url` points to a loopback host on this computer using `http` or `https`.
 fn is_loopback_origin(url: &Url) -> bool {
@@ -35,25 +40,72 @@ fn is_loopback_origin(url: &Url) -> bool {
     here && matches!(url.scheme(), "http" | "https")
 }
 
-/// How the preview webview handles a navigation attempt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NavigationAction {
-    /// Loopback `http`/`https` origin allowed inside the preview webview.
-    Allow,
-    /// Non-loopback `http`/`https` link: hand off to the user's browser and block in preview.
-    OpenOutside,
-    /// Disallowed scheme (`data:`, `blob:`, `file:`, `javascript:`, `about:`, etc.).
-    Deny,
+/// Whether `url` is a page of another computer.
+fn is_elsewhere(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https") && !is_loopback_origin(url)
 }
 
-fn navigation_action(to: &Url) -> NavigationAction {
-    if is_loopback_origin(to) {
-        NavigationAction::Allow
-    } else if matches!(to.scheme(), "http" | "https") {
-        NavigationAction::OpenOutside
-    } else {
-        NavigationAction::Deny
+/// Whether [`WebviewBuilder::on_navigation`] is asked about the frames of a page
+/// too, which it does not tell from the page itself. On Windows it is not.
+const ASKED_ABOUT_FRAMES: bool = !cfg!(windows);
+
+/// Whether the preview may go to `to`. The user's app may show any site in a
+/// frame (a video, a payment form), so where a frame looks like the page, a site
+/// elsewhere is let through here and [`Visit`] brings the page itself back.
+fn may_navigate(to: &Url, frames: bool) -> bool {
+    match to.scheme() {
+        "http" | "https" => frames || is_loopback_origin(to),
+        // What a page makes itself: `srcdoc`, an empty frame, a generated file.
+        "about" | "blob" | "data" => true,
+        // `file:`, `javascript:` and other programs' schemes.
+        _ => false,
     }
+}
+
+/// Two departures within this are a page that leaves whenever it is shown.
+const LEAVES_AGAIN: Duration = Duration::from_secs(5);
+
+/// Keeps the page of a preview on this computer.
+struct Visit {
+    /// The last page of the user's app that loaded.
+    last: Url,
+    /// When the page last went elsewhere.
+    left: Option<Instant>,
+}
+
+impl Visit {
+    /// Where the preview goes instead of `url`, which its page (never a frame
+    /// of it) has begun to show: back to the user's app when that is a site
+    /// elsewhere, or to an empty page when the app leaves again at once.
+    fn started(&mut self, url: &Url, now: Instant) -> Option<Url> {
+        if !is_elsewhere(url) {
+            return None;
+        }
+        let again = self
+            .left
+            .replace(now)
+            .is_some_and(|left| now.duration_since(left) < LEAVES_AGAIN);
+        if again {
+            return Url::parse("about:blank").ok();
+        }
+        Some(self.last.clone())
+    }
+
+    fn finished(&mut self, url: &Url) {
+        if is_loopback_origin(url) {
+            self.last = url.clone();
+        }
+    }
+}
+
+/// Say why the preview did not go to `url`. Nothing opens by itself: that the
+/// user clicked is not known here, and a link they click does not get here
+/// (`links.js`).
+fn tell_kept(app: &AppHandle, id: u32, url: &Url) {
+    let site = url.host_str().unwrap_or_default();
+    let text =
+        format!("The preview shows only apps running on this computer, so it did not go to {site}");
+    tell(app, id, json!({ "type": "notice", "text": text }));
 }
 
 /// Consume an active picking state (`true -> false`). Returns `false` when the
@@ -154,34 +206,55 @@ fn create(app: &AppHandle, project: &Project, url: Url) -> Result<()> {
 
     let room = page.size()?;
     let chat = chat_width(room.width, *locked(&project.share));
-    let handle = app.clone();
+    let (handle, asked) = (app.clone(), app.clone());
+    let visit = Mutex::new(Visit {
+        last: url.clone(),
+        left: None,
+    });
     let preview = WebviewBuilder::new(format!("preview-{id}"), WebviewUrl::External(url))
         .initialization_script(PICK)
+        .initialization_script_for_all_frames(LINKS)
         .auto_resize()
         // The user is still in the chat.
         .focused(false)
         .devtools(true)
-        .on_navigation(|to| match navigation_action(to) {
-            NavigationAction::Allow => true,
-            NavigationAction::OpenOutside => {
-                open_outside(to);
-                false
+        .on_navigation(move |to| {
+            let allowed = may_navigate(to, ASKED_ABOUT_FRAMES);
+            if !allowed && is_elsewhere(to) {
+                tell_kept(&asked, id, to);
             }
-            NavigationAction::Deny => false,
+            allowed
         })
         .on_new_window(|url, _| {
             open_outside(&url);
             NewWindowResponse::Deny
         })
         .on_download(|_, _| true)
-        .on_page_load(move |_, load| {
+        .on_page_load(move |view, load| {
             if let Some(project) = handle.state::<Desktop>().project(id)
                 && reset_picking_on_load(&project.picking, load.event())
             {
                 tell(&handle, id, json!({ "type": "pick-ended" }));
             }
-            if load.event() == PageLoadEvent::Finished {
-                tell(&handle, id, json!({ "type": "preview", "url": load.url() }));
+            let url = load.url();
+            match load.event() {
+                PageLoadEvent::Started => {
+                    let back = locked(&visit).started(url, Instant::now());
+                    if let Some(back) = back {
+                        tell_kept(&handle, id, url);
+                        // Not from inside the web view's own report.
+                        tauri::async_runtime::spawn(async move {
+                            if let Err(error) = view.navigate(back) {
+                                eprintln!("Could not bring the preview back: {error}");
+                            }
+                        });
+                    }
+                }
+                PageLoadEvent::Finished if is_loopback_origin(url) => {
+                    locked(&visit).finished(url);
+                    tell(&handle, id, json!({ "type": "preview", "url": url }));
+                }
+                PageLoadEvent::Finished => {}
             }
         });
     let (position, rest) = right_of(room, chat);
@@ -260,7 +333,11 @@ pub fn pick(app: &AppHandle, project: &Project, on: bool) -> Result<()> {
 
 pub async fn reload(app: &AppHandle, project: &Project) -> Result<()> {
     let view = view(app, project.id).context("The preview is closed")?;
-    check(&view.url()?).await?;
+    let url = view.url()?;
+    if !is_loopback_origin(&url) {
+        bail!("The preview is empty. Type your app's address to show it again.");
+    }
+    check(&url).await?;
     cancel_picking(app, project);
     Ok(view.reload()?)
 }
@@ -386,51 +463,78 @@ mod tests {
         assert_eq!(element.text.chars().count(), 300);
     }
 
+    fn urls<const N: usize>(all: [&str; N]) -> [Url; N] {
+        all.map(|url| Url::parse(url).unwrap())
+    }
+
     #[test]
-    fn preview_navigation_only_allows_loopback_origins() {
-        for allowed in [
+    fn a_page_may_frame_any_site_and_what_it_makes_itself() {
+        for url in urls([
             "http://localhost:3000/",
             "https://localhost:8443/app",
             "http://127.0.0.1:5173/page",
             "http://[::1]:3000/",
             "http://0.0.0.0:8000/",
-        ] {
-            let url = Url::parse(allowed).unwrap();
-            assert_eq!(
-                navigation_action(&url),
-                NavigationAction::Allow,
-                "expected loopback origin to be allowed: {allowed}"
-            );
-        }
-
-        for external in [
-            "https://example.com/",
-            "http://evil.test/phish",
-            "http://localhost.evil.com:3000/",
-            "http://192.168.1.5:3000/",
-        ] {
-            let url = Url::parse(external).unwrap();
-            assert_eq!(
-                navigation_action(&url),
-                NavigationAction::OpenOutside,
-                "expected external http/https URL to open outside: {external}"
-            );
-        }
-
-        for denied in [
-            "data:text/html,<script>alert(1)</script>",
+            "about:blank",
+            "about:srcdoc",
+            "data:text/html,<p>hi</p>",
             "blob:http://localhost:3000/550e8400-e29b-41d4-a716-446655440000",
+        ]) {
+            assert!(
+                may_navigate(&url, true) && may_navigate(&url, false),
+                "{url}"
+            );
+            assert!(!is_elsewhere(&url), "{url}");
+        }
+        for url in urls([
+            "https://example.com/",
+            "http://localhost.example.com:3000/",
+            "http://192.168.1.5:3000/",
+        ]) {
+            assert!(may_navigate(&url, true), "{url} in a frame");
+            assert!(!may_navigate(&url, false), "{url} as the page");
+            assert!(is_elsewhere(&url), "{url}");
+        }
+        for url in urls([
             "file:///etc/passwd",
             "javascript:alert(1)",
-            "about:blank",
-        ] {
-            let url = Url::parse(denied).unwrap();
-            assert_eq!(
-                navigation_action(&url),
-                NavigationAction::Deny,
-                "expected non-http(s) scheme to be denied: {denied}"
+            "mailto:a@example.com",
+            "vscode://file/etc/passwd",
+        ]) {
+            assert!(
+                !may_navigate(&url, true) && !may_navigate(&url, false),
+                "{url}"
             );
         }
+    }
+
+    #[test]
+    fn a_page_that_leaves_this_computer_is_brought_back() {
+        let [first, cart, elsewhere, blank] = urls([
+            "http://localhost:3000/",
+            "http://localhost:3000/cart",
+            "https://example.com/pay",
+            "about:blank",
+        ]);
+        let start = Instant::now();
+        let mut visit = Visit {
+            last: first.clone(),
+            left: None,
+        };
+        assert_eq!(visit.started(&cart, start), None);
+        visit.finished(&cart);
+        assert_eq!(visit.started(&elsewhere, start), Some(cart.clone()));
+        // The web view may report the site it is leaving once more.
+        visit.finished(&elsewhere);
+        visit.finished(&cart);
+
+        // An app that leaves whenever it loads is not loaded forever.
+        let soon = start + Duration::from_secs(1);
+        assert_eq!(visit.started(&elsewhere, soon), Some(blank.clone()));
+        assert_eq!(visit.started(&blank, soon), None);
+        visit.finished(&blank);
+        let later = soon + LEAVES_AGAIN;
+        assert_eq!(visit.started(&elsewhere, later), Some(cart));
     }
 
     #[test]

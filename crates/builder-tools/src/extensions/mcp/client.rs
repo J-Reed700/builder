@@ -21,7 +21,7 @@ use super::{
 use crate::{
     security::{
         redact,
-        sandbox::{self, SandboxPolicy},
+        sandbox::{self, SandboxPolicy, SandboxedCommand},
     },
     workspace::{SPILL_THRESHOLD_BYTES, maybe_spill},
 };
@@ -29,14 +29,17 @@ use anyhow::{Context, Result, anyhow, ensure};
 use builder_core::text::{ELLIPSIS, clip_marked, excerpt};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    borrow::Cow,
+    collections::{BTreeMap, VecDeque},
     path::{Path, PathBuf},
     process::Stdio,
+    sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 use tokio::{
-    io::{AsyncWriteExt, BufReader},
-    process::{Child, ChildStdin, ChildStdout},
+    io::{AsyncReadExt, AsyncWriteExt, BufReader},
+    process::{Child, ChildStderr, ChildStdin, ChildStdout},
+    task::JoinHandle,
 };
 use url::Url;
 
@@ -48,6 +51,15 @@ const MAX_LIST_PAGES: usize = 16;
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
 /// Maximum inline resource text bytes returned from `resources/read`.
 const MAX_RESOURCE_TEXT_BYTES: usize = 64 * 1024;
+/// How much of the end of a stdio server's stderr is kept.
+const STDERR_KEPT_BYTES: usize = 8 * 1024;
+/// How much of it a connect error shows.
+const STDERR_SHOWN_BYTES: usize = 2 * 1024;
+/// How long a failed connect waits for the last of the server's stderr.
+const STDERR_GRACE: Duration = Duration::from_millis(250);
+/// The shortest `env` value hidden from a server's stderr. Hiding a shorter
+/// one, such as `1`, would blank out unrelated text.
+const MIN_HIDDEN_ENV_BYTES: usize = 4;
 
 struct StdioTransport {
     child: Child,
@@ -55,10 +67,100 @@ struct StdioTransport {
     group: crate::workspace::ProcessGroup,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+    stderr: StderrTail,
+    /// The sandbox's egress proxy and temp directory, which the server uses
+    /// for as long as it runs. Last, so they go after the child does.
+    _sandbox: SandboxedCommand,
+}
+
+/// The end of a stdio server's stderr, read all the time so that a server that
+/// writes a lot is never blocked on a full pipe.
+struct StderrTail {
+    kept: Arc<Mutex<KeptStderr>>,
+    reader: JoinHandle<()>,
+}
+
+#[derive(Default)]
+struct KeptStderr {
+    bytes: VecDeque<u8>,
+    /// Whether earlier output was dropped.
+    cut: bool,
+}
+
+impl StderrTail {
+    fn follow(mut stderr: ChildStderr) -> Self {
+        let kept = Arc::new(Mutex::new(KeptStderr::default()));
+        let sink = kept.clone();
+        let reader = tokio::spawn(async move {
+            let mut chunk = [0; 4096];
+            while let Ok(read @ 1..) = stderr.read(&mut chunk).await {
+                let mut kept = sink.lock().unwrap_or_else(PoisonError::into_inner);
+                kept.bytes.extend(&chunk[..read]);
+                let excess = kept.bytes.len().saturating_sub(STDERR_KEPT_BYTES);
+                if excess > 0 {
+                    kept.bytes.drain(..excess);
+                    kept.cut = true;
+                }
+            }
+        });
+        Self { kept, reader }
+    }
+
+    /// What the server last wrote, once its stderr has closed or a moment has
+    /// passed, without the values of `env` and other recognizable secrets.
+    async fn last_words(&mut self, env: &BTreeMap<String, String>) -> Option<String> {
+        let _ = tokio::time::timeout(STDERR_GRACE, &mut self.reader).await;
+        let text = {
+            let kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+            let bytes: Vec<u8> = kept.bytes.iter().copied().collect();
+            // A first line without its beginning could hold the end of a
+            // secret that no longer reads as one.
+            let whole = if kept.cut {
+                let newline = bytes.iter().position(|byte| *byte == b'\n')?;
+                &bytes[newline + 1..]
+            } else {
+                &bytes
+            };
+            String::from_utf8_lossy(whole).into_owned()
+        };
+        // Longest first: one value may contain another.
+        let mut hidden: Vec<&str> = env
+            .values()
+            .flat_map(|value| value.lines())
+            .map(str::trim)
+            .filter(|value| value.len() >= MIN_HIDDEN_ENV_BYTES)
+            .collect();
+        hidden.sort_unstable_by_key(|value| std::cmp::Reverse(value.len()));
+        let mut text = text;
+        for value in hidden {
+            text = text.replace(value, "[REDACTED]");
+        }
+        // Shown in a terminal, so nothing but text and line breaks.
+        let text: String = redact::redact_secrets(&text)
+            .chars()
+            .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
+            .collect();
+        let text = text.trim();
+        let shown = match text.len().checked_sub(STDERR_SHOWN_BYTES) {
+            Some(excess) if excess > 0 => {
+                let start = (excess..).find(|at| text.is_char_boundary(*at))?;
+                Cow::Owned(format!("{ELLIPSIS}{}", &text[start..]))
+            }
+            _ => Cow::Borrowed(text),
+        };
+        (!shown.is_empty()).then(|| shown.into_owned())
+    }
+}
+
+impl Drop for StderrTail {
+    fn drop(&mut self) {
+        // A process the server left behind may still hold the pipe open.
+        self.reader.abort();
+    }
 }
 
 enum ClientTransport {
-    Stdio(StdioTransport),
+    Stdio(Box<StdioTransport>),
     StreamableHttp(StreamableHttpTransport),
     LegacySse(LegacySseTransport),
 }
@@ -100,9 +202,9 @@ impl McpClient {
     ) -> Result<Self> {
         validate_server_name(server_name)?;
         let transport = match config.effective_transport() {
-            McpTransportKind::Stdio => {
-                ClientTransport::Stdio(spawn_stdio(server_name, config, workspace_root, sandbox)?)
-            }
+            McpTransportKind::Stdio => ClientTransport::Stdio(Box::new(
+                spawn_stdio(server_name, config, workspace_root, sandbox).await?,
+            )),
             McpTransportKind::StreamableHttp => {
                 ClientTransport::StreamableHttp(StreamableHttpTransport::new(server_name, config)?)
             }
@@ -121,7 +223,15 @@ impl McpClient {
             server_info: None,
         };
 
-        client.handshake().await?;
+        if let Err(error) = client.handshake().await {
+            // Why a server did not start is usually on its stderr alone.
+            if let ClientTransport::Stdio(stdio) = &mut client.transport
+                && let Some(stderr) = stdio.stderr.last_words(&config.env).await
+            {
+                return Err(anyhow!("{error:#}\nThe server's stderr:\n{stderr}"));
+            }
+            return Err(error);
+        }
         Ok(client)
     }
 
@@ -878,7 +988,7 @@ impl McpClient {
     }
 }
 
-fn spawn_stdio(
+async fn spawn_stdio(
     server_name: &str,
     config: &McpServerConfig,
     workspace_root: &Path,
@@ -889,13 +999,23 @@ fn spawn_stdio(
         "MCP server '{server_name}' has an empty command"
     );
 
-    let (mut command, _sandboxed) =
-        sandbox::wrap_program_command(workspace_root, &config.command, &config.args, sandbox)?;
+    let own_policy = config
+        .sandbox
+        .as_ref()
+        .map(|extra| sandbox.with_extra(extra));
+    let mut prepared = sandbox::wrap_program_command_async(
+        workspace_root,
+        &config.command,
+        &config.args,
+        own_policy.as_ref().unwrap_or(sandbox),
+    )
+    .await?;
+    let command = &mut prepared.command;
     command.envs(&config.env);
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
     #[cfg(unix)]
     command.process_group(0);
@@ -920,6 +1040,10 @@ fn spawn_stdio(
         .stdout
         .take()
         .with_context(|| format!("Missing stdout for MCP server '{server_name}'"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .with_context(|| format!("Missing stderr for MCP server '{server_name}'"))?;
 
     Ok(StdioTransport {
         child,
@@ -927,5 +1051,7 @@ fn spawn_stdio(
         group,
         stdin,
         stdout: BufReader::new(stdout),
+        stderr: StderrTail::follow(stderr),
+        _sandbox: prepared,
     })
 }

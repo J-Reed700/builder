@@ -746,6 +746,65 @@ mod tests {
         assert!(!escalated.crossed);
     }
 
+    /// The next run takes up the role of the plan mode chosen in between, even
+    /// on a chat whose model the user chose, and drops it with the mode.
+    #[test]
+    fn plan_mode_saved_between_runs_is_what_the_next_run_starts_with() {
+        use builder_core::domain::{routing::RoutingRepository, session::SessionRepository};
+        let home = tempfile::tempdir().unwrap();
+        let ws_dir = tempfile::tempdir().unwrap();
+        let mut store = builder_store::Store::open(home.path()).unwrap();
+        let id = store
+            .create("plan", "local", ws_dir.path(), "system")
+            .unwrap();
+        let mut config = Config::default();
+        config.profiles.insert(
+            "local".into(),
+            Profile {
+                base_url: "http://127.0.0.1:8080/v1".into(),
+                model: "coder".into(),
+                routing: builder_config::RoleRouting {
+                    planner: Some(builder_config::RoleTarget::parse("thinker").unwrap()),
+                    ..Default::default()
+                },
+                ..Profile::default()
+            },
+        );
+        let mut chosen = ProfileOverrides::default();
+        chosen.parse_and_apply("model=mine").unwrap();
+        let next_run = |store: &builder_store::Store| {
+            let mut session = session_on(config.clone(), chosen.clone());
+            let saved = store.routing(&id).unwrap().unwrap();
+            session.router.restore(&saved);
+            let proposal = session.router.propose_round(Default::default()).unwrap();
+            let model = proposal.transition().map(|to| to.to_model.clone());
+            session.router.commit(proposal).unwrap();
+            assert!(!session.router.record().role_pending);
+            (session, model)
+        };
+
+        let mut session = session_on(config.clone(), chosen.clone());
+        assert!(
+            !session
+                .plan_mode_stored(&mut store, &id, true)
+                .ok()
+                .unwrap()
+        );
+        let (mut planning, model) = next_run(&store);
+        assert!(planning.router.plan_mode());
+        assert_eq!(model.as_deref(), Some("thinker"));
+
+        assert!(
+            !planning
+                .plan_mode_stored(&mut store, &id, false)
+                .ok()
+                .unwrap()
+        );
+        let (building, _) = next_run(&store);
+        assert!(!building.router.plan_mode());
+        assert_eq!(building.router.active_model(), "mine");
+    }
+
     #[test]
     fn save_review_panel_deduplicates_validates_and_clears_entries() {
         let home = tempfile::tempdir().unwrap();

@@ -524,7 +524,9 @@ printing JSON:
 `"decision": "ask"` asks you instead. A `pre_tool_use` hook can also change the
 call with `updatedInput`, or tell the model something with `additionalContext`. A
 hook that fails or times out also blocks, unless it has `fail_open = true`. If
-`hooks.toml` itself is invalid, all tool calls are blocked until you fix it.
+`hooks.toml` itself is invalid, all tool calls are blocked until you fix it. That
+includes a misspelled field in a hook that can block. In the other hooks an unknown
+field is ignored with a warning, and `fail_open` changes nothing.
 
 ### MCP servers
 
@@ -549,6 +551,36 @@ A server is either a `command` or a `url`. Also available: `env`, `timeout_secs`
 (default 30), `enabled`, `"transport": "sse"` for older servers, and `oauth` with an
 `access_token`, or a `token_url` plus a refresh token or client credentials. Tools
 appear as `mcp__SERVER__TOOL`.
+
+With the [sandbox](#sandbox) on, a server started with `command` is sandboxed like
+the commands the model runs: it writes only to the project and a temporary
+directory, has no network, and can't read your credentials. Many servers need more.
+`npx` and `uvx`, for example, write to a cache in your home directory and download
+packages. A server's own `sandbox` gives it more, on top of what `[sandbox]` allows,
+without giving it to other commands:
+
+```json
+{
+  "mcpServers": {
+    "docs": {
+      "command": "npx",
+      "args": ["-y", "docs-server"],
+      "sandbox": {
+        "extra_rw_binds": ["/home/me/.npm"],
+        "allow_network": true
+      }
+    }
+  }
+}
+```
+
+It takes `allow_network`, `allowed_domains`, `extra_ro_binds` and `extra_rw_binds`.
+Paths are absolute, and on Linux must exist. `allowed_domains` works on macOS only,
+and only for a server that uses the `HTTPS_PROXY` it is given. Credential
+directories stay hidden, so pass a token with `env`. Only your own `mcp.json` can
+set `sandbox`; in a project's file it is ignored with a warning. A server reached by
+`url` is not started by Buildog, so the sandbox doesn't apply to it. When a server
+fails to start, the error ends with what it wrote to stderr.
 
 ## Context and retries
 

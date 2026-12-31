@@ -1,7 +1,6 @@
 #[cfg(unix)]
-use builder_tools::{Action, Workspace, extensions::mcp::McpClient};
+use builder_tools::{Action, SandboxPolicy, Workspace, extensions::mcp::McpClient};
 use builder_tools::{
-    SandboxPolicy,
     extensions::mcp::{
         McpConfig, McpManager, McpServerConfig, McpToolSpec, is_mcp_tool_name,
         parse_namespaced_tool,

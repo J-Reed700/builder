@@ -405,6 +405,27 @@ impl SandboxPolicy {
         self
     }
 
+    /// This policy with what `extra` adds for one program: its `allow_network`
+    /// decides over this policy's, and its binds and domains come on top of
+    /// this policy's. Whether there is a sandbox at all, and what it hides,
+    /// stay as they are.
+    pub fn with_extra(&self, extra: &SandboxConfig) -> Self {
+        let mut policy = self.clone();
+        if let Some(allow_network) = extra.allow_network {
+            policy.allow_network = allow_network;
+        }
+        policy
+            .extra_ro_binds
+            .extend(extra.extra_ro_binds.iter().map(PathBuf::from));
+        policy
+            .extra_rw_binds
+            .extend(extra.extra_rw_binds.iter().map(PathBuf::from));
+        policy
+            .allowed_domains
+            .extend(extra.allowed_domains.iter().cloned());
+        policy
+    }
+
     /// Whether this policy asks for domain-allowlisted egress proxying (sandbox
     /// enabled, unrestricted network off, and at least one allowed domain).
     pub fn uses_egress_proxy(&self) -> bool {

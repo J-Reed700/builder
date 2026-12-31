@@ -329,6 +329,7 @@ mod tests {
                     escalated: false,
                     reviewing: false,
                     review_profile: None,
+                    role_pending: false,
                     stall_handoff: 0,
                     workflow: None,
                 },

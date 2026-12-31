@@ -3813,6 +3813,46 @@ async fn plan_mode_stays_with_the_chat_when_a_run_leaves_it_out() {
     assert_eq!(host.get(&format!("sessions/{id}")).await["plan_mode"], true);
 }
 
+#[tokio::test]
+async fn the_plan_mode_toggle_is_saved_at_once_and_a_widgets_call_follows_it() {
+    let host = Host::new(vec![write_call(), answer("Saved")], ApprovalMode::Trust).await;
+    let chat = host.finished_chat().await;
+    // The page never says plan mode here: the saved one is what counts.
+    let called = async || {
+        host.post("mcp/apps/call", widget_call(Some(&chat), "trust", false))
+            .await
+            .status()
+    };
+    assert_eq!(called().await, 409, "let through");
+    for (on, status) in [(true, 403), (true, 403), (false, 409)] {
+        let view = host
+            .chat_ok(&chat, json!({"action":"plan_mode","on":on}))
+            .await;
+        assert_eq!(view["plan_mode"], on);
+        assert_eq!(host.get(&format!("sessions/{chat}")).await["plan_mode"], on);
+        assert_eq!(called().await, status, "plan mode {on}");
+    }
+    host.control.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_running_chat_keeps_the_plan_mode_it_began_in() {
+    let host = Host::new(vec![write_call(), answer("Saved")], ApprovalMode::Ask).await;
+    let run = host.start(None).await;
+    let state = host.approval(None).await;
+    let id = run["session"].as_str().unwrap().to_owned();
+    let refused = host
+        .chat(&id, json!({"action":"plan_mode","on":true}))
+        .await;
+    assert_eq!(refused.status(), 409);
+    host.answer(&run, &state, true, None).await;
+    host.phase(&["complete"]).await;
+    assert_eq!(
+        host.get(&format!("sessions/{id}")).await["plan_mode"],
+        false
+    );
+}
+
 // ---- core: session state, in-process ----
 #[cfg(test)]
 mod _placeholder {}

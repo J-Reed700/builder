@@ -332,6 +332,46 @@ describe('plan mode and attachments', () => {
     await app.click('new');
     expect(app.get('plan-toggle').getAttribute('aria-pressed')).toBe('false');
   });
+  test('the toggle is saved with the chat, the last choice last, and not for a new chat', async () => {
+    await ready();
+    const saves = () => app.posts('/api/sessions/one').map(c => c.body);
+    app.get('plan-toggle').click(); app.get('plan-toggle').click(); await app.click('plan-toggle');
+    expect(saves().at(-1)).toEqual({ action: 'plan_mode', on: true });
+    expect(app.details.get('one').plan_mode).toBe(true);
+    await app.click('execute-plan');
+    expect(app.details.get('one').plan_mode).toBe(false);
+    const count = saves().length;
+    await app.click('new'); await app.click('plan-toggle');
+    expect(app.get('plan-toggle').getAttribute('aria-pressed')).toBe('true');
+    expect(saves()).toHaveLength(count);
+  });
+  test('a toggle while the chat runs is saved when the run is over', async () => {
+    await ready();
+    app.state.states = [{ session: 'one', run_id: 'r', phase: 'running', transcript_version: 1 }]; await app.poll();
+    await app.click('plan-toggle');
+    expect(app.posts('/api/sessions/one')).toHaveLength(0);
+    app.state.states = [{ session: 'one', run_id: 'r', phase: 'complete', transcript_version: 2 }];
+    await app.poll();
+    expect(app.posts('/api/sessions/one').map(c => c.body)).toEqual([{ action: 'plan_mode', on: true }]);
+    await app.poll();
+    expect(app.posts('/api/sessions/one')).toHaveLength(1);
+  });
+  test('a save the host refuses is tried again, then said', async () => {
+    await ready();
+    route('/api/sessions/one', { error: 'Pause this chat' }, 409, 'POST');
+    await app.click('plan-toggle');
+    expect(app.get('error').hidden).toBe(true);
+    for (let i = 0; i < 8; i++) await app.poll();
+    expect(text('error')).toContain('Plan mode was not saved: Pause this chat');
+    expect(app.posts('/api/sessions/one')).toHaveLength(5);
+    expect(app.get('plan-toggle').getAttribute('aria-pressed')).toBe('true');
+    // Not this connection's to say any more.
+    const answer = deferred();
+    app.override(c => c.path === '/api/sessions/one' && c.method === 'POST', () => answer.promise);
+    await app.click('plan-toggle'); await app.click('disconnect');
+    answer.resolve(response({ error: 'late' }, 409)); await app.flush();
+    expect(app.get('error').hidden).toBe(true);
+  });
   test('auto-execute plan leaves plan mode and posts auto_execute with optional instructions', async () => {
     await ready();
     route('/api/run', { session: 'one' }, 202, 'POST');

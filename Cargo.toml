@@ -72,6 +72,7 @@ url = "2"
 pulldown-cmark = { version = "0.13.6", default-features = false }
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 builder-config = { path = "crates/builder-config", features = ["test-support"] }
 builder-tools = { path = "crates/builder-tools", features = ["test-support"] }
 # The real gateway, paired in-process with the host connector in tests only.

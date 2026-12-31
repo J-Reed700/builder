@@ -3,6 +3,7 @@ import { api } from '../core/api.js';
 import { controls } from '../core/composer.js';
 import { $, el, error, notice } from '../core/dom.js';
 import { app, onSessionOpen } from '../core/state.js';
+import { savePlanModes } from './sessions.js';
 
 let appsVersion = 0;
 const mountedFrames = new Set();
@@ -65,19 +66,22 @@ if (typeof window !== 'undefined') {
         const args = msg.arguments && typeof msg.arguments === 'object' && !Array.isArray(msg.arguments)
           ? msg.arguments
           : {};
-        const res = await api('mcp/apps/call', {
+        const call = {
           server: entry.server,
           tool,
           arguments: args,
           session: app.selected,
           approval: $('approval-mode').value,
           plan_mode: app.planMode,
-        });
+        };
+        // The host goes by the chat's saved plan mode too.
+        await savePlanModes();
+        const res = await api('mcp/apps/call', call);
         if (res.status === 'awaiting_approval') {
           entry.pendingApprovalIds.add(res.approval_id);
           app.mcpAppApprovals = [
             ...app.mcpAppApprovals.filter(a => a.id !== res.approval_id),
-            { id: res.approval_id, session_id: app.selected, server: res.server, tool: res.tool, description: res.description },
+            { id: res.approval_id, session_id: call.session, server: res.server, tool: res.tool, description: res.description },
           ];
           controls();
           entry.iframe.contentWindow?.postMessage({ type: 'mcp_app_result', ok: true, text: 'Awaiting approval…' }, '*');
@@ -119,16 +123,18 @@ export async function loadMcpApps() {
   }
 }
 
-export function notifyMcpAppApproval(target, allow, response) {
+export function notifyMcpAppApproval(target, allow, response, failure) {
   const targets = [...mountedFrames].filter(
     entry => entry.pendingApprovalIds.delete(target.id) || entry.server === target.server,
   );
   const result = response?.result;
-  const payload = !allow || response?.status === 'denied'
-    ? { type: 'mcp_app_result', ok: false, text: 'Denied' }
-    : result
-      ? { type: 'mcp_app_result', ok: !result.is_error, text: result.text || 'Done' }
-      : { type: 'mcp_app_result', ok: true, text: 'Done' };
+  const payload = failure
+    ? { type: 'mcp_app_result', ok: false, text: failure }
+    : !allow || response?.status === 'denied'
+      ? { type: 'mcp_app_result', ok: false, text: 'Denied' }
+      : result
+        ? { type: 'mcp_app_result', ok: !result.is_error, text: result.text || 'Done' }
+        : { type: 'mcp_app_result', ok: true, text: 'Done' };
   for (const entry of targets) entry.iframe.contentWindow?.postMessage(payload, '*');
 }
 

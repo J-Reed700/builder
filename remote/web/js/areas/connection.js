@@ -11,7 +11,7 @@ import { renderAttachments, resetFiles } from './files.js';
 import { loadMcpApps, resetMcpApps } from './mcp_apps.js';
 import { resetMemories } from './memories.js';
 import { resetModels, syncComposerModels } from './models.js';
-import { metadata, openSession, renderSessions, resetSessions, sessions } from './sessions.js';
+import { metadata, openSession, renderSessions, resetSessions, savePlanModes, sessions } from './sessions.js';
 import { clearCommands, loadCommands } from './shell.js';
 import { isSubagentActive, renderSubagents, resetSubagents } from './subagents.js';
 import { refreshTimeline, resetTimeline } from './timeline.js';
@@ -131,7 +131,7 @@ async function applyStatus(result) {
   const current = state().approval_mode || $('approval-mode').value;
   $('permission').textContent = { ask: 'Changes need approval', 'read-only': 'Read only', trust: 'Auto · all tools approved' }[current];
   $('permission').setAttribute('data-mode', current);
-  renderSessions(); renderSubagents(); renderWorktrees(); countOn();
+  renderSessions(); renderSubagents(); renderWorktrees(); countOn(); savePlanModes();
   const allKey = app.states.map(s => s.run_id + ':' + s.phase).join('|');
   const activeSubagents = app.subagents.some(sa => isSubagentActive(sa.status));
   const quiet = allKey === runsKey && !activeSubagents && !app.states.some(s => active(s) || s.phase === 'maintaining');

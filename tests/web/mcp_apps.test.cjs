@@ -123,6 +123,10 @@ describe('sandboxed MCP App widgets', () => {
     window.dispatchEvent(new MessageEvent('message', { source: fakeWin, data: { type: 'mcp_app_action' } }));
     await app.flush();
     expect(post('/api/mcp/apps/call')).toMatchObject({ approval: 'read-only', plan_mode: true });
+    // The host goes by the saved mode too, so the change is there before the call.
+    const sent = app.calls.filter(c => c.method === 'POST').map(c => c.path);
+    expect(sent.slice(-2)).toEqual(['/api/sessions/one', '/api/mcp/apps/call']);
+    expect(post('/api/sessions/one')).toEqual({ action: 'plan_mode', on: true });
     await app.change('approval-mode', 'ask');
     await app.click('plan-toggle');
 
@@ -179,6 +183,20 @@ describe('sandboxed MCP App widgets', () => {
     route('/api/approval', { accepted: true, status: 'denied' }, 200, 'POST');
     await app.click('deny');
     expect(fakeWin.postMessage).toHaveBeenLastCalledWith({ type: 'mcp_app_result', ok: false, text: 'Denied' }, '*');
+
+    // A call that is no longer allowed once it is approved says so in the widget.
+    route('/api/mcp/apps/call', {
+      status: 'awaiting_approval',
+      approval_id: 'mcp-app-4',
+      server: 'tests',
+      tool: 'run_suite',
+      description: 'mcp · mcp__tests__run_suite',
+    }, 202, 'POST');
+    window.dispatchEvent(new MessageEvent('message', { source: fakeWin, data: { type: 'mcp_app_action', tool: 'run_suite' } }));
+    await app.flush();
+    route('/api/approval', { error: 'Denied by a rule' }, 403, 'POST');
+    await app.click('allow');
+    expect(fakeWin.postMessage).toHaveBeenLastCalledWith({ type: 'mcp_app_result', ok: false, text: 'Denied by a rule' }, '*');
 
     // Error from POST /api/mcp/apps/call surfaces error banner and notifies frame.
     route('/api/mcp/apps/call', { error: 'Read-only forbidden' }, 403, 'POST');

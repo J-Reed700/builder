@@ -287,8 +287,9 @@ impl Workspace {
         &self.mcp
     }
 
-    /// Startup notices for the user: ignored untrusted configuration, and a
-    /// hooks file that failed to load (which blocks every tool call).
+    /// Startup notices for the user: ignored untrusted configuration, a hooks
+    /// file that failed to load (which blocks every tool call), and what was
+    /// ignored in one that did load.
     pub fn notices(&self) -> Vec<String> {
         let mut notices = Vec::new();
         if let Some(notice) = &self.trust_notice {
@@ -299,6 +300,12 @@ impl Workspace {
                 "Hooks configuration is invalid, so every tool call is refused until it is fixed: {error}"
             ));
         }
+        notices.extend(
+            self.hooks
+                .warnings()
+                .iter()
+                .map(|warning| format!("Hooks configuration: {warning}")),
+        );
         notices
     }
 
