@@ -1,6 +1,7 @@
 //! Terminal adapter facade. Streaming, panels, diffs, and input prompts stay separate.
 mod ansi;
 pub mod diff;
+mod dock_list;
 pub mod fx;
 mod help;
 pub mod image_render;
@@ -148,7 +149,7 @@ pub fn render_markdown(text: &str, width: usize) -> String {
     out
 }
 
-/// Miniature colored context meter for banners and status lines (e.g. `██░░░░░░ 24%`).
+/// Miniature colored context meter for banners and status lines (e.g. `━━────── 24%`).
 pub fn mini_context_meter(used: usize, limit: usize) -> String {
     mini_context_meter_with_theme(used, limit, theme::current(), console::colors_enabled())
 }
@@ -336,8 +337,8 @@ pub fn format_banner(
         let percent = used.saturating_mul(100) / limit.max(1);
         let cells = 8usize;
         let filled = (percent.min(100) * cells).div_ceil(100).min(cells);
-        let bar_fill = "█".repeat(filled);
-        let bar_rest = "░".repeat(cells - filled);
+        let bar_fill = "━".repeat(filled);
+        let bar_rest = "─".repeat(cells - filled);
         let bar_color = match percent {
             0..=59 => success_c,
             60..=84 => warning_c,

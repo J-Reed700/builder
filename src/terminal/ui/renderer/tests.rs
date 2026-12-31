@@ -974,8 +974,8 @@ mod spacing_tests {
             false,
         );
         assert_eq!(collapsed.len(), 1);
-        assert!(collapsed[0].contains("Subagents · 2 done"), "{collapsed:?}");
-        assert!(collapsed[0].contains("[^T expand]"), "{collapsed:?}");
+        assert!(collapsed[0].contains("Agents  2 done"), "{collapsed:?}");
+        assert!(collapsed[0].ends_with("^T show"), "{collapsed:?}");
 
         let _ = crate::terminal::ui::subagent_dock::toggle_session_collapsed();
         let dock_lines = crate::terminal::ui::subagent_dock::render_session_dock_lines(
@@ -984,10 +984,9 @@ mod spacing_tests {
             false,
         );
         let joined = dock_lines.join("\n");
-        assert!(joined.contains("Subagents · 2 done"), "{joined}");
+        assert!(joined.contains("Agents  2 done"), "{joined}");
         assert!(joined.contains("4.0k tok"), "{joined}");
-        assert!(joined.contains("Subagent"), "{joined}");
-        assert!(joined.contains("Research"), "{joined}");
+        assert!(joined.contains("research"), "{joined}");
 
         renderer.event(AgentEvent::SubagentProgress {
             session_id: Some("sess_2".into()),

@@ -34,6 +34,13 @@ class Screen:
     def feed(self, data):
         text = self.pending + self.decoder.decode(data)
         self.pending = ""
+        # Like a terminal, show a synchronized update only once it is complete.
+        begun = text.rfind("\x1b[?2026h")
+        if begun >= 0 and "\x1b[?2026l" not in text[begun:]:
+            held = text[begun:]
+            text = text[:begun]
+        else:
+            held = ""
         at = 0
         while at < len(text):
             char = text[at]
@@ -41,7 +48,7 @@ class Screen:
                 found = SEQUENCE.match(text, at)
                 if not found:
                     assert len(text) - at < 4096, f"unknown sequence {text[at:at + 20]!r}"
-                    self.pending = text[at:]
+                    self.pending = text[at:] + held
                     return
                 if found["final"]:
                     self.control(found["args"], found["final"])
@@ -54,6 +61,7 @@ class Screen:
                 self.y = min(self.y + 1, self.height - 1)
             elif char >= " ":
                 self.put(char)
+        self.pending = held
 
     def put(self, char):
         width = cells(char)

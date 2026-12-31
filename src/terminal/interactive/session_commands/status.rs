@@ -23,11 +23,7 @@ pub(in crate::interactive) async fn print_status_panel(
     idle_work: Option<&IdleWorker>,
 ) -> Result<()> {
     let rows = build_status_rows(agent, store, state, idle_work).await?;
-    let w = if tui::is_active() {
-        (usize::from(tui::terminal_size().0).saturating_sub(8)).clamp(32, 92)
-    } else {
-        ui::panel::width()
-    };
+    let w = tui::panel_width();
     let rendered = ui::panel::render(
         "Status",
         &format!(
@@ -261,10 +257,10 @@ fn code_index_section(
             rows.push(ui::panel::field(
                 "Build",
                 format!(
-                    "generation {} · {} files · {} chunks{}",
+                    "{} · {} · generation {}{}",
+                    counted(status.files, "file"),
+                    counted(status.chunks, "chunk"),
                     status.generation,
-                    ui::panel::count(status.files),
-                    ui::panel::count(status.chunks),
                     coverage
                         .map(|(indexed, total)| format!(" · semantic {indexed}/{total}"))
                         .unwrap_or_default()
@@ -276,7 +272,7 @@ fn code_index_section(
                     "{} · {} skipped · refreshed {}",
                     ui::safe(&status.status),
                     status.skipped,
-                    ui::safe(&status.completed_at)
+                    ago(&status.completed_at, chrono::Utc::now())
                 ),
             ));
             rows.push(ui::panel::field("Updates", ui::safe(update_mode)));
@@ -293,6 +289,24 @@ fn code_index_section(
         }
     }
     rows
+}
+
+fn counted(count: usize, what: &str) -> String {
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{} {what}{plural}", ui::panel::count(count))
+}
+
+/// How long before `now` the stored time `at` was.
+fn ago(at: &str, now: chrono::DateTime<chrono::Utc>) -> String {
+    let Ok(at) = chrono::DateTime::parse_from_rfc3339(at) else {
+        return ui::safe(at);
+    };
+    match now.signed_duration_since(at).num_minutes() {
+        ..1 => "just now".to_owned(),
+        minutes @ 1..60 => format!("{minutes} min ago"),
+        minutes @ 60..1440 => format!("{} h ago", minutes / 60),
+        minutes => format!("{} d ago", minutes / 1440),
+    }
 }
 
 fn memory_section(memory_status: &str) -> Vec<ui::panel::Row> {
@@ -336,6 +350,21 @@ mod tests {
     use builder_config::{Config, ProfileOverrides};
     use builder_core::domain::session::SessionRepository;
     use builder_tools::Workspace;
+
+    #[test]
+    fn a_stored_time_is_told_by_its_age() {
+        let now = "2026-12-30T12:00:00Z".parse().unwrap();
+        for (at, said) in [
+            ("2026-12-30T11:59:30.234343+00:00", "just now"),
+            ("2026-12-30T12:00:05+00:00", "just now"),
+            ("2026-12-30T11:15:00+00:00", "45 min ago"),
+            ("2026-12-30T07:00:00+00:00", "5 h ago"),
+            ("2026-12-27T12:00:00+00:00", "3 d ago"),
+            ("unknown", "unknown"),
+        ] {
+            assert_eq!(ago(at, now), said);
+        }
+    }
 
     #[tokio::test]
     async fn status_panel_renders_all_sections_and_reuses_approval_labels() {

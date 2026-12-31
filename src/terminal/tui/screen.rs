@@ -93,9 +93,15 @@ impl TuiScreen {
         );
     }
 
-    /// Force the next [`Self::flush`] to emit every row cleanly.
+    /// Make the next [`Self::flush`] write every row. Rows are written whole,
+    /// so nothing is erased first: that would flash in a terminal without
+    /// synchronized updates.
     pub fn invalidate(&mut self) {
         self.prev_rows.clear();
+    }
+
+    /// Make the next [`Self::flush`] erase the terminal and write every row.
+    pub fn erase(&mut self) {
         self.prev_area = Rect::default();
     }
 

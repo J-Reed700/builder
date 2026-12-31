@@ -554,39 +554,46 @@ fn format_hunk_header(slice: &[DiffOp<'_>]) -> String {
     format!("@@ -{old_start},{old_count} +{new_start},{new_count} @@")
 }
 
-/// For paired consecutive delete/insert runs of equal length, compute the byte
-/// range `(start, end)` of the changed interior on each line for intraline
-/// highlight emphasis.
 fn compute_intraline_spans(slice: &[DiffOp<'_>]) -> Vec<Option<(usize, usize)>> {
-    let mut spans = vec![None; slice.len()];
-    let mut i = 0;
-    while i < slice.len() {
-        if slice[i].kind != OpKind::Delete {
-            i += 1;
+    let lines: Vec<_> = slice
+        .iter()
+        .map(|op| {
+            let sign = match op.kind {
+                OpKind::Delete => '-',
+                OpKind::Insert => '+',
+                OpKind::Context => ' ',
+            };
+            (sign, shown(op.text))
+        })
+        .collect();
+    changed_spans(&lines)
+}
+
+/// The bytes of each line that changed. The lines of a run of `-` are compared
+/// with those of the run of `+` after it, the first with the first; lines with
+/// little in common are left alone, since all of them changed.
+pub fn changed_spans<S: AsRef<str>>(lines: &[(char, S)]) -> Vec<Option<(usize, usize)>> {
+    let mut spans = vec![None; lines.len()];
+    let run = |from: usize, sign: char| {
+        let same = lines[from..].iter().take_while(|line| line.0 == sign);
+        from + same.count()
+    };
+    let mut at = 0;
+    while at < lines.len() {
+        let added = run(at, '-');
+        if added == at {
+            at += 1;
             continue;
         }
-        let del_start = i;
-        while i < slice.len() && slice[i].kind == OpKind::Delete {
-            i += 1;
-        }
-        let del_end = i;
-        let ins_start = i;
-        while i < slice.len() && slice[i].kind == OpKind::Insert {
-            i += 1;
-        }
-        let ins_end = i;
-
-        let count = del_end - del_start;
-        if count == ins_end - ins_start && count <= 8 {
-            for k in 0..count {
-                let a = shown(slice[del_start + k].text);
-                let b = shown(slice[ins_start + k].text);
-                if let Some((sa, sb)) = intraline_change_bounds(&a, &b) {
-                    spans[del_start + k] = Some(sa);
-                    spans[ins_start + k] = Some(sb);
-                }
+        let end = run(added, '+');
+        for (old, new) in (at..added).zip(added..end) {
+            let bounds = intraline_change_bounds(lines[old].1.as_ref(), lines[new].1.as_ref());
+            if let Some((in_old, in_new)) = bounds {
+                spans[old] = Some(in_old);
+                spans[new] = Some(in_new);
             }
         }
+        at = end;
     }
     spans
 }
@@ -612,8 +619,10 @@ fn intraline_change_bounds(a: &str, b: &str) -> Option<((usize, usize), (usize, 
         suffix += 1;
     }
 
-    // Only emphasize when there is meaningful shared context on the line.
-    if prefix == 0 && suffix == 0 {
+    // At least half of the shorter line is in both.
+    let solid = |chars: &[(usize, char)]| chars.iter().filter(|c| !c.1.is_whitespace()).count();
+    let shared = solid(&a_chars[..prefix]) + solid(&a_chars[a_chars.len() - suffix..]);
+    if shared * 2 < solid(&a_chars).min(solid(&b_chars)) || shared == 0 {
         return None;
     }
 
@@ -1081,6 +1090,23 @@ mod tests {
                 "unclosed SGR on diff line: {line:?}"
             );
         }
+    }
+
+    #[test]
+    fn changed_spans_pair_lines_in_order_and_skip_rewritten_ones() {
+        let lines = [
+            ('-', "fn get(age: u32) -> Option<u32> {"),
+            ('-', "    (!old(age)).then(|| age)"),
+            ('+', "fn get(age: u32) -> Result<u32> {"),
+            ('+', "    if old(age) {"),
+            ('+', "    Ok(age)"),
+            (' ', "}"),
+        ];
+        let spans = changed_spans(&lines);
+        let changed = |at: usize| spans[at].map(|(from, to)| &lines[at].1[from..to]);
+        assert_eq!(changed(0), Some("Option"));
+        assert_eq!(changed(2), Some("Result"));
+        assert!([1, 3, 4, 5].iter().all(|&at| spans[at].is_none()));
     }
 
     #[test]

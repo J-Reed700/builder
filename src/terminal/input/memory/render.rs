@@ -1,4 +1,4 @@
-//! The memory manager's frames: the full-screen box as terminal lines and the
+//! The memory manager's frames: what its dialog holds as terminal lines and the
 //! line-oriented view for `--plain` terminals. Both only read the state.
 use super::state::{InputMode, ManagerState, ScopeFilter, ToastKind, layout, scope_tag};
 use crate::terminal::input::layout::{clip, ellipsize, wrap};
@@ -7,72 +7,37 @@ use builder_app::memory::ops::{self, Entry, Scope};
 use console::measure_text_width;
 use unicode_width::UnicodeWidthStr;
 
-/// The full-screen frame as terminal lines, each at most `columns` cells wide.
-/// It only reads `state`; [`ManagerState::fit`] and the keys keep the selection
-/// and scroll where the frame needs them.
-pub(super) fn render_manager(state: &ManagerState, columns: u16, rows: u16) -> Vec<String> {
-    let width = (columns.clamp(40, 124) as usize).saturating_sub(4).max(36);
-    let inner = width.saturating_sub(4).max(32);
+/// What the dialog holds as terminal lines, each at most `inner` cells wide:
+/// two rows less than the `rows` of the dialog, which has a title and a lower
+/// edge. It only reads `state`; [`ManagerState::fit`] and the keys keep the
+/// selection and scroll where the frame needs them.
+pub(super) fn render_manager(state: &ManagerState, inner: usize, rows: u16) -> Vec<String> {
+    // Text is as far in as the title's, and as far from the other side.
+    let text = inner.saturating_sub(4).max(16);
     let (detail_lines, list_height) = layout(rows);
     let visible = state.visible();
 
-    let mut lines = vec![top_bar(state, width)];
-    lines.push(framed(&tab_row(state, &visible, inner), inner));
-    lines.push(rule('├', '┤', width));
+    let mut lines = vec![inset(&tab_row(state, &visible, text)), String::new()];
     lines.extend(list_rows(state, &visible, inner, list_height));
-    lines.extend(detail_rows(state, width, inner, detail_lines));
-    lines.push(rule('├', '┤', width));
-    lines.push(framed(&footer(state, inner), inner));
-    lines.push(rule('╰', '╯', width));
+    lines.extend(detail_rows(state, text, detail_lines));
+    lines.push(String::new());
+    lines.push(inset(&footer(state, text)));
     lines
 }
 
-fn rule(left: char, right: char, width: usize) -> String {
-    theme::border(&format!(
-        "{left}{}{right}",
-        "─".repeat(width.saturating_sub(2))
-    ))
-}
-
-fn titled_rule(left: char, right: char, title: &str, meta: &str, width: usize) -> String {
-    let meta = ellipsize(meta, width.saturating_sub(title.width() + 9));
-    let fill = width
-        .saturating_sub(title.width() + meta.width() + 8)
-        .max(1);
-    format!(
-        "{}{}{}{}{}",
-        theme::border(&format!("{left}─ ")),
-        theme::accent(title),
-        theme::border(&format!(" {} ", "─".repeat(fill))),
-        theme::muted(&meta),
-        theme::border(&format!(" ─{right}")),
-    )
-}
-
-fn framed(content: &str, inner: usize) -> String {
-    let pad = inner.saturating_sub(measure_text_width(content));
-    format!(
-        "{}{content}{}{}",
-        theme::border("│ "),
-        " ".repeat(pad),
-        theme::border(" │"),
-    )
-}
-
-fn top_bar(state: &ManagerState, width: usize) -> String {
+/// Where the notes are kept, and how many there are.
+pub(super) fn summary(state: &ManagerState) -> String {
     let (project, user) = state.counts();
-    titled_rule(
-        '╭',
-        '╮',
-        "Memory Manager",
-        &format!("{} · {project} project · {user} @user", state.backend),
-        width,
-    )
+    format!("{} · {project} project · {user} @user", state.backend)
+}
+
+fn inset(text: &str) -> String {
+    format!("  {text}")
 }
 
 fn tab_row(state: &ManagerState, visible: &[usize], inner: usize) -> String {
     let tab = |label: &str, filter: ScopeFilter| {
-        let raw = format!("[{label}]");
+        let raw = format!(" {label} ");
         if state.scope_filter == filter {
             theme::selected(&raw)
         } else {
@@ -80,11 +45,9 @@ fn tab_row(state: &ManagerState, visible: &[usize], inner: usize) -> String {
         }
     };
     let tabs = format!(
-        "{}{}{}{}{}",
+        "{} {} {}",
         tab("All", ScopeFilter::All),
-        theme::border(" · "),
         tab("Project", ScopeFilter::Project),
-        theme::border(" · "),
         tab("@user", ScopeFilter::User),
     );
     let position = if state.mode == InputMode::Search {
@@ -122,23 +85,20 @@ fn list_rows(state: &ManagerState, visible: &[usize], inner: usize, height: usiz
                 safe(state.search_query.trim())
             )
         };
-        rows.push(framed(&theme::muted(&ellipsize(&message, inner)), inner));
+        let message = ellipsize(&message, inner.saturating_sub(4));
+        rows.push(inset(&theme::muted(&message)));
     }
     for (position, &index) in visible.iter().enumerate().skip(state.scroll).take(height) {
-        rows.push(framed(
-            &memory_row(&state.entries[index], position == state.selected, inner),
-            inner,
-        ));
+        let selected = position == state.selected;
+        rows.push(memory_row(&state.entries[index], selected, inner));
     }
-    while rows.len() < height {
-        rows.push(framed("", inner));
-    }
+    rows.resize(rows.len().max(height), String::new());
     rows
 }
 
 /// Cells before and after a row's key and preview.
 const ROW_PREFIX: usize = 2 + 1 + 1 + 10 + 1 + 5 + 2;
-const ROW_SUFFIX: usize = 2 + 4;
+const ROW_SUFFIX: usize = 2 + 4 + 2;
 
 fn memory_row(entry: &Entry, selected: bool, width: usize) -> String {
     let memory = &entry.memory;
@@ -160,13 +120,13 @@ fn memory_row(entry: &Entry, selected: bool, width: usize) -> String {
     let scope = format!("{:<5}", scope_tag(entry.scope));
     let percent = format!("{:>4}", format!("{}%", entry.percent()));
     if selected {
-        let line = format!("› {pin} {kind} {scope}  {key}{preview}{pad}  {percent}");
+        let line = format!("› {pin} {kind} {scope}  {key}{preview}{pad}  {percent}  ");
         let line = clip(&line, width);
         let fill = " ".repeat(width.saturating_sub(line.width()));
         return theme::selected(&format!("{line}{fill}"));
     }
     format!(
-        "  {} {} {}  {}{}{pad}  {}",
+        "  {} {} {}  {}{}{pad}  {}  ",
         if memory.pinned {
             theme::accent(pin)
         } else {
@@ -184,20 +144,21 @@ fn memory_row(entry: &Entry, selected: bool, width: usize) -> String {
     )
 }
 
-fn detail_rows(state: &ManagerState, width: usize, inner: usize, text_lines: usize) -> Vec<String> {
+fn detail_rows(state: &ManagerState, inner: usize, text_lines: usize) -> Vec<String> {
+    let title = theme::title("Details");
     let Some(entry) = state.selected_entry() else {
-        let mut rows = vec![titled_rule('├', '┤', "Details", "", width)];
-        rows.extend((0..text_lines + 2).map(|_| framed("", inner)));
+        let mut rows = vec![inset(&title)];
+        rows.resize(text_lines + 3, String::new());
         return rows;
     };
     let memory = &entry.memory;
-    let mut rows = vec![titled_rule(
-        '├',
-        '┤',
-        "Details",
-        &format!("rev #{} · {}%", memory.revision, entry.percent()),
-        width,
-    )];
+    let meta = format!("rev #{} · {}%", memory.revision, entry.percent());
+    let gap = inner.saturating_sub("Details".len() + meta.width());
+    let mut rows = vec![inset(&format!(
+        "{title}{}{}",
+        " ".repeat(gap),
+        theme::muted(&meta)
+    ))];
     let wrapped = wrap(&safe(&memory.text), inner);
     for index in 0..text_lines {
         let line = match wrapped.get(index) {
@@ -207,7 +168,7 @@ fn detail_rows(state: &ManagerState, width: usize, inner: usize, text_lines: usi
             Some(line) => line.clone(),
             None => String::new(),
         };
-        rows.push(framed(&line, inner));
+        rows.push(inset(&line));
     }
     let evidence = if memory.evidence.is_empty() {
         "no evidence".to_owned()
@@ -250,8 +211,8 @@ fn detail_rows(state: &ManagerState, width: usize, inner: usize, text_lines: usi
         safe(&memory.created_at)
     };
     let second = ellipsize(&format!("origin: {origin}  ·  created: {created}"), inner);
-    rows.push(framed(&theme::muted(&first), inner));
-    rows.push(framed(&theme::muted(&second), inner));
+    rows.push(inset(&theme::muted(&first)));
+    rows.push(inset(&theme::muted(&second)));
     rows
 }
 

@@ -406,7 +406,7 @@ pub fn view_transcript(view: &TranscriptView, plain: bool) -> io::Result<Transcr
 }
 
 /// The transcript dialog inside `area`, and how many transcript rows it shows:
-/// what its border, the two header rows and the footer leave.
+/// what its title, the row under it, the footer and the space between leave.
 fn transcript_layout(area: Rect, composing: bool) -> (Rect, usize) {
     let width = area.width.saturating_sub(4).clamp(44, 114);
     let height = area.height.saturating_sub(2).clamp(10, 42);
@@ -418,10 +418,7 @@ fn transcript_layout(area: Rect, composing: bool) -> (Rect, usize) {
 fn build_transcript_lines(messages: &[(String, String)], width: usize) -> Vec<String> {
     let mut out = Vec::new();
     for (role, body) in messages {
-        out.push(format!(
-            "  {}",
-            theme::accent(&format!("── {} ──", safe(role)))
-        ));
+        out.push(format!("  {}", theme::accent(&safe(role))));
         for raw in body.lines() {
             let cleaned = safe(raw);
             if cleaned.is_empty() {
@@ -447,12 +444,13 @@ fn draw_transcript(
     composing: bool,
     draft: &Buffer,
 ) -> io::Result<()> {
-    use crate::terminal::tui::markdown_lines::{ansi_to_ratatui_line, fit_cells, rcolor};
-    use crate::terminal::tui::render::{fill_rect_bg, modals::paint_modal_shadow};
+    use crate::terminal::tui::markdown_lines::{ansi_to_ratatui_line, fit_cells};
+    use crate::terminal::tui::render::{
+        grid::{Ink, put},
+        modals::{Title, frame},
+    };
     use ratatui::buffer::Buffer as RBuf;
-    use ratatui::style::{Modifier, Style as RStyle};
     use ratatui::text::{Line, Span};
-    use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Widget};
 
     let ctx = format_context(view.context_used, view.context_window)
         .map(|c| format!(" · {c}"))
@@ -466,126 +464,64 @@ fn draw_transcript(
     );
 
     let paint = |area: Rect, buf: &mut RBuf, active_theme: theme::Theme, styled: bool| {
-        let surfaces = active_theme.surfaces();
-        let modal_bg = rcolor(surfaces.card_bg, active_theme);
-        let code_bg = rcolor(surfaces.code_bg, active_theme);
-        let input_bg = rcolor(surfaces.elevated_bg, active_theme);
-        let border_fg = rcolor(surfaces.border_focus, active_theme);
-        let hairline_fg = rcolor(surfaces.hairline, active_theme);
-        let accent_fg = rcolor(active_theme.palette.accent, active_theme);
-        let primary_fg = rcolor(surfaces.text_primary, active_theme);
-        let secondary_fg = rcolor(surfaces.text_secondary, active_theme);
-        let muted_fg = rcolor(surfaces.text_muted, active_theme);
-
-        let s = |fg, bg, bold| -> RStyle {
-            if !styled {
-                return RStyle::default();
-            }
-            let mut st = RStyle::default().fg(fg).bg(bg);
-            if bold {
-                st = st.add_modifier(Modifier::BOLD);
-            }
-            st
-        };
-
+        let ink = Ink::new(active_theme, styled);
         let (rect, body_h) = transcript_layout(area, composing);
-        if styled {
-            paint_modal_shadow(buf, rect, area, active_theme);
-            fill_rect_bg(buf, rect, modal_bg);
-        }
-
-        let title = fit_cells(&view.description, usize::from(rect.width) / 2);
-        let sid = safe(short_id(&view.session_id));
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(s(border_fg, modal_bg, false))
-            .title_top(Line::from(vec![
-                Span::styled(" ◈ ", s(accent_fg, modal_bg, true)),
-                Span::styled(format!("{title} "), s(primary_fg, modal_bg, true)),
-            ]))
-            .title_top(
-                Line::from(Span::styled(
-                    format!(" #{sid} "),
-                    s(muted_fg, modal_bg, false),
-                ))
-                .right_aligned(),
-            );
-        let inner = block.inner(rect);
-        block.render(rect, buf);
+        let title = Title {
+            mark: "◆",
+            tone: ink.accent,
+            text: &view.description,
+            aside: &format!("#{}", safe(short_id(&view.session_id))),
+        };
+        let inner = frame(buf, rect, area, ink, &title);
         if inner.height < 4 {
             return None;
         }
+        let row_at = |y| Rect {
+            y,
+            height: 1,
+            ..inner
+        };
+        let room = usize::from(inner.width).saturating_sub(4);
+        let quiet = |text: &str| {
+            let text = format!("  {}", fit_cells(text, room));
+            Line::from(Span::styled(text, ink.on(ink.muted, ink.card)))
+        };
+        put(buf, row_at(inner.y), quiet(&meta));
 
-        // Meta bar + hairline.
-        Paragraph::new(Line::from(Span::styled(
-            format!(
-                "  {}",
-                fit_cells(&meta, usize::from(inner.width).saturating_sub(3))
-            ),
-            s(muted_fg, modal_bg, false),
-        )))
-        .render(Rect::new(inner.x, inner.y, inner.width, 1), buf);
-        Paragraph::new(Line::from(Span::styled(
-            "─".repeat(usize::from(inner.width)),
-            s(hairline_fg, modal_bg, false),
-        )))
-        .render(Rect::new(inner.x, inner.y + 1, inner.width, 1), buf);
-
-        let footer_h: u16 = if composing { 3 } else { 2 };
-        let base_body = s(secondary_fg, code_bg, false);
-        for (idx, line) in body_lines.iter().skip(scroll).take(body_h).enumerate() {
-            let rrect = Rect::new(inner.x, inner.y + 2 + idx as u16, inner.width, 1);
-            if styled {
-                fill_rect_bg(buf, rrect, code_bg);
+        let base = ink.on(ink.secondary, ink.well);
+        for y in 0..body_h {
+            let row = row_at(inner.y + 2 + y as u16);
+            ink.fill(buf, row, ink.well);
+            if let Some(line) = body_lines.get(scroll + y) {
+                put(buf, row, ansi_to_ratatui_line(line, base, styled));
             }
-            let parsed = ansi_to_ratatui_line(line, base_body, styled);
-            Paragraph::new(parsed).render(rrect, buf);
         }
 
-        let sep_y = inner.bottom().saturating_sub(footer_h);
-        Paragraph::new(Line::from(Span::styled(
-            "─".repeat(usize::from(inner.width)),
-            s(hairline_fg, modal_bg, false),
-        )))
-        .render(Rect::new(inner.x, sep_y, inner.width, 1), buf);
-
-        if composing {
-            let prompt_label = "Message agent › ";
-            let input_y = sep_y + 1;
-            let input_rect = Rect::new(inner.x, input_y, inner.width, 1);
-            if styled {
-                fill_rect_bg(buf, input_rect, input_bg);
-            }
-            let input_w = usize::from(inner.width)
-                .saturating_sub(prompt_label.width() + 4)
-                .max(8);
-            let layout = Layout::new(draft, input_w);
-            let visible_line = layout.lines.get(layout.cursor.0).map_or("", String::as_str);
-            Paragraph::new(Line::from(vec![
-                Span::styled(format!("  {prompt_label}"), s(accent_fg, input_bg, true)),
-                Span::styled(safe(visible_line), s(primary_fg, input_bg, false)),
-            ]))
-            .render(input_rect, buf);
-            let hint_y = inner.bottom().saturating_sub(1);
-            Paragraph::new(Line::from(Span::styled(
-                "  enter send · ←/→ edit · ctrl+z undo · esc cancel",
-                s(muted_fg, modal_bg, false),
-            )))
-            .render(Rect::new(inner.x, hint_y, inner.width, 1), buf);
-            let cx = (inner.x + 2 + prompt_label.width() as u16 + layout.cursor.1 as u16)
-                .min(inner.right().saturating_sub(1));
-            Some((cx, input_y))
-        } else {
-            let stop_hint = if view.is_active { " · x stop" } else { "" };
-            let hint_y = inner.bottom().saturating_sub(1);
-            Paragraph::new(Line::from(Span::styled(
-                format!("  ↑/↓ scroll · m message agent{stop_hint} · esc back"),
-                s(muted_fg, modal_bg, false),
-            )))
-            .render(Rect::new(inner.x, hint_y, inner.width, 1), buf);
-            None
+        let last = row_at(inner.bottom() - 1);
+        if !composing {
+            let stop = if view.is_active { " · x stop" } else { "" };
+            let hint = format!("↑↓ scroll · m message{stop} · esc back");
+            put(buf, last, quiet(&hint));
+            return None;
         }
+        put(
+            buf,
+            last,
+            quiet("enter send · ←→ edit · ^Z undo · esc cancel"),
+        );
+        let input = row_at(last.y - 1);
+        ink.fill(buf, input, ink.raised);
+        let label = "Message agent › ";
+        let width = room.saturating_sub(label.width()).max(8);
+        let layout = Layout::new(draft, width);
+        let typed = layout.lines.get(layout.cursor.0).map_or("", String::as_str);
+        let line = Line::from(vec![
+            Span::styled(format!("  {label}"), ink.bold(ink.accent, ink.raised)),
+            Span::styled(safe(typed), ink.on(ink.primary, ink.raised)),
+        ]);
+        put(buf, input, line);
+        let x = input.x + 2 + (label.width() + layout.cursor.1) as u16;
+        Some((x.min(input.right() - 1), input.y))
     };
 
     if crate::terminal::tui::is_active() {

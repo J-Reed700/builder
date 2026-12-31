@@ -511,7 +511,12 @@ fn settle_tui(answer: Answer, grant: Option<&ShellGrant>, refusal: &mut Refusal)
         ),
         ApprovalChoice::No => (tui::state::SystemTone::Danger, "✗ Denied".to_owned()),
     };
-    tui::push_output_text(&text, tone);
+    // A plain yes or no is told by the tool's own row.
+    if !matches!(choice, ApprovalChoice::Yes)
+        && !(choice == ApprovalChoice::No && refusal.feedback.is_none())
+    {
+        tui::push_output_text(&text, tone);
+    }
     choice
 }
 

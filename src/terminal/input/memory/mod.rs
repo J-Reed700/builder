@@ -15,10 +15,10 @@ mod state;
 pub use chooser::{Choice, Setting, choose, choose_with_counts};
 
 use super::menu::{self, Screen};
-use crate::terminal::tui::markdown_lines::{ansi_to_ratatui_line, rcolor};
+use crate::terminal::tui::markdown_lines::ansi_to_ratatui_line;
 use crate::terminal::tui::render::{
-    fill_rect_bg,
-    modals::{centered_rect, paint_modal_shadow},
+    grid::{Ink, put},
+    modals::{Title, centered_rect, frame},
 };
 use crate::terminal::ui::{safe, theme};
 use builder_app::memory::ops::Memories;
@@ -26,12 +26,9 @@ use builder_config::MemorySettings;
 use crossterm::terminal;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::Style as RStyle;
-use ratatui::widgets::{Paragraph, Widget};
-use render::{render_manager, render_plain_view};
+use render::{render_manager, render_plain_view, summary};
 use state::{ManagerState, ToastKind};
 use std::io::{self, Write};
-use unicode_width::UnicodeWidthStr;
 
 /// Run the manager until the user leaves it.
 pub fn manage(notes: &mut dyn Memories, settings: &MemorySettings, plain: bool) -> io::Result<()> {
@@ -43,36 +40,28 @@ pub fn manage(notes: &mut dyn Memories, settings: &MemorySettings, plain: bool) 
     loop {
         let (columns, rows) = terminal::size()?;
         let body = menu::dialog_area(columns, rows);
-        state.fit(body.height.saturating_sub(2).max(8));
+        let rows = body.height.saturating_sub(2).max(8);
+        state.fit(rows);
         let paint = |area: Rect, buf: &mut Buffer, active_theme: theme::Theme, styled: bool| {
-            let surfaces = active_theme.surfaces();
-            let modal_bg = rcolor(surfaces.card_bg, active_theme);
-            let primary_fg = rcolor(surfaces.text_primary, active_theme);
-            let base = if styled {
-                RStyle::default().fg(primary_fg).bg(modal_bg)
-            } else {
-                RStyle::default()
+            let ink = Ink::new(active_theme, styled);
+            let width = area.width.saturating_sub(4).clamp(40, 120);
+            let lines = render_manager(&state, usize::from(width) - 2, rows);
+            let height = (lines.len() as u16 + 2).min(area.height).max(6);
+            let title = Title {
+                mark: "◆",
+                tone: ink.accent,
+                text: "Memory",
+                aside: &summary(&state),
             };
-            let lines = render_manager(&state, area.width, area.height.saturating_sub(2).max(8));
-            let content_w = lines
-                .iter()
-                .map(|l| console::strip_ansi_codes(l).width())
-                .max()
-                .unwrap_or(40)
-                .clamp(40, usize::from(area.width).saturating_sub(4))
-                as u16;
-            let modal_h = (lines.len() as u16)
-                .min(area.height.saturating_sub(2))
-                .max(6);
-            let rect = centered_rect(area, content_w, modal_h);
-            if styled {
-                paint_modal_shadow(buf, rect, area, active_theme);
-                fill_rect_bg(buf, rect, modal_bg);
-            }
-            for (idx, raw) in lines.iter().take(usize::from(rect.height)).enumerate() {
-                let parsed = ansi_to_ratatui_line(raw, base, styled);
-                Paragraph::new(parsed)
-                    .render(Rect::new(rect.x, rect.y + idx as u16, rect.width, 1), buf);
+            let inner = frame(buf, centered_rect(area, width, height), area, ink, &title);
+            let base = ink.on(ink.primary, ink.card);
+            for (y, raw) in (inner.top()..inner.bottom()).zip(&lines) {
+                let row = Rect {
+                    y,
+                    height: 1,
+                    ..inner
+                };
+                put(buf, row, ansi_to_ratatui_line(raw, base, styled));
             }
             None
         };
@@ -749,7 +738,7 @@ mod tests {
             let mut state = loaded(&notes);
             for selected in 0..3 {
                 state.selected = selected;
-                let lines = render_manager(&state, columns, 24);
+                let lines = render_manager(&state, usize::from(columns), 24);
                 for line in &lines {
                     let bare = console::strip_ansi_codes(line);
                     assert!(!bare.contains('\x1b') && !bare.contains('\x07'), "{line:?}");
@@ -775,7 +764,7 @@ mod tests {
         let mut state = loaded(&notes);
         let last = |state: &ManagerState| {
             let lines = render_manager(state, 100, 24);
-            console::strip_ansi_codes(&lines[lines.len() - 2]).into_owned()
+            console::strip_ansi_codes(&lines[lines.len() - 1]).into_owned()
         };
         assert!(last(&state).contains("consolidate"));
         state.handle_key(key(KeyCode::Char('d')), &mut notes);

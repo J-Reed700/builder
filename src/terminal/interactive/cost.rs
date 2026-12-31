@@ -9,11 +9,7 @@ use builder_store::{ModelUsage, Store};
 pub(super) fn print_cost_panel(agent: &Agent<Endpoint>, store: &Store) -> Result<()> {
     let usage = store.session_usage(&agent.session)?;
     let rows = usage_rows(&usage);
-    let w = if tui::is_active() {
-        (usize::from(tui::terminal_size().0).saturating_sub(8)).clamp(32, 92)
-    } else {
-        ui::panel::width()
-    };
+    let w = tui::panel_width();
     let rendered = ui::panel::render(
         "Usage",
         &format!(

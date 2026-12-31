@@ -1,486 +1,205 @@
-//! Mission Control right-hand sidebar (`36` cols on wide terminals, toggleable
-//! with `Ctrl+B`). Displays live Session info with Theme Swatches, smooth
-//! sub-cell Context Gauge & Telemetry, Active Tasks with progress meter,
-//! Modified Files with visual diffstats, Subagents & Slots, and Routing.
+//! The sidebar (`Ctrl+B`): what this session has in hand. Each section is a
+//! title with its figure at the right edge, and then its rows. What the header
+//! already says is not repeated here.
 
-use super::{fill_rect_bg, smooth_bar_spans, workspace_breadcrumb};
-use crate::terminal::tui::markdown_lines::{fit_cells, rcolor};
+use super::grid::{Ink, TEXT_INSET, put, put_right};
+use crate::terminal::tui::markdown_lines::{fit_cells, fit_path_tail};
 use crate::terminal::tui::state::TuiState;
-use crate::terminal::ui::{
-    compact_count,
-    theme::{Theme, ThemePreset},
-};
+use crate::terminal::ui::{compact_count, short_id};
 use builder_core::domain::todo::Status as TodoStatus;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Color as RColor, Modifier, Style as RStyle};
+use ratatui::style::Color as RColor;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Widget};
 use unicode_width::UnicodeWidthStr;
 
-pub fn render_sidebar(state: &TuiState, area: Rect, buf: &mut Buffer, theme: Theme, styled: bool) {
-    if area.width < 20 || area.height < 6 {
-        return;
-    }
+const MAX_TASKS: usize = 8;
+const MAX_FILES: usize = 6;
+const MAX_ROLES: usize = 5;
 
-    let surfaces = theme.surfaces();
-    let sb_bg = rcolor(surfaces.sidebar_bg, theme);
-    let hairline_fg = rcolor(surfaces.hairline, theme);
-    let accent_fg = rcolor(theme.palette.accent, theme);
-    let sec_accent = rcolor(surfaces.accent_secondary, theme);
-    let primary_fg = rcolor(surfaces.text_primary, theme);
-    let secondary_fg = rcolor(surfaces.text_secondary, theme);
-    let muted_fg = rcolor(surfaces.text_muted, theme);
-    let success_fg = rcolor(theme.palette.success, theme);
-    let warning_fg = rcolor(theme.palette.warning, theme);
-    let danger_fg = rcolor(theme.palette.danger, theme);
+/// One row: the left part, and what ends at the right edge.
+type Row = (Line<'static>, Line<'static>);
 
-    if styled {
-        fill_rect_bg(buf, area, sb_bg);
-    }
-
-    // Crisp left hairline separator (`│`).
-    let sep_style = if styled {
-        RStyle::default().fg(hairline_fg).bg(sb_bg)
-    } else {
-        RStyle::default()
-    };
-    for y in area.top()..area.bottom() {
-        if let Some(cell) = buf.cell_mut((area.x, y)) {
-            cell.set_symbol("│");
-            cell.set_style(sep_style);
-        }
-    }
-
-    let inner = Rect::new(
-        area.x + 2,
-        area.y + 1,
-        area.width.saturating_sub(3),
-        area.height.saturating_sub(1),
-    );
-    let w = usize::from(inner.width).max(10);
-
-    let s = |fg: RColor, bold: bool| -> RStyle {
-        if !styled {
-            return RStyle::default();
-        }
-        let mut st = RStyle::default().fg(fg).bg(sb_bg);
-        if bold {
-            st = st.add_modifier(Modifier::BOLD);
-        }
-        st
-    };
-
-    let mut lines: Vec<Line<'static>> = Vec::new();
-
-    // ── SECTION 1: SESSION ─────────────────────────────────────────────────
-    lines.push(section_header(
-        "SESSION",
-        None,
-        w,
-        muted_fg,
-        hairline_fg,
-        sb_bg,
-        styled,
-    ));
-    let ws = workspace_breadcrumb(&state.meta.workspace_short, w.saturating_sub(9));
-    lines.push(kv(
-        "Project", &ws, primary_fg, true, muted_fg, sb_bg, styled,
-    ));
-    if let Some(branch) = state.meta.branch.as_deref() {
-        lines.push(kv(
-            "Branch",
-            &fit_cells(&format!("⎇ {branch}"), w.saturating_sub(9)),
-            accent_fg,
-            false,
-            muted_fg,
-            sb_bg,
-            styled,
-        ));
-    }
-    if !state.meta.model.is_empty() {
-        let model = fit_cells(&state.meta.model, w.saturating_sub(9));
-        lines.push(kv(
-            "Model",
-            &model,
-            secondary_fg,
-            false,
-            muted_fg,
-            sb_bg,
-            styled,
-        ));
-    }
-    if let Some(effort) = state.meta.effort.as_deref() {
-        lines.push(kv(
-            "Effort",
-            &fit_cells(effort, w.saturating_sub(9)),
-            sec_accent,
-            false,
-            muted_fg,
-            sb_bg,
-            styled,
-        ));
-    }
-    let (mode_text, mode_color) = if state.meta.plan_mode {
-        ("◈ Plan mode".to_owned(), sec_accent)
-    } else if state.meta.paused {
-        ("⏸ Paused".to_owned(), warning_fg)
-    } else {
-        match state.meta.approval {
-            Some(builder_app::agent::ApprovalMode::Trust) => {
-                ("● Auto (all tools)".to_owned(), success_fg)
+/// Draw the sidebar over `area`, with its first title on row `first_y`.
+pub fn render_sidebar(state: &TuiState, area: Rect, first_y: u16, buf: &mut Buffer, ink: Ink) {
+    ink.fill(buf, area, ink.sidebar);
+    if !ink.styled {
+        for y in area.top()..area.bottom() {
+            if let Some(cell) = buf.cell_mut((area.x, y)) {
+                cell.set_symbol("│");
             }
-            Some(builder_app::agent::ApprovalMode::Ask) => {
-                ("◇ Approve changes".to_owned(), warning_fg)
-            }
-            Some(builder_app::agent::ApprovalMode::ReadOnly) => {
-                ("○ Read-only".to_owned(), muted_fg)
-            }
-            None => (format!("● {}", state.meta.approval_label), secondary_fg),
         }
+    }
+    let inner = Rect {
+        x: area.x + TEXT_INSET,
+        y: first_y,
+        width: area.width - TEXT_INSET * 2,
+        height: area.bottom().saturating_sub(first_y + 1),
     };
-    lines.push(kv(
-        "Mode",
-        &fit_cells(&mode_text, w.saturating_sub(9)),
-        mode_color,
-        false,
-        muted_fg,
-        sb_bg,
-        styled,
-    ));
+    let width = usize::from(inner.width);
+    let paint = Paint { ink, width };
 
-    // Theme row with active color swatch dot + palette strip.
-    let mut theme_spans = vec![
-        Span::styled(format!("{:<8} ", "Theme"), s(muted_fg, false)),
-        Span::styled("● ", s(rcolor(theme.preset.swatch(), theme), true)),
-        Span::styled(
-            fit_cells(theme.preset.label(), w.saturating_sub(19)),
-            s(secondary_fg, false),
-        ),
+    let sections = [
+        paint.context(state),
+        paint.tasks(state),
+        paint.files(state),
+        paint.routing(state),
     ];
-    let theme_used: usize = theme_spans.iter().map(|sp| sp.content.width()).sum();
-    let dots_w = ThemePreset::ALL.len();
-    if theme_used + dots_w < w {
-        theme_spans.push(Span::styled(
-            " ".repeat(w - theme_used - dots_w),
-            s(muted_fg, false),
-        ));
-        for preset in ThemePreset::ALL {
-            let active = preset == theme.preset;
-            theme_spans.push(Span::styled(
-                if active { "•" } else { "·" },
-                s(rcolor(preset.swatch(), theme), active),
-            ));
+    let mut y = inner.y;
+    for section in sections.into_iter().filter(|rows| !rows.is_empty()) {
+        for (left, right) in section {
+            // The last row is for the session.
+            if y + 1 >= inner.bottom() {
+                break;
+            }
+            let row = Rect {
+                y,
+                height: 1,
+                ..inner
+            };
+            put(buf, row, left);
+            put_right(buf, row, right);
+            y += 1;
         }
+        y += 1;
     }
-    lines.push(Line::from(theme_spans));
 
-    // ── SECTION 2: CONTEXT & TELEMETRY ────────────────────────────────────
-    lines.push(Line::from(""));
-    let limit = state.meta.context_limit.unwrap_or(0);
-    let pct = if limit > 0 {
-        state.meta.context_used.saturating_mul(100) / limit.max(1)
-    } else {
-        0
-    };
-    let pct_badge = if limit > 0 {
-        Some(format!("{pct}%"))
-    } else {
-        None
-    };
-    lines.push(section_header(
-        "CONTEXT",
-        pct_badge.as_deref(),
-        w,
-        muted_fg,
-        hairline_fg,
-        sb_bg,
-        styled,
-    ));
-    if limit > 0 {
-        let bar_w = w.clamp(10, 31);
-        let bar_color = match pct {
-            0..=59 => success_fg,
-            60..=84 => warning_fg,
-            _ => danger_fg,
+    let session = short_id(&state.meta.session_id);
+    if !session.is_empty() && inner.height > 1 {
+        let row = Rect {
+            y: inner.bottom() - 1,
+            height: 1,
+            ..inner
         };
-        lines.push(Line::from(smooth_bar_spans(
-            pct,
-            bar_w,
-            bar_color,
-            sb_bg,
-            hairline_fg,
-            styled,
-        )));
-        lines.push(Line::from(Span::styled(
-            format!(
-                "{} / {} tokens",
-                compact_count(state.meta.context_used as u64),
-                compact_count(limit as u64)
-            ),
-            s(secondary_fg, false),
-        )));
-    } else {
-        lines.push(Line::from(Span::styled(
-            format!(
-                "{} tokens used",
-                compact_count(state.meta.context_used as u64)
-            ),
-            s(secondary_fg, false),
-        )));
-    }
-    if let Some(tel) = &state.last_telemetry {
-        let mut metrics = format!(
-            "In {} · Out {}",
-            compact_count(tel.input_tokens),
-            compact_count(tel.output_tokens)
+        put(
+            buf,
+            row,
+            paint.text(format!("Session {session}"), ink.muted),
         );
-        if let Some(tps) = tel.tok_per_sec
-            && tps >= 1.0
-        {
-            metrics.push_str(&format!(" · {tps:.0} t/s"));
-        }
-        lines.push(Line::from(Span::styled(
-            fit_cells(&metrics, w),
-            s(muted_fg, false),
-        )));
+    }
+}
+
+struct Paint {
+    ink: Ink,
+    width: usize,
+}
+
+impl Paint {
+    fn span(&self, text: impl Into<String>, fg: RColor) -> Span<'static> {
+        Span::styled(text.into(), self.ink.on(fg, self.ink.sidebar))
     }
 
-    // ── SECTION 3: TASKS (when todos exist) ───────────────────────────────
-    if let Some(list) = &state.todos
-        && !list.items.is_empty()
-    {
-        lines.push(Line::from(""));
-        let done = list
-            .items
-            .iter()
-            .filter(|i| i.status == TodoStatus::Completed)
-            .count();
+    fn text(&self, text: impl Into<String>, fg: RColor) -> Line<'static> {
+        Line::from(self.span(text, fg))
+    }
+
+    fn title(&self, title: &'static str, figure: String) -> Row {
+        let style = self.ink.bold(self.ink.primary, self.ink.sidebar);
+        (
+            Line::from(Span::styled(title, style)),
+            self.text(figure, self.ink.muted),
+        )
+    }
+
+    fn more(&self, count: usize) -> Row {
+        (
+            self.text(format!("  +{count} more"), self.ink.muted),
+            Line::default(),
+        )
+    }
+
+    fn context(&self, state: &TuiState) -> Vec<Row> {
+        let ink = self.ink;
+        let used = state.meta.context_used;
+        let count = |tokens: usize| compact_count(tokens as u64);
+        let Some(limit) = state.meta.context_limit.filter(|&limit| limit > 0) else {
+            let figure = format!("{} tokens", count(used));
+            return vec![self.title("Context", figure)];
+        };
+        let percent = used.saturating_mul(100) / limit;
+        let meter = ink.meter(percent, self.width, ink.level(percent), ink.sidebar);
+        let tokens = format!("{} of {} tokens", count(used), count(limit));
+        vec![
+            self.title("Context", format!("{percent}%")),
+            (Line::from(meter.to_vec()), Line::default()),
+            (self.text(tokens, ink.muted), Line::default()),
+        ]
+    }
+
+    fn tasks(&self, state: &TuiState) -> Vec<Row> {
+        let Some(list) = state.todos.as_ref().filter(|list| !list.items.is_empty()) else {
+            return Vec::new();
+        };
+        let ink = self.ink;
         let total = list.items.len();
-        let task_pct = done.saturating_mul(100) / total.max(1);
-        let tag = format!("{done}/{total}");
-        lines.push(section_header(
-            "TASKS",
-            Some(&tag),
-            w,
-            muted_fg,
-            hairline_fg,
-            sb_bg,
-            styled,
-        ));
-        lines.push(Line::from(smooth_bar_spans(
-            task_pct,
-            w.clamp(10, 31),
-            accent_fg,
-            sb_bg,
-            hairline_fg,
-            styled,
-        )));
-        for item in list.items.iter().take(6) {
-            let (glyph, g_fg, t_fg, bold) = match item.status {
-                TodoStatus::Completed => ("✓", success_fg, muted_fg, false),
-                TodoStatus::InProgress => ("▸", accent_fg, primary_fg, true),
-                TodoStatus::Pending => ("○", muted_fg, secondary_fg, false),
+        let is_done = |status| status == TodoStatus::Completed;
+        let done = list.items.iter().filter(|i| is_done(i.status)).count();
+        let mut rows = vec![self.title("Tasks", format!("{done} of {total}"))];
+        // A long list starts just before the first task that is not done.
+        let next = list.items.iter().position(|i| !is_done(i.status));
+        let start = next
+            .unwrap_or(total)
+            .saturating_sub(1)
+            .min(total.saturating_sub(MAX_TASKS));
+        for item in list.items.iter().skip(start).take(MAX_TASKS) {
+            let (mark, mark_fg, text_fg) = match item.status {
+                TodoStatus::Completed => ("✓", ink.success, ink.muted),
+                TodoStatus::InProgress => ("▸", ink.accent, ink.primary),
+                TodoStatus::Pending => ("○", ink.muted, ink.secondary),
             };
-            let text = fit_cells(&item.content, w.saturating_sub(3));
-            lines.push(Line::from(vec![
-                Span::styled(format!("{glyph} "), s(g_fg, true)),
-                Span::styled(text, s(t_fg, bold)),
-            ]));
-        }
-        if list.items.len() > 6 {
-            lines.push(Line::from(Span::styled(
-                format!("  +{} more tasks", list.items.len() - 6),
-                s(muted_fg, false),
-            )));
-        }
-    }
-
-    // ── SECTION 4: MODIFIED FILES (when edits happened) ───────────────────
-    if !state.modified_files.is_empty() {
-        lines.push(Line::from(""));
-        let count_tag = format!("{}", state.modified_files.len());
-        lines.push(section_header(
-            "MODIFIED FILES",
-            Some(&count_tag),
-            w,
-            muted_fg,
-            hairline_fg,
-            sb_bg,
-            styled,
-        ));
-        for file in state.modified_files.iter().rev().take(6) {
-            let add_str = if file.added > 0 || file.removed == 0 {
-                format!("+{}", file.added)
-            } else {
-                String::new()
-            };
-            let del_str = if file.removed > 0 {
-                format!("-{}", file.removed)
-            } else {
-                String::new()
-            };
-            let (add_sq, del_sq) = diffstat_squares(file.added, file.removed, 4);
-            let sq_w = add_sq + del_sq + usize::from(add_sq + del_sq > 0);
-            let stats_w = add_str.width()
-                + del_str.width()
-                + usize::from(!add_str.is_empty() && !del_str.is_empty())
-                + sq_w
-                + 1;
-            let path_w = w.saturating_sub(stats_w + 3).max(8);
-            let name = fit_cells(&file.path, path_w);
-            let gap = w.saturating_sub(2 + name.width() + stats_w);
-            let mut row = vec![
-                Span::styled("M ", s(warning_fg, true)),
-                Span::styled(name, s(primary_fg, false)),
-                Span::styled(" ".repeat(gap + 1), s(muted_fg, false)),
+            let text = fit_cells(&item.content, self.width - 2);
+            let line = vec![
+                self.span(format!("{mark} "), mark_fg),
+                self.span(text, text_fg),
             ];
-            if !add_str.is_empty() {
-                row.push(Span::styled(add_str, s(success_fg, true)));
-            }
-            if !del_str.is_empty() {
-                if file.added > 0 {
-                    row.push(Span::styled(" ", s(muted_fg, false)));
-                }
-                row.push(Span::styled(del_str, s(danger_fg, true)));
-            }
-            if add_sq + del_sq > 0 {
-                row.push(Span::styled(" ", s(muted_fg, false)));
-                if add_sq > 0 {
-                    row.push(Span::styled("▪".repeat(add_sq), s(success_fg, false)));
-                }
-                if del_sq > 0 {
-                    row.push(Span::styled("▪".repeat(del_sq), s(danger_fg, false)));
-                }
-            }
-            lines.push(Line::from(row));
+            rows.push((Line::from(line), Line::default()));
         }
+        let hidden = total.saturating_sub(start + MAX_TASKS);
+        if hidden > 0 {
+            rows.push(self.more(hidden));
+        }
+        rows
     }
 
-    // ── SECTION 5: ROLE ROUTING (when configured) ─────────────────────────
-    if !state.meta.routing_summary.is_empty() {
-        lines.push(Line::from(""));
-        lines.push(section_header(
-            "ROUTING",
-            None,
-            w,
-            muted_fg,
-            hairline_fg,
-            sb_bg,
-            styled,
-        ));
-        for (role, target) in state.meta.routing_summary.iter().take(4) {
-            lines.push(kv(
-                role,
-                &fit_cells(target, w.saturating_sub(9)),
-                accent_fg,
-                false,
-                muted_fg,
-                sb_bg,
-                styled,
+    fn files(&self, state: &TuiState) -> Vec<Row> {
+        let files = &state.modified_files;
+        if files.is_empty() {
+            return Vec::new();
+        }
+        let ink = self.ink;
+        let mut rows = vec![self.title("Files", files.len().to_string())];
+        for file in files.iter().rev().take(MAX_FILES) {
+            let mut delta = Vec::new();
+            if file.added > 0 || file.removed == 0 {
+                delta.push(self.span(format!("+{}", file.added), ink.success));
+            }
+            if file.removed > 0 {
+                let gap = if delta.is_empty() { "" } else { " " };
+                delta.push(self.span(format!("{gap}−{}", file.removed), ink.danger));
+            }
+            let delta = Line::from(delta);
+            let path = fit_path_tail(&file.path, self.width.saturating_sub(delta.width() + 2));
+            rows.push((self.text(path, ink.secondary), delta));
+        }
+        if files.len() > MAX_FILES {
+            rows.push(self.more(files.len() - MAX_FILES));
+        }
+        rows
+    }
+
+    fn routing(&self, state: &TuiState) -> Vec<Row> {
+        let roles = &state.meta.routing_summary;
+        if roles.is_empty() {
+            return Vec::new();
+        }
+        let mut rows = vec![self.title("Routing", String::new())];
+        for (role, target) in roles.iter().take(MAX_ROLES) {
+            let target = fit_cells(target, self.width.saturating_sub(role.width() + 2));
+            rows.push((
+                self.text(role.clone(), self.ink.muted),
+                self.text(target, self.ink.secondary),
             ));
         }
+        rows
     }
-
-    // Quiet footer tip pinned at bottom of sidebar if room remains.
-    let inner_h = usize::from(inner.height);
-    if lines.len() + 2 <= inner_h {
-        let pad = inner_h - lines.len() - 1;
-        for _ in 0..pad {
-            lines.push(Line::from(""));
-        }
-        let tip = Line::from(vec![
-            Span::styled("^B", s(secondary_fg, true)),
-            Span::styled(" Sidebar  ·  ", s(muted_fg, false)),
-            Span::styled("PgUp/Dn", s(secondary_fg, true)),
-            Span::styled(" Scroll", s(muted_fg, false)),
-        ]);
-        lines.push(tip);
-    }
-
-    Paragraph::new(lines).render(inner, buf);
-}
-
-/// Partition `max_squares` visual diffstat blocks proportionally between adds and deletes.
-pub fn diffstat_squares(added: usize, removed: usize, max_squares: usize) -> (usize, usize) {
-    let total = added + removed;
-    if total == 0 || max_squares == 0 {
-        return (0, 0);
-    }
-    let count = total.min(max_squares);
-    let mut add_sq = (added * count + total / 2) / total;
-    if added > 0 && add_sq == 0 {
-        add_sq = 1;
-    }
-    if removed > 0 && add_sq == count && count > 1 {
-        add_sq -= 1;
-    }
-    (add_sq, count.saturating_sub(add_sq))
-}
-
-fn section_header(
-    title: &str,
-    right: Option<&str>,
-    width: usize,
-    muted_fg: RColor,
-    hairline_fg: RColor,
-    bg: RColor,
-    styled: bool,
-) -> Line<'static> {
-    let title_style = if styled {
-        RStyle::default()
-            .fg(muted_fg)
-            .bg(bg)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        RStyle::default()
-    };
-    let rule_style = if styled {
-        RStyle::default().fg(hairline_fg).bg(bg)
-    } else {
-        RStyle::default()
-    };
-    let right_str = right.unwrap_or("");
-    let right_w = if right_str.is_empty() {
-        0
-    } else {
-        right_str.width() + 1
-    };
-    let rule_w = width.saturating_sub(title.width() + right_w + 2);
-    let mut spans = vec![
-        Span::styled(title.to_owned(), title_style),
-        Span::styled(format!(" {}", "─".repeat(rule_w)), rule_style),
-    ];
-    if !right_str.is_empty() {
-        spans.push(Span::styled(format!(" {right_str}"), title_style));
-    }
-    Line::from(spans)
-}
-
-fn kv(
-    label: &str,
-    value: &str,
-    val_fg: RColor,
-    val_bold: bool,
-    muted_fg: RColor,
-    bg: RColor,
-    styled: bool,
-) -> Line<'static> {
-    let l_style = if styled {
-        RStyle::default().fg(muted_fg).bg(bg)
-    } else {
-        RStyle::default()
-    };
-    let mut v_style = if styled {
-        RStyle::default().fg(val_fg).bg(bg)
-    } else {
-        RStyle::default()
-    };
-    if styled && val_bold {
-        v_style = v_style.add_modifier(Modifier::BOLD);
-    }
-    Line::from(vec![
-        Span::styled(format!("{:<8} ", label), l_style),
-        Span::styled(value.to_owned(), v_style),
-    ])
 }

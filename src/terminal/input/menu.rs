@@ -1,20 +1,17 @@
-//! Shared Ratatui Studio chrome for all full-screen interactive menus
+//! The frame all full-screen interactive menus share
 //! (`/model`, `/routing`, `/settings`, `/memory`, `/tasks`, `/resume`,
 //! `/review --panel`, and model tuning).
 //!
-//! When the full-screen workspace is active, menus float as centered rounded
-//! Studio dialogs over a true RGB translucent backdrop scrim and vanish
-//! immediately on close (`Screen::drop`), never leaving a frozen menu behind.
-//! When opened standalone (e.g. `buildog resume` or `buildog --pick-model`),
-//! the exact same Ratatui Studio dialog renders over the themed canvas + top bar.
+//! In the full-screen workspace a menu is a dialog over the dimmed screen that
+//! is gone as soon as it closes (`Screen::drop`). Opened by a command such as
+//! `buildog resume` it is the same dialog under a header of its own.
 
 use super::layout::{clip, ellipsize, wrap};
 use crate::terminal::tui::events;
-use crate::terminal::tui::markdown_lines::{fit_cells, rcolor};
+use crate::terminal::tui::markdown_lines::fit_cells;
 use crate::terminal::tui::render::{
-    fill_rect_bg,
-    modals::{centered_rect, paint_modal_shadow},
-    tint_surface,
+    grid::{Ink, put, put_right},
+    modals::{Title, centered_rect, frame},
 };
 use crate::terminal::ui::{fx::buffer_to_ansi_lines, safe, theme};
 use crossterm::{
@@ -25,9 +22,7 @@ use crossterm::{
 };
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Color as RColor, Modifier, Style as RStyle};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Widget};
 use std::{
     io::{self, BufRead, Write},
     sync::atomic::{AtomicUsize, Ordering},
@@ -170,7 +165,7 @@ pub fn read_key(taking_text: bool) -> io::Result<Option<KeyEvent>> {
     }
 }
 
-/// Where a dialog may draw: all of the workspace, or what the top bar of the
+/// Where a dialog may draw: all of the workspace, or what the header of the
 /// standalone canvas leaves.
 pub(super) fn dialog_area(columns: u16, rows: u16) -> Rect {
     let (columns, rows) = (columns.max(20), rows.max(8));
@@ -181,12 +176,12 @@ pub(super) fn dialog_area(columns: u16, rows: u16) -> Rect {
     }
 }
 
-/// Repaint the menu as a centered Ratatui Studio dialog, keeping the
+/// Repaint the menu as a centred dialog, keeping the
 /// highlighted row inside the body with a two-row margin.
 pub fn draw(view: &View<'_>, scroll: &mut usize) -> io::Result<()> {
     if crate::terminal::tui::is_active() {
         return crate::terminal::tui::render_overlay(|area, buf, active_theme, styled| {
-            paint_studio_menu(view, scroll, area, buf, active_theme, styled);
+            paint_menu(view, scroll, area, buf, active_theme, styled);
             None
         });
     }
@@ -201,64 +196,32 @@ pub fn draw(view: &View<'_>, scroll: &mut usize) -> io::Result<()> {
 
     paint_standalone_backdrop(area, &mut buf, active_theme, styled);
     let body = dialog_area(columns, rows);
-    paint_studio_menu(view, scroll, body, &mut buf, active_theme, styled);
+    paint_menu(view, scroll, body, &mut buf, active_theme, styled);
     flush_standalone_buffer(&buf, None, styled)
 }
 
-/// Paint the standalone full-screen themed canvas + `◆ BUILDOG` top bar for
-/// menus launched before an interactive chat starts (`buildog resume`, `--pick-model`).
+/// What a menu opened by a command lies on: the canvas, and the name on top.
 pub(super) fn paint_standalone_backdrop(
     area: Rect,
     buf: &mut Buffer,
     active_theme: theme::Theme,
     styled: bool,
 ) {
-    let surfaces = active_theme.surfaces();
-    let canvas_bg = rcolor(surfaces.canvas_bg, active_theme);
-    let bar_bg = rcolor(surfaces.sidebar_bg, active_theme);
-    let hairline_fg = rcolor(surfaces.hairline, active_theme);
-    let accent_fg = rcolor(active_theme.palette.accent, active_theme);
-    let focus_fg = rcolor(surfaces.border_focus, active_theme);
-    let sec_accent = rcolor(surfaces.accent_secondary, active_theme);
-    let primary_fg = rcolor(surfaces.text_primary, active_theme);
-
-    if styled {
-        fill_rect_bg(buf, area, canvas_bg);
-    }
+    let ink = Ink::new(active_theme, styled);
+    ink.fill(buf, area, ink.canvas);
     if area.height < 12 {
         return;
     }
-    let top_row = Rect::new(area.x, area.y, area.width, 1);
-    if styled {
-        fill_rect_bg(buf, top_row, bar_bg);
-    }
-    let s = |fg: RColor, bg: RColor, bold: bool| -> RStyle {
-        if !styled {
-            return RStyle::default();
-        }
-        let mut st = RStyle::default().fg(fg).bg(bg);
-        if bold {
-            st = st.add_modifier(Modifier::BOLD);
-        }
-        st
+    let row = Rect {
+        x: area.x + 2,
+        width: area.width.saturating_sub(4),
+        ..area
     };
-    let mut spans = vec![
-        Span::styled(" ◆ ", s(accent_fg, bar_bg, true)),
-        Span::styled("BUILDOG", s(primary_fg, bar_bg, true)),
-    ];
-    if area.width >= 30 {
-        spans.push(Span::styled(" ", s(hairline_fg, bar_bg, false)));
-        spans.push(Span::styled("╱", s(accent_fg, bar_bg, true)));
-        spans.push(Span::styled("╱", s(focus_fg, bar_bg, true)));
-        spans.push(Span::styled("╱", s(sec_accent, bar_bg, true)));
-    }
-    Paragraph::new(Line::from(spans)).render(top_row, buf);
-    let sep = Rect::new(area.x, area.y + 1, area.width, 1);
-    Paragraph::new(Line::from(Span::styled(
-        "─".repeat(usize::from(area.width)),
-        s(hairline_fg, canvas_bg, false),
-    )))
-    .render(sep, buf);
+    let name = Line::from(vec![
+        Span::styled("◆ ", ink.bold(ink.accent, ink.canvas)),
+        Span::styled("Buildog", ink.bold(ink.primary, ink.canvas)),
+    ]);
+    put(buf, row, name);
 }
 
 /// Flush a standalone Ratatui `Buffer` to stdout cleanly inside a synchronized update.
@@ -295,7 +258,7 @@ pub(super) fn flush_standalone_buffer(
     out.flush()
 }
 
-fn paint_studio_menu(
+fn paint_menu(
     view: &View<'_>,
     scroll: &mut usize,
     area: Rect,
@@ -303,239 +266,146 @@ fn paint_studio_menu(
     active_theme: theme::Theme,
     styled: bool,
 ) {
-    let surfaces = active_theme.surfaces();
-    let modal_bg = rcolor(surfaces.card_bg, active_theme);
-    let note_bg = if view.alert {
-        tint_surface(active_theme.palette.warning, surfaces.card_bg, active_theme)
-    } else {
-        rcolor(surfaces.code_bg, active_theme)
+    let ink = Ink::new(active_theme, styled);
+    let width = area.width.saturating_sub(4).clamp(36, 96);
+    // Text is as far from the right side as from the left.
+    let room = usize::from(width).saturating_sub(6).max(16);
+    let mut notes = wrap(&safe(view.note), room);
+    notes.truncate(2);
+    // The title, the hint, the lower edge and the space between the parts.
+    let around = 5 + notes.len() + usize::from(!notes.is_empty());
+    let most = usize::from(area.height).saturating_sub(around + 2).max(3);
+    let (lines, selected) = spaced(view);
+    let body = lines.len().clamp(1, most);
+    let height = (body + around).min(usize::from(area.height)).max(7) as u16;
+    let title = Title {
+        mark: "◆",
+        tone: ink.accent,
+        text: view.title,
+        aside: view.subtitle,
     };
-    let border_fg = rcolor(surfaces.border_focus, active_theme);
-    let hairline_fg = rcolor(surfaces.hairline, active_theme);
-    let accent_fg = rcolor(active_theme.palette.accent, active_theme);
-    let primary_fg = rcolor(surfaces.text_primary, active_theme);
-    let secondary_fg = rcolor(surfaces.text_secondary, active_theme);
-    let muted_fg = rcolor(surfaces.text_muted, active_theme);
-    let success_fg = rcolor(active_theme.palette.success, active_theme);
-    let warning_fg = rcolor(active_theme.palette.warning, active_theme);
-    let selected_fg = rcolor(active_theme.palette.selected_fg, active_theme);
-    let selected_bg = rcolor(active_theme.palette.selected_bg, active_theme);
-
-    let s = |fg: RColor, bg: RColor, bold: bool| -> RStyle {
-        if !styled {
-            return RStyle::default();
-        }
-        let mut st = RStyle::default().fg(fg).bg(bg);
-        if bold {
-            st = st.add_modifier(Modifier::BOLD);
-        }
-        st
-    };
-
-    let modal_w = area.width.saturating_sub(4).clamp(36, 104);
-    let inner_w = usize::from(modal_w).saturating_sub(4).max(16);
-    let note_wrapped = wrap(&safe(view.note), inner_w);
-    let note_lines = &note_wrapped[..note_wrapped.len().min(2)];
-    let chrome_rows = 5 + note_lines.len(); // 2 borders + 1 divider + note + 1 footer + 1 top pad
-    let max_body = usize::from(area.height)
-        .saturating_sub(chrome_rows + 2)
-        .max(3);
-    let body_h = view.rows.len().clamp(1, max_body);
-    let modal_h = (body_h + chrome_rows)
-        .min(usize::from(area.height).saturating_sub(1))
-        .max(7) as u16;
-    let rect = centered_rect(area, modal_w, modal_h);
-
-    if styled {
-        paint_modal_shadow(buf, rect, area, active_theme);
-        fill_rect_bg(buf, rect, modal_bg);
-    }
-
-    let title = fit_cells(view.title, usize::from(modal_w) / 2);
-    let subtitle = fit_cells(view.subtitle, usize::from(modal_w) / 2);
-    let mut block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(s(border_fg, modal_bg, false))
-        .title_top(Line::from(vec![
-            Span::styled(" ◆ ", s(accent_fg, modal_bg, true)),
-            Span::styled(format!("{title} "), s(primary_fg, modal_bg, true)),
-        ]));
-    if !subtitle.is_empty() {
-        block = block.title_top(
-            Line::from(Span::styled(
-                format!(" {subtitle} "),
-                s(muted_fg, modal_bg, false),
-            ))
-            .right_aligned(),
-        );
-    }
-    let inner = block.inner(rect);
-    block.render(rect, buf);
-
+    let rect = centered_rect(area, width, height);
+    let inner = frame(buf, rect, area, ink, &title);
     if inner.height < 3 || inner.width < 10 {
         return;
     }
+    let row_at = |y| Rect {
+        y,
+        height: 1,
+        ..inner
+    };
 
-    let actual_body = usize::from(inner.height)
-        .saturating_sub(2 + note_lines.len())
-        .max(1);
-    *scroll = clamp_scroll(*scroll, view.selected, view.rows.len(), actual_body);
-
-    let has_scroll = view.rows.len() > actual_body;
-    let row_w = usize::from(inner.width).saturating_sub(usize::from(has_scroll) + 2);
-    let mut y = inner.y;
-
-    for (index, row) in view.rows.iter().enumerate().skip(*scroll).take(actual_body) {
-        if y >= inner.bottom() {
-            break;
+    let body = usize::from(rect.height).saturating_sub(around).max(1);
+    *scroll = clamp_scroll(*scroll, selected, lines.len(), body);
+    let shown = lines.iter().enumerate().skip(*scroll).take(body);
+    for (y, (index, row)) in (inner.y + 1..inner.bottom() - 1).zip(shown) {
+        if let Some(row) = row {
+            paint_item(row, index == selected, row_at(y), buf, ink);
         }
-        let rrect = Rect::new(
-            inner.x,
-            y,
-            inner.width.saturating_sub(u16::from(has_scroll)),
-            1,
-        );
-        let selected = index == view.selected;
-        match row {
-            Row::Heading(heading_text) => {
-                let title_fit = fit_cells(heading_text, row_w);
-                let rule_len = row_w.saturating_sub(title_fit.width() + 2);
-                let line = Line::from(vec![
-                    Span::styled("  ", s(muted_fg, modal_bg, false)),
-                    Span::styled(title_fit, s(accent_fg, modal_bg, true)),
-                    Span::styled(
-                        format!(" {}", "─".repeat(rule_len)),
-                        s(hairline_fg, modal_bg, false),
-                    ),
-                ]);
-                Paragraph::new(line).render(rrect, buf);
-            }
-            Row::Item { label, value } => {
-                let rbg = if selected { selected_bg } else { modal_bg };
-                if styled {
-                    fill_rect_bg(buf, rrect, rbg);
-                }
-                let val_str = safe(value.text());
-                let label_clean = safe(label);
-                let label_budget = row_w.saturating_sub(val_str.width() + GAP + 3).max(4);
-                let label_fit = ellipsize(&label_clean, label_budget);
-                let gap = row_w.saturating_sub(2 + label_fit.width() + val_str.width());
-
-                let mut spans = vec![
-                    Span::styled(
-                        if selected { " ▌ " } else { "   " },
-                        s(accent_fg, rbg, true),
-                    ),
-                    Span::styled(
-                        label_fit,
-                        if selected {
-                            s(selected_fg, selected_bg, true)
-                        } else {
-                            s(primary_fg, modal_bg, false)
-                        },
-                    ),
-                    Span::styled(" ".repeat(gap), s(muted_fg, rbg, false)),
-                ];
-                if !val_str.is_empty() {
-                    let (v_fg, v_bold) = if selected {
-                        (selected_fg, true)
-                    } else {
-                        match value {
-                            Value::On => (success_fg, true),
-                            Value::Off => (muted_fg, false),
-                            Value::Number(_) => (accent_fg, true),
-                            Value::Text(t) if t.contains("[loaded]") => (success_fg, false),
-                            Value::Text(t) if t.contains("(current)") => (accent_fg, false),
-                            Value::Text(_) => (muted_fg, false),
-                            Value::Action => (secondary_fg, false),
-                        }
-                    };
-                    spans.push(Span::styled(val_str, s(v_fg, rbg, v_bold)));
-                }
-                Paragraph::new(Line::from(spans)).render(rrect, buf);
-            }
-        }
-        y += 1;
     }
-
-    // Sleek vertical scrollbar on right edge of body when scrollable.
-    if has_scroll && actual_body > 0 {
-        let sx = inner.right().saturating_sub(1);
-        let thumb_h = ((actual_body * actual_body) / view.rows.len().max(1)).clamp(1, actual_body);
-        let max_s = view.rows.len().saturating_sub(actual_body).max(1);
-        let thumb_top = (*scroll * actual_body.saturating_sub(thumb_h)) / max_s;
-        for row in 0..actual_body {
-            let sy = inner.y + row as u16;
-            let is_thumb = row >= thumb_top && row < thumb_top + thumb_h;
-            if let Some(cell) = buf.cell_mut((sx, sy)) {
-                cell.set_symbol(if is_thumb { "┃" } else { "│" });
-                cell.set_style(if !styled {
-                    RStyle::default()
-                } else if is_thumb {
-                    RStyle::default().fg(accent_fg).bg(modal_bg)
-                } else {
-                    RStyle::default().fg(hairline_fg).bg(modal_bg)
-                });
+    if lines.len() > body {
+        let thumb = (body * body / lines.len()).clamp(1, body);
+        let start = *scroll * (body - thumb) / (lines.len() - body);
+        for row in start..start + thumb {
+            if let Some(cell) = buf.cell_mut((rect.right() - 1, inner.y + 1 + row as u16)) {
+                cell.set_symbol("▐");
+                cell.set_style(ink.on(ink.muted, ink.card));
             }
         }
     }
 
-    // Bottom hairline divider.
-    let footer_rows = 1 + note_lines.len() as u16;
-    let sep_y = inner.bottom().saturating_sub(footer_rows + 1);
-    if sep_y >= y && sep_y < inner.bottom() {
-        Paragraph::new(Line::from(Span::styled(
-            "─".repeat(usize::from(inner.width)),
-            s(hairline_fg, modal_bg, false),
-        )))
-        .render(Rect::new(inner.x, sep_y, inner.width, 1), buf);
-    }
-
-    // Contextual note / alert row(s).
-    let note_start_y = inner.bottom().saturating_sub(footer_rows);
-    for (idx, line) in note_lines.iter().enumerate() {
-        let ny = note_start_y + idx as u16;
-        if ny >= inner.bottom().saturating_sub(1) {
-            break;
-        }
-        let nrect = Rect::new(inner.x, ny, inner.width, 1);
-        if styled {
-            fill_rect_bg(buf, nrect, note_bg);
-        }
-        let fg = if view.alert { warning_fg } else { secondary_fg };
-        Paragraph::new(Line::from(Span::styled(
-            format!(
-                "  {}",
-                fit_cells(line, usize::from(inner.width).saturating_sub(3))
-            ),
-            s(fg, note_bg, view.alert),
-        )))
-        .render(nrect, buf);
-    }
-
-    // Quiet typographic keybind footer.
-    let foot_y = inner.bottom().saturating_sub(1);
-    let fitted_hint = fit_hint(&safe(view.hint), usize::from(inner.width).saturating_sub(3));
-    let mut hint_spans = vec![Span::styled("  ", s(muted_fg, modal_bg, false))];
-    for (idx, part) in fitted_hint.split(" · ").enumerate() {
-        if idx > 0 {
-            hint_spans.push(Span::styled("  ·  ", s(hairline_fg, modal_bg, false)));
-        }
-        if let Some((key, desc)) = part.split_once(' ') {
-            hint_spans.push(Span::styled(
-                key.to_owned(),
-                s(secondary_fg, modal_bg, true),
-            ));
-            hint_spans.push(Span::styled(
-                format!(" {desc}"),
-                s(muted_fg, modal_bg, false),
-            ));
+    let last = inner.bottom() - 1;
+    let note_fg = if view.alert {
+        ink.warning
+    } else {
+        ink.secondary
+    };
+    let first_note = (last - 1).saturating_sub(notes.len() as u16);
+    for (y, note) in (first_note..).zip(&notes) {
+        let mark = if view.alert && y == first_note {
+            "! "
         } else {
-            hint_spans.push(Span::styled(part.to_owned(), s(muted_fg, modal_bg, false)));
-        }
+            "  "
+        };
+        let line = Line::from(vec![
+            Span::styled(mark, ink.bold(note_fg, ink.card)),
+            Span::styled(fit_cells(note, room), ink.on(note_fg, ink.card)),
+        ]);
+        ink.fill(buf, row_at(y), ink.card);
+        put(buf, row_at(y), line);
     }
-    Paragraph::new(Line::from(hint_spans)).render(Rect::new(inner.x, foot_y, inner.width, 1), buf);
+
+    let mut hint = vec![Span::raw("  ")];
+    for (index, part) in fit_hint(&safe(view.hint), room).split(" · ").enumerate() {
+        let (key, does) = part.split_once(' ').unwrap_or(("", part));
+        let gap = if index > 0 { " · " } else { "" };
+        hint.push(Span::styled(gap, ink.on(ink.faint, ink.card)));
+        hint.push(Span::styled(
+            key.to_owned(),
+            ink.on(ink.secondary, ink.card),
+        ));
+        let space = if key.is_empty() { "" } else { " " };
+        hint.push(Span::styled(
+            format!("{space}{does}"),
+            ink.on(ink.muted, ink.card),
+        ));
+    }
+    put(buf, row_at(last), Line::from(hint));
+}
+
+/// The rows of the menu with an empty line above every heading but the first,
+/// and which of these lines is selected.
+fn spaced<'a>(view: &View<'a>) -> (Vec<Option<&'a Row>>, usize) {
+    let mut lines = Vec::new();
+    let mut selected = 0;
+    for (index, row) in view.rows.iter().enumerate() {
+        if index > 0 && matches!(row, Row::Heading(_)) {
+            lines.push(None);
+        }
+        if index == view.selected {
+            selected = lines.len();
+        }
+        lines.push(Some(row));
+    }
+    (lines, selected)
+}
+
+fn paint_item(row: &Row, selected: bool, rect: Rect, buf: &mut Buffer, ink: Ink) {
+    let room = usize::from(rect.width).saturating_sub(4);
+    let (label, value) = match row {
+        Row::Heading(heading) => {
+            let text = format!("  {}", fit_cells(heading, room));
+            let line = Line::from(Span::styled(text, ink.bold(ink.accent, ink.card)));
+            return put(buf, rect, line);
+        }
+        Row::Item { label, value } => (label, value),
+    };
+    let bg = if selected { ink.selected_bg } else { ink.card };
+    ink.fill(buf, rect, bg);
+    let text = safe(value.text());
+    let label = ellipsize(&safe(label), room.saturating_sub(text.width() + GAP).max(4));
+    let (mark, label_style) = if selected {
+        ("› ", ink.bold(ink.selected, bg))
+    } else {
+        ("  ", ink.on(ink.primary, bg))
+    };
+    let line = Line::from(vec![
+        Span::styled(mark, ink.bold(ink.accent, bg)),
+        Span::styled(label, label_style),
+    ]);
+    put(buf, rect, line);
+    if !text.is_empty() {
+        let fg = match value {
+            _ if selected => ink.selected,
+            Value::On => ink.success,
+            Value::Number(_) => ink.accent,
+            Value::Text(text) if text.contains("[loaded]") => ink.success,
+            Value::Text(text) if text.contains("(current)") => ink.accent,
+            Value::Off | Value::Text(_) | Value::Action => ink.muted,
+        };
+        let value = Line::from(Span::styled(format!("{text}  "), ink.on(fg, bg)));
+        put_right(buf, rect, value);
+    }
 }
 
 /// Rows the highlight keeps above and below itself while scrolling.
@@ -695,6 +565,29 @@ mod tests {
         assert!(line.ends_with("120"), "{line:?}");
         assert!(line.contains('…'), "{line:?}");
         assert!(console::strip_ansi_codes(&paint_row(&row, false, 16)).width() <= 16);
+    }
+
+    #[test]
+    fn headings_have_space_above_them_and_the_selection_stays_on_its_row() {
+        let rows = [
+            heading("One"),
+            item("a", Value::On),
+            heading("Two"),
+            item("b", Value::Off),
+        ];
+        let view = View {
+            title: "",
+            subtitle: "",
+            note: "",
+            alert: false,
+            hint: "",
+            rows: &rows,
+            selected: 3,
+        };
+        let (lines, selected) = spaced(&view);
+        let empty: Vec<bool> = lines.iter().map(Option::is_none).collect();
+        assert_eq!(empty, [false, false, true, false, false]);
+        assert_eq!(selected, 4);
     }
 
     #[test]
