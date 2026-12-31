@@ -159,20 +159,15 @@ mod tests {
     fn response_content_type_is_optional_for_backwards_compatibility() {
         let legacy = r#"{"type":"response","request_id":"r1","status":200,"body":"{}"}"#;
         let parsed: HostMessage = serde_json::from_str(legacy).unwrap();
-        match parsed {
+        assert!(matches!(
+            parsed,
             HostMessage::Response {
-                request_id,
-                status,
-                body,
-                content_type,
-            } => {
-                assert_eq!(request_id, "r1");
-                assert_eq!(status, 200);
-                assert_eq!(body, "{}");
-                assert_eq!(content_type, None);
-            }
-            _ => panic!("expected Response"),
-        }
+                ref request_id,
+                status: 200,
+                ref body,
+                content_type: None,
+            } if request_id == "r1" && body == "{}"
+        ));
         let encoded = serde_json::to_string(&HostMessage::Response {
             request_id: "r2".into(),
             status: 200,
