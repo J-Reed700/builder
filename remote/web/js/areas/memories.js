@@ -41,8 +41,35 @@ $('memory-open').onclick = () => openMemory();
 $('memory-close').onclick = () => { resetMemories(); $('memory-dialog').close(); };
 // One search a pause in typing, and only the newest answer is shown.
 $('memory-search').oninput = () => { clearTimeout(memoryTimer); memoryTimer = setTimeout(guard(() => loadMemories()), 250); };
+const notes = count => `${count} ${count === 1 ? 'note' : 'notes'}`;
+// What a cleanup did, and why notes still tagged stale are still there. The
+// host counts both; an older host sends no stale counts, so that line is left out.
+function cleanupSummary(report) {
+  const removed = [
+    [report.merged_duplicates, 'merged into a near-duplicate'],
+    [report.pruned_stale, 'expired'],
+    [report.pruned_capacity, 'over the project limit'],
+  ].filter(([count]) => count);
+  const total = removed.reduce((sum, [count]) => sum + count, 0);
+  const lines = [`Checked ${notes(report.scanned)}. ${total ? `Removed ${total}: ${removed.map(part => part.join(' ')).join(', ')}.` : 'Nothing to remove.'}`];
+  const kept = [
+    [report.kept_stale_changed, `whose source changed less than ${report.stale_file_ttl_days} days ago`],
+    [report.kept_stale_unverifiable, `that can't be checked (removed after ${report.stale_ttl_days} days unconfirmed)`],
+    [report.kept_stale_protected, 'pinned or protected'],
+  ].filter(([count]) => count);
+  if (kept.length) lines.push(`Kept ${kept.reduce((sum, [count]) => sum + count, 0)} stale: ${kept.map(part => part.join(' ')).join(', ')}. Use Forget to remove one now.`);
+  return lines.join('\n');
+}
+// The result stays in the dialog: a toast or the error bar is behind it.
 $('memory-consolidate').onclick = guard(async () => {
-  const { report } = await api('memories', { action: 'consolidate', ...(folderOf() ? { workspace: folderOf() } : {}) });
-  status('memory-status', `Consolidated ${report.scanned} notes: ${report.merged_duplicates} merged, ${report.pruned_stale + report.pruned_capacity} pruned, ${report.preserved_pins} pinned kept.`);
+  const trigger = $('memory-consolidate'), result = $('memory-status');
+  trigger.disabled = true; trigger.textContent = 'Consolidating…'; result.hidden = true;
+  try {
+    const { report } = await api('memories', { action: 'consolidate', ...(folderOf() ? { workspace: folderOf() } : {}) });
+    result.removeAttribute('data-tone'); status('memory-status', cleanupSummary(report));
+  } catch (e) {
+    result.setAttribute('data-tone', 'refused'); status('memory-status', `Could not consolidate: ${e.message}`);
+    throw e;
+  } finally { trigger.disabled = false; trigger.textContent = 'Consolidate'; }
   await loadMemories();
 });

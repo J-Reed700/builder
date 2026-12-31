@@ -682,7 +682,7 @@ describe('memory dialog', () => {
     expect(app.calls.findLast(c => c.path === '/api/memories').query.get('workspace')).toBe('pkg');
     route('/api/memories', { report: fixture('memories_post').consolidate.report }, 200, 'POST'); await app.click('memory-consolidate');
     expect(post('/api/memories')).toEqual({ action: 'consolidate', workspace: 'pkg' });
-    expect(text('memory-status')).toBe('Consolidated 1 notes: 0 merged, 0 pruned, 1 pinned kept.');
+    expect(text('memory-status')).toBe('Checked 1 note. Nothing to remove.\nKept 1 stale: 1 pinned or protected. Use Forget to remove one now.');
     route('/api/memories', { error: 'Memory changes are not allowed' }, 403, 'POST'); await app.click('memory-consolidate');
     expect(text('error')).toContain('not allowed');
     route('/api/memories', { error: 'boom' }, 500); await app.click('memory-open');
@@ -690,6 +690,31 @@ describe('memory dialog', () => {
     route('/api/memories', { memories: [richMemories().memories[1]] }); await app.type('memory-search', 'x'); await jest.advanceTimersByTimeAsync(250);
     expect(text('memory-meta')).toBe('1 project memory match');
     await app.click('memory-close');
+  });
+  test('consolidate shows it is running, then what it removed and why stale notes stayed', async () => {
+    await ready(); route('/api/memories', richMemories()); await app.click('memory-open');
+    const trigger = app.get('memory-consolidate'), result = app.get('memory-status'), running = deferred();
+    app.override(c => c.path === '/api/memories' && c.method === 'POST', () => running.promise);
+    await app.click('memory-consolidate');
+    expect([trigger.disabled, trigger.textContent, result.hidden]).toEqual([true, 'Consolidating…', true]);
+    running.resolve(response({ report: {
+      ...fixture('memories_post').consolidate.report, scanned: 61, merged_duplicates: 1, pruned_stale: 2, pruned_capacity: 3,
+      kept_stale_changed: 28, kept_stale_unverifiable: 4, kept_stale_protected: 1,
+    } })); await app.flush();
+    expect([trigger.disabled, trigger.textContent, result.hidden]).toEqual([false, 'Consolidate', false]);
+    expect(result.textContent).toBe('Checked 61 notes. Removed 6: 1 merged into a near-duplicate, 2 expired, 3 over the project limit.\n'
+      + "Kept 33 stale: 28 whose source changed less than 7 days ago, 4 that can't be checked (removed after 30 days unconfirmed), 1 pinned or protected. Use Forget to remove one now.");
+  });
+  test('a failed consolidate says so inside the dialog, and the next success clears it; an older host reports no stale counts', async () => {
+    await ready(); route('/api/memories', richMemories()); await app.click('memory-open');
+    const trigger = app.get('memory-consolidate'), result = app.get('memory-status');
+    route('/api/memories', { error: 'Memory changes are not allowed' }, 403, 'POST'); await app.click('memory-consolidate');
+    expect(result.textContent).toContain('Could not consolidate: Memory changes are not allowed');
+    expect([result.hidden, result.getAttribute('data-tone'), trigger.disabled]).toEqual([false, 'refused', false]);
+    route('/api/memories', { report: { scanned: 2, merged_duplicates: 0, pruned_stale: 0, pruned_capacity: 0, preserved_pins: 1 } }, 200, 'POST');
+    await app.click('memory-consolidate');
+    expect(result.textContent).toBe('Checked 2 notes. Nothing to remove.');
+    expect(result.hasAttribute('data-tone')).toBe(false);
   });
   test('a failed forget click-through reports and an unknown kind has no tone', async () => {
     await ready();
@@ -711,7 +736,7 @@ describe('memory dialog', () => {
     route('/api/memories', { report: fixture('memories_post').consolidate.report }, 200, 'POST');
     await app.click('memory-open'); await app.click('memory-consolidate');
     expect(post('/api/memories')).toEqual({ action: 'consolidate' });
-    expect(text('memory-status')).toContain('Consolidated 1 notes');
+    expect(text('memory-status')).toContain('Checked 1 note.');
   });
 });
 

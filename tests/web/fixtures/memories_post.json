@@ -9,7 +9,12 @@
       "merged_duplicates": 0,
       "pruned_stale": 0,
       "pruned_capacity": 0,
-      "preserved_pins": 1
+      "preserved_pins": 1,
+      "kept_stale_changed": 0,
+      "kept_stale_unverifiable": 0,
+      "kept_stale_protected": 1,
+      "stale_file_ttl_days": 7,
+      "stale_ttl_days": 30
     }
   },
   "forget": {
