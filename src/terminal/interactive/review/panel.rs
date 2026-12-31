@@ -4,7 +4,7 @@
 use super::{DIFF_BYTES, render::print_styled_comparison, select::resolve_members};
 use crate::interactive::{
     driver::{Paused, drive_isolated},
-    overrides::{await_gate_swap_with_label, cancelled_by_key},
+    overrides::{StashedKeys, await_gate_swap_with_label, poll_cancel_key},
     permissions::{Refusal, prompt_subagent_approval},
     start_idle_work,
 };
@@ -72,6 +72,7 @@ async fn wait_for_subagents(
         .as_deref()
         .filter(|key| *key != target_key.as_str());
     let mut said = false;
+    let mut stashed = StashedKeys::new();
     let interrupt = tokio::signal::ctrl_c();
     tokio::pin!(interrupt);
     loop {
@@ -90,23 +91,38 @@ async fn wait_for_subagents(
         if let Some(request) = parent.subagents.take_approval(Some(parent.session))
             && !request.is_cancelled()
         {
+            // Return any stashed keys before the synchronous approval prompt reads stdin.
+            stashed.flush();
             let mut refusal = Refusal::default();
             let allowed = prompt_subagent_approval(&request, plain, &mut refusal);
             let _ = request.respond(allowed);
             if refusal.pause {
                 return Ok(false);
             }
+            continue;
         }
-        tokio::select! {
-            biased;
-            () = cancelled_by_key() => {
-                return Ok(false);
+        if builder::terminal::tui::is_active() {
+            tokio::select! {
+                biased;
+                signal = &mut interrupt => {
+                    signal?;
+                    return Ok(false);
+                }
+                cancelled = poll_cancel_key(Duration::from_millis(60), &mut stashed) => {
+                    if cancelled {
+                        return Ok(false);
+                    }
+                }
             }
-            signal = &mut interrupt => {
-                signal?;
-                return Ok(false);
+        } else {
+            tokio::select! {
+                biased;
+                signal = &mut interrupt => {
+                    signal?;
+                    return Ok(false);
+                }
+                () = tokio::time::sleep(Duration::from_millis(250)) => {}
             }
-            () = tokio::time::sleep(Duration::from_millis(250)) => {}
         }
     }
 }

@@ -152,14 +152,13 @@ impl Drop for ExternalGuard {
 
 /// Leave alternate screen & raw mode temporarily for an external program.
 pub fn suspend_for_external() -> ExternalGuard {
-    let (was_active, detached_screen) = {
+    let detached_screen = {
         let mut guard = slot().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(active) = guard.as_mut() {
-            (true, active.screen.suspend_for_external())
-        } else {
-            (false, None)
-        }
+        guard
+            .as_mut()
+            .and_then(|active| active.screen.suspend_for_external())
     };
+    let was_active = detached_screen.is_some();
     drop(detached_screen);
     ExternalGuard { was_active }
 }
@@ -843,6 +842,19 @@ mod tests {
                 }
                 let ext = suspend_for_external();
                 assert!(ext.was_active);
+                // A nested suspend while already suspended must be a no-op so
+                // dropping the inner guard does not prematurely resume the TUI.
+                let nested = suspend_for_external();
+                assert!(!nested.was_active);
+                drop(nested);
+                assert!(
+                    slot()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .is_some_and(|active| active.screen.is_suspended()),
+                    "dropping an inner ExternalGuard must leave the TUI suspended"
+                );
                 // Clear `ACTIVE` before `ext` drops so headless test does not call enable_raw_mode.
                 let dropped = slot().lock().unwrap_or_else(|e| e.into_inner()).take();
                 drop(dropped);

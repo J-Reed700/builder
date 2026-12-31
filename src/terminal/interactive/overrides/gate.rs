@@ -52,35 +52,59 @@ pub(crate) async fn cancelled_by_key() {
     if !tui::is_active() {
         return std::future::pending().await;
     }
-    let mut typed = Typed(Vec::new());
+    let mut typed = StashedKeys::new();
     loop {
-        tui::tick_working();
-        // Only polls off this thread: dropped halfway, that loses no key.
-        let ready = tokio::task::spawn_blocking(|| events::poll(Duration::from_millis(60)));
-        if !matches!(ready.await, Ok(Ok(true))) {
-            continue;
-        }
-        match events::read() {
-            Ok(Some(Event::Key(key))) if key.kind != KeyEventKind::Release => {
-                let ctrl_c = key.modifiers.contains(KeyModifiers::CONTROL)
-                    && matches!(key.code, KeyCode::Char('c' | 'C'));
-                if ctrl_c || key.code == KeyCode::Esc {
-                    return;
-                }
-                typed.0.push(Event::Key(key));
-            }
-            Ok(Some(event @ Event::Paste(_))) => typed.0.push(event),
-            _ => {}
+        if poll_cancel_key(Duration::from_millis(60), &mut typed).await {
+            return;
         }
     }
 }
 
-/// Keys read while waiting, given back when the wait ends.
-struct Typed(Vec<Event>);
+/// Poll once for up to `wait` in TUI raw mode, returning `true` when the user
+/// pressed Ctrl+C or Esc. Any other typed keys or pastes are preserved in
+/// `stashed` and returned to the event queue on flush/drop.
+///
+/// Always awaits the single `spawn_blocking` poll to completion so callers in
+/// polling loops never spawn overlapping stdin polls or race interactive prompts.
+pub(crate) async fn poll_cancel_key(wait: Duration, stashed: &mut StashedKeys) -> bool {
+    tui::tick_working();
+    let ready = tokio::task::spawn_blocking(move || events::poll(wait));
+    if !matches!(ready.await, Ok(Ok(true))) {
+        return false;
+    }
+    match events::read() {
+        Ok(Some(Event::Key(key))) if key.kind != KeyEventKind::Release => {
+            let ctrl_c = key.modifiers.contains(KeyModifiers::CONTROL)
+                && matches!(key.code, KeyCode::Char('c' | 'C'));
+            if ctrl_c || key.code == KeyCode::Esc {
+                return true;
+            }
+            stashed.0.push(Event::Key(key));
+        }
+        Ok(Some(event @ Event::Paste(_))) => stashed.0.push(event),
+        _ => {}
+    }
+    false
+}
 
-impl Drop for Typed {
+/// Keys read while waiting, given back when flushed or when the wait ends.
+pub(crate) struct StashedKeys(Vec<Event>);
+
+impl StashedKeys {
+    pub(crate) fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    pub(crate) fn flush(&mut self) {
+        if !self.0.is_empty() {
+            events::unread(self.0.drain(..));
+        }
+    }
+}
+
+impl Drop for StashedKeys {
     fn drop(&mut self) {
-        events::unread(self.0.drain(..));
+        self.flush();
     }
 }
 

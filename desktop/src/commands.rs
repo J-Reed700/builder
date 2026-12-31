@@ -136,7 +136,7 @@ pub async fn preview_close(webview: Webview) -> Answer<()> {
 #[tauri::command]
 pub async fn preview_reload(webview: Webview) -> Answer<()> {
     let project = asking(&webview)?;
-    preview::reload(webview.app_handle(), project.id)
+    preview::reload(webview.app_handle(), &project)
         .await
         .map_err(said)
 }

@@ -117,6 +117,11 @@ impl TuiScreen {
     }
 
     #[cfg(test)]
+    pub(crate) fn is_suspended(&self) -> bool {
+        self.suspended
+    }
+
+    #[cfg(test)]
     pub(crate) fn synthetic_for_test(outer: menu::Screen) -> Self {
         Self {
             outer: Some(outer),

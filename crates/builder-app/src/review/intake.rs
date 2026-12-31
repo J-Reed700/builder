@@ -161,12 +161,57 @@ fn pull_request(root: &Path, number: u64) -> Result<Intake> {
     checked_out(root, format!("pull request #{number}"), base, head)
 }
 
+/// Narrow auth variables forwarded for `git` remote fetches without exposing
+/// LLM or cloud API keys.
+const GIT_AUTH_ENV_VARS: &[&str] = &["SSH_AUTH_SOCK", "GIT_SSH_COMMAND", "GIT_SSH"];
+
+/// Narrow auth variables forwarded for `gh pr view` without exposing LLM or
+/// cloud API keys.
+const GH_AUTH_ENV_VARS: &[&str] = &[
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_HOST",
+    "GH_ENTERPRISE_TOKEN",
+    "GH_CONFIG_DIR",
+];
+
+/// Build a scrubbed environment starting from `base` and forwarding only the
+/// explicitly allowlisted `allowed_extra` variables resolved via `lookup`.
+fn scrubbed_env_with<F>(
+    mut base: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    allowed_extra: &[&str],
+    mut lookup: F,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)>
+where
+    F: FnMut(&str) -> Option<std::ffi::OsString>,
+{
+    for &key in allowed_extra {
+        if let Some(value) = lookup(key) {
+            let os_key = std::ffi::OsString::from(key);
+            if let Some((_, existing)) = base.iter_mut().find(|(k, _)| k == &os_key) {
+                *existing = value;
+            } else {
+                base.push((os_key, value));
+            }
+        }
+    }
+    base
+}
+
+fn command_env(allowed_extra: &[&str]) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    scrubbed_env_with(
+        builder_tools::security::env::scrubbed_env(),
+        allowed_extra,
+        |key| std::env::var_os(key),
+    )
+}
+
 /// The pull request's base branch as `gh` reports it, when `gh` is there.
 fn pull_request_base(root: &Path, number: u64) -> Option<String> {
     let output = Command::new("gh")
         .current_dir(root)
         .env_clear()
-        .envs(builder_tools::security::env::scrubbed_env())
+        .envs(command_env(GH_AUTH_ENV_VARS))
         .env("GH_PROMPT_DISABLED", "1")
         .args([
             "pr",
@@ -238,7 +283,7 @@ fn git(root: &Path, args: &[&str]) -> Result<String> {
     let output = Command::new("git")
         .current_dir(root)
         .env_clear()
-        .envs(builder_tools::security::env::scrubbed_env())
+        .envs(command_env(GIT_AUTH_ENV_VARS))
         .env("GIT_TERMINAL_PROMPT", "0")
         .args(args)
         .output()
@@ -250,4 +295,105 @@ fn git(root: &Path, args: &[&str]) -> Result<String> {
         String::from_utf8_lossy(&output.stderr).trim()
     );
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::ffi::OsString;
+
+    #[test]
+    fn command_envs_keep_scrubbed_base_and_forward_only_narrow_auth_vars() {
+        let process_env: BTreeMap<&str, &str> = BTreeMap::from([
+            ("PATH", "/usr/bin:/bin"),
+            ("OPENAI_API_KEY", "sk-openai-secret"),
+            ("ANTHROPIC_API_KEY", "sk-ant-secret"),
+            ("SSH_AUTH_SOCK", "/tmp/ssh-agent.sock"),
+            ("GIT_SSH_COMMAND", "ssh -i /tmp/key"),
+            ("GIT_SSH", "/usr/bin/ssh"),
+            ("GH_TOKEN", "ghp_token"),
+            ("GITHUB_TOKEN", "ghs_token"),
+            ("GH_HOST", "github.example.com"),
+            ("GH_ENTERPRISE_TOKEN", "ghe_token"),
+            ("GH_CONFIG_DIR", "/tmp/gh-cfg"),
+        ]);
+        let base = vec![(OsString::from("PATH"), OsString::from("/usr/bin:/bin"))];
+        let lookup = |k: &str| process_env.get(k).map(OsString::from);
+
+        let git_env: BTreeMap<String, String> =
+            scrubbed_env_with(base.clone(), GIT_AUTH_ENV_VARS, lookup)
+                .into_iter()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.to_string_lossy().into_owned(),
+                    )
+                })
+                .collect();
+        assert_eq!(
+            git_env.get("SSH_AUTH_SOCK").map(String::as_str),
+            Some("/tmp/ssh-agent.sock")
+        );
+        assert_eq!(
+            git_env.get("GIT_SSH_COMMAND").map(String::as_str),
+            Some("ssh -i /tmp/key")
+        );
+        assert_eq!(
+            git_env.get("GIT_SSH").map(String::as_str),
+            Some("/usr/bin/ssh")
+        );
+        for blocked in [
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+        ] {
+            assert!(
+                !git_env.contains_key(blocked),
+                "git env must not contain {blocked}: {git_env:?}"
+            );
+        }
+
+        let gh_env: BTreeMap<String, String> = scrubbed_env_with(base, GH_AUTH_ENV_VARS, lookup)
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.to_string_lossy().into_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            gh_env.get("GH_TOKEN").map(String::as_str),
+            Some("ghp_token")
+        );
+        assert_eq!(
+            gh_env.get("GITHUB_TOKEN").map(String::as_str),
+            Some("ghs_token")
+        );
+        assert_eq!(
+            gh_env.get("GH_HOST").map(String::as_str),
+            Some("github.example.com")
+        );
+        assert_eq!(
+            gh_env.get("GH_ENTERPRISE_TOKEN").map(String::as_str),
+            Some("ghe_token")
+        );
+        assert_eq!(
+            gh_env.get("GH_CONFIG_DIR").map(String::as_str),
+            Some("/tmp/gh-cfg")
+        );
+        for blocked in [
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "SSH_AUTH_SOCK",
+            "GIT_SSH_COMMAND",
+        ] {
+            assert!(
+                !gh_env.contains_key(blocked),
+                "gh env must not contain {blocked}: {gh_env:?}"
+            );
+        }
+    }
 }

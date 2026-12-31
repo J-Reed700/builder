@@ -244,21 +244,25 @@ pub(super) async fn sandbox_frame() -> Response {
 /// The host's MCP servers, started again when `mcp.json`, the folder's trust,
 /// or the sandbox policy has changed.
 async fn get_mcp_manager(shared: &Shared) -> Result<Arc<McpManager>, ApiError> {
-    let config = Config::load(&shared.options.config_home)?;
-    let gate = Gate::read(&shared.options.workspace, &config.trusted_workspaces)?;
-    let (stack, _) = builder_app::bootstrap::startup::open_stack(
-        &config,
-        &gate,
-        shared.options.profile.as_deref(),
-    )?;
-    let sandbox = SandboxPolicy::from_config_and_env(&stack.config().sandbox)
-        .with_config_dir(shared.options.config_home.clone());
-    let current = McpManager::from_paths(
-        Some(&shared.options.config_home),
-        &shared.options.workspace,
-        gate.honored(MCP_FILE),
-        sandbox,
-    )?;
+    let config_home = shared.options.config_home.clone();
+    let workspace = shared.options.workspace.clone();
+    let profile = shared.options.profile.clone();
+    let current = tokio::task::spawn_blocking(move || -> Result<McpManager, ApiError> {
+        let config = Config::load(&config_home)?;
+        let gate = Gate::read(&workspace, &config.trusted_workspaces)?;
+        let (stack, _) =
+            builder_app::bootstrap::startup::open_stack(&config, &gate, profile.as_deref())?;
+        let sandbox = SandboxPolicy::from_config_and_env(&stack.config().sandbox)
+            .with_config_dir(config_home.clone());
+        Ok(McpManager::from_paths(
+            Some(&config_home),
+            &workspace,
+            gate.honored(MCP_FILE),
+            sandbox,
+        )?)
+    })
+    .await
+    .map_err(|_| ApiError::internal("Failed to load MCP manager configuration"))??;
 
     let mut slot = shared.mcp_manager.lock().await;
     if let Some(running) = slot.as_ref()

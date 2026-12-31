@@ -107,6 +107,21 @@ pub fn showing(app: &AppHandle, id: u32) -> Option<String> {
     Some(view(app, id)?.url().ok()?.into())
 }
 
+/// Clear an armed picker state and notify the chat page (`pick-ended`) if
+/// picking was active.
+fn cancel_picking(app: &AppHandle, project: &Project) {
+    if take_picking(&project.picking) {
+        tell(app, project.id, json!({ "type": "pick-ended" }));
+    }
+}
+
+/// Clear an armed picker state when the preview starts or finishes loading a
+/// page (in-page navigation, redirect, or reload). Returns `true` if picking
+/// was active and should be reported as ended.
+fn reset_picking_on_load(picking: &AtomicBool, event: PageLoadEvent) -> bool {
+    matches!(event, PageLoadEvent::Started | PageLoadEvent::Finished) && take_picking(picking)
+}
+
 /// Show `typed` in the project's preview, opening it if needed.
 pub async fn open(app: &AppHandle, project: &Project, typed: &str) -> Result<String> {
     let url = address(typed)?;
@@ -115,7 +130,10 @@ pub async fn open(app: &AppHandle, project: &Project, typed: &str) -> Result<Str
         saved.opened(&project.workspace).preview = Some(url.to_string());
     });
     match view(app, project.id) {
-        Some(view) => view.navigate(url.clone())?,
+        Some(view) => {
+            cancel_picking(app, project);
+            view.navigate(url.clone())?;
+        }
         None => create(app, project, url.clone())?,
     }
     Ok(url.into())
@@ -157,6 +175,11 @@ fn create(app: &AppHandle, project: &Project, url: Url) -> Result<()> {
         })
         .on_download(|_, _| true)
         .on_page_load(move |_, load| {
+            if let Some(project) = handle.state::<Desktop>().project(id)
+                && reset_picking_on_load(&project.picking, load.event())
+            {
+                tell(&handle, id, json!({ "type": "pick-ended" }));
+            }
             if load.event() == PageLoadEvent::Finished {
                 tell(&handle, id, json!({ "type": "preview", "url": load.url() }));
             }
@@ -168,7 +191,7 @@ fn create(app: &AppHandle, project: &Project, url: Url) -> Result<()> {
 
 /// Close the preview and give its room back to the chat.
 pub fn close(app: &AppHandle, project: &Project) -> Result<()> {
-    project.picking.store(false, Ordering::Release);
+    cancel_picking(app, project);
     let id = project.id;
     let Some(view) = view(app, id) else {
         return Ok(());
@@ -219,21 +242,26 @@ fn place(view: &Webview, x: i32, width: u32, height: u32) -> Result<()> {
 /// Start or stop choosing an element.
 pub fn pick(app: &AppHandle, project: &Project, on: bool) -> Result<()> {
     let view = view(app, project.id).context("The preview is closed")?;
-    project.picking.store(on, Ordering::Release);
-    if let Err(err) = view.eval(format!("window.__builderPick?.({on})")) {
+    if !on {
+        project.picking.store(false, Ordering::Release);
+        view.eval("window.__builderPick?.(false)")?;
+        return Ok(());
+    }
+    view.eval("window.__builderPick?.(true)")?;
+    // So that Esc reaches it. Only arm `picking` once both eval and focus succeed.
+    if let Err(err) = view.set_focus() {
+        let _ = view.eval("window.__builderPick?.(false)");
         project.picking.store(false, Ordering::Release);
         return Err(err.into());
     }
-    if on {
-        // So that Esc reaches it.
-        view.set_focus()?;
-    }
+    project.picking.store(true, Ordering::Release);
     Ok(())
 }
 
-pub async fn reload(app: &AppHandle, id: u32) -> Result<()> {
-    let view = view(app, id).context("The preview is closed")?;
+pub async fn reload(app: &AppHandle, project: &Project) -> Result<()> {
+    let view = view(app, project.id).context("The preview is closed")?;
     check(&view.url()?).await?;
+    cancel_picking(app, project);
     Ok(view.reload()?)
 }
 
@@ -419,6 +447,22 @@ mod tests {
         // Cancelling picking before a report arrives rejects any subsequent report.
         picking.store(true, Ordering::Release);
         picking.store(false, Ordering::Release);
+        assert!(!take_picking(&picking));
+    }
+
+    #[test]
+    fn page_load_events_reset_armed_picking_once() {
+        let picking = AtomicBool::new(true);
+        // Navigation/reload start clears picking and signals pick-ended once.
+        assert!(reset_picking_on_load(&picking, PageLoadEvent::Started));
+        assert!(!picking.load(Ordering::Acquire));
+        // Subsequent Finished for the same load does not double-emit pick-ended.
+        assert!(!reset_picking_on_load(&picking, PageLoadEvent::Finished));
+
+        // If armed again before a Finished event, Finished also clears it cleanly.
+        picking.store(true, Ordering::Release);
+        assert!(reset_picking_on_load(&picking, PageLoadEvent::Finished));
+        assert!(!picking.load(Ordering::Acquire));
         assert!(!take_picking(&picking));
     }
 }
