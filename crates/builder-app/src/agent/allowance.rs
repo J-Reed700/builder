@@ -1,9 +1,9 @@
-//! The output-token allowance of a run and the one-retry policy that grows it.
+//! The output-token allowance of a run and the policy that grows it.
 use super::CONTEXT_HEADROOM;
 
-/// Most tokens a single response may be allowed after recovering from
-/// `OutputLimit`.
-const MAX_OUTPUT_TOKENS: usize = 65_536;
+/// Most tokens set aside ahead of time for the retry of a response cut off at
+/// the output limit. The retries themselves are bounded only by the window.
+const MAX_RETRY_RESERVE: usize = 65_536;
 
 /// The output budget a window of `context` tokens can carry: `budget`, or a
 /// quarter of the window when the budget would leave the prompt no more than
@@ -31,8 +31,9 @@ pub(super) fn reserve_output(context: usize, budget: usize) -> usize {
 ///
 /// A response cut off at the output limit discards its whole draft, which on a
 /// local reasoning model is minutes of generation. So the allowance doubles
-/// once per response, and the larger value is kept afterwards: a model that
-/// needed the room once usually needs it again.
+/// each time, for as long as the window has more to give, and the larger value
+/// is kept afterwards: a model that needed the room once usually needs it
+/// again.
 ///
 /// What is kept is what a response *may* use when the window has it to spare.
 /// It is not set aside on every request: compaction starts by the reserve of
@@ -41,7 +42,8 @@ pub(super) fn reserve_output(context: usize, budget: usize) -> usize {
 #[derive(Debug)]
 pub(super) struct OutputAllowance {
     tokens: usize,
-    retried: bool,
+    /// The current response has already been given a larger allowance.
+    grown: bool,
     /// The response was cut off with less than `tokens` because the prompt
     /// left no more, so its retry needs this much room made.
     short_of_room: Option<usize>,
@@ -51,14 +53,9 @@ impl OutputAllowance {
     pub(super) fn new(tokens: usize) -> Self {
         Self {
             tokens,
-            retried: false,
+            grown: false,
             short_of_room: None,
         }
-    }
-
-    /// The allowance doubled, at most to the ceiling.
-    fn doubled(&self) -> usize {
-        self.tokens.saturating_mul(2).min(MAX_OUTPUT_TOKENS)
     }
 
     /// Tokens the next request may generate.
@@ -84,62 +81,76 @@ impl OutputAllowance {
     }
 
     /// The most output the current response may need, for reserving room
-    /// before it starts: the allowance, or its one larger retry while that
-    /// retry can still happen (not yet spent, allowance below the ceiling).
-    /// Ignores the context, which `grow` also checks, so it is an upper bound:
-    /// reserve at most half the window for it, or a small one has no room left.
+    /// before it starts: the allowance, or its first larger retry (up to
+    /// [`MAX_RETRY_RESERVE`]) while the response has not grown. Later retries
+    /// take what the window has left. Ignores the context, which `grow` also
+    /// checks: reserve at most half the window for it, or a small one has no
+    /// room left.
     pub(super) fn largest_output(&self) -> usize {
-        if self.retried {
+        if self.grown {
             self.tokens
         } else {
-            self.doubled().max(self.tokens)
+            self.tokens
+                .saturating_mul(2)
+                .min(MAX_RETRY_RESERVE)
+                .max(self.tokens)
         }
     }
 
     /// Lowers the allowance to what a window of `context` tokens can carry
-    /// (see [`fit_output`]). It is never raised, and whether this response
-    /// has already retried is unchanged.
+    /// (see [`fit_output`]). It is never raised.
     pub(super) fn fit_to(&mut self, context: usize) {
         self.tokens = fit_output(context, self.tokens);
     }
 
-    /// After an `OutputLimit`, doubles the allowance, at most to the ceiling
-    /// and to `room`, the context the request leaves for output. Returns the
-    /// new allowance, or `None` when this response already retried or nothing
-    /// larger fits.
+    /// Lowers the allowance to `most`. It is never raised.
+    pub(super) fn cap(&mut self, most: usize) {
+        self.tokens = self.tokens.min(most);
+    }
+
+    /// After an `OutputLimit`, doubles the allowance, at most to `room`, the
+    /// context the request leaves for output. Returns the new allowance, or
+    /// `None` when nothing larger fits, which is what ends the retries.
     pub(super) fn grow(&mut self, room: usize) -> Option<usize> {
-        let larger = self.doubled().min(room);
-        if self.retried || larger <= self.tokens {
+        let larger = self.tokens.saturating_mul(2).min(room);
+        if larger <= self.tokens {
             return None;
         }
-        self.retried = true;
+        self.grown = true;
         self.tokens = larger;
         Some(larger)
     }
 
-    /// After an `OutputLimit` on a request that could carry only `sent`
-    /// tokens of a larger allowance: the retry reserves up to `max_room` of
-    /// the allowance so [`Self::reserve`] makes room for it. Returns the
-    /// target budget, or `None` when the request already had that much or this
-    /// response already retried.
+    /// After an `OutputLimit` on a request that carried `sent` tokens because
+    /// the prompt left no more: has the conversation compacted so the retry
+    /// gets the whole allowance, or twice the allowance if it had that
+    /// already, up to `max_room`. [`Self::reserve`] then asks for it. Returns
+    /// the target budget, or `None` when the request already had that much or
+    /// this response already had room made.
     pub(super) fn make_room(&mut self, sent: usize, max_room: usize) -> Option<usize> {
-        let target = self.tokens.min(max_room);
-        if self.retried || sent >= target {
+        let wanted = if sent < self.tokens {
+            self.tokens
+        } else {
+            self.tokens.saturating_mul(2)
+        };
+        let target = wanted.min(max_room);
+        if self.short_of_room.is_some() || sent >= target {
             return None;
         }
-        self.retried = true;
+        self.grown = true;
+        self.tokens = self.tokens.max(target);
         self.short_of_room = Some(target);
         Some(target)
     }
 
-    /// Ends the current response and re-arms its one retry, at the allowance
-    /// kept so far. A response spans its retries, which loop back to the
-    /// request, so this is called once when a response completes, whether it
-    /// is then saved or rejected for another try (or when a new response, such
-    /// as a report, begins), never at the top of the retry loop: that would
-    /// allow unbounded growth.
+    /// Ends the current response, keeping the allowance it grew to. A response
+    /// spans its retries, which loop back to the request, so this is called
+    /// once when a response completes, whether it is then saved or rejected
+    /// for another try (or when a new response, such as a report, begins),
+    /// never at the top of the retry loop: that would have room made again and
+    /// again for the same response.
     pub(super) fn next_response(&mut self) {
-        self.retried = false;
+        self.grown = false;
         self.short_of_room = None;
     }
 }
@@ -158,11 +169,11 @@ mod tests {
     }
 
     #[test]
-    fn a_response_retries_only_once() {
+    fn a_response_keeps_growing_until_the_window_is_full() {
         let mut allowance = OutputAllowance::new(4096);
-        assert_eq!(allowance.grow(ROOM), Some(8192));
-        assert_eq!(allowance.grow(ROOM), None);
-        assert_eq!(allowance.tokens(), 8192);
+        let reached: Vec<_> = std::iter::from_fn(|| allowance.grow(ROOM)).collect();
+        assert_eq!(reached, [8192, 16384, 32768, 65536, ROOM]);
+        assert_eq!(allowance.tokens(), ROOM);
     }
 
     #[test]
@@ -175,28 +186,16 @@ mod tests {
     }
 
     #[test]
-    fn growth_stops_at_the_ceiling() {
-        let mut allowance = OutputAllowance::new(40_000);
-        assert_eq!(allowance.grow(ROOM), Some(MAX_OUTPUT_TOKENS));
-        allowance.next_response();
-        assert_eq!(allowance.grow(ROOM), None);
-        assert_eq!(allowance.tokens(), MAX_OUTPUT_TOKENS);
+    fn a_cap_only_lowers() {
+        let mut allowance = OutputAllowance::new(8192);
+        allowance.cap(10_000);
+        assert_eq!(allowance.tokens(), 8192);
+        allowance.cap(5_000);
+        assert_eq!(allowance.tokens(), 5_000);
     }
 
     #[test]
-    fn repeated_growth_reaches_the_ceiling_one_doubling_per_response() {
-        let mut allowance = OutputAllowance::new(4096);
-        let mut reached = vec![];
-        while let Some(tokens) = allowance.grow(ROOM) {
-            reached.push(tokens);
-            assert_eq!(allowance.grow(ROOM), None, "once per response");
-            allowance.next_response();
-        }
-        assert_eq!(reached, [8192, 16384, 32768, MAX_OUTPUT_TOKENS]);
-    }
-
-    #[test]
-    fn fitting_lowers_to_a_quarter_of_a_window_with_no_room_and_keeps_the_retry_state() {
+    fn fitting_lowers_to_a_quarter_of_a_window_with_no_room() {
         // A window that leaves more than the headroom is left alone.
         assert_eq!(fit_output(16_384, 8_192), 8_192);
         assert_eq!(fit_output(9_217, 8_192), 8_192);
@@ -213,7 +212,6 @@ mod tests {
         assert_eq!(allowance.grow(ROOM), Some(16_384));
         allowance.fit_to(8_192);
         assert_eq!(allowance.tokens(), 2_048);
-        assert_eq!(allowance.grow(ROOM), None, "the retry was already spent");
     }
 
     #[test]
@@ -271,25 +269,29 @@ mod tests {
     #[test]
     fn a_response_cut_off_for_lack_of_room_has_it_made_once() {
         let mut allowance = OutputAllowance::new(4096);
-        assert_eq!(
-            allowance.make_room(4096, ROOM),
-            None,
-            "it had the allowance"
-        );
         allowance.grow(ROOM);
-        assert_eq!(allowance.make_room(6000, ROOM), None, "already retried");
-        allowance.next_response();
         assert_eq!(allowance.make_room(6000, ROOM), Some(8192));
         assert_eq!(allowance.reserve(4096), 8192);
         assert_eq!(allowance.make_room(6000, ROOM), None, "once per response");
-        assert_eq!(allowance.grow(ROOM), None, "that was the retry");
+        assert_eq!(allowance.grow(8192), None, "the window has no more");
         allowance.next_response();
         assert_eq!(allowance.reserve(4096), 4096);
         // Capped to what a compacted window can actually leave free.
         assert_eq!(allowance.make_room(6000, 7000), Some(7000));
+        assert_eq!(allowance.tokens(), 8192, "the allowance is not lowered");
         assert_eq!(allowance.reserve(4096), 7000);
         allowance.next_response();
         assert_eq!(allowance.make_room(7000, 7000), None, "already at cap");
+    }
+
+    #[test]
+    fn room_is_made_for_twice_an_allowance_that_was_not_enough() {
+        let mut allowance = OutputAllowance::new(4096);
+        assert_eq!(allowance.grow(4096), None, "the prompt leaves no more");
+        assert_eq!(allowance.make_room(4096, ROOM), Some(8192));
+        assert_eq!(allowance.tokens(), 8192);
+        assert_eq!(allowance.reserve(4096), 8192);
+        assert_eq!(allowance.grow(ROOM), Some(16384), "and it still grows");
     }
 
     #[test]
@@ -312,14 +314,14 @@ mod tests {
     }
 
     #[test]
-    fn nothing_extra_is_reserved_at_the_ceiling() {
-        let mut allowance = OutputAllowance::new(MAX_OUTPUT_TOKENS);
-        assert_eq!(allowance.largest_output(), MAX_OUTPUT_TOKENS);
+    fn at_most_the_reserve_ceiling_is_set_aside_for_a_retry() {
+        let mut allowance = OutputAllowance::new(MAX_RETRY_RESERVE);
+        assert_eq!(allowance.largest_output(), MAX_RETRY_RESERVE);
         assert_eq!(
             OutputAllowance::new(40_000).largest_output(),
-            MAX_OUTPUT_TOKENS
+            MAX_RETRY_RESERVE
         );
         allowance.next_response();
-        assert_eq!(allowance.largest_output(), MAX_OUTPUT_TOKENS);
+        assert_eq!(allowance.largest_output(), MAX_RETRY_RESERVE);
     }
 }

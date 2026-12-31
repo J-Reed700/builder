@@ -225,7 +225,7 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
             .await;
     }
 
-    /// Room for the answer and its one larger retry, which may be more than a
+    /// Room for the answer and its first larger retry, which may be more than a
     /// small window has: then half of it, as compaction reserves, or the run
     /// would end before its first request.
     fn report_budget_exhausted(
@@ -415,8 +415,9 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
         Err(error)
     }
 
-    /// One bounded retry per response with more generation room. Partial
-    /// text and tool calls from the failed attempt stay discarded.
+    /// Retries a response cut off at its output limit with more room, for as
+    /// long as the window has more to give. Partial text and tool calls from
+    /// the failed attempt stay discarded.
     fn retry_output_limit(
         &mut self,
         raw: RequestSize,
@@ -430,19 +431,23 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
             .count(raw)
             .total()
             .saturating_add(CONTEXT_HEADROOM);
-        // Cut off by a full window rather than by the allowance: the next
-        // round compacts to give the retry the room. Otherwise more room
-        // is what the window still has free.
+        let room = effective_context_tokens.saturating_sub(used);
+        // Cut off by the allowance: more is what the window still has free.
+        // Cut off by a full window: the next round compacts to give the retry
+        // the room.
+        let full = sent_output < self.allowance.tokens();
         let mut larger = None;
-        if self.access.agent().profile.auto_compact {
+        if !full {
+            larger = self.allowance.grow(room);
+        }
+        if larger.is_none() && self.access.agent().profile.auto_compact {
             larger = self
                 .allowance
                 .make_room(sent_output, effective_context_tokens / 2);
         }
-        let larger = larger.or_else(|| {
-            self.allowance
-                .grow(effective_context_tokens.saturating_sub(used))
-        });
+        if larger.is_none() && full {
+            larger = self.allowance.grow(room);
+        }
         if let Some(budget) = larger {
             (self.emit)(AgentEvent::OutputRecovery { budget });
             return true;
