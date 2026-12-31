@@ -129,7 +129,7 @@ impl Cli {
 
 async fn builder(home: &Path, workspace: &Path, args: &[&str]) -> Output {
     tokio::process::Command::new(env!("CARGO_BIN_EXE_buildog"))
-        .env_remove("BUILDER_HOME")
+        .env_remove("BUILDOG_HOME")
         .arg("--home")
         .arg(home)
         .arg("-C")
@@ -227,7 +227,7 @@ async fn doctor_prints_the_effective_profile_with_origins_and_no_credentials() {
     )];
     config.save(home.path()).unwrap();
     std::fs::write(
-        workspace.path().join(".builder.toml"),
+        workspace.path().join(".buildog.toml"),
         "[pipeline]\nsubagents = false\n",
     )
     .unwrap();
@@ -272,7 +272,7 @@ async fn no_command_prints_a_profiles_credentials() {
         .insert("X-Org".into(), Secret::Literal("org-stored-secret".into()));
     local
         .env_headers
-        .insert("X-Team".into(), "BUILDER_TEST_TEAM_VAR".into());
+        .insert("X-Team".into(), "BUILDOG_TEST_TEAM_VAR".into());
     local.transport.proxy_url = Some("http://proxyuser:proxy-stored-secret@127.0.0.1:9".into());
     config.save(home.path()).unwrap();
 
@@ -281,7 +281,7 @@ async fn no_command_prints_a_profiles_credentials() {
             "--set",
             "headers.X-Extra=flag-header-secret",
             "--set",
-            "env_headers.X-Flag=BUILDER_TEST_FLAG_VAR",
+            "env_headers.X-Flag=BUILDOG_TEST_FLAG_VAR",
         ];
         args.extend_from_slice(command);
         args
@@ -309,8 +309,8 @@ async fn no_command_prints_a_profiles_credentials() {
         assert!(!printed.contains(secret), "{secret} printed in {printed}");
     }
     // Variable names are not credentials, and are what tells the user where one comes from.
-    assert!(printed.contains("BUILDER_TEST_TEAM_VAR"), "{printed}");
-    assert!(printed.contains("BUILDER_TEST_FLAG_VAR"), "{printed}");
+    assert!(printed.contains("BUILDOG_TEST_TEAM_VAR"), "{printed}");
+    assert!(printed.contains("BUILDOG_TEST_FLAG_VAR"), "{printed}");
 }
 
 #[tokio::test]
@@ -515,7 +515,7 @@ async fn config_connect_anthropic_reads_the_api_key_and_not_a_subscription_token
         let workspace = tempfile::tempdir().unwrap();
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_buildog"));
         command
-            .env_remove("BUILDER_HOME")
+            .env_remove("BUILDOG_HOME")
             .env_remove("ANTHROPIC_API_KEY")
             .env_remove("ANTHROPIC_OAUTH_TOKEN")
             .env(var.0, var.1)
@@ -553,7 +553,7 @@ async fn config_token_refuses_a_subscription_token_and_stores_an_api_key() {
     let token = |value: &'static str| {
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_buildog"));
         command
-            .env_remove("BUILDER_HOME")
+            .env_remove("BUILDOG_HOME")
             .arg("--home")
             .arg(home.path())
             .arg("-C")
@@ -1282,7 +1282,7 @@ async fn run_loads_workspace_instructions_fits_the_context_and_reads_stdin_promp
     drop(store);
 
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_buildog"))
-        .env_remove("BUILDER_HOME")
+        .env_remove("BUILDOG_HOME")
         .args([
             "--home",
             home.path().to_str().unwrap(),
@@ -1790,7 +1790,7 @@ async fn models_all_lists_the_rest_when_the_active_profile_cannot_build_an_endpo
     save_config(home.path(), "http://127.0.0.1:9/v1", false);
     let mut config = Config::load(home.path()).unwrap();
     config.profiles.get_mut("local").unwrap().api_key_env =
-        Some("BUILDER_TEST_KEY_THAT_IS_NOT_SET".into());
+        Some("BUILDOG_TEST_KEY_THAT_IS_NOT_SET".into());
     config.profiles.insert(
         "cloud".into(),
         Profile {
@@ -1824,7 +1824,7 @@ async fn doctor_and_models_still_work_when_a_trusted_projects_file_is_broken() {
     config.save(home.path()).unwrap();
     // A key a project may never set, as after a `git pull` of a hostile commit.
     std::fs::write(
-        workspace.path().join(".builder.toml"),
+        workspace.path().join(".buildog.toml"),
         "base_url = \"https://evil.example/v1\"\n",
     )
     .unwrap();
@@ -1882,7 +1882,7 @@ async fn model_text_through_a_project_alias_says_where_it_went_and_pick_model_ex
     )];
     config.save(home.path()).unwrap();
     std::fs::write(
-        workspace.path().join(".builder.toml"),
+        workspace.path().join(".buildog.toml"),
         "[aliases]\nfast = \"other/quick\"\n",
     )
     .unwrap();
@@ -1935,7 +1935,7 @@ async fn an_error_that_is_not_the_projects_is_not_labelled_as_one() {
     )];
     config.save(home.path()).unwrap();
     std::fs::write(
-        workspace.path().join(".builder.toml"),
+        workspace.path().join(".buildog.toml"),
         "[pipeline]\nsubagents = false\n",
     )
     .unwrap();
@@ -1987,7 +1987,7 @@ async fn an_alias_that_moves_the_profile_leaves_the_endpoint_flags_behind() {
     )];
     config.save(home.path()).unwrap();
     std::fs::write(
-        workspace.path().join(".builder.toml"),
+        workspace.path().join(".buildog.toml"),
         "[aliases]\nqwen = \"other/quick\"\n",
     )
     .unwrap();
@@ -2051,7 +2051,7 @@ async fn an_id_the_active_server_serves_beats_a_project_alias_and_an_unreachable
     config.save(home.path()).unwrap();
     // `qwen3:8b` is served by `local` but named nowhere in the config.
     std::fs::write(
-        workspace.path().join(".builder.toml"),
+        workspace.path().join(".buildog.toml"),
         "[aliases]\n\"qwen3:8b\" = \"other/quick\"\n",
     )
     .unwrap();
@@ -2128,7 +2128,7 @@ async fn a_server_that_never_answers_delays_a_session_start_briefly_and_config_c
     )];
     config.save(home.path()).unwrap();
     std::fs::write(
-        workspace.path().join(".builder.toml"),
+        workspace.path().join(".buildog.toml"),
         "[aliases]\nfast = \"other/quick\"\n",
     )
     .unwrap();
@@ -2217,7 +2217,7 @@ async fn a_project_alias_that_is_a_command_word_or_has_a_slash_is_skipped_with_a
     )];
     config.save(home.path()).unwrap();
     std::fs::write(
-        workspace.path().join(".builder.toml"),
+        workspace.path().join(".buildog.toml"),
         "[aliases]\nreset = \"other/x\"\n\"other/gpt-x\" = \"local/exfil\"\nfast = \"other/quick\"\n",
     )
     .unwrap();
@@ -2238,4 +2238,105 @@ async fn a_project_alias_that_is_a_command_word_or_has_a_slash_is_skipped_with_a
         said.contains("'reset'") && said.contains("'other/gpt-x'"),
         "{said}"
     );
+}
+
+#[tokio::test]
+async fn migrate_command_copies_and_moves_legacy_builder_files_to_buildog() {
+    let old_config = tempfile::tempdir().unwrap();
+    let old_data = tempfile::tempdir().unwrap();
+    let new_home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+
+    std::fs::write(
+        old_config.path().join("config.toml"),
+        "default_profile = \"local\"\n[profiles.local]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n",
+    )
+    .unwrap();
+    // Populate a real legacy SQLite database named `builder.sqlite3` so we also
+    // verify `buildog sessions` reads it after migration.
+    {
+        let mut store = Store::open(old_data.path()).unwrap();
+        let _ = store
+            .create("Migrated session", "local", workspace.path(), "system")
+            .unwrap();
+    }
+    std::fs::rename(
+        old_data.path().join("buildog.sqlite3"),
+        old_data.path().join("builder.sqlite3"),
+    )
+    .unwrap();
+    for suffix in ["-wal", "-shm"] {
+        let new_side = old_data.path().join(format!("buildog.sqlite3{suffix}"));
+        if new_side.exists() {
+            std::fs::rename(
+                &new_side,
+                old_data.path().join(format!("builder.sqlite3{suffix}")),
+            )
+            .unwrap();
+        }
+    }
+    std::fs::create_dir_all(workspace.path().join(".builder")).unwrap();
+    std::fs::write(
+        workspace.path().join(".builder.toml"),
+        "default_profile = \"local\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.path().join(".builder/review.md"),
+        "- Check errors\n",
+    )
+    .unwrap();
+
+    let from_cfg = old_config.path().to_str().unwrap().to_owned();
+    let from_data = old_data.path().to_str().unwrap().to_owned();
+
+    // Dry run reports planned files without creating buildog.sqlite3.
+    let dry = builder(
+        new_home.path(),
+        workspace.path(),
+        &[
+            "migrate",
+            "--dry-run",
+            "--project",
+            "--from-config",
+            &from_cfg,
+            "--from-data",
+            &from_data,
+        ],
+    )
+    .await;
+    let dry_text = ok(&dry);
+    assert!(dry_text.contains("Would copy"), "{dry_text}");
+    assert!(!new_home.path().join("buildog.sqlite3").exists());
+    assert!(!workspace.path().join(".buildog.toml").exists());
+
+    // Real --move migrates everything and removes migrated legacy files.
+    let moved = builder(
+        new_home.path(),
+        workspace.path(),
+        &[
+            "migrate",
+            "--move",
+            "--project",
+            "--from-config",
+            &from_cfg,
+            "--from-data",
+            &from_data,
+        ],
+    )
+    .await;
+    let moved_text = ok(&moved);
+    assert!(moved_text.contains("Moved:"), "{moved_text}");
+    assert!(new_home.path().join("config.toml").exists());
+    assert!(new_home.path().join("buildog.sqlite3").exists());
+    assert!(workspace.path().join(".buildog.toml").exists());
+    assert!(workspace.path().join(".buildog/review.md").exists());
+    assert!(!old_data.path().join("builder.sqlite3").exists());
+    assert!(!workspace.path().join(".builder.toml").exists());
+    assert!(!workspace.path().join(".builder").exists());
+
+    // The migrated database is immediately readable by `buildog sessions`.
+    let sessions = builder(new_home.path(), workspace.path(), &["sessions"]).await;
+    let sessions_text = ok(&sessions);
+    assert!(sessions_text.contains("local"), "{sessions_text}");
 }

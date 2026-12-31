@@ -169,7 +169,7 @@ jobs:
       - uses: docker/metadata-action@v5
         id: metadata
         with:
-          images: ghcr.io/j-reed700/builder-gateway
+          images: ghcr.io/j-reed700/buildog-gateway
           tags: |
             type=semver,pattern={{version}}
             type=raw,value=latest

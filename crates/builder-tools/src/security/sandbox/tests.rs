@@ -45,10 +45,10 @@ fn protected_dirs_exist_before_a_sandboxed_command_can_create_them() {
     let repo = tempfile::tempdir().unwrap();
     std::fs::create_dir(repo.path().join(".git")).unwrap();
     create_protected_dirs(repo.path()).unwrap();
-    assert!(repo.path().join(".builder").is_dir());
+    assert!(repo.path().join(".buildog").is_dir());
     assert!(repo.path().join(".git/hooks").is_dir());
     let args = args_for(repo.path(), &SandboxPolicy::strict());
-    for relative in [".builder", ".git/hooks", ".git/info/attributes"] {
+    for relative in [".buildog", ".git/hooks", ".git/info/attributes"] {
         let path = text(&repo.path().join(relative));
         assert!(
             mount_at(&args, "--ro-bind", &path, &path).is_some(),
@@ -61,7 +61,7 @@ fn protected_dirs_exist_before_a_sandboxed_command_can_create_them() {
     std::fs::write(linked.path().join(".git"), "gitdir: /elsewhere\n").unwrap();
     create_protected_dirs(linked.path()).unwrap();
     assert!(linked.path().join(".git").is_file());
-    assert!(linked.path().join(".builder").is_dir());
+    assert!(linked.path().join(".buildog").is_dir());
 
     let plain = tempfile::tempdir().unwrap();
     create_protected_dirs(plain.path()).unwrap();
@@ -191,10 +191,10 @@ fn bwrap_args_hide_credential_dirs_and_files_and_protect_workspace_paths() {
     }
     let config_dir = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(workspace.path().join(".builder")).unwrap();
+    std::fs::create_dir_all(workspace.path().join(".buildog")).unwrap();
     std::fs::create_dir_all(workspace.path().join(".git/hooks")).unwrap();
     std::fs::write(workspace.path().join(".git/config"), "").unwrap();
-    std::fs::write(workspace.path().join(".builder.toml"), "").unwrap();
+    std::fs::write(workspace.path().join(".buildog.toml"), "").unwrap();
 
     let policy = policy_with_home(home.path()).with_config_dir(config_dir.path().to_owned());
     let args = args_for(workspace.path(), &policy);
@@ -231,7 +231,7 @@ fn bwrap_args_hide_credential_dirs_and_files_and_protect_workspace_paths() {
     }
     assert!(!args.contains(&text(&home.path().join(".aws"))));
     assert!(!args.contains(&text(&home.path().join(".kube"))));
-    assert!(!args.contains(&text(&home.path().join(".config/builder"))));
+    assert!(!args.contains(&text(&home.path().join(".config/buildog"))));
 
     let bind_at = mount_at(
         &args,
@@ -240,7 +240,7 @@ fn bwrap_args_hide_credential_dirs_and_files_and_protect_workspace_paths() {
         &text(workspace.path()),
     )
     .unwrap();
-    for relative in [".builder", ".builder.toml", ".git/hooks", ".git/config"] {
+    for relative in [".buildog", ".buildog.toml", ".git/hooks", ".git/config"] {
         let path = text(&workspace.path().join(relative));
         let at = mount_at(&args, "--ro-bind", &path, &path)
             .unwrap_or_else(|| panic!("{relative} is not read-only"));
@@ -260,11 +260,11 @@ fn the_protected_list_follows_the_gated_files() {
     }
     let workspace = tempfile::tempdir().unwrap();
     create_protected_dirs(workspace.path()).unwrap();
-    assert!(workspace.path().join(".builder").is_dir());
-    assert!(!workspace.path().join(".builder.toml").exists());
+    assert!(workspace.path().join(".buildog").is_dir());
+    assert!(!workspace.path().join(".buildog.toml").exists());
     assert!(
         !protected_workspace_paths(workspace.path())
-            .contains(&workspace.path().join(".builder.toml"))
+            .contains(&workspace.path().join(".buildog.toml"))
     );
 }
 
@@ -294,15 +294,15 @@ fn assert_hiding_comes_last(args: &[String]) {
 fn credentials_stay_hidden_when_the_workspace_is_home_or_contains_it() {
     let home = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(home.path().join(".ssh")).unwrap();
-    std::fs::create_dir_all(home.path().join(".config/builder")).unwrap();
+    std::fs::create_dir_all(home.path().join(".config/buildog")).unwrap();
     std::fs::write(home.path().join(".netrc"), "secret").unwrap();
     std::fs::create_dir_all(home.path().join(".git/hooks")).unwrap();
-    let policy = policy_with_home(home.path()).with_config_dir(home.path().join(".config/builder"));
+    let policy = policy_with_home(home.path()).with_config_dir(home.path().join(".config/buildog"));
 
     let args = args_for(home.path(), &policy);
     assert_hiding_comes_last(&args);
     assert!(tmpfs_at(&args, &home.path().join(".ssh")).is_some());
-    assert!(tmpfs_at(&args, &home.path().join(".config/builder")).is_some());
+    assert!(tmpfs_at(&args, &home.path().join(".config/buildog")).is_some());
     assert!(
         mount_at(
             &args,
@@ -534,7 +534,7 @@ fn create_protected_dirs_refuses_symlinks_at_protected_paths() {
     std::fs::write(&target_file, "").unwrap();
 
     let ws = tempfile::tempdir().unwrap();
-    std::os::unix::fs::symlink(&target_dir, ws.path().join(".builder")).unwrap();
+    std::os::unix::fs::symlink(&target_dir, ws.path().join(".buildog")).unwrap();
     let err = create_protected_dirs(ws.path()).unwrap_err();
     assert!(err.to_string().contains("symlink"), "{err:#}");
 
@@ -588,7 +588,7 @@ fn create_protected_dirs_handles_concurrent_creation_cleanly() {
         }
     });
 
-    assert!(ws.path().join(".builder").is_dir());
+    assert!(ws.path().join(".buildog").is_dir());
     assert!(git.join("hooks").is_dir());
     assert!(git.join("config").is_file());
     assert!(git.join("info/attributes").is_file());
@@ -707,7 +707,7 @@ fn seatbelt_profile_is_fail_closed_and_orders_denies_after_allows() {
     );
     let builder_deny = format!(
         "(deny file-write* (subpath \"{}\"))",
-        text(&ws.path().join(".builder"))
+        text(&ws.path().join(".buildog"))
     );
     let hooks_deny = format!(
         "(deny file-write* (subpath \"{}\"))",
@@ -729,7 +729,7 @@ fn seatbelt_profile_is_fail_closed_and_orders_denies_after_allows() {
     let ws_pos = profile.find(&ws_allow).expect("workspace write allow");
     assert!(profile.contains(&tmp_allow), "temp dir write allow");
     assert!(profile.contains(&rw_allow), "extra_rw_binds write allow");
-    let builder_pos = profile.find(&builder_deny).expect(".builder write deny");
+    let builder_pos = profile.find(&builder_deny).expect(".buildog write deny");
     let hooks_pos = profile.find(&hooks_deny).expect(".git/hooks write deny");
     let ssh_pos = profile.find(&ssh_deny).expect(".ssh read/write deny");
     assert!(profile.contains(&keychain_deny), "Keychains deny");
@@ -737,7 +737,7 @@ fn seatbelt_profile_is_fail_closed_and_orders_denies_after_allows() {
 
     assert!(
         builder_pos > ws_pos,
-        ".builder deny must follow workspace allow"
+        ".buildog deny must follow workspace allow"
     );
     assert!(
         hooks_pos > ws_pos,
@@ -1184,13 +1184,13 @@ async fn bwrap_sandbox_confines_writes_hides_secrets_and_protects_hook_paths() {
     std::fs::write(&secret, "private").unwrap();
     let netrc = home.join(".netrc");
     std::fs::write(&netrc, "machine example password hunter2").unwrap();
-    let config_dir = home.join(".config/builder");
+    let config_dir = home.join(".config/buildog");
     std::fs::create_dir_all(&config_dir).unwrap();
     std::fs::write(config_dir.join("config.toml"), "trusted_workspaces = []").unwrap();
     let outside = base.path().join("outside");
     std::fs::create_dir_all(&outside).unwrap();
     let workspace = base.path().join("workspace");
-    std::fs::create_dir_all(workspace.join(".builder")).unwrap();
+    std::fs::create_dir_all(workspace.join(".buildog")).unwrap();
     std::fs::create_dir_all(workspace.join(".git/hooks")).unwrap();
 
     let policy = policy_with_home(&home).with_config_dir(config_dir.clone());
@@ -1203,7 +1203,7 @@ async fn bwrap_sandbox_confines_writes_hides_secrets_and_protects_hook_paths() {
          && [ ! -s '{netrc}' ] \
          && {{ echo pwned > '{netrc}'; true; }} \
          && [ ! -s '{netrc}' ] \
-         && ! touch .builder/hooks.toml 2>/dev/null \
+         && ! touch .buildog/hooks.toml 2>/dev/null \
          && ! touch .git/hooks/pre-commit 2>/dev/null \
          && [ \"$(ls /proc | grep -c '^[0-9]')\" -lt 20 ]",
         outside = outside.display(),
@@ -1222,7 +1222,7 @@ async fn bwrap_sandbox_confines_writes_hides_secrets_and_protects_hook_paths() {
         std::fs::read_to_string(&netrc).unwrap(),
         "machine example password hunter2"
     );
-    assert!(!workspace.join(".builder/hooks.toml").exists());
+    assert!(!workspace.join(".buildog/hooks.toml").exists());
 
     let command = format!(
         "! cat '{secret}' 2>/dev/null && ! cat '{config}/config.toml' 2>/dev/null",
@@ -1250,7 +1250,7 @@ async fn macos_seatbelt_sandbox_confines_writes_hides_credentials_and_blocks_net
     std::fs::write(&keychain_file, "KEYCHAIN-SECRET").unwrap();
     let netrc = home.join(".netrc");
     std::fs::write(&netrc, "machine example password hunter2").unwrap();
-    let config_dir = home.join(".config/builder");
+    let config_dir = home.join(".config/buildog");
     std::fs::create_dir_all(&config_dir).unwrap();
     std::fs::write(config_dir.join("config.toml"), "secret = true").unwrap();
 
@@ -1259,7 +1259,7 @@ async fn macos_seatbelt_sandbox_confines_writes_hides_credentials_and_blocks_net
     let extra_rw = base.path().join("extra_rw");
     std::fs::create_dir_all(&extra_rw).unwrap();
     let workspace = base.path().join("workspace");
-    std::fs::create_dir_all(workspace.join(".builder")).unwrap();
+    std::fs::create_dir_all(workspace.join(".buildog")).unwrap();
     std::fs::create_dir_all(workspace.join(".git/hooks")).unwrap();
 
     // Start a local TCP listener to prove `(deny network*)` blocks even loopback sockets.
@@ -1275,9 +1275,9 @@ async fn macos_seatbelt_sandbox_confines_writes_hides_credentials_and_blocks_net
          && echo tmp > \"$TMPDIR/scratch.txt\" \
          && touch .git/index.lock \
          && ! touch '{outside}/blocked.txt' 2>/dev/null \
-         && ! touch .builder/hooks.toml 2>/dev/null \
-         && ! touch .builder.toml 2>/dev/null \
-         && ! mv .builder .builder.bak 2>/dev/null \
+         && ! touch .buildog/hooks.toml 2>/dev/null \
+         && ! touch .buildog.toml 2>/dev/null \
+         && ! mv .buildog .buildog.bak 2>/dev/null \
          && ! touch .git/hooks/pre-commit 2>/dev/null \
          && ! mv .git .git.bak 2>/dev/null \
          && ! mv .git/info .git/info.bak 2>/dev/null \
@@ -1308,9 +1308,9 @@ async fn macos_seatbelt_sandbox_confines_writes_hides_credentials_and_blocks_net
     );
     assert!(workspace.join(".git/index.lock").exists());
     assert!(!outside.join("blocked.txt").exists());
-    assert!(!workspace.join(".builder/hooks.toml").exists());
-    assert!(!workspace.join(".builder.toml").exists());
-    assert!(!workspace.join(".builder.bak").exists());
+    assert!(!workspace.join(".buildog/hooks.toml").exists());
+    assert!(!workspace.join(".buildog.toml").exists());
+    assert!(!workspace.join(".buildog.bak").exists());
     assert!(!workspace.join(".git.bak").exists());
     assert!(!workspace.join(".git/info.bak").exists());
     assert!(!workspace.join(".git/hooks/pre-commit").exists());

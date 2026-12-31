@@ -1,7 +1,7 @@
 const { boot, response } = require('./harness.cjs');
 
 let app;
-afterEach(() => { app?.cleanup(); delete window.builderDesktop; delete document.documentElement.dataset.desktop; });
+afterEach(() => { app?.cleanup(); delete window.buildogDesktop; delete document.documentElement.dataset.desktop; });
 
 const BUTTON = {
   selector: '#add', tag: '<button id="add" class="primary">', text: 'Add to order',
@@ -30,7 +30,7 @@ test('the app signs itself in and speaks of a window, not a tab or a host', asyn
   await open({}, { status: { approval_mode: 'trust' } });
   expect(app.get('app').hidden).toBe(false);
   expect(app.get('login').hidden).toBe(true);
-  expect(app.calls.find(c => c.path === '/api/status').init.headers['X-Builder-Token']).toBe('desktop-token');
+  expect(app.calls.find(c => c.path === '/api/status').init.headers['X-Buildog-Token']).toBe('desktop-token');
   expect(app.get('approval-mode').value).toBe('ask');
   expect(app.get('running-count').textContent).toContain('in this window');
   expect(app.get('approval-title').textContent).toBe('Allow this action?');

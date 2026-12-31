@@ -71,6 +71,9 @@ async fn app(cli: Cli) -> Result<()> {
     let home = config::home(cli.home.clone())?;
     builder_provider::local_server::set_default_home(home.clone());
     let config_home = config::location::directory(cli.home.as_deref())?;
+    if let Some(Command::Migrate(args)) = &cli.command {
+        return commands::migrate::run(args, &cli.workspace, &home, &config_home);
+    }
     if config::location::migrate_legacy(&home, &config_home)? {
         eprintln!(
             "Configuration copied to {}. Existing data and the original config remain in {}.",

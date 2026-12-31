@@ -130,7 +130,7 @@ test('export paginates in order, copies, downloads and releases the object URL o
   expect(app.get('export-dialog').open).toBe(true);
   const exported = JSON.parse(app.get('export-text').value);
   expect(exported).toEqual({ title: 'First chat', session: 'one', includes_rewound: true, entries: [entry(1), entry(2)] });
-  expect(app.get('download-transcript').download).toBe('builder-one.json');
+  expect(app.get('download-transcript').download).toBe('buildog-one.json');
   expect(app.get('download-transcript').href).toBe('blob:fixture');
   await app.click('copy-transcript'); expect(navigator.clipboard.writeText).toHaveBeenCalledWith(app.get('export-text').value);
   navigator.clipboard.writeText.mockRejectedValue(new Error('denied')); await app.click('copy-transcript');
@@ -270,9 +270,9 @@ test('an undo says which other changes it saved and where', async () => {
   app = await boot();
   await app.login(); await app.open();
   app.override(c => c.path === '/api/sessions/one' && c.method === 'POST', () => response({
-    undone: 1, restored: ['a.rs'], tip: 0, warnings: ['a.rs was saved as .builder/undo/a.rs'],
+    undone: 1, restored: ['a.rs'], tip: 0, warnings: ['a.rs was saved as .buildog/undo/a.rs'],
   }));
   await app.click('undo');
   await app.submit('manage-form');
-  expect(app.get('error').textContent).toContain('a.rs was saved as .builder/undo/a.rs');
+  expect(app.get('error').textContent).toContain('a.rs was saved as .buildog/undo/a.rs');
 });

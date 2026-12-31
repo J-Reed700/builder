@@ -1284,9 +1284,9 @@ describe('composer live model picker and theme toggle', () => {
     await app.click('theme-toggle');
     expect(document.documentElement.dataset.theme).toBe('dark');
     expect(app.get('theme-toggle').querySelector('svg.icon')).not.toBeNull();
-    expect(localStorage.getItem('builder-remote-theme')).toBe('dark');
+    expect(localStorage.getItem('buildog-remote-theme')).toBe('dark');
     await app.click('theme-toggle');
     expect(document.documentElement.dataset.theme).toBe('light');
-    expect(localStorage.getItem('builder-remote-theme')).toBe('light');
+    expect(localStorage.getItem('buildog-remote-theme')).toBe('light');
   });
 });

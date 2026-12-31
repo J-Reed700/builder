@@ -1,5 +1,5 @@
 //! The checklist: Builder's built-in items, then every bullet of the
-//! project's `.builder/review.md`, where `/review lesson` adds what a review
+//! project's `.buildog/review.md`, where `/review lesson` adds what a review
 //! once missed.
 
 use super::{Item, Source};
@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 use std::path::{Path, PathBuf};
 
 /// The project's checklist, relative to the workspace root.
-pub const PROJECT_FILE: &str = ".builder/review.md";
+pub const PROJECT_FILE: &str = ".buildog/review.md";
 
 /// Project items read, at most; the rest are left out with a notice.
 pub const MAX_PROJECT_ITEMS: usize = 40;
@@ -139,7 +139,7 @@ pub fn append_lesson(root: &Path, lesson: &str) -> Result<PathBuf> {
 fn with_lesson(existing: &str, lesson: &str) -> String {
     if existing.trim().is_empty() {
         return format!(
-            "# Review checklist\n\nBuilder's `/review` adds every bullet in this file to its built-in checklist.\n\n{LESSONS}\n\n- {lesson}\n"
+            "# Review checklist\n\nBuildog's `/review` adds every bullet in this file to its built-in checklist.\n\n{LESSONS}\n\n- {lesson}\n"
         );
     }
     let lines: Vec<&str> = existing.lines().collect();

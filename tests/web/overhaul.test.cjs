@@ -290,7 +290,7 @@ describe('syntax highlighting, unified diffs, paired tool steps, and incremental
 
     // When a paired tool result arrives later for seq 2, seq 2 updates in place while preserving its open <details>!
     app.messages.get('one').push(entry(9, 'tool', 'late result', true, { tool_call_id: 'c8' }));
-    app.messages.get('one').push(entry(10, 'user', '[Builder runtime, not a new request] A subagent found it.'));
+    app.messages.get('one').push(entry(10, 'user', '[Buildog runtime, not a new request] A subagent found it.'));
     app.state.states = [{ session: 'one', run_id: 'r', phase: 'complete', notices: [], transcript_version: 4 }];
     await app.poll();
     expect(msgs.querySelector('article[data-seq="2"] details').open).toBe(true);
@@ -345,7 +345,7 @@ describe('composer UX: Stop button, Esc to pause, / and @file popovers, sidebar 
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'b', metaKey: true, cancelable: true }));
     await app.flush();
     expect(app.get('app').getAttribute('data-sidebar-collapsed')).toBe('true');
-    expect(localStorage.getItem('builder-remote-sidebar')).toBe('collapsed');
+    expect(localStorage.getItem('buildog-remote-sidebar')).toBe('collapsed');
     await app.click('sidebar-toggle');
     expect(app.get('app').getAttribute('data-sidebar-collapsed')).toBe('false');
 
@@ -546,7 +546,7 @@ describe('date-grouped sessions, hover quick actions, and sidebar persistence', 
     const today = new Date(now).toISOString();
     const yesterday = new Date(now - 86400000).toISOString().replace('T', ' ').slice(0, 19);
     const olderEpoch = Math.floor((now - 5 * 86400000) / 1000);
-    localStorage.setItem('builder-remote-sidebar', 'collapsed');
+    localStorage.setItem('buildog-remote-sidebar', 'collapsed');
     app = await boot({
       chats: [
         chat('c1', 'Today chat', { updated_at: today }),
@@ -555,7 +555,7 @@ describe('date-grouped sessions, hover quick actions, and sidebar persistence', 
         chat('c4', 'Undated chat', { updated_at: 'not-a-date' }),
       ],
     });
-    localStorage.setItem('builder-remote-sidebar', 'collapsed');
+    localStorage.setItem('buildog-remote-sidebar', 'collapsed');
     await app.login();
     const labels = [...app.get('sessions').querySelectorAll('.session-group-label')].map(n => n.textContent);
     expect(labels).toEqual(['Today', 'Yesterday', 'Older']);

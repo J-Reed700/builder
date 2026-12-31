@@ -637,31 +637,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "builder-desktop"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "builder",
- "builder-app",
- "builder-config",
- "builder-provider",
- "builder-store",
- "dunce",
- "open",
- "serde",
- "serde_json",
- "tauri",
- "tauri-build",
- "tauri-plugin-dialog",
- "tauri-plugin-single-instance",
- "tauri-plugin-updater",
- "tempfile",
- "tokio",
- "url",
-]
-
-[[package]]
 name = "builder-embedding"
 version = "0.1.0"
 dependencies = [
@@ -753,6 +728,31 @@ dependencies = [
  "tree-sitter-typescript",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "buildog-desktop"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "builder",
+ "builder-app",
+ "builder-config",
+ "builder-provider",
+ "builder-store",
+ "dunce",
+ "open",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-dialog",
+ "tauri-plugin-single-instance",
+ "tauri-plugin-updater",
+ "tempfile",
+ "tokio",
+ "url",
 ]
 
 [[package]]

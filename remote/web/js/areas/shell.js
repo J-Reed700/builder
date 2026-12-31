@@ -93,7 +93,7 @@ function movePalette(step) {
   paletteIndex = (paletteIndex + step + paletteItems.length) % paletteItems.length; renderPalette();
 }
 
-const SIDEBAR_KEY = 'builder-remote-sidebar';
+const SIDEBAR_KEY = 'buildog-remote-sidebar';
 export function setSidebarCollapsed(collapsed) {
   app.sidebarCollapsed = collapsed;
   $('app').setAttribute('data-sidebar-collapsed', String(collapsed));
@@ -157,7 +157,7 @@ if (typeof matchMedia === 'function') matchMedia('(min-width: 561px)').addEventL
 });
 $('menu').onclick = () => setDrawer(true); $('drawer-close').onclick = () => setDrawer(false);
 
-const THEME_KEY = 'builder-remote-theme';
+const THEME_KEY = 'buildog-remote-theme';
 function applyTheme(theme) {
   const light = theme === 'light';
   document.documentElement.dataset.theme = light ? 'light' : 'dark';

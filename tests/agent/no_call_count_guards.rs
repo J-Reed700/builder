@@ -240,7 +240,7 @@ fn assert_every_tool(request: &Request) {
 fn assert_no_guard_note(request: &Request) {
     let text = serde_json::to_string(&request.0).unwrap();
     for phrase in [
-        "Builder runtime note",
+        "Buildog runtime note",
         "Progress check",
         "without a file change",
         "is paused",

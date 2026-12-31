@@ -122,7 +122,7 @@ $('export').onclick = async () => {
     const text = JSON.stringify({ title, session: id, includes_rewound: include, entries }, null, 2);
     if (exportUrl) URL.revokeObjectURL(exportUrl);
     exportUrl = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
-    $('download-transcript').href = exportUrl; $('download-transcript').download = `builder-${id}.json`;
+    $('download-transcript').href = exportUrl; $('download-transcript').download = `buildog-${id}.json`;
     $('export-text').value = text; $('copy-transcript').textContent = 'Copy transcript'; $('export-dialog').showModal();
   } catch (e) { if (version === app.connection) error(e.message); } finally { $('export').disabled = false; }
 };

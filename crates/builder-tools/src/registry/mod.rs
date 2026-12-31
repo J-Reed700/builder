@@ -44,7 +44,7 @@ pub fn definitions_with_pipeline_and_phase(
         ),
         schema(
             "search",
-            "Search text in workspace files, respecting ignore files. Literal by default; set regex=true for regular expressions, with | between alternatives, case_insensitive=true for case-insensitive matching, and context_lines (0–10) for surrounding lines. At most 30 matches inline (large outputs spill to .builder/tool-outputs/). Narrow glob to the relevant file or folder; use returned line numbers for focused read_file calls.",
+            "Search text in workspace files, respecting ignore files. Literal by default; set regex=true for regular expressions, with | between alternatives, case_insensitive=true for case-insensitive matching, and context_lines (0–10) for surrounding lines. At most 30 matches inline (large outputs spill to .buildog/tool-outputs/). Narrow glob to the relevant file or folder; use returned line numbers for focused read_file calls.",
             json!({
                 "query":{"type":"string"},
                 "glob":{"type":"string"},
@@ -87,7 +87,7 @@ pub fn definitions_with_pipeline_and_phase(
         ),
         schema(
             "shell",
-            "Execute a shell command in the workspace with scrubbed environment variables and secret redaction. Requires approval. It runs until it exits, however long a build or test suite takes; set timeout_secs only for a command that may never exit. Large outputs (>12 KiB) spill to .builder/tool-outputs/ so you can inspect specific lines with read_file.",
+            "Execute a shell command in the workspace with scrubbed environment variables and secret redaction. Requires approval. It runs until it exits, however long a build or test suite takes; set timeout_secs only for a command that may never exit. Large outputs (>12 KiB) spill to .buildog/tool-outputs/ so you can inspect specific lines with read_file.",
             json!({"command":{"type":"string"},"timeout_secs":{"type":"integer","minimum":1}}),
             &["command"],
         ),

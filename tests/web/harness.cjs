@@ -30,9 +30,9 @@ async function boot(options = {}) {
   jest.resetModules();
   document.documentElement.innerHTML = html;
   localStorage.clear();
-  if (options.remembered) localStorage.setItem('builder-remote-token', options.remembered);
-  if (options.theme) localStorage.setItem('builder-remote-theme', options.theme);
-  if (options.desktop) window.builderDesktop = options.desktop;
+  if (options.remembered) localStorage.setItem('buildog-remote-token', options.remembered);
+  if (options.theme) localStorage.setItem('buildog-remote-theme', options.theme);
+  if (options.desktop) window.buildogDesktop = options.desktop;
   const listeners = [];
   const add = document.addEventListener.bind(document);
   jest.spyOn(document, 'addEventListener').mockImplementation((...args) => {

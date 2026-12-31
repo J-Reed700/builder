@@ -193,7 +193,7 @@ async function startEvents() {
   try {
     const res = await fetch('/api/events', {
       method: 'GET',
-      headers: { 'X-Builder-Token': app.token, Accept: 'text/event-stream' },
+      headers: { 'X-Buildog-Token': app.token, Accept: 'text/event-stream' },
       signal: controller.signal,
       cache: 'no-store',
     });

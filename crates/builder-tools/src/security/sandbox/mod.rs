@@ -6,7 +6,7 @@
 //! - **Linux (`bwrap`)**: read-only root filesystem, writable workspace root
 //!   and ephemeral `/tmp`, private PID/IPC/UTS namespaces, `--cap-drop ALL`,
 //!   `--unshare-net` unless `allow_network`, hidden credential directories/files, and
-//!   read-only protected workspace paths (`.builder`, `.git/hooks`, `.git/config`,
+//!   read-only protected workspace paths (`.buildog`, `.git/hooks`, `.git/config`,
 //!   `.git/info/attributes`, and submodule equivalents).
 //! - **macOS (`sandbox-exec` / Seatbelt)**: fail-closed SBPL profile allowing
 //!   writes only inside the canonical workspace root, explicit `extra_rw_binds`,
@@ -17,7 +17,7 @@
 //!   domain-allowlisted [`egress::EgressProxy`] is enabled.
 //!
 //! When the sandbox is enabled on an unsupported platform, when the platform's
-//! sandbox binary is missing or non-functional, or when `BUILDER_SANDBOX` holds
+//! sandbox binary is missing or non-functional, or when `BUILDOG_SANDBOX` holds
 //! an unrecognized value, command wrapping fails closed: a requested sandbox
 //! never silently degrades to an unsandboxed command.
 
@@ -324,7 +324,7 @@ fn set_value(value: Option<&str>) -> Option<&str> {
 }
 
 impl SandboxMode {
-    /// The mode a `BUILDER_SANDBOX` value and the `[sandbox] enabled` config
+    /// The mode a `BUILDOG_SANDBOX` value and the `[sandbox] enabled` config
     /// setting ask for. A set variable decides, whichever way it points and
     /// whatever the config says; a value [`parse_flag`] does not know is
     /// [`Self::Unrecognized`] rather than a guess. Unset or blank, the config
@@ -387,8 +387,8 @@ impl SandboxPolicy {
     }
 
     /// The policy the `[sandbox]` config and the process environment ask for:
-    /// - `BUILDER_SANDBOX` over `enabled` selects the [`SandboxMode`]
-    /// - `BUILDER_SANDBOX_NETWORK` over `allow_network` permits network access
+    /// - `BUILDOG_SANDBOX` over `enabled` selects the [`SandboxMode`]
+    /// - `BUILDOG_SANDBOX_NETWORK` over `allow_network` permits network access
     ///   inside the sandbox; a value that is not a recognized on/off spelling
     ///   leaves it off
     /// - `extra_ro_binds`, `extra_rw_binds`, and `allowed_domains` are carried
@@ -396,8 +396,8 @@ impl SandboxPolicy {
     pub fn from_config_and_env(config: &SandboxConfig) -> Self {
         Self::resolve(
             config,
-            std::env::var("BUILDER_SANDBOX").ok().as_deref(),
-            std::env::var("BUILDER_SANDBOX_NETWORK").ok().as_deref(),
+            std::env::var("BUILDOG_SANDBOX").ok().as_deref(),
+            std::env::var("BUILDOG_SANDBOX_NETWORK").ok().as_deref(),
         )
     }
 
@@ -499,7 +499,7 @@ pub(crate) fn ensure_workspace_outside_hidden(
     for hidden in hidden_dirs {
         ensure!(
             !workspace.starts_with(hidden),
-            "The workspace {} is inside {}, which the shell sandbox hides because it holds credentials or Buildog's configuration. Refusing to run the command; run Buildog from another directory or unset BUILDER_SANDBOX.",
+            "The workspace {} is inside {}, which the shell sandbox hides because it holds credentials or Buildog's configuration. Refusing to run the command; run Buildog from another directory or unset BUILDOG_SANDBOX.",
             workspace.display(),
             hidden.display()
         );
@@ -612,17 +612,17 @@ fn prepare_with_backend(
     match &policy.mode {
         SandboxMode::Disabled => Ok(None),
         SandboxMode::Unrecognized(value) => bail!(
-            "BUILDER_SANDBOX={value:?} is not a recognized value (use 1, true, yes or on to enable the sandbox; 0, false, no, off or unset to disable it). Refusing to run the command."
+            "BUILDOG_SANDBOX={value:?} is not a recognized value (use 1, true, yes or on to enable the sandbox; 0, false, no, off or unset to disable it). Refusing to run the command."
         ),
         SandboxMode::Enabled => {
             let Some(backend) = backend else {
                 bail!(
-                    "The shell sandbox is enabled (BUILDER_SANDBOX), but no OS sandbox backend is supported on this platform. Refusing to run the command unsandboxed; unset BUILDER_SANDBOX to run without sandboxing."
+                    "The shell sandbox is enabled (BUILDOG_SANDBOX), but no OS sandbox backend is supported on this platform. Refusing to run the command unsandboxed; unset BUILDOG_SANDBOX to run without sandboxing."
                 );
             };
             if !backend.is_available() {
                 bail!(
-                    "The shell sandbox is enabled (BUILDER_SANDBOX), but the {} sandbox backend is not installed or cannot run here. Refusing to run the command unsandboxed; install or fix {}, or unset BUILDER_SANDBOX.",
+                    "The shell sandbox is enabled (BUILDOG_SANDBOX), but the {} sandbox backend is not installed or cannot run here. Refusing to run the command unsandboxed; install or fix {}, or unset BUILDOG_SANDBOX.",
                     backend.name(),
                     backend.name()
                 );

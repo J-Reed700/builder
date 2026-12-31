@@ -17,7 +17,7 @@
 //!   order
 //! - `/review --current [PR|URL|BRANCH]` (alias `--single`) — forces an
 //!   in-place review on the active session model
-//! - `/review lesson TEXT` — appends a rule to `.builder/review.md`
+//! - `/review lesson TEXT` — appends a rule to `.buildog/review.md`
 
 mod panel;
 mod render;

@@ -80,7 +80,7 @@ fn missing_finished_result_repairs_to_typed_uncertainty() {
             ToolOutcome::Succeeded,
         )
         .unwrap();
-    let conn = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
+    let conn = rusqlite::Connection::open(home.path().join("buildog.sqlite3")).unwrap();
     conn.execute(
         "UPDATE tool_runs SET result=NULL,outcome=NULL WHERE session_id=?1 AND call_id=?2",
         rusqlite::params![id, "missing_result"],
@@ -113,7 +113,7 @@ fn missing_finished_result_repairs_to_typed_uncertainty() {
 #[test]
 fn future_database_schema_is_rejected_without_downgrading() {
     let home = tempfile::tempdir().unwrap();
-    let conn = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
+    let conn = rusqlite::Connection::open(home.path().join("buildog.sqlite3")).unwrap();
     conn.execute_batch("PRAGMA user_version=999;").unwrap();
     assert!(Store::open(home.path()).is_err());
     let version: u32 = conn
@@ -143,7 +143,7 @@ fn database_is_private_without_changing_existing_directory_permissions() {
         0o700
     );
     assert_eq!(
-        std::fs::metadata(home.path().join("builder.sqlite3"))
+        std::fs::metadata(home.path().join("buildog.sqlite3"))
             .unwrap()
             .permissions()
             .mode()
@@ -199,7 +199,7 @@ fn bulk_index_writer_cannot_block_conversation_persistence() {
     let writer = store.try_code_index_lock("repo").unwrap().unwrap();
     store.code_index_replace(&writer, &snapshot).unwrap();
 
-    let main = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
+    let main = rusqlite::Connection::open(home.path().join("buildog.sqlite3")).unwrap();
     let legacy_tables: usize = main
         .query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE name='code_index_state'",
@@ -236,7 +236,7 @@ fn opening_a_current_journal_does_not_request_the_writer_lock() {
     let store = Store::open(home.path()).unwrap();
     drop(store);
 
-    let writer = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
+    let writer = rusqlite::Connection::open(home.path().join("buildog.sqlite3")).unwrap();
     writer.execute_batch("BEGIN IMMEDIATE;").unwrap();
 
     let started = std::time::Instant::now();
@@ -257,7 +257,7 @@ fn read_then_write_transaction_waits_before_taking_a_snapshot() {
         .unwrap();
     assert!(store.claim_tool(&session, "call").unwrap());
 
-    let path = home.path().join("builder.sqlite3");
+    let path = home.path().join("buildog.sqlite3");
     let (locked_tx, locked_rx) = std::sync::mpsc::channel();
     let writer = std::thread::spawn(move || {
         let connection = rusqlite::Connection::open(path).unwrap();
@@ -324,7 +324,7 @@ fn v11_upgrade_preserves_journal_and_archives_legacy_index_in_place() {
         .unwrap();
     drop(store);
 
-    let main = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
+    let main = rusqlite::Connection::open(home.path().join("buildog.sqlite3")).unwrap();
     main.execute_batch(
         "CREATE TABLE code_index_state (
          scope TEXT PRIMARY KEY, generation INTEGER NOT NULL, snapshot_hash TEXT NOT NULL,
@@ -339,7 +339,7 @@ fn v11_upgrade_preserves_journal_and_archives_legacy_index_in_place() {
     let store = Store::open(home.path()).unwrap();
     assert_eq!(store.session(&session).unwrap().title, "schema twelve");
     assert!(store.code_index_status("legacy").unwrap().is_none());
-    let main = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
+    let main = rusqlite::Connection::open(home.path().join("buildog.sqlite3")).unwrap();
     assert_eq!(
         main.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
             .unwrap(),
@@ -357,7 +357,7 @@ fn v11_upgrade_preserves_journal_and_archives_legacy_index_in_place() {
 #[test]
 fn v1_migration_preserves_messages_claims_and_session_identity() {
     let home = tempfile::tempdir().unwrap();
-    let conn = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
+    let conn = rusqlite::Connection::open(home.path().join("buildog.sqlite3")).unwrap();
     conn.execute_batch("CREATE TABLE sessions (
         id TEXT PRIMARY KEY,title TEXT NOT NULL,profile TEXT NOT NULL,
         workspace TEXT NOT NULL,updated_at TEXT NOT NULL);
@@ -396,7 +396,7 @@ fn redirect_is_atomic_if_saving_the_new_instruction_fails() {
     let call: Message = serde_json::from_value(serde_json::json!({"role":"assistant",
         "tool_calls":[{"id":"queued","type":"function","function":{"name":"shell","arguments":"{}"}}]})).unwrap();
     store.append(&id, &call).unwrap();
-    let conn = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
+    let conn = rusqlite::Connection::open(home.path().join("buildog.sqlite3")).unwrap();
     conn.execute_batch(
         "CREATE TRIGGER fail_redirect BEFORE INSERT ON messages
         WHEN json_extract(NEW.body, '$.content')='replacement'
@@ -497,7 +497,7 @@ fn v2_upgrade_preserves_rewind_draft_and_originals_and_checkpoints_reject_stale_
     rewind(&mut store, &id).unwrap();
     drop(store);
     // v2 had active message flags and drafts, but no context checkpoints.
-    let conn = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
+    let conn = rusqlite::Connection::open(home.path().join("buildog.sqlite3")).unwrap();
     conn.execute_batch("DROP TABLE context_checkpoints; ALTER TABLE tool_runs DROP COLUMN outcome; PRAGMA user_version=2;")
         .unwrap();
     drop(conn);
@@ -578,7 +578,7 @@ fn chat_metadata_migration_preserves_transcript_claims_and_archive_state() {
         .unwrap();
     assert!(store.claim_tool(&id, "uncertain").unwrap());
     drop(store);
-    let conn = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
+    let conn = rusqlite::Connection::open(home.path().join("buildog.sqlite3")).unwrap();
     conn.execute_batch("DROP TABLE chat_metadata; PRAGMA user_version=5;")
         .unwrap();
     drop(conn);
@@ -633,7 +633,7 @@ fn provider_conformance_is_bounded_and_replaced_by_fingerprint() {
             &serde_json::json!({"normal_generation":"failed"}),
         )
         .unwrap();
-    let connection = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
+    let connection = rusqlite::Connection::open(home.path().join("buildog.sqlite3")).unwrap();
     let (count, report): (usize, String) = connection
         .query_row(
             "SELECT COUNT(*),MAX(report) FROM provider_conformance WHERE fingerprint='fingerprint'",
@@ -658,7 +658,7 @@ fn v12_upgrade_adds_subagent_links_and_side_effect_free_claims() {
         .unwrap();
     assert!(store.claim_tool(&parent, "legacy").unwrap());
     drop(store);
-    let conn = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
+    let conn = rusqlite::Connection::open(home.path().join("buildog.sqlite3")).unwrap();
     conn.execute_batch(
         "DROP TABLE subagent_sessions; ALTER TABLE tool_runs DROP COLUMN side_effect_free; PRAGMA user_version=12;",
     )
@@ -814,7 +814,7 @@ fn v15_upgrade_and_session_overrides_roundtrip() {
         .unwrap();
     drop(store);
 
-    let conn = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
+    let conn = rusqlite::Connection::open(home.path().join("buildog.sqlite3")).unwrap();
     conn.execute_batch("DROP TABLE session_overrides; PRAGMA user_version=15;")
         .unwrap();
     drop(conn);
@@ -914,7 +914,7 @@ fn a_session_changes_profile_and_overrides_together_or_not_at_all() {
     );
 
     // If the overrides cannot be written, the profile does not move either.
-    let conn = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
+    let conn = rusqlite::Connection::open(home.path().join("buildog.sqlite3")).unwrap();
     conn.execute_batch("DROP TABLE session_overrides").unwrap();
     drop(conn);
     assert!(
@@ -949,7 +949,7 @@ fn v16_upgrade_adds_turn_file_checkpoints_and_keeps_earliest_pre_turn_state() {
         .unwrap();
     drop(store);
 
-    let conn = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
+    let conn = rusqlite::Connection::open(home.path().join("buildog.sqlite3")).unwrap();
     conn.execute_batch("DROP TABLE turn_file_checkpoints; PRAGMA user_version=16;")
         .unwrap();
     drop(conn);
@@ -962,7 +962,7 @@ fn v16_upgrade_adds_turn_file_checkpoints_and_keeps_earliest_pre_turn_state() {
                 turn_id: 2,
                 path: "src/lib.rs",
                 existed: true,
-                backup_path: Some(".builder/backups/first"),
+                backup_path: Some(".buildog/backups/first"),
                 before_sha256: Some("hash0"),
                 after_sha256: Some("hash1"),
             })
@@ -976,7 +976,7 @@ fn v16_upgrade_adds_turn_file_checkpoints_and_keeps_earliest_pre_turn_state() {
                 turn_id: 2,
                 path: "src/lib.rs",
                 existed: true,
-                backup_path: Some(".builder/backups/second"),
+                backup_path: Some(".buildog/backups/second"),
                 before_sha256: Some("hash1"),
                 after_sha256: Some("hash2"),
             })
@@ -988,13 +988,13 @@ fn v16_upgrade_adds_turn_file_checkpoints_and_keeps_earliest_pre_turn_state() {
     assert!(cps[0].existed);
     assert_eq!(
         cps[0].backup_path.as_deref(),
-        Some(".builder/backups/first")
+        Some(".buildog/backups/first")
     );
     assert_eq!(cps[0].before_sha256.as_deref(), Some("hash0"));
     assert_eq!(cps[0].after_sha256.as_deref(), Some("hash2"));
     let kept = migrated.backups_to_keep(&session).unwrap();
-    assert!(kept.contains(".builder/backups/first"));
-    assert!(!kept.contains(".builder/backups/second"));
+    assert!(kept.contains(".buildog/backups/first"));
+    assert!(!kept.contains(".buildog/backups/second"));
     // A later turn that changes files is the one whose backups are kept.
     migrated
         .record_turn_file_checkpoint(&TurnFileCheckpointInput {
@@ -1002,13 +1002,13 @@ fn v16_upgrade_adds_turn_file_checkpoints_and_keeps_earliest_pre_turn_state() {
             turn_id: 5,
             path: "src/main.rs",
             existed: true,
-            backup_path: Some(".builder/backups/third"),
+            backup_path: Some(".buildog/backups/third"),
             before_sha256: Some("hash3"),
             after_sha256: Some("hash4"),
         })
         .unwrap();
     let kept = migrated.backups_to_keep(&session).unwrap();
-    assert_eq!(kept, [".builder/backups/third".to_owned()].into());
+    assert_eq!(kept, [".buildog/backups/third".to_owned()].into());
 }
 
 fn sample(conversation: usize, overhead: usize, accepted: usize) -> UsageSample {
@@ -1134,7 +1134,7 @@ fn oversized_usage_sample_is_rejected_and_a_negative_row_reads_as_none() {
             .is_err()
     );
     store.save_usage_sample(&id, "a", sample(1, 2, 3)).unwrap();
-    let db = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
+    let db = rusqlite::Connection::open(home.path().join("buildog.sqlite3")).unwrap();
     db.execute("UPDATE usage_samples SET accepted=-1", [])
         .unwrap();
     assert_eq!(store.usage_sample(&id, "a").unwrap(), None);
@@ -1148,7 +1148,7 @@ fn an_unreadable_usage_sample_row_is_an_error_not_an_absent_sample() {
         .create("usage", "local", home.path(), "system")
         .unwrap();
     store.save_usage_sample(&id, "a", sample(1, 2, 3)).unwrap();
-    let db = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
+    let db = rusqlite::Connection::open(home.path().join("buildog.sqlite3")).unwrap();
     db.execute("UPDATE usage_samples SET accepted='unreadable'", [])
         .unwrap();
     assert!(store.usage_sample(&id, "a").is_err());
@@ -1162,7 +1162,7 @@ fn v17_upgrade_adds_usage_samples_and_keeps_conversations() {
         .create("keep me", "local", home.path(), "system")
         .unwrap();
     drop(store);
-    let db = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
+    let db = rusqlite::Connection::open(home.path().join("buildog.sqlite3")).unwrap();
     db.execute_batch("DROP TABLE model_costs; DROP TABLE usage_samples; PRAGMA user_version=17;")
         .unwrap();
     drop(db);
@@ -1171,7 +1171,7 @@ fn v17_upgrade_adds_usage_samples_and_keeps_conversations() {
     assert_eq!(store.usage_sample(&id, "a").unwrap(), None);
     store.save_usage_sample(&id, "a", sample(1, 2, 3)).unwrap();
     drop(store);
-    let db = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
+    let db = rusqlite::Connection::open(home.path().join("buildog.sqlite3")).unwrap();
     let version: u32 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
@@ -1206,7 +1206,7 @@ fn resuming_rewrites_saved_overrides_after_dropping_entries() {
         .unwrap();
     let base = Profile::default();
     let row = || -> Option<String> {
-        rusqlite::Connection::open(home.path().join("builder.sqlite3"))
+        rusqlite::Connection::open(home.path().join("buildog.sqlite3"))
             .unwrap()
             .query_row(
                 "SELECT overrides FROM session_overrides WHERE session_id=?1",
@@ -1216,7 +1216,7 @@ fn resuming_rewrites_saved_overrides_after_dropping_entries() {
             .ok()
     };
     let write_row = |json: &str| {
-        let conn = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
+        let conn = rusqlite::Connection::open(home.path().join("buildog.sqlite3")).unwrap();
         conn.execute(
             "INSERT OR REPLACE INTO session_overrides(session_id, overrides, updated_at) VALUES (?1, ?2, 'now')",
             rusqlite::params![&session, json],
@@ -1351,7 +1351,7 @@ fn a_journal_from_the_build_that_priced_calls_still_opens_and_resumes() {
     let mut store = Store::open(home.path()).unwrap();
     let id = store.create("keep me", "p", home.path(), "s").unwrap();
     drop(store);
-    let db = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
+    let db = rusqlite::Connection::open(home.path().join("buildog.sqlite3")).unwrap();
     db.execute_batch(
         "DROP TABLE model_costs;
          CREATE TABLE model_costs (
@@ -1486,7 +1486,7 @@ fn turn_context_follows_its_turn_and_never_becomes_the_prompt() {
 fn a_version_19_journal_upgrades_with_turn_context_and_schedule_requests() {
     let home = tempfile::tempdir().unwrap();
     drop(Store::open(home.path()).unwrap());
-    let db = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
+    let db = rusqlite::Connection::open(home.path().join("buildog.sqlite3")).unwrap();
     db.execute_batch(
         "DROP TABLE turn_context; DROP TABLE schedule_requests; PRAGMA user_version=19;",
     )
@@ -1500,7 +1500,7 @@ fn a_version_19_journal_upgrades_with_turn_context_and_schedule_requests() {
         .interrupt_turn_with_context(&id, Some("prompt"), Some("context"))
         .unwrap();
     assert_eq!(store.turn_context(&id).unwrap().as_deref(), Some("context"));
-    let db = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
+    let db = rusqlite::Connection::open(home.path().join("buildog.sqlite3")).unwrap();
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
             .unwrap(),
@@ -1562,7 +1562,7 @@ fn the_same_picture_under_two_names_keeps_a_marker_for_each() {
             &Message::text(Role::User, "two").with_images(vec![a, b]),
         )
         .unwrap();
-    rusqlite::Connection::open(home.path().join("builder.sqlite3"))
+    rusqlite::Connection::open(home.path().join("buildog.sqlite3"))
         .unwrap()
         .execute("UPDATE image_blobs SET last_used=1", [])
         .unwrap();
@@ -1600,7 +1600,7 @@ fn the_transcript_names_each_picture_whose_bytes_expired() {
             .all(|e| e.get("image_markers").is_none())
     );
     // `gone.png` was last used long ago; the other is used now.
-    rusqlite::Connection::open(home.path().join("builder.sqlite3"))
+    rusqlite::Connection::open(home.path().join("buildog.sqlite3"))
         .unwrap()
         .execute(
             "UPDATE image_blobs SET last_used=1 WHERE hash=?1",
@@ -1850,7 +1850,7 @@ fn resolve_handles_prefix_edge_cases_and_literal_like_metacharacters() {
     let home = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
     let store = Store::open(home.path()).unwrap();
-    let conn = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
+    let conn = rusqlite::Connection::open(home.path().join("buildog.sqlite3")).unwrap();
     let seed = |id: &str, title: &str| {
         conn.execute(
             "INSERT INTO sessions(id, title, profile, workspace, updated_at) VALUES (?1,?2,?3,?4,?5)",
@@ -2011,7 +2011,7 @@ fn clear_missing_session_and_rewind_overflow_and_checkpoint_active_seq_invariant
             &[Message::text(Role::System, "summary")],
         )
         .unwrap();
-    let db = rusqlite::Connection::open(dir.path().join("builder.sqlite3")).unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("buildog.sqlite3")).unwrap();
     let max_active: i64 = db
         .query_row(
             "SELECT MAX(seq) FROM messages WHERE session_id=?1 AND active=1",
@@ -2076,7 +2076,7 @@ fn research_records_limited_skips_null_and_non_research_rows_before_applying_lim
         if let Some(res) = result {
             store.complete_tool(&session, call_id, res).unwrap();
         } else {
-            let db = rusqlite::Connection::open(dir.path().join("builder.sqlite3")).unwrap();
+            let db = rusqlite::Connection::open(dir.path().join("buildog.sqlite3")).unwrap();
             db.execute(
                 "UPDATE tool_runs SET state='finished', result=NULL WHERE session_id=?1 AND call_id=?2",
                 rusqlite::params![&session, call_id],
@@ -2107,7 +2107,7 @@ fn research_records_limited_skips_null_and_non_research_rows_before_applying_lim
 fn schema_v25_upgrades_to_v26_with_missing_indexes() {
     let dir = tempfile::tempdir().unwrap();
     drop(Store::open(dir.path()).unwrap());
-    let db = rusqlite::Connection::open(dir.path().join("builder.sqlite3")).unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("buildog.sqlite3")).unwrap();
     db.execute_batch(
         "DROP INDEX IF EXISTS context_checkpoints_session_id;
          DROP INDEX IF EXISTS attempts_session_status;
@@ -2118,7 +2118,7 @@ fn schema_v25_upgrades_to_v26_with_missing_indexes() {
     drop(db);
 
     drop(Store::open(dir.path()).unwrap());
-    let db = rusqlite::Connection::open(dir.path().join("builder.sqlite3")).unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("buildog.sqlite3")).unwrap();
     let version: u32 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
@@ -2176,7 +2176,7 @@ fn history_page_batches_image_markers_across_messages_and_shared_hashes() {
         )
         .unwrap();
 
-    let conn = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
+    let conn = rusqlite::Connection::open(home.path().join("buildog.sqlite3")).unwrap();
     for hash in [&exp_a1.hash, &exp_b.hash] {
         conn.execute("UPDATE image_blobs SET last_used=1 WHERE hash=?1", [hash])
             .unwrap();

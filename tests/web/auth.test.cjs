@@ -11,7 +11,7 @@ test('local login is explicit, trims and clears the credential, and authenticate
   expect(app.get('workspace').textContent).toBe('/fixture');
   expect(localStorage.length).toBe(0);
   const status = app.calls.find(c => c.path === '/api/status');
-  expect(status.init.headers['X-Builder-Token']).toBe('fixture-token');
+  expect(status.init.headers['X-Buildog-Token']).toBe('fixture-token');
   expect(status.init.cache).toBe('no-store');
   expect(status.init.signal).toBeDefined();
 });
@@ -19,7 +19,7 @@ test('local login is explicit, trims and clears the credential, and authenticate
 test('remembering a token is opt-in and disconnect clears credentials, chats and drafts', async () => {
   app = await boot();
   await app.login(true);
-  expect(localStorage.getItem('builder-remote-token')).toBe('fixture-token');
+  expect(localStorage.getItem('buildog-remote-token')).toBe('fixture-token');
   await app.type('prompt', 'private draft');
   await app.click('disconnect');
   expect(localStorage.length).toBe(0);
@@ -34,17 +34,17 @@ test('remembering a token is opt-in and disconnect clears credentials, chats and
 test('a saved credential reconnects automatically', async () => {
   app = await boot({ remembered: 'saved-token' });
   expect(app.get('app').hidden).toBe(false);
-  expect(app.calls.find(c => c.path === '/api/status').init.headers['X-Builder-Token']).toBe('saved-token');
+  expect(app.calls.find(c => c.path === '/api/status').init.headers['X-Buildog-Token']).toBe('saved-token');
 });
 
 test.each([['invalid token', true], ['Host is busy', false]])('login error %s only discards an invalid remembered token', async (message, discarded) => {
   app = await boot();
-  localStorage.setItem('builder-remote-token', 'previous');
+  localStorage.setItem('buildog-remote-token', 'previous');
   app.override(c => c.path === '/api/status', () => response({ error: message }, 401));
   await app.login(true);
   expect(app.get('app').hidden).toBe(true);
   expect(app.get('error').textContent).toBe(message);
-  expect(localStorage.getItem('builder-remote-token')).toBe(discarded ? null : 'previous');
+  expect(localStorage.getItem('buildog-remote-token')).toBe(discarded ? null : 'previous');
   await app.click('error');
   expect(app.get('error').hidden).toBe(true);
 });

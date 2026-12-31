@@ -12,7 +12,7 @@ impl Workspace {
     /// auto-`mkdir`) while enforcing:
     /// - no symlink escape or dangling symlinks anywhere in the chain,
     /// - no escape outside `self.root`,
-    /// - no access to `.git` or `.builder` internals,
+    /// - no access to `.git` or `.buildog` internals,
     /// - no access to sensitive secret/credential files (`.env`, private keys, etc.).
     pub fn resolve(&self, relative: &str) -> Result<PathBuf> {
         let path = self.root.join(relative);
@@ -34,7 +34,7 @@ impl Workspace {
         ensure!(
             !rel.components().any(|c| {
                 c.as_os_str().to_str().is_some_and(|name| {
-                    name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case(".builder")
+                    name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case(".buildog")
                 })
             }) && !builder_config::trust::is_gated_path(rel)
                 && !builder_config::trust::is_protected_git_path(rel),
@@ -73,7 +73,7 @@ impl Workspace {
     }
 
     /// Like [`Self::resolve`], but additionally permits read-only access to
-    /// spilled tool output artifacts under `.builder/tool-outputs/<id>.log`.
+    /// spilled tool output artifacts under `.buildog/tool-outputs/<id>.log`.
     pub(super) fn resolve_for_read(&self, relative: &str) -> Result<PathBuf> {
         if let Some(spill_path) = spill::resolve_spill_read(&self.root, relative)? {
             return Ok(spill_path);

@@ -3,7 +3,7 @@
 //!
 //! One policy decides all three. A path is visible when none of its
 //! components inside the chat's folder is a dotfile or directory (which also
-//! hides `.git` and `.builder`), it is not a sensitive path, it is not ignored
+//! hides `.git` and `.buildog`), it is not a sensitive path, it is not ignored
 //! by the `.gitignore`, `.ignore` or `.git/info/exclude` of its repository or
 //! by the user's global excludes, and, once symlinks are followed, it still
 //! lies inside the chat's folder and passes the same tests. A file is opened

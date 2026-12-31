@@ -3,7 +3,11 @@
 
 /// Start of every runtime-authored message that is not something the user
 /// asked for: the per-round context packet, continuation nudges and notes.
-pub const RUNTIME_PREFIX: &str = "[Builder runtime";
+pub const RUNTIME_PREFIX: &str = "[Buildog runtime";
+
+/// Prefix used in sessions saved before the Builder → Buildog rename, kept so
+/// migrated session journals still recognise older runtime notes.
+const LEGACY_RUNTIME_PREFIX: &str = "[Builder runtime";
 
 /// Header of the user-role message that carries the source-backed memory
 /// snapshot, followed by its JSON.
@@ -20,9 +24,14 @@ pub const SCHEDULED_PROMPT_HEADER: &str = "Scheduled task instruction:\n";
 /// begin a new user task turn (unlike `SCHEDULED_PROMPT_HEADER`, which starts
 /// a real scheduled task turn).
 pub fn is_non_turn_user_marker(content: &str) -> bool {
-    [RUNTIME_PREFIX, MEMORY_SNAPSHOT_HEADER, ATTACHMENT_HEADER]
-        .iter()
-        .any(|marker| content.starts_with(marker))
+    [
+        RUNTIME_PREFIX,
+        LEGACY_RUNTIME_PREFIX,
+        MEMORY_SNAPSHOT_HEADER,
+        ATTACHMENT_HEADER,
+    ]
+    .iter()
+    .any(|marker| content.starts_with(marker))
 }
 
 /// Whether a user-role message is one the runtime stored on the user's behalf.

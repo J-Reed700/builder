@@ -2,7 +2,7 @@
 # Install a downloaded release or build this source checkout. Never requires sudo.
 set -eu
 buildog_source=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-buildog_destination=${BUILDOG_INSTALL_DIR:-${BUILDER_INSTALL_DIR:-"$HOME/.local/bin"}}
+buildog_destination=${BUILDOG_INSTALL_DIR:-"$HOME/.local/bin"}
 
 install_buildog() {
     mkdir -p "$buildog_destination"

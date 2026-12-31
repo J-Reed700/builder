@@ -58,11 +58,11 @@ fn the_fingerprint_algorithm_is_the_one_existing_pins_were_made_with() {
     // these only if every existing pin is meant to go stale.
     assert_eq!(
         fingerprint(workspace_with(&[]).path()),
-        "6ffce58e7a4dbe7d4b52cde164fe3734eaebcbb1413ee95b08c9faa279f4023d"
+        "97246f8e28656d74f29349ef017e9e5435446e087744c3a3f5bcf4e01430566d"
     );
     assert_eq!(
         fingerprint(workspace_with(&[(MCP_FILE, "{}")]).path()),
-        "9cde729d487d1cd6ef2dbb2c05d348100de0ccfc0681420501a84926f70fd5dc"
+        "5ef07d3abbc2d87984fcd01f5e4e7699f2b185f8ce01a67a06cf40ea55452451"
     );
 }
 
@@ -97,7 +97,7 @@ fn files_outside_the_gate_do_not_change_the_fingerprint() {
     let dir = workspace_with(&[(HOOKS_FILE, "a")]);
     let before = fingerprint(dir.path());
     std::fs::write(dir.path().join("README.md"), "hello").unwrap();
-    std::fs::write(dir.path().join(".builder/notes.txt"), "hello").unwrap();
+    std::fs::write(dir.path().join(".buildog/notes.txt"), "hello").unwrap();
     assert_eq!(before, fingerprint(dir.path()));
 }
 
@@ -123,7 +123,7 @@ fn an_untrusted_gate_honors_nothing_but_still_shows_what_it_found() {
     assert_eq!(read.file(HOOKS_FILE), &Gated::Bytes(b"a".to_vec()));
 }
 
-/// A thread swaps `.builder` between a real directory and a link to a
+/// A thread swaps `.buildog` between a real directory and a link to a
 /// directory outside the workspace while this one reads the gate. A read
 /// may find the file or not, but it must never return the outside bytes.
 /// Before the path was opened component by component this accepted them
@@ -140,10 +140,10 @@ fn a_directory_swapped_for_a_link_while_reading_is_never_followed() {
         let (root, outside, stop) = (root.clone(), outside.path().to_owned(), stop.clone());
         std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
-                let _ = std::fs::rename(root.join(".builder"), root.join(".real"));
-                let _ = std::os::unix::fs::symlink(&outside, root.join(".builder"));
-                let _ = std::fs::remove_file(root.join(".builder"));
-                let _ = std::fs::rename(root.join(".real"), root.join(".builder"));
+                let _ = std::fs::rename(root.join(".buildog"), root.join(".real"));
+                let _ = std::os::unix::fs::symlink(&outside, root.join(".buildog"));
+                let _ = std::fs::remove_file(root.join(".buildog"));
+                let _ = std::fs::rename(root.join(".real"), root.join(".buildog"));
             }
         })
     };
@@ -171,15 +171,15 @@ fn gated_paths_are_never_followed_through_links_nor_read_unbounded() {
     use std::os::unix::fs::symlink;
     let outside = workspace_with(&[("secret", "outside the workspace")]);
     let dir = workspace_with(&[]);
-    std::fs::create_dir(dir.path().join(".builder")).unwrap();
+    std::fs::create_dir(dir.path().join(".buildog")).unwrap();
     symlink(
         outside.path().join("secret"),
-        dir.path().join(".builder/hooks.toml"),
+        dir.path().join(".buildog/hooks.toml"),
     )
     .unwrap();
-    symlink("/dev/zero", dir.path().join(".builder.toml")).unwrap();
+    symlink("/dev/zero", dir.path().join(".buildog.toml")).unwrap();
     let read = gate(dir.path(), &[]);
-    for file in [HOOKS_FILE, ".builder.toml"] {
+    for file in [HOOKS_FILE, ".buildog.toml"] {
         let Gated::Refused(why) = read.file(file) else {
             panic!("{file} was read: {:?}", read.file(file));
         };
@@ -192,7 +192,7 @@ fn gated_paths_are_never_followed_through_links_nor_read_unbounded() {
 
     // A linked directory is not followed either.
     let linked = workspace_with(&[]);
-    symlink(outside.path(), linked.path().join(".builder")).unwrap();
+    symlink(outside.path(), linked.path().join(".buildog")).unwrap();
     std::fs::write(outside.path().join("hooks.toml"), "x").unwrap();
     assert!(matches!(
         gate(linked.path(), &[]).file(HOOKS_FILE),
@@ -201,15 +201,15 @@ fn gated_paths_are_never_followed_through_links_nor_read_unbounded() {
 
     // A directory where a file belongs and a file over the limit are refused.
     let heavy = workspace_with(&[]);
-    std::fs::create_dir(heavy.path().join(".builder.toml")).unwrap();
-    std::fs::create_dir(heavy.path().join(".builder")).unwrap();
+    std::fs::create_dir(heavy.path().join(".buildog.toml")).unwrap();
+    std::fs::create_dir(heavy.path().join(".buildog")).unwrap();
     std::fs::write(
         heavy.path().join(MCP_FILE),
         vec![b' '; MAX_GATED_BYTES as usize + 1],
     )
     .unwrap();
     let read = gate(heavy.path(), &[]);
-    assert!(matches!(read.file(".builder.toml"), Gated::Refused(_)));
+    assert!(matches!(read.file(".buildog.toml"), Gated::Refused(_)));
     assert_eq!(read.file(MCP_FILE), &Gated::Refused(Refusal::TooLarge));
     // A file at exactly the limit is read.
     std::fs::write(
@@ -227,12 +227,12 @@ fn gated_paths_are_never_followed_through_links_nor_read_unbounded() {
 fn a_refused_file_changes_the_fingerprint_and_is_never_text_for_a_loader() {
     let dir = workspace_with(&[]);
     let empty = fingerprint(dir.path());
-    std::fs::create_dir(dir.path().join(".builder.toml")).unwrap();
+    std::fs::create_dir(dir.path().join(".buildog.toml")).unwrap();
     let read = gate(dir.path(), &[]);
     assert_ne!(read.fingerprint(), empty);
     let error = read
-        .file(".builder.toml")
-        .text(".builder.toml")
+        .file(".buildog.toml")
+        .text(".buildog.toml")
         .unwrap_err();
     assert!(format!("{error}").contains("not a regular file"), "{error}");
     assert!(Gated::Bytes(vec![0xff]).text("x").is_err());
@@ -244,7 +244,7 @@ fn a_refusal_hashes_a_fixed_code_that_no_file_content_can_collide_with() {
     // A regular file whose bytes spell out the old prose hashed the same
     // as a refused one; now a refusal has its own tag.
     let linked = workspace_with(&[]);
-    std::fs::create_dir(linked.path().join(".builder")).unwrap();
+    std::fs::create_dir(linked.path().join(".buildog")).unwrap();
     #[cfg(unix)]
     std::os::unix::fs::symlink("/dev/null", linked.path().join(MCP_FILE)).unwrap();
     #[cfg(unix)]
@@ -294,7 +294,7 @@ fn a_pin_made_before_a_gated_file_became_a_link_goes_stale() {
 #[test]
 fn a_parent_that_is_not_a_directory_is_refused_not_absent() {
     let dir = workspace_with(&[]);
-    std::fs::write(dir.path().join(".builder"), "a file").unwrap();
+    std::fs::write(dir.path().join(".buildog"), "a file").unwrap();
     let read = gate(dir.path(), &[]);
     assert_eq!(
         read.file(HOOKS_FILE),
@@ -340,15 +340,15 @@ fn every_gated_file_is_a_protected_path_and_other_files_are_not() {
         assert!(is_gated_path(Path::new(file)), "{file}");
         assert!(is_gated_path(Path::new(&format!("./{file}"))), "./{file}");
     }
-    assert!(is_gated_path(Path::new(".builder/backups/x")));
-    assert!(!is_gated_path(Path::new("src/.builder.toml")));
-    assert!(!is_gated_path(Path::new(".builder.toml.bak")));
+    assert!(is_gated_path(Path::new(".buildog/backups/x")));
+    assert!(!is_gated_path(Path::new("src/.buildog.toml")));
+    assert!(!is_gated_path(Path::new(".buildog.toml.bak")));
     assert!(!is_gated_path(Path::new("README.md")));
     for file in [
-        ".BUILDER/hooks.toml",
-        ".Builder.toml",
-        ".builder.TOML",
-        ".Builder/x",
+        ".BUILDOG/hooks.toml",
+        ".Buildog.toml",
+        ".buildog.TOML",
+        ".Buildog/x",
     ] {
         assert!(is_gated_path(Path::new(file)), "{file}");
     }
@@ -368,9 +368,9 @@ fn every_gated_file_is_a_protected_path_and_other_files_are_not() {
     assert!(!is_gated_path(Path::new("")));
 
     // ParentDir segments must be normalized, and escaping traversals rejected.
-    assert!(is_gated_path(Path::new("foo/../.builder/hooks.toml")));
-    assert!(is_gated_path(Path::new("a/b/../../.builder.toml")));
-    assert!(is_gated_path(Path::new("../.builder/hooks.toml")));
+    assert!(is_gated_path(Path::new("foo/../.buildog/hooks.toml")));
+    assert!(is_gated_path(Path::new("a/b/../../.buildog.toml")));
+    assert!(is_gated_path(Path::new("../.buildog/hooks.toml")));
     assert!(!is_gated_path(Path::new("src/foo/../bar.rs")));
     assert!(is_protected_git_path(Path::new("foo/../.git/config")));
     assert!(is_protected_git_path(Path::new(
@@ -400,7 +400,7 @@ fn a_pinned_entry_is_untrusted_once_the_files_change_and_trusted_again_on_revert
     assert_eq!(state(&root, &entries), TrustState::Changed);
     std::fs::write(root.join(HOOKS_FILE), "a").unwrap();
     assert_eq!(state(&root, &entries), TrustState::Trusted);
-    std::fs::write(root.join(".builder.toml"), "").unwrap();
+    std::fs::write(root.join(".buildog.toml"), "").unwrap();
     assert_eq!(state(&root, &entries), TrustState::Changed);
 }
 
@@ -583,7 +583,7 @@ fn trust_for_a_deleted_workspace_can_be_removed() {
     let parent = tempfile::tempdir().unwrap();
     let workspace = parent.path().join("repo");
     std::fs::create_dir(&workspace).unwrap();
-    std::fs::write(workspace.join(".builder.toml"), "").unwrap();
+    std::fs::write(workspace.join(".buildog.toml"), "").unwrap();
     let root = dunce::canonicalize(&workspace).unwrap();
     let mut config = Config::default();
     config
@@ -656,14 +656,14 @@ fn the_notice_names_ignored_skills_even_without_a_gated_file() {
     std::fs::create_dir_all(root.join(".agents/skills/empty")).unwrap();
     assert_eq!(gate(&root, &[]).notice(), None);
 
-    let skill = root.join(".builder/skills/deploy");
+    let skill = root.join(".buildog/skills/deploy");
     std::fs::create_dir_all(&skill).unwrap();
     std::fs::write(skill.join("SKILL.md"), "---\nname: deploy\n---\n").unwrap();
     let untrusted = gate(&root, &[]);
-    assert_eq!(untrusted.skill_dirs(), [".builder/skills"]);
+    assert_eq!(untrusted.skill_dirs(), [".buildog/skills"]);
     let notice = untrusted.notice().unwrap();
     assert!(
-        notice.contains("Ignoring .builder/skills in this untrusted workspace")
+        notice.contains("Ignoring .buildog/skills in this untrusted workspace")
             && notice.contains("buildog trust")
             && !notice.contains(".agents"),
         "{notice}"
@@ -678,7 +678,7 @@ fn the_notices_command_quotes_the_path_so_a_copy_cannot_run_it() {
     for name in ["x$(touch pwned)", "it's `here` $HOME; rm -rf x", "a b"] {
         let dir = base.path().join(name);
         std::fs::create_dir(&dir).unwrap();
-        std::fs::write(dir.join(".builder.toml"), "").unwrap();
+        std::fs::write(dir.join(".buildog.toml"), "").unwrap();
         let root = dunce::canonicalize(&dir).unwrap();
         let notice = gate(&root, &[]).notice().unwrap();
         let quoted = format!("'{}'", root.display().to_string().replace('\'', "'\\''"));
@@ -695,7 +695,7 @@ fn a_path_with_a_line_break_is_not_offered_as_a_command() {
     let base = tempfile::tempdir().unwrap();
     let dir = base.path().join("a\nb");
     std::fs::create_dir(&dir).unwrap();
-    std::fs::write(dir.join(".builder.toml"), "").unwrap();
+    std::fs::write(dir.join(".buildog.toml"), "").unwrap();
     let notice = gate(&dir, &[]).notice().unwrap();
     assert!(
         !notice.contains('\n') && !notice.contains("a\nb"),
@@ -707,7 +707,7 @@ fn a_path_with_a_line_break_is_not_offered_as_a_command() {
 #[test]
 fn the_notice_covers_the_project_settings_files_too() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir(dir.path().join(".builder")).unwrap();
+    std::fs::create_dir(dir.path().join(".buildog")).unwrap();
     for file in PROJECT_FILES {
         std::fs::write(dir.path().join(file), "").unwrap();
     }
@@ -722,7 +722,7 @@ fn the_notice_covers_the_project_settings_files_too() {
 }
 #[test]
 fn a_pin_in_the_old_format_still_verifies_and_says_only_that_something_changed() {
-    let dir = workspace_with(&[(".builder.toml", "system_prompt = \"first\"\n")]);
+    let dir = workspace_with(&[(".buildog.toml", "system_prompt = \"first\"\n")]);
     let root = dunce::canonicalize(dir.path()).unwrap();
     // `{ path, fingerprint }` as written before per-file digests existed.
     let source = format!(
@@ -735,7 +735,7 @@ fn a_pin_in_the_old_format_still_verifies_and_says_only_that_something_changed()
         state(&root, &config.trusted_workspaces),
         TrustState::Trusted
     );
-    std::fs::write(root.join(".builder.toml"), "system_prompt = \"second\"\n").unwrap();
+    std::fs::write(root.join(".buildog.toml"), "system_prompt = \"second\"\n").unwrap();
     let changed = gate(&root, &config.trusted_workspaces);
     assert_eq!(changed.state(), TrustState::Changed);
     assert_eq!(changed.changes(), None);
@@ -744,7 +744,7 @@ fn a_pin_in_the_old_format_still_verifies_and_says_only_that_something_changed()
 #[test]
 fn a_pin_records_each_file_so_a_changed_workspace_says_which() {
     let dir = workspace_with(&[
-        (".builder.toml", "system_prompt = \"first\"\n"),
+        (".buildog.toml", "system_prompt = \"first\"\n"),
         (HOOKS_FILE, "x = 1\n"),
         (MCP_FILE, "{}"),
     ]);
@@ -759,17 +759,17 @@ fn a_pin_records_each_file_so_a_changed_workspace_says_which() {
     assert_eq!(reread.trusted_workspaces, std::slice::from_ref(&pin));
     let pins = [pin];
     assert_eq!(state(&root, &pins), TrustState::Trusted);
-    std::fs::write(root.join(".builder.toml"), "system_prompt = \"second\"\n").unwrap();
+    std::fs::write(root.join(".buildog.toml"), "system_prompt = \"second\"\n").unwrap();
     std::fs::remove_file(root.join(MCP_FILE)).unwrap();
-    std::fs::write(root.join(".builder/config.toml"), "").unwrap();
+    std::fs::write(root.join(".buildog/config.toml"), "").unwrap();
     let changed = gate(&root, &pins);
     assert_eq!(changed.state(), TrustState::Changed);
     assert_eq!(
         changed.changes().unwrap(),
         [
-            ".builder/mcp.json (removed)",
-            ".builder.toml (edited)",
-            ".builder/config.toml (added)",
+            ".buildog/mcp.json (removed)",
+            ".buildog.toml (edited)",
+            ".buildog/config.toml (added)",
         ]
     );
 }

@@ -383,7 +383,7 @@ pub(super) fn ensure_no_consecutive_assistants(messages: Vec<Message>) -> Vec<Me
                 }
                 continue;
             }
-            normalized.push(Message::text(Role::User, "[Builder runtime: continue]"));
+            normalized.push(Message::text(Role::User, "[Buildog runtime: continue]"));
         }
         normalized.push(msg);
     }

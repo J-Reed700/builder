@@ -24,10 +24,10 @@ use std::path::Path;
 
 /// Opens the request that starts a review, so the run can find where the
 /// review's own evidence begins.
-pub const HEADER: &str = "Builder code review:";
+pub const HEADER: &str = "Buildog code review:";
 
 /// Where an item came from: the built-in list, the project's
-/// `.builder/review.md`, or a new symbol in the diff.
+/// `.buildog/review.md`, or a new symbol in the diff.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
     Builtin,

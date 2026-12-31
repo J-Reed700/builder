@@ -250,7 +250,7 @@ fn analyze_round<P>(
     }
 
     let continuation = guidance.is_some().then(|| {
-        let mut text = "[Builder runtime continuation, not a new user request] Continue the unfinished task from the existing results. The original user instruction above is preserved verbatim; it is not a request to start the investigation again. Follow its actual constraints, not contradictory interpretations in a lossy summary. All configured tools remain available, including reads and verification. Never make placeholder or unrelated edits merely to demonstrate progress. Preserve the original user's requested final-answer format. If you cannot proceed, explain the specific blocker within that format.".to_owned();
+        let mut text = "[Buildog runtime continuation, not a new user request] Continue the unfinished task from the existing results. The original user instruction above is preserved verbatim; it is not a request to start the investigation again. Follow its actual constraints, not contradictory interpretations in a lossy summary. All configured tools remain available, including reads and verification. Never make placeholder or unrelated edits merely to demonstrate progress. Preserve the original user's requested final-answer format. If you cannot proceed, explain the specific blocker within that format.".to_owned();
         if let Some(list) = todos {
             text.push_str(&todo_continuation(list));
         }

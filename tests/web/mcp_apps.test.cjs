@@ -37,7 +37,7 @@ describe('sandboxed MCP App widgets', () => {
     });
     app.override(
       c => c.path === '/api/mcp/apps/resource' && c.query.get('server') === 'tests',
-      () => response({ contents: [{ uri: 'ui://tests/matrix', mime_type: 'application/vnd.builder.mcp-app+json', text: '{"title":"Matrix","items":[]}' }] }),
+      () => response({ contents: [{ uri: 'ui://tests/matrix', mime_type: 'application/vnd.buildog.mcp-app+json', text: '{"title":"Matrix","items":[]}' }] }),
     );
     app.override(
       c => c.path === '/api/mcp/apps/resource' && c.query.get('server') === 'docs',
@@ -45,7 +45,7 @@ describe('sandboxed MCP App widgets', () => {
     );
     app.override(
       c => c.path === '/api/mcp/apps/resource' && c.query.get('server') === 'badjson',
-      () => response({ contents: [{ uri: 'ui://badjson/card', mime_type: 'application/vnd.builder.mcp-app+json', text: '{not-json' }] }),
+      () => response({ contents: [{ uri: 'ui://badjson/card', mime_type: 'application/vnd.buildog.mcp-app+json', text: '{not-json' }] }),
     );
 
     await app.login();

@@ -106,7 +106,7 @@ function entrySignature(entry, pairedResults, rewindTurns) {
 
 // A note the runtime wrote in the user's role, such as a subagent's report. It belongs
 // to the turn it arrives in: `Message::is_from_user` is the host's side of this rule.
-const isNote = m => m.role === 'user' && !!m.content?.startsWith('[Builder runtime');
+const isNote = m => m.role === 'user' && (!!m.content?.startsWith('[Buildog runtime') || !!m.content?.startsWith('[Builder runtime'));
 /** Whether `entry` starts a turn that has not been taken back. */
 export const isActiveTurn = entry => entry.active && entry.message.role === 'user' && !isNote(entry.message);
 

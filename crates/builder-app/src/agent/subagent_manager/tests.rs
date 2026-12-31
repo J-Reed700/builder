@@ -463,7 +463,7 @@ fn waiting_after_stop_all_leaves_no_worktree_behind() {
         )
         .unwrap();
     entered.wait();
-    let worktrees = dir.path().join(".builder/worktrees");
+    let worktrees = dir.path().join(".buildog/worktrees");
     // Worktree directories, and the owner locks beside them.
     let count = || std::fs::read_dir(&worktrees).map_or(0, |entries| entries.count());
     assert_eq!(count(), 2);
@@ -557,7 +557,7 @@ fn a_background_worktree_report_survives_a_diff_that_cannot_be_read() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let (dir, store, parent, ws) = test_env();
     init_git_repo(dir.path());
-    let worktrees = dir.path().join(".builder/worktrees");
+    let worktrees = dir.path().join(".buildog/worktrees");
     let unreadable = Arc::new(AtomicBool::new(false));
     let seen = Arc::clone(&unreadable);
     // The child leaves a file in its worktree that the diff cannot read.

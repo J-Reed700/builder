@@ -46,7 +46,7 @@ class Endpoint(http.server.BaseHTTPRequestHandler):
         called = [c["function"]["name"] for m in messages for c in m.get("tool_calls") or []]
         conversation = [
             m for m in messages
-            if m["role"] != "system" and not (m.get("content") or "").startswith("[Builder runtime")
+            if m["role"] != "system" and not (m.get("content") or "").startswith("[Buildog runtime")
         ]
         newest = conversation[-1].get("content") or ""
 
@@ -320,11 +320,11 @@ subagent_parallel = 1
             assert len(Endpoint.requests) == 3, f"expected 3 model calls, got {len(Endpoint.requests)}"
             conv0 = [
                 m for m in Endpoint.requests[0]["messages"]
-                if m["role"] != "system" and not (m.get("content") or "").startswith("[Builder runtime")
+                if m["role"] != "system" and not (m.get("content") or "").startswith("[Buildog runtime")
             ]
             conv2 = [
                 m for m in Endpoint.requests[2]["messages"]
-                if m["role"] != "system" and not (m.get("content") or "").startswith("[Builder runtime")
+                if m["role"] != "system" and not (m.get("content") or "").startswith("[Buildog runtime")
             ]
             assert "fn token_one()" in conv0[-1]["content"] and "fn token_three()" not in conv0[-1]["content"]
             assert conv2[-1]["content"] == "follow up queued"

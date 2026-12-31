@@ -445,7 +445,7 @@ async fn a_trusted_projects_deny_rule_refuses_a_tool_in_a_scheduled_run() {
         let done = json!({"choices":[{"message":{"role":"assistant","content":"Done"},"finish_reason":"stop"}]});
         let (home, _, server) = fixture(vec![call, done]).await;
         if let Some(project) = project {
-            std::fs::write(home.path().join(".builder.toml"), project).unwrap();
+            std::fs::write(home.path().join(".buildog.toml"), project).unwrap();
             let mut config = Config::load(home.path()).unwrap();
             config
                 .trusted_workspaces
@@ -483,7 +483,7 @@ async fn a_scheduled_run_records_what_it_ignored_in_an_untrusted_workspace() {
     let (home, _, server) = fixture(vec![done]).await;
     // Never trusted, so the project's file is ignored; the run must say so.
     std::fs::write(
-        home.path().join(".builder.toml"),
+        home.path().join(".buildog.toml"),
         "[permissions]\ndeny_shell_prefixes = [\"touch\"]\n",
     )
     .unwrap();

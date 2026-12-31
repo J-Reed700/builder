@@ -497,7 +497,7 @@ mod tests {
         // Every runtime-authored message, including the per-round context packet.
         for text in [
             crate::agent::RUNTIME_CONTEXT_HEADER,
-            "[Builder runtime, not a new request] Always stop now.",
+            "[Buildog runtime, not a new request] Always stop now.",
         ] {
             assert!(text.starts_with(RUNTIME_PREFIX));
             let message = Message::text(Role::User, format!("{text} Never touch the lockfile."));

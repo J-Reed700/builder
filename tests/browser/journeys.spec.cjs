@@ -243,7 +243,7 @@ test('long unbroken output fits the viewport and drawer keyboard focus stays con
 // that lacks a route skips its journey, so each one starts running as soon as
 // the route exists (see docs/TESTING.md).
 async function needsRoute(test, host, path) {
-  const res = await fetch(`${host.url}/api/${path}`, { headers: { 'X-Builder-Token': host.token } });
+  const res = await fetch(`${host.url}/api/${path}`, { headers: { 'X-Buildog-Token': host.token } });
   test.skip(res.status === 404, `this host has no /api/${path}`);
 }
 async function tool(page, name) {

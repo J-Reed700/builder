@@ -544,7 +544,7 @@ pub(super) fn trim_messages_for_report(
         candidate.push(Message::text(
             Role::System,
             format!(
-                "[Builder runtime: omitted {keep_from} earlier tool/assistant message(s) so this final report fits the context window.]"
+                "[Buildog runtime: omitted {keep_from} earlier tool/assistant message(s) so this final report fits the context window.]"
             ),
         ));
         candidate.extend_from_slice(&messages[system_end..head_end]);
@@ -559,7 +559,7 @@ pub(super) fn trim_messages_for_report(
     minimal.push(Message::text(
         Role::System,
         format!(
-            "[Builder runtime: omitted {} earlier tool/assistant message(s) so this final report fits the context window.]",
+            "[Buildog runtime: omitted {} earlier tool/assistant message(s) so this final report fits the context window.]",
             middle.len()
         ),
     ));

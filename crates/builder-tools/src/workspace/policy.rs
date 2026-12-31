@@ -62,7 +62,7 @@ const BACKUP_EXTENSIONS: &[&str] = &["bak", "old", "orig", "backup"];
 
 /// Whether `path` (absolute and canonical) is Builder's user configuration
 /// directory `config_dir` or inside it. Wherever that directory lives
-/// (`--home`, `BUILDER_HOME`, `XDG_CONFIG_HOME`, the default), a workspace that
+/// (`--home`, `BUILDOG_HOME`, `XDG_CONFIG_HOME`, the default), a workspace that
 /// contains it must not let file tools read the provider keys or rewrite the
 /// trusted-workspace list, hooks and MCP servers there.
 pub(super) fn is_user_config_path(path: &Path, config_dir: &Path) -> bool {
@@ -92,7 +92,7 @@ pub fn is_sensitive_path(relative: &Path) -> bool {
     // (registry auth), `.kube/config` (cluster tokens), `.config/gh/hosts.yml`
     // (GitHub tokens), `.config/gcloud` and `.config/hub` (matching sandbox.rs),
     // `.cargo/credentials*` (registry tokens), Builder's
-    // `.builder/{config.local.toml,hooks.toml,mcp.json}` and `.ssh/*`
+    // `.buildog/{config.local.toml,hooks.toml,mcp.json}` and `.ssh/*`
     // except public keys, `known_hosts`, and `config`.
     for pair in components.windows(2) {
         if matches!(
@@ -105,7 +105,7 @@ pub fn is_sensitive_path(relative: &Path) -> bool {
                 | (".cargo", "credentials" | "credentials.toml")
                 // Builder's own project files: a local profile may hold an
                 // `api_key`, and hooks and MCP servers carry commands and tokens.
-                | (".builder", "config.local.toml" | "hooks.toml" | "mcp.json")
+                | (".buildog", "config.local.toml" | "hooks.toml" | "mcp.json")
         ) {
             return true;
         }
@@ -236,9 +236,9 @@ mod tests {
             ".aws/config",
             ".aws/sso/cache/token.json",
             "secret.gpg",
-            ".builder/config.local.toml",
-            "app/.builder/hooks.toml",
-            ".builder/mcp.json",
+            ".buildog/config.local.toml",
+            "app/.buildog/hooks.toml",
+            ".buildog/mcp.json",
             ".gnupg/secring.gpg",
             ".gnupg/private-keys-v1.d/key.key",
             "home/.gnupg/trustdb.gpg",

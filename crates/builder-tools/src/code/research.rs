@@ -292,7 +292,7 @@ impl Snapshot {
             .filter_entry(|entry| {
                 !matches!(
                     entry.file_name().to_str(),
-                    Some(".git" | ".builder" | "target" | "node_modules" | "__pycache__")
+                    Some(".git" | ".buildog" | "target" | "node_modules" | "__pycache__")
                 )
             })
             .build();
@@ -373,7 +373,7 @@ impl Snapshot {
         })
     }
     pub fn summary(&self) -> Value {
-        json!({"hash":self.hash,"files":self.entries.len(),"scope":"all nonignored files including hidden files; excludes .git, .builder, target, node_modules, __pycache__; symlinks count by their target; external services, environment and ignored dependencies require explicit checks"})
+        json!({"hash":self.hash,"files":self.entries.len(),"scope":"all nonignored files including hidden files; excludes .git, .buildog, target, node_modules, __pycache__; symlinks count by their target; external services, environment and ignored dependencies require explicit checks"})
     }
     /// Copy the source into `root`, hashing the copied bytes in the same
     /// streaming pass so the copy is verified against its recorded digest
@@ -934,12 +934,12 @@ mod tests {
     #[test]
     fn snapshot_capture_succeeds_in_workspace_containing_builder_toml() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(".builder.toml"), "model = \"test\"\n").unwrap();
+        std::fs::write(dir.path().join(".buildog.toml"), "model = \"test\"\n").unwrap();
         std::fs::write(dir.path().join("lib.rs"), "pub fn ok() {}\n").unwrap();
         let workspace = Workspace::unenforced(dir.path()).unwrap();
-        assert!(workspace.is_protected(std::path::Path::new(".builder.toml")));
+        assert!(workspace.is_protected(std::path::Path::new(".buildog.toml")));
         let snapshot = Snapshot::capture(&workspace).unwrap();
         assert!(snapshot.entries.contains_key("lib.rs"));
-        assert!(!snapshot.entries.contains_key(".builder.toml"));
+        assert!(!snapshot.entries.contains_key(".buildog.toml"));
     }
 }

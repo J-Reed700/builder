@@ -174,7 +174,7 @@ fn place(view: &Webview, x: i32, width: u32, height: u32) -> Result<()> {
 /// Start or stop choosing an element.
 pub fn pick(app: &AppHandle, id: u32, on: bool) -> Result<()> {
     let view = view(app, id).context("The preview is closed")?;
-    view.eval(format!("window.__builderPick?.({on})"))?;
+    view.eval(format!("window.__buildogPick?.({on})"))?;
     if on {
         // So that Esc reaches it.
         view.set_focus()?;
