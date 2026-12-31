@@ -857,7 +857,7 @@ mod foreground_strictness_tests {
                 .unwrap();
             assert!(status.success());
         }
-        let worktrees = dir.path().join(".builder/worktrees");
+        let worktrees = dir.path().join(".buildog/worktrees");
         let unreadable = AtomicBool::new(false);
         // The child leaves a file in its worktree that the diff cannot read,
         // then reports.

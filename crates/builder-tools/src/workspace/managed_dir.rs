@@ -1,4 +1,4 @@
-//! Shared `.builder/<subdir>` symlink verification, path validation, and
+//! Shared `.buildog/<subdir>` symlink verification, path validation, and
 //! mtime/size-bounded pruning for workspace-managed directories (`backups`,
 //! `tool-outputs`).
 
@@ -8,10 +8,10 @@ use std::{
     time::SystemTime,
 };
 
-/// Descriptor for a `.builder/<subdir>` directory managed by [`super::Workspace`].
+/// Descriptor for a `.buildog/<subdir>` directory managed by [`super::Workspace`].
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ManagedDir {
-    /// Subdirectory name under `.builder/` (e.g. `"backups"` or `"tool-outputs"`).
+    /// Subdirectory name under `.buildog/` (e.g. `"backups"` or `"tool-outputs"`).
     pub(super) subdir: &'static str,
     /// Human-readable label used in error messages (e.g. `"Backup"` or `"Tool output"`).
     pub(super) label: &'static str,
@@ -44,10 +44,10 @@ pub(super) fn ensure_not_symlink(path: &Path, message: &str) -> Result<()> {
 }
 
 impl ManagedDir {
-    /// Return `<workspace_root>/.builder/<subdir>` after verifying that neither
-    /// `.builder` nor `.builder/<subdir>` is a symlink.
+    /// Return `<workspace_root>/.buildog/<subdir>` after verifying that neither
+    /// `.buildog` nor `.buildog/<subdir>` is a symlink.
     pub(super) fn verified_dir(&self, workspace_root: &Path) -> Result<PathBuf> {
-        let builder_dir = workspace_root.join(".builder");
+        let builder_dir = workspace_root.join(".buildog");
         let sub_dir = builder_dir.join(self.subdir);
         let msg = format!("{} directory cannot be a symlink", self.label);
         ensure_not_symlink(&builder_dir, &msg)?;
@@ -55,7 +55,7 @@ impl ManagedDir {
         Ok(sub_dir)
     }
 
-    /// Ensure `<workspace_root>/.builder/<subdir>` exists without following
+    /// Ensure `<workspace_root>/.buildog/<subdir>` exists without following
     /// symlinks.
     pub(super) fn ensure_dir(&self, workspace_root: &Path) -> Result<PathBuf> {
         let dir = self.verified_dir(workspace_root)?;
@@ -63,11 +63,14 @@ impl ManagedDir {
         Ok(dir)
     }
 
-    /// Strip `.builder/<subdir>/` (or `./.builder/<subdir>/`) from a
+    /// Strip `.buildog/<subdir>/` (or `./.buildog/<subdir>/`) from a
     /// slash-normalized relative path, returning the bare filename segment.
+    /// A chat saved before the rename names `.builder/`, whose files
+    /// `buildog migrate --project` puts in the same place here.
     pub(super) fn strip_relative_prefix<'a>(&self, normalized: &'a str) -> Option<&'a str> {
+        let normalized = normalized.strip_prefix("./").unwrap_or(normalized);
         let rest = normalized
-            .strip_prefix("./.builder/")
+            .strip_prefix(".buildog/")
             .or_else(|| normalized.strip_prefix(".builder/"))?;
         rest.strip_prefix(self.subdir)?.strip_prefix('/')
     }

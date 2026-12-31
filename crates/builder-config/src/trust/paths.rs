@@ -6,15 +6,15 @@ use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
 /// The workspace's own hooks file.
-pub const HOOKS_FILE: &str = ".builder/hooks.toml";
+pub const HOOKS_FILE: &str = ".buildog/hooks.toml";
 
 /// The workspace's own MCP server list.
-pub const MCP_FILE: &str = ".builder/mcp.json";
+pub const MCP_FILE: &str = ".buildog/mcp.json";
 
 /// Where a workspace keeps skills. A skill is instructions for the model, not
 /// something Builder runs, so it is no gated file and a pin does not cover its
 /// text; but the model follows it, so only a trusted workspace's skills load.
-pub const SKILL_DIRS: [&str; 2] = [".agents/skills", ".builder/skills"];
+pub const SKILL_DIRS: [&str; 2] = [".agents/skills", ".buildog/skills"];
 
 /// Git paths whose contents git later runs or acts on outside Builder (a hook,
 /// `core.fsmonitor` in the config, a filter named by `attributes`). The file
@@ -30,7 +30,7 @@ pub fn gated_files() -> impl Iterator<Item = &'static str> {
 }
 
 /// The top-level workspace entries that hold gated files, as
-/// `(name, is_directory)`: `.builder` (a directory) and `.builder.toml`. The
+/// `(name, is_directory)`: `.buildog` (a directory) and `.buildog.toml`. The
 /// one derivation the sandbox, the file tools and worktree apply protect.
 pub fn gated_top_level() -> BTreeSet<(&'static str, bool)> {
     gated_files()
@@ -42,7 +42,7 @@ pub fn gated_top_level() -> BTreeSet<(&'static str, bool)> {
 }
 
 /// Lexical normalization of a workspace-relative path so `..` segments cannot
-/// mask a gated or protected prefix (`foo/../.builder/hooks.toml`).
+/// mask a gated or protected prefix (`foo/../.buildog/hooks.toml`).
 enum Normalized<'a> {
     Relative(Vec<&'a std::ffi::OsStr>),
     Escapes,
@@ -80,7 +80,7 @@ pub fn is_gated_path(relative: &Path) -> bool {
     };
     let has_rest = parts.len() > 1;
     // Case is folded on every platform: a volume that ignores case opens
-    // `.BUILDER/hooks.toml` as `.builder/hooks.toml`, including a file that
+    // `.BUILDOG/hooks.toml` as `.buildog/hooks.toml`, including a file that
     // does not exist yet, so an exact comparison would let a tool create it.
     gated_top_level()
         .iter()

@@ -2,7 +2,7 @@
 //! concurrent per-session workspace isolation.
 //!
 //! Each [`IsolatedWorktree`] checks out a detached worktree under
-//! `<repo_root>/.builder/worktrees/<uuid>` at the repository's current `HEAD`,
+//! `<repo_root>/.buildog/worktrees/<uuid>` at the repository's current `HEAD`,
 //! never creating branches or touching the parent working tree. All child `git`
 //! processes run with a scrubbed environment (`builder_tools::security::env::scrubbed_env`)
 //! and `GIT_TERMINAL_PROMPT=0`. Dropping an [`IsolatedWorktree`] guarantees
@@ -28,7 +28,7 @@ use std::{
 use uuid::Uuid;
 
 /// Relative directory under the repository root where isolated worktrees live.
-pub const WORKTREES_REL_DIR: &str = ".builder/worktrees";
+pub const WORKTREES_REL_DIR: &str = ".buildog/worktrees";
 
 /// Structured error returned by git worktree isolation operations.
 #[derive(Debug)]
@@ -206,7 +206,7 @@ impl WorktreeManager {
         &self.repo_root
     }
 
-    /// Create a fresh detached [`IsolatedWorktree`] under `.builder/worktrees/<uuid>`.
+    /// Create a fresh detached [`IsolatedWorktree`] under `.buildog/worktrees/<uuid>`.
     pub fn create(&self) -> Result<IsolatedWorktree> {
         IsolatedWorktree::create_with_rel(&self.repo_root, &self.workspace_rel, None)
     }
@@ -231,7 +231,7 @@ impl WorktreeManager {
 
 /// An isolated detached git worktree owned with RAII cleanup semantics.
 ///
-/// Created at `<repo_root>/.builder/worktrees/<uuid>` via `git worktree add --detach`.
+/// Created at `<repo_root>/.buildog/worktrees/<uuid>` via `git worktree add --detach`.
 /// Dropping the guard removes the worktree directory and prunes git's worktree
 /// metadata so no orphan worktrees leak on errors, panics, or cancellation.
 #[derive(Debug)]
@@ -247,7 +247,7 @@ pub struct IsolatedWorktree {
 
 impl IsolatedWorktree {
     /// Validate `workspace_root` is inside a git repository and create a new
-    /// detached isolated worktree under `<repo_root>/.builder/worktrees/<uuid>`.
+    /// detached isolated worktree under `<repo_root>/.buildog/worktrees/<uuid>`.
     pub fn create(workspace_root: &Path) -> Result<Self> {
         let manager = WorktreeManager::new(workspace_root)?;
         manager.create()
@@ -384,7 +384,7 @@ impl IsolatedWorktree {
             owner.release();
         }
 
-        // Remove `.builder/worktrees` only when empty so sibling concurrent
+        // Remove `.buildog/worktrees` only when empty so sibling concurrent
         // worktrees are never disturbed.
         let _ = fs::remove_dir(self.repo_root.join(WORKTREES_REL_DIR));
 

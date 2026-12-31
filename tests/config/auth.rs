@@ -34,7 +34,7 @@ async fn custom_auth_survives_discovery_generation_and_retry_without_duplicate_b
         base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
         model: "Qwen3.8.gguf".into(),
         // Must not even resolve the shadowed bearer key.
-        api_key_env: Some("BUILDER_TEST_INTENTIONALLY_UNSET_SHADOWED_KEY_238199".into()),
+        api_key_env: Some("BUILDOG_TEST_INTENTIONALLY_UNSET_SHADOWED_KEY_238199".into()),
         headers: BTreeMap::from([
             (
                 "authorization".into(),
@@ -106,7 +106,7 @@ fn invalid_headers_and_missing_credentials_fail_without_echoing_values() {
     let error = Endpoint::new(p).err().unwrap();
     assert!(!format!("{error:#}").contains("private-secret"));
     let p = Profile {
-        api_key_env: Some("BUILDER_TEST_INTENTIONALLY_UNSET_KEY_238199".into()),
+        api_key_env: Some("BUILDOG_TEST_INTENTIONALLY_UNSET_KEY_238199".into()),
         ..Default::default()
     };
     assert!(Endpoint::new(p).is_err());

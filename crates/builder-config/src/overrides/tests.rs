@@ -700,14 +700,14 @@ fn restore_drops_only_the_entry_that_cannot_be_valid() {
 /// Everything the stack and `config set` can say about the settings added
 /// with it, in one list of `key=value` assignments.
 const STACK_KEYS: &[&str] = &[
-    "api_key_env=BUILDER_TEST_KEY",
+    "api_key_env=BUILDOG_TEST_KEY",
     "routing.planner=cloud/big",
     "routing.implementer=small-model",
     "routing.reviewer=cloud/",
     "routing.small=tiny",
     "routing.escalate_on_stall=true",
-    "headers.X-Org=env:BUILDER_TEST_ORG",
-    "headers.X-Plain=Bearer ${BUILDER_TEST_PLAIN}",
+    "headers.X-Org=env:BUILDOG_TEST_ORG",
+    "headers.X-Plain=Bearer ${BUILDOG_TEST_PLAIN}",
 ];
 
 #[test]
@@ -726,7 +726,7 @@ fn key_variable_routing_and_headers_apply_validate_and_clear() {
         )
         .unwrap();
     let profile = overrides.apply_to(&base).unwrap();
-    assert_eq!(profile.api_key_env.as_deref(), Some("BUILDER_TEST_KEY"));
+    assert_eq!(profile.api_key_env.as_deref(), Some("BUILDOG_TEST_KEY"));
     assert!(
         profile.api_key.is_none(),
         "a key variable replaces a stored key"
@@ -749,10 +749,10 @@ fn key_variable_routing_and_headers_apply_validate_and_clear() {
     assert_eq!(profile.headers.len(), 2);
     assert!(matches!(
         profile.headers.get("x-org"),
-        Some(Secret::Literal(v)) if v == "env:BUILDER_TEST_ORG"
+        Some(Secret::Literal(v)) if v == "env:BUILDOG_TEST_ORG"
     ));
     assert!(
-        matches!(profile.headers.get("x-plain"), Some(Secret::Literal(v)) if v == "Bearer ${BUILDER_TEST_PLAIN}")
+        matches!(profile.headers.get("x-plain"), Some(Secret::Literal(v)) if v == "Bearer ${BUILDOG_TEST_PLAIN}")
     );
 
     // Each clears again, and clearing a header removes the stored one.
@@ -815,19 +815,19 @@ fn the_new_keys_reject_bad_values_and_leave_the_overrides_unchanged() {
 fn a_header_value_is_never_shown_as_typed() {
     let mut overrides = ProfileOverrides::default();
     let (key, action) = overrides
-        .parse_and_apply("headers.Authorization=Bearer ${BUILDER_TEST_TOKEN}")
+        .parse_and_apply("headers.Authorization=Bearer ${BUILDOG_TEST_TOKEN}")
         .unwrap();
     assert_eq!(key, "headers.authorization");
     assert_eq!(
         describe_override(&key, &action),
-        "headers.authorization=<env:BUILDER_TEST_TOKEN>"
+        "headers.authorization=<env:BUILDOG_TEST_TOKEN>"
     );
     let (key, action) = overrides
-        .parse_and_apply("headers.X-Org=env:BUILDER_TEST_ORG")
+        .parse_and_apply("headers.X-Org=env:BUILDOG_TEST_ORG")
         .unwrap();
     assert_eq!(
         describe_override(&key, &action),
-        "headers.x-org=<env:BUILDER_TEST_ORG>"
+        "headers.x-org=<env:BUILDOG_TEST_ORG>"
     );
     assert_eq!(
         describe_override("headers.x-org", &OverrideAction::Unset),
@@ -849,7 +849,7 @@ fn a_header_value_is_never_shown_as_typed() {
     }
     assert_eq!(
         describe_profile_setting(&profile, "headers.AUTHORIZATION").as_deref(),
-        Some("<env:BUILDER_TEST_TOKEN>")
+        Some("<env:BUILDOG_TEST_TOKEN>")
     );
     assert_eq!(
         describe_profile_setting(&profile, "headers.x-missing").as_deref(),
@@ -1100,21 +1100,21 @@ fn a_session_effort_wins_over_the_models_entry_which_wins_over_the_profile() {
 fn env_headers_name_a_variable_and_are_shown_as_one() {
     let mut overrides = ProfileOverrides::default();
     let (key, action) = overrides
-        .parse_and_apply("env_headers.X-Org=BUILDER_TEST_ORG")
+        .parse_and_apply("env_headers.X-Org=BUILDOG_TEST_ORG")
         .unwrap();
     assert_eq!(key, "env_headers.x-org");
     assert_eq!(
         describe_override(&key, &action),
-        "env_headers.x-org=<env:BUILDER_TEST_ORG>"
+        "env_headers.x-org=<env:BUILDOG_TEST_ORG>"
     );
     let profile = overrides.apply_to(&sample_profile()).unwrap();
     assert_eq!(
         profile.env_headers.get("x-org").map(String::as_str),
-        Some("BUILDER_TEST_ORG")
+        Some("BUILDOG_TEST_ORG")
     );
     assert_eq!(
         describe_profile_setting(&profile, "env_headers.X-ORG").as_deref(),
-        Some("<env:BUILDER_TEST_ORG>")
+        Some("<env:BUILDOG_TEST_ORG>")
     );
     assert_eq!(
         describe_profile_setting(&profile, "env_headers.x-none").as_deref(),
@@ -1149,7 +1149,7 @@ fn env_headers_name_a_variable_and_are_shown_as_one() {
 
     // Unset removes its own kind only; reset and the wire form cover it too.
     overrides
-        .parse_and_apply("env_headers.X-Org=BUILDER_TEST_ORG")
+        .parse_and_apply("env_headers.X-Org=BUILDOG_TEST_ORG")
         .unwrap();
     overrides.unset_field("env_headers.x-org").unwrap();
     assert_eq!(
@@ -1250,13 +1250,13 @@ fn a_literal_header_value_is_stored_applied_resumed_and_never_shown() {
 fn a_header_reference_is_listed_as_the_variable_it_reads() {
     let mut overrides = ProfileOverrides::default();
     overrides
-        .parse_and_apply("headers.Authorization=Bearer ${BUILDER_TEST_TOKEN}")
+        .parse_and_apply("headers.Authorization=Bearer ${BUILDOG_TEST_TOKEN}")
         .unwrap();
     let listed: Vec<String> = overrides
         .iter()
         .map(|(key, action)| describe_override(&key, &action))
         .collect();
-    assert_eq!(listed, ["headers.authorization=<env:BUILDER_TEST_TOKEN>"]);
+    assert_eq!(listed, ["headers.authorization=<env:BUILDOG_TEST_TOKEN>"]);
 }
 
 #[test]

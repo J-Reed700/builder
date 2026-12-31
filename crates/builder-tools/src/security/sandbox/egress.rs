@@ -37,7 +37,7 @@ const NOT_FORWARDED: &[&str] = &[
     "upgrade",
 ];
 /// Proxy username paired with the per-run random auth token.
-const PROXY_USERNAME: &str = "builder";
+const PROXY_USERNAME: &str = "buildog";
 
 /// Connection details for a running local egress proxy.
 #[derive(Clone, PartialEq, Eq)]

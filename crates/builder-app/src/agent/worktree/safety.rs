@@ -90,8 +90,8 @@ impl IsolatedWorktree {
 
 pub(super) fn is_internal_builder_artifact(path: &str) -> bool {
     let normalized = path.trim_start_matches("./");
-    normalized == ".builder"
-        || normalized.starts_with(".builder/")
+    normalized == ".buildog"
+        || normalized.starts_with(".buildog/")
         || builder_config::trust::is_gated_path(Path::new(normalized))
 }
 
@@ -128,7 +128,7 @@ pub(super) fn validate_safe_relative_path(rel: &str) -> Result<()> {
     if is_internal_builder_artifact(rel) {
         return Err(WorktreeError::UnsafePath {
             path: rel.into(),
-            reason: "internal .builder artifact cannot be applied".into(),
+            reason: "internal .buildog artifact cannot be applied".into(),
         }
         .into());
     }

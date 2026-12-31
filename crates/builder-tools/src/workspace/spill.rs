@@ -1,7 +1,7 @@
 //! Spill-to-disk for large tool outputs (> 12 KiB).
 //!
 //! When shell or search output exceeds [`SPILL_THRESHOLD_BYTES`], the full
-//! redacted output is written to `<workspace>/.builder/tool-outputs/<id>.log`
+//! redacted output is written to `<workspace>/.buildog/tool-outputs/<id>.log`
 //! (with automatic retention/size caps) and a smart head + tail excerpt is
 //! returned alongside the artifact path and total line count so the model can
 //! inspect specific slices via `read_file` without losing data or blowing KV
@@ -12,16 +12,16 @@ use anyhow::Result;
 use builder_core::text::{clip, excerpt};
 use std::path::{Path, PathBuf};
 
-/// Outputs strictly larger than 12 KiB are spilled to `.builder/tool-outputs/`.
+/// Outputs strictly larger than 12 KiB are spilled to `.buildog/tool-outputs/`.
 pub const SPILL_THRESHOLD_BYTES: usize = 12 * 1024;
 /// Maximum size of any single spilled artifact file on disk (4 MiB).
 pub const MAX_SPILL_FILE_BYTES: usize = 4 * 1024 * 1024;
-/// Maximum number of spill files retained inside `.builder/tool-outputs/`.
+/// Maximum number of spill files retained inside `.buildog/tool-outputs/`.
 const MAX_SPILL_FILES: usize = 32;
 /// Maximum total bytes retained across all spill files (16 MiB).
 const MAX_SPILL_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
 /// Relative directory inside the workspace where tool output logs are stored.
-pub const TOOL_OUTPUTS_REL_DIR: &str = ".builder/tool-outputs";
+pub const TOOL_OUTPUTS_REL_DIR: &str = ".buildog/tool-outputs";
 
 const SPILL_DIR: ManagedDir = ManagedDir {
     subdir: "tool-outputs",
@@ -32,7 +32,7 @@ const SPILL_DIR: ManagedDir = ManagedDir {
 /// Result of writing a spilled tool output artifact.
 #[derive(Debug, Clone)]
 pub struct SpilledOutput {
-    /// Workspace-relative path (e.g. `.builder/tool-outputs/shell-<id>.log`).
+    /// Workspace-relative path (e.g. `.buildog/tool-outputs/shell-<id>.log`).
     pub relative_path: String,
     /// Total lines written to the artifact.
     pub total_lines: usize,
@@ -42,14 +42,14 @@ pub struct SpilledOutput {
     pub excerpt: String,
 }
 
-/// Spill `redacted` to `.builder/tool-outputs/<prefix>-<id>.log` if it exceeds
+/// Spill `redacted` to `.buildog/tool-outputs/<prefix>-<id>.log` if it exceeds
 /// `spill_threshold`, returning an excerpt bounded to `inline_limit` bytes.
 ///
 /// The caller redacts: the text is written to disk as given, so redaction
 /// happens exactly once per output however it ends up bounded.
 ///
 /// If `redacted` does not exceed `spill_threshold`, returns `Ok(None)` and does
-/// not touch `.builder/`.
+/// not touch `.buildog/`.
 pub(crate) fn maybe_spill(
     workspace_root: &Path,
     prefix: &str,
@@ -124,7 +124,7 @@ fn build_head_tail_excerpt(
 }
 
 /// Validate that a requested read path is a safe spill artifact under
-/// `.builder/tool-outputs/<name>.log` and return its canonical path.
+/// `.buildog/tool-outputs/<name>.log` and return its canonical path.
 pub(crate) fn resolve_spill_read(workspace_root: &Path, relative: &str) -> Result<Option<PathBuf>> {
     let normalized = relative.replace('\\', "/");
     let Some(filename) = SPILL_DIR.strip_relative_prefix(&normalized) else {
@@ -151,7 +151,7 @@ mod tests {
         )
         .unwrap();
         assert!(res.is_none());
-        assert!(!dir.path().join(".builder").exists());
+        assert!(!dir.path().join(".buildog").exists());
     }
 
     #[test]
@@ -197,9 +197,9 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        assert!(resolve_spill_read(dir.path(), ".builder/tool-outputs/../hooks.toml").is_err());
+        assert!(resolve_spill_read(dir.path(), ".buildog/tool-outputs/../hooks.toml").is_err());
         assert!(
-            resolve_spill_read(dir.path(), ".builder/write.lock")
+            resolve_spill_read(dir.path(), ".buildog/write.lock")
                 .unwrap()
                 .is_none()
         );
@@ -232,7 +232,7 @@ mod tests {
         {
             let link_ws = tempfile::tempdir().unwrap();
             let outside = tempfile::tempdir().unwrap();
-            std::fs::create_dir_all(link_ws.path().join(".builder")).unwrap();
+            std::fs::create_dir_all(link_ws.path().join(".buildog")).unwrap();
             std::os::unix::fs::symlink(outside.path(), link_ws.path().join(TOOL_OUTPUTS_REL_DIR))
                 .unwrap();
             assert!(

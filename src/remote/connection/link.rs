@@ -234,7 +234,7 @@ mod tests {
     fn authority() -> Authority {
         Authority {
             token: "token".into(),
-            origin: "https://builder.example.com".into(),
+            origin: "https://buildog.example.com".into(),
         }
     }
 

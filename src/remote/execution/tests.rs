@@ -507,7 +507,7 @@ async fn sse_events_emits_initial_and_live_updates_and_closes_on_shutdown() {
     let request = axum::http::Request::builder()
         .method("GET")
         .uri("/api/events")
-        .header("x-builder-token", token)
+        .header("x-buildog-token", token)
         .body(axum::body::Body::empty())
         .unwrap();
     let response = router.oneshot(request).await.unwrap();

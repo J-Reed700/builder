@@ -60,9 +60,9 @@ def main():
     origin = f'http://127.0.0.1:{web_port}'
     environment = dict(
         os.environ,
-        BUILDER_GATEWAY_ORIGIN=origin,
-        BUILDER_GATEWAY_AUTH_HEADER='X-Test-User',
-        BUILDER_GATEWAY_PORT=str(web_port),
+        BUILDOG_GATEWAY_ORIGIN=origin,
+        BUILDOG_GATEWAY_AUTH_HEADER='X-Test-User',
+        BUILDOG_GATEWAY_PORT=str(web_port),
     )
     compose = [
         'docker', 'compose', '-p', project,

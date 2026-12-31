@@ -468,7 +468,7 @@ fn with_oauth(url: &str, oauth: McpOAuthConfig) -> McpServerConfig {
 async fn a_connection_that_cannot_be_made_says_what_is_wrong() {
     let url = serve(|_, _| None).await;
     let unset = Secret::Environment {
-        env: "BUILDER_TEST_NO_SUCH_VARIABLE".into(),
+        env: "BUILDOG_TEST_NO_SUCH_VARIABLE".into(),
     };
     let refused = serve_method("notifications/initialized", |_| {
         reply("500 Internal Server Error", "not now")

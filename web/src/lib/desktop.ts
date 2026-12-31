@@ -6,7 +6,7 @@ import type {
   PreviewDetectPortsResponse,
 } from './types';
 
-interface BuilderDesktopBridge {
+interface BuildogDesktopBridge {
   readonly token: string;
   invoke: <T = unknown>(command: string, args?: Record<string, unknown>) => Promise<T>;
 }
@@ -17,25 +17,25 @@ interface TauriInternalsBridge {
 
 declare global {
   interface Window {
-    builderDesktop?: BuilderDesktopBridge;
+    buildogDesktop?: BuildogDesktopBridge;
     __TAURI_INTERNALS__?: TauriInternalsBridge;
   }
 }
 
-function getPageDesktop(): BuilderDesktopBridge | null {
-  return window.builderDesktop ?? null;
+function getPageDesktop(): BuildogDesktopBridge | null {
+  return window.buildogDesktop ?? null;
 }
 
 function getTauriInternals(): TauriInternalsBridge | null {
   return window.__TAURI_INTERNALS__ ?? null;
 }
 
-/** True when Mission Control runs inside a Tauri project window (`window.builderDesktop`). */
+/** True when Mission Control runs inside a Tauri project window (`window.buildogDesktop`). */
 export function isDesktopPage(): boolean {
   return getPageDesktop() !== null;
 }
 
-/** True when the Launcher runs inside a Tauri window (`window.__TAURI_INTERNALS__` or `builderDesktop`). */
+/** True when the Launcher runs inside a Tauri window (`window.__TAURI_INTERNALS__` or `buildogDesktop`). */
 export function isTauriWindow(): boolean {
   return getPageDesktop() !== null || getTauriInternals() !== null;
 }
@@ -45,7 +45,7 @@ export function getDesktopToken(): string | null {
   return getPageDesktop()?.token ?? null;
 }
 
-/** Invoke a Tauri command via `builderDesktop.invoke` or `__TAURI_INTERNALS__.invoke`. */
+/** Invoke a Tauri command via `buildogDesktop.invoke` or `__TAURI_INTERNALS__.invoke`. */
 export async function invokeDesktop<T = unknown>(
   command: string,
   args?: Record<string, unknown>,

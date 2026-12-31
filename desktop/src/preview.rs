@@ -239,13 +239,13 @@ pub fn pick(app: &AppHandle, project: &Project, on: bool) -> Result<()> {
     if !on {
         project.set_picking(false);
         if let Some(view) = view(app, project.id) {
-            view.eval("window.__builderPick?.(false)")?;
+            view.eval("window.__buildogPick?.(false)")?;
         }
         return Ok(());
     }
     let view = view(app, project.id).context("The preview is closed")?;
     project.set_picking(true);
-    if let Err(error) = view.eval("window.__builderPick?.(true)") {
+    if let Err(error) = view.eval("window.__buildogPick?.(true)") {
         project.set_picking(false);
         return Err(error.into());
     }
