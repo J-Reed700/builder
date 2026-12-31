@@ -664,6 +664,37 @@ describe('date-grouped sessions, hover quick actions, and sidebar persistence', 
     expect(app.get('context-label').textContent).toBe('28.0k / 64.0k (43%)');
   });
 
+  test('between runs the inspector meter respects a smaller configured context ceiling over a larger server window', async () => {
+    app = await boot({
+      chats: [chat('capped', 'Capped'), chat('narrow', 'Narrow server')],
+    });
+    route('/api/models', {
+      profile: 'local',
+      models: [
+        { id: 'big-server', context_window: 131072 },
+        { id: 'small-server', context_window: 32000 },
+      ],
+    });
+    app.details.set('capped', {
+      id: 'capped', title: 'Capped', profile: 'local', model: 'big-server',
+      overrides: [], override_warnings: [], archived: false, tip: 1,
+      context: { conversation: 10000, images: 0, overhead: 2000, reserved_output: 8000, window: 32000, window_known: true, compact_at_percent: 80, calibrated: true },
+    });
+    app.details.set('narrow', {
+      id: 'narrow', title: 'Narrow server', profile: 'local', model: 'small-server',
+      overrides: [], override_warnings: [], archived: false, tip: 1,
+      context: { conversation: 10000, images: 0, overhead: 2000, reserved_output: 16000, window: 131072, window_known: true, compact_at_percent: 80, calibrated: true },
+    });
+    await app.login();
+    await app.open('capped');
+    await app.click('inspector-toggle');
+    // Configured 32k ceiling wins over the server's 131k.
+    expect(app.get('context-label').textContent).toBe('20.0k / 32.0k (62%)');
+    await app.open('narrow');
+    // Server's smaller 32k wins over a 131k ceiling, shrinking reserved_output to 8k.
+    expect(app.get('context-label').textContent).toBe('20.0k / 32.0k (62%)');
+  });
+
   test('switching model after a completed run updates inspector from app.info.context instead of stale run context', async () => {
     app = await boot({
       chats: [chat('ctx2', 'Switched chat')],
