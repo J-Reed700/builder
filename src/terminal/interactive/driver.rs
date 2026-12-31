@@ -414,7 +414,7 @@ pub(super) fn ensure_complete(
     ensure!(
         !assessment.requires_attention(interactive),
         "Task {} ended with {:?}{}; review the result before treating it as complete",
-        agent.session,
+        agent.session.chars().take(8).collect::<String>(),
         assessment.outcome,
         note.as_deref()
             .map(|note| format!(": {note}"))
@@ -440,7 +440,6 @@ struct TuiTurnPoll {
     interrupt: bool,
     toggle_panel: bool,
     typeahead_changed: bool,
-    queued: Vec<String>,
 }
 
 /// Drain non-blocking crossterm events while a turn is running inside the
@@ -501,24 +500,16 @@ fn poll_tui_turn_events() -> TuiTurnPoll {
                     }
                     _ => {
                         out.typeahead_changed = true;
-                        if let Some(queued) = type_ahead(&ev) {
-                            out.queued.push(queued);
-                        }
+                        type_ahead(&ev);
                     }
                 }
             }
             Event::Paste(_) => {
                 out.typeahead_changed = true;
-                if let Some(queued) = type_ahead(&ev) {
-                    out.queued.push(queued);
-                }
+                type_ahead(&ev);
             }
             _ => {}
         }
-    }
-    for queued in std::mem::take(&mut out.queued) {
-        let preview = ui::safe(&queued.split_whitespace().collect::<Vec<_>>().join(" "));
-        tui::out::notice(format!("↳ Queued: {preview} · next turn"));
     }
     if out.typeahead_changed {
         tui::sync_turn_typeahead();

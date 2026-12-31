@@ -1,30 +1,24 @@
-//! Top-level full-screen Ratatui layout orchestrator and TachyonFX shader pass.
+//! Lays out the full-screen workspace: one column with the header, the
+//! conversation, the composer and the footer, and a sidebar beside all of it.
 
 pub mod cache;
 pub mod composer;
+pub mod grid;
 pub mod modals;
 pub mod sidebar;
 pub mod transcript;
 pub mod welcome;
 
-use super::markdown_lines::{fit_cells, rcolor};
-use super::state::{ClickTarget, HitRegion, TuiState};
+use super::markdown_lines::fit_cells;
+use super::state::{HitRegion, TuiState};
 use crate::terminal::ui::theme::{ColorDepth, Polarity, Theme};
+use grid::{Ink, put, put_right};
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::Rect;
 use ratatui::style::{Color as RColor, Modifier, Style as RStyle};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Widget};
 use tachyonfx::{Duration as FxDuration, EffectRenderer, Interpolation, fx};
 use transcript::TranscriptView;
-use unicode_width::UnicodeWidthStr;
-
-/// Minimum terminal width required to show the right-hand Mission Control sidebar.
-pub const SIDEBAR_MIN_COLS: u16 = 108;
-/// Fixed width of the Mission Control sidebar when visible.
-pub const SIDEBAR_WIDTH: u16 = 36;
-/// Unified readable column measure shared across transcript cards, code panels, and diffs.
-pub const TRANSCRIPT_MEASURE: usize = 96;
 
 /// Output of a full-screen render pass.
 #[derive(Debug, Default)]
@@ -40,23 +34,17 @@ pub fn render_workspace(state: &TuiState, buf: &mut Buffer, styled: bool) -> Fra
     if area.width == 0 || area.height == 0 {
         return FrameOutput::default();
     }
-
     let theme = state.theme();
-    let surfaces = theme.surfaces();
-    let canvas_bg = rcolor(surfaces.canvas_bg, theme);
-
-    // 1. Paint full canvas background so every cell belongs to our surface palette.
+    let ink = Ink::new(theme, styled);
     if styled {
-        fill_rect_bg(buf, area, canvas_bg);
+        fill_rect_bg(buf, area, ink.canvas);
     }
-
     let mut hit_regions = Vec::new();
 
-    // Very small terminals (< 24×7): drop chrome and render compact composer only.
-    if area.width < 24 || area.height < 7 {
-        let cursor = composer::render_compact(state, area, buf, theme, styled);
+    if grid::is_tiny(area.width, area.height) {
+        let cursor = composer::render_compact(state, area, buf, ink);
         // A question is never asked unseen.
-        let cursor = modals::render_active_modal(state, area, buf, theme, styled).or(cursor);
+        let cursor = modals::render_active_modal(state, area, buf, theme, ink).or(cursor);
         return FrameOutput {
             cursor,
             transcript: TranscriptView {
@@ -67,68 +55,50 @@ pub fn render_workspace(state: &TuiState, buf: &mut Buffer, styled: bool) -> Fra
         };
     }
 
-    // 2. Top chrome bar (2 rows: bar + crisp hairline divider).
-    let header_h = if area.height >= 12 { 2 } else { 1 };
-    let composer_h =
-        composer::measure_height(state, area.width, area.height.saturating_sub(header_h));
-    let body_h = area.height.saturating_sub(header_h + composer_h);
-
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(header_h),
-            Constraint::Length(body_h),
-            Constraint::Length(composer_h),
-        ])
-        .split(area);
-
-    let header_area = chunks[0];
-    let body_area = chunks[1];
-    let composer_area = chunks[2];
-
-    render_top_bar(state, header_area, buf, theme, styled, &mut hit_regions);
-
-    // 3. Split main canvas into Transcript/Hero + optional Mission Control Sidebar.
-    let show_sidebar =
-        state.sidebar_open && body_area.width >= SIDEBAR_MIN_COLS && body_area.height >= 8;
-    let (main_area, sidebar_area) = if show_sidebar {
-        let cols = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Min(50), Constraint::Length(SIDEBAR_WIDTH)])
-            .split(body_area);
-        (cols[0], Some(cols[1]))
-    } else {
-        (body_area, None)
+    let (main, side) = grid::panes(area, state.sidebar_open);
+    let header_rows = grid::header_rows(area.height);
+    let below_header = Rect {
+        y: main.y + header_rows,
+        height: main.height - header_rows,
+        ..main
+    };
+    let dock = composer::Dock::plan(state, below_header.height);
+    let body = Rect {
+        height: below_header.height - dock.height(),
+        ..below_header
     };
 
+    let title_row = Rect::new(main.x, main.y + header_rows / 3, main.width, 1);
+    render_header(state, title_row, side.is_none(), buf, ink);
+
     let transcript = if state.transcript.is_empty() {
-        welcome::render_welcome(state, main_area, buf, theme, styled);
+        welcome::render_welcome(body, buf, theme, ink);
         TranscriptView {
-            height: usize::from(main_area.height).max(1),
+            height: usize::from(body.height).max(1),
             ..TranscriptView::default()
         }
     } else {
-        transcript::render_transcript(state, main_area, buf, theme, styled, &mut hit_regions)
+        transcript::render_transcript(state, body, buf, theme, ink)
     };
-
-    if let Some(sb_area) = sidebar_area {
-        sidebar::render_sidebar(state, sb_area, buf, theme, styled);
+    if let Some(side) = side {
+        sidebar::render_sidebar(state, side, title_row.y, buf, ink);
     }
 
-    // 4. Pinned bottom composer dock (working strip, subagents, queue, popup, editor, tools, status bar).
-    let (composer_cursor, working_area) =
-        composer::render_dock(state, composer_area, buf, theme, styled, &mut hit_regions);
-
-    // 5. Real TachyonFX shader passes on active motion elements.
-    if styled {
-        apply_live_shaders(state, buf, header_area, working_area, theme);
+    let dock_area = Rect {
+        y: body.bottom(),
+        height: dock.height(),
+        ..below_header
+    };
+    let unseen = transcript.scroll_from_bottom;
+    let areas = (dock_area, body);
+    let (cursor, live) = dock.render(state, unseen, areas, buf, theme, ink, &mut hit_regions);
+    if styled && let Some(live) = live {
+        shimmer(state, buf, live, theme);
     }
 
-    // 6. Floating centered modal layer (Command Palette, Approval Dialog, AskUser Dialog).
-    let modal_cursor = modals::render_active_modal(state, area, buf, theme, styled);
-
+    let modal_cursor = modals::render_active_modal(state, area, buf, theme, ink);
     FrameOutput {
-        cursor: modal_cursor.or(composer_cursor),
+        cursor: modal_cursor.or(cursor),
         transcript,
         hit_regions,
     }
@@ -151,52 +121,6 @@ pub fn workspace_breadcrumb(raw: &str, max_cells: usize) -> String {
     super::markdown_lines::fit_path_tail(trimmed, max_cells)
 }
 
-/// Smooth 1/8th-cell precision progress gauge (`█▉▊▋▌▍▎▏`) on a clean recessed track.
-pub fn smooth_bar_spans(
-    pct: usize,
-    width: usize,
-    fill_fg: RColor,
-    track_bg: RColor,
-    empty_fg: RColor,
-    styled: bool,
-) -> Vec<Span<'static>> {
-    const EIGHTHS: [char; 8] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉'];
-    let w = width.max(1);
-    let clamped = pct.min(100);
-    let total_eighths = if clamped == 0 {
-        0
-    } else {
-        ((clamped * w * 8) + 50) / 100
-    };
-    let total_eighths = total_eighths.min(w * 8);
-    let full = total_eighths / 8;
-    let rem = total_eighths % 8;
-    let empty = w.saturating_sub(full + usize::from(rem > 0));
-
-    let fill_style = if styled {
-        RStyle::default().fg(fill_fg).bg(track_bg)
-    } else {
-        RStyle::default()
-    };
-    let empty_style = if styled {
-        RStyle::default().fg(empty_fg).bg(track_bg)
-    } else {
-        RStyle::default()
-    };
-
-    let mut spans = Vec::with_capacity(3);
-    if full > 0 {
-        spans.push(Span::styled("█".repeat(full), fill_style));
-    }
-    if rem > 0 {
-        spans.push(Span::styled(EIGHTHS[rem].to_string(), fill_style));
-    }
-    if empty > 0 {
-        spans.push(Span::styled("─".repeat(empty), empty_style));
-    }
-    spans
-}
-
 /// Linearly interpolate two RGB colors (`t` in `0.0..=1.0`).
 pub fn lerp_rgb(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
     let t = t.clamp(0.0, 1.0);
@@ -206,241 +130,83 @@ pub fn lerp_rgb(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
     (mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
 }
 
-/// Blend an accent color lightly into a base surface to create a tinted semantic pill background.
-pub fn tint_surface(
-    accent: crate::terminal::ui::theme::Color,
-    base: crate::terminal::ui::theme::Color,
-    theme: Theme,
-) -> RColor {
-    if theme.depth == ColorDepth::TrueColor {
-        let ratio = if theme.polarity == Polarity::Dark {
-            0.16
-        } else {
-            0.12
-        };
-        let (r, g, b) = lerp_rgb(base.rgb, accent.rgb, ratio);
-        RColor::Rgb(r, g, b)
+/// The project on the left; how the next message runs on the right. How full
+/// the context is belongs to the sidebar, and is here only without one.
+fn render_header(state: &TuiState, row: Rect, meter: bool, buf: &mut Buffer, ink: Ink) {
+    let meta = &state.meta;
+    let row = grid::column(row);
+    let span = |text: String, fg| Span::styled(text, ink.on(fg, ink.canvas));
+
+    let (mark, mode, mode_fg) = if meta.plan_mode {
+        ("◈", "Plan", ink.accent_secondary)
     } else {
-        rcolor(theme.surfaces().badge_bg, theme)
-    }
-}
-
-fn render_top_bar(
-    state: &TuiState,
-    area: Rect,
-    buf: &mut Buffer,
-    theme: Theme,
-    styled: bool,
-    hit_regions: &mut Vec<HitRegion>,
-) {
-    let surfaces = theme.surfaces();
-    let bar_bg = rcolor(surfaces.sidebar_bg, theme);
-    let hairline_fg = rcolor(surfaces.hairline, theme);
-    let accent_fg = rcolor(theme.palette.accent, theme);
-    let focus_fg = rcolor(surfaces.border_focus, theme);
-    let sec_accent = rcolor(surfaces.accent_secondary, theme);
-    let primary_fg = rcolor(surfaces.text_primary, theme);
-    let secondary_fg = rcolor(surfaces.text_secondary, theme);
-    let muted_fg = rcolor(surfaces.text_muted, theme);
-    let success_fg = rcolor(theme.palette.success, theme);
-    let warning_fg = rcolor(theme.palette.warning, theme);
-    let danger_fg = rcolor(theme.palette.danger, theme);
-    let badge_bg = rcolor(surfaces.badge_bg, theme);
-
-    let top_row = Rect::new(area.x, area.y, area.width, 1);
-    if styled {
-        fill_rect_bg(buf, top_row, bar_bg);
-    }
-
-    let s = |fg: RColor, bg: RColor, bold: bool| -> RStyle {
-        if !styled {
-            return RStyle::default();
+        use builder_app::agent::ApprovalMode;
+        match meta.approval {
+            Some(ApprovalMode::Trust) => ("●", "Auto", ink.success),
+            Some(ApprovalMode::Ask) => ("◇", "Ask", ink.warning),
+            Some(ApprovalMode::ReadOnly) => ("○", "Read-only", ink.muted),
+            None => ("●", "Ready", ink.accent),
         }
-        let mut st = RStyle::default().fg(fg).bg(bg);
-        if bold {
-            st = st.add_modifier(Modifier::BOLD);
-        }
-        st
     };
-
-    // Left cluster: ◆ BUILDOG  ╱╱╱  acme › ⎇ main  #session
-    let mut left_spans: Vec<Span<'static>> = vec![
-        Span::styled(" ◆ ", s(accent_fg, bar_bg, true)),
-        Span::styled("BUILDOG", s(primary_fg, bar_bg, true)),
+    let mut right = vec![
+        span(format!("{mark} "), mode_fg),
+        span(mode.to_owned(), ink.secondary),
     ];
-    if area.width >= 68 {
-        left_spans.push(Span::styled(" ", s(muted_fg, bar_bg, false)));
-        left_spans.push(Span::styled("╱", s(accent_fg, bar_bg, true)));
-        left_spans.push(Span::styled("╱", s(focus_fg, bar_bg, true)));
-        left_spans.push(Span::styled("╱", s(sec_accent, bar_bg, true)));
+    if !meta.model.is_empty() && row.width >= 56 {
+        let model = fit_cells(&meta.model, usize::from(row.width / 3).min(36));
+        right.push(span(format!("   {model}"), ink.secondary));
+        if let Some(effort) = &meta.effort
+            && row.width >= 66
+        {
+            right.push(span(format!(" · {effort}"), ink.muted));
+        }
     }
-    if !state.meta.workspace_short.is_empty() {
-        let ws = workspace_breadcrumb(&state.meta.workspace_short, 26);
-        left_spans.push(Span::styled(
-            format!("  {ws}"),
-            s(primary_fg, bar_bg, false),
-        ));
-    }
-    if let Some(branch) = state.meta.branch.as_deref()
-        && area.width >= 62
+    if let Some(limit) = meta.context_limit.filter(|&limit| limit > 0)
+        && meter
+        && row.width >= 66
     {
-        let br = fit_cells(branch, 20);
-        left_spans.push(Span::styled(" › ", s(hairline_fg, bar_bg, false)));
-        left_spans.push(Span::styled(format!("⎇ {br}"), s(accent_fg, bar_bg, false)));
+        let percent = meta.context_used.saturating_mul(100) / limit;
+        let width = if row.width >= 90 { 8 } else { 0 };
+        right.push(span("   ".to_owned(), ink.muted));
+        right.extend(ink.meter(percent, width, ink.level(percent), ink.canvas));
+        let gap = if width > 0 { " " } else { "" };
+        right.push(span(format!("{gap}{percent}%"), ink.muted));
     }
-    if !state.meta.session_id.is_empty() && area.width >= 96 {
-        let sid = crate::terminal::ui::short_id(&state.meta.session_id);
-        left_spans.push(Span::styled(
-            format!("  #{sid}"),
-            s(muted_fg, bar_bg, false),
-        ));
-    }
+    let right = Line::from(right);
 
-    // Right cluster: [MODE]  model  ███─── 18%  ◧ ^B
-    let mut right_spans: Vec<Span<'static>> = Vec::new();
-    let (mode_label, mode_color) = if state.meta.plan_mode {
-        (" ◈ PLAN ", surfaces.accent_secondary)
-    } else if state.meta.paused {
-        (" ⏸ PAUSED ", theme.palette.warning)
-    } else {
-        match state.meta.approval {
-            Some(builder_app::agent::ApprovalMode::Trust) => (" ● AUTO ", theme.palette.success),
-            Some(builder_app::agent::ApprovalMode::ReadOnly) => {
-                (" ○ READ-ONLY ", surfaces.text_muted)
-            }
-            Some(builder_app::agent::ApprovalMode::Ask) => (" ◇ ASK ", theme.palette.warning),
-            None => (" ● READY ", theme.palette.accent),
-        }
-    };
-    let mode_bg = tint_surface(mode_color, surfaces.sidebar_bg, theme);
-    right_spans.push(Span::styled(
-        mode_label,
-        s(rcolor(mode_color, theme), mode_bg, true),
-    ));
-
-    if !state.meta.model.is_empty() && area.width >= 76 {
-        let model = fit_cells(&state.meta.model, 28);
-        right_spans.push(Span::styled(
-            format!("  {model}"),
-            s(secondary_fg, bar_bg, false),
-        ));
-    }
-
-    if let Some(limit) = state.meta.context_limit
-        && limit > 0
-        && area.width >= 88
-    {
-        let pct = state.meta.context_used.saturating_mul(100) / limit.max(1);
-        let bar_color = match pct {
-            0..=59 => success_fg,
-            60..=84 => warning_fg,
-            _ => danger_fg,
-        };
-        right_spans.push(Span::styled("  ", s(muted_fg, bar_bg, false)));
-        right_spans.extend(smooth_bar_spans(
-            pct,
-            7,
-            bar_color,
-            bar_bg,
-            hairline_fg,
-            styled,
-        ));
-        right_spans.push(Span::styled(format!(" {pct}%"), s(muted_fg, bar_bg, false)));
-    }
-
-    let sb_badge = if area.width >= SIDEBAR_MIN_COLS {
-        if state.sidebar_open {
-            " ◧ ^B "
-        } else {
-            " ◨ ^B "
-        }
-    } else {
-        ""
-    };
-    if !sb_badge.is_empty() {
-        right_spans.push(Span::styled("  ", s(muted_fg, bar_bg, false)));
-        right_spans.push(Span::styled(sb_badge, s(muted_fg, badge_bg, false)));
-    }
-    right_spans.push(Span::styled(" ", s(muted_fg, bar_bg, false)));
-
-    let left_line = Line::from(left_spans);
-    let right_line = Line::from(right_spans);
-    let left_w = left_line.width() as u16;
-    let right_w = right_line.width() as u16;
-
-    Paragraph::new(left_line).render(top_row, buf);
-    if right_w < area.width {
-        let rx = area.x + area.width - right_w;
-        if rx >= area.x + left_w.min(area.width.saturating_sub(right_w)) {
-            let right_rect = Rect::new(rx, area.y, right_w, 1);
-            Paragraph::new(right_line).render(right_rect, buf);
-            if !sb_badge.is_empty() {
-                let bw = sb_badge.width() as u16;
-                let bx = area.x + area.width - bw - 1;
-                hit_regions.push(HitRegion {
-                    x: bx,
-                    y: area.y,
-                    width: bw,
-                    height: 1,
-                    target: ClickTarget::ToggleSidebar,
-                });
-            }
+    let mut left = vec![
+        Span::styled("◆ ", ink.bold(ink.accent, ink.canvas)),
+        Span::styled("Buildog", ink.bold(ink.primary, ink.canvas)),
+    ];
+    let mut room = usize::from(row.width).saturating_sub(right.width() + 9 + 3);
+    let project = workspace_breadcrumb(&meta.workspace_short, room.saturating_sub(2).min(40));
+    if !project.is_empty() && room >= 10 {
+        room = room.saturating_sub(project.chars().count() + 2);
+        left.push(span(format!("  {project}"), ink.secondary));
+        if let Some(branch) = &meta.branch
+            && room >= 8
+        {
+            let branch = fit_cells(branch, (room - 3).min(28));
+            left.push(span(format!(" · {branch}"), ink.muted));
         }
     }
-
-    // Subtle hairline bottom separator row.
-    if area.height >= 2 {
-        let sep_y = area.y + 1;
-        let sep_style = if styled {
-            RStyle::default()
-                .fg(hairline_fg)
-                .bg(rcolor(surfaces.canvas_bg, theme))
-        } else {
-            RStyle::default()
-        };
-        let rule = "─".repeat(usize::from(area.width));
-        Paragraph::new(Line::from(Span::styled(rule, sep_style)))
-            .render(Rect::new(area.x, sep_y, area.width, 1), buf);
-    }
+    put(buf, row, Line::from(left));
+    put_right(buf, row, right);
 }
 
-fn apply_live_shaders(
-    state: &TuiState,
-    buf: &mut Buffer,
-    header_area: Rect,
-    working_area: Option<Rect>,
-    theme: Theme,
-) {
+/// A slow wave of light over the word that says what is being done.
+fn shimmer(state: &TuiState, buf: &mut Buffer, label: Rect, theme: Theme) {
     if theme.depth != ColorDepth::TrueColor {
         return;
     }
-    let phase_ms = state.elapsed_ms() % 1800;
-
-    // Gentle living sheen on the top-left diagonal brand accent `╱╱╱`.
-    if header_area.width >= 68 {
-        let flourish = Rect::new(header_area.x + 11, header_area.y, 3, 1);
-        let shift = if theme.polarity == Polarity::Dark {
-            [14.0, 6.0, 6.0]
-        } else {
-            [10.0, 4.0, -4.0]
-        };
-        let mut eff = fx::hsl_shift_fg(shift, (900, Interpolation::SineInOut));
-        buf.render_effect(&mut eff, flourish, FxDuration::from_millis(phase_ms % 900));
-    }
-
-    // Shimmer wave across the active Working Activity Strip while a turn runs.
-    if let Some(w_area) = working_area
-        && w_area.width >= 8
-        && w_area.height >= 1
-    {
-        let shift = if theme.polarity == Polarity::Dark {
-            [12.0, 8.0, 10.0]
-        } else {
-            [8.0, 6.0, -6.0]
-        };
-        let mut eff = fx::hsl_shift_fg(shift, (800, Interpolation::SineInOut));
-        buf.render_effect(&mut eff, w_area, FxDuration::from_millis(phase_ms % 800));
-    }
+    let shift = if theme.polarity == Polarity::Dark {
+        [12.0, 8.0, 10.0]
+    } else {
+        [8.0, 6.0, -6.0]
+    };
+    let mut effect = fx::hsl_shift_fg(shift, (800, Interpolation::SineInOut));
+    let phase = FxDuration::from_millis(state.elapsed_ms() % 800);
+    buf.render_effect(&mut effect, label, phase);
 }
 
 /// Fill every cell inside `rect` with background `bg` (clearing symbols to space).

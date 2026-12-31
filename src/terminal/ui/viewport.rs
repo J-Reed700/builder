@@ -341,7 +341,11 @@ pub struct ViewportFrame {
     pub panel_focused: bool,
     pub image_previews: Vec<ImagePreview>,
     pub hint: String,
-    pub status: String,
-    pub status_label: String,
-    pub context_percent: Option<u8>,
+    /// What runs beside the conversation, such as a compaction; empty for
+    /// nothing.
+    pub background_status: String,
+    /// What `^O` opens, such as `3 tools`; empty when there is nothing.
+    pub tools_label: String,
+    /// What `^T` opens, such as `2 agents working`.
+    pub agents_label: String,
 }

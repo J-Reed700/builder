@@ -511,7 +511,7 @@ impl Composer {
                 Outcome::BackgroundForeground => {
                     let moved = poll.background_foreground();
                     if moved > 0 {
-                        self.note = format!("Moved {moved} subagent(s) to background");
+                        self.note = format!("Moved {moved} agent(s) to the background");
                     } else if crate::terminal::tui::is_active() {
                         crate::terminal::tui::toggle_sidebar();
                     }
@@ -557,11 +557,11 @@ impl Composer {
 
     fn interactive_hint(&mut self, pending_reports: bool) -> String {
         if self.panel.focused {
-            "↑/↓ select agent · enter open transcript · x stop · esc back to prompt".to_owned()
+            "↑↓ select · enter open · x stop · esc back".to_owned()
         } else if pending_reports && !self.buffer.is_empty() {
-            format!("{} · subagent report ready", self.hint())
+            format!("{} · agent report ready", self.hint())
         } else if self.panel.is_visible() {
-            format!("{} · ↓ agents · /tasks", self.hint())
+            format!("{} · ↓ agents", self.hint())
         } else {
             self.hint()
         }
@@ -576,38 +576,25 @@ impl Composer {
         if self.buffer.images() == 0 {
             self.image_previews.clear();
         }
-        let panel_width = screen.width.saturating_sub(4) as usize;
-        crate::terminal::ui::subagent_dock::sync_slot_summary(&self.slot_summary);
-        crate::terminal::ui::subagent_dock::sync_panel_rows(&self.panel.rows);
-        let selected_id = if self.panel.focused {
-            self.panel
-                .rows
-                .get(self.panel.selected)
-                .map(|r| r.id.as_str())
-        } else {
-            None
-        };
-        let subagent_dock_lines =
-            crate::terminal::ui::subagent_dock::render_session_dock_lines_at_prompt(
-                panel_width,
-                theme::current(),
-                console::colors_enabled(),
-                selected_id,
-            );
-        let mut panel_lines = if self.panel.focused && self.panel.selected == 0 {
-            self.panel.render_lines(panel_width, 6)
-        } else {
-            Vec::new()
-        };
-        panel_lines.extend(timeline::session_timeline_card_lines(
-            panel_width,
+        use crate::terminal::ui::subagent_dock;
+        let width = crate::terminal::tui::column_width();
+        let styled = console::colors_enabled();
+        subagent_dock::sync_slot_summary(&self.slot_summary);
+        subagent_dock::sync_panel_rows(&self.panel.rows);
+        let chosen = self.panel.rows.get(self.panel.selected);
+        let selected_id = chosen
+            .filter(|_| self.panel.focused)
+            .map(|row| row.id.as_str());
+        let subagent_dock_lines = subagent_dock::render_session_dock_lines_in_workspace(
+            width,
             theme::current(),
-            console::colors_enabled(),
-        ));
+            styled,
+            selected_id,
+        );
+        let panel_lines = timeline::session_timeline_lines(width, theme::current(), styled);
         let hint = self.interactive_hint(pending_reports);
         let popup_rows = self.popup_rows();
         let queued = peek_queued_prompts();
-        let (status_label, context_percent) = parse_status_dock(status).unzip();
         screen.draw(&FrameInput {
             buffer: &self.buffer,
             status,
@@ -619,8 +606,8 @@ impl Composer {
             queued_prompts: &queued,
             image_previews: &self.image_previews,
             palette_open: self.palette.is_some(),
-            status_label: status_label.as_deref().unwrap_or(""),
-            context_percent,
+            tools_label: &timeline::session_timeline_label(),
+            agents_label: &subagent_dock::session_label(),
         })
     }
 
@@ -747,7 +734,7 @@ impl Composer {
                             Ok(label) => {
                                 self.cache_image_preview(&temp_path);
                                 self.pending_clipboard_images.push(temp_path);
-                                format!("{label} pasted · enter to send · ctrl+z undo")
+                                format!("{label} pasted · enter to send · ^Z undo")
                             }
                             Err(error) => {
                                 let _ = std::fs::remove_file(temp_path);
@@ -785,7 +772,7 @@ impl Composer {
                     self.note = err.into();
                 } else {
                     self.history_index = None;
-                    self.note = "Draft updated from external editor · ctrl+z undo".into();
+                    self.note = "Draft updated from external editor · ^Z undo".into();
                 }
             }
             Ok(None) => {
@@ -1094,7 +1081,7 @@ impl Composer {
                 )
             };
             return format!(
-                "search \"{}\" ({status})  ·  ctrl+r older  ·  enter accept  ·  esc cancel",
+                "search \"{}\" ({status}) · ^R older · enter accept · esc cancel",
                 safe(&search.query)
             );
         }
@@ -1111,8 +1098,7 @@ impl Composer {
                     "choose"
                 };
                 format!(
-                    "{}  ·  ↑↓ {}/{}  ·  enter {action}  ·  tab complete  ·  esc close",
-                    suggestions[selected].label,
+                    "{}/{} · enter {action} · tab complete · esc close",
                     selected + 1,
                     suggestions.len()
                 )
@@ -1120,7 +1106,7 @@ impl Composer {
             ActivePopup::Files { matches, .. } => {
                 let selected = self.completion % matches.len();
                 format!(
-                    "@{}  ·  ↑↓ {}/{}  ·  enter/tab attach  ·  esc close",
+                    "@{} · {}/{} · enter attach · esc close",
                     matches[selected].display_token(),
                     selected + 1,
                     matches.len()
@@ -1130,15 +1116,15 @@ impl Composer {
             ActivePopup::None => {
                 if let Some(index) = self.history_index {
                     return format!(
-                        "History {}/{}  ·  ↓ newer / restore draft  ·  enter send",
+                        "history {}/{} · ↓ newer · enter send",
                         index + 1,
                         self.history.len()
                     );
                 }
                 if self.buffer.is_empty() {
-                    "/ commands  ·  @ files  ·  ↑ history  ·  ctrl+r search".into()
+                    "/ commands · @ files · ↑ history".into()
                 } else {
-                    "enter send  ·  shift+enter newline  ·  ctrl+g editor".into()
+                    "enter send · shift+enter newline · ^G editor".into()
                 }
             }
         }
@@ -1172,7 +1158,7 @@ impl Composer {
                     ) {
                         Ok(label) => {
                             self.cache_image_preview(&img.path);
-                            self.note = format!("{label} attached · enter to send · ctrl+z undo");
+                            self.note = format!("{label} attached · enter to send · ^Z undo");
                         }
                         Err(error) => self.note = error.into(),
                     }
@@ -1248,12 +1234,12 @@ impl Composer {
                     }
                 }
             }
-            self.note = format!("{} pasted · enter to send · ctrl+z undo", labels.join(" "));
+            self.note = format!("{} pasted · enter to send · ^Z undo", labels.join(" "));
             return;
         }
         self.note = match self.buffer.insert(text, true) {
             Ok(()) => format!(
-                "{} pasted · full text retained · enter to send · ctrl+z undo",
+                "{} pasted · full text retained · enter to send · ^Z undo",
                 buffer::size(text.len())
             ),
             Err(error) => error.into(),
@@ -1324,7 +1310,7 @@ impl Composer {
             KeyCode::Esc => {
                 self.close_palette();
                 self.menu_dismissed = true;
-                self.note = "ctrl+u clear · ctrl+z undo · ctrl+r search · ctrl+g editor".into();
+                self.note = "^U clear · ^Z undo · ^R search · ^G editor".into();
             }
             _ => {}
         }
@@ -1504,7 +1490,7 @@ impl Composer {
                     return Outcome::Interrupt;
                 }
                 self.buffer.clear();
-                self.note = "Draft cleared · ctrl+z restores it · ctrl+c again exits".into();
+                self.note = "Draft cleared · ^Z restores it · ^C again exits".into();
             }
             'd' if self.buffer.is_empty() => return Outcome::Exit,
             'a' => self.buffer.home(),
@@ -1534,30 +1520,18 @@ impl Composer {
     /// Expand or collapse the tool timeline (shared by `Ctrl+O` and clicking `^O Tools`).
     fn toggle_tools(&mut self) {
         crate::terminal::tui::invalidate_composer();
-        let collapsed = timeline::toggle_session_collapsed();
+        timeline::toggle_session_collapsed();
         if !timeline::has_session_entries() {
             self.note = "No tool calls in the last turn yet".into();
-        } else {
-            self.note = if collapsed {
-                "Tool list collapsed (ctrl+o to expand)".into()
-            } else {
-                "Tool list expanded (ctrl+o to collapse)".into()
-            };
         }
     }
 
     /// Expand or collapse the subagents tray below chat (shared by `Ctrl+T` and clicking `^T Agents`).
     fn toggle_agents(&mut self) {
         crate::terminal::tui::invalidate_composer();
-        let collapsed = crate::terminal::ui::subagent_dock::toggle_session_collapsed();
+        crate::terminal::ui::subagent_dock::toggle_session_collapsed();
         if !crate::terminal::ui::subagent_dock::has_session_entries() {
-            self.note = "No active or recent subagents · /tasks to inspect".into();
-        } else {
-            self.note = if collapsed {
-                "Subagents collapsed (ctrl+t to expand)".into()
-            } else {
-                "Subagents expanded (ctrl+t to collapse)".into()
-            };
+            self.note = "No agents yet · /tasks lists earlier ones".into();
         }
     }
 
@@ -1620,19 +1594,6 @@ impl Composer {
             self.note = error.into();
         }
     }
-}
-
-/// What the footer shows of a saved session's status: the profile and approval
-/// mode, and how full the context is. `None` for any other status, which is
-/// shown as it is.
-fn parse_status_dock(status: &str) -> Option<(String, u8)> {
-    let (plan, rest) = match status.strip_prefix("PLAN ON · ") {
-        Some(rest) => ("PLAN ON · ", rest),
-        None => ("", status),
-    };
-    let (label, context) = rest.strip_prefix("Saved · ")?.rsplit_once(" · ")?;
-    let percent = context.strip_suffix("% context")?.parse().ok()?;
-    Some((format!("{plan}{label}"), percent))
 }
 
 fn draft_text(draft: &Draft) -> String {
@@ -2162,11 +2123,6 @@ mod tests {
             file_picker::expand_attached_files(ws.path(), &editor.buffer.attached_files());
         assert!(expanded.appendix.contains("line1\nline2"));
         assert!(!expanded.appendix.contains("line3"));
-
-        assert_eq!(
-            parse_status_dock("Saved · local · approve changes · 34% context"),
-            Some(("local · approve changes".into(), 34))
-        );
     }
 
     #[test]

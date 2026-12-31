@@ -4,7 +4,7 @@
 use super::{
     Attach, SessionOptions, approval_label,
     compaction::{CompactionTask, start_compaction, wait_for_compaction},
-    composer_status, cost,
+    cost,
     driver::drive_foreground,
     handle_memory_command, handle_settings_command,
     overrides::{handle_effort_command, handle_model_command, handle_set_command},
@@ -369,14 +369,11 @@ impl<'a> Chat<'a> {
                     pending(&messages),
                 ));
             }
-            let status = composer_status(
-                self.agent,
-                &self.state,
-                used,
-                window,
-                &messages,
-                self.compaction.as_ref(),
-            );
+            let status = self
+                .compaction
+                .as_ref()
+                .map(CompactionTask::status)
+                .unwrap_or_default();
             // A paused turn waits for the person's /retry, /cancel, /rewind
             // or follow-up; a report is none of those.
             let deliver = !self.deliveries_held && !pending(&messages);
@@ -972,10 +969,7 @@ impl<'a> Chat<'a> {
                 .collect();
             if tui::is_active() {
                 tui::push_system_card(
-                    Some(format!(
-                        "Themes (active: {}) · /theme <name>",
-                        active.label()
-                    )),
+                    Some("Themes · /theme <name>".to_owned()),
                     tui::state::SystemTone::Accent,
                     list,
                 );

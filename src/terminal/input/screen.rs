@@ -2,9 +2,9 @@
 //! full-screen Ratatui workspace.
 use super::{
     buffer::{self, AtomKind, Buffer},
-    commands::MAX_VISIBLE_ROWS,
     layout::Layout,
 };
+use crate::terminal::tui;
 use crate::terminal::ui::{
     image_render::ImagePreview,
     viewport::{EditorSegment, PopupRow, SegmentKind, ViewportFrame},
@@ -22,22 +22,19 @@ pub(super) struct FrameInput<'a> {
     pub(super) queued_prompts: &'a [String],
     pub(super) image_previews: &'a [ImagePreview],
     pub(super) palette_open: bool,
-    pub(super) status_label: &'a str,
-    pub(super) context_percent: Option<u8>,
+    pub(super) tools_label: &'a str,
+    pub(super) agents_label: &'a str,
 }
 
 pub(super) struct Screen {
-    pub(super) width: u16,
     pub(super) content_width: usize,
 }
 
 impl Screen {
     pub(super) fn enter() -> io::Result<Self> {
-        crate::terminal::tui::invalidate_composer();
-        let (width, height) = crate::terminal::tui::terminal_size();
+        tui::invalidate_composer();
         Ok(Self {
-            width: width.max(1),
-            content_width: content_width(width, height),
+            content_width: tui::editor_width(),
         })
     }
 
@@ -48,42 +45,18 @@ impl Screen {
     /// Post notices into the active transcript above the composer.
     pub(super) fn print_above(&mut self, lines: &[String]) -> io::Result<()> {
         for line in lines {
-            crate::terminal::tui::out::notice(line);
+            tui::out::notice(line);
         }
         Ok(())
     }
 
     pub(super) fn draw(&mut self, frame: &FrameInput<'_>) -> io::Result<()> {
-        let (width, height) = crate::terminal::tui::terminal_size();
-        self.width = width.max(1);
-        self.content_width = content_width(width, height);
-
-        let content_width = self.content_width;
-        let layout = Layout::new(frame.buffer, content_width);
-        let available_rows = (height as usize).saturating_sub(1).max(1);
-        let reserved_dock = frame.subagent_dock_lines.len().min(8);
-        let menu_budget =
-            available_rows.saturating_sub(5 + reserved_dock + frame.panel_lines.len().min(6));
-        let visible_cap = if !frame.popup_rows.is_empty() {
-            6
-        } else {
-            ((height as usize) / 3).clamp(6, 10)
-        };
+        self.content_width = tui::editor_width();
+        let layout = Layout::new(frame.buffer, self.content_width);
         let visible = layout
             .lines
             .len()
-            .min(
-                available_rows.saturating_sub(
-                    4 + reserved_dock
-                        + frame
-                            .popup_rows
-                            .len()
-                            .min(MAX_VISIBLE_ROWS)
-                            .min(menu_budget),
-                ),
-            )
-            .min(visible_cap)
-            .max(1);
+            .clamp(1, tui::render::composer::MAX_EDITOR_ROWS);
         let offset = layout.cursor.0.saturating_sub(visible - 1);
 
         let editor_lines: Vec<Vec<EditorSegment>> = layout
@@ -120,19 +93,14 @@ impl Screen {
             panel_focused: frame.panel_focused,
             image_previews: frame.image_previews.to_vec(),
             hint: frame.hint.to_owned(),
-            status: frame.status.to_owned(),
-            status_label: frame.status_label.to_owned(),
-            context_percent: frame.context_percent,
+            background_status: frame.status.to_owned(),
+            tools_label: frame.tools_label.to_owned(),
+            agents_label: frame.agents_label.to_owned(),
         };
 
-        crate::terminal::tui::draw_composer(viewport_frame);
+        tui::draw_composer(viewport_frame);
         Ok(())
     }
-}
-
-fn content_width(width: u16, height: u16) -> usize {
-    let inset = if width < 24 || height < 7 { 3 } else { 10 };
-    (width as usize).saturating_sub(inset).max(1)
 }
 
 fn frame_detail(buffer: &Buffer, layout: &Layout, offset: usize, visible: usize) -> String {
@@ -165,18 +133,6 @@ fn frame_detail(buffer: &Buffer, layout: &Layout, offset: usize, visible: usize)
     if parts.is_empty() {
         String::new()
     } else {
-        format!(" {} ", parts.join(" · "))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn responsive_content_width_scales_past_100_columns() {
-        assert_eq!(content_width(100, 32), 90);
-        assert_eq!(content_width(160, 40), 150);
-        assert_eq!(content_width(20, 5), 17);
+        parts.join(" · ")
     }
 }

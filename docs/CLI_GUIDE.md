@@ -84,9 +84,9 @@ allow specific tools and commands under [Permissions](#permissions).
 | `Ctrl+R` | Search earlier messages |
 | `Ctrl+G` | Edit the draft in your editor |
 | `Ctrl+K` | List the commands, when the cursor is at the end of a line |
-| `Ctrl+B` | Move a running subagent to the background |
-| `Ctrl+T` | Fold or unfold the subagent panel |
-| `Ctrl+O` | Fold or unfold the list of tools the last turn ran |
+| `Ctrl+B` | Show or hide the sidebar; with `--plain`, move a running subagent to the background |
+| `Ctrl+T` | Show or hide the subagents |
+| `Ctrl+O` | Show or hide the tools the last turn ran |
 | `Ctrl+V` | Paste text from the clipboard (macOS) |
 | `Ctrl+Z`, `Ctrl+Y` | Undo, redo |
 | `Ctrl+A`, `Ctrl+E` | Start or end of line |

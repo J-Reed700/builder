@@ -199,7 +199,6 @@ max_output_tokens = 1024
             terminal.send("\r")
             terminal.expect("Waiting on a ~", mark)
             terminal.expect("Thinking", mark)
-            terminal.expect("receiving now", mark)
             after = terminal.expect("Terminal paste verified.", mark)
             terminal.expect("Ask Buildog", after)
             assert Endpoint.requests[0]["messages"][-1]["content"] == paste + " explain", "Paste bytes or whitespace changed"
