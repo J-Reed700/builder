@@ -20,6 +20,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: npm
+      - run: npm ci
       - name: Browser draft recovery regression
         run: node tests/web/remote_web.cjs
       - run: cargo fmt --all --check
