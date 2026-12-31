@@ -466,7 +466,7 @@ fn render_editor(
     ink.fill(buf, area, ink.card);
 
     let ahead = !state.composer_active;
-    let draft = (ahead && !state.live_turn_input.is_empty())
+    let draft = (ahead && !frame.palette_open && !state.live_turn_input.is_empty())
         .then(|| fit_around(&state.live_turn_input, state.live_turn_cursor, room));
     let placeholder = if !ahead {
         "Ask Buildog…"

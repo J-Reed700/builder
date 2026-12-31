@@ -174,11 +174,20 @@ fn render_palette(state: &TuiState, area: Rect, buf: &mut Buffer, ink: Ink) -> O
 
     let filter = line_at(inner.y + 1);
     ink.fill(buf, filter, ink.raised);
-    let typed: String = composer
-        .editor_lines
-        .first()
-        .map(|segments| segments.iter().map(|s| s.text.as_str()).collect())
-        .unwrap_or_default();
+    let (typed, cursor_col, footer_hint): (String, usize, &str) = if state.composer_active {
+        let typed = composer
+            .editor_lines
+            .first()
+            .map(|segments| segments.iter().map(|s| s.text.as_str()).collect())
+            .unwrap_or_default();
+        (typed, composer.cursor_col, composer.hint.as_str())
+    } else {
+        (
+            state.live_turn_input.clone(),
+            state.live_turn_cursor,
+            "↑↓ choose · tab complete · enter queue · esc close",
+        )
+    };
     let text = if typed.is_empty() {
         Span::styled("Type to filter", ink.on(ink.muted, ink.raised))
     } else {
@@ -208,11 +217,11 @@ fn render_palette(state: &TuiState, area: Rect, buf: &mut Buffer, ink: Ink) -> O
         render_choice(&choice, line_at(y), buf, ink, ink.card);
     }
 
-    let hint = fit_cells(&composer.hint, usize::from(inner.width).saturating_sub(3));
+    let hint = fit_cells(footer_hint, usize::from(inner.width).saturating_sub(3));
     let hint = row(hint, ink.on(ink.muted, ink.card));
     put(buf, line_at(inner.bottom() - 1), hint);
 
-    let x = filter.x + 2 + composer.cursor_col as u16;
+    let x = filter.x + 2 + cursor_col as u16;
     Some((x.min(filter.right() - 1), filter.y))
 }
 

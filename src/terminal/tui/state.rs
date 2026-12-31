@@ -62,6 +62,7 @@ pub struct SessionMeta {
     pub context_used: usize,
     pub context_limit: Option<usize>,
     pub routing_summary: Vec<(String, String)>,
+    pub review_panel: Vec<String>,
 }
 
 impl SessionMeta {
@@ -864,6 +865,7 @@ impl TuiState {
         self.live_turn_input.clear();
         self.live_turn_cursor = 0;
         self.composer.popup_rows.clear();
+        self.composer.palette_open = false;
     }
 
     /// How far a compaction outside a turn has got; `None` once it ended.

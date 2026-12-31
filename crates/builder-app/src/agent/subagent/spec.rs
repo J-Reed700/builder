@@ -110,6 +110,20 @@ pub(crate) struct IsolationSpec {
     pub approval_mode: ApprovalMode,
 }
 
+/// The isolation a child really runs under: a persona marked `read_only: true`
+/// has nothing to isolate, so it never gets a worktree, even when one was
+/// requested.
+pub(crate) fn effective_isolation(
+    requested: SubagentIsolation,
+    custom: Option<&builder_tools::extensions::agents::CustomAgent>,
+) -> SubagentIsolation {
+    if custom.is_some_and(|c| c.read_only) {
+        SubagentIsolation::ReadOnly
+    } else {
+        requested
+    }
+}
+
 /// Build child session parameters, optionally applying a declarative custom
 /// subagent persona (`.buildog/agents/*.md`).
 ///
@@ -126,11 +140,7 @@ pub(crate) fn isolation_spec_with_custom(
     custom: Option<&builder_tools::extensions::agents::CustomAgent>,
 ) -> IsolationSpec {
     let trimmed = description.trim();
-    let effective_isolation = if custom.is_some_and(|c| c.read_only) {
-        SubagentIsolation::ReadOnly
-    } else {
-        isolation
-    };
+    let effective_isolation = effective_isolation(isolation, custom);
     let effective_apply_patch = apply_patch && effective_isolation == SubagentIsolation::Worktree;
     let (base_title, base_system, allowed_pool, approval_mode) = match effective_isolation {
         SubagentIsolation::ReadOnly => (

@@ -128,17 +128,34 @@ pub fn peek_queued_prompts() -> Vec<String> {
 }
 
 /// What has been typed during the turn and not queued yet, the cell its cursor
-/// is in, and the commands that match it.
-pub fn typed_ahead() -> (String, usize, Vec<PopupRow>) {
+/// is in, the commands that match it, and whether the command palette is open.
+pub fn typed_ahead() -> (String, usize, Vec<PopupRow>, bool) {
     let queue = prompt_queue().lock().unwrap_or_else(|e| e.into_inner());
     let (preview, cursor) = queue.draft_preview();
-    (preview, cursor, queue.menu())
+    (preview, cursor, queue.menu(), queue.is_palette_open())
+}
+
+/// Open or close the live-turn command palette (`Ctrl+K` / clicking `^K commands`).
+pub fn toggle_turn_palette() {
+    let mut queue = prompt_queue().lock().unwrap_or_else(|e| e.into_inner());
+    queue.toggle_palette();
+}
+
+/// Close the live-turn command palette if open, restoring any saved type-ahead draft.
+pub fn close_turn_palette() -> bool {
+    let mut queue = prompt_queue().lock().unwrap_or_else(|e| e.into_inner());
+    queue.close_palette()
 }
 
 /// Put the queued prompts back into the draft the next composer opens with.
 pub fn recall_queued_prompts() {
     let mut queue = prompt_queue().lock().unwrap_or_else(|e| e.into_inner());
     queue.recall();
+}
+
+fn take_turn_palette() -> Option<String> {
+    let mut queue = prompt_queue().lock().unwrap_or_else(|e| e.into_inner());
+    queue.take_palette()
 }
 
 fn take_typed_ahead() -> String {
@@ -428,9 +445,7 @@ impl Composer {
     ) -> io::Result<Input> {
         let mut screen = Screen::enter()?;
         self.reset_interactive_state();
-        if let Err(problem) = self.buffer.insert(&take_typed_ahead(), false) {
-            self.note = problem.into();
-        }
+        self.take_over_typed_ahead();
         let mut current_status = status.to_owned();
         let mut last_agent_version: Option<u64> = None;
         let mut last_tick = Instant::now();
@@ -505,6 +520,23 @@ impl Composer {
                     self.draw_frame(&mut screen, &current_status, poll.has_pending_completion())?;
                 }
             }
+        }
+    }
+
+    /// Carry on with what was typed during the turn. A palette still open stays
+    /// open, so that the rest of a command does not land in the draft.
+    fn take_over_typed_ahead(&mut self) {
+        let palette = take_turn_palette();
+        if palette.is_some() {
+            self.close_palette();
+        }
+        if let Err(problem) = self.buffer.insert(&take_typed_ahead(), false) {
+            self.note = problem.into();
+        }
+        if let Some(typed) = palette {
+            self.toggle_palette();
+            self.buffer.clear();
+            self.insert(&typed);
         }
     }
 
@@ -839,6 +871,14 @@ impl Composer {
     }
 
     fn handle_panel_key(&mut self, key: KeyEvent, ctrl: bool) -> Outcome {
+        if ctrl && matches!(key.code, KeyCode::Char('k' | 'K')) {
+            self.panel.focused = false;
+            self.toggle_palette();
+            return Outcome::Continue;
+        }
+        if ctrl && matches!(key.code, KeyCode::Char('b' | 'B')) {
+            return Outcome::BackgroundForeground;
+        }
         if ctrl && key.code == KeyCode::Char('c') {
             self.panel.focused = false;
             return Outcome::Continue;
@@ -891,15 +931,7 @@ impl Composer {
             'b' => return Outcome::BackgroundForeground,
             'g' => return Outcome::ExternalEditor,
             'j' => self.insert("\n"),
-            'k' => {
-                if self.palette.is_some()
-                    || self.buffer.draft.cursor == self.buffer.draft.atoms.len()
-                {
-                    self.toggle_palette();
-                } else {
-                    self.buffer.kill_to_eol();
-                }
-            }
+            'k' => self.toggle_palette(),
             'o' => self.toggle_tools(),
             't' => self.toggle_agents(),
             'r' => self.start_reverse_search(),
@@ -1207,7 +1239,7 @@ mod tests {
         let mut editor = Composer::default();
         editor.insert("alpha beta gamma");
         editor.handle(key(KeyCode::Left, KeyModifiers::ALT), 80);
-        editor.handle(key(KeyCode::Char('k'), KeyModifiers::CONTROL), 80);
+        editor.handle(key(KeyCode::Char('d'), KeyModifiers::ALT), 80);
         assert_eq!(editor.buffer.content(), "alpha beta ");
 
         editor.handle(key(KeyCode::Backspace, KeyModifiers::ALT), 80);
@@ -1432,6 +1464,22 @@ mod tests {
         release.kind = KeyEventKind::Release;
         editor.handle(Event::Key(release), 80);
         assert!(editor.buffer.is_empty());
+
+        // Ctrl+K opens the palette even when cursor is mid-line and restores the draft on Esc.
+        editor.insert("alpha beta gamma");
+        editor.handle(key(KeyCode::Left, KeyModifiers::ALT), 80);
+        editor.handle(ctrl_k(), 80);
+        assert!(editor.palette.is_some());
+        assert!(!editor.popup_rows().is_empty());
+        editor.handle(key(KeyCode::Esc, KeyModifiers::NONE), 80);
+        assert!(editor.palette.is_none());
+        assert_eq!(editor.buffer.content(), "alpha beta gamma");
+
+        // Ctrl+K also opens the palette when the subagent panel is focused.
+        editor.panel.focused = true;
+        editor.handle(ctrl_k(), 80);
+        assert!(!editor.panel.focused);
+        assert!(editor.palette.is_some());
     }
 
     #[test]
@@ -1465,6 +1513,18 @@ mod tests {
         recall_queued_prompts();
         assert_eq!(pop_queued_prompt(), None);
         assert_eq!(take_typed_ahead(), "queued turn");
+
+        // A palette open when the turn ends stays open in the composer.
+        let _ = type_ahead(&Event::Paste("follow up task".into()));
+        toggle_turn_palette();
+        let _ = type_ahead(&Event::Paste("sta".into()));
+        let mut editor = Composer::default();
+        editor.take_over_typed_ahead();
+        assert!(editor.palette.is_some());
+        editor.insert("tus");
+        assert_eq!(editor.buffer.content(), "/status");
+        editor.handle(key(KeyCode::Esc, KeyModifiers::NONE), 80);
+        assert_eq!(editor.buffer.content(), "follow up task");
 
         let ws = tempfile::tempdir().unwrap();
         let png: &[u8] = &[
