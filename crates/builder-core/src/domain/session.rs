@@ -204,8 +204,9 @@ pub trait SessionLocks {
 /// Another handle on the same data, for work that runs beside the one that
 /// holds this handle. Port writes take `&mut self`, so a subagent's child
 /// session, which writes while its parent's run holds the parent's handle,
-/// needs a handle of its own.
-pub trait Reopen: Sized {
+/// needs a handle of its own. So does work that blocks for long, which takes
+/// its handle to another thread.
+pub trait Reopen: Sized + Send + 'static {
     /// A new handle on the same data, independent of this one.
     fn reopen(&self) -> Result<Self>;
 }

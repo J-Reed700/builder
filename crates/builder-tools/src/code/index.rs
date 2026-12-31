@@ -131,7 +131,7 @@ pub fn capture(workspace: &Workspace, settings: &PipelineSettings) -> Result<Cod
         source_bytes += content.len();
         files.push(CodeIndexFile {
             path,
-            hash: file_hash,
+            hash: index_hash(&file_hash),
             source_bytes: content.len(),
             language: language.into(),
         });
@@ -154,6 +154,11 @@ pub fn capture(workspace: &Workspace, settings: &PipelineSettings) -> Result<Cod
         source_bytes,
         skipped,
     })
+}
+
+/// What the index knows a file by: its content and how it was chunked.
+fn index_hash(file_hash: &str) -> String {
+    digest(format!("{SNAPSHOT_FORMAT_VERSION}:{file_hash}").as_bytes())
 }
 
 fn chunk_file(
@@ -721,7 +726,10 @@ mod tests {
         let workspace = Workspace::unenforced(root.path()).unwrap();
         let snapshot = capture(&workspace, &PipelineSettings::default()).unwrap();
         assert_eq!(snapshot.files.len(), 1);
-        assert_eq!(snapshot.files[0].hash, digest(source.as_bytes()));
+        assert_eq!(
+            snapshot.files[0].hash,
+            index_hash(&digest(source.as_bytes()))
+        );
         assert!(!snapshot.chunks.is_empty());
         for chunk in &snapshot.chunks {
             assert!(
@@ -762,7 +770,10 @@ mod tests {
         std::fs::write(dir.path().join("keys.rs"), source).unwrap();
         let workspace = Workspace::unenforced(dir.path()).unwrap();
         let snapshot = capture(&workspace, &PipelineSettings::default()).unwrap();
-        assert_eq!(snapshot.files[0].hash, digest(source.as_bytes()));
+        assert_eq!(
+            snapshot.files[0].hash,
+            index_hash(&digest(source.as_bytes()))
+        );
         for chunk in &snapshot.chunks {
             assert!(
                 !chunk.content.contains("MIIEpAIBAAKCAQEA"),

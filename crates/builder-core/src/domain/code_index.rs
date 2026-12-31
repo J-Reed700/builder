@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CodeIndexFile {
     pub path: String,
+    /// Changes when the source does, or when the same source would now give
+    /// different chunks. A file whose hash is unchanged is not indexed again.
     pub hash: String,
     pub source_bytes: usize,
     pub language: String,
@@ -110,14 +112,15 @@ pub struct CodeHistorySnapshot {
 pub trait CodeIndexRepository {
     /// The sole-writer capability for one checkout's index. It is held until
     /// dropped, and released when the process ends.
-    type Writer;
+    type Writer: Send + 'static;
 
     /// Nonblocking: `None` means another holder is writing this checkout's
     /// index, and callers continue on the last published generation.
     fn try_code_index_lock(&self, scope: &str) -> Result<Option<Self::Writer>>;
     /// The state of the latest generation or failed scan of `scope`, if any.
     fn code_index_status(&self, scope: &str) -> Result<Option<CodeIndexStatus>>;
-    /// Atomically publish a complete generation. The prior generation remains
+    /// Atomically publish a complete generation, rewriting only the files whose
+    /// hash or language changed since the last one. The prior generation remains
     /// visible if validation, serialization, or any SQLite write fails.
     /// Returns false, changing nothing, when the snapshot is already published.
     fn code_index_replace(

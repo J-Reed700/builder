@@ -81,6 +81,79 @@ fn to_ascii_lowercase_into(value: &str, out: &mut String) {
     out.make_ascii_lowercase();
 }
 
+/// Remove one file, its chunks and everything found through them. A chunk's
+/// full-text row has the chunk's rowid; its other columns are not indexed, so
+/// finding it by them would read the text of the whole index.
+fn remove_file(tx: &rusqlite::Transaction<'_>, scope: &str, path: &str) -> Result<()> {
+    tx.prepare_cached("DELETE FROM code_index_symbols WHERE scope=?1 AND path=?2")?
+        .execute(params![scope, path])?;
+    let chunks = tx
+        .prepare_cached("SELECT rowid,id FROM code_index_chunks WHERE scope=?1 AND path=?2")?
+        .query_map(params![scope, path], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (rowid, id) in chunks {
+        tx.prepare_cached("DELETE FROM code_index_fts WHERE rowid=?1 AND id=?2")?
+            .execute(params![rowid, id])?;
+    }
+    tx.prepare_cached("DELETE FROM code_index_chunks WHERE scope=?1 AND path=?2")?
+        .execute(params![scope, path])?;
+    tx.prepare_cached("DELETE FROM code_index_files WHERE scope=?1 AND path=?2")?
+        .execute(params![scope, path])?;
+    Ok(())
+}
+
+/// Delete the files of the published generation that `snapshot` no longer has
+/// as they are, and return the paths it still has unchanged.
+fn retain_unchanged(
+    tx: &rusqlite::Transaction<'_>,
+    scope: &str,
+    snapshot: &CodeIndexSnapshot,
+) -> Result<HashSet<String>> {
+    // The last rows differ only if something outside Buildog renumbered the
+    // chunks (`VACUUM` may), and then no full-text row can be found by rowid.
+    let aligned: bool = tx.query_row(
+        "SELECT (SELECT MAX(rowid) FROM code_index_chunks)
+             IS (SELECT rowid FROM code_index_fts ORDER BY rowid DESC LIMIT 1)",
+        [],
+        |row| row.get(0),
+    )?;
+    if !aligned {
+        for table in ["symbols", "fts", "chunks", "files"] {
+            tx.execute(&format!("DELETE FROM code_index_{table}"), [])?;
+        }
+        return Ok(HashSet::new());
+    }
+    let current = snapshot
+        .files
+        .iter()
+        .map(|file| (file.path.as_str(), file))
+        .collect::<HashMap<_, _>>();
+    let published = tx
+        .prepare("SELECT path,hash,language FROM code_index_files WHERE scope=?1")?
+        .query_map([scope], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut unchanged = HashSet::new();
+    for (path, hash, language) in published {
+        if current
+            .get(path.as_str())
+            .is_some_and(|file| file.hash == hash && file.language == language)
+        {
+            unchanged.insert(path);
+        } else {
+            remove_file(tx, scope, &path)?;
+        }
+    }
+    Ok(unchanged)
+}
+
 impl CodeIndexRepository for Store {
     type Writer = CodeIndexGuard;
 
@@ -167,21 +240,22 @@ impl CodeIndexRepository for Store {
         }
         let mut index = self.index(scope)?;
         let tx = index.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        tx.execute("DELETE FROM code_index_symbols WHERE scope=?1", [scope])?;
         let generation: i64 = tx.query_row(
             "SELECT COALESCE(MAX(generation),0)+1 FROM code_index_state WHERE scope=?1",
             [scope],
             |row| row.get(0),
         )?;
-        tx.execute("DELETE FROM code_index_fts WHERE scope=?1", [scope])?;
-        tx.execute("DELETE FROM code_index_chunks WHERE scope=?1", [scope])?;
-        tx.execute("DELETE FROM code_index_files WHERE scope=?1", [scope])?;
+        // One edited file must not cost a rewrite of the whole checkout.
+        let unchanged = retain_unchanged(&tx, scope, snapshot)?;
         {
             let mut insert_file = tx.prepare(
                 "INSERT INTO code_index_files(scope,path,generation,hash,source_bytes,language)
                  VALUES(?1,?2,?3,?4,?5,?6)",
             )?;
             for file in &snapshot.files {
+                if unchanged.contains(&file.path) {
+                    continue;
+                }
                 insert_file.execute(params![
                     scope,
                     file.path,
@@ -198,8 +272,8 @@ impl CodeIndexRepository for Store {
                  VALUES(?1,?2,?3,?4,?5,?6)",
             )?;
             let mut insert_fts = tx.prepare(
-                "INSERT INTO code_index_fts(scope,id,path,symbols,\"references\",content)
-                 VALUES(?1,?2,?3,?4,?5,?6)",
+                "INSERT INTO code_index_fts(rowid,scope,id,path,symbols,\"references\",content)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7)",
             )?;
             let mut insert_symbol = tx.prepare(
                 "INSERT OR IGNORE INTO code_index_symbols(scope,normalized,symbol,chunk_id,path,role)
@@ -210,6 +284,9 @@ impl CodeIndexRepository for Store {
             let mut refs_buf = String::new();
             let mut lower_buf = String::new();
             for chunk in &snapshot.chunks {
+                if unchanged.contains(&chunk.path) {
+                    continue;
+                }
                 json_buf.clear();
                 serde_json::to_writer(&mut json_buf, chunk)?;
                 let body = std::str::from_utf8(&json_buf)?;
@@ -224,6 +301,7 @@ impl CodeIndexRepository for Store {
                 join_into(&chunk.symbols, &mut symbols_buf);
                 join_into(&chunk.references, &mut refs_buf);
                 insert_fts.execute(params![
+                    tx.last_insert_rowid(),
                     scope,
                     chunk.id,
                     chunk.path,
@@ -268,8 +346,10 @@ impl CodeIndexRepository for Store {
         )?;
         // Content-addressed vectors can survive generations, but not forever.
         tx.execute(
-            "DELETE FROM code_index_vectors WHERE NOT EXISTS (
-                SELECT 1 FROM code_index_chunks c WHERE c.content_hash=code_index_vectors.content_hash)",
+            // The inner query needs only the key's index, not the vectors.
+            "DELETE FROM code_index_vectors WHERE rowid IN (
+                SELECT v.rowid FROM code_index_vectors v WHERE NOT EXISTS (
+                    SELECT 1 FROM code_index_chunks c WHERE c.content_hash=v.content_hash))",
             [],
         )?;
         tx.commit()?;
@@ -415,23 +495,7 @@ impl CodeIndexRepository for Store {
         let scope = writer.scope();
         let mut index = self.index(scope)?;
         let tx = index.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        tx.execute(
-            "DELETE FROM code_index_symbols WHERE scope=?1 AND path=?2",
-            params![scope, path],
-        )?;
-        tx.execute(
-            "DELETE FROM code_index_fts WHERE scope=?1 AND id IN (
-             SELECT id FROM code_index_chunks WHERE scope=?1 AND path=?2)",
-            params![scope, path],
-        )?;
-        tx.execute(
-            "DELETE FROM code_index_chunks WHERE scope=?1 AND path=?2",
-            params![scope, path],
-        )?;
-        tx.execute(
-            "DELETE FROM code_index_files WHERE scope=?1 AND path=?2",
-            params![scope, path],
-        )?;
+        remove_file(&tx, scope, path)?;
         tx.execute(
             "UPDATE code_index_state SET status='stale' WHERE scope=?1",
             [scope],

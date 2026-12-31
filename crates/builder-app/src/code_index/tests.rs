@@ -80,6 +80,38 @@ async fn lexical_search_refreshes_changed_source_and_never_returns_stale_text() 
     assert!(!changed.to_string().contains("old_shield_drop"));
 }
 
+/// The terminal draws on the thread that awaits a search, so everything else
+/// on that thread must get to run while the index is brought up to date.
+#[tokio::test]
+async fn a_search_lets_its_thread_work_while_the_index_refreshes() {
+    let home = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("arena.rs"), "fn shield_drop() {}\n").unwrap();
+    let workspace = Workspace::unenforced(root.path()).unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let settings = PipelineSettings {
+        code_index_semantic: false,
+        code_history: false,
+        ..Default::default()
+    };
+    let drawn = tokio::spawn(async {});
+    let found = search(
+        &mut store,
+        "session",
+        &workspace,
+        None,
+        &settings,
+        "shield_drop",
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(drawn.is_finished(), "the search never gave up its thread");
+    let found: Value = serde_json::from_str(&found).unwrap();
+    assert_eq!(found["results"][0]["path"], "arena.rs");
+    assert!(found["refresh_error"].is_null(), "{found}");
+}
+
 #[tokio::test]
 async fn search_serves_published_generation_while_another_holder_writes() {
     let home = tempfile::tempdir().unwrap();
