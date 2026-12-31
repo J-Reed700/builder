@@ -13,6 +13,7 @@ fn definition(home: &std::path::Path) -> Definition {
         prompt: "Inspect recent failures".into(),
         workspace: dunce::canonicalize(home).unwrap(),
         profile: "local".into(),
+        model: None,
         cadence: Cadence::Every { seconds: 60 },
         access: Access::ReadOnly,
         timeout_seconds: 60,
@@ -410,4 +411,37 @@ fn schedules_are_capped_across_every_folder_too() {
             .unwrap(),
         RequestedSchedule::AtTotalLimit(2)
     ));
+}
+
+#[test]
+fn schedule_update_and_run_now_preserve_backward_compatible_definitions() {
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let created = store
+        .schedule_create(&definition(home.path()), 1000)
+        .unwrap();
+    assert_eq!(created.next_due, 1060);
+    assert_eq!(created.definition.model, None);
+
+    let mut edited = created.definition.clone();
+    edited.name = "Updated monitor".into();
+    edited.model = Some("Qwen/Qwen3-32B".into());
+    edited.cadence = Cadence::Every { seconds: 300 };
+    let updated = store.schedule_update(&created.id, &edited, 1000).unwrap();
+    assert_eq!(updated.definition.name, "Updated monitor");
+    assert_eq!(updated.definition.model.as_deref(), Some("Qwen/Qwen3-32B"));
+    assert_eq!(updated.next_due, 1300);
+
+    store.schedule_pause(&created.id, false, 1010).unwrap();
+    let triggered = store.schedule_run_now(&created.id, 1050).unwrap();
+    assert!(matches!(triggered.state, ScheduleState::Active));
+    assert_eq!(triggered.next_due, 1050);
+
+    let owner = store.scheduler_lock().unwrap();
+    let (claimed, run) = store.schedule_claim(&owner, 1050).unwrap().unwrap();
+    assert_eq!(claimed.id, created.id);
+    assert_eq!(claimed.definition.model.as_deref(), Some("Qwen/Qwen3-32B"));
+    store
+        .schedule_finish(&run.id, RunStatus::Succeeded, "ok", 1051)
+        .unwrap();
 }

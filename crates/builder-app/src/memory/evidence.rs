@@ -251,7 +251,9 @@ impl MemoryRuntime {
         memory: &Memory,
         hashes: &mut HashMap<String, Option<String>>,
     ) -> EvidenceStatus {
-        if memory.kind == MemoryKind::Preference {
+        if memory.kind == MemoryKind::Preference
+            || (memory.origin_session.is_empty() && memory.evidence.is_empty())
+        {
             return EvidenceStatus::Verified;
         }
         if memory.evidence.is_empty() {

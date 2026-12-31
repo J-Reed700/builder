@@ -99,6 +99,8 @@ pub struct Definition {
     pub prompt: String,
     pub workspace: PathBuf,
     pub profile: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     pub cadence: Cadence,
     pub access: Access,
     /// The wall-clock bound of an unattended run. There is no round budget.
@@ -115,6 +117,12 @@ impl Definition {
             "Prompt must contain 1–65536 bytes"
         );
         ensure!(!self.profile.is_empty(), "Profile is required");
+        if let Some(model) = &self.model {
+            ensure!(
+                !model.trim().is_empty() && model.len() <= 256,
+                "Model must contain 1–256 bytes"
+            );
+        }
         ensure!(
             !self.workspace.as_os_str().is_empty() && self.workspace.is_absolute(),
             "Workspace must be a non-empty absolute path"
@@ -419,6 +427,12 @@ pub trait ScheduleRepository {
     /// Refused for a deleted schedule or while one of its runs is queued or
     /// running.
     fn schedule_resume(&mut self, id: &str, now: i64) -> Result<()>;
+    /// Replace the definition of an existing non-deleted schedule and recompute
+    /// its `next_due` from `now`.
+    fn schedule_update(&mut self, id: &str, definition: &Definition, now: i64) -> Result<Schedule>;
+    /// Set `next_due` to `now` (resuming if paused or completed) so the
+    /// scheduler claims and runs it immediately.
+    fn schedule_run_now(&mut self, id: &str, now: i64) -> Result<Schedule>;
     /// Queue a manual run of the schedule and return the run's ID.
     fn schedule_enqueue(&mut self, id: &str, now: i64) -> Result<String>;
     /// Caller owns the daemon lock. Claim and cadence advancement are atomic.
@@ -550,11 +564,18 @@ mod cadence_tests {
             prompt: "Inspect status".into(),
             workspace: nonexistent_absolute,
             profile: "local".into(),
+            model: None,
             cadence: Cadence::Every { seconds: 300 },
             access: Access::ReadOnly,
             timeout_seconds: 60,
         };
         assert!(base.validate().is_ok());
+
+        let legacy: Definition = serde_json::from_str(
+            r#"{"name":"Legacy","prompt":"Check","workspace":"/tmp","profile":"local","cadence":{"kind":"every","seconds":300},"access":"read_only","timeout_seconds":60}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.model, None);
 
         let mut empty = base.clone();
         empty.workspace = PathBuf::new();

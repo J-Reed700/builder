@@ -14,7 +14,7 @@ use crate::remote::{
 };
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     http::StatusCode,
     response::{
         IntoResponse, Response,
@@ -39,6 +39,9 @@ use uuid::Uuid;
 
 /// The most a run's message may hold, in bytes.
 pub(crate) const MAX_PROMPT_BYTES: usize = 64 * 1024;
+/// Maximum JSON body size for `/api/run` so pasted base64 inline images fit
+/// while all other API routes keep the 128 KiB default limit.
+const RUN_BODY_LIMIT: usize = 20 * 1024 * 1024;
 /// Minimum coalescing window between rapid SSE status pushes so token bursts
 /// stay smooth without flooding the browser.
 const SSE_COALESCE: Duration = Duration::from_millis(30);
@@ -47,7 +50,10 @@ pub(crate) fn router() -> Router<Arc<Shared>> {
     Router::new()
         .route("/api/status", get(status))
         .route("/api/events", get(events))
-        .route("/api/run", post(start))
+        .route(
+            "/api/run",
+            post(start).layer(DefaultBodyLimit::max(RUN_BODY_LIMIT)),
+        )
         .route("/api/pause", post(pause))
         .route("/api/approval", post(approval_dispatch))
 }
@@ -207,6 +213,7 @@ pub(crate) async fn trigger_background_followup(
             workspace: None,
             approval: None,
             attachments: Vec::new(),
+            inline_images: Vec::new(),
             model: None,
             overrides: None,
             plan_mode: None,
@@ -247,6 +254,9 @@ pub(super) struct RunRequest {
     /// Workspace files sent to the model with this message, never saved in it.
     #[serde(default)]
     attachments: Vec<String>,
+    /// Clipboard-pasted or dropped inline images (raw base64 or `data:` URLs).
+    #[serde(default)]
+    inline_images: Vec<crate::remote::files::InlineImage>,
     /// A model for the chat, in the grammar of `/model` on its profile. Saved
     /// as the chat's `model` override.
     pub(super) model: Option<String>,
@@ -298,6 +308,7 @@ async fn start_run(shared: Arc<Shared>, request: RunRequest) -> Result<Response,
         request.session.as_deref(),
         request.workspace.as_deref(),
         &request.attachments,
+        &request.inline_images,
     )
     .await
     .map_err(IntoResponse::into_response)?;

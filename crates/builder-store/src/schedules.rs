@@ -257,6 +257,67 @@ impl ScheduleRepository for Store {
         Ok(())
     }
 
+    fn schedule_update(&mut self, id: &str, definition: &Definition, now: i64) -> Result<Schedule> {
+        definition.validate()?;
+        let next_due = definition.cadence.first(now)?;
+        let tx = self.journal_transaction()?;
+        ensure!(
+            tx.execute(
+                "UPDATE schedules
+                 SET definition=?2,
+                     next_due=?3,
+                     state=CASE WHEN state='completed' THEN 'active' ELSE state END
+                 WHERE id=?1 AND state!='deleted'",
+                params![id, serde_json::to_string(definition)?, next_due],
+            )? == 1,
+            "Schedule not found or deleted"
+        );
+        let updated = tx.query_row(
+            &format!("SELECT {SCHEDULE_COLUMNS} FROM schedules WHERE id=?1"),
+            [id],
+            schedule_row,
+        )?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    fn schedule_run_now(&mut self, id: &str, now: i64) -> Result<Schedule> {
+        let tx = self.journal_transaction()?;
+        let exists: Option<ScheduleState> = tx
+            .query_row("SELECT state FROM schedules WHERE id=?1", [id], |row| {
+                parse_schedule_state(row, 0)
+            })
+            .optional()?;
+        ensure!(
+            exists.is_some_and(|state| !matches!(state, ScheduleState::Deleted)),
+            "Schedule not found or deleted"
+        );
+        let mut due = now;
+        while tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM schedule_runs WHERE schedule_id=?1 AND occurrence=?2 AND manual=0)",
+            params![id, due],
+            |row| row.get::<_, bool>(0),
+        )? {
+            due = due.saturating_sub(1);
+        }
+        ensure!(
+            tx.execute(
+                "UPDATE schedules SET state='active',next_due=?2
+                 WHERE id=?1 AND state!='deleted'
+                   AND NOT EXISTS(SELECT 1 FROM schedule_runs WHERE schedule_id=?1 AND status IN ('queued','running'))",
+                params![id, due],
+            )? == 1,
+            "This schedule already has pending work"
+        );
+        let updated = tx.query_row(
+            &format!("SELECT {SCHEDULE_COLUMNS} FROM schedules WHERE id=?1"),
+            [id],
+            schedule_row,
+        )?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
     fn schedule_enqueue(&mut self, id: &str, now: i64) -> Result<String> {
         let run = uuid::Uuid::new_v4().to_string();
         ensure!(

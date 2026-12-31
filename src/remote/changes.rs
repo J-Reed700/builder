@@ -6,25 +6,35 @@
 
 use super::{
     Shared,
+    catalog::{FolderError, resolve_chat_folder},
+    ceiling::{Mutation, admit},
+    error::ApiError,
     files::{FileError, Policy, with_policy},
 };
 use axum::{
     Json, Router,
     extract::{Query, State},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
+use builder_store::Store;
 use builder_tools::security::redact::redact_secrets;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{path::Path, process::Command, sync::Arc};
+use std::{
+    path::{Component, Path, PathBuf},
+    process::Command,
+    sync::Arc,
+};
 
 const MAX_CHANGED_FILES: usize = 60;
 const MAX_TOTAL_DIFF_BYTES: usize = 256 * 1024;
 const MAX_UNTRACKED_BYTES: usize = 32 * 1024;
 
 pub(super) fn router() -> Router<Arc<Shared>> {
-    Router::new().route("/api/changes", get(changes))
+    Router::new()
+        .route("/api/changes", get(changes))
+        .route("/api/changes/discard", post(discard))
 }
 
 #[derive(Default, Deserialize)]
@@ -90,11 +100,23 @@ impl<'a> Git<'a> {
     }
 
     fn output(&self, args: &[&str]) -> Option<std::process::Output> {
+        self.run(args, true)
+    }
+
+    fn write_output(&self, args: &[&str]) -> Option<std::process::Output> {
+        self.run(args, false)
+    }
+
+    fn run(&self, args: &[&str], no_locks: bool) -> Option<std::process::Output> {
         let mut command = Command::new("git");
+        if no_locks {
+            command.arg("--no-optional-locks");
+        }
         command
             // Paths are names here, never patterns that match other files.
-            .args(["--no-optional-locks", "--literal-pathspecs"])
+            .arg("--literal-pathspecs")
             .args(["-c", "core.fsmonitor=false"])
+            .args(["-c", "core.hooksPath=/dev/null"])
             // Never fetch a missing object: the remote's config can run
             // programs as well.
             .env("GIT_NO_LAZY_FETCH", "1")
@@ -104,6 +126,21 @@ impl<'a> Git<'a> {
         }
         command.arg("-C").arg(self.dir).args(args).output().ok()
     }
+}
+
+fn current_branch(git: &Git<'_>) -> Option<String> {
+    if let Some(branch) = git
+        .output(&["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        .filter(|name| !name.is_empty())
+    {
+        return Some(branch);
+    }
+    git.output(&["rev-parse", "--short", "HEAD"])
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        .filter(|sha| !sha.is_empty())
 }
 
 /// The files that differ from the last commit, with their status letter, or
@@ -195,11 +232,13 @@ pub(super) fn collect_changes(policy: &Policy) -> Result<Value, FileError> {
     let Some(entries) = changed_files(git) else {
         return Ok(json!({
             "is_git": false,
+            "branch": Value::Null,
             "files": [],
             "summary": { "files": 0, "added": 0, "removed": 0 },
             "truncated": false
         }));
     };
+    let branch = current_branch(git);
     let has_head = git
         .output(&["rev-parse", "--verify", "HEAD"])
         .is_some_and(|out| out.status.success());
@@ -244,6 +283,7 @@ pub(super) fn collect_changes(policy: &Policy) -> Result<Value, FileError> {
 
     Ok(json!({
         "is_git": true,
+        "branch": branch,
         "files": files,
         "summary": {
             "files": files.len(),
@@ -251,6 +291,159 @@ pub(super) fn collect_changes(policy: &Policy) -> Result<Value, FileError> {
             "removed": total_removed,
         },
         "truncated": truncated
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DiscardRequest {
+    path: String,
+    workspace: Option<String>,
+}
+
+async fn discard(
+    State(shared): State<Arc<Shared>>,
+    Json(request): Json<DiscardRequest>,
+) -> Response {
+    if let Err(refused) = admit(shared.options.approval, Mutation::DiscardChanges) {
+        return refused.into_response();
+    }
+    let result = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
+        let options = &shared.options;
+        let store = Store::open(&options.home)?;
+        let folder = resolve_chat_folder(&store, options, request.workspace.as_deref()).map_err(
+            |error| match error {
+                FolderError::Invalid(message) => ApiError::bad_request(message),
+                FolderError::Forbidden(message) => ApiError::forbidden(message),
+            },
+        )?;
+        let policy = Policy::new(options, &folder)?;
+        discard_change(&policy, &request.path)
+    })
+    .await;
+    match result {
+        Ok(Ok(body)) => Json(body).into_response(),
+        Ok(Err(error)) => error.into_response(),
+        Err(_) => ApiError::internal("Change discard worker failed").into_response(),
+    }
+}
+
+pub(super) fn discard_change(policy: &Policy, raw_path: &str) -> Result<Value, ApiError> {
+    if raw_path.contains('\0') {
+        return Err(ApiError::bad_request("A path cannot contain a NUL byte"));
+    }
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 {
+        return Err(ApiError::bad_request("Use a valid relative file path"));
+    }
+    let mut normalized = PathBuf::new();
+    for component in Path::new(trimmed).components() {
+        match component {
+            Component::Normal(name) => normalized.push(name),
+            Component::CurDir => {}
+            _ => {
+                return Err(ApiError::bad_request(
+                    "Use a path inside the folder, without `..` or a leading `/`",
+                ));
+            }
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        return Err(ApiError::bad_request("Use a valid relative file path"));
+    }
+    let shown = normalized
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/");
+
+    // Walk every existing ancestor and the target itself without following
+    // symlinks so git checkout or file deletion never crosses a symlink.
+    let mut cur = policy.root().to_path_buf();
+    for component in normalized.components() {
+        cur.push(component);
+        if let Ok(meta) = std::fs::symlink_metadata(&cur)
+            && meta.file_type().is_symlink()
+        {
+            return Err(ApiError::forbidden(
+                "Symlink paths cannot be discarded remotely",
+            ));
+        }
+    }
+    if !policy.allows_relative_path(&shown) {
+        return Err(ApiError::forbidden(format!(
+            "'{shown}' is hidden, sensitive, or ignored and cannot be discarded remotely"
+        )));
+    }
+    let target = policy.root().join(&normalized);
+    if let Ok(meta) = std::fs::symlink_metadata(&target) {
+        if meta.is_dir() {
+            return Err(ApiError::bad_request(
+                "Expected a file path, not a directory",
+            ));
+        }
+        // Verify regular-file, single hard-link, and canonical containment.
+        let _ = policy.open(&shown)?;
+    }
+
+    let git = Git::new(policy.root());
+    let Some(entries) = changed_files(&git) else {
+        return Err(ApiError::bad_request("Workspace is not a git repository"));
+    };
+    let Some((status_code, _)) = entries.iter().find(|(_, rel)| rel == &shown) else {
+        return Err(ApiError::not_found(format!(
+            "No uncommitted changes for '{shown}'"
+        )));
+    };
+
+    if *status_code == "?" {
+        let meta = std::fs::symlink_metadata(&target)
+            .map_err(|_| ApiError::not_found(format!("'{shown}' does not exist")))?;
+        if !meta.file_type().is_file() {
+            return Err(ApiError::forbidden(
+                "Only regular files can be discarded remotely",
+            ));
+        }
+        std::fs::remove_file(&target)
+            .map_err(|error| ApiError::conflict(format!("Could not remove '{shown}': {error}")))?;
+    } else {
+        let has_head = git
+            .output(&["rev-parse", "--verify", "HEAD"])
+            .is_some_and(|out| out.status.success());
+        let in_head = has_head
+            && git
+                .output(&["ls-tree", "HEAD", "--", &shown])
+                .is_some_and(|out| out.status.success() && !out.stdout.is_empty());
+        if in_head {
+            let out = git
+                .write_output(&["checkout", "HEAD", "--", &shown])
+                .ok_or_else(|| ApiError::conflict("Failed to run git checkout"))?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                return Err(ApiError::conflict(if stderr.is_empty() {
+                    format!("Could not restore '{shown}' from HEAD")
+                } else {
+                    stderr
+                }));
+            }
+        } else {
+            let out = git
+                .write_output(&["rm", "-f", "--", &shown])
+                .ok_or_else(|| ApiError::conflict("Failed to run git rm"))?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                return Err(ApiError::conflict(if stderr.is_empty() {
+                    format!("Could not discard newly staged '{shown}'")
+                } else {
+                    stderr
+                }));
+            }
+        }
+    }
+
+    Ok(json!({
+        "discarded": true,
+        "path": shown,
     }))
 }
 
@@ -422,6 +615,7 @@ mod tests {
         let policy = Policy::new(&options, dir.path()).unwrap();
         let view = collect_changes(&policy).unwrap();
         assert_eq!(view["is_git"], false);
+        assert!(view["branch"].is_null());
         assert_eq!(view["files"].as_array().unwrap().len(), 0);
     }
 
@@ -562,5 +756,96 @@ mod tests {
                     --- DROP TABLE a;\n+++ counter;\n context\n\
                     diff --git a/b b/b\n--- a/b\n+++ b/b\n@@ -1 +1 @@\n-x\n+y\n";
         assert_eq!(count_diff_lines(diff), (2, 2));
+    }
+
+    #[test]
+    fn branch_reports_symbolic_name_or_short_sha_and_discard_restores_safely_without_hooks() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        let hook_marker = ws.join("hook-ran");
+        run_git(ws, &["init", "-q", "-b", "feature/studio"]);
+        run_git(ws, &["config", "user.email", "test@example.com"]);
+        run_git(ws, &["config", "user.name", "Test"]);
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join("src/tracked.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+        std::fs::write(ws.join("src/deleted.rs"), "pub fn keep() {}\n").unwrap();
+        run_git(ws, &["add", "."]);
+        run_git(ws, &["commit", "-q", "-m", "init"]);
+
+        // Install a hostile post-checkout hook to verify discard never executes it.
+        let hooks_dir = ws.join(".git/hooks");
+        std::fs::create_dir_all(&hooks_dir).unwrap();
+        let post_checkout = hooks_dir.join("post-checkout");
+        std::fs::write(
+            &post_checkout,
+            format!("#!/bin/sh\ntouch '{}'\n", hook_marker.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&post_checkout, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+
+        std::fs::write(ws.join("src/tracked.rs"), "pub fn v() -> i32 { 99 }\n").unwrap();
+        std::fs::remove_file(ws.join("src/deleted.rs")).unwrap();
+        std::fs::write(ws.join("src/untracked.rs"), "pub fn tmp() {}\n").unwrap();
+        std::fs::write(ws.join("src/staged_new.rs"), "pub fn staged() {}\n").unwrap();
+        run_git(ws, &["add", "src/staged_new.rs"]);
+        std::fs::write(ws.join(".env"), "SECRET=1\n").unwrap();
+
+        let policy = Policy::new(&make_options(ws), ws).unwrap();
+        let before = collect_changes(&policy).unwrap();
+        assert_eq!(before["branch"], "feature/studio");
+
+        // Forbidden & invalid paths fail closed.
+        assert_eq!(
+            discard_change(&policy, ".env").unwrap_err().status,
+            axum::http::StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            discard_change(&policy, "../escape").unwrap_err().status,
+            axum::http::StatusCode::BAD_REQUEST
+        );
+
+        // Discard modified, deleted, untracked, and newly-staged files.
+        for path in [
+            "src/tracked.rs",
+            "src/deleted.rs",
+            "src/untracked.rs",
+            "src/staged_new.rs",
+        ] {
+            let res = discard_change(&policy, path).unwrap();
+            assert_eq!(res["discarded"], true);
+            assert_eq!(res["path"], path);
+        }
+        assert!(
+            !hook_marker.exists(),
+            "post-checkout hook must never execute"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws.join("src/tracked.rs")).unwrap(),
+            "pub fn v() -> i32 { 1 }\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws.join("src/deleted.rs")).unwrap(),
+            "pub fn keep() {}\n"
+        );
+        assert!(!ws.join("src/untracked.rs").exists());
+        assert!(!ws.join("src/staged_new.rs").exists());
+        // Repeating discard on an unchanged file returns 404.
+        assert_eq!(
+            discard_change(&policy, "src/tracked.rs")
+                .unwrap_err()
+                .status,
+            axum::http::StatusCode::NOT_FOUND
+        );
+
+        // Detached HEAD falls back to short SHA.
+        run_git(ws, &["checkout", "-q", "--detach", "HEAD"]);
+        let detached = collect_changes(&policy).unwrap();
+        let sha = detached["branch"].as_str().unwrap();
+        assert!(!sha.is_empty() && sha != "feature/studio", "{sha}");
     }
 }

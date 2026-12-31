@@ -8,11 +8,16 @@
     "allow-page-ready",
     "allow-page-theme",
     "allow-page-activity",
+    "allow-page-projects",
+    "allow-page-open-project",
+    "allow-page-reveal",
     "allow-update-install",
     "allow-preview-open",
     "allow-preview-close",
     "allow-preview-reload",
     "allow-preview-pick",
-    "allow-preview-split"
+    "allow-preview-split",
+    "allow-preview-detect-ports",
+    "allow-preview-navigate"
   ]
 }

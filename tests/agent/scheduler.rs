@@ -20,6 +20,7 @@ fn definition(home: &Path) -> Definition {
         prompt: "Read the project and report its status".into(),
         workspace: dunce::canonicalize(home).unwrap(),
         profile: "local".into(),
+        model: None,
         cadence: Cadence::Every { seconds: 60 },
         access: Access::ReadOnly,
         timeout_seconds: 30,
@@ -504,4 +505,26 @@ async fn a_scheduled_run_records_what_it_ignored_in_an_untrusted_workspace() {
         detail.contains("Notice:") && detail.contains("untrusted workspace"),
         "{detail}"
     );
+}
+
+#[tokio::test]
+async fn scheduled_run_applies_definition_model_override() {
+    let (home, requests, server) = fixture(vec![]).await;
+    let mut store = Store::open(home.path()).unwrap();
+    let mut def = definition(home.path());
+    def.model = Some("Qwen/Qwen3-Coder-32B".into());
+    let schedule = store
+        .schedule_create(&def, builder_app::scheduling::now())
+        .unwrap();
+    store
+        .schedule_run_now(&schedule.id, builder_app::scheduling::now())
+        .unwrap();
+    serve_once(home.path()).await.unwrap();
+    {
+        let seen = requests.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0]["model"], "Qwen/Qwen3-Coder-32B");
+    }
+    assert_scheduler_idle(&store).await;
+    server.abort();
 }
