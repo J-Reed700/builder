@@ -584,6 +584,9 @@ fn remote_session_view_and_snapshot_expose_canonical_context_and_ignore_auxiliar
     assert!(ctx.window > 0);
     assert!(ctx.conversation > 0);
     assert!(ctx.reserved_output > 0);
+    // Nothing gives this profile a window, so the one counted against is only
+    // the default, and the page is told so.
+    assert_eq!(view["context"]["window_known"], false);
 
     // Live Snapshot updates via ContextUpdated, ignores AuxiliaryUsage, and
     // formats AutoCompact / Compacting / Compacted notices with real numbers.
@@ -605,11 +608,15 @@ fn remote_session_view_and_snapshot_expose_canonical_context_and_ignore_auxiliar
 
     event_update(
         &run,
-        AgentEvent::AuxiliaryUsage(Usage {
-            prompt_tokens: Some(1_234),
-            completion_tokens: Some(56),
-            ..Usage::default()
-        }),
+        AgentEvent::AuxiliaryUsage {
+            model: "m".into(),
+            local: true,
+            usage: Usage {
+                prompt_tokens: Some(1_234),
+                completion_tokens: Some(56),
+                ..Usage::default()
+            },
+        },
     );
     assert_eq!(locked(&run.snapshot).usage.prompt_tokens, None);
     assert_eq!(locked(&run.snapshot).context, Some(updated));

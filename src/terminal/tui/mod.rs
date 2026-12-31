@@ -310,10 +310,17 @@ pub fn discard_cancelled_turn() {
     });
 }
 
-/// Remove the last `turns` user turns from the TUI transcript (`/undo`, `/rewind`).
-pub fn rewind_turns(turns: usize) {
+/// Say that what is shown from here on belongs to the turn that message `seq`
+/// of the journal started.
+pub fn mark_turn(seq: i64) {
+    with_active(|active| active.state.mark_turn(seq));
+}
+
+/// Remove what the turns from message `cutoff` of the journal on showed
+/// (`/undo`, `/rewind`). Call it before saying what was taken back.
+pub fn rewind_to(cutoff: i64) {
     with_active(|active| {
-        active.state.rewind_turns(turns);
+        active.state.rewind_to(cutoff);
         flush_locked(active);
     });
 }

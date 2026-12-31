@@ -1,5 +1,6 @@
 //! Build a bounded request without changing original conversation messages.
 use super::calibration::{Calibration, RequestSize};
+use super::compaction::CheckpointRoom;
 use super::{
     Agent, AgentEvent, estimate_history_text_tokens, estimate_image_tokens, estimate_tokens,
 };
@@ -570,10 +571,13 @@ impl<P: Provider> Agent<P> {
             .checkpoint_context(
                 store,
                 emit,
-                effective_context_tokens,
-                reserved,
-                &meter.calibration,
-                size.overhead,
+                CheckpointRoom {
+                    context_tokens: effective_context_tokens,
+                    reserved_output: reserved,
+                    calibration: &meter.calibration,
+                    overhead: size.overhead,
+                    must_free: !fits,
+                },
             )
             .await
         {
@@ -778,18 +782,23 @@ impl<P: Provider> Agent<P> {
         // Raw, so the server's usage report for this request can anchor it,
         // and measured on what is sent.
         let estimate = meter.raw(&messages, block_tokens);
+        let sending = meter.calibration.count(estimate).total();
+        // `reserved` can be the larger room a cut-off response asked for. It is
+        // what compaction aims at, not what the request needs: when nothing is
+        // left to compact, the retry goes out with the room there is.
+        ensure!(
+            sending + output_budget <= effective_context_tokens,
+            "Context budget reached (estimated {sending} input + {} output / {}). History is intact. Use /compact, reduce the latest prompt, or verify context_tokens against the server's actual capacity.",
+            output_budget,
+            effective_context_tokens
+        );
         let accounting = self.accounting_for(
             &meter.calibration,
             estimate,
-            reserved,
+            reserved
+                .min(effective_context_tokens - sending)
+                .max(output_budget),
             effective_context_tokens,
-        );
-        let sending = accounting.prompt();
-        ensure!(
-            sending + reserved <= effective_context_tokens,
-            "Context budget reached (estimated {sending} input + {} output / {}). History is intact. Use /compact, reduce the latest prompt, or verify context_tokens against the server's actual capacity.",
-            reserved,
-            effective_context_tokens
         );
 
         // The capacity notice depends only on the server and the settings,

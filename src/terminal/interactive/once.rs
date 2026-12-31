@@ -42,7 +42,7 @@ pub(crate) async fn run_once(
 ) -> Result<()> {
     let started = Instant::now();
     let mut said = String::new();
-    let mut costs = Costs::for_profile(&agent.profile).with_config(&options.config);
+    let mut costs = Costs::new(&agent.profile, &options.config);
     let result = run_once_inner(
         agent, store, prompt, images, options, &sdk, started, &mut said, &mut costs,
     )
@@ -161,7 +161,8 @@ async fn run_once_inner(
                 .as_deref(),
             schema.as_ref().map(schema_prompt_instruction).as_deref(),
         );
-        let sent = super::submit_prepared_with_context(agent, store, prepared, turn_ctx.as_deref());
+        let sent =
+            super::submit_prepared_with_context(agent, store, prepared, turn_ctx.as_deref(), None);
         state.person_sent(&sent);
         if let Err(error) = sent {
             run = Err(error);
@@ -256,8 +257,7 @@ async fn drive_headless_turn(
     max_budget_usd: Option<f64>,
     mut interrupt: Pin<&mut impl Future<Output = std::io::Result<()>>>,
 ) -> Result<()> {
-    costs.record_local_profile(&agent.profile);
-    costs.local = agent.profile.is_local();
+    costs.note_route(&agent.profile.model, agent.profile.is_local());
     let switches_before = state.router.profile_switches();
     let baseline_cost = match max_budget_usd {
         Some(_) => costs.total(&store.session_usage(&agent.session)?)?,
@@ -293,10 +293,24 @@ async fn drive_headless_turn(
                 };
                 costs.note_route(model, next_local);
             }
-            if let AgentEvent::Model(Event::Usage(ref u)) = event {
-                let eff = u.effective();
+            let spent = match &event {
+                AgentEvent::Model(Event::Usage(usage)) => Some((active_model.as_str(), usage)),
+                // The calls that write a summary are spent like any other, on
+                // the utility target's model when there is one.
+                AgentEvent::AuxiliaryUsage {
+                    model,
+                    local,
+                    usage,
+                } => {
+                    costs.note_model(model, *local);
+                    Some((model.as_str(), usage))
+                }
+                _ => None,
+            };
+            if let Some((model, usage)) = spent {
+                let eff = usage.effective();
                 let cost = costs.of(
-                    &active_model,
+                    model,
                     eff.prompt_tokens.unwrap_or(0),
                     eff.cached_tokens.unwrap_or(0),
                     eff.completion_tokens.unwrap_or(0),

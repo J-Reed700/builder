@@ -60,6 +60,14 @@ function collectActivity() {
   return feed;
 }
 
+// Between runs the server counts against the window the profile sets, without asking the model's
+// server. The model list has what that server reports, and the last run what it used.
+function idleContext(ctx, model, lastRun) {
+  const window = app.modelContextWindows.get(model)
+    || (ctx.window_known === false ? lastRun?.window || 0 : ctx.window);
+  return { ...ctx, window, reserved_output: Math.min(ctx.reserved_output || 0, Math.floor(window / 4)) };
+}
+
 function renderContextMeter(ctx, usage) {
   const meter = $('context-meter');
   let used, win, pct, level;
@@ -107,7 +115,8 @@ export function renderInspector() {
   }
   const activeModel = app.info?.model || $('model').value;
   const liveRun = active(s) || s.phase === 'maintaining';
-  const liveCtx = liveRun ? (s.context || app.info?.context) : (app.info?.context || s.context);
+  const idleCtx = app.info?.context && idleContext(app.info.context, activeModel, s.context);
+  const liveCtx = liveRun ? (s.context || idleCtx) : (idleCtx || s.context);
   const legacyLive = !s.context && u?.prompt_tokens != null && (app.modelContextWindows.get(activeModel) || 0) > 0;
   renderContextMeter(legacyLive ? null : liveCtx, u);
   const list = s.todos || app.info?.todos || [], recent = feed.slice(-40).reverse();

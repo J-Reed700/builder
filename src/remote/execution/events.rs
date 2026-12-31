@@ -7,7 +7,7 @@ pub(super) fn event_update(run: &Run, event: AgentEvent) {
     if !matches!(
         event,
         AgentEvent::Model(Event::Delta(_) | Event::Reasoning(_) | Event::Usage(_))
-            | AgentEvent::AuxiliaryUsage(_)
+            | AgentEvent::AuxiliaryUsage { .. }
             | AgentEvent::ContextUpdated(_)
             | AgentEvent::CompactionProgress { .. }
             | AgentEvent::Model(Event::PromptProgress { .. } | Event::ToolProgress { .. })
@@ -15,7 +15,7 @@ pub(super) fn event_update(run: &Run, event: AgentEvent) {
         state.transcript_version += 1;
     }
     match event {
-        AgentEvent::AuxiliaryUsage(_) => {}
+        AgentEvent::AuxiliaryUsage { .. } => {}
         AgentEvent::ContextUpdated(accounting) => {
             state.context = Some(accounting);
         }
@@ -226,7 +226,7 @@ pub(super) fn event_update(run: &Run, event: AgentEvent) {
                     | Event::ToolProgress { .. }
                     | Event::Usage(_),
                 )
-                | AgentEvent::AuxiliaryUsage(_)
+                | AgentEvent::AuxiliaryUsage { .. }
                 | AgentEvent::ContextUpdated(_)
                 | AgentEvent::PromptSize { .. }
                 | AgentEvent::CompactionProgress { .. } => return,

@@ -28,8 +28,8 @@ use builder_core::domain::{
 use builder_provider::{Event, OutputLimit, Provider};
 use checkpoint::{
     CheckpointParts, build_fragment_request, collect_preserved_systems, collect_retained_messages,
-    collect_tail_users, ensure_no_pending_tool_batch, find_tail_boundary, format_handoff_message,
-    summarizer_view, unreported_reasoning, validate_handoff_message,
+    collect_tail_users, ensure_no_pending_tool_batch, extract_notes, find_tail_boundary,
+    format_handoff_message, summarizer_view, unreported_reasoning, validate_handoff_message,
 };
 use progress::{SummaryProgress, expected_handoff, next_stage};
 use working_set::{
@@ -48,6 +48,20 @@ fn handoff_limit(older_tokens: usize, context_tokens: usize) -> usize {
     older_tokens.div_ceil(4).clamp(4096, context_cap)
 }
 
+/// The window a checkpoint is made for, and how its sizes are counted.
+pub(super) struct CheckpointRoom<'a> {
+    pub(super) context_tokens: usize,
+    /// The least room to keep for the next response.
+    pub(super) reserved_output: usize,
+    pub(super) calibration: &'a Calibration,
+    /// What the request carries beside the conversation, as the server counts it.
+    pub(super) overhead: usize,
+    /// The run cannot go on without the room: a model that cannot write the
+    /// summary then no longer fails the checkpoint, which keeps what it did
+    /// summarize and the agent's own latest notes from the rest.
+    pub(super) must_free: bool,
+}
+
 /// The sizes a summary is held to.
 #[derive(Clone, Copy)]
 struct SummaryBudget {
@@ -64,9 +78,30 @@ struct SummaryBudget {
 
 struct FragmentSummaryParams<'a> {
     budget: SummaryBudget,
-    instructions: &'a str,
+    /// What the request ends with, which a shortening retry replaces.
+    closing: &'a str,
     expected: usize,
     progress: SummaryProgress,
+}
+
+/// The model answered, but never with a handoff that can be used, whatever its
+/// retries were given. A failure to reach the model is not this.
+#[derive(Debug)]
+struct SummaryFailed(String);
+
+impl std::fmt::Display for SummaryFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}; original context is intact", self.0)
+    }
+}
+
+impl std::error::Error for SummaryFailed {}
+
+/// The end of a summary request, after the transcript.
+fn closing(task: &str) -> String {
+    format!(
+        "\n\n[End of the transcript fragment. {task} Do not continue, copy or answer the transcript.]"
+    )
 }
 
 impl<P: Provider> Agent<P> {
@@ -86,7 +121,17 @@ impl<P: Provider> Agent<P> {
         let reserved = self.reserved_output(context_tokens);
         let calibration = self.load_calibration(store);
         let compacted = self
-            .checkpoint_context(store, emit, context_tokens, reserved, &calibration, 0)
+            .checkpoint_context(
+                store,
+                emit,
+                CheckpointRoom {
+                    context_tokens,
+                    reserved_output: reserved,
+                    calibration: &calibration,
+                    overhead: 0,
+                    must_free: false,
+                },
+            )
             .await?;
         // A checkpoint that works again ends the wait after a failed one.
         self.checkpoint_failed
@@ -105,11 +150,15 @@ impl<P: Provider> Agent<P> {
         &self,
         store: &mut (impl JournalRepository + ExecutionRepository + UsageRepository),
         emit: &mut dyn FnMut(AgentEvent),
-        context_tokens: usize,
-        reserved_output: usize,
-        calibration: &Calibration,
-        overhead: usize,
+        room: CheckpointRoom<'_>,
     ) -> Result<bool> {
+        let CheckpointRoom {
+            context_tokens,
+            reserved_output,
+            calibration,
+            overhead,
+            must_free,
+        } = room;
         let original = store.messages(&self.session)?;
         ensure_no_pending_tool_batch(&original)?;
         let Some(latest_user) = original.iter().rposition(Message::is_from_user) else {
@@ -162,13 +211,9 @@ impl<P: Provider> Agent<P> {
 
         let outcomes = store.tool_outcomes(&self.session)?;
         let systems = collect_preserved_systems(&original, &older, &outcomes)?;
-        // Generation includes hidden reasoning on some providers. Give that
-        // generation room without forcing every stored handoff into the same
-        // fixed cap. The final projection must still shrink below `before`.
-        let initial_budget = max_output_tokens
-            .min((context_tokens / 4).max(1024))
-            .min(16384);
-        let summary_limit = handoff_limit(sent(&older), context_tokens);
+        // Sized by the raw estimate, as the finished handoff is: the byte limit
+        // below follows from it at the estimator's own rate.
+        let summary_limit = handoff_limit(estimate_tokens(&older), context_tokens);
         // Conservative estimator charges roughly one token per two UTF-8 bytes.
         let summary_byte_limit = summary_limit.saturating_mul(2).saturating_sub(128);
         let history = store.history_messages(&self.session)?;
@@ -218,17 +263,25 @@ impl<P: Provider> Agent<P> {
             Role::Assistant,
             &inventory,
         )]));
+        // Generation includes hidden reasoning on some providers. Give that
+        // generation room without forcing every stored handoff into the same
+        // fixed cap. The final projection must still shrink below `before`.
+        let initial_budget = max_output_tokens
+            .min((summary_window / 4).max(1024))
+            .min(16384);
         // Reserve retry headroom before choosing fragments so a length failure
-        // can retry identical input with a larger output allowance. A fresh
-        // allowance knows the most one response may need, its retry and the
-        // ceiling included, which is what this reserves.
-        let reserved = OutputAllowance::new(initial_budget)
-            .largest_output()
-            .min(context_tokens / 2);
+        // can retry identical input with a larger output allowance. One
+        // doubling: more would split the history into more fragments, each a
+        // long request. Later retries take what the fragment leaves free.
+        let reserved = initial_budget.saturating_mul(2).min(summary_window / 2);
         let retained =
             collect_retained_messages(&systems, &protected_users, &visible, latest_user, boundary);
         ensure!(
-            sent(&retained) + reserved_output + summary_limit + inventory_cost + CONTEXT_HEADROOM
+            sent(&retained)
+                + reserved_output
+                + calibration.conversation(summary_limit)
+                + inventory_cost
+                + CONTEXT_HEADROOM
                 < context_tokens,
             "Context budget: system and active user instructions leave no room for a summary. Original history is intact."
         );
@@ -266,7 +319,14 @@ impl<P: Provider> Agent<P> {
             summary_byte_limit,
         };
         let notes = summarizer
-            .summarize_older_messages(store, &transcript, latest_user_text, budget, emit)
+            .summarize_older_messages(
+                store,
+                &transcript,
+                latest_user_text,
+                budget,
+                must_free,
+                emit,
+            )
             .await?;
 
         let handoff = format_handoff_message(&notes, &inventory);
@@ -340,6 +400,7 @@ impl<P: Provider> Agent<P> {
         transcript: &[Message],
         latest_user_text: &str,
         budget: SummaryBudget,
+        must_free: bool,
         emit: &mut dyn FnMut(AgentEvent),
     ) -> Result<String> {
         let SummaryBudget {
@@ -352,11 +413,13 @@ impl<P: Provider> Agent<P> {
         // per line so multi-chunk fragment slicing aligns on clean message
         // boundaries.
         let mut serialized = String::from("[\n");
+        let mut ends = Vec::with_capacity(transcript.len());
         for (idx, message) in transcript.iter().enumerate() {
             if idx > 0 {
                 serialized.push_str(",\n");
             }
             serialized.push_str(&serde_json::to_string(message)?);
+            ends.push(serialized.len());
         }
         serialized.push_str("\n]");
         // Very large restored histories are handled in bounded fragments. No
@@ -365,6 +428,9 @@ impl<P: Provider> Agent<P> {
         let mut notes = String::new();
         let mut chunks = 0;
         let mut measured = None;
+        let closing = closing(&format!(
+            "Now write the updated handoff, below {summary_byte_limit} UTF-8 bytes."
+        ));
 
         while !remaining.is_empty() {
             chunks += 1;
@@ -382,12 +448,13 @@ impl<P: Provider> Agent<P> {
                 &instructions,
                 &header,
                 remaining,
+                &closing,
                 reserved,
                 context_tokens,
             )?;
             let params = FragmentSummaryParams {
                 budget,
-                instructions: &instructions,
+                closing: &closing,
                 expected: expected_handoff(end, summary_byte_limit, measured),
                 progress: SummaryProgress {
                     done: serialized.len() - remaining.len(),
@@ -396,12 +463,36 @@ impl<P: Provider> Agent<P> {
                     fragment: chunks,
                 },
             };
-            notes = self
-                .summarize_fragment(store, request, params, emit)
-                .await?;
-            // A completed fragment measures how long this model's handoffs run.
-            measured = Some(notes.len());
-            remaining = &remaining[end..];
+            let error = match self.summarize_fragment(store, request, params, emit).await {
+                Ok(summary) => {
+                    // A completed fragment measures how long this model's
+                    // handoffs run.
+                    measured = Some(summary.len());
+                    notes = summary;
+                    remaining = &remaining[end..];
+                    continue;
+                }
+                Err(error) => error,
+            };
+            let reason = match error.downcast_ref::<SummaryFailed>() {
+                Some(SummaryFailed(reason)) if must_free => reason,
+                _ => return Err(error),
+            };
+            let (kept, separator) = if notes.is_empty() {
+                ("", "")
+            } else {
+                ("the summary so far and ", "\n\n")
+            };
+            emit(AgentEvent::MemoryNotice(format!(
+                "The model could not summarize part of the earlier conversation ({reason}). Continuing with {kept}its own latest notes from that part; the full history stays saved"
+            )));
+            let done = serialized.len() - remaining.len();
+            let unread = ends.partition_point(|end| *end <= done);
+            let room = summary_byte_limit.saturating_sub(notes.len() + separator.len());
+            return Ok(format!(
+                "{notes}{separator}{}",
+                extract_notes(&transcript[unread..], room)
+            ));
         }
         Ok(notes)
     }
@@ -413,6 +504,12 @@ impl<P: Provider> Agent<P> {
         params: FragmentSummaryParams<'_>,
         emit: &mut dyn FnMut(AgentEvent),
     ) -> Result<String> {
+        let SummaryBudget {
+            context_tokens,
+            summary_limit,
+            summary_byte_limit,
+            ..
+        } = params.budget;
         let mut allowance = OutputAllowance::new(params.budget.initial_budget);
         let mut shortened = false;
         loop {
@@ -443,7 +540,7 @@ impl<P: Provider> Agent<P> {
                     // never overwrite main-turn context meters or telemetry.
                     match event {
                         Event::Delta(_) | Event::PromptProgress { .. } => {}
-                        Event::Usage(usage) => emit(AgentEvent::AuxiliaryUsage(usage)),
+                        Event::Usage(usage) => emit(self.auxiliary_usage(usage)),
                         other => emit(AgentEvent::Model(other)),
                     }
                 })
@@ -454,7 +551,7 @@ impl<P: Provider> Agent<P> {
                 Ok(message) => {
                     if let Some(reason) = validate_handoff_message(&message) {
                         store.finish_attempt(attempt, AttemptOutcome::Failed, reason)?;
-                        anyhow::bail!("{reason}; original context is intact");
+                        return Err(SummaryFailed(reason.to_owned()).into());
                     }
                     let content = message.content.as_deref().unwrap_or_default();
                     // Hidden reasoning helps the model produce the handoff,
@@ -462,37 +559,22 @@ impl<P: Provider> Agent<P> {
                     // the whole provider message here made thinking models
                     // reject a short visible handoff as oversized.
                     let size = estimate_tokens(&[Message::text(Role::Assistant, content)]);
-                    if size > params.budget.summary_limit {
+                    if size > summary_limit {
                         let reason = format!(
-                            "Compaction handoff is too long: {size} estimated tokens, limit {}",
-                            params.budget.summary_limit
+                            "Compaction handoff is too long: {size} estimated tokens, limit {summary_limit}"
                         );
                         store.finish_attempt(attempt, AttemptOutcome::Failed, &reason)?;
                         if shortened {
-                            anyhow::bail!(
-                                "{reason} after one shortening retry; original context is intact"
-                            );
+                            return Err(SummaryFailed(format!(
+                                "{reason} after one shortening retry"
+                            ))
+                            .into());
                         }
-                        // Regenerate from the original evidence, not from a
-                        // lossy or possibly enormous rejected draft. Never
-                        // truncate facts or include provisional output.
-                        request[0] = Message::text(
-                            Role::System,
-                            format!(
-                                "{} The previous handoff exceeded the size limit. Regenerate a much shorter handoff from the same evidence: at most {} UTF-8 bytes. Use brief factual bullets, no source dumps or repeated logs.",
-                                params.instructions,
-                                params.budget.summary_byte_limit / 2
-                            ),
-                        );
-                        ensure!(
-                            estimate_tokens(&request) + params.budget.reserved
-                                <= params.budget.context_tokens,
-                            "No room for a shortening retry; original context is intact"
-                        );
+                        shorten(&mut request, params.closing, summary_byte_limit);
                         shortened = true;
                         emit(AgentEvent::SummaryRecovery {
                             size,
-                            limit: params.budget.summary_limit,
+                            limit: summary_limit,
                         });
                         continue;
                     }
@@ -505,25 +587,68 @@ impl<P: Provider> Agent<P> {
                 }
                 Err(error) => {
                     store.finish_attempt(attempt, AttemptOutcome::Failed, &error.to_string())?;
-                    // The fragment was sized so `reserved` fits beside its input;
-                    // a compaction request carries no runtime block.
-                    if error.is::<OutputLimit>()
-                        && let Some(budget) =
-                            allowance.grow(params.budget.context_tokens.saturating_sub(
-                                estimate_tokens(&request).saturating_add(CONTEXT_HEADROOM),
-                            ))
-                    {
-                        emit(AgentEvent::OutputRecovery {
-                            budget,
-                            compacting: true,
-                        });
-                        continue;
+                    if !error.is::<OutputLimit>() {
+                        return Err(error).context("Compaction failed; original context is intact");
                     }
-                    return Err(error).context("Compaction failed; original context is intact");
+                    let written = match stage {
+                        SummaryStage::Writing { summary_bytes, .. } => summary_bytes,
+                        _ => 0,
+                    };
+                    // A handoff already past its size limit is not short of
+                    // room: more would only make it longer. Anything else is
+                    // given more for as long as the window has it.
+                    if written <= summary_byte_limit {
+                        let room = context_tokens.saturating_sub(
+                            estimate_tokens(&request).saturating_add(CONTEXT_HEADROOM),
+                        );
+                        if let Some(budget) = allowance.grow(room) {
+                            emit(AgentEvent::OutputRecovery {
+                                budget,
+                                compacting: true,
+                            });
+                            continue;
+                        }
+                    }
+                    if shortened {
+                        return Err(SummaryFailed(format!(
+                            "The model hit its output limit of {} tokens writing the summary, after one shortening retry",
+                            allowance.tokens()
+                        ))
+                        .into());
+                    }
+                    shorten(&mut request, params.closing, summary_byte_limit);
+                    shortened = true;
+                    emit(if written > summary_byte_limit {
+                        AgentEvent::SummaryRecovery {
+                            size: written.div_ceil(2),
+                            limit: summary_limit,
+                        }
+                    } else {
+                        AgentEvent::MemoryNotice(format!(
+                            "Summary not finished in {} tokens, all the window has room for; asking for a shorter one",
+                            allowance.tokens()
+                        ))
+                    });
                 }
             }
         }
     }
+}
+
+/// Asks for the same evidence again, much shorter: from the original fragment,
+/// not from a lossy or possibly enormous rejected draft. Only the end of the
+/// request changes, so a server that caches prompts does not read the fragment
+/// again.
+fn shorten(request: &mut [Message], closed: &str, summary_byte_limit: usize) {
+    let Some(content) = request.last_mut().and_then(|last| last.content.as_mut()) else {
+        return;
+    };
+    let kept = content.strip_suffix(closed).unwrap_or(content).len();
+    content.truncate(kept);
+    content.push_str(&closing(&format!(
+        "Your previous attempt was too long. Now write a much shorter handoff from the same evidence: at most {} UTF-8 bytes. Use brief factual bullets, no source dumps or repeated logs.",
+        summary_byte_limit / 2
+    )));
 }
 
 #[cfg(test)]

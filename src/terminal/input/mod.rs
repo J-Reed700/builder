@@ -315,6 +315,8 @@ pub struct Composer {
     history_store: Option<HistoryStore>,
     pending_clipboard_images: Vec<PathBuf>,
     image_previews: Vec<ImagePreview>,
+    /// The last line sent, and how the composer showed it.
+    submitted: Option<(String, String)>,
 }
 
 impl Drop for Composer {
@@ -359,6 +361,7 @@ impl Composer {
             history_store,
             pending_clipboard_images: Vec::new(),
             image_previews: Vec::new(),
+            submitted: None,
         };
         composer.load_persisted_history();
         composer
@@ -794,14 +797,21 @@ impl Composer {
         let expanded = file_picker::expand_attached_files(&workspace, &attached_files);
         screen.clear()?;
         let preview_width = screen.content_width;
-        self.print_submitted_preview(&text, &expanded, preview_width);
+        let shown = self.print_submitted_preview(&text, &expanded, preview_width);
         self.remember();
         self.buffer.restore(self.palette.take().unwrap_or_default());
-        if expanded.appendix.is_empty() {
-            Ok(text)
-        } else {
-            Ok(format!("{text}{}", expanded.appendix))
-        }
+        let text = format!("{text}{}", expanded.appendix);
+        self.submitted = Some((text.clone(), shown));
+        Ok(text)
+    }
+
+    /// How the composer showed `text` if it was the last line sent: a paste or
+    /// an attachment as its label, not its contents.
+    pub fn shown(&self, text: &str) -> Option<&str> {
+        self.submitted
+            .as_ref()
+            .filter(|(sent, _)| sent == text)
+            .map(|(_, shown)| shown.as_str())
     }
 
     /// Delete any clipboard temp PNGs that were removed from the draft before
@@ -816,12 +826,14 @@ impl Composer {
         }
     }
 
+    /// Echo the line sent, and return it as shown: the full-screen view puts
+    /// it in the message's card once the message is saved.
     fn print_submitted_preview(
         &self,
         text: &str,
         expanded: &file_picker::ExpandedFiles,
         preview_width: usize,
-    ) {
+    ) -> String {
         let mut meta = Vec::new();
         if self.buffer.pastes() > 0 {
             meta.push(format!(
@@ -872,7 +884,11 @@ impl Composer {
             for warning in &expanded.warnings {
                 crate::terminal::tui::out::warning(safe(warning));
             }
-            return;
+            return if label.is_empty() {
+                visible
+            } else {
+                format!("{visible}\n[{label}]")
+            };
         }
         let preview = layout::wrap(&visible, preview_width);
         println!(
@@ -899,6 +915,7 @@ impl Composer {
         for warning in &expanded.warnings {
             eprintln!("    {}", theme::warning(&safe(warning)));
         }
+        visible
     }
 
     fn workspace_dir(&self) -> PathBuf {
@@ -1822,6 +1839,20 @@ mod tests {
             Outcome::Continue
         ));
         assert_eq!(editor.buffer.content(), "/exit\n/retry\n");
+    }
+
+    #[test]
+    fn a_large_paste_is_shown_as_its_label_and_only_for_the_line_sent() {
+        let mut editor = Composer::default();
+        let pasted = "a pasted line\n".repeat(2_000);
+        editor.handle(Event::Paste(pasted.clone()), 80);
+        assert_eq!(editor.buffer.pastes(), 1);
+        let files = file_picker::expand_attached_files(std::path::Path::new("."), &[]);
+        let shown = editor.print_submitted_preview(&pasted, &files, 80);
+        assert!(shown.len() < 1_000, "{} bytes shown", shown.len());
+        editor.submitted = Some((pasted.clone(), shown.clone()));
+        assert_eq!(editor.shown(&pasted), Some(shown.as_str()));
+        assert_eq!(editor.shown("another line"), None);
     }
 
     #[test]

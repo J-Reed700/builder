@@ -497,6 +497,11 @@ pub(super) fn view(
                     window,
                 );
                 value["context"] = json!(accounting);
+                // This reads the store and asks no server. Without a
+                // configured window the size is only the default, and the page
+                // knows better from the model list.
+                value["context"]["window_known"] =
+                    json!(chat.effective.known_window(None).is_some());
             }
         }
         Err(error) => value["profile_error"] = json!(format!("{error:#}")),
