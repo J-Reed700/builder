@@ -63,8 +63,10 @@ function collectActivity() {
 // Between runs the server counts against the window the profile sets, without asking the model's
 // server. The model list has what that server reports, and the last run what it used.
 function idleContext(ctx, model, lastRun) {
-  const window = app.modelContextWindows.get(model)
-    || (ctx.window_known === false ? lastRun?.window || 0 : ctx.window);
+  const reported = app.modelContextWindows.get(model) || 0;
+  const window = ctx.window_known === false
+    ? reported || lastRun?.window || 0
+    : reported > 0 && ctx.window > 0 ? Math.min(ctx.window, reported) : (ctx.window || reported);
   return { ...ctx, window, reserved_output: Math.min(ctx.reserved_output || 0, Math.floor(window / 4)) };
 }
 
