@@ -517,7 +517,7 @@ async fn scheduled_run_applies_definition_model_override() {
         .schedule_create(&def, builder_app::scheduling::now())
         .unwrap();
     store
-        .schedule_run_now(&schedule.id, builder_app::scheduling::now())
+        .schedule_enqueue(&schedule.id, builder_app::scheduling::now())
         .unwrap();
     serve_once(home.path()).await.unwrap();
     {

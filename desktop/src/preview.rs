@@ -370,7 +370,12 @@ mod tests {
             let port = listener.local_addr().unwrap().port();
             let url = address(&format!("127.0.0.1:{port}")).unwrap();
             check(&url).await.unwrap();
-            drop(listener);
+
+            // Bound but not listening, so no other test can take the port.
+            let idle = tokio::net::TcpSocket::new_v4().unwrap();
+            idle.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let port = idle.local_addr().unwrap().port();
+            let url = address(&format!("127.0.0.1:{port}")).unwrap();
             let error = check(&url).await.unwrap_err().to_string();
             assert!(error.contains(&format!("127.0.0.1:{port}")), "{error}");
         });

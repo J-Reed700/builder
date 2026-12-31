@@ -74,12 +74,60 @@ export function detectLocalTimezone(): string {
   }
 }
 
+/** A date as a `datetime-local` input holds it, in the local time zone. */
+function toDatetimeLocal(date: Date): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const seconds = date.getSeconds();
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}${seconds ? `:${pad(seconds)}` : ''}`;
+}
+
 export function defaultOnceDatetimeLocal(nowMs: number = Date.now()): string {
   const nextHour = new Date(nowMs + 3600 * 1000);
   nextHour.setMinutes(0, 0, 0);
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${nextHour.getFullYear()}-${pad(nextHour.getMonth() + 1)}-${pad(nextHour.getDate())}T${pad(nextHour.getHours())}:${pad(nextHour.getMinutes())}`;
+  return toDatetimeLocal(nextHour);
 }
+
+export type CadenceForm =
+  | { mode: 'interval'; intervalValue: number; intervalUnit: IntervalUnit }
+  | { mode: 'once'; onceLocal: string }
+  | { mode: 'cron'; cronText: string };
+
+/**
+ * The builder fields that show a saved cadence and build the same one again.
+ * Reads the text the API accepts, and the text an older host shows a person:
+ * `Every 15m`, `Once · 2027-01-15 09:00:00 UTC`, `0 9 * * 1-5 · UTC`.
+ */
+export function cadenceToForm(cadence: string): CadenceForm {
+  const text = cadence.trim();
+  const every = text.match(/^every\s+(\d+)(m|h|d)$/i);
+  if (every) {
+    return {
+      mode: 'interval',
+      intervalValue: Number(every[1]),
+      intervalUnit: every[2].toLowerCase() as IntervalUnit,
+    };
+  }
+  const once = text.match(
+    /^(?:at|once ·)\s+(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:Z| UTC)$/i,
+  );
+  if (once) {
+    return {
+      mode: 'once',
+      onceLocal: toDatetimeLocal(new Date(`${once[1]}T${once[2]}Z`)),
+    };
+  }
+  const shown = text.match(/^(\S+(?:\s+\S+){4}) · (\S+)$/);
+  return {
+    mode: 'cron',
+    cronText: shown ? `cron ${shown[1]} ${shown[2]}` : text.replace(/^Every /, 'every '),
+  };
+}
+
+// One cron field: `*`, numbers, month and weekday names, ranges, lists, steps.
+const CRON_VALUE =
+  '(?:\\d+|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|sun|mon|tue|wed|thu|fri|sat)';
+const CRON_ITEM = `(?:\\*|${CRON_VALUE}(?:-${CRON_VALUE})?)(?:/\\d+)?`;
+const CRON_FIELD = new RegExp(`^${CRON_ITEM}(?:,${CRON_ITEM})*$`, 'i');
 
 export function buildCadenceExpression(params: {
   mode: BuilderMode;
@@ -193,15 +241,8 @@ export function validateCadenceClientSide(
   const strippedCron = text.replace(/^cron\s+/i, '').trim();
   const parts = strippedCron.split(/\s+/);
   if (parts.length === 5 || parts.length === 6) {
-    const [minField, hourField, domField, monField, dowField] = parts;
-    const cronToken = /^(\*|\d+(-\d+)?(,\d+(-\d+)?)*)(\/\d+)?$/;
-    if (
-      cronToken.test(minField) &&
-      cronToken.test(hourField) &&
-      cronToken.test(domField) &&
-      cronToken.test(monField) &&
-      cronToken.test(dowField)
-    ) {
+    const [minField, hourField] = parts;
+    if (parts.slice(0, 5).every((field) => CRON_FIELD.test(field))) {
       const parsedHour = /^\d+$/.test(hourField) ? Number(hourField) : null;
       const parsedMin = /^\d+$/.test(minField) ? Number(minField) : 0;
       if (

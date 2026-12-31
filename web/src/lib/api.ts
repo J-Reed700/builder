@@ -301,18 +301,24 @@ export function resolveServerFirstModels(options: {
   if (isServerSource) {
     source = 'server';
     entries = [...rawModels];
-    if (
-      pinnedSessionModel &&
-      !entries.some((m) => m.id === pinnedSessionModel)
-    ) {
-      entries.unshift({ id: pinnedSessionModel, context_window: null });
-    }
   } else if (rawModels.length > 0) {
     source = 'config_fallback';
     entries = [...rawModels];
   } else {
     source = 'config_fallback';
-    entries = fallbackId ? [{ id: fallbackId, context_window: null }] : [];
+    entries = [];
+  }
+  // A server may leave out a model it still accepts, such as an alias. The
+  // configured one stays offered, so a new chat never switches away from it.
+  if (fallbackId && !entries.some((m) => m.id === fallbackId)) {
+    entries.unshift({ id: fallbackId, context_window: null });
+  }
+  if (
+    isServerSource &&
+    pinnedSessionModel &&
+    !entries.some((m) => m.id === pinnedSessionModel)
+  ) {
+    entries.unshift({ id: pinnedSessionModel, context_window: null });
   }
 
   const ids = entries.map((m) => m.id);

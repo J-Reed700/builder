@@ -495,20 +495,24 @@ async fn remote_auth_origin_body_limits_and_workspace_scope_fail_closed() {
         .post("pause", json!({"run_id":"x".repeat(140*1024)}))
         .await;
     assert_eq!(oversized_other.status(), 413);
-    let oversized_run = host
-        .client
-        .post(format!("{}/api/run", host.url))
-        .header("x-builder-token", &host.token)
-        .header("origin", &host.url)
-        .header("content-type", "application/json")
-        .body(format!(
-            "{{\"prompt\":\"{}\"}}",
-            "x".repeat(21 * 1024 * 1024)
-        ))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(oversized_run.status(), 413);
+    // 20 MiB of images, the most one message carries, is under 27 MiB of base64.
+    for (mebibytes, refused) in [(27, false), (29, true)] {
+        let run = host
+            .client
+            .post(format!("{}/api/run", host.url))
+            .header("x-builder-token", &host.token)
+            .header("origin", &host.url)
+            .header("content-type", "application/json")
+            .body(format!(
+                "{{\"prompt\":\"{}\"}}",
+                "x".repeat(mebibytes * 1024 * 1024)
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert!(run.status().is_client_error());
+        assert_eq!(run.status() == 413, refused, "{mebibytes} MiB");
+    }
     let elsewhere = tempfile::tempdir().unwrap();
     let mut store = Store::open(host.home.path()).unwrap();
     let id = store
@@ -5727,22 +5731,27 @@ async fn schedules_v2_preview_create_update_run_now_and_recent_runs() {
     assert_eq!(status, 200, "{updated}");
     assert_eq!(updated["name"], "Hourly Audit");
     assert_eq!(updated["cadence"], "Every 1h");
+    assert_eq!(updated["cadence_text"], "every 1h");
     assert_eq!(updated["prompt"], "Audit dependencies");
     assert_eq!(updated["model"], "local/qwen-coder");
 
-    // 4. Pause then POST /api/schedules/{id} action: "run_now" resumes & sets next_due <= now.
+    // 4. `run_now` queues a run of a paused schedule and leaves it paused.
     let (status, paused) = host
         .post_schedule(&manage_path, json!({"action": "pause"}))
         .await;
     assert_eq!((status, paused["state"].clone()), (200, json!("paused")));
 
-    let before_run = builder_app::scheduling::now();
     let (status, triggered) = host
         .post_schedule(&manage_path, json!({"action": "run_now"}))
         .await;
     assert_eq!(status, 200, "{triggered}");
-    assert_eq!(triggered["state"], "active");
-    assert!(triggered["next_due"].as_i64().unwrap() <= before_run + 2);
+    assert_eq!(triggered["state"], "paused");
+    assert_eq!(triggered["next_due"], paused["next_due"]);
+    assert_eq!(triggered["last_status"], "queued");
+    let (status, _) = host
+        .post_schedule(&manage_path, json!({"action": "run_now"}))
+        .await;
+    assert_eq!(status, 409);
 
     // Execute one scheduler pass and verify `recent_runs` and model override!
     {
@@ -5765,6 +5774,7 @@ async fn schedules_v2_preview_create_update_run_now_and_recent_runs() {
 
     let listed = host.get("schedules").await;
     let item = &listed["schedules"][0];
+    assert_eq!(item["state"], "paused");
     let recent = item["recent_runs"].as_array().unwrap();
     assert_eq!(recent.len(), 1);
     assert_eq!(recent[0]["status"], "unverified");
@@ -6001,6 +6011,7 @@ async fn override_schema_full_file_inline_images_and_git_discard_end_to_end() {
         assert!(st.success(), "git {args:?} failed");
     };
     git(&["init", "-q", "-b", "swarm/test-branch"]);
+    git(&["config", "core.autocrlf", "false"]);
     git(&["add", "context.txt"]);
     git(&["commit", "-q", "-m", "initial"]);
 

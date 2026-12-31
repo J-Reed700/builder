@@ -2,14 +2,14 @@
 
 use crate::{commands, menu, saved::Saved};
 use anyhow::{Context, Result, bail, ensure};
-use builder::remote::{RemoteControl, RemoteOptions};
+use builder::remote::{RemoteControl, RemoteOptions, has_uncommitted_changes};
 use builder_app::agent::ApprovalMode;
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
     net::Ipv4Addr,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
@@ -130,7 +130,14 @@ fn format_home_relative(relative: &Path) -> String {
     if relative.as_os_str().is_empty() {
         "~".to_owned()
     } else {
-        format!("~{}{}", std::path::MAIN_SEPARATOR, relative.display())
+        // Joined again so a path given with `/` reads the same on Windows.
+        relative
+            .components()
+            .fold("~".to_owned(), |mut shown, component| {
+                shown.push(std::path::MAIN_SEPARATOR);
+                shown.push_str(&component.as_os_str().to_string_lossy());
+                shown
+            })
     }
 }
 
@@ -183,17 +190,7 @@ pub fn git_info(workspace: &Path) -> (Option<String>, bool) {
     let branch = std::fs::read_to_string(git_dir.join("HEAD"))
         .ok()
         .and_then(|head| parse_git_head(&head));
-    let dirty = Command::new("git")
-        .arg("-C")
-        .arg(&repo_root)
-        .args(["--no-optional-locks", "status", "--porcelain", "-unormal"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()
-        .is_some_and(|output| output.status.success() && !output.stdout.is_empty());
-    (branch, dirty)
+    (branch, has_uncommitted_changes(&repo_root))
 }
 
 /// Resolve `requested` relative to `workspace` and verify its canonical path
@@ -903,7 +900,16 @@ mod tests {
             assert_ne!(second.local_addr().unwrap().port(), port);
             drop(second);
             drop(first);
-            let again = listen(Some(port)).await.unwrap();
+            // A program another test is starting can hold the closed socket for
+            // a moment, so the port may not be free at once.
+            let mut again = listen(Some(port)).await.unwrap();
+            for _ in 0..100 {
+                if again.local_addr().unwrap().port() == port {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                again = listen(Some(port)).await.unwrap();
+            }
             assert_eq!(again.local_addr().unwrap().port(), port);
         });
     }

@@ -184,8 +184,10 @@ const ACCEPTED_IMAGE_TYPES = new Set([
   'image/webp',
   'image/gif',
 ]);
-const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+// The host's own limit for one image.
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const MAX_INLINE_IMAGES = 4;
+const NO_IMAGES: InlineImageDraft[] = [];
 const TOOL_FAIL_RX = /^(NOT RUN:|Error:|Blocked|Failed|exit [1-9])/i;
 
 function normalizeOverridesMap(
@@ -310,7 +312,9 @@ export function MissionControlApp() {
   const [commentsByKey, setCommentsByKey] = useState<
     Record<string, ComposerCommentItem[]>
   >({});
-  const [inlineImages, setInlineImages] = useState<InlineImageDraft[]>([]);
+  const [imagesByKey, setImagesByKey] = useState<
+    Record<string, InlineImageDraft[]>
+  >({});
   const [attachments, setAttachments] = useState<string[]>([]);
   const [composerDragOver, setComposerDragOver] = useState(false);
   const [inlineSuggestions, setInlineSuggestions] = useState<
@@ -373,6 +377,19 @@ export function MissionControlApp() {
   const [previewAddressInput, setPreviewAddressInput] = useState('');
   const [detectedPortUrls, setDetectedPortUrls] = useState<string[]>([]);
   const [pickingElement, setPickingElement] = useState(false);
+  const previewBarOpenRef = useRef(previewBarOpen);
+  previewBarOpenRef.current = previewBarOpen;
+  /** Hiding the bar closes the preview beside the chat with it. */
+  const togglePreview = useCallback(async () => {
+    if (!previewBarOpenRef.current) {
+      setPreviewBarOpen(true);
+      return;
+    }
+    setPreviewBarOpen(false);
+    setPreviewUrl(null);
+    setPickingElement(false);
+    await previewClose().catch(() => {});
+  }, []);
   const [availableUpdate, setAvailableUpdate] = useState<string | null>(null);
 
   // Refs for async event handlers & focus ergonomics
@@ -393,12 +410,16 @@ export function MissionControlApp() {
   const metaSyncKeyRef = useRef('');
   const runsKeyRef = useRef('');
   const postingRef = useRef<Set<string>>(new Set());
+  // What the desktop app was last told, to notice a run that ended.
+  const workingRunsRef = useRef<Set<string | null | undefined>>(new Set());
+  const toldWaitingRef = useRef<number | null>(null);
 
   const currentDraftKey = selectedSessionId || 'new';
   const promptValue = draftsByKey[currentDraftKey] ?? '';
   const queuedPrompt = queuedByKey[currentDraftKey];
   const isPostingCurrent = Boolean(postingKeys[currentDraftKey]);
   const currentComments = commentsByKey[currentDraftKey] ?? [];
+  const inlineImages = imagesByKey[currentDraftKey] ?? NO_IMAGES;
 
   const activeProfile = selectedSessionId
     ? sessionInfo?.profile || newChatProfile
@@ -521,7 +542,13 @@ export function MissionControlApp() {
   const fetchHistoryAndMeta = useCallback(
     async (
       sessionId: string,
-      opts?: { includeArchived?: boolean; older?: boolean; meta?: boolean },
+      opts?: {
+        includeArchived?: boolean;
+        older?: boolean;
+        meta?: boolean;
+        /** Show only the latest page, not joined to what is loaded. */
+        fresh?: boolean;
+      },
     ) => {
       const includeArch =
         opts?.includeArchived ?? includeArchivedRef.current;
@@ -543,9 +570,10 @@ export function MissionControlApp() {
       setEntries((prev) => {
         if (!opts?.older) {
           const firstSeq = page.entries?.[0]?.seq ?? -Infinity;
-          const map = new Map(
-            prev.filter((e) => e.seq < firstSeq).map((e) => [e.seq, e]),
-          );
+          const kept = opts?.fresh
+            ? []
+            : prev.filter((e) => e.seq < firstSeq);
+          const map = new Map(kept.map((e) => [e.seq, e]));
           for (const e of page.entries ?? []) map.set(e.seq, e);
           return [...map.values()].sort((a, b) => a.seq - b.seq);
         }
@@ -553,7 +581,7 @@ export function MissionControlApp() {
         for (const e of page.entries ?? []) map.set(e.seq, e);
         return [...map.values()].sort((a, b) => a.seq - b.seq);
       });
-      if (opts?.older || nextBeforeSeq === null) {
+      if (opts?.older || opts?.fresh || nextBeforeSeq === null) {
         setNextBeforeSeq(page.next_before ?? null);
       }
 
@@ -641,21 +669,25 @@ export function MissionControlApp() {
     async (sessionId: string | null) => {
       setMobileDrawerOpen(false);
       setChatOptionsOpen(false);
+      const switching = selectedSessionRef.current !== sessionId;
       selectedSessionRef.current = sessionId;
       setSelectedSessionId(sessionId);
-      historySyncKeyRef.current = '';
-      metaSyncKeyRef.current = '';
-      setAttachments([]);
-      setInlineSuggestions([]);
-      setNextBeforeSeq(null);
-
-      if (!sessionId) {
-        setPlanMode(false);
-        setPlanForSession('');
+      if (switching) {
+        // Nothing of the chat being left may show in, or join, the next one.
         setSessionInfo(null);
         setEntries([]);
         setTimelineTurns([]);
         setSelectedTurnIndex(0);
+        setNextBeforeSeq(null);
+      }
+      historySyncKeyRef.current = '';
+      metaSyncKeyRef.current = '';
+      setAttachments([]);
+      setInlineSuggestions([]);
+
+      if (!sessionId) {
+        setPlanMode(false);
+        setPlanForSession('');
         if (unlockedApproval !== undefined) {
           setApprovalMode(unlockedApproval);
           setUnlockedApproval(undefined);
@@ -668,8 +700,9 @@ export function MissionControlApp() {
       if (demoMode) return;
 
       try {
-        await fetchHistoryAndMeta(sessionId, { meta: true });
+        await fetchHistoryAndMeta(sessionId, { meta: true, fresh: switching });
         const info = await getSessionInfo(sessionId);
+        if (selectedSessionRef.current !== sessionId) return;
         setSessionInfo(info);
         await syncModels({
           sessionId,
@@ -717,7 +750,17 @@ export function MissionControlApp() {
           (result.states ?? []).filter((s) => Boolean(s.approval)).length +
           (result.subagent_approvals?.length ?? 0) +
           (result.mcp_app_approvals?.length ?? 0);
-        void pageActivity(waiting, false).catch(() => {});
+        const working = new Set(
+          (result.states ?? []).filter(isRunActive).map((s) => s.run_id),
+        );
+        const finished = [...workingRunsRef.current].some(
+          (id) => !working.has(id),
+        );
+        workingRunsRef.current = working;
+        if (finished || waiting !== toldWaitingRef.current) {
+          toldWaitingRef.current = waiting;
+          void pageActivity(waiting, finished).catch(() => {});
+        }
       }
 
       const allRunsKey = (result.states ?? [])
@@ -855,7 +898,9 @@ export function MissionControlApp() {
     postingRef.current.clear();
     setCommentsByKey({});
     setAttachments([]);
-    setInlineImages([]);
+    setImagesByKey({});
+    workingRunsRef.current = new Set();
+    toldWaitingRef.current = null;
     setInspectorOpen(false);
     setMobileDrawerOpen(false);
     setBannerError(null);
@@ -1093,6 +1138,7 @@ export function MissionControlApp() {
     void fetchHistoryAndMeta(selectedSessionId, {
       includeArchived: includeArchivedMessages,
       meta: false,
+      fresh: true,
     });
   }, [includeArchivedMessages]);
 
@@ -1170,14 +1216,15 @@ export function MissionControlApp() {
           ]);
           updateDraftForKey(key, '');
           setCommentsByKey((prev) => ({ ...prev, [key]: [] }));
-          setInlineImages([]);
+          setImagesByKey((prev) => ({ ...prev, [key]: [] }));
           setAttachments([]);
         }
         return;
       }
 
       const wasQueuedSend =
-        operation.action === 'message' && queuedByKey[key] === rawSubmitted;
+        operation.action === 'message' && 
+        queuedByKey[key]?.trim() === rawSubmitted.trim();
 
       postingRef.current.add(key);
       setPostingKeys((prev) => ({ ...prev, [key]: true }));
@@ -1211,7 +1258,8 @@ export function MissionControlApp() {
         // Clear draft ONLY if the user hasn't edited it to something else while saving
         if (sendsMessage) {
           setDraftsByKey((prev) => {
-            if (prev[key] !== rawSubmitted) return prev;
+            // The composer sends its text trimmed.
+            if ((prev[key] ?? '').trim() !== rawSubmitted.trim()) return prev;
             const copy = { ...prev };
             delete copy[key];
             return copy;
@@ -1221,12 +1269,13 @@ export function MissionControlApp() {
             delete copy[key];
             return copy;
           });
-          setInlineImages([]);
+          setImagesByKey((prev) => ({ ...prev, [key]: [] }));
           setAttachments([]);
         }
         if (wasQueuedSend) {
           setQueuedByKey((prev) => {
-            if (prev[key] !== rawSubmitted) return prev;
+            // The composer sends its text trimmed.
+            if ((prev[key] ?? '').trim() !== rawSubmitted.trim()) return prev;
             const copy = { ...prev };
             delete copy[key];
             return copy;
@@ -1438,7 +1487,7 @@ export function MissionControlApp() {
           void openSession(null);
           break;
         case 'preview-toggle':
-          setPreviewBarOpen((v) => !v);
+          void togglePreview();
           break;
         case 'preview-reload':
           void previewReload();
@@ -1967,12 +2016,14 @@ export function MissionControlApp() {
   // --------------------------------------------------------------------------
   const ingestImageFiles = useCallback(
     (fileList: File[]) => {
+      // Reading takes a moment; the image belongs to the chat it was added in.
+      const key = selectedSessionRef.current || 'new';
       const images = fileList.filter((f) => ACCEPTED_IMAGE_TYPES.has(f.type));
       if (images.length === 0) return;
 
       for (const file of images) {
         if (file.size > MAX_IMAGE_BYTES) {
-          setBannerError(`Image "${file.name}" exceeds 10 MiB limit.`);
+          setBannerError(`Image "${file.name}" exceeds the 5 MiB limit.`);
           continue;
         }
         const reader = new FileReader();
@@ -1980,18 +2031,22 @@ export function MissionControlApp() {
           const dataUrl =
             typeof reader.result === 'string' ? reader.result : '';
           if (!dataUrl) return;
-          setInlineImages((prev) => {
-            if (prev.length >= MAX_INLINE_IMAGES) return prev;
-            return [
+          setImagesByKey((prev) => {
+            const held = prev[key] ?? [];
+            if (held.length >= MAX_INLINE_IMAGES) return prev;
+            return {
               ...prev,
-              {
-                id: createRequestId(),
-                name: file.name || `clipboard-${Date.now()}.png`,
-                data: dataUrl,
-                sizeBytes: file.size,
-                mimeType: file.type,
-              },
-            ];
+              [key]: [
+                ...held,
+                {
+                  id: createRequestId(),
+                  name: file.name || `clipboard-${Date.now()}.png`,
+                  data: dataUrl,
+                  sizeBytes: file.size,
+                  mimeType: file.type,
+                },
+              ],
+            };
           });
         };
         reader.readAsDataURL(file);
@@ -2016,6 +2071,20 @@ export function MissionControlApp() {
     event.preventDefault();
     setComposerDragOver(false);
     ingestImageFiles(Array.from(event.dataTransfer?.files ?? []));
+  };
+
+  /** Send what the composer holds; attachments alone get a line of their own. */
+  const submitComposer = () => {
+    const prompt =
+      promptValue.trim() ||
+      (currentComments.some((item) => !isElementAttachment(item))
+        ? 'Address the attached review comments.'
+        : currentComments.length > 0
+          ? 'Look at the attached page elements.'
+          : inlineImages.length > 0
+            ? 'Analyze the attached image.'
+            : '');
+    if (prompt) void executeRun({ action: 'message', prompt });
   };
 
   const handleComposerKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
@@ -2056,16 +2125,7 @@ export function MissionControlApp() {
     ) {
       event.preventDefault();
       if (!isCompacting && isBusy) return;
-      if (
-        promptValue.trim() ||
-        currentComments.length > 0 ||
-        inlineImages.length > 0
-      ) {
-        void executeRun({
-          action: 'message',
-          prompt: promptValue.trim() || 'Analyze the attached image.',
-        });
-      }
+      submitComposer();
     }
   };
 
@@ -3117,7 +3177,7 @@ export function MissionControlApp() {
                   size="xs"
                   aria-pressed={previewBarOpen}
                   leftIcon={<Globe className="h-3.5 w-3.5" />}
-                  onClick={() => setPreviewBarOpen((v) => !v)}
+                  onClick={() => void togglePreview()}
                 >
                   {!inspectorOpen && <span className="hidden sm:inline">Preview</span>}
                 </Button>
@@ -3297,7 +3357,7 @@ export function MissionControlApp() {
             className="conversation min-h-0 flex-1 overflow-y-auto px-4 py-5 sm:px-7"
           >
             <div className="mx-auto flex max-w-3xl flex-col gap-4">
-              {entries.length === 0 && !isBusy && (
+              {entries.length === 0 && !isBusy && (!selectedSessionId || sessionInfo) && (
                 <div
                   id="empty"
                   className="flex flex-col items-center justify-center gap-3 py-16 text-center"
@@ -4109,12 +4169,7 @@ export function MissionControlApp() {
                     variant="ghost"
                     size="icon-sm"
                     aria-label="Close preview"
-                    onClick={async () => {
-                      if (previewUrl) await previewClose().catch(() => {});
-                      setPreviewUrl(null);
-                      setPickingElement(false);
-                      setPreviewBarOpen(false);
-                    }}
+                    onClick={() => void togglePreview()}
                   >
                     <X className="h-3.5 w-3.5" />
                   </Button>
@@ -4184,17 +4239,7 @@ export function MissionControlApp() {
                   onSubmit={(e) => {
                     e.preventDefault();
                     if (canStopRun) return;
-                    if (
-                      promptValue.trim() ||
-                      currentComments.length > 0 ||
-                      inlineImages.length > 0
-                    ) {
-                      void executeRun({
-                        action: 'message',
-                        prompt:
-                          promptValue.trim() || 'Analyze the attached image.',
-                      });
-                    }
+                    submitComposer();
                   }}
                 >
                   <label htmlFor="prompt" className="sr-only">
@@ -4288,9 +4333,12 @@ export function MissionControlApp() {
                           <button
                             type="button"
                             onClick={() =>
-                              setInlineImages((prev) =>
-                                prev.filter((i) => i.id !== img.id),
-                              )
+                              setImagesByKey((prev) => ({
+                                ...prev,
+                                [currentDraftKey]: (
+                                  prev[currentDraftKey] ?? []
+                                ).filter((i) => i.id !== img.id),
+                              }))
                             }
                             aria-label={`Remove ${img.name}`}
                             className="cursor-pointer text-muted hover:text-rose"

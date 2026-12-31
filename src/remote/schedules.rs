@@ -20,8 +20,8 @@ use axum::{
     routing::get,
 };
 use builder_core::domain::schedule::{
-    Access, Definition, RunStatus, Schedule, ScheduleRepository, ScheduleState, format_cadence,
-    parse_cadence_text,
+    Access, Definition, RunStatus, Schedule, ScheduleRepository, ScheduleState, cadence_text,
+    format_cadence, parse_cadence_text,
 };
 use builder_store::{RequestedSchedule, Store};
 use serde::{Deserialize, Deserializer};
@@ -149,6 +149,7 @@ fn schedule_body(
         "id": schedule.id,
         "name": definition.name,
         "cadence": format_cadence(&definition.cadence),
+        "cadence_text": cadence_text(&definition.cadence),
         "prompt": definition.prompt,
         "profile": definition.profile,
         "model": definition.model,
@@ -424,7 +425,15 @@ async fn manage(
             }
             ManageRequest::RunNow => {
                 admit_schedule(options.approval, schedule.definition.access)?;
-                let updated = store.schedule_run_now(&schedule.id, now)?;
+                if store
+                    .schedule_runs(&schedule.id, 1)?
+                    .iter()
+                    .any(|run| matches!(run.status, RunStatus::Queued | RunStatus::Running))
+                {
+                    return Err(ApiError::conflict("This schedule already has pending work"));
+                }
+                store.schedule_enqueue(&schedule.id, now)?;
+                let updated = store.schedule_get(&schedule.id)?;
                 Ok(Json(schedule_body(store, options, &updated)?).into_response())
             }
             ManageRequest::Update {

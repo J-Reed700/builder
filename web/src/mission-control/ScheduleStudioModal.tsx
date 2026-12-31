@@ -44,6 +44,7 @@ import {
   QUICK_PRESETS,
   WEEKDAYS,
   buildCadenceExpression,
+  cadenceToForm,
   defaultOnceDatetimeLocal,
   detectLocalTimezone,
   validateCadenceClientSide,
@@ -68,14 +69,6 @@ function normalizeStateName(state: ScheduleItem['state']): string {
     return String(state.state);
   }
   return 'active';
-}
-
-function normalizeAccessChoice(
-  access: ScheduleAccess,
-): 'read_only' | 'ask' | 'trust' {
-  if (access === 'read-only' || access === 'read_only') return 'read_only';
-  if (access === 'trust') return 'trust';
-  return 'ask';
 }
 
 export interface ScheduleStudioModalProps {
@@ -118,9 +111,7 @@ export function ScheduleStudioModal({
   const [prompt, setPrompt] = useState('');
   const [selectedProfile, setSelectedProfile] = useState('__default__');
   const [selectedModel, setSelectedModel] = useState('');
-  const [access, setAccess] = useState<'read_only' | 'ask' | 'trust'>(
-    'read_only',
-  );
+  const [access, setAccess] = useState<ScheduleAccess>('read_only');
 
   const [models, setModels] = useState<ModelCatalogEntry[]>(fallbackModels);
   const [modelSource, setModelSource] = useState<ModelSource>('server');
@@ -311,16 +302,17 @@ export function ScheduleStudioModal({
     setPrompt(item.prompt);
     setSelectedProfile(item.profile || '__default__');
     setSelectedModel(item.model ?? '');
-    setAccess(normalizeAccessChoice(item.access));
+    setAccess(item.access);
 
-    const everyMatch = item.cadence.match(/^every\s+(\d+)\s*(m|h|d)/i);
-    if (everyMatch) {
-      setMode('interval');
-      setIntervalValue(Number(everyMatch[1]));
-      setIntervalUnit(everyMatch[2].toLowerCase() as IntervalUnit);
+    const form = cadenceToForm(item.cadence_text ?? item.cadence);
+    setMode(form.mode);
+    if (form.mode === 'interval') {
+      setIntervalValue(form.intervalValue);
+      setIntervalUnit(form.intervalUnit);
+    } else if (form.mode === 'once') {
+      setOnceLocal(form.onceLocal);
     } else {
-      setMode('cron');
-      setCronText(item.cadence);
+      setCronText(form.cronText);
     }
   };
 
@@ -822,20 +814,13 @@ export function ScheduleStudioModal({
               <span className="text-xs font-medium text-muted">
                 Unattended Permissions
               </span>
-              <SegmentedControl<'read_only' | 'ask' | 'trust'>
+              <SegmentedControl<ScheduleAccess>
                 value={access}
                 onValueChange={setAccess}
                 fullWidth
                 size="sm"
                 options={[
                   { value: 'read_only', label: 'Read-only' },
-                  {
-                    value: 'ask',
-                    label: 'Ask',
-                    disabled: maxRank < 1,
-                    title:
-                      maxRank < 1 ? 'Host started in read-only mode' : undefined,
-                  },
                   {
                     value: 'trust',
                     label: 'Trust',

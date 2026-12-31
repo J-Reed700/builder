@@ -127,6 +127,20 @@ describe('React 19 Studio Dialogs & Rust Wire-Contract Fixtures', () => {
       schedulesFixture.schedules[0].prompt,
     );
 
+    // Editing the cron schedule offers a cadence the host accepts, unchanged.
+    const button = (name) =>
+      [...dialog.querySelectorAll('button')].filter(
+        (b) => (b.getAttribute('aria-label') || b.textContent).trim() === name,
+      );
+    expect(button('Ask')).toHaveLength(0);
+    await act(async () => {
+      button('Edit')[1].click();
+    });
+    expect(document.getElementById('sched-cadence').value).toBe(
+      'cron 0 9 * * 1-5 America/Chicago',
+    );
+    expect(dialog.textContent).not.toContain('Invalid cadence');
+
     const cadenceInput = document.getElementById('sched-cadence');
     await act(async () => {
       setInputValue(cadenceInput, 'tortillas');

@@ -71,6 +71,36 @@ describe('Schedule Cadence Builder & Client Validator (web/src/lib/cadence.ts)',
     );
   });
 
+  test('cadenceToForm fills the builder with a cadence that builds the same schedule', () => {
+    const base = {
+      intervalValue: 1,
+      intervalUnit: 'm',
+      timeOfDay: '09:00',
+      weekdays: [1],
+      onceLocal: '',
+      cronText: '',
+      timezone: 'UTC',
+    };
+    const now = Date.parse('2027-01-10T12:00:00Z');
+    for (const [saved, mode, built] of [
+      ['every 15m', 'interval', 'every 15m'],
+      ['Every 2h', 'interval', 'every 2h'],
+      ['every 90s', 'cron', 'every 90s'],
+      ['Every 90s', 'cron', 'every 90s'],
+      ['at 2027-01-15T09:00:00Z', 'once', 'at 2027-01-15T09:00:00.000Z'],
+      ['Once · 2027-01-15 09:00:30 UTC', 'once', 'at 2027-01-15T09:00:30.000Z'],
+      ['cron 0 9 * * 1-5 America/Chicago', 'cron', 'cron 0 9 * * 1-5 America/Chicago'],
+      ['0 9 * * MON-FRI · UTC', 'cron', 'cron 0 9 * * MON-FRI UTC'],
+      ['cron 0-30/5,45 9 1 jan * UTC', 'cron', 'cron 0-30/5,45 9 1 jan * UTC'],
+    ]) {
+      const form = cadence.cadenceToForm(saved);
+      expect(form.mode).toBe(mode);
+      const text = cadence.buildCadenceExpression({ ...base, ...form });
+      expect(text).toBe(built);
+      expect(cadence.validateCadenceClientSide(text, now).valid).toBe(true);
+    }
+  });
+
   test('validateCadenceClientSide blocks invalid strings like "tortillas" and computes next runs', () => {
     const now = Date.parse('2027-01-10T12:00:00Z');
 

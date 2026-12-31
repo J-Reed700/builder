@@ -241,6 +241,17 @@ describe('Typed Host API & Server-First Model Discovery (web/src/lib/api.ts)', (
     });
     expect(firstSel.selectedModel).toBe('only-server-model');
 
+    // A configured model the server does not list stays offered and selected.
+    const unlisted = api.resolveServerFirstModels({
+      response: {
+        source: 'server',
+        configured_model: 'my-alias',
+        models: [{ id: 'other-model', context_window: 32768 }],
+      },
+    });
+    expect(unlisted.models.map((m) => m.id)).toEqual(['my-alias', 'other-model']);
+    expect(unlisted.selectedModel).toBe('my-alias');
+
     // 3. Config fallback with response models vs configuredFallback vs empty
     const cfgWithModels = api.resolveServerFirstModels({
       response: {

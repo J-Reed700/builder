@@ -429,7 +429,7 @@ export interface ApprovalReplyRequest {
 // Schedules 2.0, Project Memories 2.0, Files, Changes, MCP Apps & Diagnostics
 // ----------------------------------------------------------------------------
 
-export type ScheduleAccess = 'read_only' | 'read-only' | 'ask' | 'trust';
+export type ScheduleAccess = 'read_only' | 'trust';
 
 export type ScheduleState =
   | 'active'
@@ -450,7 +450,10 @@ export interface ScheduleRunRecord {
 export interface ScheduleItem {
   id: string;
   name?: string | null;
+  /** How the cadence reads to a person. */
   cadence: string;
+  /** The cadence as create and update accept it; older hosts leave it out. */
+  cadence_text?: string;
   prompt: string;
   profile: string;
   model?: string | null;

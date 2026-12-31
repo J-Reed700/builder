@@ -12,9 +12,8 @@ pub const MAX_WIRE_MESSAGE: usize = MAX_RESPONSE_BODY * 2 + 16 * 1024;
 
 /// The web client the host and the gateway both serve, from this one table:
 /// path, content type and bytes.
-/// `js/app.js` is the entry module `index.html` loads; the rest are the modules
-/// it imports, `js/core/` the shared leaves and `js/areas/` one module per area,
-/// each at the path its `import` names.
+/// `js/app.js` is the bundle `index.html` loads, built from `web/src` by
+/// `npm run build:web`.
 pub const WEB_CLIENT: &[(&str, &str, &str)] = &[
     (
         "/",
@@ -245,26 +244,6 @@ mod tests {
             ])),
             None
         );
-    }
-
-    /// `js/core/` holds the leaves the areas share, so a leaf imports only
-    /// other leaves (ARCHITECTURE.md).
-    #[test]
-    fn a_core_leaf_imports_only_other_leaves() {
-        for (path, _, body) in WEB_CLIENT
-            .iter()
-            .filter(|(path, ..)| path.starts_with("/js/core/"))
-        {
-            let outside: Vec<String> = imports(path, body)
-                .into_iter()
-                .filter(|imported| !imported.starts_with("/js/core/"))
-                .collect();
-            assert_eq!(
-                outside,
-                Vec::<String>::new(),
-                "{path} imports outside js/core/"
-            );
-        }
     }
 
     #[test]

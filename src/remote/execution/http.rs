@@ -39,9 +39,11 @@ use uuid::Uuid;
 
 /// The most a run's message may hold, in bytes.
 pub(crate) const MAX_PROMPT_BYTES: usize = 64 * 1024;
-/// Maximum JSON body size for `/api/run` so pasted base64 inline images fit
-/// while all other API routes keep the 128 KiB default limit.
-const RUN_BODY_LIMIT: usize = 20 * 1024 * 1024;
+/// Maximum JSON body size for `/api/run`: every image one message may carry,
+/// which base64 makes a third larger, and room for the rest of the request.
+/// All other API routes keep the 128 KiB default limit.
+const RUN_BODY_LIMIT: usize =
+    (builder_core::domain::image::MAX_MESSAGE_IMAGE_BYTES as usize).div_ceil(3) * 4 + 1024 * 1024;
 /// Minimum coalescing window between rapid SSE status pushes so token bursts
 /// stay smooth without flooding the browser.
 const SSE_COALESCE: Duration = Duration::from_millis(30);
