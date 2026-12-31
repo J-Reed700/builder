@@ -96,6 +96,57 @@ const EXCERPTS_CHARS: usize = 16_000;
 /// Characters every artifact shows, however many there are.
 const EXCERPT_FLOOR: usize = 120;
 
+fn anchor_preview(text: &str) -> String {
+    const MAX_CHARS: usize = 80;
+    let redacted = crate::security::redact::redact_secrets(text);
+    let single_line = redacted.replace('\r', "\\r").replace('\n', "\\n");
+    let mut chars = single_line.chars();
+    let shown: String = chars.by_ref().take(MAX_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{shown}…")
+    } else {
+        shown
+    }
+}
+
+fn anchor_match_error(path: &str, content: &str, text: &str) -> Option<String> {
+    const MAX_REPORTED_LINES: usize = 5;
+    let mut total = 0usize;
+    let mut lines = Vec::new();
+    let mut line = 1usize;
+    let mut last_offset = 0usize;
+    for (offset, _) in content.match_indices(text) {
+        total += 1;
+        if lines.len() < MAX_REPORTED_LINES {
+            line += content[last_offset..offset]
+                .bytes()
+                .filter(|&b| b == b'\n')
+                .count();
+            last_offset = offset;
+            lines.push(line);
+        }
+    }
+    if total == 1 {
+        return None;
+    }
+    let preview = anchor_preview(text);
+    if total == 0 {
+        Some(format!(
+            "{path}: anchor {preview:?} matched 0 times (not found or changed); retry with exact text from the file or selector {{\"kind\":\"file\"}}"
+        ))
+    } else {
+        let line_list = lines
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let suffix = if total > lines.len() { ", …" } else { "" };
+        Some(format!(
+            "{path}: anchor {preview:?} is ambiguous ({total} matches at lines {line_list}{suffix}); retry with a longer unique snippet or selector {{\"kind\":\"file\"}}"
+        ))
+    }
+}
+
 pub fn observe(workspace: &Workspace, artifacts: &[Artifact]) -> Result<Vec<Observation>> {
     ensure!(
         !artifacts.is_empty(),
@@ -103,6 +154,7 @@ pub fn observe(workspace: &Workspace, artifacts: &[Artifact]) -> Result<Vec<Obse
     );
     let share = (EXCERPTS_CHARS / artifacts.len()).clamp(EXCERPT_FLOOR, EXCERPT_CHARS);
     let mut observations = Vec::new();
+    let mut selector_errors = Vec::new();
     for artifact in artifacts {
         ensure!(artifact.path.len() <= 1024, "Path exceeds limit");
         let content = workspace.read(&workspace.resolve(&artifact.path)?)?;
@@ -111,24 +163,31 @@ pub fn observe(workspace: &Workspace, artifacts: &[Artifact]) -> Result<Vec<Obse
             Selector::JsonPointer { pointer } => {
                 ensure!(
                     pointer.len() <= 1000 && (pointer.is_empty() || pointer.starts_with('/')),
-                    "Invalid JSON pointer"
+                    "{}: invalid JSON pointer {pointer:?}",
+                    artifact.path
                 );
                 let value: Value = serde_json::from_str(&content)?;
-                serde_json::to_string(
-                    value
-                        .pointer(pointer)
-                        .context("JSON contract no longer exists")?,
-                )?
+                match value.pointer(pointer) {
+                    Some(found) => serde_json::to_string(found)?,
+                    None => {
+                        selector_errors.push(format!(
+                            "{}: JSON pointer {pointer:?} not found; retry with an existing pointer or selector {{\"kind\":\"file\"}}",
+                            artifact.path
+                        ));
+                        continue;
+                    }
+                }
             }
             Selector::Anchor { text } => {
                 ensure!(
                     !text.is_empty() && text.len() <= 8000,
-                    "Anchor needs 1–8000 bytes"
+                    "{}: anchor needs 1–8000 bytes",
+                    artifact.path
                 );
-                ensure!(
-                    content.matches(text).count() == 1,
-                    "Source anchor changed or is ambiguous; locate it again"
-                );
+                if let Some(error) = anchor_match_error(&artifact.path, &content, text) {
+                    selector_errors.push(error);
+                    continue;
+                }
                 text.clone()
             }
         };
@@ -142,6 +201,19 @@ pub fn observe(workspace: &Workspace, artifacts: &[Artifact]) -> Result<Vec<Obse
             source_hash: digest(content.as_bytes()),
             excerpt,
         });
+    }
+    if !selector_errors.is_empty() {
+        const MAX_REPORTED_ERRORS: usize = 8;
+        let extra = selector_errors.len().saturating_sub(MAX_REPORTED_ERRORS);
+        let mut message = selector_errors
+            .into_iter()
+            .take(MAX_REPORTED_ERRORS)
+            .collect::<Vec<_>>()
+            .join("; ");
+        if extra > 0 {
+            message.push_str(&format!("; … and {extra} more selector errors"));
+        }
+        anyhow::bail!("{message}");
     }
     Ok(observations)
 }
@@ -745,7 +817,7 @@ fn definition_with_operations(settings: &PipelineSettings, operations: &[&str]) 
     for &operation in operations {
         descriptions.push(match operation {
             "plan"=>"plan(criteria): fixed acceptance criteria for this user turn",
-            "observe"=>"observe(artifacts): source evidence; selectors file, json_pointer(pointer), anchor(text)",
+            "observe"=>"observe(artifacts): source evidence; selectors file, json_pointer(pointer), or anchor(text matching exactly once in the file)",
             "symbols"=>"symbols(query, optional glob): Rust AST declarations/references; lexical candidates for other languages",
             "semantic"=>"semantic(server,args,path,line,character,feature): approved installed stdio LSP server; zero-based UTF-16 positions; feature definition/references/diagnostics",
             "hypothesis"=>"hypothesis(claim,falsification,evidence_ids): proposed explanation citing fresh observe IDs",
@@ -941,5 +1013,49 @@ mod tests {
         let snapshot = Snapshot::capture(&workspace).unwrap();
         assert!(snapshot.entries.contains_key("lib.rs"));
         assert!(!snapshot.entries.contains_key(".builder.toml"));
+    }
+
+    #[test]
+    fn observe_reports_ambiguous_missing_and_batched_anchor_failures_with_recovery_details() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("runs.rs"),
+            "fn a() {\n    let helper_engaged = true;\n    use_it(helper_engaged);\n    helper_engaged\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("secret.rs"),
+            "let token = \"other\";\n",
+        )
+        .unwrap();
+        let workspace = Workspace::unenforced(dir.path()).unwrap();
+
+        let err = observe(
+            &workspace,
+            &[
+                Artifact {
+                    path: "runs.rs".into(),
+                    selector: Selector::Anchor {
+                        text: "helper_engaged".into(),
+                    },
+                },
+                Artifact {
+                    path: "secret.rs".into(),
+                    selector: Selector::Anchor {
+                        text: "sk-ant-api03-abcdefghijklmnop1234567890".into(),
+                    },
+                },
+            ],
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(err.contains("runs.rs"), "{err}");
+        assert!(err.contains("3 matches at lines 2, 3, 4"), "{err}");
+        assert!(err.contains("longer unique snippet"), "{err}");
+        assert!(err.contains("secret.rs"), "{err}");
+        assert!(err.contains("matched 0 times"), "{err}");
+        assert!(!err.contains("sk-ant-api03"), "{err}");
+        assert!(err.contains("[REDACTED:ANTHROPIC_KEY]"), "{err}");
     }
 }

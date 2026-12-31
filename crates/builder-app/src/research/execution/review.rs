@@ -292,11 +292,15 @@ fn current_checks<'a>(
         .iter()
         .map(|id| {
             let check = recorded_check(records, session, id, "Review")?;
+            let run = latest_run(check.record, records);
+            ensure!(
+                run.passed(),
+                "Review check {id:?} did not pass its latest run; fix the failure and record a passing verify before reviewing"
+            );
             ensure!(
                 verification_fresh(check.record, workspace, Some(&snapshot.hash), records),
-                "Review requires current passing real-workspace checks; recheck stale ones first"
+                "Review check {id:?} is stale (workspace changed or a later run of the same command failed); run research recheck with verification_id {id:?} before reviewing"
             );
-            let run = latest_run(check.record, records);
             Ok((check, run))
         })
         .collect()

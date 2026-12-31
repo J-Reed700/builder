@@ -9,7 +9,14 @@ pub(super) fn identifier(record: &Record) -> String {
     format!("{}:{}", record.session, record.call_id)
 }
 pub(super) fn lookup<'a>(records: &'a [Record], session: &str, id: &str) -> Result<&'a Record> {
-    records.iter().find(|r|identifier(r)==id || (r.session==session&&r.call_id==id)).context("Evidence missing, rewound, failed, or outside the configured retrieval window; run a fresh observation/check")
+    records
+        .iter()
+        .find(|r| identifier(r) == id || (r.session == session && r.call_id == id))
+        .with_context(|| {
+            format!(
+                "Evidence record {id:?} not found (missing, rewound, failed, or outside the configured retrieval window); run a fresh observation/check and copy its returned record_id"
+            )
+        })
 }
 /// A verify record, with the check it recorded.
 pub(super) struct RecordedCheck<'a> {

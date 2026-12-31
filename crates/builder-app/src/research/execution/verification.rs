@@ -54,9 +54,13 @@ pub(super) fn hypothesis<S: ResearchRepository>(
     for id in evidence_ids {
         let record = lookup(&records, ctx.session, id)?;
         ensure!(
-            matches!(record.request, Request::Observe { .. })
-                && execution::fresh(ctx.workspace, &observations(record)?),
-            "Hypothesis evidence is stale or not an observation"
+            matches!(record.request, Request::Observe { .. }),
+            "Hypothesis evidence {id:?} is a `{}` record, not an `observe` record; run research observe first and pass its record_id",
+            record.request.operation()
+        );
+        ensure!(
+            execution::fresh(ctx.workspace, &observations(record)?),
+            "Hypothesis evidence {id:?} is stale (observed source changed since it was recorded); re-run research observe on the current source and pass the new record_id"
         );
     }
     Ok(json!({
@@ -78,12 +82,11 @@ pub(super) async fn verify<S: ResearchRepository>(
     text_bound("criterion", criterion, 1200)?;
     if let Some(id) = hypothesis_id {
         let records = load_records(ctx)?;
+        let record = lookup(&records, ctx.session, id)?;
         ensure!(
-            matches!(
-                lookup(&records, ctx.session, id)?.request,
-                Request::Hypothesis { .. }
-            ),
-            "Expected a hypothesis ID"
+            matches!(record.request, Request::Hypothesis { .. }),
+            "verify hypothesis_id {id:?} is a `{}` record, not a `hypothesis` record",
+            record.request.operation()
         );
     }
     let mut result = measure(
@@ -137,7 +140,8 @@ pub(super) async fn candidate_test<S: ResearchRepository>(
     let hypothesis = lookup(&records, ctx.session, hypothesis_id)?;
     ensure!(
         matches!(hypothesis.request, Request::Hypothesis { .. }),
-        "Expected hypothesis ID"
+        "candidate_test hypothesis_id {hypothesis_id:?} is a `{}` record, not a `hypothesis` record",
+        hypothesis.request.operation()
     );
     let mut result = execution::candidate_with_settings(
         ctx.workspace,
@@ -163,7 +167,10 @@ pub(super) async fn candidate_apply<S: ResearchRepository>(
         "Apply candidates only in their originating session"
     );
     let Request::CandidateTest { patches, .. } = &candidate.request else {
-        anyhow::bail!("Expected a candidate result");
+        anyhow::bail!(
+            "candidate_apply candidate_id {candidate_id:?} is a `{}` record, not a `candidate_test` record",
+            candidate.request.operation()
+        );
     };
     ensure!(
         candidate.result["passed"] == true,
@@ -237,7 +244,7 @@ pub(super) fn learn<S: ResearchRepository>(
                 Some(&snapshot.hash),
                 &records,
             ),
-            "Learning requires a fresh passing real-workspace verification; candidates, stale checks, and model analyses cannot qualify"
+            "Verification {id:?} is not a fresh passing real-workspace verify check; candidates, stale checks, failed checks, and model analyses cannot qualify for learn"
         );
     }
     Ok(json!({
@@ -277,10 +284,55 @@ pub(super) fn finish<S: ResearchRepository + JournalRepository>(
                 snapshot: snapshot.as_ref(),
             },
         )?;
-        ensure!(
-            state["ready_to_finish_verified"] == true,
-            "Cannot finish verified: missing, stale, failed, or insufficiently reviewed checks"
-        );
+        if state["ready_to_finish_verified"] != true {
+            let mut reasons = Vec::new();
+            if !ctx.settings.verification {
+                reasons.push("verification is disabled by pipeline configuration".to_owned());
+            }
+            if state["criteria"].as_array().is_none_or(Vec::is_empty) {
+                reasons.push("no acceptance criteria planned (call research plan first)".to_owned());
+            }
+            if let Some(missing) = state["missing_criteria"].as_array()
+                && !missing.is_empty()
+            {
+                let preview = missing
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .take(3)
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                let more = missing.len().saturating_sub(3);
+                let extra = if more > 0 {
+                    format!(" (+{more} more)")
+                } else {
+                    String::new()
+                };
+                reasons.push(format!("missing fresh passing checks for: {preview}{extra}"));
+            }
+            if let Some(checks) = state["checks"].as_array() {
+                let stale_ids: Vec<&str> = checks
+                    .iter()
+                    .filter(|c| c["last_run_passed"] == true && c["fresh_passing"] != true)
+                    .filter_map(|c| c["id"].as_str())
+                    .take(4)
+                    .collect();
+                if !stale_ids.is_empty() {
+                    reasons.push(format!("stale checks to recheck: {}", stale_ids.join(", ")));
+                }
+            }
+            if state["review_required"] == true && state["independent_review_fresh"] != true {
+                reasons.push(
+                    "fresh adequate independent review required (call research review with current passing verification_ids)"
+                        .to_owned(),
+                );
+            }
+            let detail = if reasons.is_empty() {
+                "missing, stale, failed, or insufficiently reviewed checks".to_owned()
+            } else {
+                reasons.join("; ")
+            };
+            anyhow::bail!("Cannot finish verified: {detail}");
+        }
     }
     Ok(json!({
         "outcome": outcome,

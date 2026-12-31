@@ -56,6 +56,7 @@ pub struct SessionMeta {
     pub context_used: usize,
     pub context_limit: Option<usize>,
     pub routing_summary: Vec<(String, String)>,
+    pub review_panel: Vec<String>,
 }
 
 /// Live progress indicator shown above the composer during an active turn.
