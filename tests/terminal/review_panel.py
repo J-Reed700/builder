@@ -146,7 +146,7 @@ max_output_tokens = 1024
             # The session approves every command, but plan mode refuses them all.
             mark = len(terminal.output)
             terminal.send("/plan on\r")
-            after = terminal.expect("PLAN ON", mark)
+            after = terminal.expect("◈ Plan", mark)
             terminal.send("/review --models runner\r")
             after = terminal.expect("runner · no findings", after, timeout=20)
             terminal.expect("Ask Buildog", after)

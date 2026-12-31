@@ -137,7 +137,7 @@ Send the request again with `confirm: true`.
 | `GET /api/changes` | Uncommitted Git changes |
 | `GET /api/schedules`, `POST /api/schedules` | List or add tasks (read-only tasks; 50 per folder, 200 in all) |
 | `POST /api/schedules/{id}` | `pause`, `resume` or `delete` |
-| `GET /api/memories`, `POST /api/memories` | Show project notes, or `pin`, `unpin`, `forget`, `consolidate` |
+| `GET /api/memories`, `POST /api/memories` | Show project notes, or `pin`, `unpin`, `forget`, `consolidate`, `remove_stale` |
 | `GET /api/diagnostics` | The checks from `buildog doctor` that don't contact a model |
 
 ## Troubleshooting

@@ -581,12 +581,25 @@ describe('composer model list', () => {
     route('/api/models', { profile: 'local', models: [{ id: 'a' }, { id: 'a' }, { id: '' }, { id: 'b' }] });
     await app.login();
     const options = () => [...app.get('model').options].map(o => o.value);
-    expect(options()).toEqual(['a', 'b']);
+    expect(options()).toEqual(['fixture', 'a', 'b']);
     route('/api/models', { profile: 'local', models: [] }); await app.change('profile', 'local');
     expect(options()).toEqual(['fixture']);
     expect(app.get('model').value).toBe('fixture');
     await app.change('profile', 'bare'); expect(options()).toEqual([]);
     route('/api/models', { error: 'offline' }, 502); await app.change('profile', 'bare'); expect(options()).toEqual([]);
+  });
+  test('a new chat shows the model it will run', async () => {
+    app = await boot({ chats: [], overrides: [{ match: c => c.path === '/api/profiles', handle: () => response({ default_profile: 'local', profiles: [{ name: 'local', model: 'unlisted' }, { name: 'bare', model: '' }] }) }] });
+    route('/api/models', { profile: 'local', models: [{ id: 'a' }, { id: 'b' }] });
+    route('/api/run', { error: 'stopped here' }, 500, 'POST');
+    await app.login();
+    expect([...app.get('profile').options].map(o => o.text)).toEqual(['local', 'bare']);
+    const sent = async () => { await app.type('prompt', 'hello'); await app.submit('composer'); return post('/api/run').model; };
+    expect(app.get('model').value).toBe('unlisted');
+    expect(await sent()).toBeUndefined();
+    await app.change('profile', 'bare');
+    expect(app.get('model').value).toBe('a');
+    expect(await sent()).toBe('a');
   });
 });
 
@@ -682,14 +695,97 @@ describe('memory dialog', () => {
     expect(app.calls.findLast(c => c.path === '/api/memories').query.get('workspace')).toBe('pkg');
     route('/api/memories', { report: fixture('memories_post').consolidate.report }, 200, 'POST'); await app.click('memory-consolidate');
     expect(post('/api/memories')).toEqual({ action: 'consolidate', workspace: 'pkg' });
-    expect(text('memory-status')).toBe('Consolidated 1 notes: 0 merged, 0 pruned, 1 pinned kept.');
+    expect(text('memory-status')).toBe('Checked 1 note. Nothing to remove.\nKept 1 stale: 1 pinned or protected. To remove them sooner, use Remove stale notes, or Forget for one.');
     route('/api/memories', { error: 'Memory changes are not allowed' }, 403, 'POST'); await app.click('memory-consolidate');
-    expect(text('error')).toContain('not allowed');
+    expect(text('memory-status')).toContain('not allowed');
     route('/api/memories', { error: 'boom' }, 500); await app.click('memory-open');
     expect(text('error')).toContain('boom');
     route('/api/memories', { memories: [richMemories().memories[1]] }); await app.type('memory-search', 'x'); await jest.advanceTimersByTimeAsync(250);
     expect(text('memory-meta')).toBe('1 project memory match');
     await app.click('memory-close');
+  });
+  test('consolidate shows it is running, then what it removed and why stale notes stayed', async () => {
+    await ready(); route('/api/memories', richMemories()); await app.click('memory-open');
+    const trigger = app.get('memory-consolidate'), result = app.get('memory-status'), running = deferred();
+    app.override(c => c.path === '/api/memories' && c.method === 'POST', () => running.promise);
+    await app.click('memory-consolidate');
+    expect([trigger.disabled, trigger.textContent, result.hidden]).toEqual([true, 'Consolidating…', true]);
+    running.resolve(response({ report: {
+      ...fixture('memories_post').consolidate.report, scanned: 61, merged_duplicates: 1, pruned_stale: 2, pruned_capacity: 3,
+      kept_stale_changed: 28, kept_stale_unverifiable: 4, kept_stale_protected: 1,
+    } })); await app.flush();
+    expect([trigger.disabled, trigger.textContent, result.hidden]).toEqual([false, 'Consolidate', false]);
+    expect(result.textContent).toBe('Checked 61 notes. Removed 6: 1 merged into a near-duplicate, 2 expired, 3 over the project limit.\n'
+      + "Kept 33 stale: 28 whose source changed less than 7 days ago, 4 that can't be checked (removed after 30 days unconfirmed), 1 pinned or protected. To remove them sooner, use Remove stale notes, or Forget for one.");
+  });
+  test('a failed consolidate says so inside the dialog, and the next success clears it; an older host reports no stale counts', async () => {
+    await ready(); route('/api/memories', richMemories()); await app.click('memory-open');
+    const trigger = app.get('memory-consolidate'), result = app.get('memory-status');
+    route('/api/memories', { error: 'Memory changes are not allowed' }, 403, 'POST'); await app.click('memory-consolidate');
+    expect(result.textContent).toContain('Could not consolidate: Memory changes are not allowed');
+    expect([result.hidden, result.getAttribute('data-tone'), trigger.disabled]).toEqual([false, 'refused', false]);
+    route('/api/memories', { report: { scanned: 2, merged_duplicates: 0, pruned_stale: 0, pruned_capacity: 0, preserved_pins: 1 } }, 200, 'POST');
+    await app.click('memory-consolidate');
+    expect(result.textContent).toBe('Checked 2 notes. Nothing to remove.');
+    expect(result.hasAttribute('data-tone')).toBe(false);
+    // Closed before the answer, the dialog cannot show it, so the page does.
+    expect(app.get('error').hidden).toBe(true);
+    const pending = deferred(); app.override(c => c.path === '/api/memories' && c.method === 'POST', () => pending.promise);
+    await app.click('memory-consolidate'); await app.click('memory-close');
+    pending.resolve(response({ error: 'The host went away' }, 502)); await app.flush();
+    expect(text('error')).toContain('The host went away');
+  });
+  const staleList = removable_stale => ({ ...fixture('memories'), removable_stale });
+  const removal = report => ({ report: { ...fixture('memories_post').remove_stale.report, kept_protected: 0, ...report } });
+  test('remove stale notes asks first, runs alone, then says what went and why the rest stayed', async () => {
+    await ready({ chats: [chat('one', 'First chat', { folder: 'pkg' })] }); route('/api/memories', staleList(5)); await app.click('memory-open');
+    const remove = app.get('memory-remove-stale'), consolidate = app.get('memory-consolidate'), confirm = app.get('memory-confirm'), result = app.get('memory-status');
+    expect([remove.disabled, confirm.hidden]).toEqual([false, true]);
+    await app.click('memory-remove-stale');
+    expect(confirm.hidden).toBe(false);
+    expect(text('memory-confirm-text')).toBe("Remove 5 stale notes from this project? This can't be undone. Pinned notes and your corrections are kept.");
+    expect(text('memory-confirm-remove')).toBe('Remove 5 notes');
+    expect(document.activeElement).toBe(app.get('memory-confirm-cancel'));
+    await app.click('memory-confirm-cancel');
+    expect([confirm.hidden, document.activeElement]).toEqual([true, remove]);
+    expect(app.posts('/api/memories')).toHaveLength(0);
+
+    const pending = deferred();
+    app.override(c => c.path === '/api/memories' && c.method === 'POST', () => pending.promise);
+    await app.click('memory-remove-stale'); await app.click('memory-confirm-remove');
+    expect(post('/api/memories')).toEqual({ action: 'remove_stale', confirmed: 5, workspace: 'pkg' });
+    expect([remove.disabled, remove.textContent, consolidate.disabled, confirm.hidden]).toEqual([true, 'Removing…', true, true]);
+    // A search meanwhile does not hand the buttons back.
+    await app.type('memory-search', 'cargo'); await jest.advanceTimersByTimeAsync(250);
+    expect([remove.disabled, consolidate.disabled]).toEqual([true, true]);
+    route('/api/memories', staleList(0));
+    pending.resolve(response(removal({ removed: 5, kept_unreadable: 2, kept_protected: 1, kept_changed: 1 }))); await app.flush();
+    expect(result.textContent).toBe("Removed 5 stale notes.\nKept 4 stale: 2 whose source can't be read right now, which may be temporary, 1 pinned or protected, 1 edited or pinned in the meantime. Use Forget to remove one anyway.");
+    expect([remove.disabled, remove.textContent, consolidate.disabled, document.activeElement]).toEqual([true, 'Remove stale notes', false, result]);
+  });
+  test('remove stale notes is off with nothing to remove, on an older host, and until the notes load', async () => {
+    await ready(); const remove = app.get('memory-remove-stale');
+    route('/api/memories', staleList(0)); await app.click('memory-open'); expect(remove.disabled).toBe(true);
+    route('/api/memories', richMemories()); await app.click('memory-open'); expect(remove.disabled).toBe(true);
+    route('/api/memories', staleList(1)); await app.click('memory-open'); expect(remove.disabled).toBe(false);
+    await app.click('memory-remove-stale'); expect(text('memory-confirm-text')).toContain('Remove 1 stale note from');
+    // The number asked about changed under the question, so it is withdrawn.
+    route('/api/memories', staleList(3)); await app.type('memory-search', 'x'); await jest.advanceTimersByTimeAsync(250);
+    expect([app.get('memory-confirm').hidden, remove.disabled]).toEqual([true, false]);
+    route('/api/memories', { error: 'boom' }, 500); await app.click('memory-open'); expect(remove.disabled).toBe(true);
+  });
+  test('a failed removal is shown in the dialog and the list is read again', async () => {
+    await ready(); route('/api/memories', staleList(1)); await app.click('memory-open');
+    route('/api/memories', { error: '2 notes are stale now, not 1, so nothing was removed. Check the notes and try again' }, 409, 'POST');
+    route('/api/memories', staleList(2));
+    await app.click('memory-remove-stale'); await app.click('memory-confirm-remove');
+    const result = app.get('memory-status');
+    expect(result.textContent).toBe('Could not remove stale notes: 2 notes are stale now, not 1, so nothing was removed. Check the notes and try again');
+    expect([result.hidden, result.getAttribute('data-tone'), app.get('memory-remove-stale').disabled]).toEqual([false, 'refused', false]);
+    route('/api/memories', removal({}), 200, 'POST');
+    await app.click('memory-remove-stale'); expect(text('memory-confirm-remove')).toBe('Remove 2 notes');
+    await app.click('memory-confirm-remove');
+    expect(result.textContent).toBe('Nothing to remove.'); expect(result.hasAttribute('data-tone')).toBe(false);
   });
   test('a failed forget click-through reports and an unknown kind has no tone', async () => {
     await ready();
@@ -711,7 +807,7 @@ describe('memory dialog', () => {
     route('/api/memories', { report: fixture('memories_post').consolidate.report }, 200, 'POST');
     await app.click('memory-open'); await app.click('memory-consolidate');
     expect(post('/api/memories')).toEqual({ action: 'consolidate' });
-    expect(text('memory-status')).toContain('Consolidated 1 notes');
+    expect(text('memory-status')).toContain('Checked 1 note.');
   });
 });
 
@@ -1252,7 +1348,9 @@ describe('composer live model picker and theme toggle', () => {
     route('/api/models', { profile: 'other', models: [{ id: 'other-live', context_window: 65536 }] });
     await app.change('profile', 'other');
     expect(app.calls.findLast(c => c.path === '/api/models').query.get('profile')).toBe('other');
-    expect(app.get('model').value).toBe('other-live');
+    // It runs the profile's own model unless another is chosen.
+    expect(app.get('model').value).toBe('second');
+    expect([...app.get('model').options].map(o => o.value)).toContain('other-live');
   });
 
   test('switches model on an open chat via set_overrides and falls back cleanly on catalog failure', async () => {

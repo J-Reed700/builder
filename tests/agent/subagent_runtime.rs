@@ -734,18 +734,20 @@ async fn a_report_gets_its_own_growth_step_after_a_run_that_retried_in_vain() {
         vec![(
             "Keep reading.",
             vec![
-                // The run's response is cut off, its one larger retry is cut
-                // off too, and the run stops with the allowance spent.
+                // The run's response is cut off until the window has no more
+                // to give, and the run stops.
                 Message::text(Role::Assistant, OUTPUT_LIMIT),
                 Message::text(Role::Assistant, OUTPUT_LIMIT),
-                // The report is a new response: cut off once, it may grow.
+                Message::text(Role::Assistant, OUTPUT_LIMIT),
+                Message::text(Role::Assistant, OUTPUT_LIMIT),
+                // The report starts from half the window, so it may grow.
                 Message::text(Role::Assistant, OUTPUT_LIMIT),
                 Message::text(Role::Assistant, "Report written with more room."),
             ],
         )],
     );
-    // A small starting allowance keeps every doubling well inside the window.
     let profile = Profile {
+        context_tokens: Some(32_768),
         max_output_tokens: 4096,
         ..Profile::default()
     };
@@ -757,13 +759,13 @@ async fn a_report_gets_its_own_growth_step_after_a_run_that_retried_in_vain() {
         report.contains("Report written with more room."),
         "{report}"
     );
-    // Parent, cut-off round, its retry, report from the grown allowance, the
-    // report's own larger retry, parent.
+    // Parent, cut-off round and its retries, the report, its larger retry,
+    // parent.
     let budgets = agent.provider.budgets.lock().unwrap().clone();
-    assert_eq!(
-        budgets[1..5],
-        [default, default * 2, default * 2, default * 4]
-    );
+    assert_eq!(budgets[1..4], [default, default * 2, default * 4]);
+    assert!((20_000..32_768).contains(&budgets[4]), "{budgets:?}");
+    assert_eq!(budgets[5], 16_384, "{budgets:?}");
+    assert!((20_000..32_768).contains(&budgets[6]), "{budgets:?}");
 }
 
 #[tokio::test]
@@ -783,6 +785,7 @@ async fn a_subagent_that_cannot_write_a_report_returns_its_evidence() {
                     ("b", "read_file", json!({"path":"b.txt"})),
                     ("s1", "search", json!({"query":"RAW", "glob":"*.txt"})),
                 ]),
+                Message::text(Role::Assistant, OUTPUT_LIMIT),
                 Message::text(Role::Assistant, OUTPUT_LIMIT),
                 Message::text(Role::Assistant, OUTPUT_LIMIT),
             ],

@@ -52,11 +52,28 @@ project notes but never your preferences.
 
 ## Cleanup
 
-`consolidate` only runs when you ask. It merges notes that say nearly the same thing
+`consolidate` (the **Consolidate** button in the browser and desktop app) only runs
+when you ask, and doesn't use a model. It merges notes that say nearly the same thing
 and removes:
 
-- notes whose files changed more than 7 days ago
+- notes whose files last changed 7 or more days ago
 - notes that can't be checked and haven't been confirmed for over 30 days
 - the weakest notes beyond 2,000 per project
 
-Pinned notes and your preferences are never removed.
+Pinned notes, your preferences and your corrections are never removed.
+
+The browser and desktop app tag a note `stale` as soon as its file changes, or when it
+can't be checked. Cleanup keeps it until the times above, and the result says how many
+stale notes stayed and why.
+
+To remove them without waiting, use **Remove stale notes** next to **Consolidate**. It
+asks first, because removed notes can't be restored. It checks every note again and
+removes those whose file changed or was deleted, whose chat turn was undone, or that
+name no source. It keeps:
+
+- pinned notes and your corrections
+- notes whose file can't be read right now, or whose folder is missing or empty, since
+  that may be a drive that isn't connected
+
+Your preferences aren't project notes, so it never touches them. To remove a single
+note, use **Forget**.

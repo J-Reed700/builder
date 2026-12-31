@@ -1,28 +1,22 @@
-//! Virtualized scrollable transcript renderer built on a unified architectural
-//! column grid (`TRANSCRIPT_MEASURE = 96`) with per-block `RenderCache`.
-//!
-//! Renders user prompt cards (left electric accent rail on cool-tinted surface),
-//! assistant turns (header, collapsible thinking chip, Zed-style studio code
-//! panels, grouped reads, IDE-grade unified diff cards with word-level emphasis
-//! and visual diffstats, sanitized shell rows, progress-metered todo cards, and
-//! telemetry footers), system cards, a sleek scrollbar, and a floating jump pill.
+//! The conversation. Blocks are rendered once and kept ([`super::cache`]);
+//! marks are in the first cells of the column, text starts at its inset, and
+//! only what is quoted (a message, code, a diff) lies on a surface.
 
 use super::cache::Block;
-use super::sidebar::diffstat_squares;
-use super::{TRANSCRIPT_MEASURE, smooth_bar_spans};
+use super::grid::{Ink, TEXT_INSET, TEXT_MARGIN, column};
 use crate::terminal::input::layout::wrap;
 use crate::terminal::tui::markdown_lines::{
-    ansi_to_ratatui_line, fit_cells, rcolor, render_markdown_lines,
+    ansi_to_ratatui_line, fit_cells, rcolor, render_markdown_lines, wrap_line,
 };
 use crate::terminal::tui::state::{
-    AssistantBlock, AssistantSegment, ClickTarget, DiffCardLine, DiffLineKind, HitRegion,
-    ReadGroupItem, SystemTone, ToolCard, TranscriptEntry, TuiState, format_duration,
+    AssistantBlock, AssistantSegment, DiffCardLine, DiffLineKind, ReadGroupItem, SystemTone,
+    ToolCard, TranscriptEntry, TuiState, TurnTelemetry, format_duration,
 };
-use crate::terminal::ui::{compact_count, safe, theme::Theme};
-use builder_core::domain::todo::Status as TodoStatus;
+use crate::terminal::ui::{compact_count, diff::changed_spans, safe, theme::Theme};
+use builder_core::domain::todo::{List as TodoList, Status as TodoStatus};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Color as RColor, Modifier, Style as RStyle};
+use ratatui::style::Color as RColor;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
 use std::collections::BTreeMap;
@@ -47,8 +41,7 @@ pub fn render_transcript(
     area: Rect,
     buf: &mut Buffer,
     theme: Theme,
-    styled: bool,
-    hit_regions: &mut Vec<HitRegion>,
+    ink: Ink,
 ) -> TranscriptView {
     if area.width < 10 || area.height == 0 {
         return TranscriptView {
@@ -56,63 +49,63 @@ pub fn render_transcript(
             ..TranscriptView::default()
         };
     }
-
-    let surfaces = theme.surfaces();
-    let canvas_bg = rcolor(surfaces.canvas_bg, theme);
-    let scrollbar_col = 1u16;
-    let pad_left = 2u16;
-    let pad_right = 2u16;
-    let content_x = area.x + pad_left;
-    let content_w = area
-        .width
-        .saturating_sub(pad_left + pad_right + scrollbar_col)
-        .max(12) as usize;
-    let measure = content_w.min(TRANSCRIPT_MEASURE);
+    let col = column(area);
+    let width = usize::from(col.width);
+    let paint = Paint { ink, theme, width };
 
     let mut cache = state.rendered.borrow_mut();
-    cache.prepare(measure, theme, styled);
-    let blank: Block = Arc::new(vec![empty_canvas_line(canvas_bg, styled)]);
-    let mut blocks: Vec<Block> = vec![Arc::clone(&blank)];
+    cache.prepare(width, theme, ink.styled);
+    let blank: Block = Arc::new(vec![Line::default()]);
+    let mut blocks: Vec<Block> = Vec::new();
     let mut entry_starts: Vec<usize> = Vec::with_capacity(state.transcript.len());
-    let mut total = 1;
+    let mut total = 0;
 
     for (index, entry) in state.transcript.iter().enumerate() {
-        entry_starts.push(total);
         let first = blocks.len();
+        if first > 0 {
+            blocks.push(Arc::clone(&blank));
+        }
+        let content = blocks.len();
+        entry_starts.push(total + content - first);
         match entry {
             TranscriptEntry::User { text } => {
-                blocks.push(cache.entries.get(index, entry, |out| {
-                    render_user_entry(text, measure, theme, styled, out);
-                }));
+                blocks.push(cache.entries.get(index, entry, |out| paint.user(text, out)));
             }
             TranscriptEntry::Assistant(block) => {
-                let mut header = Vec::new();
-                render_assistant_header(block, measure, theme, styled, &mut header);
-                blocks.push(Arc::new(header));
-                let body_w = measure.saturating_sub(2).max(16);
+                // Rows of one line follow each other; anything taller has
+                // space around it.
+                let mut after_row = None;
+                if let Some(header) = paint.turn_header(block, &state.meta.model) {
+                    blocks.push(Arc::new(vec![header]));
+                    after_row = Some(true);
+                }
                 for (position, segment) in block.segments.iter().enumerate() {
-                    if position > 0 {
+                    let row = is_row(segment);
+                    if after_row.is_some_and(|after_row| !(after_row && row)) {
                         blocks.push(Arc::clone(&blank));
                     }
+                    after_row = Some(row);
                     blocks.push(cache.segments.get((index, position), segment, |out| {
-                        render_segment(segment, body_w, theme, styled, out);
+                        paint.segment(segment, out);
                     }));
                 }
-                let mut footer = Vec::new();
-                render_turn_footer(block, theme, styled, &mut footer);
-                blocks.push(Arc::new(footer));
+                if let Some(footer) = block.telemetry.as_ref().and_then(|t| paint.telemetry(t)) {
+                    if after_row.is_some() {
+                        blocks.push(Arc::clone(&blank));
+                    }
+                    blocks.push(Arc::new(vec![footer]));
+                }
             }
-            TranscriptEntry::SystemCard {
-                title,
-                tone,
-                lines: body,
-            } => {
+            TranscriptEntry::SystemCard { title, tone, lines } => {
                 blocks.push(cache.entries.get(index, entry, |out| {
-                    render_system_card(title.as_deref(), *tone, body, measure, theme, styled, out);
+                    paint.system(title.as_deref(), *tone, lines, out);
                 }));
             }
         }
-        blocks.push(Arc::clone(&blank));
+        // A turn that has nothing to show yet takes no space.
+        if blocks.len() == content {
+            blocks.truncate(first);
+        }
         total += blocks[first..].iter().map(|b| b.len()).sum::<usize>();
     }
 
@@ -124,17 +117,11 @@ pub fn render_transcript(
     {
         entry_start.min(max_scroll)
     } else {
-        let scroll_from_bottom = state.held_scroll(total, content_w).min(max_scroll);
+        let scroll_from_bottom = state.held_scroll(total, width).min(max_scroll);
         max_scroll.saturating_sub(scroll_from_bottom)
     };
     let scroll_from_bottom = max_scroll.saturating_sub(top_index);
 
-    let text_rect = Rect::new(
-        content_x,
-        area.y,
-        area.width.saturating_sub(pad_left + scrollbar_col),
-        area.height,
-    );
     let visible: Vec<Line<'static>> = blocks
         .iter()
         .flat_map(|block| block.iter())
@@ -142,662 +129,539 @@ pub fn render_transcript(
         .take(viewport_h)
         .cloned()
         .collect();
-    Paragraph::new(visible).render(text_rect, buf);
+    Paragraph::new(visible)
+        .style(ink.on(ink.primary, ink.canvas))
+        .render(col, buf);
 
-    // Sleek thin vertical scrollbar on the right edge when scrollable.
     if total > viewport_h {
-        render_scrollbar(area, buf, total, viewport_h, top_index, theme, styled);
+        render_scrollbar(area, buf, total, top_index, ink);
     }
-
-    // Floating `↓ Jump to latest` pill at bottom-right when user scrolled up.
-    if scroll_from_bottom > 0 && area.height >= 3 && area.width >= 26 {
-        let pill = format!(" ↓ Jump to latest ({scroll_from_bottom}) ");
-        let pw = pill.width() as u16;
-        if pw + 3 < area.width {
-            let px = area.right().saturating_sub(pw + 2);
-            let py = area.bottom().saturating_sub(1);
-            let pill_style = if styled {
-                RStyle::default()
-                    .fg(rcolor(surfaces.canvas_bg, theme))
-                    .bg(rcolor(theme.palette.accent, theme))
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                RStyle::default()
-            };
-            Paragraph::new(Line::from(Span::styled(pill, pill_style)))
-                .render(Rect::new(px, py, pw, 1), buf);
-            hit_regions.push(HitRegion {
-                x: px,
-                y: py,
-                width: pw,
-                height: 1,
-                target: ClickTarget::JumpLatest,
-            });
-        }
-    }
-
     TranscriptView {
         total_lines: total,
         height: viewport_h,
-        width: content_w,
+        width,
         scroll_from_bottom,
     }
 }
 
-fn render_user_entry(
-    text: &str,
-    measure: usize,
-    theme: Theme,
-    styled: bool,
-    out: &mut Vec<Line<'static>>,
-) {
-    let surfaces = theme.surfaces();
-    let user_bg = rcolor(surfaces.user_bg, theme);
-    let accent_fg = rcolor(theme.palette.accent, theme);
-    let primary_fg = rcolor(surfaces.text_primary, theme);
-    let bar_style = style_fg_bg(accent_fg, user_bg, true, styled);
-    let label_style = style_fg_bg(accent_fg, user_bg, true, styled);
-    let text_style = style_fg_bg(primary_fg, user_bg, false, styled);
-    let fill_style = if styled {
-        RStyle::default().bg(user_bg)
-    } else {
-        RStyle::default()
-    };
-
-    let card_w = measure;
-    let inner_w = card_w.saturating_sub(4).max(8);
-
-    // Header row inside elevated user prompt card: `▌ You`
-    let header_pad = card_w.saturating_sub(5);
-    out.push(Line::from(vec![
-        Span::styled("▌ ", bar_style),
-        Span::styled("You", label_style),
-        Span::styled(" ".repeat(header_pad), fill_style),
-    ]));
-
-    let clean = safe(text);
-    for raw_line in clean.lines() {
-        let wrapped = if raw_line.is_empty() {
-            vec![String::new()]
-        } else {
-            wrap(raw_line, inner_w)
-        };
-        for seg in wrapped {
-            let pad = card_w.saturating_sub(2 + seg.width());
-            out.push(Line::from(vec![
-                Span::styled("▌ ", bar_style),
-                Span::styled(seg, text_style),
-                Span::styled(" ".repeat(pad), fill_style),
-            ]));
-        }
-    }
-}
-
-fn render_assistant_header(
-    block: &AssistantBlock,
-    measure: usize,
-    theme: Theme,
-    styled: bool,
-    out: &mut Vec<Line<'static>>,
-) {
-    let surfaces = theme.surfaces();
-    let canvas_bg = rcolor(surfaces.canvas_bg, theme);
-    let accent_fg = rcolor(theme.palette.accent, theme);
-    let sec_accent = rcolor(surfaces.accent_secondary, theme);
-    let muted_fg = rcolor(surfaces.text_muted, theme);
-    let hairline_fg = rcolor(surfaces.hairline, theme);
-    let badge_bg = rcolor(surfaces.badge_bg, theme);
-
-    // Assistant header row: ◆ Buildog  [model]  [▸ Thought 1.2s]  ────────
-    let mut hdr_spans: Vec<Span<'static>> = vec![
-        Span::styled("◆ ", style_fg_bg(accent_fg, canvas_bg, true, styled)),
-        Span::styled("Buildog", style_fg_bg(accent_fg, canvas_bg, true, styled)),
-    ];
-    if !block.model.is_empty() {
-        let m = fit_cells(&block.model, 32);
-        hdr_spans.push(Span::styled(
-            "  ",
-            style_fg_bg(muted_fg, canvas_bg, false, styled),
-        ));
-        hdr_spans.push(Span::styled(
-            format!(" {m} "),
-            style_fg_bg(muted_fg, badge_bg, false, styled),
-        ));
-    }
-    if let Some(thinking) = &block.thinking {
-        let chip = if thinking.active {
-            " ◐ Thinking… ".to_owned()
-        } else if thinking.duration_secs >= 0.1 {
-            format!(" ▸ Thought {} ", format_duration(thinking.duration_secs))
-        } else {
-            " ▸ Thought ".to_owned()
-        };
-        hdr_spans.push(Span::styled(
-            " ",
-            style_fg_bg(muted_fg, canvas_bg, false, styled),
-        ));
-        hdr_spans.push(Span::styled(
-            chip,
-            style_fg_bg(sec_accent, badge_bg, false, styled),
-        ));
-    }
-    let used: usize = hdr_spans.iter().map(|s| s.content.width()).sum();
-    if measure > used + 4 {
-        hdr_spans.push(Span::styled(
-            "  ",
-            style_fg_bg(muted_fg, canvas_bg, false, styled),
-        ));
-        hdr_spans.push(Span::styled(
-            "─".repeat(measure - used - 2),
-            style_fg_bg(hairline_fg, canvas_bg, false, styled),
-        ));
-    }
-    out.push(Line::from(hdr_spans));
-
-    // Active thinking single-line dimmed preview right beneath header.
-    if let Some(thinking) = &block.thinking
-        && thinking.active
-        && !thinking.preview.is_empty()
-    {
-        let preview = fit_cells(&thinking.preview, measure.saturating_sub(6));
-        let italic_muted = if styled {
-            RStyle::default()
-                .fg(muted_fg)
-                .bg(canvas_bg)
-                .add_modifier(Modifier::ITALIC)
-        } else {
-            RStyle::default()
-        };
-        out.push(Line::from(vec![
-            Span::styled("  │ ", style_fg_bg(sec_accent, canvas_bg, false, styled)),
-            Span::styled(preview, italic_muted),
-        ]));
-    }
-}
-
-fn render_segment(
-    segment: &AssistantSegment,
-    body_w: usize,
-    theme: Theme,
-    styled: bool,
-    out: &mut Vec<Line<'static>>,
-) {
-    let surfaces = theme.surfaces();
-    let canvas_bg = rcolor(surfaces.canvas_bg, theme);
-    let muted_fg = rcolor(surfaces.text_muted, theme);
+/// Whether a part of a turn is a row of the kind that reads as a list.
+fn is_row(segment: &AssistantSegment) -> bool {
     match segment {
-        AssistantSegment::Markdown(md) => {
-            let md_lines = render_markdown_lines(md, body_w, theme, styled);
-            for mut line in md_lines {
-                line.spans.insert(
-                    0,
-                    Span::styled("  ", style_fg_bg(muted_fg, canvas_bg, false, styled)),
-                );
-                out.push(line);
-            }
-        }
-        AssistantSegment::ReadGroup(entries) => {
-            render_read_group(entries, body_w, theme, styled, out);
-        }
-        AssistantSegment::Tool(card) => {
-            render_tool_card(card, body_w, theme, styled, out);
-        }
-        AssistantSegment::Todos(list) => {
-            render_todo_card(list, body_w, theme, styled, out);
-        }
-        AssistantSegment::Notice { icon, tone, text } => {
-            render_inline_notice(icon, *tone, text, body_w, theme, styled, out);
+        AssistantSegment::ReadGroup(_) | AssistantSegment::Notice { .. } => true,
+        AssistantSegment::Tool(card) => card.diff_lines.is_empty() && card.snippet_lines.is_empty(),
+        AssistantSegment::Markdown(_) | AssistantSegment::Todos(_) => false,
+    }
+}
+
+fn render_scrollbar(area: Rect, buf: &mut Buffer, total: usize, top_index: usize, ink: Ink) {
+    let height = usize::from(area.height).max(1);
+    let thumb = (height * height / total.max(1)).clamp(1, height);
+    let max_top = total.saturating_sub(height).max(1);
+    let start = top_index * (height - thumb) / max_top;
+    for row in start..start + thumb {
+        let at = (area.right() - 1, area.y + row as u16);
+        if let Some(cell) = buf.cell_mut(at) {
+            cell.set_symbol("▐");
+            cell.set_style(ink.on(ink.faint, ink.canvas));
         }
     }
 }
 
-/// Turn telemetry footer: `2.3s · 4 actions · 79.0k in / 1.7k out · 336 tok/s`
-fn render_turn_footer(
-    block: &AssistantBlock,
+/// Paints blocks as lines `width` cells wide.
+struct Paint {
+    ink: Ink,
     theme: Theme,
-    styled: bool,
-    out: &mut Vec<Line<'static>>,
-) {
-    let surfaces = theme.surfaces();
-    let canvas_bg = rcolor(surfaces.canvas_bg, theme);
-    let muted_fg = rcolor(surfaces.text_muted, theme);
-    if let Some(tel) = &block.telemetry {
-        let mut parts: Vec<String> = Vec::new();
-        parts.push(format_duration(tel.elapsed_secs));
-        if tel.thought_secs >= 0.5 {
-            parts.push(format!("thought {}", format_duration(tel.thought_secs)));
+    width: usize,
+}
+
+/// What one tool did, before it is fitted to its row.
+struct ToolRow<'a> {
+    mark: &'a str,
+    mark_fg: RColor,
+    label: &'a str,
+    detail: &'a str,
+    /// Kept whole, at the right edge.
+    meta: Vec<(String, RColor)>,
+}
+
+impl Paint {
+    fn text_width(&self) -> usize {
+        self.width.saturating_sub(usize::from(TEXT_MARGIN)).max(8)
+    }
+
+    fn span(&self, text: impl Into<String>, fg: RColor) -> Span<'static> {
+        Span::styled(text.into(), self.ink.on(fg, self.ink.canvas))
+    }
+
+    fn bold(&self, text: impl Into<String>, fg: RColor) -> Span<'static> {
+        Span::styled(text.into(), self.ink.bold(fg, self.ink.canvas))
+    }
+
+    /// A message looks like the composer it was written in.
+    fn user(&self, text: &str, out: &mut Vec<Line<'static>>) {
+        let ink = self.ink;
+        out.push(ink.edge_line("▄", self.width, ink.card));
+        for line in safe(text).lines() {
+            for text in wrap(line, self.text_width()) {
+                let left = self.width.saturating_sub(2 + text.width());
+                out.push(Line::from(vec![
+                    Span::styled("▌ ", ink.on(ink.accent, ink.card)),
+                    Span::styled(text, ink.on(ink.primary, ink.card)),
+                    Span::styled(" ".repeat(left), ink.on(ink.primary, ink.card)),
+                ]));
+            }
         }
-        if tel.actions > 0 {
-            parts.push(format!(
-                "{} {}",
-                tel.actions,
-                if tel.actions == 1 {
-                    "action"
+        out.push(ink.edge_line("▀", self.width, ink.card));
+    }
+
+    /// The reasoning before an answer, and the model when it is not the one in
+    /// the header.
+    fn turn_header(&self, block: &AssistantBlock, session_model: &str) -> Option<Line<'static>> {
+        let ink = self.ink;
+        let model = Some(&block.model).filter(|m| !m.is_empty() && *m != session_model);
+        if block.thinking.is_none() && model.is_none() {
+            return None;
+        }
+        let mut spans = vec![self.span("◆ ", ink.accent_secondary)];
+        if let Some(model) = model {
+            spans.push(self.span(fit_cells(model, 36), ink.secondary));
+        }
+        if let Some(thinking) = &block.thinking {
+            let gap = if model.is_some() { "  " } else { "" };
+            let preview = thinking.preview.trim();
+            if thinking.active && !preview.is_empty() {
+                let used: usize = spans.iter().map(Span::width).sum();
+                let room = (self.width - 2).saturating_sub(used + gap.len());
+                let style = ink.italic(ink.muted, ink.canvas);
+                spans.push(Span::styled(
+                    format!("{gap}{}", fit_cells(preview, room)),
+                    style,
+                ));
+            } else {
+                let text = if thinking.active {
+                    "Thinking".to_owned()
+                } else if thinking.duration_secs >= 0.1 {
+                    format!("Thought for {}", format_duration(thinking.duration_secs))
                 } else {
-                    "actions"
-                }
-            ));
-        }
-        if tel.input_tokens > 0 || tel.output_tokens > 0 {
-            let mut tok = format!(
-                "{} in / {} out",
-                compact_count(tel.input_tokens),
-                compact_count(tel.output_tokens)
-            );
-            if tel.cached_tokens > 0 {
-                tok.push_str(&format!(" ({} cached)", compact_count(tel.cached_tokens)));
+                    "Thought".to_owned()
+                };
+                spans.push(self.span(format!("{gap}{text}"), ink.muted));
             }
-            parts.push(tok);
         }
-        if let Some(tps) = tel.tok_per_sec
-            && tps >= 1.0
-        {
-            parts.push(format!("{tps:.0} tok/s"));
-        }
-        if !parts.is_empty() {
-            out.push(empty_canvas_line(canvas_bg, styled));
-            out.push(Line::from(vec![
-                Span::styled("  ", style_fg_bg(muted_fg, canvas_bg, false, styled)),
-                Span::styled(
-                    parts.join(" · "),
-                    style_fg_bg(muted_fg, canvas_bg, false, styled),
-                ),
-            ]));
+        Some(Line::from(spans))
+    }
+
+    fn segment(&self, segment: &AssistantSegment, out: &mut Vec<Line<'static>>) {
+        match segment {
+            AssistantSegment::Markdown(text) => {
+                out.extend(render_markdown_lines(text, self.width, self.ink));
+            }
+            AssistantSegment::ReadGroup(entries) => out.push(self.read_group(entries)),
+            AssistantSegment::Tool(card) => self.tool(card, out),
+            AssistantSegment::Todos(list) => self.todos(list, out),
+            AssistantSegment::Notice { icon, tone, text } => {
+                let fg = self.tone(*tone);
+                let line = ansi_to_ratatui_line(
+                    text.trim(),
+                    self.ink.on(self.ink.secondary, self.ink.canvas),
+                    self.ink.styled,
+                );
+                let (own, line) = split_mark(line);
+                let mark = own.unwrap_or_else(|| icon.clone());
+                self.marked(&mark, fg, line, out);
+            }
         }
     }
-}
 
-fn render_read_group(
-    entries: &[ReadGroupItem],
-    card_w: usize,
-    theme: Theme,
-    styled: bool,
-    out: &mut Vec<Line<'static>>,
-) {
-    let surfaces = theme.surfaces();
-    let canvas_bg = rcolor(surfaces.canvas_bg, theme);
-    let card_bg = rcolor(surfaces.card_bg, theme);
-    let success_fg = rcolor(theme.palette.success, theme);
-    let primary_fg = rcolor(surfaces.text_primary, theme);
-    let muted_fg = rcolor(surfaces.text_muted, theme);
-    let fill = if styled {
-        RStyle::default().bg(card_bg)
-    } else {
-        RStyle::default()
-    };
+    /// `line` wrapped at the text inset, with `mark` before its first row.
+    fn marked(&self, mark: &str, fg: RColor, line: Line<'static>, out: &mut Vec<Line<'static>>) {
+        let width = self.width.saturating_sub(usize::from(TEXT_INSET)).max(8);
+        for (index, mut line) in wrap_line(line, width).into_iter().enumerate() {
+            let mark = if index == 0 { mark } else { "" };
+            line.spans.insert(0, self.bold(pad(mark), fg));
+            out.push(line);
+        }
+    }
 
-    let total = entries.len();
-    let summary = if entries.iter().all(|e| e.name == "read_file") {
-        format!("Read {total} {}", if total == 1 { "file" } else { "files" })
-    } else if entries
-        .iter()
-        .all(|e| matches!(e.name.as_str(), "search" | "code_search"))
-    {
-        format!(
-            "Ran {total} {}",
-            if total == 1 { "search" } else { "searches" }
-        )
-    } else if entries.iter().all(|e| e.name == "list_files") {
-        format!(
-            "Listed {total} {}",
-            if total == 1 { "path" } else { "paths" }
-        )
-    } else {
-        let reads = entries.iter().filter(|e| e.name == "read_file").count();
-        let searches = entries
+    fn tool_row(&self, row: &ToolRow<'_>) -> Line<'static> {
+        let ink = self.ink;
+        let meta_width: usize = row.meta.iter().map(|(text, _)| text.width() + 2).sum();
+        let room = self.width.saturating_sub(2 + meta_width);
+        let label = fit_cells(row.label, room);
+        let detail_room = room.saturating_sub(label.width() + 2);
+        let detail = if detail_room >= 4 && !row.detail.is_empty() {
+            format!("  {}", fit_cells(row.detail, detail_room))
+        } else {
+            String::new()
+        };
+        let gap = room.saturating_sub(label.width() + detail.width());
+        let mut spans = vec![
+            self.bold(pad(row.mark), row.mark_fg),
+            self.span(label, ink.primary),
+            self.span(detail, ink.muted),
+            self.span(" ".repeat(gap), ink.muted),
+        ];
+        for (text, fg) in &row.meta {
+            spans.push(self.span(format!("  {text}"), *fg));
+        }
+        Line::from(spans)
+    }
+
+    fn read_group(&self, entries: &[ReadGroupItem]) -> Line<'static> {
+        let total = entries.len();
+        let summary = if entries.iter().all(|e| e.name == "read_file") {
+            format!("Read {total} {}", if total == 1 { "file" } else { "files" })
+        } else if entries
             .iter()
-            .filter(|e| matches!(e.name.as_str(), "search" | "code_search"))
-            .count();
-        let mut parts = Vec::new();
-        if reads > 0 {
-            parts.push(format!("{reads} read{}", if reads == 1 { "" } else { "s" }));
-        }
-        if searches > 0 {
-            parts.push(format!(
-                "{searches} search{}",
-                if searches == 1 { "" } else { "es" }
-            ));
-        }
-        let other = total.saturating_sub(reads + searches);
-        if other > 0 {
-            parts.push(format!("{other} inspect"));
-        }
-        format!("Inspected {total} ({})", parts.join(", "))
-    };
-
-    let mut unique: Vec<String> = Vec::new();
-    for e in entries {
-        let d = safe(e.detail.trim());
-        if !d.is_empty() && !unique.contains(&d) {
-            unique.push(d);
-        }
-    }
-    let targets = if unique.len() <= 3 {
-        unique.join(", ")
-    } else {
-        format!("{} +{}", unique[..3].join(", "), unique.len() - 3)
-    };
-
-    let mut batches: BTreeMap<u64, f64> = BTreeMap::new();
-    for e in entries {
-        batches
-            .entry(e.batch_id)
-            .and_modify(|m| *m = m.max(e.elapsed_secs))
-            .or_insert(e.elapsed_secs);
-    }
-    let elapsed: f64 = batches.values().sum();
-    let timing = if elapsed >= 0.5 {
-        format_duration(elapsed)
-    } else {
-        String::new()
-    };
-
-    let left_used = 4 + summary.width() + 2;
-    let right_used = if timing.is_empty() {
-        1
-    } else {
-        timing.width() + 2
-    };
-    let target_budget = card_w.saturating_sub(left_used + right_used).max(8);
-    let fitted_targets = fit_cells(&targets, target_budget);
-    let used = left_used + fitted_targets.width() + right_used;
-    let gap = card_w.saturating_sub(used);
-
-    let mut spans = vec![
-        Span::styled("  ", style_fg_bg(muted_fg, canvas_bg, false, styled)),
-        Span::styled("▎ ", style_fg_bg(success_fg, card_bg, false, styled)),
-        Span::styled("✓ ", style_fg_bg(success_fg, card_bg, true, styled)),
-        Span::styled(summary, style_fg_bg(primary_fg, card_bg, true, styled)),
-        Span::styled("  ", fill),
-        Span::styled(
-            fitted_targets,
-            style_fg_bg(muted_fg, card_bg, false, styled),
-        ),
-        Span::styled(" ".repeat(gap + 1), fill),
-    ];
-    if !timing.is_empty() {
-        spans.push(Span::styled(
-            timing,
-            style_fg_bg(muted_fg, card_bg, false, styled),
-        ));
-        spans.push(Span::styled(" ", fill));
-    }
-    out.push(Line::from(spans));
-}
-
-fn render_tool_card(
-    card: &ToolCard,
-    card_w: usize,
-    theme: Theme,
-    styled: bool,
-    out: &mut Vec<Line<'static>>,
-) {
-    let surfaces = theme.surfaces();
-    let canvas_bg = rcolor(surfaces.canvas_bg, theme);
-    let card_bg = rcolor(surfaces.card_bg, theme);
-    let code_bg = rcolor(surfaces.code_bg, theme);
-    let hairline_fg = rcolor(surfaces.hairline, theme);
-    let primary_fg = rcolor(surfaces.text_primary, theme);
-    let accent_fg = rcolor(theme.palette.accent, theme);
-    let muted_fg = rcolor(surfaces.text_muted, theme);
-    let success_fg = rcolor(theme.palette.success, theme);
-    let warning_fg = rcolor(theme.palette.warning, theme);
-    let danger_fg = rcolor(theme.palette.danger, theme);
-    let add_fg = rcolor(theme.palette.diff_add_fg, theme);
-    let add_bg = rcolor(theme.palette.diff_add_bg, theme);
-    let add_emph_bg = rcolor(theme.palette.diff_add_emph_bg, theme);
-    let del_fg = rcolor(theme.palette.diff_del_fg, theme);
-    let del_bg = rcolor(theme.palette.diff_del_bg, theme);
-    let del_emph_bg = rcolor(theme.palette.diff_del_emph_bg, theme);
-    let hunk_fg = rcolor(theme.palette.diff_hunk, theme);
-
-    let (icon, accent) = if card.skipped {
-        ("–", muted_fg)
-    } else if card.failed {
-        ("!", danger_fg)
-    } else {
-        ("✓", success_fg)
-    };
-    let fill_card = if styled {
-        RStyle::default().bg(card_bg)
-    } else {
-        RStyle::default()
-    };
-
-    // IDE-grade unified diff card (Zed / Delta / GitHub aesthetic) with
-    // elevated header bar, visual diffstat blocks, color-coded left rail,
-    // and inline word-level diff emphasis on adjacent `-`/`+` line pairs.
-    if !card.diff_lines.is_empty() && card_w >= 36 {
-        let delta_added = card.added.unwrap_or(0);
-        let delta_removed = card.removed.unwrap_or(0);
-        let (add_sq, del_sq) = diffstat_squares(delta_added, delta_removed, 5);
-
-        let mut right_spans: Vec<Span<'static>> = Vec::new();
-        let mut right_w = 1usize;
-        if delta_added > 0 || delta_removed == 0 {
-            let s_txt = format!("+{delta_added}");
-            right_w += s_txt.width();
-            right_spans.push(Span::styled(
-                s_txt,
-                style_fg_bg(add_fg, card_bg, true, styled),
-            ));
-        }
-        if delta_removed > 0 {
-            if !right_spans.is_empty() {
-                right_spans.push(Span::styled(" ", fill_card));
-                right_w += 1;
+            .all(|e| matches!(e.name.as_str(), "search" | "code_search"))
+        {
+            format!(
+                "Ran {total} {}",
+                if total == 1 { "search" } else { "searches" }
+            )
+        } else if entries.iter().all(|e| e.name == "list_files") {
+            format!(
+                "Listed {total} {}",
+                if total == 1 { "path" } else { "paths" }
+            )
+        } else {
+            let reads = entries.iter().filter(|e| e.name == "read_file").count();
+            let searches = entries
+                .iter()
+                .filter(|e| matches!(e.name.as_str(), "search" | "code_search"))
+                .count();
+            let mut parts = Vec::new();
+            if reads > 0 {
+                parts.push(format!("{reads} read{}", if reads == 1 { "" } else { "s" }));
             }
-            let s_txt = format!("-{delta_removed}");
-            right_w += s_txt.width();
-            right_spans.push(Span::styled(
-                s_txt,
-                style_fg_bg(del_fg, card_bg, true, styled),
-            ));
-        }
-        if add_sq + del_sq > 0 {
-            right_spans.push(Span::styled("  ", fill_card));
-            right_w += 2 + add_sq + del_sq;
-            if add_sq > 0 {
-                right_spans.push(Span::styled(
-                    "▪".repeat(add_sq),
-                    style_fg_bg(add_fg, card_bg, false, styled),
+            if searches > 0 {
+                parts.push(format!(
+                    "{searches} search{}",
+                    if searches == 1 { "" } else { "es" }
                 ));
             }
-            if del_sq > 0 {
-                right_spans.push(Span::styled(
-                    "▪".repeat(del_sq),
-                    style_fg_bg(del_fg, card_bg, false, styled),
-                ));
+            let other = total.saturating_sub(reads + searches);
+            if other > 0 {
+                parts.push(format!("{other} inspect"));
             }
+            format!("Inspected {total} ({})", parts.join(", "))
+        };
+
+        let mut unique: Vec<String> = Vec::new();
+        for e in entries {
+            let d = safe(e.detail.trim());
+            if !d.is_empty() && !unique.contains(&d) {
+                unique.push(d);
+            }
+        }
+        let targets = if unique.len() <= 3 {
+            unique.join(", ")
+        } else {
+            format!("{} +{}", unique[..3].join(", "), unique.len() - 3)
+        };
+
+        let mut batches: BTreeMap<u64, f64> = BTreeMap::new();
+        for e in entries {
+            batches
+                .entry(e.batch_id)
+                .and_modify(|m| *m = m.max(e.elapsed_secs))
+                .or_insert(e.elapsed_secs);
+        }
+        let elapsed: f64 = batches.values().sum();
+        let meta = if elapsed >= 0.5 {
+            vec![(format_duration(elapsed), self.ink.muted)]
+        } else {
+            Vec::new()
+        };
+        self.tool_row(&ToolRow {
+            mark: "✓",
+            mark_fg: self.ink.success,
+            label: &summary,
+            detail: &targets,
+            meta,
+        })
+    }
+
+    fn tool(&self, card: &ToolCard, out: &mut Vec<Line<'static>>) {
+        let ink = self.ink;
+        let (mark, mark_fg) = if card.skipped {
+            ("–", ink.muted)
+        } else if card.failed {
+            ("!", ink.danger)
+        } else {
+            ("✓", ink.success)
+        };
+        let mut meta = Vec::new();
+        if let (Some(added), Some(removed)) = (card.added, card.removed) {
+            if added > 0 || removed == 0 {
+                meta.push((format!("+{added}"), ink.success));
+            }
+            if removed > 0 {
+                meta.push((format!("−{removed}"), ink.danger));
+            }
+        }
+        if let Some(note) = &card.inline_note {
+            let fg = if card.failed { ink.warning } else { ink.muted };
+            meta.push((fit_cells(note, self.width / 3), fg));
         }
         if card.elapsed_secs >= 1.0 {
-            let d = format!("  {}", format_duration(card.elapsed_secs));
-            right_w += d.width();
-            right_spans.push(Span::styled(
-                d,
-                style_fg_bg(muted_fg, card_bg, false, styled),
+            meta.push((format_duration(card.elapsed_secs), ink.muted));
+        }
+        out.push(self.tool_row(&ToolRow {
+            mark,
+            mark_fg,
+            label: &card.label,
+            detail: &sanitize_tool_detail(&card.detail),
+            meta,
+        }));
+        self.diff(&card.diff_lines, out);
+
+        let fg = if card.failed && !card.skipped {
+            ink.danger
+        } else {
+            ink.muted
+        };
+        let quoted =
+            |text: String, fg| Line::from(vec![self.span("│ ", ink.faint), self.span(text, fg)]);
+        for raw in card.snippet_lines.iter().take(MAX_SNIPPET_LINES) {
+            out.push(quoted(fit_cells(raw, self.text_width()), fg));
+        }
+        let more = card.snippet_lines.len().saturating_sub(MAX_SNIPPET_LINES);
+        if more > 0 {
+            out.push(quoted(format!("… +{more} more"), ink.muted));
+        }
+    }
+
+    /// The lines of a change over the whole column, with what differs within a
+    /// changed line set off.
+    fn diff(&self, lines: &[DiffCardLine], out: &mut Vec<Line<'static>>) {
+        let ink = self.ink;
+        let palette = self.theme.palette;
+        let color = |color| rcolor(color, self.theme);
+        let shown = &lines[..lines.len().min(MAX_INLINE_DIFF_LINES)];
+        let room = self.width.saturating_sub(2);
+        let emphasis = changed_in(shown);
+        for (line, changed) in shown.iter().zip(emphasis) {
+            let (rail, rail_fg, fg, bg, changed_bg) = match line.kind {
+                DiffLineKind::Add => {
+                    let fg = color(palette.diff_add_fg);
+                    let changed = color(palette.diff_add_emph_bg);
+                    ("▌", fg, fg, color(palette.diff_add_bg), changed)
+                }
+                DiffLineKind::Del => {
+                    let fg = color(palette.diff_del_fg);
+                    let changed = color(palette.diff_del_emph_bg);
+                    ("▌", fg, fg, color(palette.diff_del_bg), changed)
+                }
+                DiffLineKind::Hunk => {
+                    let fg = color(palette.diff_hunk);
+                    ("│", ink.faint, fg, ink.well, ink.well)
+                }
+                DiffLineKind::Context => ("│", ink.faint, ink.muted, ink.well, ink.well),
+            };
+            let style = ink.on(fg, bg);
+            let text = fit_cells(&line.text, room);
+            let left = room.saturating_sub(text.width());
+            let mut spans = vec![Span::styled(pad(rail), ink.on(rail_fg, bg))];
+            // Clipping can cut the changed part short, or off.
+            let changed = changed.and_then(|(start, end)| {
+                let parts = (text.get(..start)?, text.get(start..end)?, text.get(end..)?);
+                (start < end).then_some(parts)
+            });
+            if let Some((before, changed, after)) = changed {
+                spans.push(Span::styled(before.to_owned(), style));
+                let changed_style = ink.on(ink.primary, changed_bg);
+                spans.push(Span::styled(changed.to_owned(), changed_style));
+                spans.push(Span::styled(after.to_owned(), style));
+            } else {
+                spans.push(Span::styled(text, style));
+            }
+            spans.push(Span::styled(" ".repeat(left), style));
+            out.push(Line::from(spans));
+        }
+        let more = lines.len() - shown.len();
+        if more > 0 {
+            let text = format!("… +{more} more");
+            let left = room.saturating_sub(text.width());
+            out.push(Line::from(vec![
+                Span::styled("│ ", ink.on(ink.faint, ink.well)),
+                Span::styled(text, ink.on(ink.muted, ink.well)),
+                Span::styled(" ".repeat(left), ink.on(ink.muted, ink.well)),
+            ]));
+        }
+    }
+
+    fn todos(&self, list: &TodoList, out: &mut Vec<Line<'static>>) {
+        let ink = self.ink;
+        let is_done = |status| status == TodoStatus::Completed;
+        let done = list.items.iter().filter(|i| is_done(i.status)).count();
+        out.push(Line::from(vec![
+            self.span(pad(""), ink.muted),
+            self.bold("Tasks", ink.primary),
+            self.span(format!("  {done} of {}", list.items.len()), ink.muted),
+        ]));
+        for item in &list.items {
+            let (mark, mark_fg, fg) = match item.status {
+                TodoStatus::Completed => ("✓", ink.success, ink.muted),
+                TodoStatus::InProgress => ("▸", ink.accent, ink.primary),
+                TodoStatus::Pending => ("○", ink.muted, ink.secondary),
+            };
+            let text = Line::from(self.span(safe(&item.content), fg));
+            self.marked(mark, mark_fg, text, out);
+        }
+    }
+
+    /// `2.3s · 4 actions · 79.0k in, 1.7k out · 336 tok/s`
+    fn telemetry(&self, turn: &TurnTelemetry) -> Option<Line<'static>> {
+        let mut parts = vec![format_duration(turn.elapsed_secs)];
+        if turn.actions > 0 {
+            let noun = if turn.actions == 1 {
+                "action"
+            } else {
+                "actions"
+            };
+            parts.push(format!("{} {noun}", turn.actions));
+        }
+        if turn.input_tokens > 0 || turn.output_tokens > 0 {
+            let mut input = format!("{} in", compact_count(turn.input_tokens));
+            if turn.cached_tokens > 0 {
+                input.push_str(&format!(" ({} cached)", compact_count(turn.cached_tokens)));
+            }
+            parts.push(format!(
+                "{input}, {} out",
+                compact_count(turn.output_tokens)
             ));
         }
-        right_spans.push(Span::styled(" ", fill_card));
+        if let Some(rate) = turn.tok_per_sec.filter(|&rate| rate >= 1.0) {
+            parts.push(format!("{rate:.0} tok/s"));
+        }
+        let text = fit_cells(&parts.join(" · "), self.text_width());
+        Some(Line::from(vec![
+            self.span(pad(""), self.ink.muted),
+            self.span(text, self.ink.muted),
+        ]))
+    }
 
-        let prefix_w = 2 + icon.width() + 1 + card.label.width() + 2;
-        let detail_budget = card_w.saturating_sub(prefix_w + right_w + 2).max(8);
-        let detail = fit_cells(&card.detail, detail_budget);
-        let gap = card_w.saturating_sub(prefix_w + detail.width() + right_w);
+    /// What a command says. Its text is set to the text column whatever indent
+    /// it came with, and a mark it starts with goes before the text.
+    fn system(
+        &self,
+        title: Option<&str>,
+        tone: SystemTone,
+        body: &[String],
+        out: &mut Vec<Line<'static>>,
+    ) {
+        let ink = self.ink;
+        let fg = self.tone(tone);
+        let base = ink.on(ink.secondary, ink.canvas);
+        let mut lines: Vec<Line<'static>> = body
+            .iter()
+            .map(|raw| ansi_to_ratatui_line(raw, base, ink.styled))
+            .collect();
+        // A panel brings a heading of its own, over a rule.
+        let is_rule = |line: &Line| {
+            let text = line_text(line);
+            text.trim().len() > 3 && text.trim().chars().all(|c| c == '─')
+        };
+        let panel = lines.iter().take(3).any(is_rule);
+        lines.retain(|line| !is_rule(line));
+        let is_empty = |line: &Line| line_text(line).trim().is_empty();
+        let start = lines.iter().take_while(|line| is_empty(line)).count();
+        lines.drain(..start);
 
-        let mut header = vec![
-            Span::styled("  ", style_fg_bg(muted_fg, canvas_bg, false, styled)),
-            Span::styled("▎ ", style_fg_bg(accent_fg, card_bg, true, styled)),
-            Span::styled(
-                format!("{icon} "),
-                style_fg_bg(accent, card_bg, true, styled),
-            ),
-            Span::styled(
-                format!("{}  ", card.label),
-                style_fg_bg(primary_fg, card_bg, true, styled),
-            ),
-            Span::styled(detail, style_fg_bg(accent_fg, card_bg, false, styled)),
-            Span::styled(" ".repeat(gap), fill_card),
-        ];
-        header.extend(right_spans);
-        out.push(Line::from(header));
+        let indent_of = |line: &Line| {
+            let text = line_text(line);
+            text.len() - text.trim_start_matches(' ').len()
+        };
+        let with_text = lines.iter().filter(|line| !is_empty(line));
+        let indent = with_text.map(indent_of).min().unwrap_or(0);
 
-        let shown = card.diff_lines.len().min(MAX_INLINE_DIFF_LINES);
-        let emphasis = compute_pair_emphasis(&card.diff_lines[..shown]);
-        let body_budget = card_w.saturating_sub(3);
-
-        for (idx, dline) in card.diff_lines.iter().take(shown).enumerate() {
-            let (rail_fg, row_fg, row_bg, emph_bg, bold) = match dline.kind {
-                DiffLineKind::Add => (add_fg, add_fg, add_bg, add_emph_bg, false),
-                DiffLineKind::Del => (del_fg, del_fg, del_bg, del_emph_bg, false),
-                DiffLineKind::Hunk => (hunk_fg, hunk_fg, code_bg, code_bg, true),
-                DiffLineKind::Context => (hairline_fg, muted_fg, code_bg, code_bg, false),
-            };
-            let rail = match dline.kind {
-                DiffLineKind::Add | DiffLineKind::Del => "▌",
-                _ => "│",
-            };
-            let text = fit_cells(&dline.text, body_budget);
-            let pad = body_budget.saturating_sub(text.width());
-            let row_style = style_fg_bg(row_fg, row_bg, bold, styled);
-            let emph_style = style_fg_bg(primary_fg, emph_bg, true, styled);
-
-            let mut row = vec![
-                Span::styled("  ", style_fg_bg(muted_fg, canvas_bg, false, styled)),
-                Span::styled(rail, style_fg_bg(rail_fg, row_bg, true, styled)),
-                Span::styled(" ", row_style),
-            ];
-            if styled
-                && let Some((start, end)) = emphasis[idx]
-                && start < end
-                && end <= text.len()
-                && text.is_char_boundary(start)
-                && text.is_char_boundary(end)
-            {
-                if start > 0 {
-                    row.push(Span::styled(text[..start].to_owned(), row_style));
-                }
-                row.push(Span::styled(text[start..end].to_owned(), emph_style));
-                if end < text.len() {
-                    row.push(Span::styled(text[end..].to_owned(), row_style));
-                }
-            } else {
-                row.push(Span::styled(text, row_style));
+        let titled = title.filter(|_| !panel);
+        if let Some(title) = titled {
+            out.push(Line::from(vec![
+                self.bold("◆ ", fg),
+                self.bold(fit_cells(title, self.text_width()), ink.primary),
+            ]));
+        }
+        let headed = titled.is_some() || panel;
+        for (index, line) in lines.into_iter().enumerate() {
+            let line = drop_cells(line, indent);
+            if line_text(&line).contains(['│', '┌', '╭', '├', '╰']) {
+                self.push_drawn(line, out);
+                continue;
             }
-            row.push(Span::styled(format!("{} ", " ".repeat(pad)), row_style));
-            out.push(Line::from(row));
-        }
-
-        if card.diff_lines.len() > MAX_INLINE_DIFF_LINES {
-            let more = card.diff_lines.len() - MAX_INLINE_DIFF_LINES;
-            let msg = format!(
-                "… +{more} more diff line{}",
-                if more == 1 { "" } else { "s" }
-            );
-            let pad = card_w.saturating_sub(3 + msg.width());
-            out.push(Line::from(vec![
-                Span::styled("  ", style_fg_bg(muted_fg, canvas_bg, false, styled)),
-                Span::styled("│ ", style_fg_bg(hairline_fg, code_bg, false, styled)),
-                Span::styled(msg, style_fg_bg(muted_fg, code_bg, false, styled)),
-                Span::styled(
-                    " ".repeat(pad + 1),
-                    style_fg_bg(muted_fg, code_bg, false, styled),
-                ),
-            ]));
-        }
-
-        if styled {
-            out.push(Line::from(vec![
-                Span::styled("  ", style_fg_bg(muted_fg, canvas_bg, false, styled)),
-                Span::styled(
-                    "─".repeat(card_w),
-                    style_fg_bg(hairline_fg, code_bg, false, styled),
-                ),
-            ]));
-        }
-        return;
-    }
-
-    // Standard elevated tool row (Run command, Write, failed call, etc.).
-    let mut meta_spans: Vec<(String, RColor, bool)> = Vec::new();
-    if let (Some(a), Some(r)) = (card.added, card.removed) {
-        if a > 0 || r == 0 {
-            meta_spans.push((format!("+{a}"), add_fg, true));
-        }
-        if r > 0 {
-            meta_spans.push((format!("-{r}"), del_fg, true));
-        }
-    }
-    if let Some(note) = &card.inline_note {
-        let color = if card.failed { warning_fg } else { muted_fg };
-        meta_spans.push((safe(note), color, card.failed));
-    }
-    if card.elapsed_secs >= 1.0 {
-        meta_spans.push((format_duration(card.elapsed_secs), muted_fg, false));
-    }
-
-    let meta_w: usize = meta_spans.iter().map(|(t, _, _)| t.width() + 2).sum();
-    let prefix_w = 4 + card.label.width() + 2;
-    let detail_budget = card_w.saturating_sub(prefix_w + meta_w + 2).max(10);
-    let clean_detail = sanitize_tool_detail(&card.detail);
-    let detail = fit_cells(&clean_detail, detail_budget);
-    let gap = card_w.saturating_sub(prefix_w + detail.width() + meta_w + 1);
-
-    let mut row = vec![
-        Span::styled("  ", style_fg_bg(muted_fg, canvas_bg, false, styled)),
-        Span::styled("▎ ", style_fg_bg(accent, card_bg, false, styled)),
-        Span::styled(
-            format!("{icon} "),
-            style_fg_bg(accent, card_bg, true, styled),
-        ),
-        Span::styled(
-            format!("{}  ", card.label),
-            style_fg_bg(primary_fg, card_bg, true, styled),
-        ),
-        Span::styled(detail, style_fg_bg(muted_fg, card_bg, false, styled)),
-        Span::styled(" ".repeat(gap + 1), fill_card),
-    ];
-    for (text, color, bold) in meta_spans {
-        row.push(Span::styled(
-            format!("{text}  "),
-            style_fg_bg(color, card_bg, bold, styled),
-        ));
-    }
-    out.push(Line::from(row));
-
-    // Compact snippet lines beneath (`⎿ ...`) for errors or shell output.
-    if !card.snippet_lines.is_empty() {
-        let snip_w = card_w.saturating_sub(8).max(12);
-        let shown = card.snippet_lines.len().min(MAX_SNIPPET_LINES);
-        for (idx, raw) in card.snippet_lines.iter().take(shown).enumerate() {
-            let text = fit_cells(raw, snip_w);
-            let fg = if card.failed && !card.skipped {
-                danger_fg
-            } else {
-                muted_fg
+            let (own, line) = split_mark(line);
+            let mark = match own {
+                Some(mark) => mark,
+                None if index == 0 && panel => "◆".to_owned(),
+                None if index == 0 && !headed => tone_mark(tone).to_owned(),
+                None => String::new(),
             };
-            let lead = if idx == 0 { "  ⎿ " } else { "    " };
-            let pad = card_w.saturating_sub(2 + lead.width() + text.width());
-            out.push(Line::from(vec![
-                Span::styled("  ", style_fg_bg(muted_fg, canvas_bg, false, styled)),
-                Span::styled("▎ ", style_fg_bg(accent, card_bg, false, styled)),
-                Span::styled(lead, style_fg_bg(hairline_fg, card_bg, false, styled)),
-                Span::styled(text, style_fg_bg(fg, card_bg, false, styled)),
-                Span::styled(" ".repeat(pad), fill_card),
-            ]));
+            self.marked(&mark, fg, line, out);
         }
-        if card.snippet_lines.len() > MAX_SNIPPET_LINES {
-            let more = card.snippet_lines.len() - MAX_SNIPPET_LINES;
-            let msg = format!("… +{more} more lines");
-            let pad = card_w.saturating_sub(6 + msg.width());
-            out.push(Line::from(vec![
-                Span::styled("  ", style_fg_bg(muted_fg, canvas_bg, false, styled)),
-                Span::styled("▎ ", style_fg_bg(accent, card_bg, false, styled)),
-                Span::styled("    ", fill_card),
-                Span::styled(msg, style_fg_bg(muted_fg, card_bg, false, styled)),
-                Span::styled(" ".repeat(pad), fill_card),
-            ]));
+    }
+
+    /// A line that is part of a drawing is not wrapped.
+    fn push_drawn(&self, mut line: Line<'static>, out: &mut Vec<Line<'static>>) {
+        line.spans.insert(0, self.span(pad(""), self.ink.muted));
+        out.push(line);
+    }
+
+    fn tone(&self, tone: SystemTone) -> RColor {
+        match tone {
+            SystemTone::Info => self.ink.muted,
+            SystemTone::Accent => self.ink.accent,
+            SystemTone::Success => self.ink.success,
+            SystemTone::Warning => self.ink.warning,
+            SystemTone::Danger => self.ink.danger,
         }
+    }
+}
+
+fn tone_mark(tone: SystemTone) -> &'static str {
+    match tone {
+        SystemTone::Info | SystemTone::Accent => "·",
+        SystemTone::Success => "✓",
+        SystemTone::Warning | SystemTone::Danger => "!",
+    }
+}
+
+/// `mark` over the cells before the text.
+fn pad(mark: &str) -> String {
+    let width = usize::from(TEXT_INSET).saturating_sub(mark.width());
+    format!("{mark}{}", " ".repeat(width))
+}
+
+fn line_text(line: &Line<'_>) -> String {
+    line.spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect()
+}
+
+/// `line` without its first `count` characters.
+fn drop_cells(mut line: Line<'static>, mut count: usize) -> Line<'static> {
+    for span in &mut line.spans {
+        let dropped = span.content.chars().take(count);
+        let (chars, cut) = dropped.fold((0, 0), |(n, len), c| (n + 1, len + c.len_utf8()));
+        count -= chars;
+        span.content.to_mut().drain(..cut);
+    }
+    line.spans.retain(|span| !span.content.is_empty());
+    line
+}
+
+/// The mark that `line` starts with, if it does, and the rest of it.
+fn split_mark(line: Line<'static>) -> (Option<String>, Line<'static>) {
+    let text = line_text(&line);
+    let mut chars = text.chars();
+    match (chars.next(), chars.next()) {
+        (Some(mark), Some(' ')) if "✓✗✕!↳◆◈●○◐▸›·•↻↺⚠–✦".contains(mark) =>
+        {
+            let spaces = text.chars().skip(1).take_while(|c| *c == ' ').count();
+            (Some(mark.to_string()), drop_cells(line, 1 + spaces))
+        }
+        _ => (None, line),
     }
 }
 
@@ -823,258 +687,18 @@ fn sanitize_tool_detail(raw: &str) -> String {
     out.trim().to_owned()
 }
 
-/// Find the differing character span inside adjacent `-` / `+` diff line pairs
-/// so edited tokens pop with word-level emphasis (like GitHub / Delta / Zed).
-fn compute_pair_emphasis(lines: &[DiffCardLine]) -> Vec<Option<(usize, usize)>> {
-    let mut out = vec![None; lines.len()];
-    let mut i = 0;
-    while i + 1 < lines.len() {
-        if lines[i].kind == DiffLineKind::Del && lines[i + 1].kind == DiffLineKind::Add {
-            let a = lines[i].text.as_str();
-            let b = lines[i + 1].text.as_str();
-            let a_body = a.get(1..).unwrap_or(a);
-            let b_body = b.get(1..).unwrap_or(b);
-            let prefix = a_body
-                .chars()
-                .zip(b_body.chars())
-                .take_while(|(ca, cb)| ca == cb)
-                .map(|(ca, _)| ca.len_utf8())
-                .sum::<usize>();
-            let a_rem = &a_body[prefix..];
-            let b_rem = &b_body[prefix..];
-            let suffix = a_rem
-                .chars()
-                .rev()
-                .zip(b_rem.chars().rev())
-                .take_while(|(ca, cb)| ca == cb)
-                .map(|(ca, _)| ca.len_utf8())
-                .sum::<usize>();
-            let a_end = a_body.len().saturating_sub(suffix);
-            let b_end = b_body.len().saturating_sub(suffix);
-            let sign_off = a.len().saturating_sub(a_body.len());
-            if prefix < a_end {
-                out[i] = Some((sign_off + prefix, sign_off + a_end));
-            }
-            let b_sign_off = b.len().saturating_sub(b_body.len());
-            if prefix < b_end {
-                out[i + 1] = Some((b_sign_off + prefix, b_sign_off + b_end));
-            }
-            i += 2;
-        } else {
-            i += 1;
-        }
-    }
-    out
-}
-
-fn render_todo_card(
-    list: &builder_core::domain::todo::List,
-    card_w: usize,
-    theme: Theme,
-    styled: bool,
-    out: &mut Vec<Line<'static>>,
-) {
-    let surfaces = theme.surfaces();
-    let canvas_bg = rcolor(surfaces.canvas_bg, theme);
-    let card_bg = rcolor(surfaces.card_bg, theme);
-    let hairline_fg = rcolor(surfaces.hairline, theme);
-    let accent_fg = rcolor(theme.palette.accent, theme);
-    let success_fg = rcolor(theme.palette.success, theme);
-    let primary_fg = rcolor(surfaces.text_primary, theme);
-    let muted_fg = rcolor(surfaces.text_muted, theme);
-    let fill = if styled {
-        RStyle::default().bg(card_bg)
-    } else {
-        RStyle::default()
-    };
-
-    let done = list
-        .items
+/// Which bytes of each diff line changed, its sign included in the count.
+fn changed_in(lines: &[DiffCardLine]) -> Vec<Option<(usize, usize)>> {
+    let without_sign: Vec<(char, &str)> = lines
         .iter()
-        .filter(|i| i.status == TodoStatus::Completed)
-        .count();
-    let total = list.items.len();
-    let pct = done.saturating_mul(100) / total.max(1);
-    let header = format!("Tasks  {done}/{total}");
-    let bar_w = 10usize;
-    let pct_str = format!(" {pct}% ");
-    let right_w = bar_w + pct_str.width();
-    let gap = card_w.saturating_sub(2 + header.width() + right_w);
-
-    let mut hdr = vec![
-        Span::styled("  ", style_fg_bg(muted_fg, canvas_bg, false, styled)),
-        Span::styled("▎ ", style_fg_bg(accent_fg, card_bg, true, styled)),
-        Span::styled(header, style_fg_bg(accent_fg, card_bg, true, styled)),
-        Span::styled(" ".repeat(gap), fill),
-    ];
-    hdr.extend(smooth_bar_spans(
-        pct,
-        bar_w,
-        accent_fg,
-        card_bg,
-        hairline_fg,
-        styled,
-    ));
-    hdr.push(Span::styled(
-        pct_str,
-        style_fg_bg(muted_fg, card_bg, false, styled),
-    ));
-    out.push(Line::from(hdr));
-
-    for item in &list.items {
-        let (glyph, g_fg, t_fg, bold) = match item.status {
-            TodoStatus::Completed => ("✓", success_fg, muted_fg, false),
-            TodoStatus::InProgress => ("▸", accent_fg, primary_fg, true),
-            TodoStatus::Pending => ("○", muted_fg, muted_fg, false),
-        };
-        let text = fit_cells(&item.content, card_w.saturating_sub(8));
-        let pad = card_w.saturating_sub(6 + text.width());
-        out.push(Line::from(vec![
-            Span::styled("  ", style_fg_bg(muted_fg, canvas_bg, false, styled)),
-            Span::styled("▎ ", style_fg_bg(accent_fg, card_bg, false, styled)),
-            Span::styled(
-                format!("  {glyph} "),
-                style_fg_bg(g_fg, card_bg, true, styled),
-            ),
-            Span::styled(text, style_fg_bg(t_fg, card_bg, bold, styled)),
-            Span::styled(" ".repeat(pad), fill),
-        ]));
-    }
-}
-
-fn render_inline_notice(
-    icon: &str,
-    tone: SystemTone,
-    text: &str,
-    width: usize,
-    theme: Theme,
-    styled: bool,
-    out: &mut Vec<Line<'static>>,
-) {
-    let surfaces = theme.surfaces();
-    let canvas_bg = rcolor(surfaces.canvas_bg, theme);
-    let fg = tone_color(tone, theme);
-    let wrapped = wrap(&safe(text), width.saturating_sub(6).max(12));
-    for (idx, line) in wrapped.into_iter().enumerate() {
-        let lead = if idx == 0 {
-            format!("  {icon} ")
-        } else {
-            "    ".to_owned()
-        };
-        out.push(Line::from(vec![
-            Span::styled(lead, style_fg_bg(fg, canvas_bg, idx == 0, styled)),
-            Span::styled(line, style_fg_bg(fg, canvas_bg, false, styled)),
-        ]));
-    }
-}
-
-fn render_system_card(
-    title: Option<&str>,
-    tone: SystemTone,
-    body: &[String],
-    measure: usize,
-    theme: Theme,
-    styled: bool,
-    out: &mut Vec<Line<'static>>,
-) {
-    let surfaces = theme.surfaces();
-    let card_bg = rcolor(surfaces.card_bg, theme);
-    let primary_fg = rcolor(surfaces.text_primary, theme);
-    let accent = tone_color(tone, theme);
-    let bar_style = style_fg_bg(accent, card_bg, true, styled);
-    let base_style = style_fg_bg(primary_fg, card_bg, false, styled);
-    let fill = if styled {
-        RStyle::default().bg(card_bg)
-    } else {
-        RStyle::default()
-    };
-
-    let card_w = measure;
-    if let Some(t) = title {
-        let label = fit_cells(t, card_w.saturating_sub(6));
-        let pad = card_w.saturating_sub(2 + label.width());
-        out.push(Line::from(vec![
-            Span::styled("▌ ", bar_style),
-            Span::styled(label, style_fg_bg(accent, card_bg, true, styled)),
-            Span::styled(" ".repeat(pad), fill),
-        ]));
-    }
-
-    for raw in body {
-        let mut parsed = ansi_to_ratatui_line(raw, base_style, styled);
-        let used = parsed.width();
-        let pad = card_w.saturating_sub(2 + used);
-        parsed.spans.insert(0, Span::styled("▌ ", bar_style));
-        if pad > 0 {
-            parsed.spans.push(Span::styled(" ".repeat(pad), fill));
-        }
-        out.push(parsed);
-    }
-}
-
-fn render_scrollbar(
-    area: Rect,
-    buf: &mut Buffer,
-    total: usize,
-    viewport_h: usize,
-    top_index: usize,
-    theme: Theme,
-    styled: bool,
-) {
-    let surfaces = theme.surfaces();
-    let canvas_bg = rcolor(surfaces.canvas_bg, theme);
-    let track_fg = rcolor(surfaces.hairline, theme);
-    let thumb_fg = rcolor(theme.palette.accent, theme);
-    let x = area.right().saturating_sub(1);
-    let h = usize::from(area.height).max(1);
-    let thumb_h = ((viewport_h * h) / total.max(1)).clamp(1, h);
-    let max_top = total.saturating_sub(viewport_h).max(1);
-    let thumb_top = (top_index * h.saturating_sub(thumb_h)) / max_top;
-
-    for row in 0..h {
-        let y = area.y + row as u16;
-        let is_thumb = row >= thumb_top && row < thumb_top + thumb_h;
-        let sym = if is_thumb { "┃" } else { "│" };
-        let style = if !styled {
-            RStyle::default()
-        } else if is_thumb {
-            RStyle::default().fg(thumb_fg).bg(canvas_bg)
-        } else {
-            RStyle::default().fg(track_fg).bg(canvas_bg)
-        };
-        if let Some(cell) = buf.cell_mut((x, y)) {
-            cell.set_symbol(sym);
-            cell.set_style(style);
-        }
-    }
-}
-
-fn tone_color(tone: SystemTone, theme: Theme) -> RColor {
-    let surfaces = theme.surfaces();
-    match tone {
-        SystemTone::Info => rcolor(surfaces.text_secondary, theme),
-        SystemTone::Accent => rcolor(theme.palette.accent, theme),
-        SystemTone::Success => rcolor(theme.palette.success, theme),
-        SystemTone::Warning => rcolor(theme.palette.warning, theme),
-        SystemTone::Danger => rcolor(theme.palette.danger, theme),
-    }
-}
-
-fn style_fg_bg(fg: RColor, bg: RColor, bold: bool, styled: bool) -> RStyle {
-    if !styled {
-        return RStyle::default();
-    }
-    let mut s = RStyle::default().fg(fg).bg(bg);
-    if bold {
-        s = s.add_modifier(Modifier::BOLD);
-    }
-    s
-}
-
-fn empty_canvas_line(canvas_bg: RColor, styled: bool) -> Line<'static> {
-    if styled {
-        Line::from(Span::styled("", RStyle::default().bg(canvas_bg)))
-    } else {
-        Line::from("")
-    }
+        .map(|line| match line.kind {
+            DiffLineKind::Del => ('-', line.text.get(1..).unwrap_or("")),
+            DiffLineKind::Add => ('+', line.text.get(1..).unwrap_or("")),
+            _ => (' ', ""),
+        })
+        .collect();
+    changed_spans(&without_sign)
+        .into_iter()
+        .map(|span| span.map(|(from, to)| (from + 1, to + 1)))
+        .collect()
 }

@@ -24,6 +24,8 @@ LINES_PER_TICK = 3
 CTRL_B, CTRL_C, CTRL_K, CTRL_O, CTRL_T, CTRL_U = "\x02", "\x03", "\x0b", "\x0f", "\x14", "\x15"
 ESC, PAGE_UP, PAGE_DOWN = "\x1b", "\x1b[5~", "\x1b[6~"
 JUMP = "↓ Jump to latest"
+SIDEBAR = "Session "
+PALETTE = "◆ Commands"
 SOURCE = "fn limit() -> u32 {\n    10\n}\n"
 
 
@@ -179,12 +181,16 @@ class App:
         return rows[0] if rows else None
 
     def box(self):
-        """What the message box holds."""
-        lines = self.screen.lines()
-        for line in reversed(lines):
-            if " › " in line:
-                return line.split("› ", 1)[1].strip()
-        assert False, f"no message box:\n{self.screen.text()}"
+        """The first line of what the message box holds."""
+        rows = [line.strip() for line in self.screen.lines()]
+        inside = [row.startswith("▌ ") or row == "▌" for row in rows]
+        assert any(inside), f"no message box:\n{self.screen.text()}"
+        # It is below the messages, which have the same rail.
+        row = len(rows) - 1 - inside[::-1].index(True)
+        while row and inside[row - 1]:
+            row -= 1
+        # The sidebar is beside it.
+        return re.split(r" {4,}", rows[row][1:].strip())[0]
 
     # Hands
 
@@ -283,15 +289,15 @@ def streaming(start):
     app.press("what next")
     app.until("typing during an answer", lambda: app.box() == "what next")
     app.press("\r")
-    app.shows("Queued: what next")
-    app.shows("↑ edit · next turn")
+    app.shows("↳ what next")
+    app.shows("queued · ↑ edit")
     app.press("\x1b[A")
     app.until("up arrow recalls queued prompt", lambda: app.box() == "what next")
-    app.hides("Queued: what next")
+    app.hides("↳ what next")
     app.press("\x1b[D" * 4 + "is ")
     app.until("editing recalled prompt mid-line", lambda: app.box() == "what is next")
     app.press("\r")
-    app.shows("Queued: what is next")
+    app.shows("↳ what is next")
     app.press("x")
     app.until("the box after queueing", lambda: app.box() == "x")
     app.press("\x7f")
@@ -326,16 +332,16 @@ def queueing(start):
     app.press(CTRL_U)
 
     app.press("start " + "word " * 30 + "end")
-    app.until("the end of a long draft", lambda: app.box().endswith("end"))
+    app.shows("word end")
     app.press("\x1b[H" + "re")
     app.until("its start", lambda: app.box().startswith("restart word"))
     app.press(CTRL_U)
 
     # The first of two starts while the second is taken back to be edited.
     app.press("trickle\r")
-    app.shows("Queued: trickle")
+    app.shows("↳ trickle")
     app.press("second\r")
-    app.shows("Queued: second")
+    app.shows("↳ second")
     app.press("\x1b[A")
     app.until("taking back", lambda: app.box() == "second")
     asked = len(Endpoint.prompts)
@@ -344,8 +350,8 @@ def queueing(start):
         Endpoint.release.clear()
         app.look()
     app.shows("Running queued: trickle")
-    app.shows("TYPE AHEAD")
-    app.hides("Queued: trickle")
+    app.shows("esc pause")
+    app.hides("↳ trickle")
     assert app.box() == "second", app.screen.text()
     app.press("\r")
     Endpoint.release.set()
@@ -361,7 +367,7 @@ def pausing(start):
         app.press("a thought")
         app.until("typing during an answer", lambda: app.box() == "a thought")
         app.press(key)
-        app.shows("PAUSED", 4)
+        app.shows("‖ Paused", 4)
         app.until("the draft after a pause", lambda: app.box() == "a thought")
         app.press(CTRL_U)
         app.shows("Ask Buildog")
@@ -384,7 +390,7 @@ def broken_mouse(start):
     app.press(pieces)
     app.watch(0.5)
     assert "[<" not in app.screen.text(), app.screen.text()
-    assert not app.screen.find("PAUSED"), "a broken report paused the turn"
+    assert not app.screen.find("Paused"), "a broken report paused the turn"
     Endpoint.release.set()
     app.shows("Trickle ended.", 8)
 
@@ -394,15 +400,15 @@ def panels(start):
     app = start().ready()
     app.fill(1, 60)
     app.press("draft")
-    app.shows("SESSION")
+    app.shows(SIDEBAR)
     for toggle in (lambda: app.press(CTRL_B), lambda: app.click("^B")):
         toggle()
-        app.hides("SESSION")
+        app.hides(SIDEBAR)
         toggle()
-        app.shows("SESSION")
+        app.shows(SIDEBAR)
     for open_palette in (lambda: app.press(CTRL_K), lambda: app.click("^K")):
         open_palette()
-        app.shows("Command Palette")
+        app.shows(PALETTE)
         app.press("/rou")
         app.shows("/routing")
         app.press(CTRL_U)
@@ -410,12 +416,12 @@ def panels(start):
         app.shows("No matching commands")
         app.press("\r")
         app.watch(0.2)
-        app.shows("Command Palette")
+        app.shows(PALETTE)
         app.press(CTRL_U)
         app.press("theme")
         app.shows("/theme")
         app.press(ESC)
-        app.hides("Command Palette")
+        app.hides(PALETTE)
     app.press(CTRL_U)
     app.shows("Ask Buildog")
 
@@ -433,14 +439,13 @@ def panels(start):
         app.press(f"/theme {name}\r")
         app.shows(f"({name})")
         app.shows("Ask Buildog")
-        app.shows("SESSION")
-    # A screen of its own, and back.
+        app.shows(SIDEBAR)
+    # A dialog over all of it, and back.
     app.press("/settings\r")
     app.shows("Pipeline settings")
-    app.hides("SESSION")
     app.press(ESC)
     app.hides("Pipeline settings")
-    app.shows("SESSION")
+    app.shows(SIDEBAR)
     app.shows("Ask Buildog")
     app.wheel(WHEEL_UP, 5)
     app.shows(JUMP)
@@ -460,9 +465,9 @@ def tools(start):
         app.watch(0.2)
         assert app.box() == "draft", app.screen.text()
     app.click("^O")
-    app.shows("[^O collapse]")
+    app.shows("^O hide")
     app.click("^O")
-    app.shows("[^O expand]")
+    app.hides("^O hide")
     assert app.box() == "draft", app.screen.text()
 
 
@@ -523,7 +528,7 @@ def dialogs(start):
     app = start().ready()
     for n in range(4):
         app.fill(n * 300 + 1, n * 300 + 300)
-    chosen = lambda: re.search(r"▌ (model-\d\d)", app.screen.text())
+    chosen = lambda: re.search(r"› (model-\d\d)", app.screen.text())
 
     Endpoint.models_wait.clear()
     app.press("/model\r")
@@ -638,12 +643,12 @@ def resizing(start):
         app.look()
         app.screen.resize(*size)
         app.terminal.resize(*size)
-        app.until(f"the draft at {size}", lambda: app.screen.find(" › ") and app.box() == "draft")
+        app.until(f"the draft at {size}", lambda: app.screen.find("▌ draft"))
         app.shows("row 0200")
         if size[0] >= 120:
-            app.shows("SESSION")
+            app.shows(SIDEBAR)
         elif size[0] < 108:
-            app.hides("SESSION")
+            app.hides(SIDEBAR)
     app.wheel(WHEEL_UP, 3)
     app.shows(JUMP)
 

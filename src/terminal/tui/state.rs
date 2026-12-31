@@ -23,6 +23,8 @@ use std::time::Instant;
 
 /// Maximum characters kept in the live single-line thinking preview.
 const THINKING_PREVIEW_CAP: usize = 200;
+/// How long an answer may pause before the pause is worth telling.
+const QUIET_SECS: f64 = 3.0;
 /// Minimum context share freed before emitting a trim notice.
 const MIN_TRIM_PERCENT: usize = 5;
 
@@ -79,6 +81,7 @@ impl WorkingBanner {
         }
     }
 
+    /// Whether the answer is late: nothing while it is coming in.
     pub fn activity_label(&self) -> Option<String> {
         if !self.tracks_activity {
             return None;
@@ -87,11 +90,7 @@ impl WorkingBanner {
             return Some("waiting for response".to_owned());
         };
         let quiet = last.elapsed().as_secs_f64();
-        if quiet < 2.0 {
-            Some("receiving now".to_owned())
-        } else {
-            Some(format!("no data for {}", format_duration(quiet)))
-        }
+        (quiet >= QUIET_SECS).then(|| format!("no data for {}", format_duration(quiet)))
     }
 }
 
@@ -220,6 +219,10 @@ pub struct ApprovalModalState {
 }
 
 impl ApprovalModalState {
+    /// Rows that are always there: the title, the answer, the lower edge and
+    /// the space around the body.
+    pub const AROUND: usize = 5;
+
     /// Cells between the borders on a screen of `columns`.
     pub fn inner_width(columns: u16) -> usize {
         usize::from(modal_width(columns, 4, 42, 108).saturating_sub(2))
@@ -234,8 +237,7 @@ impl ApprovalModalState {
 
     /// How many body lines fit on a screen of this size.
     pub fn visible_rows(&self, (columns, rows): (u16, u16)) -> usize {
-        // Two borders, the divider and the answer.
-        let around = 4
+        let around = Self::AROUND
             + self.subtitle_rows(Self::inner_width(columns)).len()
             + self.choices.len()
             + usize::from(self.hunk_status.is_some())
@@ -278,6 +280,10 @@ pub struct AskRow {
 }
 
 impl AskUserModalState {
+    /// Rows that are always there: the title, the answer, the lower edge and
+    /// the space around the question.
+    pub const AROUND: usize = 5;
+
     pub fn inner_width(columns: u16) -> usize {
         usize::from(modal_width(columns, 6, 40, 86).saturating_sub(2))
     }
@@ -308,8 +314,7 @@ impl AskUserModalState {
 
     /// The first row shown and how many, of `rows`.
     pub fn window(&self, rows: &[AskRow], height: u16) -> (usize, usize) {
-        // Two borders, the divider and the answer.
-        let around = 4 + usize::from(self.error_note.is_some());
+        let around = Self::AROUND + usize::from(self.error_note.is_some());
         let visible = fitting(rows.len(), usize::from(height).saturating_sub(around + 2));
         let last = rows.len() - visible;
         let start = self.scroll.unwrap_or_else(|| {
@@ -481,7 +486,6 @@ impl TuiState {
             working: None,
             composer: ViewportFrame {
                 is_empty: true,
-                hint: "/ commands · @ files · ↑ history · ctrl+r search".to_owned(),
                 ..ViewportFrame::default()
             },
             composer_active: true,
@@ -505,6 +509,16 @@ impl TuiState {
 
     pub fn theme(&self) -> Theme {
         theme::current()
+    }
+
+    /// Whether a paused turn waits for the person, and nothing else is running.
+    pub fn is_paused(&self) -> bool {
+        self.meta.paused && self.working.is_none() && self.active_turn.is_none()
+    }
+
+    /// When the turn that is running started.
+    pub fn turn_started_at(&self) -> Option<Instant> {
+        self.active_turn.as_ref().map(|turn| turn.started_at)
     }
 
     pub fn elapsed_ms(&self) -> u32 {
@@ -879,11 +893,16 @@ impl TuiState {
                 );
             }
             AgentEvent::OutputRecovery { budget } => {
+                let operation = if self.active_turn.as_ref().is_some_and(|t| t.compacting) {
+                    "Summary"
+                } else {
+                    "Response"
+                };
                 self.push_assistant_notice(
                     "↺",
                     SystemTone::Warning,
                     format!(
-                        "Summary hit output limit · retrying with {} tokens",
+                        "{operation} hit output limit · retrying with {} tokens",
                         compact_count(budget as u64)
                     ),
                 );
@@ -1121,19 +1140,8 @@ impl TuiState {
                     thinking.active = true;
                     append_thinking_preview(&mut thinking.preview, &clean_chunk);
                 }
-                let preview = self
-                    .transcript
-                    .last()
-                    .and_then(|e| match e {
-                        TranscriptEntry::Assistant(b) => {
-                            b.thinking.as_ref().map(|t| t.preview.clone())
-                        }
-                        _ => None,
-                    })
-                    .filter(|p| !p.is_empty());
                 let mut banner = WorkingBanner::new("Thinking", true);
                 banner.last_activity_at = Some(now);
-                banner.detail = preview;
                 if let Some(turn) = self.active_turn.as_ref()
                     && let Some(started) = turn.thinking_started_at
                 {
@@ -1201,8 +1209,12 @@ impl TuiState {
                         }
                     }
                 }
+                // A summary request carries a part of the history, not the
+                // conversation the gauge measures.
+                let summarizing = self.active_turn.as_ref().is_some_and(|t| t.compacting);
                 if let Some(prompt) = usage.prompt_tokens
                     && prompt > 0
+                    && !summarizing
                 {
                     self.meta.context_used = prompt as usize;
                 }
@@ -1688,6 +1700,26 @@ fn parse_delta_prefix(line: &str) -> Option<(usize, usize, &str)> {
 mod tests {
     use super::*;
     use builder_app::agent::SummaryStage;
+
+    #[test]
+    fn a_summary_request_does_not_move_the_context_meter() {
+        let usage = |tokens| {
+            AgentEvent::Model(ModelEvent::Usage(builder_core::domain::protocol::Usage {
+                prompt_tokens: Some(tokens),
+                ..Default::default()
+            }))
+        };
+        let mut state = TuiState::new(SessionMeta::default());
+        state.apply_agent_event(AgentEvent::Compacting {
+            before: 240_000,
+            context_tokens: 260_096,
+        });
+        state.apply_agent_event(usage(61_800));
+        assert_eq!(state.meta.context_used, 240_000);
+        state.apply_agent_event(AgentEvent::PromptSize { tokens: 90_000 });
+        state.apply_agent_event(usage(88_000));
+        assert_eq!(state.meta.context_used, 88_000);
+    }
 
     #[test]
     fn auto_compact_reports_threshold_as_percentage_and_syncs_context_meter() {

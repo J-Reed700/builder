@@ -316,6 +316,37 @@ fn stale_notes_are_pruned_only_after_the_stale_file_ttl() {
 }
 
 #[test]
+fn the_report_says_how_many_stale_notes_stayed_and_why() {
+    let mut fx = Fixture::new();
+    for file in ["same.rs", "changed.rs", "pinned.rs"] {
+        fx.write(file, "before\n");
+    }
+    let same = fx.read_evidence("same.rs", "r1");
+    let changed = fx.read_evidence("changed.rs", "r2");
+    let pinned = fx.read_evidence("pinned.rs", "r3");
+    fx.note("verified", "alpha parser", vec![same], false, None);
+    fx.note("changed", "bravo renderer", vec![changed], false, None);
+    fx.note("pinned", "charlie scheduler", vec![pinned], true, None);
+    fx.note("unverifiable", "delta exporter", vec![], false, None);
+    fx.write("changed.rs", "after\n");
+    fx.write("pinned.rs", "after\n");
+
+    let report = fx.run(0);
+    assert_eq!(report.total_removed(), 0, "{report:?}");
+    assert_eq!(report.kept_stale_changed, 1);
+    assert_eq!(report.kept_stale_unverifiable, 1);
+    assert_eq!(report.kept_stale_protected, 1);
+    assert_eq!((report.stale_file_ttl_days, report.stale_ttl_days), (7, 30));
+
+    // A removed note is not also counted as kept.
+    let report = fx.run(8);
+    assert_eq!(report.pruned_stale, 1, "{report:?}");
+    assert_eq!(report.kept_stale_changed, 0);
+    assert_eq!(report.kept_stale_unverifiable, 1);
+    assert_eq!(report.kept_stale_protected, 1);
+}
+
+#[test]
 fn notes_that_cannot_be_checked_are_not_stale() {
     let mut fx = Fixture::new();
     fx.write("gone.rs", "pub fn gone() {}\n");

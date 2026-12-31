@@ -531,7 +531,7 @@ impl<P: Provider> Agent<P> {
             context_tokens: effective_context_tokens,
         });
         match self
-            .checkpoint_context(store, emit, effective_context_tokens, reserved)
+            .checkpoint_context(store, emit, effective_context_tokens, reserved, !fits)
             .await
         {
             Ok(_) => {

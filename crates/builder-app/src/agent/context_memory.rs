@@ -188,9 +188,17 @@ impl<P: Provider> Agent<P> {
         }
         // Whole messages only: splitting JSON strings can obscure qualifications.
         // Huge individual user messages cannot be silently truncated.
+        // The request of a `/review` is Builder's own text around a whole diff:
+        // it holds no instruction of the user's.
         let new_sources: Vec<_> = sources
             .iter()
-            .filter(|(seq, _)| *seq > memory.through)
+            .filter(|(seq, message)| {
+                *seq > memory.through
+                    && !message
+                        .content
+                        .as_deref()
+                        .is_some_and(|text| text.starts_with(crate::review::HEADER))
+            })
             .cloned()
             .collect();
         let mut offset = 0;
@@ -213,23 +221,30 @@ impl<P: Provider> Agent<P> {
             for source in &new_sources[offset..] {
                 batch.push(source.clone());
                 let cost = estimate_tokens(&request_for(&batch));
-                if cost > input_cap || cost + budget + CONTEXT_HEADROOM >= context_tokens {
+                // A message longer than the cap goes alone when the window has room.
+                if (cost > input_cap && batch.len() > 1)
+                    || cost + budget + CONTEXT_HEADROOM >= context_tokens
+                {
                     batch.pop();
                     break;
                 }
             }
             if batch.is_empty() {
+                // Go on past it, or every later message would wait behind it
+                // at this checkpoint and all that follow.
                 emit(AgentEvent::MemoryNotice(
-                    "User memory not updated: a user message is too large for the memory extractor; the handoff still covers it".to_owned(),
+                    "User memory skipped one message that is too long for the model's context; the handoff still covers it".to_owned(),
                 ));
-                break;
+                memory.through = new_sources[offset].0;
+                offset += 1;
+                continue;
             }
             let request = request_for(&batch);
             let room = context_tokens.saturating_sub(estimate_tokens(&request) + CONTEXT_HEADROOM);
             let call = structured::Call {
                 messages: &request,
                 output_tokens: budget,
-                output_ceiling: (budget * 2).min(room).max(budget),
+                output_ceiling: (budget * structured::GROWTH).min(room).max(budget),
                 context_tokens: context_tokens.saturating_sub(CONTEXT_HEADROOM),
             };
             let attempt = store.begin_attempt(&self.session)?;

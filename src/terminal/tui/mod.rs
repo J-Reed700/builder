@@ -13,8 +13,9 @@ pub mod screen;
 pub mod state;
 
 use crate::terminal::ui::{
-    subagent_dock,
+    self, subagent_dock,
     theme::{self, ThemePreset},
+    timeline,
     viewport::ViewportFrame,
 };
 use builder_app::agent::AgentEvent;
@@ -296,7 +297,7 @@ pub fn push_output_text(text: &str, tone: SystemTone) {
 pub fn clear_transcript() {
     with_active(|active| {
         active.state.clear_transcript();
-        active.screen.invalidate();
+        active.screen.erase();
         flush_locked(active);
     });
 }
@@ -318,6 +319,8 @@ pub fn start_turn() {
         active.state.composer.palette_open = false;
         active.state.composer.subagent_dock_lines.clear();
         active.state.composer.panel_lines.clear();
+        active.state.composer.tools_label.clear();
+        active.state.composer.background_status.clear();
         active.state.start_turn();
         flush_locked(active);
     });
@@ -529,6 +532,31 @@ pub fn set_ask_user_modal(modal: Option<AskUserModalState>) {
     });
 }
 
+/// Cells of the column the conversation and the composer share.
+pub fn column_width() -> usize {
+    editor_width() + usize::from(render::grid::TEXT_MARGIN)
+}
+
+/// How wide `/help`, `/status` and other panels are laid out.
+pub fn panel_width() -> usize {
+    if is_active() {
+        // The margin on the right of a panel is outside the column.
+        column_width() + usize::from(render::grid::TEXT_INSET)
+    } else {
+        ui::panel::width()
+    }
+}
+
+/// Cells of one line of the composer's input.
+pub fn editor_width() -> usize {
+    let guard = slot().lock().unwrap_or_else(|e| e.into_inner());
+    let (width, height, sidebar) = guard.as_ref().map_or((100, 32, false), |active| {
+        let (width, height) = active.screen.size();
+        (width, height, active.state.sidebar_open)
+    });
+    render::grid::editor_width(width, height, sidebar)
+}
+
 /// Current terminal width for formatting cards/panels inside TUI mode.
 pub fn terminal_size() -> (u16, u16) {
     let guard = slot().lock().unwrap_or_else(|e| e.into_inner());
@@ -545,14 +573,17 @@ fn with_active(f: impl FnOnce(&mut ActiveTui)) {
 }
 
 fn sync_live_subagent_dock(active: &mut ActiveTui) {
-    let (w, _) = active.screen.size();
-    let styled = console::colors_enabled();
+    let (width, height) = active.screen.size();
+    let width = render::grid::editor_width(width, height, active.state.sidebar_open)
+        + usize::from(render::grid::TEXT_MARGIN);
     let theme = active.state.theme();
-    active.state.composer.subagent_dock_lines = subagent_dock::render_session_dock_lines(
-        usize::from(w).saturating_sub(4).max(20),
-        theme,
-        styled,
-    );
+    let styled = console::colors_enabled();
+    let composer = &mut active.state.composer;
+    composer.subagent_dock_lines =
+        subagent_dock::render_session_dock_lines_in_workspace(width, theme, styled, None);
+    composer.agents_label = subagent_dock::session_label();
+    composer.panel_lines = timeline::session_timeline_lines(width, theme, styled);
+    composer.tools_label = timeline::session_timeline_label();
 }
 
 fn flush_locked(active: &mut ActiveTui) {
@@ -620,17 +651,14 @@ mod tests {
     }
 
     #[test]
-    fn renders_welcome_hero_and_mission_control_sidebar_on_wide_terminal() {
+    fn a_wide_terminal_has_the_welcome_and_the_sidebar() {
         let state = TuiState::new(sample_meta());
         let mut buf = Buffer::empty(Rect::new(0, 0, 140, 40));
         let out = render_workspace(&state, &mut buf, true);
         let text = buffer_plain_text(&buf);
-        assert!(text.contains("BUILDOG"));
-        assert!(text.contains("WORKFLOWS"));
-        assert!(text.contains("ENVIRONMENT"));
-        assert!(text.contains("SESSION"));
-        assert!(text.contains("CONTEXT"));
-        assert!(text.contains("ROUTING"));
+        for shown in ["Buildog", "/plan", "Context", "Routing", "Session 04a938db"] {
+            assert!(text.contains(shown), "{shown}\n{text}");
+        }
         assert!(text.contains("Ask Buildog"));
         assert!(!out.hit_regions.is_empty());
     }
@@ -674,7 +702,7 @@ mod tests {
         render_workspace(&state, &mut buf, true);
         let text = buffer_plain_text(&buf);
         assert!(text.contains("fix the token expiry bug"));
-        assert!(text.contains("MODIFIED FILES"));
+        assert!(text.contains("Files"));
         assert!(text.contains("src/auth.rs"));
         assert!(text.contains("age >= TOKEN_TTL"));
     }
@@ -708,6 +736,28 @@ mod tests {
         assert!(text.contains("Hunk 1/2"));
         assert!(text.contains("Type a letter, then Enter [n]: y"));
         assert!(out.cursor.is_some());
+    }
+
+    /// Nothing touches the composer, and everything around it has its edges.
+    #[test]
+    fn the_composer_stays_clear_of_what_is_around_it() {
+        let mut state = TuiState::new(sample_meta());
+        state.push_user_message("fix it");
+        state.start_turn();
+        state.composer.queued_prompts = vec!["then the changelog".into()];
+        for (width, height) in [(80, 24), (150, 44), (244, 60)] {
+            let mut buf = Buffer::empty(Rect::new(0, 0, width, height));
+            render_workspace(&state, &mut buf, true);
+            let text = buffer_plain_text(&buf);
+            let lines: Vec<&str> = text.lines().collect();
+            let rail = lines.iter().rposition(|l| l.contains('▌')).unwrap();
+            let edge = lines[rail].chars().position(|c| c == '▌').unwrap();
+            let first_at = |row: usize| lines[row].chars().skip(edge).take(3).collect::<String>();
+            assert_eq!(first_at(rail - 1), "▄▄▄", "{text}");
+            assert_eq!(first_at(rail + 1), "▀▀▀", "{text}");
+            assert_eq!(first_at(rail - 2), "↳ t", "{text}");
+            assert!(!text.contains("Paused"), "{text}");
+        }
     }
 
     #[test]

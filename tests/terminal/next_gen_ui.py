@@ -244,17 +244,16 @@ def choose_hunks(binary, home, root):
     terminal = Terminal(binary, home, root)
     try:
         terminal.expect("Ask Buildog")
-        for keys, answer in ((b"\r", "Denied"), (b"\x1b[B y\r", "Allowed")):
+        for keys, allowed in ((b"\r", False), (b"\x1b[B y\r", True)):
             mark = len(terminal.output)
             terminal.send("edit two places\r")
             terminal.expect("Hunk 1/2", mark)
             terminal.expect("Type a letter, then Enter", mark)
             terminal.send(keys)
-            after = terminal.expect(answer, mark)
-            terminal.expect("Edit answered.", after)
+            after = mark if allowed else terminal.expect("The user did not authorize", mark)
+            after = terminal.expect("Edit answered.", after)
             terminal.expect("Ask Buildog", after)
             text = path.read_text()
-            allowed = answer == "Allowed"
             assert ("LINE TWO" in text) == allowed, text
             assert "LINE 38" not in text, text
     finally:
@@ -284,14 +283,14 @@ subagent_parallel = 1
         threading.Thread(target=endpoint.serve_forever, daemon=True).start()
         try:
             terminal.expect("Ask Buildog")
-            terminal.expect("● local ·")
-            terminal.expect("^K Palette")
+            terminal.expect("● Auto")
+            terminal.expect("^K commands")
 
             # 1. Ctrl+K opens the palette over the draft; Esc gives the draft back
             terminal.send("half a thought")
             mark = len(terminal.output)
             terminal.send(b"\x0b")
-            terminal.expect("Command Palette", mark)
+            terminal.expect("◆ Commands", mark)
             terminal.expect("/help", mark)
             mark = len(terminal.output)
             terminal.send(b"\x1b")
@@ -311,7 +310,7 @@ subagent_parallel = 1
             terminal.expect("Working...", mark)
             time.sleep(0.05)
             terminal.send("follow up queued\r")
-            terminal.expect("↳ Queued: follow up queued", mark)
+            terminal.expect("↳ follow up queued", mark)
             terminal.expect("Reply #1 ok.", mark)
             terminal.expect("Running queued:", mark)
             after = terminal.expect("Reply #3 ok.", mark)
@@ -333,16 +332,16 @@ subagent_parallel = 1
             mark = len(terminal.output)
             terminal.send("read both files\r")
             after = terminal.expect("Reply #5 ok.", mark)
-            terminal.expect("2 tools completed", after)
-            terminal.expect("[^O expand]", after)
+            terminal.expect("^O 2 tools", mark)
             expand_mark = len(terminal.output)
             terminal.send(b"\x0f")
-            terminal.expect("[^O collapse]", expand_mark)
-            terminal.expect("├─ Read file src/auth.rs", expand_mark)
-            terminal.expect("└─ Read file src/lib.rs", expand_mark)
+            terminal.expect("2 completed", expand_mark)
+            terminal.expect("^O hide", expand_mark)
+            terminal.expect("Read file  src/auth.rs", expand_mark)
+            terminal.expect("Read file  src/lib.rs", expand_mark)
             collapse_mark = len(terminal.output)
             terminal.send(b"\x0f")
-            terminal.expect("[^O expand]", collapse_mark)
+            terminal.expect("Reply #5 ok.", collapse_mark)
 
             # 4. A paste during a turn is one draft, and Ctrl+C gives back what
             #    was queued instead of sending it.
@@ -352,7 +351,7 @@ subagent_parallel = 1
                 terminal.send("slow interrupt me\r")
                 terminal.expect("streaming partial", mark)
                 terminal.send("queued before the stop\r")
-                terminal.expect("Queued: queued before the stop", mark)
+                terminal.expect("↳ queued before the stop", mark)
                 terminal.send(b"\x1b[200~pasted one\n/clear\npasted two\x1b[201~")
                 time.sleep(0.05)
                 terminal.send(b"\x03")
@@ -368,26 +367,20 @@ subagent_parallel = 1
                 after = terminal.expect(answer, mark)
                 terminal.expect("Ask Buildog", after)
 
-            # 5. The subagent panel: starts minimized below chat, expands with Ctrl+T
+            # 5. The subagents: counted in the footer, listed with Ctrl+T
             mark = len(terminal.output)
             terminal.send("delegate parallel work\r")
-            terminal.expect("Subagents ·", mark, timeout=12)
+            terminal.expect("working", mark, timeout=12)
             after = terminal.expect("Delegation summary ok.", mark, timeout=12)
             terminal.expect("Ask Buildog", after)
-            terminal.expect("Subagents ·", after)
-            terminal.expect("1/1 slots busy", after)
-            terminal.expect("[^T expand]", after)
-            terminal.expect("^T Agents", after)
 
-            # Expand with Ctrl+T to inspect individual subagents & slot wait
             expand_mark = len(terminal.output)
             terminal.send(b"\x14")
-            terminal.expect("[^T toggle", expand_mark)
+            terminal.expect("1/1 slots busy", expand_mark)
+            terminal.expect("^T hide", expand_mark)
             terminal.expect("waiting for slot", expand_mark)
-            terminal.expect("working", expand_mark)
             terminal.expect("tok", expand_mark)
-            terminal.expect("Subagent", expand_mark)
-            terminal.expect("Research", expand_mark)
+            terminal.expect("research", expand_mark)
 
             clean_seg = ANSI_RE.sub(
                 "", terminal.output[mark:].decode("utf-8", errors="replace")
@@ -400,13 +393,12 @@ subagent_parallel = 1
                 f"Static inline ✓ Research leaked into chat scrollback:\n{clean_seg}"
             )
 
-            # Collapse back to 1 row, then expand again for section 6
-            collapse_mark = len(terminal.output)
+            # Close it, then open it again for section 6
             terminal.send(b"\x14")
-            terminal.expect("[^T expand]", collapse_mark)
+            time.sleep(0.2)
             reopen_mark = len(terminal.output)
             terminal.send(b"\x14")
-            terminal.expect("[^T toggle", reopen_mark)
+            terminal.expect("^T hide", reopen_mark)
             Endpoint.panel_seen.set()
 
             # 6. Two foreground subagents share one slot: the second waits, and its
@@ -443,22 +435,15 @@ subagent_parallel = 1
                     terminal.output[fg_done:].decode("utf-8", errors="replace"),
                 ),
             )
-            # The tool list names the subagents too, on "├─" and "└─" rows.
-            panel_lines = [
-                ln
-                for ln in fg_final_clean.splitlines()
-                if "│" in ln and "├─" not in ln and "└─" not in ln
-            ]
-            slow_lines = [ln for ln in panel_lines if "fg-slow" in ln]
-            fast_lines = [ln for ln in panel_lines if "fg-fast" in ln]
+            rows = fg_final_clean.splitlines()
+            slow_lines = [ln for ln in rows if "✓ fg-slow" in ln]
+            fast_lines = [ln for ln in rows if "✓ fg-fast" in ln]
             assert slow_lines and fast_lines, fg_final_clean
             slow_line = slow_lines[-1]
             fast_line = fast_lines[-1]
-            assert "done" in slow_line and "tok" in slow_line, slow_line
-            assert "done" in fast_line and "tok" in fast_line, fast_line
 
             def parse_secs(row_line):
-                m = re.search(r"(\d+(?:\.\d+)?)(ms|s)\s*│", row_line)
+                m = re.search(r"(\d+(?:\.\d+)?)(ms|s)\s*$", row_line)
                 assert m, f"Missing active duration in row: {row_line}"
                 val = float(m.group(1))
                 return val / 1000.0 if m.group(2) == "ms" else val

@@ -319,7 +319,7 @@ async fn ask_review<P: Provider>(
     let call = structured::Call {
         messages,
         output_tokens: output,
-        output_ceiling: (output * 2).min(context - prompt),
+        output_ceiling: (output * structured::GROWTH).min(context - prompt),
         context_tokens: context,
     };
     let silence = Silence::new(Duration::from_secs(settings.analysis_timeout_secs));

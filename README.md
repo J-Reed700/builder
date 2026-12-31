@@ -18,12 +18,10 @@ your machine, so you can stop, resume and undo.
 
 ### Terminal
 
-Fills the terminal window with the chat on the left, a toggleable sidebar (`Ctrl+B`)
-for session, context, tasks and modified files on the right, and a collapsible
-subagents tray (`Ctrl+T`) below the composer. Scroll with the mouse wheel or PgUp/PgDn,
-type while a turn runs to queue the next message, attach files with `@`, switch themes
-live with `/theme`, and open floating dialogs for `/model`, `/routing`, `/settings`,
-`/memory`, and `Ctrl+K`.
+The chat fills the window, with a sidebar (`Ctrl+B`) for context use, tasks and changed
+files. `Ctrl+O` lists the tools the last turn ran, `Ctrl+T` the subagents, and `Ctrl+K`
+finds any command. Scroll with the mouse wheel or PgUp/PgDn, type while a turn runs to
+queue the next message, attach files with `@`, and switch themes with `/theme`.
 
 `buildog --plain` prints to your normal scrollback instead.
 

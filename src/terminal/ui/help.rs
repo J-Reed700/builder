@@ -111,8 +111,8 @@ pub fn help(width: usize) -> String {
         panel::note("You can send a message while compacting to queue it."),
     ]);
     panel::render(
+        "Help",
         concat!("buildog ", env!("CARGO_PKG_VERSION")),
-        "commands and keys",
         &rows,
         width,
     )

@@ -46,7 +46,6 @@ pub(crate) use once::run_once;
 pub(crate) use overrides::{prewarm_gate_if_needed, served_ids};
 pub(crate) use sdk::{Failure, Reported, RunSdkOptions};
 
-use self::compaction::CompactionTask;
 use crate::commands;
 use anyhow::{Context, Result, ensure};
 use builder::terminal::{input::file_picker::ATTACHED_FILE, tui, ui};
@@ -111,11 +110,7 @@ pub(crate) async fn run(
 }
 
 fn print_help_request(request: ui::HelpRequest) {
-    let w = if tui::is_active() {
-        (usize::from(tui::terminal_size().0).saturating_sub(8)).clamp(32, 92)
-    } else {
-        ui::panel::width()
-    };
+    let w = tui::panel_width();
     match request {
         ui::HelpRequest::Overview => {
             tui::out::card("Help", tui::state::SystemTone::Accent, &ui::help(w));
@@ -144,35 +139,6 @@ fn start_idle_work(agent: &Agent<Endpoint>, state: &session::Session) -> Option<
     maintenance::start(agent, &state.config, state.extraction_target(), move || {
         Store::open(&home)
     })
-}
-
-fn composer_status(
-    agent: &Agent<Endpoint>,
-    state: &session::Session,
-    used: usize,
-    window: usize,
-    messages: &[Message],
-    compaction_task: Option<&CompactionTask>,
-) -> String {
-    if let Some(task) = compaction_task {
-        return task.status();
-    }
-    let percent = used.saturating_mul(100) / window.max(1);
-    let state_label = if pending(messages) {
-        "Paused: send a follow-up or /retry"
-    } else {
-        "Saved"
-    };
-    let mode_prefix = if state.router.plan_mode() {
-        "PLAN ON · "
-    } else {
-        ""
-    };
-    format!(
-        "{mode_prefix}{state_label} · {} · {} · {percent}% context",
-        state.profile_name,
-        approval_label(agent.approval),
-    )
 }
 
 async fn handle_memory_command(

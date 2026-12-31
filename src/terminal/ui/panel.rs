@@ -88,8 +88,8 @@ pub fn meter_with_theme(
     styled: bool,
 ) -> String {
     let filled = (percent.min(100) * cells).div_ceil(100).min(cells);
-    let bar = "█".repeat(filled);
-    let rest = "░".repeat(cells - filled);
+    let bar = "━".repeat(filled);
+    let rest = "─".repeat(cells - filled);
     let painted_bar = match percent {
         0..=59 => active_theme.success_styled(&bar, styled),
         60..=84 => active_theme.warning_styled(&bar, styled),
@@ -304,8 +304,8 @@ mod tests {
             stripped,
             format!(
                 "    History  42,000 of 200,000 tokens  {}{}  72%",
-                "█".repeat(9),
-                "░".repeat(3)
+                "━".repeat(9),
+                "─".repeat(3)
             )
         );
     }
@@ -323,7 +323,7 @@ mod tests {
         assert_eq!(lines[2], "    History  42,000 of 200,000 tokens");
         assert_eq!(
             lines[3],
-            format!("             {}{}  45%", "█".repeat(6), "░".repeat(6))
+            format!("             {}{}  45%", "━".repeat(6), "─".repeat(6))
         );
     }
 
@@ -340,19 +340,19 @@ mod tests {
     fn meter_fills_proportionally_and_never_overflows() {
         assert_eq!(
             console::strip_ansi_codes(&meter(0, 10)).to_string(),
-            "░".repeat(10)
+            "─".repeat(10)
         );
         assert_eq!(
             console::strip_ansi_codes(&meter(100, 10)).to_string(),
-            "█".repeat(10)
+            "━".repeat(10)
         );
         assert_eq!(
             console::strip_ansi_codes(&meter(240, 4)).to_string(),
-            "█".repeat(4)
+            "━".repeat(4)
         );
         assert_eq!(
             console::strip_ansi_codes(&meter(45, 10)).to_string(),
-            format!("{}{}", "█".repeat(5), "░".repeat(5))
+            format!("{}{}", "━".repeat(5), "─".repeat(5))
         );
     }
 }

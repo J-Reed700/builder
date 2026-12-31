@@ -326,7 +326,7 @@ pub struct Framing<'a> {
 impl Default for Framing<'_> {
     fn default() -> Self {
         Self {
-            title: "Select Model",
+            title: "Select model",
             current: "Current session model",
             notice: None,
         }

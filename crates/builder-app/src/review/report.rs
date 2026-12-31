@@ -619,7 +619,7 @@ async fn second_check<P: Provider>(
     let call = structured::Call {
         messages: &messages,
         output_tokens: SUPPORT_OUTPUT,
-        output_ceiling: (SUPPORT_OUTPUT * 2).min(room.context_tokens - prompt),
+        output_ceiling: (SUPPORT_OUTPUT * structured::GROWTH).min(room.context_tokens - prompt),
         context_tokens: room.context_tokens,
     };
     let deadline = room.settings.analysis_timeout_secs * (1 + structured::CORRECTIONS as u64);

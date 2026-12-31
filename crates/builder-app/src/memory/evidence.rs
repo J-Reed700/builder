@@ -426,6 +426,7 @@ fn command_primary_token(command: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory::stale::{Standing, standing};
     use builder_core::{
         domain::markers::{
             ATTACHMENT_HEADER, MEMORY_SNAPSHOT_HEADER, RUNTIME_PREFIX, SCHEDULED_PROMPT_HEADER,
@@ -672,6 +673,11 @@ mod tests {
             MemoryRuntime::evidence_status(&FailingEventStore, &workspace, &memory, &mut hashes),
             EvidenceStatus::Unverifiable,
             "SQLite errors must never coerce to Stale"
+        );
+        assert_eq!(
+            standing(&FailingEventStore, &workspace, &memory, &mut hashes),
+            Standing::Unreadable,
+            "nor make a note removable, since the next lookup may work"
         );
     }
 }
