@@ -4770,6 +4770,9 @@ async fn a_calibration_that_cannot_be_saved_does_not_lose_the_response() {
 async fn a_model_switch_ignores_the_previous_models_count() {
     let server = server(vec![
         text_reply_with_usage("noted", FIRST_REPORT),
+        // The memory update takes two requests: the first message is longer than
+        // its usual input and goes alone, then the follow-up.
+        text_reply(r#"{"add":[],"retire":[]}"#),
         text_reply(r#"{"add":[],"retire":[]}"#),
         text_reply("Handoff: the first message was noted."),
         text_reply("continued"),
@@ -4800,8 +4803,8 @@ async fn a_model_switch_ignores_the_previous_models_count() {
         )
         .await
         .unwrap();
-    // Longer than the memory update's usual input, so it is sent alone.
     assert!(notices.is_empty(), "{notices:?}");
+    assert_eq!(server.mock.requests.lock().unwrap().len(), 5);
     assert_eq!(
         triggered,
         Some(raw),
