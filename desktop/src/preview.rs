@@ -6,11 +6,9 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
+    net::{Ipv4Addr, Ipv6Addr},
     path::Path,
-    sync::{
-        Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tauri::{
@@ -108,11 +106,11 @@ fn tell_kept(app: &AppHandle, id: u32, url: &Url) {
     tell(app, id, json!({ "type": "notice", "text": text }));
 }
 
-/// Consume an active picking state (`true -> false`). Returns `false` when the
-/// user did not initiate picking, rejecting unsolicited JS invocations.
-pub fn take_picking(picking: &AtomicBool) -> bool {
-    picking.swap(false, Ordering::AcqRel)
-}
+/// Common localhost development server ports probed in parallel.
+pub const DEV_PORTS: &[u16] = &[
+    3000, 3001, 4000, 4173, 4200, 5000, 5173, 5174, 8000, 8080, 8787, 8888,
+];
+const PORT_PROBE_TIMEOUT: Duration = Duration::from_millis(120);
 
 /// The address a person means by `3000`, `localhost:3000/cart` or a full URL.
 /// Only this computer's own servers: this is a preview, not a browser.
@@ -139,6 +137,10 @@ pub fn address(typed: &str) -> Result<Url> {
     Ok(url)
 }
 
+pub fn needs_server_check(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+}
+
 /// A web view shows nothing at all for a server that is not running, so check.
 async fn check(url: &Url) -> Result<()> {
     let host = url.host_str().unwrap_or_default();
@@ -148,6 +150,44 @@ async fn check(url: &Url) -> Result<()> {
         bail!("Nothing is running at {host}:{port}. Start your app's server, then try again.");
     }
     Ok(())
+}
+
+async fn probe_port(port: u16, timeout: Duration) -> bool {
+    tokio::time::timeout(timeout, async move {
+        tokio::select! {
+            Ok(_) = TcpStream::connect((Ipv4Addr::LOCALHOST, port)) => true,
+            Ok(_) = TcpStream::connect((Ipv6Addr::LOCALHOST, port)) => true,
+            else => false,
+        }
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// Concurrently probe `ports` on loopback within `timeout`, returning active URLs.
+pub async fn probe_ports(ports: &[u16], timeout: Duration) -> Vec<String> {
+    let tasks: Vec<_> = ports
+        .iter()
+        .copied()
+        .map(|port| {
+            tauri::async_runtime::spawn(async move {
+                probe_port(port, timeout)
+                    .await
+                    .then(|| format!("http://localhost:{port}"))
+            })
+        })
+        .collect();
+    let mut urls = Vec::new();
+    for task in tasks {
+        if let Ok(Some(url)) = task.await {
+            urls.push(url);
+        }
+    }
+    urls
+}
+
+pub async fn detect_ports() -> Vec<String> {
+    probe_ports(DEV_PORTS, PORT_PROBE_TIMEOUT).await
 }
 
 fn view(app: &AppHandle, id: u32) -> Option<Webview> {
@@ -162,20 +202,13 @@ pub fn showing(app: &AppHandle, id: u32) -> Option<String> {
 /// Clear an armed picker state and notify the chat page (`pick-ended`) if
 /// picking was active.
 fn cancel_picking(app: &AppHandle, project: &Project) {
-    if take_picking(&project.picking) {
+    if project.consume_pick() {
         tell(app, project.id, json!({ "type": "pick-ended" }));
     }
 }
 
-/// Clear an armed picker state when the preview starts or finishes loading a
-/// page (in-page navigation, redirect, or reload). Returns `true` if picking
-/// was active and should be reported as ended.
-fn reset_picking_on_load(picking: &AtomicBool, event: PageLoadEvent) -> bool {
-    matches!(event, PageLoadEvent::Started | PageLoadEvent::Finished) && take_picking(picking)
-}
-
 /// Show `typed` in the project's preview, opening it if needed.
-pub async fn open(app: &AppHandle, project: &Project, typed: &str) -> Result<String> {
+pub async fn open(app: &AppHandle, project: &Arc<Project>, typed: &str) -> Result<String> {
     let url = address(typed)?;
     check(&url).await?;
     app.state::<Desktop>().save(|saved| {
@@ -191,7 +224,7 @@ pub async fn open(app: &AppHandle, project: &Project, typed: &str) -> Result<Str
     Ok(url.into())
 }
 
-fn create(app: &AppHandle, project: &Project, url: Url) -> Result<()> {
+fn create(app: &AppHandle, project: &Arc<Project>, url: Url) -> Result<()> {
     let id = project.id;
     let window = window_of(app, id).context("The project was closed")?;
     let page = page_of(app, id).context("The project was closed")?;
@@ -211,6 +244,7 @@ fn create(app: &AppHandle, project: &Project, url: Url) -> Result<()> {
         last: url.clone(),
         left: None,
     });
+    let loading = project.clone();
     let preview = WebviewBuilder::new(format!("preview-{id}"), WebviewUrl::External(url))
         .initialization_script(PICK)
         .initialization_script_for_all_frames(LINKS)
@@ -231,11 +265,7 @@ fn create(app: &AppHandle, project: &Project, url: Url) -> Result<()> {
         })
         .on_download(|_, _| true)
         .on_page_load(move |view, load| {
-            if let Some(project) = handle.state::<Desktop>().project(id)
-                && reset_picking_on_load(&project.picking, load.event())
-            {
-                tell(&handle, id, json!({ "type": "pick-ended" }));
-            }
+            cancel_picking(&handle, &loading);
             let url = load.url();
             match load.event() {
                 PageLoadEvent::Started => {
@@ -265,14 +295,13 @@ fn create(app: &AppHandle, project: &Project, url: Url) -> Result<()> {
 /// Close the preview and give its room back to the chat.
 pub fn close(app: &AppHandle, project: &Project) -> Result<()> {
     cancel_picking(app, project);
-    let id = project.id;
-    let Some(view) = view(app, id) else {
+    let Some(view) = view(app, project.id) else {
         return Ok(());
     };
-    let page = page_of(app, id).context("The project was closed")?;
+    let page = page_of(app, project.id).context("The project was closed")?;
     let (left, right) = (page.size()?, view.size()?);
     view.close()?;
-    if let Some(window) = window_of(app, id) {
+    if let Some(window) = window_of(app, project.id) {
         window.set_min_size(Some(LogicalSize::<f64>::from(crate::projects::SMALLEST)))?;
     }
     place(&page, 0, left.width + right.width, left.height)
@@ -314,32 +343,51 @@ fn place(view: &Webview, x: i32, width: u32, height: u32) -> Result<()> {
 
 /// Start or stop choosing an element.
 pub fn pick(app: &AppHandle, project: &Project, on: bool) -> Result<()> {
-    let view = view(app, project.id).context("The preview is closed")?;
     if !on {
-        project.picking.store(false, Ordering::Release);
-        view.eval("window.__builderPick?.(false)")?;
+        project.set_picking(false);
+        if let Some(view) = view(app, project.id) {
+            view.eval("window.__builderPick?.(false)")?;
+        }
         return Ok(());
     }
+    let view = view(app, project.id).context("The preview is closed")?;
     view.eval("window.__builderPick?.(true)")?;
-    // So that Esc reaches it. Only arm `picking` once both eval and focus succeed.
-    if let Err(err) = view.set_focus() {
+    // So that Esc reaches it. Picking counts as started only once both worked.
+    if let Err(error) = view.set_focus() {
         let _ = view.eval("window.__builderPick?.(false)");
-        project.picking.store(false, Ordering::Release);
-        return Err(err.into());
+        project.set_picking(false);
+        return Err(error.into());
     }
-    project.picking.store(true, Ordering::Release);
+    project.set_picking(true);
     Ok(())
 }
 
 pub async fn reload(app: &AppHandle, project: &Project) -> Result<()> {
     let view = view(app, project.id).context("The preview is closed")?;
     let url = view.url()?;
-    if !is_loopback_origin(&url) {
+    if url.scheme() == "about" || is_elsewhere(&url) {
         bail!("The preview is empty. Type your app's address to show it again.");
     }
-    check(&url).await?;
+    if needs_server_check(&url) {
+        check(&url).await?;
+    }
     cancel_picking(app, project);
     Ok(view.reload()?)
+}
+
+pub fn navigation_script(direction: &str) -> Result<&'static str> {
+    match direction {
+        "back" => Ok("window.history.back()"),
+        "forward" => Ok("window.history.forward()"),
+        _ => bail!("Unknown preview navigation direction: {direction}"),
+    }
+}
+
+pub fn navigate(app: &AppHandle, project: &Project, direction: &str) -> Result<()> {
+    let script = navigation_script(direction)?;
+    let view = view(app, project.id).context("The preview is closed")?;
+    cancel_picking(app, project);
+    Ok(view.eval(script)?)
 }
 
 /// An element the user picked, as `pick.js` describes it.
@@ -433,9 +481,64 @@ mod tests {
             let port = listener.local_addr().unwrap().port();
             let url = address(&format!("127.0.0.1:{port}")).unwrap();
             check(&url).await.unwrap();
-            drop(listener);
+
+            // Bound but not listening, so no other test can take the port.
+            let idle = tokio::net::TcpSocket::new_v4().unwrap();
+            idle.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let port = idle.local_addr().unwrap().port();
+            let url = address(&format!("127.0.0.1:{port}")).unwrap();
             let error = check(&url).await.unwrap_err().to_string();
             assert!(error.contains(&format!("127.0.0.1:{port}")), "{error}");
+        });
+    }
+
+    #[test]
+    fn only_http_and_https_urls_check_for_a_listening_server_on_reload() {
+        assert!(needs_server_check(
+            &Url::parse("http://localhost:5173").unwrap()
+        ));
+        assert!(needs_server_check(
+            &Url::parse("https://localhost:5173").unwrap()
+        ));
+        assert!(!needs_server_check(&Url::parse("about:blank").unwrap()));
+        assert!(!needs_server_check(
+            &Url::parse("data:text/html,<h1>Hi</h1>").unwrap()
+        ));
+        assert!(!needs_server_check(
+            &Url::parse("blob:http://localhost:5173/1234").unwrap()
+        ));
+    }
+
+    #[test]
+    fn navigation_script_accepts_back_and_forward_only() {
+        assert_eq!(navigation_script("back").unwrap(), "window.history.back()");
+        assert_eq!(
+            navigation_script("forward").unwrap(),
+            "window.history.forward()"
+        );
+        assert!(navigation_script("reload").is_err());
+        assert!(navigation_script("").is_err());
+    }
+
+    #[test]
+    fn port_detection_finds_listening_loopback_servers_in_order() {
+        tauri::async_runtime::block_on(async {
+            let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let second = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let p1 = first.local_addr().unwrap().port();
+            let p2 = second.local_addr().unwrap().port();
+            let closed = dead.local_addr().unwrap().port();
+            drop(dead);
+
+            let detected = probe_ports(&[p1, closed, p2], Duration::from_millis(120)).await;
+            assert_eq!(
+                detected,
+                vec![
+                    format!("http://localhost:{p1}"),
+                    format!("http://localhost:{p2}"),
+                ]
+            );
         });
     }
 
@@ -535,38 +638,5 @@ mod tests {
         visit.finished(&blank);
         let later = soon + LEAVES_AGAIN;
         assert_eq!(visit.started(&elsewhere, later), Some(cart));
-    }
-
-    #[test]
-    fn picking_guard_rejects_unsolicited_and_duplicate_reports() {
-        let picking = AtomicBool::new(false);
-        // Unsolicited report while picker is inactive must be rejected.
-        assert!(!take_picking(&picking));
-
-        // Explicit user start allows exactly one completion report.
-        picking.store(true, Ordering::Release);
-        assert!(take_picking(&picking));
-        assert!(!take_picking(&picking), "second report must be rejected");
-
-        // Cancelling picking before a report arrives rejects any subsequent report.
-        picking.store(true, Ordering::Release);
-        picking.store(false, Ordering::Release);
-        assert!(!take_picking(&picking));
-    }
-
-    #[test]
-    fn page_load_events_reset_armed_picking_once() {
-        let picking = AtomicBool::new(true);
-        // Navigation/reload start clears picking and signals pick-ended once.
-        assert!(reset_picking_on_load(&picking, PageLoadEvent::Started));
-        assert!(!picking.load(Ordering::Acquire));
-        // Subsequent Finished for the same load does not double-emit pick-ended.
-        assert!(!reset_picking_on_load(&picking, PageLoadEvent::Finished));
-
-        // If armed again before a Finished event, Finished also clears it cleanly.
-        picking.store(true, Ordering::Release);
-        assert!(reset_picking_on_load(&picking, PageLoadEvent::Finished));
-        assert!(!picking.load(Ordering::Acquire));
-        assert!(!take_picking(&picking));
     }
 }

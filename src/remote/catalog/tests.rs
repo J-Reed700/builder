@@ -1,5 +1,8 @@
-use super::mutations::{ChatChange, apply, escalate};
-use crate::remote::{RemoteControl, RemoteOptions};
+use super::{
+    mutations::{ChatChange, apply, escalate},
+    queries::override_schema_value,
+};
+use crate::remote::{RemoteControl, RemoteOptions, session::model_on};
 use axum::http::StatusCode;
 use builder_app::agent::{
     ApprovalMode,
@@ -279,4 +282,85 @@ fn no_reviewer_is_a_conflict_with_the_routers_message() {
     let error = escalate(&f.control.shared, &mut f.store, &f.id).unwrap_err();
     assert_eq!(error.status, StatusCode::CONFLICT);
     assert!(error.message.contains("No reviewer role"), "{error:?}");
+}
+
+#[test]
+fn override_schema_fields_are_remotely_settable_and_round_trip_through_apply_assignments() {
+    let schema = override_schema_value();
+    let fields = schema["fields"].as_array().unwrap();
+    assert!(!fields.is_empty());
+    for field in fields {
+        let key = field["key"].as_str().unwrap();
+        assert!(
+            ProfileOverrides::is_remotely_settable(key),
+            "{key} must be remotely settable"
+        );
+        assert!(
+            field["label"].is_string()
+                && field["group"].is_string()
+                && field["kind"].is_string()
+                && field["description"].is_string(),
+            "missing required metadata on {field}"
+        );
+
+        let mut samples = Vec::new();
+        match field["kind"].as_str().unwrap() {
+            "boolean" => {
+                samples.push("true".to_owned());
+                samples.push("false".to_owned());
+            }
+            "enum" => {
+                for option in field["options"].as_array().unwrap() {
+                    samples.push(option.as_str().unwrap().to_owned());
+                }
+            }
+            "slider" | "number" => {
+                samples.push(field["min"].to_string());
+                samples.push(field["max"].to_string());
+            }
+            other => panic!("unexpected field kind {other}"),
+        }
+
+        for sample in samples {
+            let mut overrides = ProfileOverrides::default();
+            overrides
+                .apply_assignments(&[format!("{key}={sample}")])
+                .unwrap_or_else(|e| panic!("{key}={sample} failed: {e:#}"));
+            assert!(
+                overrides.get(key).is_some(),
+                "canonical key {key} was not stored in ProfileOverrides"
+            );
+            assert!(
+                overrides.reset_key(key).unwrap(),
+                "reset_key({key}) must succeed"
+            );
+        }
+    }
+}
+
+#[test]
+fn model_on_preserves_slash_model_ids_on_active_profile_and_rejects_cross_profile_aliases() {
+    let mut config = Config::default();
+    let mut cloud = config.profiles["local"].clone();
+    cloud.base_url = "https://api.example.com/v1".into();
+    cloud.model = "cloud-default".into();
+    config.profiles.insert("cloud".into(), cloud);
+    config.aliases.insert("fast".into(), "qwen3-fast".into());
+    config
+        .aliases
+        .insert("cloud-fast".into(), "cloud/gpt-5".into());
+
+    let stack = builder_config::Stack::open(&config, &[], Some("local")).unwrap();
+    for literal in [
+        "Qwen/Qwen3-32B",
+        "local/foo",
+        "cloud/gpt-oss-120b",
+        "anthropic/claude-sonnet-4",
+    ] {
+        assert_eq!(model_on(&stack, "local", literal).unwrap(), literal);
+    }
+    assert_eq!(model_on(&stack, "local", "fast").unwrap(), "qwen3-fast");
+    let err = model_on(&stack, "local", "cloud-fast").unwrap_err();
+    assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    assert!(err.message.contains("switch_profile"), "{}", err.message);
 }
