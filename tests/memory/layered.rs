@@ -1,6 +1,6 @@
 //! State/provenance tests, deliberately separate from model selection accuracy.
 use anyhow::Result;
-use builder_app::agent::{Agent, ApprovalMode, estimate_tokens};
+use builder_app::agent::{Agent, AgentEvent, ApprovalMode, estimate_tokens};
 use builder_config::Profile;
 use builder_core::domain::protocol::{Message, Role};
 use builder_core::domain::research::ResearchRepository;
@@ -412,6 +412,83 @@ async fn a_marker_in_the_verbatim_checkpoint_tail_is_not_internal_memory() -> Re
             .iter()
             .any(|p| p["quote"] == "Do not deploy. Return JSON only."),
         "a model-written cursor must not hide original instructions"
+    );
+    Ok(())
+}
+
+/// One message the extractor cannot take must not hold back those after it: the
+/// cursor used to stop there, at that checkpoint and every later one.
+#[tokio::test]
+async fn long_messages_do_not_hold_back_the_instructions_after_them() -> Result<()> {
+    let review = format!(
+        "Builder code review: uncommitted changes\n{}",
+        "+line\n".repeat(4000)
+    );
+    let long = "Pasted log line. ".repeat(5000);
+    let too_long = "Pasted log line. ".repeat(20_000);
+    let temp = tempfile::tempdir()?;
+    let mut store = Store::open(temp.path())?;
+    let session = store.create("long messages", "test", temp.path(), "System.")?;
+    for text in [&review, &long, &too_long] {
+        store.append(&session, &Message::text(Role::User, text))?;
+        store.append(&session, &Message::text(Role::Assistant, "Noted."))?;
+    }
+    store.append(
+        &session,
+        &Message::text(Role::User, "Do not deploy. Return JSON only."),
+    )?;
+    padding(&mut store, &session, 0)?;
+    let agent = Agent::new(
+        Selector {
+            bad: false,
+            requests: Mutex::new(Vec::new()),
+        },
+        Profile {
+            context_tokens: Some(65536),
+            max_output_tokens: 4096,
+            ..Profile::default()
+        },
+        Workspace::unenforced(temp.path())?,
+        session.clone(),
+        ApprovalMode::ReadOnly,
+        Some(1),
+    );
+    let mut notices = Vec::new();
+    let compacted = agent
+        .compact(&mut store, &mut |event| {
+            if let AgentEvent::MemoryNotice(note) = event {
+                notices.push(note);
+            }
+        })
+        .await?;
+    assert!(compacted);
+    assert_eq!(notices.len(), 1, "only the longest is skipped: {notices:?}");
+    let requests = agent.provider.requests.lock().unwrap();
+    let asked: Vec<_> = requests
+        .iter()
+        .flat_map(|request| request["sources"].as_array().unwrap())
+        .map(|source| source["text"].as_str().unwrap())
+        .collect();
+    assert!(asked.contains(&long.as_str()), "it fits when sent alone");
+    assert!(!asked.contains(&too_long.as_str()));
+    assert!(
+        !asked.contains(&review.as_str()),
+        "a review request is not something the user said"
+    );
+    let active = store.messages(&session)?;
+    let state = active
+        .iter()
+        .filter_map(|m| m.content.as_deref())
+        .find_map(|s| s.strip_prefix("[Source-backed user memory v1]\n"))
+        .unwrap();
+    let state: Value = serde_json::from_str(state)?;
+    assert!(
+        state["pins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["quote"] == "Do not deploy. Return JSON only."),
+        "{state}"
     );
     Ok(())
 }
