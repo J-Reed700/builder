@@ -346,15 +346,15 @@ pub fn pick(app: &AppHandle, project: &Project, on: bool) -> Result<()> {
     if !on {
         project.set_picking(false);
         if let Some(view) = view(app, project.id) {
-            view.eval("window.__builderPick?.(false)")?;
+            view.eval("window.__buildogPick?.(false)")?;
         }
         return Ok(());
     }
     let view = view(app, project.id).context("The preview is closed")?;
-    view.eval("window.__builderPick?.(true)")?;
+    view.eval("window.__buildogPick?.(true)")?;
     // So that Esc reaches it. Picking counts as started only once both worked.
     if let Err(error) = view.set_focus() {
-        let _ = view.eval("window.__builderPick?.(false)");
+        let _ = view.eval("window.__buildogPick?.(false)");
         project.set_picking(false);
         return Err(error.into());
     }

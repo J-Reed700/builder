@@ -977,7 +977,7 @@ mod tests {
     }
 
     fn sample_rows(home: &std::path::Path) -> rusqlite::Connection {
-        rusqlite::Connection::open(home.join("builder.sqlite3")).unwrap()
+        rusqlite::Connection::open(home.join("buildog.sqlite3")).unwrap()
     }
 
     #[test]

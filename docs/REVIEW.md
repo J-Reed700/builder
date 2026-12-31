@@ -32,7 +32,7 @@ end you get their findings side by side, with the ones two or more models agree 
 
 - built-in checks, such as unused commands, swallowed errors, weak tests and
   outdated docs
-- your project's checks from `.builder/review.md`: every bullet, up to 40
+- your project's checks from `.buildog/review.md`: every bullet, up to 40
 - new commands, options, settings and public functions in the change, to see that
   they are used and tested
 

@@ -755,8 +755,10 @@ mod foreground_strictness_tests {
     use anyhow::Result;
     use builder_config::Profile;
     use builder_core::domain::{
+        execution::ToolOutcome,
         protocol::{Function, Message, Role, ToolCall},
         session::SessionRepository,
+        subagent::{SubagentIsolation, SubagentRepository},
     };
     use builder_provider::{Event, Provider};
     use builder_store::Store;
@@ -825,6 +827,67 @@ mod foreground_strictness_tests {
         assert!(error.contains("model offline"), "{error}");
     }
 
+    /// The directory is no git repository, so asking for a worktree would fail.
+    #[tokio::test]
+    async fn a_read_only_persona_asked_to_use_a_worktree_runs_without_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let personas = dir.path().join(".buildog/agents");
+        std::fs::create_dir_all(&personas).unwrap();
+        std::fs::write(
+            personas.join("auditor.md"),
+            "---\nname: auditor\ndescription: Audits\nread_only: true\n---\nAudit.\n",
+        )
+        .unwrap();
+        let (store, agent) = parent(dir.path(), || {
+            Ok(Message::text(Role::Assistant, "Child report text."))
+        });
+        let agents = builder_tools::extensions::agents::AgentRegistry::discover_trusted(
+            None,
+            Some(dir.path()),
+            true,
+        )
+        .unwrap();
+        let agent = agent.with_extensions(
+            crate::agent::mcp_bridge::ExtensionRuntime::from_parts(
+                builder_tools::extensions::mcp::McpManager::new(
+                    dir.path().to_path_buf(),
+                    Default::default(),
+                ),
+                builder_tools::extensions::skills::SkillRegistry::empty(),
+            )
+            .with_agents(agents),
+        );
+        let mut emit = |_: AgentEvent| {};
+        let emit = RefCell::new(&mut emit as &mut dyn FnMut(AgentEvent));
+
+        let done = agent
+            .delegate_worktree(
+                &store,
+                &call(),
+                WorktreeSubagentRequest {
+                    description: "@auditor check auth",
+                    prompt: "work",
+                    apply_patch: true,
+                    model: None,
+                },
+                &emit,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(done.outcome, ToolOutcome::Succeeded);
+        assert!(
+            done.report.contains("Child report text."),
+            "{}",
+            done.report
+        );
+        assert!(!done.report.contains("Worktree changes"), "{}", done.report);
+        assert!(!dir.path().join(".buildog/worktrees").exists());
+        let children = store.list_subagents(&agent.session).unwrap();
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].isolation, SubagentIsolation::ReadOnly);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn a_worktree_that_cannot_be_read_back_fails_the_call() {
@@ -854,7 +917,7 @@ mod foreground_strictness_tests {
                 .unwrap();
             assert!(status.success());
         }
-        let worktrees = dir.path().join(".builder/worktrees");
+        let worktrees = dir.path().join(".buildog/worktrees");
         let unreadable = AtomicBool::new(false);
         // The child leaves a file in its worktree that the diff cannot read,
         // then reports.
@@ -907,7 +970,7 @@ mod foreground_strictness_tests {
 
         // Plain (non-git) directory: creating a git worktree would fail.
         let dir = tempfile::tempdir().unwrap();
-        let ws_agents = dir.path().join(".builder/agents");
+        let ws_agents = dir.path().join(".buildog/agents");
         std::fs::create_dir_all(&ws_agents).unwrap();
         std::fs::write(
             ws_agents.join("auditor.md"),
@@ -959,7 +1022,7 @@ mod foreground_strictness_tests {
             result.report
         );
         assert!(
-            !dir.path().join(".builder/worktrees").exists(),
+            !dir.path().join(".buildog/worktrees").exists(),
             "no worktree directory may be created for a read_only persona"
         );
         let children = store.list_subagents(&parent_session).unwrap();

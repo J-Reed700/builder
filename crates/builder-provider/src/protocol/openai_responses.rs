@@ -1320,10 +1320,10 @@ mod tests {
                 .get("prompt_cache_key")
                 .is_none()
         );
-        config.prompt_cache_key = Some("builder-session-123".into());
+        config.prompt_cache_key = Some("buildog-session-123".into());
         assert_eq!(
             body(&config, &user(), &[])["prompt_cache_key"],
-            "builder-session-123"
+            "buildog-session-123"
         );
     }
 

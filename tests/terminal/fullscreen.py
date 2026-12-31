@@ -62,7 +62,7 @@ class Endpoint(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         messages = [
             m for m in value["messages"]
-            if m["role"] != "system" and not str(m.get("content") or "").startswith("[Builder runtime")
+            if m["role"] != "system" and not str(m.get("content") or "").startswith("[Buildog runtime")
         ]
         asked = max(i for i, m in enumerate(messages) if m["role"] == "user")
         prompt = str(messages[asked]["content"])

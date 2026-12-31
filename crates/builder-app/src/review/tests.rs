@@ -29,7 +29,7 @@ fn the_checklist_numbers_built_in_project_and_diff_items_apart() {
     let items = checklist::items(root.path(), vec!["wired?".into()], &mut notices).unwrap();
     assert_eq!(items.len(), checklist::BUILTIN.len() + 1);
     assert_eq!(items.last().unwrap().id, "D1");
-    std::fs::create_dir_all(root.path().join(".builder")).unwrap();
+    std::fs::create_dir_all(root.path().join(".buildog")).unwrap();
     let many: String = (0..checklist::MAX_PROJECT_ITEMS + 2)
         .map(|n| format!("- rule {n}\n"))
         .collect();
@@ -92,7 +92,7 @@ fn the_diff_calls_for_wiring_items_for_what_it_adds_outside_tests() {
 +pub fn find_for_help(name: &str) -> Option<&Command> {
 +pub(crate) const fn limit() -> usize {
 +fn private_helper() {}
-+    let token = std::env::var("BUILDER_REVIEW_TOKEN");
++    let token = std::env::var("BUILDOG_REVIEW_TOKEN");
 +    #[arg(long = "dry-run")]
 +// pub fn commented_out()
  pub fn unchanged() {}
@@ -112,7 +112,7 @@ diff --git a/tests/review.rs b/tests/review.rs
         "New command `/review` (src/table.rs)",
         "New flag `--dry-run`",
         "New setting `review_corrections`",
-        "New environment variable `BUILDER_REVIEW_TOKEN`",
+        "New environment variable `BUILDOG_REVIEW_TOKEN`",
         "New `find_for_help` (src/table.rs)",
         "New `limit`",
         "New `renderReview` (remote/web/js/areas/shell.js)",
@@ -224,12 +224,12 @@ fn a_branch_is_reviewed_in_its_own_checkout_and_the_users_is_never_touched() {
         "pub fn old() {}\npub fn added() {}\n"
     );
     assert_eq!(git(root, &["rev-parse", "HEAD"]), head_before);
-    // While it runs the checkout sits in .builder/worktrees, which a project
+    // While it runs the checkout sits in .buildog/worktrees, which a project
     // using Builder ignores; this repository does not.
     let status = git(root, &["status", "--porcelain"]);
     let status: Vec<&str> = status
         .lines()
-        .filter(|line| *line != "?? .builder/")
+        .filter(|line| *line != "?? .buildog/")
         .collect();
     assert_eq!(status, status_before.lines().collect::<Vec<_>>());
     assert_eq!(git(root, &["branch", "--show-current"]).trim(), "main");

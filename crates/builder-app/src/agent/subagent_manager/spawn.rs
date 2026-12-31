@@ -52,7 +52,7 @@ impl SubagentManager {
     }
 
     /// Launch a subagent, optionally applying a declarative custom subagent
-    /// persona (`.builder/agents/*.md`).
+    /// persona (`.buildog/agents/*.md`).
     pub fn spawn_custom_subagent<S: Repositories + Send + 'static>(
         self: &Arc<Self>,
         child_store: S,

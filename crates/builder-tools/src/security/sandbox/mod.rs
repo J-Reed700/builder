@@ -6,7 +6,7 @@
 //! - **Linux (`bwrap`)**: read-only root filesystem, writable workspace root
 //!   and ephemeral `/tmp`, private PID/IPC/UTS namespaces, `--cap-drop ALL`,
 //!   `--unshare-net` unless `allow_network`, hidden credential directories/files, and
-//!   read-only protected workspace paths (`.builder`, `.git/hooks`, `.git/config`,
+//!   read-only protected workspace paths (`.buildog`, `.git/hooks`, `.git/config`,
 //!   `.git/info/attributes`, and submodule equivalents).
 //! - **macOS (`sandbox-exec` / Seatbelt)**: fail-closed SBPL profile allowing
 //!   writes only inside the canonical workspace root, explicit `extra_rw_binds`,
@@ -17,7 +17,7 @@
 //!   domain-allowlisted [`egress::EgressProxy`] is enabled.
 //!
 //! When the sandbox is enabled on an unsupported platform, when the platform's
-//! sandbox binary is missing or non-functional, or when `BUILDER_SANDBOX` holds
+//! sandbox binary is missing or non-functional, or when `BUILDOG_SANDBOX` holds
 //! an unrecognized value, command wrapping fails closed: a requested sandbox
 //! never silently degrades to an unsandboxed command.
 
@@ -45,6 +45,8 @@ pub(crate) const HIDDEN_HOME_DIRS: &[&str] = &[
     ".config/gcloud",
     ".config/gh",
     ".config/hub",
+    // Provider keys that `buildog migrate` leaves in Builder's old directory.
+    ".config/builder",
     ".kube",
     ".docker",
     ".gnupg",
@@ -53,7 +55,7 @@ pub(crate) const HIDDEN_HOME_DIRS: &[&str] = &[
 ];
 
 /// Credential directories under `$XDG_CONFIG_HOME` when set outside `$HOME/.config`.
-pub(crate) const HIDDEN_XDG_CONFIG_DIRS: &[&str] = &["gcloud", "gh", "hub"];
+pub(crate) const HIDDEN_XDG_CONFIG_DIRS: &[&str] = &["gcloud", "gh", "hub", "builder"];
 
 /// Credential files under `$CARGO_HOME` when set outside `$HOME/.cargo`.
 pub(crate) const HIDDEN_CARGO_FILES: &[&str] = &["credentials.toml", "credentials"];
@@ -299,8 +301,17 @@ fn set_value(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|value| !value.is_empty())
 }
 
+/// The value of `BUILDOG_<setting>`, or of `BUILDER_<setting>` when that says
+/// nothing.
+fn renamed_env(setting: &str, read: impl Fn(&str) -> Option<String>) -> Option<String> {
+    ["BUILDOG_", "BUILDER_"]
+        .iter()
+        .filter_map(|prefix| read(&format!("{prefix}{setting}")))
+        .find(|value| set_value(Some(value)).is_some())
+}
+
 impl SandboxMode {
-    /// The mode a `BUILDER_SANDBOX` value and the `[sandbox] enabled` config
+    /// The mode a `BUILDOG_SANDBOX` value and the `[sandbox] enabled` config
     /// setting ask for. A set variable decides, whichever way it points and
     /// whatever the config says; a value [`parse_flag`] does not know is
     /// [`Self::Unrecognized`] rather than a guess. Unset or blank, the config
@@ -348,6 +359,8 @@ pub struct SandboxPolicy {
     /// workspace list, user hooks and MCP servers), hidden when sandboxed
     /// wherever it lives. `None` hides nothing.
     pub config_dir: Option<PathBuf>,
+    /// The directory `BUILDER_HOME` still names, which may hold the same.
+    pub legacy_home: Option<PathBuf>,
 }
 
 impl SandboxPolicy {
@@ -358,22 +371,25 @@ impl SandboxPolicy {
             home: home_dir(),
             xdg_config_home: xdg_config_home_dir(),
             cargo_home: cargo_home_dir(),
+            legacy_home: builder_config::legacy_home_override(),
             ..Self::default()
         }
     }
 
     /// The policy the `[sandbox]` config and the process environment ask for:
-    /// - `BUILDER_SANDBOX` over `enabled` selects the [`SandboxMode`]
-    /// - `BUILDER_SANDBOX_NETWORK` over `allow_network` permits network access
+    /// - `BUILDOG_SANDBOX` over `enabled` selects the [`SandboxMode`]
+    /// - `BUILDOG_SANDBOX_NETWORK` over `allow_network` permits network access
     ///   inside the sandbox; a value that is not a recognized on/off spelling
     ///   leaves it off
+    /// - either variable's `BUILDER_` name still counts when the new one is not
+    ///   set, so a sandbox asked for before the rename never turns itself off
     /// - `extra_ro_binds`, `extra_rw_binds`, and `allowed_domains` are carried
     ///   over from `[sandbox]`
     pub fn from_config_and_env(config: &SandboxConfig) -> Self {
         Self::resolve(
             config,
-            std::env::var("BUILDER_SANDBOX").ok().as_deref(),
-            std::env::var("BUILDER_SANDBOX_NETWORK").ok().as_deref(),
+            renamed_env("SANDBOX", |name| std::env::var(name).ok()).as_deref(),
+            renamed_env("SANDBOX_NETWORK", |name| std::env::var(name).ok()).as_deref(),
         )
     }
 
@@ -395,6 +411,7 @@ impl SandboxPolicy {
             home: home_dir(),
             xdg_config_home: xdg_config_home_dir(),
             cargo_home: cargo_home_dir(),
+            legacy_home: builder_config::legacy_home_override(),
             ..Self::default()
         }
     }
@@ -457,6 +474,7 @@ impl SandboxPolicy {
             );
         }
         raw_dirs.extend(self.config_dir.clone());
+        raw_dirs.extend(self.legacy_home.clone());
         (raw_dirs, raw_files)
     }
 
@@ -496,7 +514,7 @@ pub(crate) fn ensure_workspace_outside_hidden(
     for hidden in hidden_dirs {
         ensure!(
             !workspace.starts_with(hidden),
-            "The workspace {} is inside {}, which the shell sandbox hides because it holds credentials or Buildog's configuration. Refusing to run the command; run Buildog from another directory or unset BUILDER_SANDBOX.",
+            "The workspace {} is inside {}, which the shell sandbox hides because it holds credentials or Buildog's configuration. Refusing to run the command; run Buildog from another directory or unset BUILDOG_SANDBOX.",
             workspace.display(),
             hidden.display()
         );
@@ -609,17 +627,17 @@ fn prepare_with_backend(
     match &policy.mode {
         SandboxMode::Disabled => Ok(None),
         SandboxMode::Unrecognized(value) => bail!(
-            "BUILDER_SANDBOX={value:?} is not a recognized value (use 1, true, yes or on to enable the sandbox; 0, false, no, off or unset to disable it). Refusing to run the command."
+            "BUILDOG_SANDBOX={value:?} is not a recognized value (use 1, true, yes or on to enable the sandbox; 0, false, no, off or unset to disable it). Refusing to run the command."
         ),
         SandboxMode::Enabled => {
             let Some(backend) = backend else {
                 bail!(
-                    "The shell sandbox is enabled (BUILDER_SANDBOX), but no OS sandbox backend is supported on this platform. Refusing to run the command unsandboxed; unset BUILDER_SANDBOX to run without sandboxing."
+                    "The shell sandbox is enabled (BUILDOG_SANDBOX), but no OS sandbox backend is supported on this platform. Refusing to run the command unsandboxed; unset BUILDOG_SANDBOX to run without sandboxing."
                 );
             };
             if !backend.is_available() {
                 bail!(
-                    "The shell sandbox is enabled (BUILDER_SANDBOX), but the {} sandbox backend is not installed or cannot run here. Refusing to run the command unsandboxed; install or fix {}, or unset BUILDER_SANDBOX.",
+                    "The shell sandbox is enabled (BUILDOG_SANDBOX), but the {} sandbox backend is not installed or cannot run here. Refusing to run the command unsandboxed; install or fix {}, or unset BUILDOG_SANDBOX.",
                     backend.name(),
                     backend.name()
                 );

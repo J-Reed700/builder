@@ -43,7 +43,7 @@ function createStudioDom(fetchHandler) {
     addEventListener() {},
     removeEventListener() {},
   });
-  window.localStorage.setItem('builder-remote-token', 'fixture-token');
+  window.localStorage.setItem('buildog-remote-token', 'fixture-token');
   window.fetch = async (input, init = {}) => {
     const path = typeof input === 'string' ? input : input.url;
     return fetchHandler(path, init);

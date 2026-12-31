@@ -375,7 +375,7 @@ fn write_config(
 
 async fn run_cli(home: &Path, workspace: &Path, args: &[&str]) -> Output {
     tokio::process::Command::new(env!("CARGO_BIN_EXE_buildog"))
-        .env_remove("BUILDER_HOME")
+        .env_remove("BUILDOG_HOME")
         .arg("--home")
         .arg(home)
         .arg("-C")
@@ -400,7 +400,7 @@ struct PtySession {
 impl PtySession {
     async fn spawn(home: &Path, workspace: &Path, args: &[&str]) -> Self {
         let mut child = tokio::process::Command::new("python3")
-            .env_remove("BUILDER_HOME")
+            .env_remove("BUILDOG_HOME")
             .arg("-u")
             .arg("-c")
             .arg(PTY_BRIDGE_PY)
@@ -706,7 +706,7 @@ async fn set_save_writes_only_the_session_overrides_when_project_and_flag_layers
     )];
     config.save(home.path()).unwrap();
     std::fs::write(
-        workspace.path().join(".builder.toml"),
+        workspace.path().join(".buildog.toml"),
         "[pipeline]\nsubagents = false\n[aliases]\nfast = \"local/qwen4\"\n",
     )
     .unwrap();
@@ -976,7 +976,7 @@ async fn resume_drops_a_saved_override_that_no_longer_validates_and_keeps_the_re
     save_session_overrides(home.path(), &session_id, &["temperature=0.25"]);
 
     // A later Builder version removed one setting and tightened another's range.
-    let conn = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
+    let conn = rusqlite::Connection::open(home.path().join("buildog.sqlite3")).unwrap();
     let saved: String = conn
         .query_row("SELECT overrides FROM session_overrides", [], |r| r.get(0))
         .unwrap();

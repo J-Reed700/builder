@@ -12,13 +12,13 @@ use std::{
 };
 
 /// Set in the copy of this program that has the shell's environment.
-const ADOPTED: &str = "BUILDER_DESKTOP_SHELL_ENV";
+const ADOPTED: &str = "BUILDOG_DESKTOP_SHELL_ENV";
 /// Set in the shell that is asked, so a profile can skip slow parts.
-const RESOLVING: &str = "BUILDER_RESOLVING_ENVIRONMENT";
+const RESOLVING: &str = "BUILDOG_RESOLVING_ENVIRONMENT";
 /// A profile that waits for something must not keep the app from opening.
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// Shell profiles print things; what `env` prints is between two of these.
-const MARK: &str = "__builder_env__";
+const MARK: &str = "__buildog_env__";
 
 /// Start this program again with the environment of the user's shell, unless it
 /// already has one. Returns when there is nothing to do or the shell fails.

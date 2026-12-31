@@ -69,7 +69,7 @@ pub fn render(
                 .join("\n");
             let log = xml(&data_home.join("scheduler.log").display().to_string());
             Ok(format!(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key><string>ai.builder.scheduler</string>\n  <key>ProgramArguments</key>\n  <array>\n{args}\n  </array>\n  <key>RunAtLoad</key><true/>\n  <key>KeepAlive</key><true/>\n  <key>ThrottleInterval</key><integer>10</integer>\n  <key>Umask</key><integer>63</integer>\n  <key>StandardErrorPath</key><string>{log}</string>\n</dict>\n</plist>\n"
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key><string>ai.buildog.scheduler</string>\n  <key>ProgramArguments</key>\n  <array>\n{args}\n  </array>\n  <key>RunAtLoad</key><true/>\n  <key>KeepAlive</key><true/>\n  <key>ThrottleInterval</key><integer>10</integer>\n  <key>Umask</key><integer>63</integer>\n  <key>StandardErrorPath</key><string>{log}</string>\n</dict>\n</plist>\n"
             ))
         }
     }

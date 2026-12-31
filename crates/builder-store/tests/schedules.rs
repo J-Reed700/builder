@@ -203,7 +203,7 @@ fn schema_thirteen_upgrade_preserves_conversations() {
         .create("keep me", "local", home.path(), "original instructions")
         .unwrap();
     drop(store);
-    let db = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
+    let db = rusqlite::Connection::open(home.path().join("buildog.sqlite3")).unwrap();
     db.execute_batch("DROP TABLE schedule_runs; DROP TABLE schedules; PRAGMA user_version=13;")
         .unwrap();
     drop(db);
@@ -234,7 +234,7 @@ fn schema_fourteen_upgrade_preserves_runs_and_supports_unverified() {
         .unwrap();
     drop(owner);
     drop(store);
-    let db = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
+    let db = rusqlite::Connection::open(home.path().join("buildog.sqlite3")).unwrap();
     db.execute_batch("PRAGMA user_version=14;").unwrap();
     drop(db);
     let mut store = Store::open(home.path()).unwrap();

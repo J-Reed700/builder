@@ -30,7 +30,7 @@ fn last_of<'a>(request: &'a serde_json::Value, role: &str) -> &'a serde_json::Va
                 && !m["content"]
                     .as_str()
                     .unwrap_or("")
-                    .starts_with("[Builder runtime")
+                    .starts_with("[Buildog runtime")
         })
         .unwrap()
 }
@@ -208,7 +208,7 @@ async fn a_long_investigation_gets_no_runtime_note_and_its_edit_runs() {
     for request in requests.iter() {
         let prompt = request["messages"].to_string();
         for phrase in [
-            "Builder runtime continuation",
+            "Buildog runtime continuation",
             "Progress check",
             "Runtime progress check",
             "is paused",
@@ -4920,7 +4920,7 @@ async fn a_calibration_that_cannot_be_saved_does_not_lose_the_response() {
     let session = store
         .create("unsaved", "local", home.path(), "system")
         .unwrap();
-    rusqlite::Connection::open(home.path().join("builder.sqlite3"))
+    rusqlite::Connection::open(home.path().join("buildog.sqlite3"))
         .unwrap()
         .execute_batch(
             "CREATE TRIGGER refuse_samples BEFORE INSERT ON usage_samples

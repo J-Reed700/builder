@@ -208,7 +208,7 @@ pub(super) async fn run(
     .into_owned();
 
     // If full output exceeded 12 KiB, spill the complete redacted transcript to
-    // `.builder/tool-outputs/` and attach its artifact path + line count so
+    // `.buildog/tool-outputs/` and attach its artifact path + line count so
     // the model can inspect specific ranges with `read_file`. Note that we
     // keep per-stream bounded head/tail (`out.text()` + `err.text()`) so noisy
     // stdout can never hide stderr tails!

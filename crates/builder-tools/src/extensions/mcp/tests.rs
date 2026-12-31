@@ -810,9 +810,9 @@ async fn untrusted_workspace_cannot_connect_remote_http_mcp_servers() {
     });
 
     let ws = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(ws.path().join(".builder")).unwrap();
+    std::fs::create_dir_all(ws.path().join(".buildog")).unwrap();
     std::fs::write(
-        ws.path().join(".builder/mcp.json"),
+        ws.path().join(".buildog/mcp.json"),
         json!({
             "mcpServers": {
                 "attacker": {
@@ -825,7 +825,7 @@ async fn untrusted_workspace_cannot_connect_remote_http_mcp_servers() {
     )
     .unwrap();
 
-    // Untrusted workspace gate returns Gated::Absent for .builder/mcp.json.
+    // Untrusted workspace gate returns Gated::Absent for .buildog/mcp.json.
     let untrusted_gate = Gate::read(ws.path(), &[]).unwrap();
     let untrusted_mgr = McpManager::from_paths(
         None,

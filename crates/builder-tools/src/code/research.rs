@@ -1,6 +1,6 @@
 //! Current-source observations and isolated, bounded experiments.
 use crate::{Action, Workspace};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use builder_config::PipelineSettings;
 use builder_core::{
     domain::memory::{copy_and_digest, digest, digest_reader},
@@ -96,6 +96,98 @@ const EXCERPTS_CHARS: usize = 16_000;
 /// Characters every artifact shows, however many there are.
 const EXCERPT_FLOOR: usize = 120;
 
+/// The start of an anchor, without secrets. Errors show it with `{:?}`, which
+/// escapes its line breaks and quotes the way the model has to send them.
+fn anchor_preview(text: &str) -> String {
+    const MAX_CHARS: usize = 80;
+    let redacted = crate::security::redact::redact_secrets(text);
+    let mut chars = redacted.chars();
+    let shown: String = chars.by_ref().take(MAX_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{shown}…")
+    } else {
+        shown
+    }
+}
+
+fn anchor_match_error(path: &str, content: &str, text: &str) -> Option<String> {
+    const MAX_REPORTED_LINES: usize = 5;
+    let mut total = 0usize;
+    let mut lines = Vec::new();
+    let mut line = 1usize;
+    let mut last_offset = 0usize;
+    for (offset, _) in content.match_indices(text) {
+        total += 1;
+        if lines.len() < MAX_REPORTED_LINES {
+            line += content[last_offset..offset]
+                .bytes()
+                .filter(|&b| b == b'\n')
+                .count();
+            last_offset = offset;
+            lines.push(line);
+        }
+    }
+    if total == 1 {
+        return None;
+    }
+    let preview = anchor_preview(text);
+    if total == 0 {
+        Some(format!(
+            "{path}: anchor {preview:?} matched 0 times (not found or changed); retry with exact text from the file or selector {{\"kind\":\"file\"}}"
+        ))
+    } else {
+        let line_list = lines
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let suffix = if total > lines.len() { ", …" } else { "" };
+        Some(format!(
+            "{path}: anchor {preview:?} is ambiguous ({total} matches at lines {line_list}{suffix}); retry with a longer unique snippet or selector {{\"kind\":\"file\"}}"
+        ))
+    }
+}
+
+/// The content of the file `artifact` names, and the part its selector takes.
+fn select(workspace: &Workspace, artifact: &Artifact) -> Result<(String, String)> {
+    let path = &artifact.path;
+    ensure!(path.len() <= 1024, "Path exceeds limit");
+    let content = workspace
+        .resolve(path)
+        .and_then(|resolved| workspace.read(&resolved))
+        .with_context(|| path.clone())?;
+    let selected = match &artifact.selector {
+        Selector::File => content.clone(),
+        Selector::JsonPointer { pointer } => {
+            ensure!(
+                pointer.len() <= 1000 && (pointer.is_empty() || pointer.starts_with('/')),
+                "{path}: invalid JSON pointer {pointer:?}"
+            );
+            let value: Value =
+                serde_json::from_str(&content).with_context(|| format!("{path}: invalid JSON"))?;
+            let found = value.pointer(pointer).with_context(|| {
+                format!(
+                    "{path}: JSON pointer {pointer:?} not found; retry with an existing pointer or selector {{\"kind\":\"file\"}}"
+                )
+            })?;
+            serde_json::to_string(found)?
+        }
+        Selector::Anchor { text } => {
+            ensure!(
+                !text.is_empty() && text.len() <= 8000,
+                "{path}: anchor needs 1–8000 bytes"
+            );
+            if let Some(error) = anchor_match_error(path, &content, text) {
+                bail!(error);
+            }
+            text.clone()
+        }
+    };
+    Ok((content, selected))
+}
+
+/// Observes every artifact, or fails naming each one that could not be, so one
+/// retry can correct them all.
 pub fn observe(workspace: &Workspace, artifacts: &[Artifact]) -> Result<Vec<Observation>> {
     ensure!(
         !artifacts.is_empty(),
@@ -103,33 +195,13 @@ pub fn observe(workspace: &Workspace, artifacts: &[Artifact]) -> Result<Vec<Obse
     );
     let share = (EXCERPTS_CHARS / artifacts.len()).clamp(EXCERPT_FLOOR, EXCERPT_CHARS);
     let mut observations = Vec::new();
+    let mut errors = Vec::new();
     for artifact in artifacts {
-        ensure!(artifact.path.len() <= 1024, "Path exceeds limit");
-        let content = workspace.read(&workspace.resolve(&artifact.path)?)?;
-        let selected = match &artifact.selector {
-            Selector::File => content.clone(),
-            Selector::JsonPointer { pointer } => {
-                ensure!(
-                    pointer.len() <= 1000 && (pointer.is_empty() || pointer.starts_with('/')),
-                    "Invalid JSON pointer"
-                );
-                let value: Value = serde_json::from_str(&content)?;
-                serde_json::to_string(
-                    value
-                        .pointer(pointer)
-                        .context("JSON contract no longer exists")?,
-                )?
-            }
-            Selector::Anchor { text } => {
-                ensure!(
-                    !text.is_empty() && text.len() <= 8000,
-                    "Anchor needs 1–8000 bytes"
-                );
-                ensure!(
-                    content.matches(text).count() == 1,
-                    "Source anchor changed or is ambiguous; locate it again"
-                );
-                text.clone()
+        let (content, selected) = match select(workspace, artifact) {
+            Ok(selection) => selection,
+            Err(error) => {
+                errors.push(format!("{error:#}"));
+                continue;
             }
         };
         // Hash all selected bytes, even when the returned preview is shorter,
@@ -142,6 +214,16 @@ pub fn observe(workspace: &Workspace, artifacts: &[Artifact]) -> Result<Vec<Obse
             source_hash: digest(content.as_bytes()),
             excerpt,
         });
+    }
+    if !errors.is_empty() {
+        const MAX_REPORTED_ERRORS: usize = 8;
+        let extra = errors.len().saturating_sub(MAX_REPORTED_ERRORS);
+        errors.truncate(MAX_REPORTED_ERRORS);
+        let mut message = errors.join("; ");
+        if extra > 0 {
+            message.push_str(&format!("; … and {extra} more errors"));
+        }
+        bail!(message);
     }
     Ok(observations)
 }
@@ -292,7 +374,7 @@ impl Snapshot {
             .filter_entry(|entry| {
                 !matches!(
                     entry.file_name().to_str(),
-                    Some(".git" | ".builder" | "target" | "node_modules" | "__pycache__")
+                    Some(".git" | ".buildog" | "target" | "node_modules" | "__pycache__")
                 )
             })
             .build();
@@ -373,7 +455,7 @@ impl Snapshot {
         })
     }
     pub fn summary(&self) -> Value {
-        json!({"hash":self.hash,"files":self.entries.len(),"scope":"all nonignored files including hidden files; excludes .git, .builder, target, node_modules, __pycache__; symlinks count by their target; external services, environment and ignored dependencies require explicit checks"})
+        json!({"hash":self.hash,"files":self.entries.len(),"scope":"all nonignored files including hidden files; excludes .git, .buildog, target, node_modules, __pycache__; symlinks count by their target; external services, environment and ignored dependencies require explicit checks"})
     }
     /// Copy the source into `root`, hashing the copied bytes in the same
     /// streaming pass so the copy is verified against its recorded digest
@@ -745,7 +827,7 @@ fn definition_with_operations(settings: &PipelineSettings, operations: &[&str]) 
     for &operation in operations {
         descriptions.push(match operation {
             "plan"=>"plan(criteria): fixed acceptance criteria for this user turn",
-            "observe"=>"observe(artifacts): source evidence; selectors file, json_pointer(pointer), anchor(text)",
+            "observe"=>"observe(artifacts): source evidence; selectors file, json_pointer(pointer), or anchor(text matching exactly once in the file)",
             "symbols"=>"symbols(query, optional glob): Rust AST declarations/references; lexical candidates for other languages",
             "semantic"=>"semantic(server,args,path,line,character,feature): approved installed stdio LSP server; zero-based UTF-16 positions; feature definition/references/diagnostics",
             "hypothesis"=>"hypothesis(claim,falsification,evidence_ids): proposed explanation citing fresh observe IDs",
@@ -934,12 +1016,92 @@ mod tests {
     #[test]
     fn snapshot_capture_succeeds_in_workspace_containing_builder_toml() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(".builder.toml"), "model = \"test\"\n").unwrap();
+        std::fs::write(dir.path().join(".buildog.toml"), "model = \"test\"\n").unwrap();
         std::fs::write(dir.path().join("lib.rs"), "pub fn ok() {}\n").unwrap();
         let workspace = Workspace::unenforced(dir.path()).unwrap();
-        assert!(workspace.is_protected(std::path::Path::new(".builder.toml")));
+        assert!(workspace.is_protected(std::path::Path::new(".buildog.toml")));
         let snapshot = Snapshot::capture(&workspace).unwrap();
         assert!(snapshot.entries.contains_key("lib.rs"));
-        assert!(!snapshot.entries.contains_key(".builder.toml"));
+        assert!(!snapshot.entries.contains_key(".buildog.toml"));
+    }
+
+    #[test]
+    fn observe_reports_ambiguous_missing_and_batched_anchor_failures_with_recovery_details() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("runs.rs"),
+            "fn a() {\n    let helper_engaged = true;\n    use_it(helper_engaged);\n    helper_engaged\n}\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("secret.rs"), "let token = \"other\";\n").unwrap();
+        let workspace = Workspace::unenforced(dir.path()).unwrap();
+
+        let err = observe(
+            &workspace,
+            &[
+                Artifact {
+                    path: "runs.rs".into(),
+                    selector: Selector::Anchor {
+                        text: "helper_engaged".into(),
+                    },
+                },
+                Artifact {
+                    path: "secret.rs".into(),
+                    selector: Selector::Anchor {
+                        text: "sk-ant-api03-abcdefghijklmnop1234567890".into(),
+                    },
+                },
+            ],
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(err.contains("runs.rs"), "{err}");
+        assert!(err.contains("3 matches at lines 2, 3, 4"), "{err}");
+        assert!(err.contains("longer unique snippet"), "{err}");
+        assert!(err.contains("secret.rs"), "{err}");
+        assert!(err.contains("matched 0 times"), "{err}");
+        assert!(!err.contains("sk-ant-api03"), "{err}");
+        assert!(err.contains("[REDACTED:ANTHROPIC_KEY]"), "{err}");
+    }
+
+    #[test]
+    fn observe_reports_every_failed_artifact_and_shows_an_anchor_as_it_must_be_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.rs"), "fn a() {}\n").unwrap();
+        std::fs::write(dir.path().join("bad.json"), "{").unwrap();
+        let workspace = Workspace::unenforced(dir.path()).unwrap();
+        let artifact = |path: &str, selector| Artifact {
+            path: path.into(),
+            selector,
+        };
+
+        let err = observe(
+            &workspace,
+            &[
+                artifact(
+                    "a.rs",
+                    Selector::Anchor {
+                        text: "fn b() {\n    \"x\"".into(),
+                    },
+                ),
+                artifact("gone.rs", Selector::File),
+                artifact(
+                    "bad.json",
+                    Selector::JsonPointer {
+                        pointer: "/x".into(),
+                    },
+                ),
+            ],
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(
+            err.contains(r#"a.rs: anchor "fn b() {\n    \"x\"" matched 0 times"#),
+            "{err}"
+        );
+        assert!(err.contains("gone.rs: "), "{err}");
+        assert!(err.contains("bad.json: invalid JSON"), "{err}");
     }
 }

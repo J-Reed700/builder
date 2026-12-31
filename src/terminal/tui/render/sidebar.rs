@@ -16,6 +16,7 @@ use unicode_width::UnicodeWidthStr;
 const MAX_TASKS: usize = 8;
 const MAX_FILES: usize = 6;
 const MAX_ROLES: usize = 5;
+const MAX_REVIEWERS: usize = 6;
 
 /// One row: the left part, and what ends at the right edge.
 type Row = (Line<'static>, Line<'static>);
@@ -44,6 +45,7 @@ pub fn render_sidebar(state: &TuiState, area: Rect, first_y: u16, buf: &mut Buff
         paint.tasks(state),
         paint.files(state),
         paint.routing(state),
+        paint.review_panel(state),
     ];
     let mut y = inner.y;
     for section in sections.into_iter().filter(|rows| !rows.is_empty()) {
@@ -218,6 +220,28 @@ impl Paint {
                 self.text(role.clone(), self.ink.muted),
                 self.text(target, self.ink.secondary),
             ));
+        }
+        rows
+    }
+
+    fn review_panel(&self, state: &TuiState) -> Vec<Row> {
+        let reviewers = &state.meta.review_panel;
+        if reviewers.is_empty() {
+            return Vec::new();
+        }
+        let ink = self.ink;
+        let mut rows = vec![self.title("Review", reviewers.len().to_string())];
+        for (index, reviewer) in reviewers.iter().take(MAX_REVIEWERS).enumerate() {
+            let prefix = format!("{}. ", index + 1);
+            let label = fit_cells(reviewer, self.width.saturating_sub(prefix.width()));
+            let line = vec![
+                self.span(prefix, ink.muted),
+                self.span(label, ink.secondary),
+            ];
+            rows.push((Line::from(line), Line::default()));
+        }
+        if reviewers.len() > MAX_REVIEWERS {
+            rows.push(self.more(reviewers.len() - MAX_REVIEWERS));
         }
         rows
     }

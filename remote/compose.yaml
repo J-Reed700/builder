@@ -2,23 +2,23 @@
 # project without requiring a Buildog source checkout. Source developers can
 # additionally pass compose.build.yaml.
 services:
-  builder-gateway:
-    image: ghcr.io/j-reed700/builder-gateway:latest
+  buildog-gateway:
+    image: ghcr.io/j-reed700/buildog-gateway:latest
     pull_policy: missing
     restart: unless-stopped
     ports:
-      - "${BUILDER_GATEWAY_BIND:-127.0.0.1}:${BUILDER_GATEWAY_PORT:-8080}:8080"
+      - "${BUILDOG_GATEWAY_BIND:-127.0.0.1}:${BUILDOG_GATEWAY_PORT:-8080}:8080"
     environment:
-      BUILDER_GATEWAY_ORIGIN: ${BUILDER_GATEWAY_ORIGIN:-http://127.0.0.1:8080}
-      BUILDER_GATEWAY_AUTH_HEADER: ${BUILDER_GATEWAY_AUTH_HEADER:-Remote-User}
-      BUILDER_GATEWAY_PROXY_SECRET: ${BUILDER_GATEWAY_PROXY_SECRET:-}
-      BUILDER_GATEWAY_PROXY_SECRET_HEADER: ${BUILDER_GATEWAY_PROXY_SECRET_HEADER:-X-Builder-Proxy-Secret}
-      BUILDER_GATEWAY_TRUSTED_PROXIES: ${BUILDER_GATEWAY_TRUSTED_PROXIES:-}
+      BUILDOG_GATEWAY_ORIGIN: ${BUILDOG_GATEWAY_ORIGIN:-http://127.0.0.1:8080}
+      BUILDOG_GATEWAY_AUTH_HEADER: ${BUILDOG_GATEWAY_AUTH_HEADER:-Remote-User}
+      BUILDOG_GATEWAY_PROXY_SECRET: ${BUILDOG_GATEWAY_PROXY_SECRET:-}
+      BUILDOG_GATEWAY_PROXY_SECRET_HEADER: ${BUILDOG_GATEWAY_PROXY_SECRET_HEADER:-X-Buildog-Proxy-Secret}
+      BUILDOG_GATEWAY_TRUSTED_PROXIES: ${BUILDOG_GATEWAY_TRUSTED_PROXIES:-}
     volumes:
-      - builder-gateway-data:/data
+      - buildog-gateway-data:/data
     security_opt:
       - no-new-privileges:true
     # No host filesystem, model credential, Buildog database, tool runtime, or Docker socket.
 
 volumes:
-  builder-gateway-data:
+  buildog-gateway-data:

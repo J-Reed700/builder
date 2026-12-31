@@ -41,18 +41,18 @@ tasks, if you set one.
 macOS:
 
 ```sh
-buildog daemon --service launchd > ~/Library/LaunchAgents/ai.builder.scheduler.plist
-launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/ai.builder.scheduler.plist
-# stop: launchctl bootout "gui/$(id -u)" ~/Library/LaunchAgents/ai.builder.scheduler.plist
+buildog daemon --service launchd > ~/Library/LaunchAgents/ai.buildog.scheduler.plist
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/ai.buildog.scheduler.plist
+# stop: launchctl bootout "gui/$(id -u)" ~/Library/LaunchAgents/ai.buildog.scheduler.plist
 ```
 
 Linux:
 
 ```sh
 mkdir -p ~/.config/systemd/user
-buildog daemon --service systemd > ~/.config/systemd/user/builder-scheduler.service
+buildog daemon --service systemd > ~/.config/systemd/user/buildog-scheduler.service
 systemctl --user daemon-reload
-systemctl --user enable --now builder-scheduler.service
+systemctl --user enable --now buildog-scheduler.service
 loginctl enable-linger "$USER"    # keep running after logout
 ```
 
