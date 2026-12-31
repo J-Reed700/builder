@@ -1223,7 +1223,7 @@ export function MissionControlApp() {
       }
 
       const wasQueuedSend =
-        operation.action === 'message' && 
+        operation.action === 'message' &&
         queuedByKey[key]?.trim() === rawSubmitted.trim();
 
       postingRef.current.add(key);

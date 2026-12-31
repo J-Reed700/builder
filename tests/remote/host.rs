@@ -495,8 +495,13 @@ async fn remote_auth_origin_body_limits_and_workspace_scope_fail_closed() {
         .post("pause", json!({"run_id":"x".repeat(140*1024)}))
         .await;
     assert_eq!(oversized_other.status(), 413);
-    // 20 MiB of images, the most one message carries, is under 27 MiB of base64.
-    for (mebibytes, refused) in [(27, false), (29, true)] {
+    // Every image one message may carry, as base64, and 1 MiB for the rest. One
+    // byte over is refused only once all of it is read: a larger body would be
+    // cut off mid-upload, which Windows reports as an aborted connection.
+    let limit = (builder_core::domain::image::MAX_MESSAGE_IMAGE_BYTES as usize).div_ceil(3) * 4
+        + 1024 * 1024;
+    for (length, refused) in [(limit, false), (limit + 1, true)] {
+        let envelope = r#"{"prompt":""}"#.len();
         let run = host
             .client
             .post(format!("{}/api/run", host.url))
@@ -505,13 +510,13 @@ async fn remote_auth_origin_body_limits_and_workspace_scope_fail_closed() {
             .header("content-type", "application/json")
             .body(format!(
                 "{{\"prompt\":\"{}\"}}",
-                "x".repeat(mebibytes * 1024 * 1024)
+                "x".repeat(length - envelope)
             ))
             .send()
             .await
             .unwrap();
         assert!(run.status().is_client_error());
-        assert_eq!(run.status() == 413, refused, "{mebibytes} MiB");
+        assert_eq!(run.status() == 413, refused, "{length} bytes");
     }
     let elsewhere = tempfile::tempdir().unwrap();
     let mut store = Store::open(host.home.path()).unwrap();
