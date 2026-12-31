@@ -893,11 +893,16 @@ impl TuiState {
                 );
             }
             AgentEvent::OutputRecovery { budget } => {
+                let operation = if self.active_turn.as_ref().is_some_and(|t| t.compacting) {
+                    "Summary"
+                } else {
+                    "Response"
+                };
                 self.push_assistant_notice(
                     "↺",
                     SystemTone::Warning,
                     format!(
-                        "Summary hit output limit · retrying with {} tokens",
+                        "{operation} hit output limit · retrying with {} tokens",
                         compact_count(budget as u64)
                     ),
                 );
@@ -1204,8 +1209,12 @@ impl TuiState {
                         }
                     }
                 }
+                // A summary request carries a part of the history, not the
+                // conversation the gauge measures.
+                let summarizing = self.active_turn.as_ref().is_some_and(|t| t.compacting);
                 if let Some(prompt) = usage.prompt_tokens
                     && prompt > 0
+                    && !summarizing
                 {
                     self.meta.context_used = prompt as usize;
                 }
@@ -1691,6 +1700,26 @@ fn parse_delta_prefix(line: &str) -> Option<(usize, usize, &str)> {
 mod tests {
     use super::*;
     use builder_app::agent::SummaryStage;
+
+    #[test]
+    fn a_summary_request_does_not_move_the_context_meter() {
+        let usage = |tokens| {
+            AgentEvent::Model(ModelEvent::Usage(builder_core::domain::protocol::Usage {
+                prompt_tokens: Some(tokens),
+                ..Default::default()
+            }))
+        };
+        let mut state = TuiState::new(SessionMeta::default());
+        state.apply_agent_event(AgentEvent::Compacting {
+            before: 240_000,
+            context_tokens: 260_096,
+        });
+        state.apply_agent_event(usage(61_800));
+        assert_eq!(state.meta.context_used, 240_000);
+        state.apply_agent_event(AgentEvent::PromptSize { tokens: 90_000 });
+        state.apply_agent_event(usage(88_000));
+        assert_eq!(state.meta.context_used, 88_000);
+    }
 
     #[test]
     fn auto_compact_reports_threshold_as_percentage_and_syncs_context_meter() {

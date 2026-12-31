@@ -244,7 +244,7 @@ impl<P: Provider> Agent<P> {
             let call = structured::Call {
                 messages: &request,
                 output_tokens: budget,
-                output_ceiling: (budget * 2).min(room).max(budget),
+                output_ceiling: (budget * structured::GROWTH).min(room).max(budget),
                 context_tokens: context_tokens.saturating_sub(CONTEXT_HEADROOM),
             };
             let attempt = store.begin_attempt(&self.session)?;

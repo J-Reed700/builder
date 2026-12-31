@@ -2880,6 +2880,9 @@ async fn oversized_history_is_summarized_in_bounded_fragments_without_losing_byt
                 .split_once("JSON may span fragments):\n")
                 .unwrap()
                 .1
+                .rsplit_once("\n\n[End of the transcript fragment. ")
+                .unwrap()
+                .0
         })
         .collect();
     assert_eq!(
@@ -2901,7 +2904,8 @@ async fn oversized_history_is_summarized_in_bounded_fragments_without_losing_byt
 }
 
 #[tokio::test]
-async fn output_limit_recovery_is_bounded_and_never_executes_partial_tool_calls() {
+async fn output_limit_recovery_grows_until_the_window_is_full_and_never_executes_partial_tool_calls()
+ {
     let partial = format!(
         "{}{}",
         delta(
@@ -2911,15 +2915,13 @@ async fn output_limit_recovery_is_bounded_and_never_executes_partial_tool_calls(
         finish("length")
     );
     for success in [true, false] {
-        let server = server(vec![
-            (StatusCode::OK, partial.clone()),
-            if success {
-                text_reply("Done")
-            } else {
-                (StatusCode::OK, partial.clone())
-            },
-        ])
-        .await;
+        let mut replies = vec![(StatusCode::OK, partial.clone()); if success { 3 } else { 12 }];
+        if success {
+            replies.push(text_reply("Done"));
+        }
+        let mut server = server(replies).await;
+        server.profile.context_tokens = Some(65_536);
+        server.profile.max_output_tokens = 4_096;
         let home = tempfile::tempdir().unwrap();
         let mut store = Store::open(home.path()).unwrap();
         let session = store
@@ -2945,12 +2947,27 @@ async fn output_limit_recovery_is_bounded_and_never_executes_partial_tool_calls(
         }
         assert!(!home.path().join("bad.txt").exists());
         let requests = server.mock.requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0]["messages"], requests[1]["messages"]);
-        assert_eq!(
-            requests[1]["max_tokens"].as_u64().unwrap(),
-            requests[0]["max_tokens"].as_u64().unwrap() * 2
-        );
+        let budgets: Vec<_> = requests
+            .iter()
+            .map(|request| request["max_tokens"].as_u64().unwrap())
+            .collect();
+        assert_eq!(budgets[..4], [4_096, 8_192, 16_384, 32_768]);
+        if success {
+            assert_eq!(budgets.len(), 4);
+        } else {
+            // The last try has all the window can give; only then does it end.
+            assert_eq!(budgets.len(), 5, "{budgets:?}");
+            assert!((50_000..65_536).contains(&budgets[4]), "{budgets:?}");
+        }
+        // The same conversation each time; the runtime block at the end counts
+        // down the rounds.
+        let conversation = |request: &Value| {
+            let messages = request["messages"].as_array().unwrap();
+            messages[..messages.len() - 1].to_vec()
+        };
+        for request in requests.iter() {
+            assert_eq!(conversation(request), conversation(&requests[0]));
+        }
         assert!(store.used_call_ids(&session).unwrap().is_empty());
     }
 }
@@ -3048,8 +3065,173 @@ async fn compaction_retains_denied_actions_verbatim_even_if_summary_omits_them()
     assert!(guard.content.as_ref().unwrap().contains("result.txt"));
 }
 
+/// A shortening retry sends the same system prompt and evidence, so a server
+/// that caches prompts reads only the new ending.
+fn assert_closing_asks_for_shorter(first: &Value, second: &Value) {
+    const CLOSING: &str = "\n\n[End of the transcript fragment. ";
+    assert_eq!(first["messages"][0], second["messages"][0]);
+    let split = |request: &Value| {
+        let content = request["messages"][1]["content"].as_str().unwrap();
+        let (evidence, closing) = content.rsplit_once(CLOSING).unwrap();
+        (evidence.to_owned(), closing.to_owned())
+    };
+    let (first, second) = (split(first), split(second));
+    assert_eq!(first.0, second.0);
+    assert!(first.1.starts_with("Now write the updated handoff"));
+    assert!(second.1.contains("much shorter"), "{}", second.1);
+}
+
 #[tokio::test]
-async fn compaction_output_limit_retries_once_then_checkpoints_or_continues_uncompacted() {
+async fn a_runaway_summary_is_restarted_shorter_instead_of_given_more_room() {
+    // Far past the size a handoff may have when the output limit ends it.
+    let runaway = (
+        StatusCode::OK,
+        format!(
+            "{}{}",
+            delta(json!({"content":"copied transcript ".repeat(3000)})),
+            finish("length")
+        ),
+    );
+    let server = server(vec![
+        runaway,
+        text_reply("Source inspected. Next: apply the change."),
+    ])
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let session = store
+        .create("runaway", "local", home.path(), "system")
+        .unwrap();
+    let profile = Profile {
+        context_tokens: Some(81920),
+        max_output_tokens: 8192,
+        ..server.profile.clone()
+    };
+    let agent = Agent::new(
+        Endpoint::new(profile.clone()).unwrap(),
+        profile,
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(5),
+    );
+    agent.submit(&mut store, "Old request").unwrap();
+    store
+        .append(
+            &session,
+            &Message::text(Role::Assistant, "evidence ".repeat(5000)),
+        )
+        .unwrap();
+    agent.submit(&mut store, "Latest request").unwrap();
+    let mut shortened = 0;
+    let compacted = agent
+        .compact(&mut store, &mut |event| match event {
+            builder_app::agent::AgentEvent::SummaryRecovery { size, limit } => {
+                assert!(size > limit);
+                shortened += 1;
+            }
+            builder_app::agent::AgentEvent::OutputRecovery { .. } => {
+                panic!("more room only makes a runaway longer")
+            }
+            _ => {}
+        })
+        .await
+        .unwrap();
+    assert!(compacted);
+    assert_eq!(shortened, 1);
+    let requests = server.mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0]["max_tokens"], requests[1]["max_tokens"]);
+    assert_closing_asks_for_shorter(&requests[0], &requests[1]);
+}
+
+/// Past the window there is no "continue without a checkpoint", so a summary
+/// the model cannot finish must not stop the run.
+#[tokio::test]
+async fn a_failed_summary_does_not_stop_a_run_that_no_longer_fits() {
+    let runaway = (
+        StatusCode::OK,
+        format!(
+            "{}{}",
+            delta(json!({"content":"copied transcript ".repeat(3000)})),
+            finish("length")
+        ),
+    );
+    let server = server(vec![
+        text_reply("First part: the parser was inspected."),
+        runaway.clone(),
+        runaway,
+        text_reply("Task continued."),
+    ])
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let session = store
+        .create("must free", "local", home.path(), "system")
+        .unwrap();
+    let profile = Profile {
+        context_tokens: Some(81920),
+        max_output_tokens: 8192,
+        ..server.profile.clone()
+    };
+    let agent = Agent::new(
+        Endpoint::new(profile.clone()).unwrap(),
+        profile,
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(5),
+    );
+    agent.submit(&mut store, "Old request").unwrap();
+    for part in 0..10 {
+        store
+            .append(
+                &session,
+                &Message::text(
+                    Role::Assistant,
+                    format!("{}Conclusion {part}.", "evidence ".repeat(2200)),
+                ),
+            )
+            .unwrap();
+    }
+    agent.submit(&mut store, "Latest request").unwrap();
+    let original = store.messages(&session).unwrap();
+    let mut notices = vec![];
+    agent
+        .run(
+            &mut store,
+            &mut |event| {
+                if let builder_app::agent::AgentEvent::MemoryNotice(note) = event {
+                    notices.push(note);
+                }
+            },
+            &mut |_| panic!("no tools were called"),
+        )
+        .await
+        .unwrap();
+    assert!(
+        notices
+            .iter()
+            .any(|note| note.starts_with("The model could not summarize part")),
+        "{notices:?}"
+    );
+    let requests = server.mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    let sent = requests[3]["messages"].to_string();
+    assert!(sent.contains("First part: the parser was inspected."));
+    assert!(sent.contains("did not finish summarizing"));
+    assert!(sent.contains("Conclusion 8."), "the newest unsummarized");
+    assert!(!sent.contains("Conclusion 0."), "that part was summarized");
+    assert!(!sent.contains("copied transcript"));
+    assert_eq!(
+        &store.history_messages(&session).unwrap()[..original.len()],
+        original
+    );
+}
+
+#[tokio::test]
+async fn compaction_output_limit_retries_with_more_room_then_checkpoints_or_continues_uncompacted()
+{
     for succeeds in [true, false] {
         // Reasoning-only output can exhaust the generation budget without
         // producing a usable handoff. Provisional tool calls must not escape.
@@ -3069,7 +3251,8 @@ async fn compaction_output_limit_retries_once_then_checkpoints_or_continues_unco
             ));
             replies.push(text_reply("Task continued after compaction."));
         } else {
-            replies.push(incomplete);
+            // Two more with more room, then one asked to be shorter.
+            replies.extend([incomplete.clone(), incomplete.clone(), incomplete]);
             replies.push(text_reply("Task continued without a checkpoint."));
         }
         let server = server(replies).await;
@@ -3095,7 +3278,7 @@ async fn compaction_output_limit_retries_once_then_checkpoints_or_continues_unco
         store
             .append(
                 &session,
-                &Message::text(Role::Assistant, "file evidence ".repeat(8500)),
+                &Message::text(Role::Assistant, "file evidence ".repeat(8000)),
             )
             .unwrap();
         agent
@@ -3117,15 +3300,17 @@ async fn compaction_output_limit_retries_once_then_checkpoints_or_continues_unco
                 &mut |_| panic!("compaction cannot execute tools"),
             )
             .await;
-        assert_eq!(recoveries, vec![16384]);
+        assert_eq!(recoveries[0], 16384);
+        assert_eq!(recoveries.len(), if succeeds { 1 } else { 2 });
         let requests = server.mock.requests.lock().unwrap();
-        assert_eq!(requests.len(), 3);
+        let summaries = if succeeds { 2 } else { 4 };
+        assert_eq!(requests.len(), summaries + 1);
         assert_eq!(requests[0]["max_tokens"], 8192);
         assert_eq!(requests[1]["max_tokens"], 16384);
         let mut first = requests[0].clone();
         first["max_tokens"] = json!(16384);
         assert_eq!(first, requests[1], "retry must preserve exact input");
-        for request in &requests[..2] {
+        for request in &requests[..summaries] {
             assert!(request.get("tools").is_none());
             let messages: Vec<Message> =
                 serde_json::from_value(request["messages"].clone()).unwrap();
@@ -3135,10 +3320,16 @@ async fn compaction_output_limit_retries_once_then_checkpoints_or_continues_unco
                     <= 81920
             );
         }
+        if !succeeds {
+            assert_eq!(requests[2]["max_tokens"], recoveries[1]);
+            assert!(recoveries[1] > 16384);
+            assert_eq!(requests[3]["max_tokens"], recoveries[1]);
+            assert_closing_asks_for_shorter(&requests[2], &requests[3]);
+        }
         result.unwrap();
         assert!(!pending(&store.messages(&session).unwrap()));
         assert!(
-            !serde_json::to_string(&requests[2])
+            !serde_json::to_string(&requests[summaries])
                 .unwrap()
                 .contains("discard this incomplete")
         );
@@ -3327,7 +3518,7 @@ async fn compaction_shortens_from_original_evidence_and_can_recover_output_limit
     assert_eq!((shorten_count, output_count), (1, 1));
     let requests = server.mock.requests.lock().unwrap();
     assert_eq!(requests.len(), 3);
-    assert_eq!(requests[0]["messages"][1], requests[1]["messages"][1]);
+    assert_closing_asks_for_shorter(&requests[0], &requests[1]);
     assert_eq!(requests[1]["messages"], requests[2]["messages"]);
     assert_eq!(requests[1]["max_tokens"], 8192);
     assert_eq!(requests[2]["max_tokens"], 16384);
@@ -4395,7 +4586,7 @@ async fn sse_eof_without_trailing_blank_line_still_commits_reply() {
 }
 
 #[tokio::test]
-async fn a_larger_output_allowance_sticks_and_doubles_once_per_response_up_to_the_cap() {
+async fn a_larger_output_allowance_sticks_for_the_next_response() {
     let truncated_round1 = format!(
         "{}{}",
         delta(json!({"content":"partial round 1"})),
@@ -4457,9 +4648,9 @@ async fn a_larger_output_allowance_sticks_and_doubles_once_per_response_up_to_th
     assert_eq!(requests.len(), 4);
     assert_eq!(requests[0]["max_tokens"], 16_384);
     assert_eq!(requests[1]["max_tokens"], 32_768);
-    // Each cut-off response doubles the allowance once, and the larger
-    // allowance stays: round 2 starts at it instead of paying for another
-    // discarded draft, and its own cut-off doubles it again, up to the cap.
+    // A cut-off response doubles the allowance, and the larger allowance
+    // stays: round 2 starts at it instead of paying for another discarded
+    // draft, and its own cut-off doubles it again.
     assert_eq!(requests[2]["max_tokens"], 32_768);
     assert_eq!(requests[3]["max_tokens"], 65_536);
 }
