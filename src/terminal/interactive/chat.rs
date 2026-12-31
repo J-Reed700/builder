@@ -20,7 +20,9 @@ use super::{
     tasks::{InteractivePoll, handle_tasks_command, inspect_subagent_transcript},
 };
 use anyhow::Result;
+use builder::presentation::command_table::SlashCommand;
 use builder::terminal::{
+    FrontendMode,
     input::{Composer, Input, unknown_command},
     tui, ui,
 };
@@ -403,38 +405,51 @@ impl<'a> Chat<'a> {
     async fn carry_out(&mut self, prompt: &str) -> Result<Flow> {
         tui::set_composer_active(false);
         let line = prompt.trim();
-        match line {
-            "/exit" | "/quit" => return Ok(Flow::Leave),
-            "/tasks" => {
-                reported(handle_tasks_command(
-                    self.agent,
-                    self.store,
-                    &self.subagents,
-                    self.plain,
-                ));
-            }
-            "/trust" => {
-                let _ext = tui::suspend_for_external();
-                self.trust();
-            }
-            "/settings" | "/pipeline" => {
-                self.pause_upkeep().await;
-                reported(
-                    handle_settings_command(self.agent, self.store, &mut self.state, self.plain)
+        if let Some(command) = SlashCommand::parse(line) {
+            match command {
+                SlashCommand::Help(args) => {
+                    let request = ui::parse_help_request(&format!("/help{args}"))
+                        .unwrap_or(ui::HelpRequest::Overview);
+                    print_help_request(request);
+                }
+                SlashCommand::Exit => return Ok(Flow::Leave),
+                SlashCommand::Tasks => {
+                    reported(handle_tasks_command(
+                        self.agent,
+                        self.store,
+                        &self.subagents,
+                        self.plain,
+                    ));
+                }
+                SlashCommand::Trust => {
+                    let _ext = tui::suspend_for_external();
+                    self.trust();
+                }
+                SlashCommand::Settings => {
+                    self.pause_upkeep().await;
+                    reported(
+                        handle_settings_command(
+                            self.agent,
+                            self.store,
+                            &mut self.state,
+                            self.plain,
+                        )
                         .await,
-                );
-            }
-            "/status" => reported(
-                print_status_panel(self.agent, self.store, &self.state, self.idle_work.as_ref())
+                    );
+                }
+                SlashCommand::Status => reported(
+                    print_status_panel(
+                        self.agent,
+                        self.store,
+                        &self.state,
+                        self.idle_work.as_ref(),
+                    )
                     .await,
-            ),
-            "/cost" => reported(cost::print_cost_panel(self.agent, self.store)),
-            "/history" => reported(self.history(false)),
-            "/history archived" => reported(self.history(true)),
-            "/todo" => reported(
-                self.store
-                    .todos(&self.agent.session)
-                    .map(|todos| match todos {
+                ),
+                SlashCommand::Cost => reported(cost::print_cost_panel(self.agent, self.store)),
+                SlashCommand::History { archived } => reported(self.history(archived)),
+                SlashCommand::Todo => reported(self.store.todos(&self.agent.session).map(
+                    |todos| match todos {
                         Some(list) => {
                             if tui::is_active() {
                                 tui::set_todos(Some(list.clone()));
@@ -460,159 +475,162 @@ impl<'a> Chat<'a> {
                             }
                         }
                         None => tui::out::println("No todo list yet."),
-                    }),
-            ),
-            "/cancel" => self.cancel().await,
-            "/compact" => self.compact().await,
-            "/clear" => self.clear().await,
-            // An automated workflow the paused turn was in goes on.
-            "/retry" => self.drive().await,
-            _ if arguments(line, "/schedule").is_some() => {
-                use crate::commands::schedules;
-                reported(schedules::parse_slash(line).and_then(|args| {
-                    schedules::handle(
-                        &args,
+                    },
+                )),
+                SlashCommand::Cancel => self.cancel().await,
+                SlashCommand::Compact => self.compact().await,
+                SlashCommand::Clear => self.clear().await,
+                // An automated workflow the paused turn was in goes on.
+                SlashCommand::Retry => self.drive().await,
+                SlashCommand::Schedule(raw) => {
+                    use crate::commands::schedules;
+                    reported(schedules::parse_slash(raw).and_then(|args| {
+                        schedules::handle(
+                            &args,
+                            self.store,
+                            &self.state.config,
+                            self.agent.workspace.root(),
+                            Some(&self.state.profile_name),
+                        )
+                    }));
+                }
+                SlashCommand::Memory(args) => {
+                    self.pause_upkeep().await;
+                    handle_memory_command(
+                        args.trim(),
+                        self.agent,
                         self.store,
-                        &self.state.config,
-                        self.agent.workspace.root(),
-                        Some(&self.state.profile_name),
+                        &mut self.state,
+                        self.plain,
                     )
-                }));
-            }
-            _ if let Some(args) = arguments(line, "/memory") => {
-                self.pause_upkeep().await;
-                handle_memory_command(
-                    args.trim(),
-                    self.agent,
-                    self.store,
-                    &mut self.state,
-                    self.plain,
-                )
-                .await;
-            }
-            _ if let Some(args) = arguments(line, "/model") => {
-                self.pause_upkeep().await;
-                let before = self.agent.profile.model.clone();
-                let chosen =
-                    handle_model_command(args, self.plain, self.agent, self.store, &mut self.state)
-                        .await;
-                self.chose_model(&before, chosen);
-            }
-            _ if let Some(args) = arguments(line, "/set") => {
-                self.pause_upkeep().await;
-                let before = self.agent.profile.model.clone();
-                let chosen =
-                    handle_set_command(args, self.agent, self.store, &mut self.state).await;
-                self.chose_model(&before, chosen);
-            }
-            _ if let Some(args) = arguments(line, "/profile") => {
-                self.pause_upkeep().await;
-                reported(
-                    handle_profile_command(args, self.agent, self.store, &mut self.state).await,
-                );
-            }
-            _ if let Some(args) = arguments(line, "/connect") => {
-                reported(handle_connect_command(args, &mut self.state));
-            }
-            _ if let Some(args) = arguments(line, "/approval") => {
-                reported(handle_approval_command(
-                    args,
-                    self.agent,
-                    self.store,
-                    &mut self.state,
-                ));
-            }
-            _ if let Some(args) = arguments(line, "/plan") => self.plan(args).await,
-            _ if let Some(args) = arguments(line, "/escalate") => {
-                self.pause_upkeep().await;
-                reported(
-                    handle_escalate_command(args, self.agent, self.store, &mut self.state).await,
-                );
-            }
-            _ if let Some(args) = arguments(line, "/effort") => {
-                self.pause_upkeep().await;
-                reported(
-                    handle_effort_command(args, self.agent, self.store, &mut self.state).await,
-                );
-            }
-            _ if let Some(args) = arguments(line, "/routing") => {
-                self.pause_upkeep().await;
-                reported(
-                    handle_routing_command(
+                    .await;
+                }
+                SlashCommand::Model(args) => {
+                    self.pause_upkeep().await;
+                    let before = self.agent.profile.model.clone();
+                    let chosen = handle_model_command(
                         args,
                         self.plain,
                         self.agent,
                         self.store,
                         &mut self.state,
                     )
-                    .await,
-                );
-            }
-            _ if let Some(args) = arguments(line, "/theme") => {
-                self.handle_theme_command(args);
-            }
-            _ if arguments(line, "/rewind").is_some() => {
-                self.pause_upkeep().await;
-                let rewound = handle_rewind_command(line, self.agent, self.store, &mut self.editor);
-                let ok = rewound.is_ok();
-                self.took_back(rewound);
-                if ok {
-                    self.sync_tui_after_rewind().await;
+                    .await;
+                    self.chose_model(&before, chosen);
                 }
-            }
-            _ if arguments(line, "/undo").is_some() => {
-                self.pause_upkeep().await;
-                let undone = handle_undo_command(line, self.agent, self.store);
-                let ok = undone.is_ok();
-                self.took_back(undone);
-                if ok {
-                    self.sync_tui_after_rewind().await;
+                SlashCommand::Set(args) => {
+                    self.pause_upkeep().await;
+                    let before = self.agent.profile.model.clone();
+                    let chosen =
+                        handle_set_command(args, self.agent, self.store, &mut self.state).await;
+                    self.chose_model(&before, chosen);
                 }
-            }
-            _ if let Some(args) = arguments(line, "/fork") => {
-                self.pause_upkeep().await;
-                match handle_fork_command(args, self.agent, self.store, &mut self.state) {
-                    Ok(guard) => {
-                        self.fork_locks.push(guard);
-                        self.sync_tui_meta().await;
+                SlashCommand::Profile(args) => {
+                    self.pause_upkeep().await;
+                    reported(
+                        handle_profile_command(args, self.agent, self.store, &mut self.state).await,
+                    );
+                }
+                SlashCommand::Connect(args) => {
+                    reported(handle_connect_command(args, &mut self.state));
+                }
+                SlashCommand::Approval(args) => {
+                    reported(handle_approval_command(
+                        args,
+                        self.agent,
+                        self.store,
+                        &mut self.state,
+                    ));
+                }
+                SlashCommand::Plan(args) => self.plan(args).await,
+                SlashCommand::Escalate(args) => {
+                    self.pause_upkeep().await;
+                    reported(
+                        handle_escalate_command(args, self.agent, self.store, &mut self.state)
+                            .await,
+                    );
+                }
+                SlashCommand::Effort(args) => {
+                    self.pause_upkeep().await;
+                    reported(
+                        handle_effort_command(args, self.agent, self.store, &mut self.state).await,
+                    );
+                }
+                SlashCommand::Routing(args) => {
+                    self.pause_upkeep().await;
+                    reported(
+                        handle_routing_command(
+                            args,
+                            self.plain,
+                            self.agent,
+                            self.store,
+                            &mut self.state,
+                        )
+                        .await,
+                    );
+                }
+                SlashCommand::Theme(args) => self.handle_theme_command(args),
+                SlashCommand::Rewind(raw) => {
+                    self.pause_upkeep().await;
+                    let rewound =
+                        handle_rewind_command(raw, self.agent, self.store, &mut self.editor);
+                    let ok = rewound.is_ok();
+                    self.took_back(rewound);
+                    if ok {
+                        self.sync_tui_after_rewind().await;
                     }
-                    Err(error) => report(&error),
+                }
+                SlashCommand::Undo(raw) => {
+                    self.pause_upkeep().await;
+                    let undone = handle_undo_command(raw, self.agent, self.store);
+                    let ok = undone.is_ok();
+                    self.took_back(undone);
+                    if ok {
+                        self.sync_tui_after_rewind().await;
+                    }
+                }
+                SlashCommand::Fork(args) => {
+                    self.pause_upkeep().await;
+                    match handle_fork_command(args, self.agent, self.store, &mut self.state) {
+                        Ok(guard) => {
+                            self.fork_locks.push(guard);
+                            self.sync_tui_meta().await;
+                        }
+                        Err(error) => report(&error),
+                    }
+                }
+                SlashCommand::Attach(path) => self.attach(path).await,
+                SlashCommand::Review(args) => reported(
+                    review::handle_review_command(
+                        args,
+                        self.plain,
+                        self.agent,
+                        self.store,
+                        &mut self.state,
+                        &mut self.idle_work,
+                        &self.subagents,
+                    )
+                    .await,
+                ),
+                SlashCommand::Image(args) => {
+                    self.pause_upkeep().await;
+                    self.say(args, Attach::Command, None).await;
                 }
             }
-            _ if let Some(path) = line.strip_prefix("/attach ")
-                && !line.contains('\n') =>
-            {
-                self.attach(path.trim()).await;
-            }
-            _ if let Some(args) = arguments(line, "/review") => reported(
-                review::handle_review_command(
-                    args,
-                    self.plain,
-                    self.agent,
-                    self.store,
-                    &mut self.state,
-                    &mut self.idle_work,
-                    &self.subagents,
-                )
-                .await,
-            ),
-            _ if let Some(args) = arguments(line, "/image") => {
-                self.pause_upkeep().await;
-                self.say(args, Attach::Command, None).await;
-            }
-            _ if let Some((name, expanded)) = resolve_custom_command(self.agent, line) => {
-                tui::out::notice(format!("command {}", ui::safe(&name)));
-                self.pause_upkeep().await;
-                // What the person typed, not the prompt it stands for.
-                let shown = self.editor.shown(prompt).unwrap_or(line).to_owned();
-                self.say(&expanded, Attach::Composer, Some(&shown)).await;
-            }
-            _ if let Some(problem) = unknown_command(line) => tui::out::warning(&problem),
-            _ => {
-                self.pause_upkeep().await;
-                let shown = self.editor.shown(prompt).map(str::to_owned);
-                self.say(prompt, Attach::Composer, shown.as_deref()).await;
-            }
+            return Ok(Flow::Continue);
+        }
+        if let Some((name, expanded)) = resolve_custom_command(self.agent, line) {
+            tui::out::notice(format!("command {}", ui::safe(&name)));
+            self.pause_upkeep().await;
+            // What the person typed, not the prompt it stands for.
+            let shown = self.editor.shown(prompt).unwrap_or(line).to_owned();
+            self.say(&expanded, Attach::Composer, Some(&shown)).await;
+        } else if let Some(problem) = unknown_command(line) {
+            tui::out::warning(&problem);
+        } else {
+            self.pause_upkeep().await;
+            let shown = self.editor.shown(prompt).map(str::to_owned);
+            self.say(prompt, Attach::Composer, shown.as_deref()).await;
         }
         Ok(Flow::Continue)
     }
@@ -652,12 +670,12 @@ impl<'a> Chat<'a> {
     /// Drive the session's turn to its end; a failure is shown, and the chat
     /// goes on.
     async fn drive(&mut self) {
+        let mode = FrontendMode::resolve(true, self.plain);
         reported(
             drive_foreground(
                 self.agent,
                 self.store,
-                true,
-                self.plain,
+                mode,
                 &mut self.state,
                 &mut self.idle_work,
                 Some(Arc::clone(&self.subagents)),
@@ -1078,9 +1096,12 @@ impl<'a> Chat<'a> {
                 ));
             }
             None => {
-                tui::out::warning(format!(
-                    "Unknown theme {name:?}. Available: obsidian, tokyonight, catppuccin, nord, daylight."
-                ));
+                let available = ui::theme::ThemePreset::ALL
+                    .iter()
+                    .map(|p| p.name())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                tui::out::warning(format!("Unknown theme {name:?}. Available: {available}."));
             }
         }
     }
@@ -1180,30 +1201,9 @@ fn show_restored(
     Ok(())
 }
 
-/// The arguments of `line` when it is the command `name`: what follows the
-/// name, from the space on.
-fn arguments<'l>(line: &'l str, name: &str) -> Option<&'l str> {
-    let rest = line.strip_prefix(name)?;
-    (rest.is_empty() || rest.starts_with(' ')).then_some(rest)
-}
-
 /// Show a command's failure; the chat goes on.
 fn reported<T>(result: Result<T>) {
     if let Err(error) = result {
         report(&error);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::arguments;
-
-    #[test]
-    fn a_command_takes_what_follows_its_name_from_the_space_on() {
-        assert_eq!(arguments("/model", "/model"), Some(""));
-        assert_eq!(arguments("/model qwen", "/model"), Some(" qwen"));
-        assert_eq!(arguments("/settings", "/set"), None);
-        assert_eq!(arguments("/models", "/model"), None);
-        assert_eq!(arguments("hello /model", "/model"), None);
     }
 }

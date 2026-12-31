@@ -12,14 +12,19 @@ use crate::terminal::tui::state::{
     AssistantBlock, AssistantSegment, DiffCardLine, DiffLineKind, ReadGroupItem, SystemTone,
     ToolCard, TranscriptEntry, TuiState, TurnTelemetry, format_duration,
 };
-use crate::terminal::ui::{compact_count, diff::changed_spans, safe, theme::Theme};
+use crate::terminal::ui::{
+    compact_count,
+    diff::changed_spans,
+    format::{read_group_wall_elapsed, summarize_read_group, summarize_targets},
+    safe,
+    theme::Theme,
+};
 use builder_core::domain::todo::{List as TodoList, Status as TodoStatus};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Color as RColor;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use unicode_width::UnicodeWidthStr;
 
@@ -60,16 +65,20 @@ pub fn render_transcript(
     let mut entry_starts: Vec<usize> = Vec::with_capacity(state.transcript.len());
     let mut total = 0;
 
-    for (index, entry) in state.transcript.iter().enumerate() {
+    for item in &state.transcript {
         let first = blocks.len();
         if first > 0 {
             blocks.push(Arc::clone(&blank));
         }
         let content = blocks.len();
         entry_starts.push(total + content - first);
-        match entry {
+        match &item.entry {
             TranscriptEntry::User { text } => {
-                blocks.push(cache.entries.get(index, entry, |out| paint.user(text, out)));
+                blocks.push(
+                    cache
+                        .entries
+                        .get(item.id, item.revision, |out| paint.user(text, out)),
+                );
             }
             TranscriptEntry::Assistant(block) => {
                 // Rows of one line follow each other; anything taller has
@@ -79,15 +88,19 @@ pub fn render_transcript(
                     blocks.push(Arc::new(vec![header]));
                     after_row = Some(true);
                 }
-                for (position, segment) in block.segments.iter().enumerate() {
-                    let row = is_row(segment);
+                for seg_item in &block.segments {
+                    let row = is_row(&seg_item.segment);
                     if after_row.is_some_and(|after_row| !(after_row && row)) {
                         blocks.push(Arc::clone(&blank));
                     }
                     after_row = Some(row);
-                    blocks.push(cache.segments.get((index, position), segment, |out| {
-                        paint.segment(segment, out);
-                    }));
+                    blocks.push(cache.segments.get(
+                        (item.id, seg_item.id),
+                        seg_item.revision,
+                        |out| {
+                            paint.segment(&seg_item.segment, out);
+                        },
+                    ));
                 }
                 if let Some(footer) = block.telemetry.as_ref().and_then(|t| paint.telemetry(t)) {
                     if after_row.is_some() {
@@ -97,7 +110,7 @@ pub fn render_transcript(
                 }
             }
             TranscriptEntry::SystemCard { title, tone, lines } => {
-                blocks.push(cache.entries.get(index, entry, |out| {
+                blocks.push(cache.entries.get(item.id, item.revision, |out| {
                     paint.system(title.as_deref(), *tone, lines, out);
                 }));
             }
@@ -308,66 +321,9 @@ impl Paint {
     }
 
     fn read_group(&self, entries: &[ReadGroupItem]) -> Line<'static> {
-        let total = entries.len();
-        let summary = if entries.iter().all(|e| e.name == "read_file") {
-            format!("Read {total} {}", if total == 1 { "file" } else { "files" })
-        } else if entries
-            .iter()
-            .all(|e| matches!(e.name.as_str(), "search" | "code_search"))
-        {
-            format!(
-                "Ran {total} {}",
-                if total == 1 { "search" } else { "searches" }
-            )
-        } else if entries.iter().all(|e| e.name == "list_files") {
-            format!(
-                "Listed {total} {}",
-                if total == 1 { "path" } else { "paths" }
-            )
-        } else {
-            let reads = entries.iter().filter(|e| e.name == "read_file").count();
-            let searches = entries
-                .iter()
-                .filter(|e| matches!(e.name.as_str(), "search" | "code_search"))
-                .count();
-            let mut parts = Vec::new();
-            if reads > 0 {
-                parts.push(format!("{reads} read{}", if reads == 1 { "" } else { "s" }));
-            }
-            if searches > 0 {
-                parts.push(format!(
-                    "{searches} search{}",
-                    if searches == 1 { "" } else { "es" }
-                ));
-            }
-            let other = total.saturating_sub(reads + searches);
-            if other > 0 {
-                parts.push(format!("{other} inspect"));
-            }
-            format!("Inspected {total} ({})", parts.join(", "))
-        };
-
-        let mut unique: Vec<String> = Vec::new();
-        for e in entries {
-            let d = safe(e.detail.trim());
-            if !d.is_empty() && !unique.contains(&d) {
-                unique.push(d);
-            }
-        }
-        let targets = if unique.len() <= 3 {
-            unique.join(", ")
-        } else {
-            format!("{} +{}", unique[..3].join(", "), unique.len() - 3)
-        };
-
-        let mut batches: BTreeMap<u64, f64> = BTreeMap::new();
-        for e in entries {
-            batches
-                .entry(e.batch_id)
-                .and_modify(|m| *m = m.max(e.elapsed_secs))
-                .or_insert(e.elapsed_secs);
-        }
-        let elapsed: f64 = batches.values().sum();
+        let summary = summarize_read_group(entries.iter().map(|e| e.name.as_str()));
+        let targets = summarize_targets(entries.iter().map(|e| e.detail.as_str()), 3);
+        let elapsed = read_group_wall_elapsed(entries.iter().map(|e| (e.batch_id, e.elapsed_secs)));
         let meta = if elapsed >= 0.5 {
             vec![(format_duration(elapsed), self.ink.muted)]
         } else {

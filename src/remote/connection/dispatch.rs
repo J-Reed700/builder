@@ -9,6 +9,13 @@ use builder_remote_protocol::{HostMessage, MAX_REQUEST_BODY, MAX_RESPONSE_BODY, 
 use tower::ServiceExt;
 use uuid::Uuid;
 
+/// A gateway of the same protocol version that predates `content_type` drops the
+/// whole link on a field it does not know, and nothing in the handshake tells
+/// the host which one it reached. Gateways that know the field already work out
+/// the type of every response the host relays, so it stays unsent until
+/// `PROTOCOL_VERSION` goes up.
+const UNSENT_CONTENT_TYPE: Option<String> = None;
+
 /// What the host adds to every relayed request so the local API accepts it.
 #[derive(Clone)]
 pub(super) struct Authority {
@@ -90,6 +97,7 @@ pub(super) async fn dispatch(
         request_id: request.request_id,
         status,
         body,
+        content_type: UNSENT_CONTENT_TYPE,
     }
 }
 
@@ -99,6 +107,7 @@ pub(super) fn refusal(request_id: String, status: u16, message: &str) -> HostMes
         request_id,
         status,
         body: json_error(message),
+        content_type: UNSENT_CONTENT_TYPE,
     }
 }
 
@@ -162,6 +171,37 @@ mod tests {
         }
     }
 
+    /// What a gateway released before `content_type` accepts from a host.
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+    enum EarlierHostMessage {
+        Response {
+            request_id: String,
+            status: u16,
+            body: String,
+        },
+    }
+
+    #[tokio::test]
+    async fn an_earlier_gateway_reads_every_response() {
+        let router = axum::Router::new()
+            .route("/api/json", get(|| async { axum::Json(1) }))
+            .route("/api/text", get(|| async { "1" }));
+        let mut sent = vec![refusal("refused".into(), 503, "busy")];
+        for path in ["/api/json", "/api/text", "/api/events", "/healthz"] {
+            sent.push(dispatch(router.clone(), &authority(), relayed(path)).await);
+        }
+        for message in sent {
+            let text = encode(&message);
+            let EarlierHostMessage::Response {
+                request_id,
+                status,
+                body,
+            } = serde_json::from_str(&text).unwrap_or_else(|error| panic!("{error}: {text}"));
+            assert!(!request_id.is_empty() && status >= 200 && !body.is_empty());
+        }
+    }
+
     #[tokio::test]
     async fn the_local_token_is_attached_to_relayed_requests() {
         let router = axum::Router::new().route(
@@ -197,6 +237,7 @@ mod tests {
             request_id: request_id.clone(),
             status: 200,
             body: "\u{1}".repeat(MAX_RESPONSE_BODY),
+            content_type: None,
         };
         let text = encode(&message);
         assert!(text.len() <= MAX_WIRE_MESSAGE);

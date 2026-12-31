@@ -14,9 +14,10 @@ use super::{
 };
 use crate::cli::{InputFormat, OutputFormat};
 use anyhow::{Result, ensure};
-use builder::terminal::ui;
+use builder::presentation::authorize_approval;
+use builder::terminal::{FrontendMode, ui};
 use builder_app::{
-    agent::{Agent, AgentEvent, Approval, RunOptions, permissions::PolicyDecision},
+    agent::{Agent, AgentEvent, Approval, RunOptions},
     session,
 };
 use builder_core::domain::{
@@ -171,7 +172,7 @@ async fn run_once_inner(
 
         run = match sdk.output_format {
             OutputFormat::Text if sdk.max_budget_usd.is_none() => {
-                drive_session(agent, store, false, true, &mut state, None).await
+                drive_session(agent, store, FrontendMode::Headless, &mut state, None).await
             }
             _ => {
                 drive_headless_turn(
@@ -328,11 +329,12 @@ async fn drive_headless_turn(
             }
         };
         let mut approve = |approval: &Approval<'_>| {
-            approval.ask_reason.is_none()
-                && permissions
-                    .borrow()
-                    .evaluate(approval_mode, approval.action)
-                    == PolicyDecision::Allow
+            authorize_approval(
+                &mut permissions.borrow_mut(),
+                approval_mode,
+                approval,
+                |_, _, _| false,
+            )
         };
         let task = agent.run_with_options(
             store,

@@ -27,7 +27,9 @@ use builder_app::agent::{
     permissions::{ApprovalChoice, PermissionPolicy},
 };
 use builder_config::{Config, PermissionsConfig, ProfileOverrides, TypedFlags};
+use builder_core::domain::session::SessionLocks;
 use builder_remote_protocol::WEB_CLIENT;
+use builder_store::{SessionGuard, Store};
 use builder_tools::extensions::mcp::McpManager;
 use serde::Serialize;
 use std::{
@@ -346,13 +348,61 @@ struct Shared {
     /// Lazily initialized MCP manager for sandboxed MCP App widgets.
     mcp_manager: tokio::sync::Mutex<Option<Arc<McpManager>>>,
     /// Pending `ApprovalMode::Ask` approvals for MCP App tool calls.
-    mcp_app_approvals: Mutex<HashMap<String, mcp_apps::McpAppApprovalPending>>,
+    mcp_app_approvals: Mutex<mcp_apps::McpApprovalStore>,
 }
 
 impl Shared {
     /// Wake any connected `/api/events` SSE listeners with fresh state.
     pub(crate) fn notify_event(&self) {
         self.events_tx.send_modify(|seq| *seq = seq.wrapping_add(1));
+    }
+
+    /// Run read-only store work on the blocking pool with unified error mapping.
+    pub(crate) async fn with_store<T: Send + 'static>(
+        self: &Arc<Self>,
+        work: impl FnOnce(&Self, &Store) -> Result<T, error::ApiError> + Send + 'static,
+    ) -> Result<T, error::ApiError> {
+        let shared = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let store = Store::open(&shared.options.home)?;
+            work(&shared, &store)
+        })
+        .await
+        .unwrap_or_else(|_| Err(error::ApiError::internal("Storage worker failed")))
+    }
+
+    /// Run mutable store work on the blocking pool with unified error mapping.
+    pub(crate) async fn with_store_mut<T: Send + 'static>(
+        self: &Arc<Self>,
+        work: impl FnOnce(&Self, &mut Store) -> Result<T, error::ApiError> + Send + 'static,
+    ) -> Result<T, error::ApiError> {
+        let shared = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let mut store = Store::open(&shared.options.home)?;
+            work(&shared, &mut store)
+        })
+        .await
+        .unwrap_or_else(|_| Err(error::ApiError::internal("Storage worker failed")))
+    }
+
+    /// Acquire a session lock, mapping cross-process lock contention to a
+    /// [`error::Transient`] 409 so background deliveries retry cleanly.
+    pub(crate) fn lock_session(
+        store: &mut Store,
+        id: &str,
+    ) -> Result<SessionGuard, error::ApiError> {
+        store.lock(id).map_err(|error| {
+            let contended = error.chain().any(|cause| {
+                cause
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(builder_config::files::lockfile::lock_contended)
+            });
+            if contended {
+                error::ApiError::transient(format!("{error:#}"))
+            } else {
+                error.into()
+            }
+        })
     }
     /// The approvals granted in `session` and the config's allow lists as
     /// they are now. A chat keeps its policy from one run to the next, so a
@@ -417,19 +467,7 @@ impl RemoteControl {
         options.workspace =
             dunce::canonicalize(&options.workspace).context("Workspace does not exist")?;
         ensure!(options.workspace.is_dir(), "Workspace must be a directory");
-        let Some(authority) = options
-            .origin
-            .strip_prefix("http://")
-            .or_else(|| options.origin.strip_prefix("https://"))
-        else {
-            anyhow::bail!("Origin must start with http:// or https://");
-        };
-        ensure!(
-            !authority.is_empty()
-                && !authority.contains(['/', '?', '#', '@'])
-                && !authority.chars().any(char::is_whitespace),
-            "Origin must be an exact browser origin without a path or trailing slash"
-        );
+        builder_remote_protocol::validate_origin(&options.origin).map_err(anyhow::Error::msg)?;
         HeaderValue::from_str(&options.origin).context("Invalid origin")?;
         let config = Config::load(&options.config_home)?;
         let gate = builder_config::Gate::read(&options.workspace, &config.trusted_workspaces)?;
@@ -472,7 +510,7 @@ impl RemoteControl {
             events_tx,
             sse_clients: Arc::new(Semaphore::new(16)),
             mcp_manager: tokio::sync::Mutex::new(None),
-            mcp_app_approvals: Mutex::new(HashMap::new()),
+            mcp_app_approvals: Mutex::new(mcp_apps::McpApprovalStore::default()),
         });
         subagents::ensure_background_pump(&shared);
         Ok(Self { shared })

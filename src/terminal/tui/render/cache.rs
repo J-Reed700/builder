@@ -1,7 +1,6 @@
 //! Rendered transcript blocks kept between frames, so scrolling and streaming
 //! render only what changed instead of the whole conversation.
 
-use crate::terminal::tui::state::{AssistantSegment, TranscriptEntry};
 use crate::terminal::ui::theme::Theme;
 use ratatui::text::Line;
 use std::collections::HashMap;
@@ -20,10 +19,10 @@ struct Look {
 #[derive(Default)]
 pub struct RenderCache {
     look: Option<Look>,
-    /// User messages and system cards, by entry.
-    pub entries: Blocks<usize, TranscriptEntry>,
-    /// Parts of an assistant turn, by entry and segment.
-    pub segments: Blocks<(usize, usize), AssistantSegment>,
+    /// User messages and system cards, keyed by monotonic `(entry_id, revision)`.
+    pub entries: Blocks<u64>,
+    /// Parts of an assistant turn, keyed by monotonic `((entry_id, segment_id), revision)`.
+    pub segments: Blocks<(u64, u64)>,
 }
 
 impl RenderCache {
@@ -43,32 +42,33 @@ impl RenderCache {
     }
 }
 
-/// Blocks kept with a copy of the content they were rendered from. Comparing
-/// that copy means no edit to the transcript has to remember to invalidate.
-pub struct Blocks<K, T>(HashMap<K, (T, Block)>);
+/// Blocks keyed by a stable monotonic ID and revision counter so cache hits
+/// require only an O(1) integer comparison and never clone or deep-compare
+/// transcript payloads.
+pub struct Blocks<K>(HashMap<K, (u64, Block)>);
 
-impl<K, T> Default for Blocks<K, T> {
+impl<K> Default for Blocks<K> {
     fn default() -> Self {
         Self(HashMap::new())
     }
 }
 
-impl<K: Eq + std::hash::Hash, T: Clone + PartialEq> Blocks<K, T> {
+impl<K: Eq + std::hash::Hash> Blocks<K> {
     pub fn get(
         &mut self,
-        key: K,
-        source: &T,
+        id: K,
+        revision: u64,
         render: impl FnOnce(&mut Vec<Line<'static>>),
     ) -> Block {
-        if let Some((rendered_from, block)) = self.0.get(&key)
-            && rendered_from == source
+        if let Some((cached_rev, block)) = self.0.get(&id)
+            && *cached_rev == revision
         {
             return Arc::clone(block);
         }
         let mut lines = Vec::new();
         render(&mut lines);
         let block = Arc::new(lines);
-        self.0.insert(key, (source.clone(), Arc::clone(&block)));
+        self.0.insert(id, (revision, Arc::clone(&block)));
         block
     }
 }
@@ -79,21 +79,21 @@ mod tests {
     use crate::terminal::ui::theme;
 
     #[test]
-    fn a_block_is_rendered_again_only_when_its_content_or_look_changes() {
+    fn a_block_is_rendered_again_only_when_its_revision_or_look_changes() {
         let mut cache = RenderCache::default();
         let mut renders = 0;
-        let mut show = |cache: &mut RenderCache, text: &str, width| {
+        let mut show = |cache: &mut RenderCache, id: u64, rev: u64, text: &str, width| {
             cache.prepare(width, theme::current(), true);
-            let entry = TranscriptEntry::User { text: text.into() };
-            cache.entries.get(0, &entry, |out| {
+            cache.entries.get(id, rev, |out| {
                 renders += 1;
                 out.push(Line::from(text.to_owned()));
             });
             renders
         };
-        assert_eq!(show(&mut cache, "one", 80), 1);
-        assert_eq!(show(&mut cache, "one", 80), 1);
-        assert_eq!(show(&mut cache, "two", 80), 2);
-        assert_eq!(show(&mut cache, "two", 90), 3);
+        assert_eq!(show(&mut cache, 1, 0, "one", 80), 1);
+        assert_eq!(show(&mut cache, 1, 0, "one", 80), 1);
+        assert_eq!(show(&mut cache, 1, 1, "two", 80), 2);
+        assert_eq!(show(&mut cache, 1, 1, "two", 90), 3);
+        assert_eq!(show(&mut cache, 2, 0, "three", 90), 4);
     }
 }

@@ -19,19 +19,23 @@
 
 use crate::cli::Cli;
 use anyhow::{Context, Result, anyhow, bail};
-use builder::terminal::ui::{
-    self,
-    diff::{DiffOptions, render_action},
+use builder::{
+    presentation::authorize_approval,
+    terminal::ui::{
+        self,
+        diff::{DiffOptions, render_action},
+    },
 };
 use builder_app::{
     agent::{
         Agent, AgentEvent, Approval, ApprovalMode, RunOptions,
-        permissions::{ApprovalChoice, PolicyDecision, ShellGrant, shell_grant},
+        permissions::{ApprovalChoice, ShellGrant, shell_grant},
     },
     session,
 };
-use builder_config::{Config, Gate, Profile, ProfileOverrides, TypedFlags};
+use builder_config::{Config, Gate, Profile, ProfileOverrides, Stack, TypedFlags};
 use builder_core::domain::{
+    execution::ExecutionRepository,
     protocol::Role,
     session::{
         JournalRepository, SessionLocks, SessionRepository, SessionStateRepository, TurnRepository,
@@ -49,10 +53,14 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader},
-    sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+    sync::{
+        mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+        oneshot, watch,
+    },
 };
 
 const ACP_PROTOCOL_VERSION: u64 = 1;
+const TURN_WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 const ERR_PARSE: i64 = -32700;
 const ERR_INVALID_REQUEST: i64 = -32600;
 const ERR_METHOD_NOT_FOUND: i64 = -32601;
@@ -72,10 +80,50 @@ pub(crate) struct AcpConfig {
     pub(crate) max_rounds: Option<usize>,
 }
 
-/// Factory that constructs a [`Provider`] for a session's resolved [`Profile`].
+pub(crate) struct EquipContext<'a> {
+    pub(crate) config: &'a Config,
+    pub(crate) config_home: &'a Path,
+    pub(crate) gate: &'a Gate,
+    pub(crate) stack: &'a Stack,
+    pub(crate) resolved_profile: &'a Profile,
+    pub(crate) overrides: ProfileOverrides,
+    pub(crate) typed: TypedFlags,
+}
+
+pub(crate) type EquipFuture<'a, P> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<Agent<P>>> + 'a>>;
+pub(crate) type SyncFuture<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>>;
+
+/// Factory that constructs and equips a [`Provider`] for a session's resolved [`Profile`].
 pub(crate) trait ProviderFactory {
-    type Provider: Provider;
+    type Provider: Provider + Send + 'static;
     fn build(&self, profile: &Profile) -> Result<Self::Provider>;
+
+    fn equip<'a>(
+        &'a self,
+        agent: Agent<Self::Provider>,
+        ctx: EquipContext<'a>,
+    ) -> EquipFuture<'a, Self::Provider> {
+        Box::pin(async move {
+            let mut agent =
+                agent.with_memory(builder_app::memory::MemoryRuntime::from_config(ctx.config)?);
+            if let Ok(extensions) =
+                builder_app::agent::mcp_bridge::ExtensionRuntime::load_with_trust(
+                    Some(ctx.config_home),
+                    agent.workspace.root(),
+                    agent.workspace.honored_mcp(),
+                    ctx.gate.is_trusted(),
+                    agent.workspace.sandbox().clone(),
+                )
+            {
+                agent = agent.with_extensions(extensions);
+            }
+            if let Some(fit) = agent.context_fit().await {
+                eprintln!("{}", fit.notice());
+            }
+            Ok(agent)
+        })
+    }
 
     fn sync_after_run<'a>(
         &'a self,
@@ -83,7 +131,7 @@ pub(crate) trait ProviderFactory {
         _agent: &'a mut Agent<Self::Provider>,
         _store: &'a mut Store,
         _switches_before: usize,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>> {
+    ) -> SyncFuture<'a> {
         Box::pin(async {})
     }
 }
@@ -97,13 +145,32 @@ impl ProviderFactory for EndpointFactory {
         Endpoint::new(profile.clone())
     }
 
+    fn equip<'a>(
+        &'a self,
+        agent: Agent<Endpoint>,
+        ctx: EquipContext<'a>,
+    ) -> EquipFuture<'a, Endpoint> {
+        Box::pin(async move {
+            super::start::equip_endpoint_agent(
+                agent,
+                ctx.config,
+                ctx.config_home,
+                ctx.stack,
+                ctx.resolved_profile,
+                ctx.overrides,
+                ctx.typed,
+            )
+            .await
+        })
+    }
+
     fn sync_after_run<'a>(
         &'a self,
         state: &'a mut session::Session,
         agent: &'a mut Agent<Endpoint>,
         store: &'a mut Store,
         switches_before: usize,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>> {
+    ) -> SyncFuture<'a> {
         Box::pin(async move {
             state.sync_after_run(agent, store, switches_before).await;
         })
@@ -195,10 +262,9 @@ impl Client {
         Ok(cancelled == session_id)
     }
 
-    /// Put `asked` to the client and wait for its answer. Blocks this thread, as
-    /// the terminal's prompt does: the turn cannot go on without the answer. No
-    /// answer, because the client left or cancelled the turn, is a no.
-    fn ask(
+    /// Put `tool_call` to the client and asynchronously wait for its answer.
+    /// No answer, because the client left or cancelled the turn, is a cancel.
+    async fn ask_async(
         &mut self,
         session_id: &str,
         tool_call: Value,
@@ -226,7 +292,7 @@ impl Client {
             return Answer::Cancelled;
         }
         loop {
-            let Some(line) = tokio::task::block_in_place(|| self.incoming.blocking_recv()) else {
+            let Some(line) = self.incoming.recv().await else {
                 return Answer::Cancelled;
             };
             let message: Value = serde_json::from_str(&line).unwrap_or_default();
@@ -248,6 +314,15 @@ impl Client {
             }
         }
     }
+}
+
+/// Request sent from the turn worker thread to the async ACP event loop when
+/// a tool requires explicit client permission.
+struct PermissionPrompt {
+    tool_call: Value,
+    grant: Option<ShellGrant>,
+    lasting: bool,
+    reply_tx: std::sync::mpsc::SyncSender<Answer>,
 }
 
 /// What the client said to a permission request.
@@ -368,10 +443,14 @@ async fn handle_messages<F: ProviderFactory>(
 
         let handled = match method {
             "initialize" => Ok(initialize_result()),
-            "session/new" => handle_session_new(cfg, factory, &params, sessions).await,
-            "session/load" => handle_session_load(cfg, factory, &params, sessions, client).await,
+            "session/new" => Box::pin(handle_session_new(cfg, factory, &params, sessions)).await,
+            "session/load" => {
+                Box::pin(handle_session_load(cfg, factory, &params, sessions, client)).await
+            }
             "session/prompt" if id.is_none() => continue,
-            "session/prompt" => handle_session_prompt(factory, &params, sessions, client).await,
+            "session/prompt" => {
+                Box::pin(handle_session_prompt(factory, &params, sessions, client)).await
+            }
             // No prompt is active here; acknowledge if it had an id.
             "session/cancel" => Ok(json!({})),
             other => {
@@ -437,7 +516,7 @@ async fn handle_session_new<F: ProviderFactory>(
         .and_then(Value::as_str)
         .map(PathBuf::from)
         .unwrap_or_else(|| cfg.default_workspace.clone());
-    let (session_id, active) = open_active_session(cfg, factory, &cwd, None).await?;
+    let (session_id, active) = Box::pin(open_active_session(cfg, factory, &cwd, None)).await?;
     let _ = active.agent.run_session_start_hooks().await;
     sessions.insert(session_id.clone(), active);
     Ok(json!({ "sessionId": session_id }))
@@ -465,8 +544,13 @@ async fn handle_session_load<F: ProviderFactory>(
         let full_id = saved.id.clone();
         if !sessions.contains_key(&full_id) {
             let workspace_dir = cwd_override.unwrap_or_else(|| saved.workspace.clone());
-            let (loaded_id, active) =
-                open_active_session(cfg, factory, &workspace_dir, Some(saved.id)).await?;
+            let (loaded_id, active) = Box::pin(open_active_session(
+                cfg,
+                factory,
+                &workspace_dir,
+                Some(saved.id),
+            ))
+            .await?;
             let _ = active.agent.run_session_start_hooks().await;
             sessions.insert(loaded_id, active);
         }
@@ -557,7 +641,7 @@ async fn open_active_session<F: ProviderFactory>(
     )?;
 
     let provider = factory.build(&resolved.profile)?;
-    let mut agent = Agent::new(
+    let agent = Agent::new(
         provider,
         resolved.profile.clone(),
         workspace,
@@ -565,16 +649,20 @@ async fn open_active_session<F: ProviderFactory>(
         approval.approval.mode,
         cfg.max_rounds,
     );
-    let workspace_trusted = gate.is_trusted();
-    if let Ok(extensions) = builder_app::agent::mcp_bridge::ExtensionRuntime::load_with_trust(
-        Some(&cfg.config_home),
-        agent.workspace.root(),
-        agent.workspace.honored_mcp(),
-        workspace_trusted,
-        agent.workspace.sandbox().clone(),
-    ) {
-        agent = agent.with_extensions(extensions);
-    }
+    let agent = factory
+        .equip(
+            agent,
+            EquipContext {
+                config: &cfg.config,
+                config_home: &cfg.config_home,
+                gate: &gate,
+                stack: &stack,
+                resolved_profile: &resolved.profile,
+                overrides,
+                typed: typed.clone(),
+            },
+        )
+        .await?;
 
     let mut state = session::Session::new(
         cfg.home.clone(),
@@ -612,108 +700,193 @@ async fn handle_session_prompt<F: ProviderFactory>(
         .ok_or_else(|| anyhow!(InvalidParams("Missing required param 'sessionId'".into())))?
         .to_owned();
     let prompt_text = extract_prompt_text(params)?;
-    let Some(active) = sessions.get_mut(&session_id) else {
+    let Some(active) = sessions.remove(&session_id) else {
         bail!(InvalidParams(format!("Unknown ACP session '{session_id}'")));
     };
+    let mut active = Box::new(active);
 
-    let hook_ctx = active.agent.run_user_prompt_hooks(&prompt_text).await?;
+    let hook_ctx = match active.agent.run_user_prompt_hooks(&prompt_text).await {
+        Ok(ctx) => ctx,
+        Err(err) => {
+            sessions.insert(session_id, *active);
+            return Err(err);
+        }
+    };
     let submitted =
         active
             .agent
             .submit_with_context(&mut active.store, &prompt_text, hook_ctx.as_deref());
     active.state.person_sent(&submitted);
-    submitted?;
+    if let Err(err) = submitted {
+        sessions.insert(session_id, *active);
+        return Err(err);
+    }
 
-    let approval_mode = active.agent.approval;
     let switches_before = active.state.router.profile_switches();
-
-    let mut tool_seq: u64 = 0;
-    let active_tools = RefCell::new(VecDeque::new());
-    let permissions = RefCell::new(&mut active.state.permissions);
     let outgoing = client.outgoing.clone();
-    // The turn asks the client from inside itself, between the polls that listen
-    // to the client beside it.
-    let client = RefCell::new(client);
-    let cancelled = Cell::new(false);
+    let (perm_tx, mut perm_rx) = unbounded_channel::<PermissionPrompt>();
+    let (cancel_tx, mut cancel_rx) = watch::channel(false);
+    let (done_tx, mut done_rx) = oneshot::channel();
+    let worker_session_id = session_id.clone();
 
-    let run_result = {
-        let mut emit = |event: AgentEvent| {
-            permissions.borrow_mut().end_grants_on(&event);
-            let shown =
-                agent_event_to_acp_update(&event, &mut tool_seq, &mut active_tools.borrow_mut());
-            if let Some(shown) = shown {
-                // A client that left is noticed where the turn's result is sent.
-                let _ = outgoing.send(update(&session_id, shown));
-            }
-        };
-        let mut approve = |approval: &Approval<'_>| {
-            // One cancel answers every other call of the round.
-            if cancelled.get() {
-                return false;
-            }
-            let mut permissions = permissions.borrow_mut();
-            if approval.ask_reason.is_none() {
-                match permissions.evaluate(approval_mode, approval.action) {
-                    PolicyDecision::Allow => return true,
-                    PolicyDecision::Deny => return false,
-                    PolicyDecision::Prompt => {}
-                }
-            }
-            let command = match approval.action {
-                Action::Shell { command, .. } | Action::ShellBg { command } => Some(command),
-                _ => None,
+    // The turn's tasks run on the server's own runtime: what a turn starts, such
+    // as an MCP connection, is used by the turns after it.
+    let runtime = tokio::runtime::Handle::current();
+    // Handed over once the thread runs, so a failed start keeps the session.
+    let (start_tx, start_rx) = std::sync::mpsc::sync_channel::<Box<ActiveSession<F::Provider>>>(1);
+    let spawn = std::thread::Builder::new()
+        .name("builder-acp-turn".into())
+        .stack_size(TURN_WORKER_STACK_BYTES)
+        .spawn(move || {
+            let Ok(mut owned) = start_rx.recv() else {
+                return;
             };
-            let grant = command.and_then(|command| shell_grant(command));
-            let call = permission_tool_call(approval, &active_tools.borrow());
-            let answer =
-                client
-                    .borrow_mut()
-                    .ask(&session_id, call, grant.as_ref(), command.is_none());
-            let choice = match answer {
-                Answer::Choice(choice) => choice,
-                Answer::Cancelled => {
-                    cancelled.set(true);
-                    ApprovalChoice::No
-                }
-            };
-            permissions.ask_with(approval.action, |_, _| choice)
-        };
-        let task = active.agent.run_with_options(
-            &mut active.store,
-            &mut emit,
-            &mut approve,
-            RunOptions {
-                router: Some(&mut active.state.router),
-                subagents: None,
-            },
-        );
-        tokio::pin!(task);
+            let active = &mut *owned;
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                runtime.block_on(async {
+                    let approval_mode = active.agent.approval;
+                    let mut tool_seq: u64 = 0;
+                    let active_tools = RefCell::new(VecDeque::new());
+                    let permissions = RefCell::new(&mut active.state.permissions);
+                    let cancelled = Cell::new(false);
 
-        let mut left = false;
-        loop {
-            // Borrowed for one poll at a time, because the turn borrows it too.
-            let incoming = std::future::poll_fn(|cx| client.borrow_mut().incoming.poll_recv(cx));
-            tokio::select! {
-                biased;
-                res = &mut task => break res,
-                line = incoming, if !left => match line {
-                    Some(line) => {
-                        if client.borrow_mut().during_turn(line, &session_id)? {
-                            cancelled.set(true);
+                    let mut emit = |event: AgentEvent| {
+                        permissions.borrow_mut().end_grants_on(&event);
+                        let shown = agent_event_to_acp_update(
+                            &event,
+                            &mut tool_seq,
+                            &mut active_tools.borrow_mut(),
+                        );
+                        if let Some(shown) = shown {
+                            let _ = outgoing.send(update(&worker_session_id, shown));
                         }
-                    }
-                    // What it asked for is still finished and saved.
-                    None => left = true,
+                    };
+                    let cancel_check = cancel_rx.clone();
+                    let mut approve = |approval: &Approval<'_>| {
+                        if cancelled.get() || *cancel_check.borrow() {
+                            cancelled.set(true);
+                            return false;
+                        }
+                        authorize_approval(
+                            &mut permissions.borrow_mut(),
+                            approval_mode,
+                            approval,
+                            |permissions, approval, _| {
+                                let command = match approval.action {
+                                    Action::Shell { command, .. } | Action::ShellBg { command } => {
+                                        Some(command)
+                                    }
+                                    _ => None,
+                                };
+                                let grant = command.and_then(|cmd| shell_grant(cmd));
+                                let call = permission_tool_call(approval, &active_tools.borrow());
+                                let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+                                let sent = perm_tx.send(PermissionPrompt {
+                                    tool_call: call,
+                                    grant,
+                                    lasting: command.is_none(),
+                                    reply_tx,
+                                });
+                                let answer = if sent.is_ok() {
+                                    reply_rx.recv().unwrap_or(Answer::Cancelled)
+                                } else {
+                                    Answer::Cancelled
+                                };
+                                let choice = match answer {
+                                    Answer::Choice(choice) => choice,
+                                    Answer::Cancelled => {
+                                        cancelled.set(true);
+                                        ApprovalChoice::No
+                                    }
+                                };
+                                permissions.ask_with(approval.action, |_, _| choice)
+                            },
+                        )
+                    };
+                    let task = active.agent.run_with_options(
+                        &mut active.store,
+                        &mut emit,
+                        &mut approve,
+                        RunOptions {
+                            router: Some(&mut active.state.router),
+                            subagents: None,
+                        },
+                    );
+                    tokio::pin!(task);
+                    let wait_cancel = async {
+                        while !*cancel_rx.borrow() {
+                            if cancel_rx.changed().await.is_err() {
+                                std::future::pending::<()>().await;
+                            }
+                        }
+                    };
+                    let run_result = tokio::select! {
+                        biased;
+                        () = wait_cancel => {
+                            cancelled.set(true);
+                            Ok(())
+                        }
+                        res = &mut task => res,
+                    };
+                    (run_result, cancelled.get())
+                })
+            }));
+            let _ = done_tx.send((owned, ran.ok()));
+        });
+    if let Err(err) = spawn {
+        sessions.insert(session_id, *active);
+        return Err(err).context("Could not spawn ACP turn worker");
+    }
+    let _ = start_tx.send(active);
+
+    let mut left = false;
+    let mut turn_err: Option<anyhow::Error> = None;
+    let outcome = loop {
+        tokio::select! {
+            biased;
+            done = &mut done_rx => break done,
+            Some(prompt) = perm_rx.recv() => {
+                if *cancel_tx.borrow() || left {
+                    let _ = prompt.reply_tx.send(Answer::Cancelled);
+                    continue;
                 }
+                let answer = client
+                    .ask_async(
+                        &session_id,
+                        prompt.tool_call,
+                        prompt.grant.as_ref(),
+                        prompt.lasting,
+                    )
+                    .await;
+                if matches!(answer, Answer::Cancelled) {
+                    let _ = cancel_tx.send(true);
+                }
+                let _ = prompt.reply_tx.send(answer);
             }
-            if cancelled.get() {
-                break Ok(());
+            line = client.incoming.recv(), if !left => match line {
+                Some(line) => match client.during_turn(line, &session_id) {
+                    Ok(true) => {
+                        let _ = cancel_tx.send(true);
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        let _ = cancel_tx.send(true);
+                        turn_err = Some(err);
+                    }
+                },
+                None => left = true,
             }
         }
     };
-    let cancelled = cancelled.get();
 
-    if cancelled {
+    let (mut active, ran) = outcome.context("ACP turn worker stopped unexpectedly")?;
+    let panicked = ran.is_none();
+    let (run_result, worker_cancelled) =
+        ran.unwrap_or_else(|| (Err(anyhow!("The turn stopped on an internal error")), false));
+    let cancelled = worker_cancelled || (!panicked && *cancel_tx.borrow());
+
+    if cancelled || panicked {
+        let _ = active.store.interrupt_attempts(&session_id);
         let _ = active.store.interrupt_turn(&session_id, None);
     }
     factory
@@ -724,7 +897,12 @@ async fn handle_session_prompt<F: ProviderFactory>(
             switches_before,
         )
         .await;
-    active.state.save_state(&mut active.store, &active.agent)?;
+    let save_res = active.state.save_state(&mut active.store, &active.agent);
+    sessions.insert(session_id, *active);
+    save_res?;
+    if let Some(err) = turn_err {
+        return Err(err);
+    }
 
     if cancelled {
         return Ok(json!({ "stopReason": "cancelled" }));
@@ -994,6 +1172,8 @@ mod tests {
             delay_ms: u64,
             answer: String,
         },
+        /// Starts a task and panics; the next call needs that task's answer.
+        PanicThenAskTask(Arc<std::sync::Mutex<Option<UnboundedSender<oneshot::Sender<()>>>>>),
     }
 
     struct ScriptedProvider {
@@ -1037,6 +1217,23 @@ mod tests {
                         emit(Event::Delta(answer.clone()));
                         Ok(Message::text(Role::Assistant, answer.clone()))
                     }
+                }
+                ScriptedStep::PanicThenAskTask(task) => {
+                    if n == 0 {
+                        let (asks, mut asked) = unbounded_channel::<oneshot::Sender<()>>();
+                        tokio::spawn(async move {
+                            while let Some(reply) = asked.recv().await {
+                                let _ = reply.send(());
+                            }
+                        });
+                        *task.lock().unwrap() = Some(asks);
+                        panic!("the first turn panics");
+                    }
+                    let (reply, answered) = oneshot::channel();
+                    let asks = task.lock().unwrap().clone().unwrap();
+                    asks.send(reply).ok().context("The task ended")?;
+                    answered.await?;
+                    Ok(Message::text(Role::Assistant, "answered"))
                 }
                 ScriptedStep::SlowAnswer { delay_ms, answer } => {
                     emit(Event::Delta("working...".into()));
@@ -1533,6 +1730,160 @@ mod tests {
         assert_eq!(ended["id"], 2, "nothing is asked for: {ended}");
         assert!(!ws.path().join("made.txt").exists());
         client.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_panics_keeps_its_session_and_what_it_started() {
+        let home = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let cfg = test_acp_config(home.path(), ws.path());
+        let step = ScriptedStep::PanicThenAskTask(Arc::default());
+        let mut client = TestClient::connect(cfg, step);
+        let session = client.new_session().await;
+
+        client.prompt(1, &session).await;
+        let ended = client.reply().await;
+        assert_eq!(ended["id"], 1, "{ended}");
+        assert_eq!(ended["error"]["code"], ERR_INTERNAL, "{ended}");
+
+        client.prompt(2, &session).await;
+        let ended = client.reply().await;
+        assert_eq!(ended["id"], 2, "{ended}");
+        assert_eq!(ended["result"]["stopReason"], "end_turn", "{ended}");
+        client.close().await;
+    }
+
+    #[tokio::test]
+    async fn acp_permission_prompt_works_on_single_threaded_current_thread_runtime() {
+        let home = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let mut cfg = test_acp_config(home.path(), ws.path());
+        cfg.approval = None;
+
+        let (mut client_write, server_read) = duplex(64 * 1024);
+        let (server_write, client_read) = duplex(64 * 1024);
+        let mut client_read = BufReader::new(client_read);
+
+        let server_fut = serve(
+            BufReader::new(server_read),
+            server_write,
+            cfg,
+            ScriptedFactory {
+                step: writes_file(),
+            },
+        );
+        let client_fut = async move {
+            write_json_line(
+                &mut client_write,
+                &json!({"jsonrpc":"2.0","id":1,"method":"session/new","params":{}}),
+            )
+            .await
+            .unwrap();
+            let session = read_json_msg(&mut client_read).await["result"]["sessionId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            write_json_line(
+                &mut client_write,
+                &json!({
+                    "jsonrpc":"2.0","id":2,"method":"session/prompt",
+                    "params":{"sessionId":session,"prompt":[{"type":"text","text":"write"}]}
+                }),
+            )
+            .await
+            .unwrap();
+            let asked = loop {
+                let msg = read_json_msg(&mut client_read).await;
+                if msg["method"] != "session/update" {
+                    break msg;
+                }
+            };
+            assert_eq!(asked["method"], "session/request_permission");
+            write_json_line(
+                &mut client_write,
+                &json!({"jsonrpc":"2.0","id":asked["id"],"result":{"outcome":{"outcome":"selected","optionId":"yes"}}}),
+            )
+            .await
+            .unwrap();
+            let ended = loop {
+                let msg = read_json_msg(&mut client_read).await;
+                if msg["method"] != "session/update" {
+                    break msg;
+                }
+            };
+            assert_eq!(ended["id"], 2);
+            assert_eq!(ended["result"]["stopReason"], "end_turn");
+            drop(client_write);
+        };
+        let (server_res, ()) = tokio::join!(server_fut, client_fut);
+        server_res.unwrap();
+        assert!(ws.path().join("made.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn acp_cancel_racing_permission_prompt_terminates_without_deadlock() {
+        let home = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let mut cfg = test_acp_config(home.path(), ws.path());
+        cfg.approval = None;
+
+        let (mut client_write, server_read) = duplex(64 * 1024);
+        let (server_write, client_read) = duplex(64 * 1024);
+        let mut client_read = BufReader::new(client_read);
+
+        let server_fut = serve(
+            BufReader::new(server_read),
+            server_write,
+            cfg,
+            ScriptedFactory {
+                step: writes_file(),
+            },
+        );
+        let client_fut = async move {
+            write_json_line(
+                &mut client_write,
+                &json!({"jsonrpc":"2.0","id":1,"method":"session/new","params":{}}),
+            )
+            .await
+            .unwrap();
+            let session = read_json_msg(&mut client_read).await["result"]["sessionId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            // Send session/prompt and immediately race session/cancel WITHOUT
+            // answering any permission prompt and WITHOUT closing client_write.
+            write_json_line(
+                &mut client_write,
+                &json!({
+                    "jsonrpc":"2.0","id":2,"method":"session/prompt",
+                    "params":{"sessionId":session,"prompt":[{"type":"text","text":"write"}]}
+                }),
+            )
+            .await
+            .unwrap();
+            write_json_line(
+                &mut client_write,
+                &json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session}}),
+            )
+            .await
+            .unwrap();
+
+            let ended = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let msg = read_json_msg(&mut client_read).await;
+                    if msg.get("id") == Some(&json!(2)) {
+                        break msg;
+                    }
+                }
+            })
+            .await
+            .expect("session/cancel racing a permission prompt must not deadlock");
+            assert_eq!(ended["result"]["stopReason"], "cancelled");
+            drop(client_write);
+        };
+        let (server_res, ()) = tokio::join!(server_fut, client_fut);
+        server_res.unwrap();
+        assert!(!ws.path().join("made.txt").exists());
     }
 
     #[test]

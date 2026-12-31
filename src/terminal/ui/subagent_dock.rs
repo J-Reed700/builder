@@ -2,6 +2,7 @@
 //! the composer.
 
 use super::dock_list::{DockList, ListRow};
+use super::format::SPINNER_FRAMES;
 use super::theme::{Color, Theme};
 use super::{compact_count, safe};
 use crate::terminal::input::subagents::{AgentRow, AgentRowStatus, SlotSummaryRow, format_context};
@@ -12,7 +13,6 @@ use std::time::Instant;
 pub const RESEARCH_TOOL: &str = "research";
 const MAX_MONITOR_ENTRIES: usize = 16;
 const MAX_VISIBLE_ROWS: usize = 6;
-const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 /// What a row of the panel is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

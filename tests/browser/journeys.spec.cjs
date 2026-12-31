@@ -146,6 +146,26 @@ test('selected subfolder scopes a real tool write and existing chats keep that f
   await expect(page.locator('#chat-context')).toContainText('src');
 });
 
+test('a slow status reply does not undo a finished turn', async ({ page, host }) => {
+  host.replies.push({ message: write('late.txt', 'late') }, { message: answer('Late write saved.') });
+  await login(page, host); await send(page, 'write late');
+  await expect(page.getByRole('button', { name: 'Allow once', exact: true })).toBeVisible();
+  // Holds the reply the page asks for after the decision until the turn is over.
+  let release, held = false;
+  const over = new Promise(done => { release = done; });
+  await page.route('**/api/status', async route => {
+    const response = await route.fetch(), body = await response.json();
+    for (const state of body.states) state.phase = 'running';
+    held = true; await over;
+    await route.fulfill({ response, json: body });
+  });
+  await decide(page, 'Allow once'); await finished(page);
+  await expect.poll(() => held).toBe(true);
+  const late = page.waitForResponse('**/api/status'); release(); await (await late).finished();
+  await page.waitForTimeout(300);
+  await finished(page);
+});
+
 test('a click still lands when the page refreshes between the press and the release', async ({ page, host }) => {
   await page.route('**/api/events', route => route.fulfill({ status: 501, json: { error: 'polling test' } }));
   await login(page, host); await send(page, 'press and hold'); await finished(page);

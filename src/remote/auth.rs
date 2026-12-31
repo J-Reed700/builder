@@ -54,7 +54,7 @@ pub(super) fn load_token(home: &Path) -> Result<String> {
                 .take(129)
                 .read_to_string(&mut token)?;
             ensure!(
-                token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()),
+                builder_remote_protocol::is_hex_secret(&token),
                 "Invalid remote-token; stop remote control and remove the file to regenerate it"
             );
             Ok(token)
@@ -64,42 +64,22 @@ pub(super) fn load_token(home: &Path) -> Result<String> {
 }
 
 pub(super) async fn headers(request: Request, next: Next) -> Response {
-    let is_mcp_frame = request.uri().path() == "/api/mcp/apps/frame";
+    let is_mcp_frame = request.uri().path() == builder_remote_protocol::MCP_FRAME_PATH;
     let mut response = next.run(request).await;
-    for (key, value) in [
-        ("cache-control", "no-store"),
-        ("x-content-type-options", "nosniff"),
-        ("referrer-policy", "no-referrer"),
-        (
-            "permissions-policy",
-            "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
-        ),
-    ] {
+    for &(key, value) in builder_remote_protocol::COMMON_SECURITY_HEADERS {
         response
             .headers_mut()
             .insert(key, HeaderValue::from_static(value));
     }
-    if is_mcp_frame {
-        response.headers_mut().insert(
-            "content-security-policy",
-            HeaderValue::from_static(
-                "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'",
-            ),
-        );
+    let specific = if is_mcp_frame {
+        builder_remote_protocol::MCP_FRAME_SECURITY_HEADERS
     } else {
+        builder_remote_protocol::DEFAULT_SECURITY_HEADERS
+    };
+    for &(key, value) in specific {
         response
             .headers_mut()
-            .insert("x-frame-options", HeaderValue::from_static("DENY"));
-        response.headers_mut().insert(
-            "cross-origin-opener-policy",
-            HeaderValue::from_static("same-origin"),
-        );
-        response.headers_mut().insert(
-            "content-security-policy",
-            HeaderValue::from_static(
-                "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data: blob:; frame-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
-            ),
-        );
+            .insert(key, HeaderValue::from_static(value));
     }
     response
 }

@@ -10,7 +10,7 @@ use anyhow::Result;
 use builder_app::agent::{Agent, ApprovalMode};
 use builder_config::{Config, ProfileOverrides};
 use builder_core::domain::session::{
-    ChatListRepository, JournalRepository, SessionLocks, SessionRepository, SessionStateRepository,
+    ChatListRepository, JournalRepository, SessionRepository, SessionStateRepository,
 };
 use builder_provider::Endpoint;
 use builder_store::{SessionGuard, Store};
@@ -38,15 +38,6 @@ pub(super) struct RunInput {
     pub(super) trust_gate: builder_config::Gate,
     pub(super) approval: ApprovalMode,
     pub(super) attachments: Attachments,
-}
-
-/// Whether `error` says another process holds the session's lock.
-fn contended(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        cause
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(builder_config::files::lockfile::lock_contended)
-    })
 }
 
 /// Open the chat a request runs, saved or new, locked, on the profile it
@@ -182,13 +173,7 @@ fn continue_chat(
     let name = stack.name();
     // Read the overrides under the lock, so a change made through
     // `set_overrides` meanwhile is not overwritten by this run's.
-    let guard = store.lock(&session.id).map_err(|error| {
-        if contended(&error) {
-            ApiError::transient(format!("{error:#}"))
-        } else {
-            error.into()
-        }
-    })?;
+    let guard = Shared::lock_session(store, &session.id)?;
     // Subagents a stopped host left running are interrupted, and the reports
     // the chat never received are queued for it again.
     shared.subagents.recover(store, &session.id)?;
@@ -251,7 +236,7 @@ fn new_chat(
         None,
     );
     let id = store.create(prompt, name, workspace, &system)?;
-    let guard = store.lock(&id)?;
+    let guard = Shared::lock_session(store, &id)?;
     if changes {
         builder_app::session::save_record(store, &id, name, stack.base(), &overrides)?;
     }

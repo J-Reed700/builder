@@ -33,7 +33,7 @@
     "id": "<id-1>",
     "title": "Do the fixture task",
     "profile": "local",
-    "workspace": "<workspace>",
+    "folder": "",
     "updated_at": 0
   },
   "folder": "",

@@ -576,63 +576,27 @@ mod tests {
         assert!(prepared.text.ends_with(&attached), "{}", prepared.text);
     }
 
-    /// The names the REPL's dispatch `match` handles, read from its own source.
-    fn dispatched_commands() -> std::collections::BTreeSet<String> {
-        dispatched_in(include_str!("chat.rs"))
-    }
-
-    fn dispatched_in(source: &str) -> std::collections::BTreeSet<String> {
-        let start = source.find("match line {").expect("dispatch match");
-        let end = source[start..]
-            .find("unknown_command(line)")
-            .expect("end of dispatch")
-            + start;
-        let mut names = std::collections::BTreeSet::new();
-        for piece in source[start..end].split("\"/").skip(1) {
-            let name: String = piece.chars().take_while(char::is_ascii_lowercase).collect();
-            if !name.is_empty() {
-                names.insert(format!("/{name}"));
-            }
-        }
-        names
-    }
-
     #[test]
-    fn every_command_the_repl_dispatches_is_in_the_command_table() {
-        use builder::presentation::command_table::{ALIASES, find};
-        let dispatched = dispatched_commands();
-        assert!(dispatched.contains("/memory"), "{dispatched:?}");
-        for name in &dispatched {
-            assert!(
-                find(name).is_some() || ALIASES.iter().any(|(alias, _)| alias == name),
-                "{name} is dispatched by the REPL but missing from the command table"
-            );
-        }
-    }
-
-    #[test]
-    fn an_arm_missing_from_the_table_is_what_the_scan_would_report() {
-        let source = "match line {\n  \"/status\" => {}\n  \"/zzz-new\" | \"/zzz\" => {}\n}\nunknown_command(line)";
-        let dispatched = dispatched_in(source);
-        assert!(dispatched.contains("/zzz"), "{dispatched:?}");
-        assert!(builder::presentation::command_table::find("/zzz").is_none());
-        assert!(builder::presentation::command_table::find("/status").is_some());
-    }
-
-    #[test]
-    fn every_command_in_the_table_is_dispatched_by_the_repl() {
-        let dispatched = dispatched_commands();
-        for command in builder::presentation::command_table::COMMANDS {
-            // Help is answered as a line is read, before the line waits for a
-            // compaction or reaches the dispatch (`ui::parse_help_request`).
-            if command.name == "/help" {
-                continue;
-            }
-            assert!(
-                dispatched.contains(command.name),
-                "{} is in the command table but the REPL does not dispatch it",
+    fn every_command_and_alias_in_the_table_parses_into_typed_slash_command() {
+        use builder::presentation::command_table::{ALIASES, COMMANDS, SlashCommand};
+        for command in COMMANDS {
+            let input = if command.name == "/attach" {
+                "/attach src/lib.rs"
+            } else {
                 command.name
-            );
+            };
+            let parsed = SlashCommand::parse(input).unwrap_or_else(|| {
+                panic!(
+                    "{} is in COMMANDS but SlashCommand::parse rejected it",
+                    command.name
+                )
+            });
+            assert_eq!(parsed.canonical_name(), command.name);
+        }
+        for &(alias, target) in ALIASES {
+            let parsed = SlashCommand::parse(alias)
+                .unwrap_or_else(|| panic!("alias {alias} rejected by SlashCommand::parse"));
+            assert_eq!(parsed.canonical_name(), target);
         }
     }
 

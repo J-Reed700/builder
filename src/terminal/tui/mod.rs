@@ -41,6 +41,7 @@ struct ActiveTui {
     state: TuiState,
     screen: TuiScreen,
     painted_at: Instant,
+    last_dock_height: u16,
 }
 
 static ACTIVE: OnceLock<Mutex<Option<ActiveTui>>> = OnceLock::new();
@@ -97,6 +98,7 @@ impl TuiSession {
                 state,
                 screen,
                 painted_at: Instant::now(),
+                last_dock_height: 0,
             })
         };
         drop(previous);
@@ -448,7 +450,11 @@ pub fn invalidate() {
 /// Mark only the pinned bottom composer and docked panels dirty for the next flush.
 pub fn invalidate_composer() {
     with_active(|active| {
-        active.screen.invalidate_bottom(16);
+        let (_, height) = active.screen.size();
+        let below = height.saturating_sub(render::grid::header_rows(height));
+        let current_dock = render::composer::Dock::plan(&active.state, below).height();
+        let rows = usize::from(active.last_dock_height.max(current_dock)).max(1);
+        active.screen.invalidate_bottom(rows);
     });
 }
 
@@ -619,6 +625,7 @@ fn flush_locked(active: &mut ActiveTui) {
     let mut buf = Buffer::empty(area);
     let styled = console::colors_enabled();
     let out = render::render_workspace(&active.state, &mut buf, styled);
+    active.last_dock_height = out.dock_height;
     active.state.last_view = out.transcript;
     active.state.scroll_from_bottom = out.transcript.scroll_from_bottom;
     active.state.snap_to_entry_top = None;
@@ -867,6 +874,7 @@ mod tests {
                         state: TuiState::new(sample_meta()),
                         screen: TuiScreen::synthetic_for_test(outer),
                         painted_at: Instant::now(),
+                        last_dock_height: 0,
                     });
                 }
                 let ext = suspend_for_external();
@@ -900,6 +908,7 @@ mod tests {
                         state: TuiState::new(sample_meta()),
                         screen: TuiScreen::synthetic_for_test(outer),
                         painted_at: Instant::now(),
+                        last_dock_height: 0,
                     });
                 }
                 let mut session = TuiSession { active: true };

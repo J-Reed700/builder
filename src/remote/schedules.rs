@@ -4,7 +4,6 @@
 //! host would run, and its cadence is read by the one parser the schedule
 //! commands use.
 
-use super::auth::problem;
 use super::catalog::{chat_folder, folder_name, lies_within};
 use super::ceiling::{Mutation, admit, admit_schedule};
 use super::error::ApiError;
@@ -172,23 +171,19 @@ async fn blocking(
     shared: Arc<Shared>,
     work: impl FnOnce(&mut Store, &RemoteOptions) -> Result<Response, ApiError> + Send + 'static,
 ) -> Response {
-    let result = tokio::task::spawn_blocking(move || {
-        let mut store = Store::open(&shared.options.home)?;
-        work(&mut store, &shared.options)
-    })
-    .await;
-    match result {
-        Ok(Ok(response)) => response,
-        Ok(Err(error)) => error.into_response(),
-        Err(_) => problem(StatusCode::INTERNAL_SERVER_ERROR, "Schedule worker failed"),
+    match shared
+        .with_store_mut(move |shared, store| work(store, &shared.options))
+        .await
+    {
+        Ok(response) => response,
+        Err(error) => error.into_response(),
     }
 }
 
 async fn list(State(shared): State<Arc<Shared>>, Query(query): Query<ListQuery>) -> Response {
     blocking(shared, move |store, options| {
         let folder = match &query.workspace {
-            Some(_) => chat_folder(store, options, query.workspace.as_deref())
-                .map_err(|error| bad(&format!("{error:#}")))?,
+            Some(_) => chat_folder(store, options, query.workspace.as_deref())?,
             None => options.workspace.clone(),
         };
         let mut schedules = Vec::new();
@@ -255,8 +250,7 @@ async fn create(State(shared): State<Arc<Shared>>, Json(request): Json<CreateReq
         return bad("Prompt must contain 1–65536 bytes").into_response();
     }
     blocking(shared, move |store, options| {
-        let workspace = chat_folder(store, options, request.workspace.as_deref())
-            .map_err(|error| bad(&format!("{error:#}")))?;
+        let workspace = chat_folder(store, options, request.workspace.as_deref())?;
         let (profile, model) = profile_and_model_for(
             options,
             &workspace,

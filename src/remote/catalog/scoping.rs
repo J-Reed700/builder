@@ -1,9 +1,9 @@
-use super::queries::read;
 use crate::remote::{RemoteOptions, Shared, error::ApiError};
 use anyhow::Result;
 use axum::{
+    Json,
     extract::{Query, State},
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use builder_core::domain::session::{ChatListRepository, SessionRepository};
 use builder_store::Store;
@@ -211,13 +211,13 @@ pub(crate) fn resolve_chat_folder(
 /// Resolve a browser-supplied folder to an existing directory inside the root.
 /// Reuses the tool workspace boundary, so `..`, symlink escapes, hidden
 /// directories no saved chat works in, config/data directories, and `.git`
-/// internals are rejected.
+/// internals are rejected with a typed [`FolderError`].
 pub(crate) fn chat_folder(
     store: &Store,
     options: &RemoteOptions,
     folder: Option<&str>,
-) -> Result<PathBuf> {
-    resolve_chat_folder(store, options, folder).map_err(anyhow::Error::msg)
+) -> std::result::Result<PathBuf, FolderError> {
+    resolve_chat_folder(store, options, folder)
 }
 
 #[derive(Default, Deserialize)]
@@ -228,34 +228,55 @@ pub(super) struct FolderQuery {
 }
 
 /// Subdirectories the browser may pick as a chat folder.
+/// Uses the exact same visibility predicate as [`resolve_chat_folder`] so
+/// forbidden, sensitive, symlink-escaping, or excluded folders are never listed.
 pub(super) async fn folders(
     State(shared): State<Arc<Shared>>,
     Query(query): Query<FolderQuery>,
 ) -> Response {
-    read(shared, move |store, options| {
-        let directory = chat_folder(store, options, Some(&query.path))?;
-        let path = folder_name(options, &directory);
-        // The nearest folder above that can be opened: a worktree's own parent
-        // is hidden.
-        let parent = directory
-            .ancestors()
-            .skip(1)
-            .take_while(|above| above.starts_with(&options.workspace))
-            .map(|above| folder_name(options, above))
-            .find(|name| chat_folder(store, options, Some(name)).is_ok());
-        let mut names: Vec<String> = std::fs::read_dir(&directory)?
-            .filter_map(|entry| entry.ok())
-            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-            .filter_map(|entry| entry.file_name().into_string().ok())
-            .filter(|name| {
-                !name.starts_with('.')
-                    && !matches!(name.as_str(), "node_modules" | "target" | "__pycache__")
-            })
-            .collect();
-        names.sort_unstable_by_key(|name| name.to_lowercase());
-        let limited = names.len() > 500;
-        names.truncate(500);
-        Ok(json!({"path":path,"parent":parent,"folders":names,"limited":limited}))
-    })
-    .await
+    match shared
+        .with_store(move |shared, store| {
+            let options = &shared.options;
+            let directory = resolve_chat_folder(store, options, Some(&query.path))?;
+            let path = folder_name(options, &directory);
+            // The nearest folder above that can be opened: a worktree's own parent
+            // is hidden.
+            let parent = directory
+                .ancestors()
+                .skip(1)
+                .take_while(|above| above.starts_with(&options.workspace))
+                .map(|above| folder_name(options, above))
+                .find(|name| resolve_chat_folder(store, options, Some(name)).is_ok());
+            let mut names: Vec<String> = std::fs::read_dir(&directory)?
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .filter(|name| {
+                    !name.starts_with('.')
+                        && !matches!(name.as_str(), "node_modules" | "target" | "__pycache__")
+                })
+                .collect();
+            names.sort_unstable_by_key(|name| name.to_lowercase());
+            // Each check reads the disk, so stop at the first folder past the limit.
+            let mut names: Vec<String> = names
+                .into_iter()
+                .filter(|name| {
+                    let child = if path.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{path}/{name}")
+                    };
+                    resolve_chat_folder(store, options, Some(&child)).is_ok()
+                })
+                .take(501)
+                .collect();
+            let limited = names.len() > 500;
+            names.truncate(500);
+            Ok(json!({"path":path,"parent":parent,"folders":names,"limited":limited}))
+        })
+        .await
+    {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => error.into_response(),
+    }
 }

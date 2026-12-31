@@ -1,5 +1,7 @@
 {
   "profile": "local",
+  "source": "server",
+  "configured_model": "qwen3:8b",
   "models": [
     {
       "id": "qwen3",

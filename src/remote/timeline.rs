@@ -10,9 +10,8 @@ use axum::{
     routing::{get, post},
 };
 use builder_core::domain::session::{JournalRepository, SessionRepository};
-use builder_store::Store;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::sync::Arc;
 
 pub(super) fn router() -> Router<Arc<Shared>> {
@@ -22,22 +21,21 @@ pub(super) fn router() -> Router<Arc<Shared>> {
 }
 
 async fn timeline(State(shared): State<Arc<Shared>>, Path(id): Path<String>) -> Response {
-    let result = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
-        let store = Store::open(&shared.options.home)?;
-        scoped_session(&store, &shared.options, &id)?;
-        let turns = store.turn_timeline(&id)?;
-        let current_turn = turns.len();
-        Ok(json!({
-            "session_id": id,
-            "turns": turns,
-            "current_turn": current_turn,
-        }))
-    })
-    .await;
-    match result {
-        Ok(Ok(value)) => Json(value).into_response(),
-        Ok(Err(error)) => error.into_response(),
-        Err(_) => problem(StatusCode::INTERNAL_SERVER_ERROR, "Storage worker failed"),
+    match shared
+        .with_store(move |shared, store| {
+            scoped_session(store, &shared.options, &id)?;
+            let turns = store.turn_timeline(&id)?;
+            let current_turn = turns.len();
+            Ok(json!({
+                "session_id": id,
+                "turns": turns,
+                "current_turn": current_turn,
+            }))
+        })
+        .await
+    {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => error.into_response(),
     }
 }
 
@@ -77,35 +75,32 @@ async fn fork(
         .map(|t| t.trim().to_owned())
         .filter(|t| !t.is_empty());
 
-    let shared_for_task = Arc::clone(&shared);
-    let result = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
-        let mut store = Store::open(&shared_for_task.options.home)?;
-        scoped_session(&store, &shared_for_task.options, &id)?;
-        if store.is_subagent(&id)? {
-            return Err(ApiError::bad_request(
-                "Cannot fork a subagent child session",
-            ));
-        }
-        let child_id = store
-            .fork_session_with_title(&id, up_to_seq, title.as_deref())
-            .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
-        let forked = store.session(&child_id)?;
-        builder_app::agent::undo::copy_to_fork(&store, &forked.workspace, &id, &child_id)?;
-        Ok(json!({
-            "session_id": child_id,
-            "title": forked.title,
-            "forked_from": id,
-            "up_to_seq": up_to_seq,
-        }))
-    })
-    .await;
-
-    match result {
-        Ok(Ok(value)) => {
+    match shared
+        .with_store_mut(move |shared, store| {
+            scoped_session(store, &shared.options, &id)?;
+            if store.is_subagent(&id)? {
+                return Err(ApiError::bad_request(
+                    "Cannot fork a subagent child session",
+                ));
+            }
+            let child_id = store
+                .fork_session_with_title(&id, up_to_seq, title.as_deref())
+                .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
+            let forked = store.session(&child_id)?;
+            builder_app::agent::undo::copy_to_fork(store, &forked.workspace, &id, &child_id)?;
+            Ok(json!({
+                "session_id": child_id,
+                "title": forked.title,
+                "forked_from": id,
+                "up_to_seq": up_to_seq,
+            }))
+        })
+        .await
+    {
+        Ok(value) => {
             shared.notify_event();
             (StatusCode::CREATED, Json(value)).into_response()
         }
-        Ok(Err(error)) => error.into_response(),
-        Err(_) => problem(StatusCode::INTERNAL_SERVER_ERROR, "Storage worker failed"),
+        Err(error) => error.into_response(),
     }
 }

@@ -7,10 +7,9 @@ use builder::terminal::{
     tui::{self, events, state::ApprovalModalState},
     ui::{self, diff, theme},
 };
-use builder_app::agent::{Approval, ApprovalMode};
+use builder_app::agent::Approval;
 use builder_tools::Action;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::io::{self, IsTerminal, Write};
 use std::sync::Arc;
 use std::time::Duration;
@@ -36,14 +35,6 @@ pub(crate) trait TerminalPolicy {
         plain: bool,
         refusal: &mut Refusal,
     ) -> bool;
-    /// Authorize with hunk-level diff approval support when multiple hunks exist.
-    fn authorize_interactive_approval(
-        &mut self,
-        mode: ApprovalMode,
-        approval: &Approval<'_>,
-        plain: bool,
-        refusal: &mut Refusal,
-    ) -> bool;
 }
 
 impl TerminalPolicy for PermissionPolicy {
@@ -54,17 +45,6 @@ impl TerminalPolicy for PermissionPolicy {
         refusal: &mut Refusal,
     ) -> bool {
         self.ask_with(approval.action, |_, grant| {
-            prompt_terminal(approval, grant, plain, refusal)
-        })
-    }
-    fn authorize_interactive_approval(
-        &mut self,
-        mode: ApprovalMode,
-        approval: &Approval<'_>,
-        plain: bool,
-        refusal: &mut Refusal,
-    ) -> bool {
-        self.authorize_with(mode, approval.action, |_, grant| {
             prompt_terminal(approval, grant, plain, refusal)
         })
     }
@@ -84,23 +64,6 @@ enum Answer {
     Choice(ApprovalChoice),
     DenyWithFeedback,
     Pause,
-}
-
-/// RAII guard guaranteeing terminal raw mode is restored even on early return
-/// or panic.
-struct RawModeGuard;
-
-impl RawModeGuard {
-    fn enter() -> io::Result<Self> {
-        enable_raw_mode()?;
-        Ok(Self)
-    }
-}
-
-impl Drop for RawModeGuard {
-    fn drop(&mut self) {
-        let _ = disable_raw_mode();
-    }
 }
 
 fn card_width() -> usize {
@@ -149,14 +112,8 @@ fn prompt_terminal(
         theme::supports_hyperlinks(),
     );
     eprint!("\n{card}");
-    let mut answer = read_decision(offered, plain, picker.as_mut());
-    if let (Some(picker), Answer::Choice(choice)) = (picker, answer)
-        && choice != ApprovalChoice::No
-        && !picker.narrow(approval)
-    {
-        answer = Answer::Choice(ApprovalChoice::No);
-    }
-    settle(answer, grant, plain, refusal)
+    let answer = read_decision(offered);
+    settle(answer, grant, refusal)
 }
 
 /// Which hunks of an edit an approval lets through. Only the arrow keys and
@@ -254,8 +211,8 @@ pub(crate) fn prompt_subagent_approval(
         console::colors_enabled(),
     );
     eprint!("\n{card}");
-    let answer = read_decision(Offered::default(), plain, None);
-    settle(answer, None, plain, refusal) == ApprovalChoice::Yes
+    let answer = read_decision(Offered::default());
+    settle(answer, None, refusal) == ApprovalChoice::Yes
 }
 
 fn prompt_tui_modal(
@@ -525,25 +482,14 @@ fn offers_always(action: &Action) -> bool {
     !matches!(action, Action::Shell { .. } | Action::ShellBg { .. })
 }
 
-fn read_decision(offered: Offered, plain: bool, mut picker: Option<&mut HunkPicker>) -> Answer {
+fn read_decision(offered: Offered) -> Answer {
     let prompt = "Type a letter, then Enter [n]:";
-    loop {
-        match read_line(prompt, plain, picker.as_deref_mut()) {
-            Line::Text(text) => match parse_answer(&text, offered) {
-                Some(answer) => return answer,
-                // Likely the end of something typed before the card came up.
-                None if !plain => eprintln!(
-                    "  {}",
-                    theme::muted(&format!(
-                        "`{}` is not one of the choices",
-                        ui::reveal(&text)
-                    ))
-                ),
-                None => return Answer::Choice(ApprovalChoice::No),
-            },
-            Line::Cancelled => return Answer::Choice(ApprovalChoice::No),
-            Line::Interrupted => return Answer::Pause,
+    match read_line_cooked(prompt) {
+        Line::Text(text) => {
+            parse_answer(&text, offered).unwrap_or(Answer::Choice(ApprovalChoice::No))
         }
+        Line::Cancelled => Answer::Choice(ApprovalChoice::No),
+        Line::Interrupted => Answer::Pause,
     }
 }
 
@@ -561,16 +507,11 @@ fn parse_answer(text: &str, offered: Offered) -> Option<Answer> {
 }
 
 /// Say what was decided, and ask for the reason of a refusal that has one.
-fn settle(
-    answer: Answer,
-    grant: Option<&ShellGrant>,
-    plain: bool,
-    refusal: &mut Refusal,
-) -> ApprovalChoice {
+fn settle(answer: Answer, grant: Option<&ShellGrant>, refusal: &mut Refusal) -> ApprovalChoice {
     let choice = match answer {
         Answer::Choice(choice) => choice,
         Answer::DenyWithFeedback => {
-            match read_answer("What should it do instead? (Enter to skip):", plain) {
+            match read_line_cooked("What should it do instead? (Enter to skip):") {
                 Line::Text(text) => {
                     let text = text.trim();
                     refusal.feedback = (!text.is_empty()).then(|| text.to_owned());
@@ -611,18 +552,7 @@ pub(super) enum Line {
     Interrupted,
 }
 
-/// Read one line below `prompt`, which nothing typed earlier can answer.
-pub(super) fn read_answer(prompt: &str, plain: bool) -> Line {
-    read_line(prompt, plain, None)
-}
-
-fn read_line(prompt: &str, plain: bool, picker: Option<&mut HunkPicker>) -> Line {
-    // In `--plain` (or `TERM=dumb`) mode the REPL reads lines via buffered
-    // `io::stdin()`, so stay in cooked mode rather than switching to raw fd 0
-    // (which would bypass bytes already buffered by `StdinLock`).
-    if !plain && let Ok(line) = read_line_raw(prompt, picker) {
-        return line;
-    }
+fn read_line_cooked(prompt: &str) -> Line {
     eprint!("  {} ", theme::muted(prompt));
     let _ = io::stderr().flush();
     let mut text = String::new();
@@ -630,38 +560,6 @@ fn read_line(prompt: &str, plain: bool, picker: Option<&mut HunkPicker>) -> Line
         Ok(read) if read > 0 => Line::Text(text),
         _ => Line::Cancelled,
     }
-}
-
-fn read_line_raw(prompt: &str, mut picker: Option<&mut HunkPicker>) -> io::Result<Line> {
-    let _raw = RawModeGuard::enter()?;
-    // Whatever was typed before the question was on screen does not answer it.
-    while event::poll(Duration::ZERO)? {
-        event::read()?;
-    }
-    let mut typed = String::new();
-    let line = loop {
-        if let Some(picker) = &picker {
-            let width = console::Term::stderr().size().1 as usize;
-            let status = picker.status_line(width.saturating_sub(3).max(1));
-            eprint!("\r\x1b[2K  {}\r\n", theme::accent(&status));
-        }
-        draw_answer(prompt, &typed);
-        if let Event::Key(key) = event::read()?
-            && key.kind != KeyEventKind::Release
-            && !picker
-                .as_mut()
-                .is_some_and(|picker| picker.press(&typed, key))
-            && let Some(line) = press(&mut typed, key)
-        {
-            break line;
-        }
-        if picker.is_some() {
-            // Back to the row of the hunk, which is drawn again.
-            eprint!("\x1b[1A");
-        }
-    };
-    eprint!("\r\n");
-    Ok(line)
 }
 
 /// Edit the line by one key; the line once the key ends it.
@@ -687,19 +585,6 @@ fn press(typed: &mut String, key: KeyEvent) -> Option<Line> {
         _ => {}
     }
     None
-}
-
-fn draw_answer(prompt: &str, typed: &str) {
-    let width = console::Term::stderr().size().1 as usize;
-    let room = width.saturating_sub(prompt.chars().count() + 5).max(1);
-    // One row: the end of a longer line is what is being typed.
-    let shown = ui::reveal(typed).replace('\t', " ");
-    let mut from = 0;
-    while ui::stream::cells(&shown[from..]) > room {
-        from += shown[from..].chars().next().map_or(1, char::len_utf8);
-    }
-    eprint!("\r\x1b[2K  {} {}", theme::muted(prompt), &shown[from..]);
-    let _ = io::stderr().flush();
 }
 
 fn render_approval_card(

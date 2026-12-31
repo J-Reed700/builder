@@ -1,6 +1,6 @@
 //! Interactive terminal handler for the structured `ask_user` tool.
 
-use super::permissions::{Line, next_for_modal, one_line, read_answer};
+use super::permissions::{next_for_modal, one_line};
 use anyhow::{Result, bail};
 use builder::terminal::{tui, ui};
 use builder_app::agent::UserQuestionHandler;
@@ -35,11 +35,7 @@ impl UserQuestionHandler for TerminalQuestionHandler {
             return prompt_questions_tui(questions);
         }
         let mut output = io::stderr();
-        if self.plain {
-            prompt_questions(questions, &mut Cooked(io::stdin().lock()), &mut output)
-        } else {
-            prompt_questions(questions, &mut Edited, &mut output)
-        }
+        prompt_questions(questions, &mut Cooked(io::stdin().lock()), &mut output)
     }
 }
 
@@ -60,19 +56,6 @@ impl<R: BufRead> Answers for Cooked<R> {
             bail!("Input closed before answering clarification question");
         }
         Ok(line)
-    }
-}
-
-/// Lines typed at a prompt that Esc closes and Ctrl+C interrupts.
-struct Edited;
-
-impl Answers for Edited {
-    fn line(&mut self, prompt: &str, _output: &mut dyn Write) -> Result<String> {
-        match read_answer(prompt, false) {
-            Line::Text(line) => Ok(line),
-            Line::Cancelled => bail!("The user closed the question without answering it"),
-            Line::Interrupted => Err(QuestionInterrupted.into()),
-        }
     }
 }
 

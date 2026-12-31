@@ -307,6 +307,10 @@ export interface TranscriptEntry {
   active: boolean;
   image_markers?: string[];
   message: WireMessage;
+  /** False for a note the host wrote in the user's place. */
+  is_from_user?: boolean;
+  /** How a tool call ended, on its result's entry. */
+  tool_outcome?: 'ok' | 'denied' | 'failed' | 'uncertain' | null;
 }
 
 export interface HistoryPageResponse {

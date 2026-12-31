@@ -427,32 +427,36 @@ subagent_parallel = 1
                 f"Queued foreground agent falsely reported as working:\n{fg_turn_clean}"
             )
 
-            fg_final_clean = ANSI_RE.sub(
-                "",
-                re.sub(
-                    r"\x1b\[\d+;\d+H",
-                    "\n",
-                    terminal.output[fg_done:].decode("utf-8", errors="replace"),
-                ),
-            )
-            rows = fg_final_clean.splitlines()
-            slow_lines = [ln for ln in rows if "✓ fg-slow" in ln]
-            fast_lines = [ln for ln in rows if "✓ fg-fast" in ln]
-            assert slow_lines and fast_lines, fg_final_clean
-            slow_line = slow_lines[-1]
-            fast_line = fast_lines[-1]
+            # A read may end in the middle of a row, so wait for the time that
+            # closes it and not only for the name.
+            def finished_secs(name, timeout=8):
+                deadline = time.monotonic() + timeout
+                while True:
+                    clean = ANSI_RE.sub(
+                        "",
+                        re.sub(
+                            r"\x1b\[\d+;\d+H",
+                            "\n",
+                            terminal.output[fg_done:].decode("utf-8", errors="replace"),
+                        ),
+                    )
+                    times = [
+                        m
+                        for ln in clean.splitlines()
+                        if f"✓ {name}" in ln
+                        and (m := re.search(r"(\d+(?:\.\d+)?)(ms|s)\s*$", ln))
+                    ]
+                    if times:
+                        val = float(times[-1].group(1))
+                        return val / 1000.0 if times[-1].group(2) == "ms" else val
+                    assert time.monotonic() < deadline, f"No finished row for {name}:\n{clean}"
+                    terminal.drain()
 
-            def parse_secs(row_line):
-                m = re.search(r"(\d+(?:\.\d+)?)(ms|s)\s*$", row_line)
-                assert m, f"Missing active duration in row: {row_line}"
-                val = float(m.group(1))
-                return val / 1000.0 if m.group(2) == "ms" else val
-
-            slow_secs = parse_secs(slow_line)
-            fast_secs = parse_secs(fast_line)
-            assert slow_secs >= 1.0, f"Expected fg-slow >= 1.0s, got {slow_secs} ({slow_line})"
+            slow_secs = finished_secs("fg-slow")
+            fast_secs = finished_secs("fg-fast")
+            assert slow_secs >= 1.0, f"Expected fg-slow >= 1.0s, got {slow_secs}"
             assert fast_secs < slow_secs, (
-                f"fg-fast took {fast_secs}s, so its wait was counted ({fast_line})"
+                f"fg-fast took {fast_secs}s, so its wait was counted"
             )
 
             mark = len(terminal.output)

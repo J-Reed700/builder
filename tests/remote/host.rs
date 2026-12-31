@@ -62,10 +62,13 @@ async fn invalid_run_inputs_never_create_sessions_or_reach_the_model() {
     let mut body = valid();
     body["approval"] = json!("superuser");
     cases.push((body, 400));
-    for (field, value) in [("profile", "missing"), ("workspace", "missing-directory")] {
+    for (field, value, expected) in [
+        ("profile", "missing", 409),
+        ("workspace", "missing-directory", 400),
+    ] {
         let mut body = valid();
         body[field] = json!(value);
-        cases.push((body, 409));
+        cases.push((body, expected));
     }
     let mut body = valid();
     body["unrecognized"] = json!(true);
@@ -1273,7 +1276,13 @@ async fn chats_open_in_folders_under_the_root_and_never_outside() {
     let listing = host.get("folders?path=apps").await;
     assert_eq!(listing["folders"], json!(["web"]));
     assert_eq!(listing["parent"], "");
-    for bad in ["..", "apps/../..", "missing", "/etc", ".git"] {
+    for (bad, expected) in [
+        ("..", 400),
+        ("apps/../..", 400),
+        ("missing", 400),
+        ("/etc", 400),
+        (".git", 403),
+    ] {
         let response = host
             .client
             .get(format!("{}/api/folders?path={bad}", host.url))
@@ -1281,12 +1290,17 @@ async fn chats_open_in_folders_under_the_root_and_never_outside() {
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status(), 409, "{bad}");
+        assert_eq!(response.status(), expected, "{bad}");
     }
     // A rejected folder never creates a chat or contacts the model.
-    for bad in ["..", "missing", ".git", "apps/web/AGENTS.md"] {
+    for (bad, expected) in [
+        ("..", 400),
+        ("missing", 400),
+        (".git", 403),
+        ("apps/web/AGENTS.md", 400),
+    ] {
         let response = host.post("run", json!({"request_id":uuid::Uuid::new_v4().to_string(),"session":null,"workspace":bad,"operation":{"action":"message","prompt":"Do the fixture task"}})).await;
-        assert_eq!(response.status(), 409, "{bad}");
+        assert_eq!(response.status(), expected, "{bad}");
     }
     assert!(
         host.get("sessions").await["sessions"]
@@ -2310,12 +2324,12 @@ async fn a_symlink_that_leaves_the_folder_or_reaches_a_hidden_file_is_forbidden(
 }
 
 #[tokio::test]
-async fn a_binary_file_is_413_and_a_large_text_file_is_cut() {
+async fn a_binary_file_is_415_and_a_large_text_file_is_cut() {
     let host = Host::new(vec![], ApprovalMode::Ask).await;
     let root = host.workspace.path();
     std::fs::write(root.join("image.bin"), [0u8, 159, 146, 150]).unwrap();
     std::fs::write(root.join("big.txt"), "line\n".repeat(30_000)).unwrap();
-    assert_eq!(host.get_raw("file?path=image.bin").await.status(), 413);
+    assert_eq!(host.get_raw("file?path=image.bin").await.status(), 415);
     let big = host.get_json("file?path=big.txt", 200).await;
     assert_eq!(big["truncated"], true);
     assert_eq!(big["content"].as_str().unwrap().len(), 64 * 1024);
@@ -2814,7 +2828,7 @@ async fn attached_pictures_obey_the_per_image_and_per_message_caps_and_the_works
     for (attachments, expected) in [
         (json!(["big.png"]), 413),
         (json!(["a.png", "b.png", "c.png", "d.png", "e.png"]), 413),
-        (json!(["fake.png"]), 413),
+        (json!(["fake.png"]), 415),
         (json!(["../outside.png"]), 400),
         (json!(["ok.png", "ok.png"]), 202),
     ] {
@@ -2914,7 +2928,7 @@ async fn attachments_follow_the_file_policy_and_need_a_message() {
         (json!([".env"]), 403),
         (json!(["../outside"]), 400),
         (json!(["missing.txt"]), 404),
-        (json!(["image.bin"]), 413),
+        (json!(["image.bin"]), 415),
         (json!(vec!["fine.txt"; 17]), 400),
     ] {
         let response = host.run_message(None, "read", attachments.clone()).await;
@@ -4018,6 +4032,9 @@ fn stable(host: &Host, value: &Value) -> Value {
             let quoted = serde_json::to_string(candidate.to_str().unwrap()).unwrap();
             text = text.replace(&quoted[1..quoted.len() - 1], label);
         }
+    }
+    if let Some(name) = host.workspace.path().file_name().and_then(|n| n.to_str()) {
+        text = text.replace(&format!("\"{name}\""), "\"<workspace>\"");
     }
     let mut ids: Vec<String> = Vec::new();
     let mut out = String::new();

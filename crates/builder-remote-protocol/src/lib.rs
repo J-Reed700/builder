@@ -1,5 +1,9 @@
 //! What the Builder host and the remote gateway share: the bounded wire
-//! messages between them and the web client both serve.
+//! messages between them, shared HTTP DTOs, security constants/validators, and
+//! the web client both serve.
+
+pub mod dto;
+pub use dto::*;
 
 use serde::{Deserialize, Serialize};
 
@@ -9,6 +13,62 @@ pub const MAX_RESPONSE_BODY: usize = 8 * 1024 * 1024;
 // A JSON response is carried as a JSON string, which can double quotes and
 // backslashes on the wire while the decoded response remains capped at 8 MiB.
 pub const MAX_WIRE_MESSAGE: usize = MAX_RESPONSE_BODY * 2 + 16 * 1024;
+
+/// Route path serving the sandboxed MCP App iframe shell.
+pub const MCP_FRAME_PATH: &str = "/api/mcp/apps/frame";
+
+/// Default Content-Security-Policy applied to all non-MCP-frame responses on
+/// both the direct host and the gateway.
+pub const CSP_DEFAULT: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data: blob:; frame-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
+
+/// Content-Security-Policy applied to the sandboxed MCP App iframe shell.
+pub const CSP_MCP_FRAME: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
+
+/// Security headers attached to every HTTP response on both host and gateway.
+pub const COMMON_SECURITY_HEADERS: &[(&str, &str)] = &[
+    ("cache-control", "no-store"),
+    ("x-content-type-options", "nosniff"),
+    ("referrer-policy", "no-referrer"),
+    (
+        "permissions-policy",
+        "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
+    ),
+];
+
+/// Security headers attached to non-MCP-frame HTTP responses on both host and gateway.
+pub const DEFAULT_SECURITY_HEADERS: &[(&str, &str)] = &[
+    ("x-frame-options", "DENY"),
+    ("cross-origin-opener-policy", "same-origin"),
+    ("content-security-policy", CSP_DEFAULT),
+];
+
+/// Security headers attached to the sandboxed MCP App iframe response.
+pub const MCP_FRAME_SECURITY_HEADERS: &[(&str, &str)] =
+    &[("content-security-policy", CSP_MCP_FRAME)];
+
+/// Validate an exact browser origin (`http://host[:port]` or `https://host[:port]`)
+/// with no path, query, fragment, userinfo, quotes, whitespace, or control chars.
+pub fn validate_origin(origin: &str) -> Result<(), &'static str> {
+    let Some(authority) = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+    else {
+        return Err("Origin must start with http:// or https://");
+    };
+    if authority.is_empty()
+        || authority.contains(['/', '?', '#', '@', '"', '\''])
+        || authority.chars().any(char::is_whitespace)
+        || !origin.bytes().all(|b| (0x21..=0x7e).contains(&b))
+    {
+        return Err("Origin must be an exact browser origin without a path or trailing slash");
+    }
+    Ok(())
+}
+
+/// Whether `value` is a 64-character ASCII hex secret (256-bit token/code).
+pub fn is_hex_secret(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
 
 /// The web client the host and the gateway both serve, from this one table:
 /// path, content type and bytes.
@@ -45,6 +105,8 @@ pub enum HostMessage {
         request_id: String,
         status: u16,
         body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content_type: Option<String>,
     },
 }
 
@@ -91,6 +153,66 @@ mod tests {
         .unwrap();
         assert_eq!(value["type"], "hello");
         assert_eq!(value["credential"]["kind"], "enroll");
+    }
+
+    #[test]
+    fn response_content_type_is_optional_for_backwards_compatibility() {
+        let legacy = r#"{"type":"response","request_id":"r1","status":200,"body":"{}"}"#;
+        let parsed: HostMessage = serde_json::from_str(legacy).unwrap();
+        assert!(matches!(
+            parsed,
+            HostMessage::Response {
+                ref request_id,
+                status: 200,
+                ref body,
+                content_type: None,
+            } if request_id == "r1" && body == "{}"
+        ));
+        let encoded = serde_json::to_string(&HostMessage::Response {
+            request_id: "r2".into(),
+            status: 200,
+            body: "<html/>".into(),
+            content_type: Some("text/html; charset=utf-8".into()),
+        })
+        .unwrap();
+        assert!(encoded.contains("\"content_type\":\"text/html; charset=utf-8\""));
+    }
+
+    #[test]
+    fn validate_origin_and_hex_secret_enforce_canonical_rules() {
+        assert!(validate_origin("https://builder.example.com").is_ok());
+        assert!(validate_origin("http://127.0.0.1:7432").is_ok());
+        for bad in [
+            "",
+            "ws://builder.example.com",
+            "https://",
+            "https://builder.example.com/",
+            "https://builder.example.com/path",
+            "https://user@builder.example.com",
+            "https://builder.example.com?a=1",
+            "https://builder.example.com#frag",
+            "https://builder.example.com\"",
+            "https://builder.example.com\n",
+        ] {
+            assert!(validate_origin(bad).is_err(), "{bad:?}");
+        }
+        assert!(is_hex_secret(&"ab".repeat(32)));
+        assert!(!is_hex_secret(&"ab".repeat(31)));
+        assert!(!is_hex_secret(&"zz".repeat(32)));
+    }
+
+    #[test]
+    fn approval_reply_accepts_omitted_or_present_run_id() {
+        let without_run: ApprovalReply =
+            serde_json::from_str(r#"{"approval_id":"a1","allow":true}"#).unwrap();
+        assert_eq!(without_run.run_id, None);
+        assert_eq!(without_run.scope, ApprovalScope::Once);
+        let with_run: ApprovalReply = serde_json::from_str(
+            r#"{"run_id":"r1","approval_id":"a2","allow":true,"scope":"grant"}"#,
+        )
+        .unwrap();
+        assert_eq!(with_run.run_id.as_deref(), Some("r1"));
+        assert_eq!(with_run.scope, ApprovalScope::Grant);
     }
 
     #[test]

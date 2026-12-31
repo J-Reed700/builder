@@ -7,9 +7,8 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use builder_app::agent::permissions::{ApprovalChoice, ShellGrant};
+use builder_remote_protocol::{ApprovalAcceptedResponse, ApprovalReply, ApprovalScope};
 use builder_tools::Action;
-use serde::Deserialize;
-use serde_json::json;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::{oneshot, watch};
 use uuid::Uuid;
@@ -129,26 +128,6 @@ pub(super) fn prompt_browser(
     choice
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct ApprovalReply {
-    run_id: String,
-    approval_id: String,
-    allow: bool,
-    /// `once` allows this action; `grant` also records the grant the card
-    /// offered. Ignored when `allow` is false.
-    #[serde(default)]
-    scope: ApprovalScope,
-}
-
-#[derive(Deserialize, Default, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-enum ApprovalScope {
-    #[default]
-    Once,
-    Grant,
-}
-
 pub(super) async fn approval(
     State(shared): State<Arc<Shared>>,
     Json(request): Json<ApprovalReply>,
@@ -158,11 +137,17 @@ pub(super) async fn approval(
     {
         return response;
     }
-    let Some(run) = find_run(&shared, &request.run_id) else {
+    let Some(run_id) = request.run_id.as_deref().filter(|value| !value.is_empty()) else {
+        return problem(
+            StatusCode::CONFLICT,
+            "Approval expired or is no longer pending",
+        );
+    };
+    let Some(run) = find_run(&shared, run_id) else {
         return problem(StatusCode::CONFLICT, "This run is no longer current");
     };
     let mut state = locked(&run.snapshot);
-    if state.run_id.as_deref() != Some(&request.run_id)
+    if state.run_id.as_deref() != Some(run_id)
         || state.approval.as_ref().map(|a| a.id.as_str()) != Some(&request.approval_id)
         || state.cancel.as_ref().is_some_and(|cancel| *cancel.borrow())
     {
@@ -188,7 +173,12 @@ pub(super) async fn approval(
         return problem(StatusCode::CONFLICT, "Approval already answered");
     };
     match reply.send(choice) {
-        Ok(()) => Json(json!({"accepted":true})).into_response(),
+        Ok(()) => Json(ApprovalAcceptedResponse {
+            accepted: true,
+            status: None,
+            result: None,
+        })
+        .into_response(),
         Err(_) => problem(StatusCode::CONFLICT, "Approval expired"),
     }
 }

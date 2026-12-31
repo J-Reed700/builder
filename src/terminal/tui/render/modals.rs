@@ -231,15 +231,9 @@ fn command_category(row_text: &str) -> &'static str {
         .split_whitespace()
         .next()
         .unwrap_or("");
-    match cmd {
-        "/model" | "/profile" | "/connect" | "/effort" | "/routing" | "/escalate" => "Model",
-        "/plan" | "/review" | "/approval" | "/settings" => "Workflow",
-        "/theme" | "/help" | "/status" | "/cost" => "View",
-        "/compact" | "/clear" | "/rewind" | "/undo" | "/fork" | "/resume" | "/rename" | "/exit"
-        | "/quit" => "Session",
-        "/tasks" | "/memory" | "/mcp" | "/hooks" | "/skills" => "Tools",
-        _ => "",
-    }
+    crate::presentation::command_table::find(cmd)
+        .map(|command| command.group.title())
+        .unwrap_or("")
 }
 
 fn render_approval(
