@@ -88,6 +88,14 @@ impl PromptQueue {
         true
     }
 
+    /// Close the palette and return what was typed in it, for the composer to
+    /// carry on with. `None` when it is not open.
+    pub fn take_palette(&mut self) -> Option<String> {
+        let typed = self.palette.is_some().then(|| self.draft.clone())?;
+        self.close_palette();
+        Some(typed)
+    }
+
     fn suggestions(&self) -> Vec<super::commands::Suggestion> {
         if self.palette.is_some() {
             let trimmed = self.draft.trim_start();
@@ -157,9 +165,10 @@ impl PromptQueue {
                         crate::terminal::ui::find_for_help(name)?;
                         self.draft = line;
                         self.cursor = self.draft.len();
-                        let committed = self.commit_draft();
+                        // With the queue full, the command stays in the palette.
+                        let committed = self.commit_draft()?;
                         self.close_palette();
-                        return committed;
+                        return Some(committed);
                     }
                     KeyCode::Char('/') if !ctrl && self.draft.trim() == "/" => {
                         return None;
@@ -375,10 +384,10 @@ impl PromptQueue {
     /// Put the queued prompts back into the draft, ahead of what is still being
     /// typed: the turn they waited for stopped, so they are not sent unseen.
     pub fn recall(&mut self) {
-        self.close_palette();
         if self.entries.is_empty() {
             return;
         }
+        let palette = self.take_palette();
         let mut lines: Vec<String> = self.entries.drain(..).collect();
         self.queued_bytes = 0;
         if !self.draft.is_empty() {
@@ -386,6 +395,11 @@ impl PromptQueue {
         }
         self.draft = lines.join("\n");
         self.cursor = self.draft.len();
+        if let Some(typed) = palette {
+            self.toggle_palette();
+            self.cursor = typed.len();
+            self.draft = typed;
+        }
     }
 }
 
@@ -616,6 +630,24 @@ mod tests {
         assert!(!queue.is_palette_open());
         assert_eq!(queue.previews(), ["/status"]);
         assert_eq!(queue.draft_preview(), draft("follow up task", 12));
+
+        // With the queue full, the command stays in the palette.
+        while queue.entries.len() < MAX_QUEUE_ENTRIES {
+            queue.entries.push_back("more".into());
+        }
+        queue.feed_shown(&ctrl('k'));
+        queue.feed_shown(&Event::Paste("status".into()));
+        assert_eq!(press(&mut queue, KeyCode::Enter), None);
+        assert!(queue.is_palette_open());
+        assert_eq!(queue.draft_preview().0, "/status");
+
+        // A stopped turn gives the queue back to the draft behind the palette.
+        queue.entries.truncate(1);
+        queue.recall();
+        assert_eq!(queue.take_palette().as_deref(), Some("/status"));
+        assert_eq!(queue.take_palette(), None);
+        assert_eq!(queue.take_draft(), "/status\nfollow up task");
+        queue.feed_shown(&Event::Paste("follow up task".into()));
 
         // Unknown text in palette is not queued; take_draft closes palette and returns real draft.
         queue.feed_shown(&ctrl('k'));

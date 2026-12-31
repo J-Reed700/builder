@@ -155,6 +155,11 @@ pub fn recall_queued_prompts() {
     queue.recall();
 }
 
+fn take_turn_palette() -> Option<String> {
+    let mut queue = prompt_queue().lock().unwrap_or_else(|e| e.into_inner());
+    queue.take_palette()
+}
+
 fn take_typed_ahead() -> String {
     let mut queue = prompt_queue().lock().unwrap_or_else(|e| e.into_inner());
     queue.take_draft()
@@ -478,9 +483,7 @@ impl Composer {
     ) -> io::Result<Input> {
         let mut screen = Screen::enter()?;
         self.reset_interactive_state();
-        if let Err(problem) = self.buffer.insert(&take_typed_ahead(), false) {
-            self.note = problem.into();
-        }
+        self.take_over_typed_ahead();
         let mut current_status = status.to_owned();
         let mut last_agent_version: Option<u64> = None;
         let mut last_tick = Instant::now();
@@ -555,6 +558,23 @@ impl Composer {
                     self.draw_frame(&mut screen, &current_status, poll.has_pending_completion())?;
                 }
             }
+        }
+    }
+
+    /// Carry on with what was typed during the turn. A palette still open stays
+    /// open, so that the rest of a command does not land in the draft.
+    fn take_over_typed_ahead(&mut self) {
+        let palette = take_turn_palette();
+        if palette.is_some() {
+            self.close_palette();
+        }
+        if let Err(problem) = self.buffer.insert(&take_typed_ahead(), false) {
+            self.note = problem.into();
+        }
+        if let Some(typed) = palette {
+            self.toggle_palette();
+            self.buffer.clear();
+            self.insert(&typed);
         }
     }
 
@@ -2164,6 +2184,18 @@ mod tests {
         recall_queued_prompts();
         assert_eq!(pop_queued_prompt(), None);
         assert_eq!(take_typed_ahead(), "queued turn");
+
+        // A palette open when the turn ends stays open in the composer.
+        let _ = type_ahead(&Event::Paste("follow up task".into()));
+        toggle_turn_palette();
+        let _ = type_ahead(&Event::Paste("sta".into()));
+        let mut editor = Composer::default();
+        editor.take_over_typed_ahead();
+        assert!(editor.palette.is_some());
+        editor.insert("tus");
+        assert_eq!(editor.buffer.content(), "/status");
+        editor.handle(key(KeyCode::Esc, KeyModifiers::NONE), 80);
+        assert_eq!(editor.buffer.content(), "follow up task");
 
         let ws = tempfile::tempdir().unwrap();
         let png: &[u8] = &[

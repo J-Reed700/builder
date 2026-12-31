@@ -312,7 +312,6 @@ pub fn discard_cancelled_turn() {
 
 /// Mark the start of a new agent turn.
 pub fn start_turn() {
-    crate::terminal::input::close_turn_palette();
     with_active(|active| {
         active.state.composer_active = false;
         // A queued prompt can start a turn while another is being typed.
@@ -384,11 +383,10 @@ pub fn set_compaction(progress: Option<(String, f64)>) {
 
 /// Mark the current agent turn finished.
 pub fn finish_turn(interrupted: bool) {
-    let had_palette = crate::terminal::input::close_turn_palette();
     with_active(|active| {
+        let had_palette = active.state.composer.palette_open;
         active.state.finish_turn(interrupted);
         active.state.clear_typeahead();
-        active.state.composer.palette_open = false;
         if had_palette {
             active.screen.invalidate();
         }

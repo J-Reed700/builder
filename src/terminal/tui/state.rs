@@ -744,6 +744,7 @@ impl TuiState {
         self.live_turn_input.clear();
         self.live_turn_cursor = 0;
         self.composer.popup_rows.clear();
+        self.composer.palette_open = false;
     }
 
     /// How far a compaction outside a turn has got; `None` once it ended.
