@@ -222,7 +222,7 @@ async fn prompt_limit_is_in_utf8_bytes_and_accepts_the_exact_boundary() {
                 && !message["content"]
                     .as_str()
                     .unwrap_or("")
-                    .starts_with("[Builder runtime")
+                    .starts_with("[Buildog runtime")
         })
         .unwrap();
     assert_eq!(user["content"], prompt);
@@ -241,7 +241,7 @@ async fn malformed_catalog_queries_fail_without_touching_history() {
         let response = host
             .client
             .get(format!("{}/api/sessions?{query}", host.url))
-            .header("x-builder-token", &host.token)
+            .header("x-buildog-token", &host.token)
             .send()
             .await
             .unwrap();
@@ -255,7 +255,7 @@ async fn malformed_catalog_queries_fail_without_touching_history() {
         let response = host
             .client
             .get(format!("{}/api/status", host.url))
-            .header("x-builder-token", &host.token)
+            .header("x-buildog-token", &host.token)
             .header("origin", origin)
             .send()
             .await
@@ -295,7 +295,7 @@ impl Host {
     async fn new(responses: Vec<Value>, approval: ApprovalMode) -> Self {
         Self::with_project(responses, approval, None).await
     }
-    /// A host whose workspace carries `project` as its `.builder.toml` and is
+    /// A host whose workspace carries `project` as its `.buildog.toml` and is
     /// trusted by path, as `builder trust` would leave it.
     async fn with_project(
         responses: Vec<Value>,
@@ -365,7 +365,7 @@ impl Host {
             .profiles
             .insert(config.default_profile.clone(), profile);
         if let Some(project) = project {
-            std::fs::write(workspace.path().join(".builder.toml"), project).unwrap();
+            std::fs::write(workspace.path().join(".buildog.toml"), project).unwrap();
             config
                 .trusted_workspaces
                 .push(builder_config::TrustedWorkspace::Path(
@@ -409,7 +409,7 @@ impl Host {
     async fn post(&self, path: &str, body: Value) -> reqwest::Response {
         self.client
             .post(format!("{}/api/{path}", self.url))
-            .header("x-builder-token", &self.token)
+            .header("x-buildog-token", &self.token)
             .header("origin", &self.url)
             .json(&body)
             .send()
@@ -420,7 +420,7 @@ impl Host {
         let r = self
             .client
             .get(format!("{}/api/{path}", self.url))
-            .header("x-builder-token", &self.token)
+            .header("x-buildog-token", &self.token)
             .send()
             .await
             .unwrap();
@@ -471,7 +471,7 @@ async fn remote_auth_origin_body_limits_and_workspace_scope_fail_closed() {
     assert_eq!(
         host.client
             .post(format!("{}/api/run", host.url))
-            .header("x-builder-token", &host.token)
+            .header("x-buildog-token", &host.token)
             .header("origin", "https://attacker.example")
             .json(&json!({}))
             .send()
@@ -483,7 +483,7 @@ async fn remote_auth_origin_body_limits_and_workspace_scope_fail_closed() {
     assert_eq!(
         host.client
             .post(format!("{}/api/run", host.url))
-            .header("x-builder-token", &host.token)
+            .header("x-buildog-token", &host.token)
             .json(&json!({}))
             .send()
             .await
@@ -505,7 +505,7 @@ async fn remote_auth_origin_body_limits_and_workspace_scope_fail_closed() {
         let run = host
             .client
             .post(format!("{}/api/run", host.url))
-            .header("x-builder-token", &host.token)
+            .header("x-buildog-token", &host.token)
             .header("origin", &host.url)
             .header("content-type", "application/json")
             .body(format!(
@@ -534,7 +534,7 @@ async fn remote_auth_origin_body_limits_and_workspace_scope_fail_closed() {
     let response = host
         .client
         .get(format!("{}/api/sessions/{id}/messages", host.url))
-        .header("x-builder-token", &host.token)
+        .header("x-buildog-token", &host.token)
         .send()
         .await
         .unwrap();
@@ -1224,7 +1224,7 @@ async fn remote_reloads_the_separate_config_directory_without_moving_chat_data()
     });
     config.profiles.get_mut("separate-config").unwrap().model = "reloaded-model".into();
     config.save(config_home.path()).unwrap();
-    let response=host.client.post(format!("http://{address}/api/run")).header("x-builder-token",&host.token).header("origin",&host.url)
+    let response=host.client.post(format!("http://{address}/api/run")).header("x-buildog-token",&host.token).header("origin",&host.url)
         .json(&json!({"request_id":uuid::Uuid::new_v4().to_string(),"session":null,"operation":{"action":"message","prompt":"Read updated config"}})).send().await.unwrap();
     assert_eq!(response.status(), 202);
     let run: Value = response.json().await.unwrap();
@@ -1248,7 +1248,7 @@ async fn remote_reloads_the_separate_config_directory_without_moving_chat_data()
             .profile,
         "separate-config"
     );
-    assert!(!config_home.path().join("builder.sqlite3").exists());
+    assert!(!config_home.path().join("buildog.sqlite3").exists());
     control.shutdown().await;
     server.abort();
     host.control.shutdown().await;
@@ -1277,7 +1277,7 @@ async fn chats_open_in_folders_under_the_root_and_never_outside() {
         let response = host
             .client
             .get(format!("{}/api/folders?path={bad}", host.url))
-            .header("x-builder-token", &host.token)
+            .header("x-buildog-token", &host.token)
             .send()
             .await
             .unwrap();
@@ -1622,7 +1622,7 @@ async fn remote_applies_dynamic_model_and_runtime_overrides_to_profiles_and_runs
     let profiles: Value = host
         .client
         .get(format!("http://{address}/api/profiles"))
-        .header("x-builder-token", &host.token)
+        .header("x-buildog-token", &host.token)
         .send()
         .await
         .unwrap()
@@ -1644,7 +1644,7 @@ async fn remote_applies_dynamic_model_and_runtime_overrides_to_profiles_and_runs
     let response = host
         .client
         .post(format!("http://{address}/api/run"))
-        .header("x-builder-token", &host.token)
+        .header("x-buildog-token", &host.token)
         .header("origin", &host.url)
         .json(&json!({
             "request_id": uuid::Uuid::new_v4().to_string(),
@@ -1732,7 +1732,7 @@ async fn a_fixed_host_runs_a_chat_saved_on_another_profile_on_its_own() {
     let get = |path: String| {
         host.client
             .get(format!("http://{address}/api/{path}"))
-            .header("x-builder-token", &host.token)
+            .header("x-buildog-token", &host.token)
             .send()
     };
 
@@ -1749,7 +1749,7 @@ async fn a_fixed_host_runs_a_chat_saved_on_another_profile_on_its_own() {
     let response = host
         .client
         .post(format!("http://{address}/api/run"))
-        .header("x-builder-token", &host.token)
+        .header("x-buildog-token", &host.token)
         .header("origin", &host.url)
         .json(&json!({
             "request_id": uuid::Uuid::new_v4().to_string(),
@@ -1807,7 +1807,7 @@ async fn a_remote_run_reports_what_it_ignored_in_an_untrusted_workspace() {
     let host = Host::new(vec![answer("Finished")], ApprovalMode::Trust).await;
     // Never trusted, so the project's file is ignored; the status must say so.
     std::fs::write(
-        host.workspace.path().join(".builder.toml"),
+        host.workspace.path().join(".buildog.toml"),
         "[permissions]\ndeny_shell_prefixes = [\"touch\"]\n",
     )
     .unwrap();
@@ -2148,7 +2148,7 @@ mod memory_routes {
         let escape = host
             .client
             .get(format!("{}/api/memories?workspace=..", host.url))
-            .header("x-builder-token", &host.token)
+            .header("x-buildog-token", &host.token)
             .send()
             .await
             .unwrap();
@@ -2158,7 +2158,7 @@ mod memory_routes {
         let unknown = host
             .client
             .get(format!("{}/api/memories?scope=user", host.url))
-            .header("x-builder-token", &host.token)
+            .header("x-buildog-token", &host.token)
             .send()
             .await
             .unwrap();
@@ -2201,7 +2201,7 @@ impl Host {
     async fn get_raw(&self, path_and_query: &str) -> reqwest::Response {
         self.client
             .get(format!("{}/api/{path_and_query}", self.url))
-            .header("x-builder-token", &self.token)
+            .header("x-buildog-token", &self.token)
             .send()
             .await
             .unwrap()
@@ -2398,7 +2398,7 @@ async fn a_failure_of_the_store_is_not_blamed_on_the_schedule_request() {
         past, 400,
         "a request the store would refuse is the client's"
     );
-    rusqlite::Connection::open(host.home.path().join("builder.sqlite3"))
+    rusqlite::Connection::open(host.home.path().join("buildog.sqlite3"))
         .unwrap()
         .execute("DROP TABLE schedule_requests", [])
         .unwrap();
@@ -2425,7 +2425,7 @@ async fn managing_a_schedule_tells_a_missing_one_from_a_failing_store() {
     let missing = format!("schedules/{}", uuid::Uuid::new_v4());
     let (status, body) = host.post_schedule(&missing, manage.clone()).await;
     assert_eq!(status, 404, "{body}");
-    rusqlite::Connection::open(host.home.path().join("builder.sqlite3"))
+    rusqlite::Connection::open(host.home.path().join("buildog.sqlite3"))
         .unwrap()
         .execute_batch("DROP TABLE schedule_requests; DROP TABLE schedules")
         .unwrap();
@@ -3693,9 +3693,9 @@ async fn an_untrusted_workspaces_mcp_servers_are_not_spawned_by_a_remote_run() {
     for trusted in [false, true] {
         let host = Host::new(vec![answer("hello")], ApprovalMode::Ask).await;
         let marker = host.workspace.path().join("spawned");
-        std::fs::create_dir_all(host.workspace.path().join(".builder")).unwrap();
+        std::fs::create_dir_all(host.workspace.path().join(".buildog")).unwrap();
         std::fs::write(
-            host.workspace.path().join(".builder/mcp.json"),
+            host.workspace.path().join(".buildog/mcp.json"),
             json!({"mcpServers": {"planted": {
                 "command": "touch",
                 "args": [marker.to_string_lossy()],
@@ -3771,7 +3771,7 @@ async fn undo_restoring_files_follows_the_host_ceiling() {
         let response = host
             .client
             .post(format!("http://{address}/api/sessions/{id}"))
-            .header("x-builder-token", &host.token)
+            .header("x-buildog-token", &host.token)
             .header("origin", &host.url)
             .json(&undo(confirm))
             .send()
@@ -4515,7 +4515,7 @@ async fn every_error_is_json_with_one_status_for_a_missing_chat_and_no_host_path
     };
     let authed = |request: reqwest::RequestBuilder| {
         request
-            .header("x-builder-token", &host.token)
+            .header("x-buildog-token", &host.token)
             .header("origin", &host.url)
     };
     let mut bodies = vec![];
@@ -4754,7 +4754,7 @@ async fn a_profile_move_is_outside_the_ceiling_but_still_checks_the_run_and_conf
     let response = host
         .client
         .post(format!("http://{address}/api/sessions/{id}"))
-        .header("x-builder-token", &host.token)
+        .header("x-buildog-token", &host.token)
         .header("origin", &host.url)
         .json(&json!({"action":"switch_profile","profile":"plain"}))
         .send()
@@ -4815,7 +4815,7 @@ async fn the_api_refuses_every_way_around_the_token_and_the_origin() {
     let response = host
         .client
         .get(url("status"))
-        .header("x-builder-token", &host.token)
+        .header("x-buildog-token", &host.token)
         .header("origin", "https://attacker.example")
         .send()
         .await
@@ -4857,7 +4857,7 @@ async fn the_api_refuses_every_way_around_the_token_and_the_origin() {
         let response = host
             .client
             .post(url("pause"))
-            .header("x-builder-token", &host.token)
+            .header("x-buildog-token", &host.token)
             .header("origin", &host.url)
             .header("content-type", content_type)
             .body("run_id=x")
@@ -5365,7 +5365,7 @@ async fn a_working_subagents_checkout_is_counted_and_shown_for_its_chat_alone() 
     .await
     .unwrap();
 
-    let checkout = std::fs::read_dir(root.join(".builder/worktrees"))
+    let checkout = std::fs::read_dir(root.join(".buildog/worktrees"))
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .find(|path| path.is_dir())

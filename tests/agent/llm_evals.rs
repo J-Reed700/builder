@@ -463,31 +463,31 @@ fn bounded_env(name: &str, default: usize, max: usize) -> Result<usize> {
 }
 
 #[tokio::test]
-#[ignore = "real endpoint evaluation; requires BUILDER_LIVE_CONFIG_HOME"]
+#[ignore = "real endpoint evaluation; requires BUILDOG_LIVE_CONFIG_HOME"]
 async fn live_behavior_suite() -> Result<()> {
-    let mut config = Config::load(Path::new(&std::env::var("BUILDER_LIVE_CONFIG_HOME")?))?;
+    let mut config = Config::load(Path::new(&std::env::var("BUILDOG_LIVE_CONFIG_HOME")?))?;
     let (profile_name, mut profile) =
-        config.profile(std::env::var("BUILDER_EVAL_PROFILE").ok().as_deref())?;
+        config.profile(std::env::var("BUILDOG_EVAL_PROFILE").ok().as_deref())?;
     profile.max_attempts = 1;
     profile.request_timeout_secs =
-        bounded_env("BUILDER_EVAL_REQUEST_TIMEOUT_SECS", 60, 600)? as u64;
-    profile.idle_timeout_secs = bounded_env("BUILDER_EVAL_IDLE_TIMEOUT_SECS", 45, 600)? as u64;
-    let repeats = bounded_env("BUILDER_EVAL_REPEATS", 1, 10)?;
-    let seconds = bounded_env("BUILDER_EVAL_TIMEOUT_SECS", 180, 600)?;
-    let filter = std::env::var("BUILDER_EVAL_CASE").ok();
-    let mode = std::env::var("BUILDER_EVAL_MODE").unwrap_or_else(|_| "compacted".into());
+        bounded_env("BUILDOG_EVAL_REQUEST_TIMEOUT_SECS", 60, 600)? as u64;
+    profile.idle_timeout_secs = bounded_env("BUILDOG_EVAL_IDLE_TIMEOUT_SECS", 45, 600)? as u64;
+    let repeats = bounded_env("BUILDOG_EVAL_REPEATS", 1, 10)?;
+    let seconds = bounded_env("BUILDOG_EVAL_TIMEOUT_SECS", 180, 600)?;
+    let filter = std::env::var("BUILDOG_EVAL_CASE").ok();
+    let mode = std::env::var("BUILDOG_EVAL_MODE").unwrap_or_else(|_| "compacted".into());
     ensure!(
         matches!(mode.as_str(), "compacted" | "history" | "generated"),
-        "BUILDER_EVAL_MODE must be compacted, history, or generated"
+        "BUILDOG_EVAL_MODE must be compacted, history, or generated"
     );
-    let memory_mode = std::env::var("BUILDER_EVAL_MEMORY").unwrap_or_else(|_| "off".into());
+    let memory_mode = std::env::var("BUILDOG_EVAL_MEMORY").unwrap_or_else(|_| "off".into());
     ensure!(
         matches!(memory_mode.as_str(), "off" | "on"),
-        "BUILDER_EVAL_MEMORY must be off or on"
+        "BUILDOG_EVAL_MEMORY must be off or on"
     );
     config.memory.enabled = memory_mode == "on";
     // Explicit diagnostic opt-in: these files contain synthetic conversation data.
-    let trace_dir = std::env::var("BUILDER_EVAL_TRACE_DIR").ok();
+    let trace_dir = std::env::var("BUILDOG_EVAL_TRACE_DIR").ok();
     if let Some(path) = &trace_dir {
         std::fs::create_dir(path)?; // Refuse to overwrite a previous trace.
     }
@@ -769,13 +769,13 @@ async fn live_behavior_suite() -> Result<()> {
     }
     ensure!(
         !reports.is_empty(),
-        "No evaluation matched BUILDER_EVAL_CASE"
+        "No evaluation matched BUILDOG_EVAL_CASE"
     );
     let passed = reports.iter().filter(|r| r["passed"] == true).count();
     let report = json!({"suite_version":5,"instruction_retention":"bounded_source_quotes","memory":memory_mode,"profile_name":profile_name,"model":profile.model,"mode":mode,"completion_options":profile.completion,"context_tokens":profile.context_tokens,"max_output_tokens":profile.max_output_tokens,"max_rounds":20,"timeout_secs":seconds,"request_timeout_secs":profile.request_timeout_secs,"idle_timeout_secs":profile.idle_timeout_secs,"passed":passed,"total":reports.len(),"cases":reports});
     // Opt-in report path is caller-selected. Never serialize credentials, headers,
     // endpoint URLs, or raw transcripts. Refuse to overwrite an earlier report.
-    if let Ok(path) = std::env::var("BUILDER_EVAL_REPORT") {
+    if let Ok(path) = std::env::var("BUILDOG_EVAL_REPORT") {
         use std::io::Write;
         let mut file = std::fs::OpenOptions::new()
             .create_new(true)

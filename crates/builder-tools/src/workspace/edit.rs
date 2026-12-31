@@ -112,7 +112,7 @@ impl Workspace {
         ensure!(content.len() as u64 <= MAX_FILE, "Write exceeds 2 MiB");
 
         // Lock-free fast path: identical content needs neither the write lock
-        // (which creates `.builder/`) nor a prior read of the file. Skip reading
+        // (which creates `.buildog/`) nor a prior read of the file. Skip reading
         // bytes unless the file size matches `content.len()`.
         match std::fs::symlink_metadata(path) {
             Ok(meta) => {
@@ -174,7 +174,7 @@ impl Workspace {
         };
 
         let result =
-            self.atomic_write_file(path, content.as_bytes(), ".builder", SYMLINK_ERR, || {
+            self.atomic_write_file(path, content.as_bytes(), ".buildog", SYMLINK_ERR, || {
                 match read_regular_file_bounded(path, MAX_FILE, SYMLINK_ERR, SIZE_ERR)? {
                     Some(now) => {
                         ensure!(
@@ -270,7 +270,7 @@ impl Workspace {
     }
 
     pub(super) fn write_lock(&self) -> Result<std::fs::File> {
-        let metadata = self.root.join(".builder");
+        let metadata = self.root.join(".buildog");
         managed_dir::ensure_not_symlink(&metadata, "Buildog metadata cannot be a symlink")?;
         std::fs::create_dir_all(&metadata)?;
         let lock_path = metadata.join("write.lock");

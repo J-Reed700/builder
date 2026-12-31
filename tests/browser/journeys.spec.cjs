@@ -225,8 +225,10 @@ test('canceling a paused turn saves the cancellation without another model reque
   await page.getByRole('button', { name: 'Cancel saved turn', exact: true }).click();
   await page.getByRole('button', { name: 'Cancel turn', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Retry saved turn', exact: true })).not.toBeVisible();
-  const sessions = await host.api('sessions'); const detail = await host.api(`sessions/${sessions.sessions[0].id}`);
-  expect(detail.pending).toBe(false); expect(host.requests).toHaveLength(1);
+  // The buttons go away when the request is sent, before the host has saved it.
+  const { sessions } = await host.api('sessions');
+  await expect.poll(async () => (await host.api(`sessions/${sessions[0].id}`)).pending).toBe(false);
+  expect(host.requests).toHaveLength(1);
 });
 
 test('compaction queues the latest edited draft and preserves the original transcript', async ({ page, host }) => {
@@ -269,7 +271,7 @@ test('long unbroken output fits the viewport and drawer keyboard focus stays con
 // that lacks a route skips its journey, so each one starts running as soon as
 // the route exists (see docs/TESTING.md).
 async function needsRoute(test, host, path) {
-  const res = await fetch(`${host.url}/api/${path}`, { headers: { 'X-Builder-Token': host.token } });
+  const res = await fetch(`${host.url}/api/${path}`, { headers: { 'X-Buildog-Token': host.token } });
   test.skip(res.status === 404, `this host has no /api/${path}`);
 }
 async function tool(page, name) {

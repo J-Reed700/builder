@@ -86,7 +86,7 @@ pub struct LocalServerConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mmproj_path: Option<PathBuf>,
     /// Explicit path to the `llama-server` binary. When omitted, Builder
-    /// resolves `BUILDER_LLAMA_SERVER`, `PATH`, and standard install locations.
+    /// resolves `BUILDOG_LLAMA_SERVER`, `PATH`, and standard install locations.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub binary: Option<PathBuf>,
     /// Fixed loopback port on `127.0.0.1`, or `None` to let Builder pick a free one.

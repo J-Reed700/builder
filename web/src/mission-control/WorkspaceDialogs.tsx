@@ -240,7 +240,7 @@ export function ExportTranscriptModal({
           <a
             id="download-transcript"
             href={downloadUrl || undefined}
-            download={`builder-${sessionId ?? 'chat'}.json`}
+            download={`buildog-${sessionId ?? 'chat'}.json`}
             className="inline-flex h-8.5 items-center gap-2 rounded-xl border border-accent bg-accent px-3.5 text-xs font-semibold text-accent-ink no-underline shadow-studio-sm hover:bg-accent-hover"
           >
             <Download className="h-3.5 w-3.5" />

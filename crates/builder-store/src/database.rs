@@ -55,7 +55,7 @@ fn private_database_options() -> std::fs::OpenOptions {
 /// the file beside a live SQLite connection would release that connection's
 /// WAL-mode shared lock. A second Builder process could then checkpoint and
 /// truncate the WAL underneath it, causing `SQLITE_IOERR_SHORT_READ`.
-fn ensure_private_file(path: &Path) -> Result<()> {
+pub(super) fn ensure_private_file(path: &Path) -> Result<()> {
     match private_database_options().open(path) {
         Ok(_) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
@@ -118,7 +118,7 @@ fn open_index(path: &Path) -> Result<Connection> {
 impl Store {
     pub fn open(home: &Path) -> Result<Self> {
         builder_config::ensure_home(home)?;
-        let path = home.join("builder.sqlite3");
+        let path = home.join("buildog.sqlite3");
         ensure_private_file(&path)?;
         let mut conn = Connection::open(&path)?;
         conn.busy_timeout(JOURNAL_BUSY_TIMEOUT)?;
@@ -196,7 +196,7 @@ mod tests {
 
     /// Every file of the journal (database, WAL, shared-memory index) as bytes.
     fn journal_bytes(home: &Path) -> Vec<(String, Vec<u8>)> {
-        ["builder.sqlite3", "builder.sqlite3-wal"]
+        ["buildog.sqlite3", "buildog.sqlite3-wal"]
             .iter()
             .map(|name| {
                 let bytes = std::fs::read(home.join(name)).unwrap_or_default();
@@ -224,7 +224,7 @@ mod tests {
             .create("scrub", "local", home.path(), "system")
             .unwrap();
         {
-            let other = Connection::open(home.path().join("builder.sqlite3")).unwrap();
+            let other = Connection::open(home.path().join("buildog.sqlite3")).unwrap();
             other.execute_batch("PRAGMA secure_delete=ON;").unwrap();
             let write = |literal: &str| {
                 other
@@ -269,7 +269,7 @@ mod tests {
         const LEGACY: &str = "legacy-free-page-literal-4d9a71";
         let home = tempfile::tempdir().unwrap();
         drop(Store::open(home.path()).unwrap());
-        let path = home.path().join("builder.sqlite3");
+        let path = home.path().join("buildog.sqlite3");
         {
             let old = Connection::open(&path).unwrap();
             old.execute_batch("PRAGMA secure_delete=OFF;").unwrap();
@@ -312,7 +312,7 @@ mod tests {
 
         // Hold an active read transaction on a second connection so TRUNCATE reports busy=1.
         let id = store.create("wal", "local", home.path(), "system").unwrap();
-        let reader = Connection::open(home.path().join("builder.sqlite3")).unwrap();
+        let reader = Connection::open(home.path().join("buildog.sqlite3")).unwrap();
         reader.execute_batch("BEGIN;").unwrap();
         let _: i64 = reader
             .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))

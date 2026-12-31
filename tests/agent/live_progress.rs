@@ -10,10 +10,10 @@ use builder_tools::{Action, Workspace};
 use serde_json::json;
 
 #[tokio::test]
-#[ignore = "requires BUILDER_LIVE_CONFIG_HOME and a running endpoint"]
+#[ignore = "requires BUILDOG_LIVE_CONFIG_HOME and a running endpoint"]
 async fn compacted_investigation_reaches_a_real_edit() -> anyhow::Result<()> {
     let config = Config::load(std::path::Path::new(&std::env::var(
-        "BUILDER_LIVE_CONFIG_HOME",
+        "BUILDOG_LIVE_CONFIG_HOME",
     )?))?;
     let mut profile = config.profiles[&config.default_profile].clone();
     profile.max_attempts = 1;
@@ -91,15 +91,15 @@ async fn compacted_investigation_reaches_a_real_edit() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "requires BUILDER_LIVE_CONFIG_HOME and BUILDER_REPLAY_DIR disposable export"]
+#[ignore = "requires BUILDOG_LIVE_CONFIG_HOME and BUILDOG_REPLAY_DIR disposable export"]
 async fn stalled_session_recovery_completes_run_with_multiple_edits() -> anyhow::Result<()> {
     let config = Config::load(std::path::Path::new(&std::env::var(
-        "BUILDER_LIVE_CONFIG_HOME",
+        "BUILDOG_LIVE_CONFIG_HOME",
     )?))?;
     let mut profile = config.profiles[&config.default_profile].clone();
     profile.request_timeout_secs = 90;
     profile.max_attempts = 1;
-    let dir = std::path::PathBuf::from(std::env::var("BUILDER_REPLAY_DIR")?);
+    let dir = std::path::PathBuf::from(std::env::var("BUILDOG_REPLAY_DIR")?);
     let temp = tempfile::tempdir()?;
     fn copy_files(from: &std::path::Path, to: &std::path::Path) -> anyhow::Result<()> {
         std::fs::create_dir_all(to)?;

@@ -3,12 +3,12 @@
 //! Precedence and KV-cache separation:
 //! - Static layer (loaded once at session start into the system prompt so the
 //!   KV prefix stays byte-identical across rounds):
-//!   1. User-global `<config_home>/AGENTS.md` (e.g. `~/.config/builder/AGENTS.md`).
-//!   2. Workspace root `AGENTS.md`, `CLAUDE.md`, and `.builder/AGENTS.md`.
+//!   1. User-global `<config_home>/AGENTS.md` (e.g. `~/.config/buildog/AGENTS.md`).
+//!   2. Workspace root `AGENTS.md`, `CLAUDE.md`, and `.buildog/AGENTS.md`.
 //! - Dynamic layer (evaluated per request from files read/edited in the session
 //!   and injected into the trailing `runtime_context`, never mutating the prefix):
 //!   3. Nested subdirectory `AGENTS.md` and `CLAUDE.md` along parent directories of touched files, skipping vendor and build directories (`node_modules`, `target`, ...) that hold third-party text rather than this project's instructions.
-//!   4. Glob-matched `.builder/rules/*.md` (YAML frontmatter with `globs:` / `paths:` and `always_apply`). A rule with neither never applies, so it is reported.
+//!   4. Glob-matched `.buildog/rules/*.md` (YAML frontmatter with `globs:` / `paths:` and `always_apply`). A rule with neither never applies, so it is reported.
 //!
 //! Every loaded instruction file is size-bounded, verified against symlink
 //! escapes, and passed through mechanical secret redaction. A file that cannot
@@ -39,7 +39,7 @@ pub const MAX_INSTRUCTION_FILE_BYTES: usize = 64 * 1024;
 pub const MAX_STATIC_INSTRUCTIONS_BYTES: usize = 128 * 1024;
 /// Maximum combined size of dynamic trailing runtime-context instructions (24 KiB).
 pub const MAX_DYNAMIC_INSTRUCTIONS_BYTES: usize = 24 * 1024;
-/// Maximum number of `.builder/rules/*.md` files scanned per request.
+/// Maximum number of `.buildog/rules/*.md` files scanned per request.
 pub const MAX_RULE_FILES: usize = 64;
 /// Maximum number of dynamic instruction/rule sections injected per request.
 pub const MAX_DYNAMIC_SECTIONS: usize = 16;
@@ -116,7 +116,7 @@ impl InstructionLoader {
 
     /// Load static session-start instructions in canonical precedence order:
     /// 1. User-global `<config_home>/AGENTS.md`
-    /// 2. Workspace root `AGENTS.md`, `CLAUDE.md`, `.builder/AGENTS.md`
+    /// 2. Workspace root `AGENTS.md`, `CLAUDE.md`, `.buildog/AGENTS.md`
     pub fn load_static(&self) -> Instructions {
         let mut loaded = Instructions::default();
         let mut seen_canonical = BTreeSet::new();
@@ -138,8 +138,8 @@ impl InstructionLoader {
             ("AGENTS.md", "Workspace instructions (AGENTS.md)"),
             ("CLAUDE.md", "Workspace instructions (CLAUDE.md)"),
             (
-                ".builder/AGENTS.md",
-                "Workspace instructions (.builder/AGENTS.md)",
+                ".buildog/AGENTS.md",
+                "Workspace instructions (.buildog/AGENTS.md)",
             ),
         ] {
             candidates.push((
@@ -224,7 +224,7 @@ impl InstructionLoader {
         }
     }
 
-    /// Load dynamic subdirectory instructions and glob-matched `.builder/rules/*.md`
+    /// Load dynamic subdirectory instructions and glob-matched `.buildog/rules/*.md`
     /// for files touched/read in the current session, least specific first.
     ///
     /// Designed to be injected into the trailing `runtime_context` so the static
@@ -305,7 +305,7 @@ impl InstructionLoader {
         }
     }
 
-    /// Layer 4: glob-matched `.builder/rules/*.md`.
+    /// Layer 4: glob-matched `.buildog/rules/*.md`.
     fn load_rule_files(
         &self,
         canonical_root: &Path,
@@ -313,7 +313,7 @@ impl InstructionLoader {
         seen_canonical: &mut BTreeSet<PathBuf>,
         loaded: &mut Instructions,
     ) {
-        let rules_dir = canonical_root.join(".builder").join("rules");
+        let rules_dir = canonical_root.join(".buildog").join("rules");
         let Ok(entries) = fs::read_dir(&rules_dir) else {
             return;
         };
@@ -328,7 +328,7 @@ impl InstructionLoader {
         rule_files.sort();
         if rule_files.len() > MAX_RULE_FILES {
             loaded.warnings.push(format!(
-                "{} rule files in .builder/rules; only the first {MAX_RULE_FILES} are read",
+                "{} rule files in .buildog/rules; only the first {MAX_RULE_FILES} are read",
                 rule_files.len()
             ));
         }
@@ -433,7 +433,7 @@ impl InstructionLoader {
     }
 
     /// Build a trailing runtime-context message for dynamic subdirectory
-    /// instructions and matched `.builder/rules/*.md`. The files are re-read
+    /// instructions and matched `.buildog/rules/*.md`. The files are re-read
     /// every request, so each warning is returned only if `reported` has not
     /// seen it: once per run.
     pub fn dynamic_packet(
@@ -639,9 +639,9 @@ mod tests {
         .unwrap();
         fs::write(workspace.path().join("AGENTS.md"), "Root AGENTS rule.").unwrap();
         fs::write(workspace.path().join("CLAUDE.md"), "Root CLAUDE rule.").unwrap();
-        fs::create_dir_all(workspace.path().join(".builder")).unwrap();
+        fs::create_dir_all(workspace.path().join(".buildog")).unwrap();
         fs::write(
-            workspace.path().join(".builder/AGENTS.md"),
+            workspace.path().join(".buildog/AGENTS.md"),
             "Dot-builder AGENTS rule.",
         )
         .unwrap();
@@ -657,7 +657,7 @@ mod tests {
             .find("Workspace instructions (CLAUDE.md):")
             .unwrap();
         let p_dot = rendered
-            .find("Workspace instructions (.builder/AGENTS.md):")
+            .find("Workspace instructions (.buildog/AGENTS.md):")
             .unwrap();
         assert!(p_global < p_agents && p_agents < p_claude && p_claude < p_dot);
         assert!(rendered.contains("[REDACTED:ANTHROPIC_KEY]"));
@@ -669,7 +669,7 @@ mod tests {
         let workspace = tempfile::tempdir().unwrap();
         fs::create_dir_all(workspace.path().join("crates/core/src")).unwrap();
         fs::create_dir_all(workspace.path().join("crates/other/src")).unwrap();
-        fs::create_dir_all(workspace.path().join(".builder/rules")).unwrap();
+        fs::create_dir_all(workspace.path().join(".buildog/rules")).unwrap();
 
         fs::write(workspace.path().join("AGENTS.md"), "Root rule").unwrap();
         fs::write(
@@ -688,12 +688,12 @@ mod tests {
         )
         .unwrap();
         fs::write(
-            workspace.path().join(".builder/rules/rust.md"),
+            workspace.path().join(".buildog/rules/rust.md"),
             "---\nglobs:\n  - \"crates/**/*.rs\"\n---\nForbid unsafe code.",
         )
         .unwrap();
         fs::write(
-            workspace.path().join(".builder/rules/python.md"),
+            workspace.path().join(".buildog/rules/python.md"),
             "---\npaths: [\"**/*.py\"]\n---\nUse type hints.",
         )
         .unwrap();
@@ -781,12 +781,12 @@ mod tests {
         let big = "y".repeat(MAX_INSTRUCTION_FILE_BYTES - 1);
         write(workspace.path(), "AGENTS.md", &big);
         write(workspace.path(), "CLAUDE.md", &big);
-        write(workspace.path(), ".builder/AGENTS.md", &big);
+        write(workspace.path(), ".buildog/AGENTS.md", &big);
 
         let loaded = InstructionLoader::for_workspace(workspace.path()).load_static();
         assert_eq!(loaded.sections.len(), 2);
         assert_eq!(loaded.warnings.len(), 1, "{:?}", loaded.warnings);
-        assert!(loaded.warnings[0].contains(".builder/AGENTS.md"));
+        assert!(loaded.warnings[0].contains(".buildog/AGENTS.md"));
     }
 
     #[test]
@@ -862,22 +862,22 @@ mod tests {
         let workspace = tempfile::tempdir().unwrap();
         write(
             workspace.path(),
-            ".builder/rules/broken.md",
+            ".buildog/rules/broken.md",
             "---\nglobs: [\"*.rs\"\n---\nbody",
         );
         write(
             workspace.path(),
-            ".builder/rules/bare.md",
+            ".buildog/rules/bare.md",
             "Always prefer small functions.",
         );
         write(
             workspace.path(),
-            ".builder/rules/huge.md",
+            ".buildog/rules/huge.md",
             &"r".repeat(MAX_INSTRUCTION_FILE_BYTES + 1),
         );
         write(
             workspace.path(),
-            ".builder/rules/good.md",
+            ".buildog/rules/good.md",
             "---\nalways_apply: true\n---\nGood rule.",
         );
 
@@ -901,7 +901,7 @@ mod tests {
         let workspace = tempfile::tempdir().unwrap();
         write(
             workspace.path(),
-            ".builder/rules/once.md",
+            ".buildog/rules/once.md",
             "no frontmatter at all",
         );
         let loader = InstructionLoader::for_workspace(workspace.path());
@@ -914,7 +914,7 @@ mod tests {
         let other = tempfile::tempdir().unwrap();
         write(
             other.path(),
-            ".builder/rules/once.md",
+            ".buildog/rules/once.md",
             "no frontmatter at all",
         );
         for root in [workspace.path(), other.path()] {

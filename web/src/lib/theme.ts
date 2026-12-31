@@ -3,7 +3,7 @@ import { isDesktopPage, pageTheme } from './desktop';
 
 export type StudioTheme = 'dark' | 'light';
 
-const THEME_STORAGE_KEY = 'builder-remote-theme';
+const THEME_STORAGE_KEY = 'buildog-remote-theme';
 
 function detectInitialTheme(): StudioTheme {
   try {

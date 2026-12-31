@@ -2,16 +2,16 @@
 # Docker socket discovery enabled. The connector path bypasses Pangolin SSO;
 # Buildog Gateway authenticates it with a single-use code or device credential.
 services:
-  builder-gateway:
+  buildog-gateway:
     labels:
-      pangolin.public-resources.builder.name: Buildog
-      pangolin.public-resources.builder.mode: http
-      pangolin.public-resources.builder.full-domain: ${BUILDER_DOMAIN:?set BUILDER_DOMAIN to the public Buildog hostname}
-      pangolin.public-resources.builder.auth.sso-enabled: "true"
-      pangolin.public-resources.builder.rules[0].action: allow
-      pangolin.public-resources.builder.rules[0].match: path
-      pangolin.public-resources.builder.rules[0].value: /api/gateway/connect
-      pangolin.public-resources.builder.rules[0].priority: "1"
-      pangolin.public-resources.builder.targets[0].method: http
-      pangolin.public-resources.builder.targets[0].hostname: builder-gateway
-      pangolin.public-resources.builder.targets[0].port: "8080"
+      pangolin.public-resources.buildog.name: Buildog
+      pangolin.public-resources.buildog.mode: http
+      pangolin.public-resources.buildog.full-domain: ${BUILDOG_DOMAIN:?set BUILDOG_DOMAIN to the public Buildog hostname}
+      pangolin.public-resources.buildog.auth.sso-enabled: "true"
+      pangolin.public-resources.buildog.rules[0].action: allow
+      pangolin.public-resources.buildog.rules[0].match: path
+      pangolin.public-resources.buildog.rules[0].value: /api/gateway/connect
+      pangolin.public-resources.buildog.rules[0].priority: "1"
+      pangolin.public-resources.buildog.targets[0].method: http
+      pangolin.public-resources.buildog.targets[0].hostname: buildog-gateway
+      pangolin.public-resources.buildog.targets[0].port: "8080"

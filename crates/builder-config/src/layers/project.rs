@@ -33,9 +33,9 @@ use std::path::PathBuf;
 /// the gitignored `.local` file is the user's own only by convention, and a
 /// repository can ship it.
 pub const PROJECT_FILES: [&str; 3] = [
-    ".builder.toml",
-    ".builder/config.toml",
-    ".builder/config.local.toml",
+    ".buildog.toml",
+    ".buildog/config.toml",
+    ".buildog/config.local.toml",
 ];
 
 /// The most text a project may add to the system prompt.

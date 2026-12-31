@@ -648,8 +648,8 @@ mod tests {
 
     fn make_options(ws: &Path) -> RemoteOptions {
         RemoteOptions {
-            home: ws.join(".builder-home"),
-            config_home: ws.join(".builder-cfg"),
+            home: ws.join(".buildog-home"),
+            config_home: ws.join(".buildog-cfg"),
             workspace: ws.to_path_buf(),
             profile: None,
             flags: Default::default(),

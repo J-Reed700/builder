@@ -1,8 +1,8 @@
 //! Extensible full-lifecycle hook runner.
 //!
 //! Loads optional hook definitions from `hooks.toml` in Builder's user
-//! configuration directory (`~/.config/builder` by default) and, for
-//! a trusted workspace only (see [`builder_config::trust`]), `<workspace>/.builder/hooks.toml`.
+//! configuration directory (`~/.config/buildog` by default) and, for
+//! a trusted workspace only (see [`builder_config::trust`]), `<workspace>/.buildog/hooks.toml`.
 //! Absent files are skipped so default execution is a zero-overhead no-op. A
 //! configured file that cannot be read, parsed, or validated fails closed: every
 //! blocking hook check refuses execution until it is fixed.
@@ -117,7 +117,7 @@ impl HookEvent {
     ];
 }
 
-/// Declarative TOML schema for `.builder/hooks.toml` and `~/.config/builder/hooks.toml`.
+/// Declarative TOML schema for `.buildog/hooks.toml` and `~/.config/buildog/hooks.toml`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct HookConfig {
@@ -300,15 +300,18 @@ impl HookRunner {
     }
 
     /// Load hooks from user-global (`hooks.toml` in `config_dir`, Builder's
-    /// user configuration directory, unless `BUILDER_DISABLE_USER_HOOKS=1`)
-    /// and from the workspace's `.builder/hooks.toml` as the trust gate read
+    /// user configuration directory, unless `BUILDOG_DISABLE_USER_HOOKS=1`)
+    /// and from the workspace's `.buildog/hooks.toml` as the trust gate read
     /// it: `workspace` is [`builder_config::Gate::honored`] for
     /// [`HOOKS_FILE`], which is nothing for an untrusted workspace. Missing
     /// files are ignored. A file that exists but is unreadable, unparsable,
     /// or invalid is not skipped: the runner blocks every call until it is
     /// fixed (see [`Self::load_error`]).
     pub fn load_for_workspace(workspace: &Gated, config_dir: &Path) -> Self {
-        let user_path = if std::env::var("BUILDER_DISABLE_USER_HOOKS").ok().as_deref() == Some("1")
+        // The old name still counts: ignoring it would run hooks turned off.
+        let user_path = if ["BUILDOG_DISABLE_USER_HOOKS", "BUILDER_DISABLE_USER_HOOKS"]
+            .iter()
+            .any(|name| std::env::var(name).as_deref() == Ok("1"))
         {
             None
         } else {
@@ -1013,13 +1016,13 @@ async fn run_hook_command(
 
     env::apply_scrubbed_env(&mut process);
     process
-        .env("BUILDER_HOOK_EVENT", event)
+        .env("BUILDOG_HOOK_EVENT", event)
         .env(
-            "BUILDER_TOOL_NAME",
+            "BUILDOG_TOOL_NAME",
             ctx.map_or("", |c| c.tool_name.as_str()),
         )
         .env(
-            "BUILDER_TOOL_PATH",
+            "BUILDOG_TOOL_PATH",
             ctx.and_then(|c| c.path.as_deref()).unwrap_or(""),
         )
         .current_dir(workspace_root)
@@ -1310,7 +1313,7 @@ mod tests {
             name = "lint-rs"
             tools = ["write_file", "edit_file"]
             path_globs = ["**/*.rs"]
-            command = 'printf "checked %s token=sk-ant-api03-abcdefghijklmnop1234567890" "$BUILDER_TOOL_PATH"'
+            command = 'printf "checked %s token=sk-ant-api03-abcdefghijklmnop1234567890" "$BUILDOG_TOOL_PATH"'
             "#,
         )
         .unwrap();
@@ -1680,11 +1683,11 @@ mod tests {
             r#"
             [[session_start]]
             name = "start-note"
-            command = 'printf "{\"additionalContext\":\"env ready for %s\"}" "$BUILDER_HOOK_EVENT"'
+            command = 'printf "{\"additionalContext\":\"env ready for %s\"}" "$BUILDOG_HOOK_EVENT"'
 
             [[session_end]]
             name = "end-note"
-            command = 'printf "ended %s" "$BUILDER_HOOK_EVENT"'
+            command = 'printf "ended %s" "$BUILDOG_HOOK_EVENT"'
 
             [[user_prompt_submit]]
             name = "prompt-guard"
@@ -1706,7 +1709,7 @@ mod tests {
             [[notification]]
             name = "notify-hook"
             matcher = "approval"
-            command = 'printf "notified %s" "$BUILDER_HOOK_EVENT"'
+            command = 'printf "notified %s" "$BUILDOG_HOOK_EVENT"'
             "#,
         )
         .unwrap();
