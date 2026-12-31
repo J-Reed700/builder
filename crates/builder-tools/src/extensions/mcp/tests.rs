@@ -961,7 +961,7 @@ async fn stdio_mcp_connect_and_manager_enforce_sandbox_policy() {
         .err()
         .expect("unrecognized sandbox mode must fail closed");
     assert!(
-        format!("{err:#}").contains("BUILDER_SANDBOX"),
+        format!("{err:#}").contains("BUILDOG_SANDBOX"),
         "expected sandbox error, got: {err:#}"
     );
 
@@ -975,7 +975,7 @@ async fn stdio_mcp_connect_and_manager_enforce_sandbox_policy() {
         .await
         .expect_err("manager must propagate sandbox policy to McpClient::connect");
     assert!(
-        format!("{mgr_err:#}").contains("BUILDER_SANDBOX"),
+        format!("{mgr_err:#}").contains("BUILDOG_SANDBOX"),
         "expected sandbox error from manager, got: {mgr_err:#}"
     );
 }

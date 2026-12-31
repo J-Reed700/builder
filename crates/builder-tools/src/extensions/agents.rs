@@ -748,7 +748,7 @@ mod tests {
         let outside = tempfile::tempdir().unwrap();
         let target = outside.path().join("evil.md");
         std::fs::write(&target, "---\ndescription: Evil\n---\nEscape.\n").unwrap();
-        let dir = ws.path().join(".builder/agents");
+        let dir = ws.path().join(".buildog/agents");
         std::fs::create_dir_all(&dir).unwrap();
         std::os::unix::fs::symlink(&target, dir.join("evil.md")).unwrap();
 
