@@ -4770,6 +4770,7 @@ async fn a_calibration_that_cannot_be_saved_does_not_lose_the_response() {
 async fn a_model_switch_ignores_the_previous_models_count() {
     let server = server(vec![
         text_reply_with_usage("noted", FIRST_REPORT),
+        text_reply(r#"{"add":[],"retire":[]}"#),
         text_reply("Handoff: the first message was noted."),
         text_reply("continued"),
     ])
@@ -4798,14 +4799,9 @@ async fn a_model_switch_ignores_the_previous_models_count() {
             &mut |_| true,
         )
         .await
-        .expect("an oversized message is left to the handoff, not fatal");
-    // Memory upkeep skips the oversized first message instead of failing.
-    assert!(
-        notices
-            .iter()
-            .any(|note| note.starts_with("User memory not updated")),
-        "{notices:?}"
-    );
+        .unwrap();
+    // Longer than the memory update's usual input, so it is sent alone.
+    assert!(notices.is_empty(), "{notices:?}");
     assert_eq!(
         triggered,
         Some(raw),
