@@ -277,6 +277,80 @@ describe('SSE live streaming and polling fallback', () => {
     expect(app.get('plan-toggle').getAttribute('aria-pressed')).toBe('false');
     expect(app.get('plan-banner').hidden).toBe(true);
   });
+
+  test('rapid streaming SSE frames with the same transcript_version issue one history/metadata fetch and commit historyKey', async () => {
+    const live = stream();
+    const slowHistory = deferred();
+    const slowMeta = deferred();
+    let holdHistory = false;
+    let holdMeta = false;
+    app = await boot({
+      overrides: [{ match: c => c.path === '/api/events', handle: call => live.open(call) }],
+    });
+    await app.login();
+    await app.open('one');
+    app.override(c => holdHistory && c.path === '/api/sessions/one/messages', () => slowHistory.promise);
+    app.override(c => holdMeta && c.path === '/api/sessions/one', () => slowMeta.promise);
+
+    const historyBefore = count('/api/sessions/one/messages');
+    const metaBefore = count('/api/sessions/one');
+    holdHistory = true;
+    holdMeta = true;
+
+    // Push 10 rapid streaming frames with identical run/phase/notices/transcript_version.
+    for (let i = 1; i <= 10; i++) {
+      app.state.states = [{
+        session: 'one', run_id: 'r-stream', phase: 'running',
+        preview: `token-${i}`, notices: [], transcript_version: 10,
+      }];
+      live.push(`event: status\ndata: ${JSON.stringify(app.state)}\n\n`);
+      await app.flush();
+    }
+
+    // Must have issued ONLY ONE history and ONE metadata fetch across all 10 streaming frames.
+    expect(count('/api/sessions/one/messages') - historyBefore).toBe(1);
+    expect(count('/api/sessions/one') - metaBefore).toBe(1);
+
+    // Resolve the single in-flight pair; historyKey must commit so subsequent identical frames issue 0 fetches.
+    slowHistory.resolve(response({ entries: app.messages.get('one'), next_before: null }));
+    slowMeta.resolve(response(app.details.get('one')));
+    await app.flush();
+
+    const { app: store } = await import('../../remote/web/js/core/state.js');
+    expect(store.historyKey).toBe('r-stream|running|0|10|one');
+
+    holdHistory = false;
+    holdMeta = false;
+    app.state.states = [{
+      session: 'one', run_id: 'r-stream', phase: 'running',
+      preview: 'token-11', notices: [], transcript_version: 10,
+    }];
+    live.push(`event: status\ndata: ${JSON.stringify(app.state)}\n\n`);
+    await app.flush();
+    expect(count('/api/sessions/one/messages') - historyBefore).toBe(1);
+    expect(count('/api/sessions/one') - metaBefore).toBe(1);
+  });
+
+  test('toggling planMode on an existing chat and sending preserves planMode until server persists it', async () => {
+    app = await boot();
+    await app.login();
+    await app.open('one');
+    expect(app.get('plan-toggle').getAttribute('aria-pressed')).toBe('false');
+
+    // Toggle plan mode on an existing chat whose server metadata still reports plan_mode: false
+    // until the newly accepted run finishes persisting it.
+    app.override(c => c.path === '/api/run' && c.method === 'POST', () => response({ session: 'one' }, 202));
+    await app.click('plan-toggle');
+    expect(app.get('plan-toggle').getAttribute('aria-pressed')).toBe('true');
+
+    await app.type('prompt', 'plan this refactor');
+    await app.submit('composer');
+    expect(app.posts('/api/run').at(-1).body.plan_mode).toBe(true);
+
+    // openSession/metadata returned pre-run plan_mode: false, so local planMode must NOT be clobbered.
+    expect(app.get('plan-toggle').getAttribute('aria-pressed')).toBe('true');
+    expect(app.get('plan-banner').hidden).toBe(false);
+  });
 });
 
 describe('syntax highlighting, unified diffs, paired tool steps, and incremental patching', () => {

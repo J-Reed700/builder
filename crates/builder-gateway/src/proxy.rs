@@ -44,6 +44,8 @@ pub(super) async fn proxy(State(shared): State<Arc<Shared>>, request: Request) -
     {
         return *response;
     }
+    let is_mcp_frame =
+        method == Method::GET && request.uri().path() == builder_remote_protocol::MCP_FRAME_PATH;
     let path = request
         .uri()
         .path_and_query()
@@ -123,16 +125,53 @@ pub(super) async fn proxy(State(shared): State<Arc<Shared>>, request: Request) -
         Ok(Ok(device_response)) => {
             let status =
                 StatusCode::from_u16(device_response.status).unwrap_or(StatusCode::BAD_GATEWAY);
-            let content_type = device_response
-                .content_type
-                .as_deref()
-                .and_then(|value| HeaderValue::from_str(value).ok())
-                .unwrap_or_else(|| HeaderValue::from_static("application/json; charset=utf-8"));
+            let content_type = resolve_content_type(
+                is_mcp_frame,
+                status,
+                device_response.content_type.as_deref(),
+            );
             let mut response = (status, Body::from(device_response.body)).into_response();
             response.headers_mut().insert(CONTENT_TYPE, content_type);
             response
         }
         Ok(Err(_)) | Err(_) => uncertain_response(&method),
+    }
+}
+
+/// Strictly allowlist relayed `Content-Type` values:
+/// - `text/html; charset=utf-8` is allowed ONLY for `200 OK` responses on `/api/mcp/apps/frame`
+///   (and is also the default for legacy hosts that omit `content_type` on that route).
+/// - All other routes allow only `application/json` or `text/plain` (with optional `charset=utf-8`),
+///   falling back to `application/json; charset=utf-8`.
+pub(super) fn resolve_content_type(
+    is_mcp_frame: bool,
+    status: StatusCode,
+    raw: Option<&str>,
+) -> HeaderValue {
+    let allow_html = is_mcp_frame && status == StatusCode::OK;
+    let default = if allow_html {
+        HeaderValue::from_static("text/html; charset=utf-8")
+    } else {
+        HeaderValue::from_static("application/json; charset=utf-8")
+    };
+    let Some(raw) = raw else {
+        return default;
+    };
+    let normalized = raw.trim().to_ascii_lowercase();
+    let mut parts = normalized.split(';');
+    let media_type = parts.next().map(str::trim).unwrap_or("");
+    let valid_params = parts
+        .map(str::trim)
+        .filter(|param| !param.is_empty())
+        .all(|param| param == "charset=utf-8");
+    if !valid_params {
+        return default;
+    }
+    match media_type {
+        "text/html" if allow_html => HeaderValue::from_static("text/html; charset=utf-8"),
+        "application/json" => HeaderValue::from_static("application/json; charset=utf-8"),
+        "text/plain" => HeaderValue::from_static("text/plain; charset=utf-8"),
+        _ => default,
     }
 }
 

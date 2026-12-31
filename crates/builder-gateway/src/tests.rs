@@ -1363,3 +1363,153 @@ async fn gateway_ignores_additive_host_frames_and_matches_host_security_headers(
     drop(host);
     server.abort();
 }
+
+#[test]
+fn gateway_proxy_content_type_allowlist_and_legacy_frame_fallback() {
+    // Legacy host omitting content_type on 200 OK /api/mcp/apps/frame gets HTML.
+    assert_eq!(
+        proxy::resolve_content_type(true, StatusCode::OK, None),
+        "text/html; charset=utf-8"
+    );
+    // Non-200 /api/mcp/apps/frame falls back to JSON even if host sends text/html.
+    assert_eq!(
+        proxy::resolve_content_type(
+            true,
+            StatusCode::NOT_FOUND,
+            Some("text/html; charset=utf-8")
+        ),
+        "application/json; charset=utf-8"
+    );
+    // Non-frame /api/* endpoints reject text/html and SVG spoofing, falling back to JSON.
+    for spoofed in [
+        "text/html",
+        "text/html; charset=utf-8",
+        "image/svg+xml",
+        "application/javascript",
+        "application/json; charset=utf-16",
+    ] {
+        assert_eq!(
+            proxy::resolve_content_type(false, StatusCode::OK, Some(spoofed)),
+            "application/json; charset=utf-8",
+            "spoofed content-type {spoofed} must fall back to JSON"
+        );
+    }
+    // Plain text and JSON remain allowed on non-frame endpoints.
+    assert_eq!(
+        proxy::resolve_content_type(false, StatusCode::OK, Some("text/plain; charset=utf-8")),
+        "text/plain; charset=utf-8"
+    );
+    assert_eq!(
+        proxy::resolve_content_type(false, StatusCode::OK, Some("application/json")),
+        "application/json; charset=utf-8"
+    );
+}
+
+#[tokio::test]
+async fn gateway_relay_enforces_content_type_allowlist_and_legacy_frame_fallback_end_to_end() {
+    let (_data, origin, server) = start().await;
+    let client = Client::new();
+    let code = invitation(&client, &origin).await;
+    let socket_url = origin.replace("http://", "ws://") + "/api/gateway/connect";
+    let (mut host, _) = connect_async(&socket_url).await.unwrap();
+    host.send(ClientMessage::Text(
+        serde_json::to_string(&HostMessage::Hello {
+            protocol: PROTOCOL_VERSION,
+            device_id: Uuid::new_v4().to_string(),
+            device_name: "legacy host".into(),
+            credential: Credential::Enroll { code },
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let _ = host.next().await.unwrap().unwrap();
+
+    // 1. Legacy host sends content_type: None on GET /api/mcp/apps/frame -> gets text/html.
+    let req_client = client.clone();
+    let req_origin = origin.clone();
+    let frame_req = tokio::spawn(async move {
+        req_client
+            .get(format!("{req_origin}/api/mcp/apps/frame"))
+            .header("Remote-User", "owner")
+            .send()
+            .await
+            .unwrap()
+    });
+    let GatewayMessage::Request { request_id, .. } = serde_json::from_str(
+        host.next()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap()
+            .as_str(),
+    )
+    .unwrap() else {
+        panic!("expected frame request");
+    };
+    host.send(ClientMessage::Text(
+        serde_json::to_string(&HostMessage::Response {
+            request_id,
+            status: 200,
+            body: "<!doctype html><html></html>".into(),
+            content_type: None,
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let frame_resp = frame_req.await.unwrap();
+    assert_eq!(frame_resp.status(), StatusCode::OK);
+    assert_eq!(
+        frame_resp.headers()["content-type"],
+        "text/html; charset=utf-8"
+    );
+
+    // 2. Host attempting to spoof text/html on a non-frame endpoint is forced to application/json.
+    let req_client = client.clone();
+    let req_origin = origin.clone();
+    let spoof_req = tokio::spawn(async move {
+        req_client
+            .get(format!("{req_origin}/api/status"))
+            .header("Remote-User", "owner")
+            .send()
+            .await
+            .unwrap()
+    });
+    let GatewayMessage::Request { request_id, .. } = serde_json::from_str(
+        host.next()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap()
+            .as_str(),
+    )
+    .unwrap() else {
+        panic!("expected status request");
+    };
+    host.send(ClientMessage::Text(
+        serde_json::to_string(&HostMessage::Response {
+            request_id,
+            status: 200,
+            body: "<script>alert(1)</script>".into(),
+            content_type: Some("text/html; charset=utf-8".into()),
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let spoof_resp = spoof_req.await.unwrap();
+    assert_eq!(spoof_resp.status(), StatusCode::OK);
+    assert_eq!(
+        spoof_resp.headers()["content-type"],
+        "application/json; charset=utf-8"
+    );
+
+    drop(host);
+    server.abort();
+}

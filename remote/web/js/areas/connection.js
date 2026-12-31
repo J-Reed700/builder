@@ -20,11 +20,13 @@ import { loadWorktrees, renderWorktrees, resetWorktrees } from './worktrees.js';
 
 let polling = false, gatewayPoll = false, gatewayTimer = null, runsKey = '', subagentVer = null, afterRefresh;
 let sseAbort = null, sseActive = false, sseRetryTimer = null, sseWatchdog = null;
-// Serialized session-list reconciler + latest-wins transcript reconciler:
+// Serialized session-list reconciler + coalesced transcript reconciler:
 // decouples SSE frame ingestion from async HTTP fetches (`sessions()`,
 // `history()`, `metadata()`) so `reader.read()` never stalls behind slow HTTP
-// calls and transient `sessions()` failures never commit stale `runsKey`.
-let pendingSessionSync = null, sessionSyncPromise = null, transcriptSyncSeq = 0;
+// calls, duplicate streaming frames reuse the in-flight transcript fetch, and
+// transient `sessions()` failures never commit stale `runsKey`.
+let pendingSessionSync = null, sessionSyncPromise = null;
+let activeTranscriptSync = null, transcriptSyncSeq = 0;
 // The host sends a comment every 15 s; a stream silent for longer than this is
 // a dead connection that no error will ever report.
 const SSE_SILENCE_MS = 40000, SSE_RETRY_MS = 3000, SSE_RETRY_MAX_MS = 60000;
@@ -201,24 +203,48 @@ function syncSessions(result) {
 }
 
 /**
- * Reconcile transcript history + metadata for the open chat. Newer snapshots
- * supersede in-flight slow history fetches without stalling behind them.
+ * Reconcile transcript history + metadata for the open chat.
+ * Duplicate streaming frames with the same `(connVersion, epoch, key, stored)`
+ * reuse the in-flight promise so rapid 30ms SSE chunks never trigger a request
+ * storm or starve `app.historyKey`/`app.metaKey` commits. Newer keys supersede
+ * older in-flight fetches without stalling behind them.
  */
-async function syncTranscript(connVersion) {
-  if (!app.token || connVersion !== app.connection) return;
+function syncTranscript(connVersion) {
+  if (!app.token || connVersion !== app.connection) return Promise.resolve();
   const s = state(), key = [s.run_id, s.phase, s.notices?.length, s.transcript_version, app.selected].join('|');
   // The chat's stored state changes with a run or a transcript, not with each notice.
   const stored = [s.run_id, s.phase, s.transcript_version, app.selected].join('|');
-  if (app.selected && key !== app.historyKey) {
-    const version = app.epoch, seq = ++transcriptSyncSeq;
-    await Promise.all([history(), ...(stored !== app.metaKey ? [metadata()] : [])]);
-    if (connVersion === app.connection && version === app.epoch && seq >= transcriptSyncSeq) {
-      app.historyKey = key;
-      app.metaKey = stored;
-      refreshTimeline();
-    }
+  if (!app.selected || key === app.historyKey) {
+    if (connVersion === app.connection) afterRefresh?.();
+    return Promise.resolve();
   }
-  if (connVersion === app.connection) afterRefresh?.();
+  const version = app.epoch;
+  if (
+    activeTranscriptSync
+    && activeTranscriptSync.connVersion === connVersion
+    && activeTranscriptSync.epoch === version
+    && activeTranscriptSync.key === key
+    && activeTranscriptSync.stored === stored
+  ) {
+    return activeTranscriptSync.promise;
+  }
+  const seq = ++transcriptSyncSeq;
+  const needMeta = stored !== app.metaKey;
+  const promise = (async () => {
+    try {
+      await Promise.all([history(), ...(needMeta ? [metadata()] : [])]);
+      if (connVersion === app.connection && version === app.epoch && seq >= transcriptSyncSeq) {
+        app.historyKey = key;
+        app.metaKey = stored;
+        refreshTimeline();
+      }
+      if (connVersion === app.connection) afterRefresh?.();
+    } finally {
+      if (activeTranscriptSync?.seq === seq) activeTranscriptSync = null;
+    }
+  })();
+  activeTranscriptSync = { connVersion, epoch: version, key, stored, seq, promise };
+  return promise;
 }
 
 async function reconcileStatus(result) {
@@ -345,7 +371,7 @@ $('desktop-retry').onclick = () => connect(desktop.token, false);
 $('profile').onchange = () => { app.newModel = ''; syncComposerModels(); };
 $('disconnect').onclick = () => {
   clearTimeout(pollTimer); pollTimer = null; stopEvents();
-  pendingSessionSync = null; transcriptSyncSeq++;
+  pendingSessionSync = null; activeTranscriptSync = null; transcriptSyncSeq++;
   app.token = app.gatewayMode ? 'gateway' : ''; rememberToken('');
   app.connection++; app.epoch++;
   resetStore();

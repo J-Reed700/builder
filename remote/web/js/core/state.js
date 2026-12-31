@@ -43,7 +43,7 @@ export function resetStore() {
   app.selectedWorktree = null;
   app.inspectorOpen = false;
   app.inspectorTab = 'activity';
-  app.sidebarCollapsed = false;
+  // Keep `sidebarCollapsed`: it is a browser-local localStorage layout preference whose DOM state persists across disconnect.
   app.modelContextWindows.clear();
   app.unlockedApproval = undefined;
   app.approvalCeiling = undefined;

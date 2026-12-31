@@ -113,9 +113,9 @@ export async function run(action, options = {}) {
     if (action.action === 'message' && drafts.get(key) === submittedDraft) { drafts.delete(key); if (draftKey() === key) { $('prompt').value = ''; autoGrowPrompt(); } }
     if (comments.length) setDiffComments([], key);
     if (queuedSend && queued.get(key) === submittedDraft) queued.delete(key);
-    // A new chat keeps the plan mode it was sent with: the host saves it when the run ends.
-    if (!id) { app.planFor = result.session; app.planDirty = true; }
-    else { app.planDirty = false; }
+    // Keep the chosen plan mode until `metadata()` observes the persisted server value flip.
+    app.planFor = result.session;
+    app.planDirty = !id || app.planMode !== app.serverPlanMode;
     if (app.selected === id) await openSession(result.session);
     await sessions(); await refresh();
   }

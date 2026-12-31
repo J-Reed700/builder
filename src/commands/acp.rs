@@ -841,6 +841,10 @@ async fn handle_session_prompt<F: ProviderFactory>(
             biased;
             done = &mut done_rx => break done,
             Some(prompt) = perm_rx.recv() => {
+                if *cancel_tx.borrow() || left {
+                    let _ = prompt.reply_tx.send(Answer::Cancelled);
+                    continue;
+                }
                 let answer = client
                     .ask_async(
                         &session_id,
@@ -1771,6 +1775,72 @@ mod tests {
         let (server_res, ()) = tokio::join!(server_fut, client_fut);
         server_res.unwrap();
         assert!(ws.path().join("made.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn acp_cancel_racing_permission_prompt_terminates_without_deadlock() {
+        let home = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let mut cfg = test_acp_config(home.path(), ws.path());
+        cfg.approval = None;
+
+        let (mut client_write, server_read) = duplex(64 * 1024);
+        let (server_write, client_read) = duplex(64 * 1024);
+        let mut client_read = BufReader::new(client_read);
+
+        let server_fut = serve(
+            BufReader::new(server_read),
+            server_write,
+            cfg,
+            ScriptedFactory {
+                step: writes_file(),
+            },
+        );
+        let client_fut = async move {
+            write_json_line(
+                &mut client_write,
+                &json!({"jsonrpc":"2.0","id":1,"method":"session/new","params":{}}),
+            )
+            .await
+            .unwrap();
+            let session = read_json_msg(&mut client_read).await["result"]["sessionId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            // Send session/prompt and immediately race session/cancel WITHOUT
+            // answering any permission prompt and WITHOUT closing client_write.
+            write_json_line(
+                &mut client_write,
+                &json!({
+                    "jsonrpc":"2.0","id":2,"method":"session/prompt",
+                    "params":{"sessionId":session,"prompt":[{"type":"text","text":"write"}]}
+                }),
+            )
+            .await
+            .unwrap();
+            write_json_line(
+                &mut client_write,
+                &json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session}}),
+            )
+            .await
+            .unwrap();
+
+            let ended = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let msg = read_json_msg(&mut client_read).await;
+                    if msg.get("id") == Some(&json!(2)) {
+                        break msg;
+                    }
+                }
+            })
+            .await
+            .expect("session/cancel racing a permission prompt must not deadlock");
+            assert_eq!(ended["result"]["stopReason"], "cancelled");
+            drop(client_write);
+        };
+        let (server_res, ()) = tokio::join!(server_fut, client_fut);
+        server_res.unwrap();
+        assert!(!ws.path().join("made.txt").exists());
     }
 
     #[test]

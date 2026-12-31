@@ -271,6 +271,7 @@ test('disconnect resets all store fields via resetStore including host ceiling a
   store.viewLimited = true;
   store.nextBefore = 42;
   store.unlockedApproval = 'ask';
+  store.sidebarCollapsed = true;
   store.modelContextWindows.set('m1', 32768);
   expect(store.readOnlyHost).toBe(true);
   expect(store.maxConcurrentRuns).toBe(7);
@@ -286,4 +287,6 @@ test('disconnect resets all store fields via resetStore including host ceiling a
   expect(store.viewLimited).toBe(false);
   expect(store.maxConcurrentRuns).toBe(4);
   expect(store.modelContextWindows.size).toBe(0);
+  // Browser-local layout preference must not be desynced from DOM on disconnect.
+  expect(store.sidebarCollapsed).toBe(true);
 });
