@@ -1,7 +1,7 @@
 //! Planning, hypothesis, verification, candidate, procedure, and finish operations.
 use super::super::{
     evidence::{
-        current_procedures, identifier, lookup, observations, recorded_check, verification_fresh,
+        current_check, current_procedures, identifier, lookup, observations, recorded_check,
     },
     measurement::measure,
     retrieval::{StatusInput, status_from_records},
@@ -237,15 +237,14 @@ pub(super) fn learn<S: ResearchRepository>(
     }
     let snapshot = Snapshot::capture(ctx.workspace)?;
     for id in input.verification_ids {
-        ensure!(
-            verification_fresh(
-                lookup(&records, ctx.session, id)?,
-                ctx.workspace,
-                Some(&snapshot.hash),
-                &records,
-            ),
-            "Verification {id:?} is not a fresh passing real-workspace verify check; candidates, stale checks, failed checks, and model analyses cannot qualify for learn"
-        );
+        current_check(
+            &records,
+            ctx.session,
+            id,
+            "Learn",
+            ctx.workspace,
+            &snapshot.hash,
+        )?;
     }
     Ok(json!({
         "key": input.key,
@@ -290,7 +289,8 @@ pub(super) fn finish<S: ResearchRepository + JournalRepository>(
                 reasons.push("verification is disabled by pipeline configuration".to_owned());
             }
             if state["criteria"].as_array().is_none_or(Vec::is_empty) {
-                reasons.push("no acceptance criteria planned (call research plan first)".to_owned());
+                reasons
+                    .push("no acceptance criteria planned (call research plan first)".to_owned());
             }
             if let Some(missing) = state["missing_criteria"].as_array()
                 && !missing.is_empty()
@@ -307,12 +307,20 @@ pub(super) fn finish<S: ResearchRepository + JournalRepository>(
                 } else {
                     String::new()
                 };
-                reasons.push(format!("missing fresh passing checks for: {preview}{extra}"));
+                reasons.push(format!(
+                    "missing fresh passing checks for: {preview}{extra}"
+                ));
             }
-            if let Some(checks) = state["checks"].as_array() {
+            // Only a check of a criterion still missing holds the finish back;
+            // a stale one of anything else need not run again.
+            if let (Some(checks), Some(missing)) = (
+                state["checks"].as_array(),
+                state["missing_criteria"].as_array(),
+            ) {
                 let stale_ids: Vec<&str> = checks
                     .iter()
                     .filter(|c| c["last_run_passed"] == true && c["fresh_passing"] != true)
+                    .filter(|c| missing.contains(&c["criterion"]))
                     .filter_map(|c| c["id"].as_str())
                     .take(4)
                     .collect();

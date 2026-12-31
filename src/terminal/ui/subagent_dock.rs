@@ -664,11 +664,7 @@ impl SubagentMonitor {
     }
 
     fn all_research(&self) -> bool {
-        !self.entries.is_empty()
-            && self
-                .entries
-                .iter()
-                .all(|e| e.kind == MonitorKind::Research)
+        !self.entries.is_empty() && self.entries.iter().all(|e| e.kind == MonitorKind::Research)
     }
 
     fn panel_title(&self) -> &'static str {
@@ -695,10 +691,7 @@ impl SubagentMonitor {
             format!("{count} {noun} {what}")
         };
         let by_state = |state: MonitorState| -> Vec<&MonitorEntry> {
-            self.entries
-                .iter()
-                .filter(|e| e.state == state)
-                .collect()
+            self.entries.iter().filter(|e| e.state == state).collect()
         };
         let running = by_state(MonitorState::Running);
         let waiting = by_state(MonitorState::WaitingForSlot);

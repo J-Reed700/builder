@@ -1,9 +1,6 @@
 //! Independent model-backed review and bounded map/reduce source analysis.
 use super::super::{
-    evidence::{
-        RecordedCheck, Run, identifier, latest_run, latest_run_before, recorded_check,
-        verification_fresh,
-    },
+    evidence::{RecordedCheck, Run, current_check, identifier, latest_run_before, recorded_check},
     measurement,
     retrieval::{current_work, of_work, plan_criteria},
     silence::Silence,
@@ -290,19 +287,7 @@ fn current_checks<'a>(
 ) -> Result<Vec<Checked<'a>>> {
     verification_ids
         .iter()
-        .map(|id| {
-            let check = recorded_check(records, session, id, "Review")?;
-            let run = latest_run(check.record, records);
-            ensure!(
-                run.passed(),
-                "Review check {id:?} did not pass its latest run; fix the failure and record a passing verify before reviewing"
-            );
-            ensure!(
-                verification_fresh(check.record, workspace, Some(&snapshot.hash), records),
-                "Review check {id:?} is stale (workspace changed or a later run of the same command failed); run research recheck with verification_id {id:?} before reviewing"
-            );
-            Ok((check, run))
-        })
+        .map(|id| current_check(records, session, id, "Review", workspace, &snapshot.hash))
         .collect()
 }
 

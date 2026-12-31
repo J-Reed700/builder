@@ -13,8 +13,8 @@ use super::{
 use crate::agent::{
     Repositories,
     subagent::{
-        IsolationSpec, isolation_spec_with_custom, prepare_child_profile, resolve_child_profile,
-        validate_requested_model, validate_subagent_inputs,
+        IsolationSpec, effective_isolation, isolation_spec_with_custom, prepare_child_profile,
+        resolve_child_profile, validate_requested_model, validate_subagent_inputs,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -112,17 +112,13 @@ impl SubagentManager {
             self.endpoints
                 .register_run(&endpoint_key, &profile.model, req.gate_active)?;
 
-        let effective_isolation = if custom.as_ref().is_some_and(|c| c.read_only) {
-            SubagentIsolation::ReadOnly
-        } else {
-            req.isolation
-        };
+        let isolation = effective_isolation(req.isolation, custom.as_ref());
         let IsolationSpec {
             title,
             system,
             tools,
             approval_mode,
-        } = isolation_spec_with_custom(effective_isolation, &req.description, custom.as_ref());
+        } = isolation_spec_with_custom(isolation, &req.description, custom.as_ref());
         let tools = tools.narrowed(req.tool_filter.as_ref());
 
         let session_id = child_store.create_subagent(
@@ -137,7 +133,7 @@ impl SubagentManager {
         let start_meta = SubagentStartMeta {
             description: req.description.trim(),
             model: &profile.model,
-            isolation: effective_isolation,
+            isolation,
             mode: req.mode,
             context_window: profile.context_tokens,
         };
@@ -155,7 +151,7 @@ impl SubagentManager {
             parent_id: req.parent_session.clone(),
             description: req.description.trim().to_owned(),
             model: profile.model.clone(),
-            isolation: effective_isolation,
+            isolation,
             mode: req.mode,
             status: SubagentStatus::WaitingForSlot,
             activity: "waiting for slot".to_owned(),
@@ -227,7 +223,7 @@ impl SubagentManager {
                     parent_id: req.parent_session.clone(),
                     description: req.description.trim().to_owned(),
                     model: profile.model.clone(),
-                    isolation: effective_isolation,
+                    isolation,
                     context_window,
                     active_started_at: None,
                     fg_tx,
@@ -247,7 +243,7 @@ impl SubagentManager {
                             call_id: &req.call_id,
                             parent_session: &req.parent_session,
                             description: req.description.trim(),
-                            isolation: effective_isolation,
+                            isolation,
                             apply_patch: req.apply_patch,
                             profile: &profile,
                             workspace: &req.workspace,

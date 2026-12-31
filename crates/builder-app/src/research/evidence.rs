@@ -170,6 +170,31 @@ pub(super) fn verification_fresh(
         .any(|later| later.command() == run.command() && !later.passed());
     !voided && run.passes_on(workspace, hash)
 }
+
+/// The check the verify record `id` names, with its newest run, which must have
+/// passed on the current source (`hash`). An error says which of the ways it
+/// falls short of that applies, and what the `operation` that takes it needs.
+pub(super) fn current_check<'a>(
+    records: &'a [Record],
+    session: &str,
+    id: &str,
+    operation: &str,
+    workspace: &Workspace,
+    hash: &str,
+) -> Result<(RecordedCheck<'a>, Run<'a>)> {
+    let check = recorded_check(records, session, id, operation)?;
+    let run = latest_run(check.record, records);
+    ensure!(
+        run.passed(),
+        "{operation} check {id:?} did not pass its latest run; fix the failure and record a passing verify first"
+    );
+    ensure!(
+        verification_fresh(check.record, workspace, Some(hash), records),
+        "{operation} check {id:?} is stale (workspace changed or a later run of the same command failed); run research recheck with verification_id {id:?} first"
+    );
+    Ok((check, run))
+}
+
 pub(super) fn current_procedures(records: &[Record]) -> Vec<&Record> {
     let mut seen = HashSet::new();
     records
