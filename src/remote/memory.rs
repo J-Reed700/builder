@@ -3,9 +3,8 @@
 //!
 //! Remote memory is project scope only. `@user` notes follow the person into
 //! every workspace, so a token for one folder must not read, plant or delete
-//! them, and there is no remote "remember": project notes come from the agent,
-//! with evidence, never from a client. Every call here names
-//! `Scope::Project`; nothing a client sends can select another scope.
+//! them. Every call here names `Scope::Project`; nothing a client sends can
+//! select another scope.
 
 use super::{
     RemoteOptions, Shared,
@@ -67,7 +66,9 @@ fn describe(entry: &Entry, stale: bool) -> Value {
 fn status(error: &MemoryError) -> StatusCode {
     match error {
         MemoryError::NotFound { .. } => StatusCode::NOT_FOUND,
-        MemoryError::Empty(_) | MemoryError::TooLong { .. } => StatusCode::BAD_REQUEST,
+        MemoryError::Empty(_) | MemoryError::TooLong { .. } | MemoryError::InvalidKind(_) => {
+            StatusCode::BAD_REQUEST
+        }
         MemoryError::Conflict(_) | MemoryError::Store(_) => StatusCode::CONFLICT,
     }
 }
@@ -191,6 +192,20 @@ async fn list(State(shared): State<Arc<Shared>>, Query(query): Query<ListQuery>)
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Change {
+    Remember {
+        key: String,
+        kind: Option<String>,
+        text: String,
+        pinned: Option<bool>,
+        workspace: Option<String>,
+    },
+    Edit {
+        key: String,
+        text: String,
+        kind: Option<String>,
+        pinned: Option<bool>,
+        workspace: Option<String>,
+    },
     Pin {
         key: String,
         workspace: Option<String>,
@@ -218,7 +233,9 @@ async fn change(State(shared): State<Arc<Shared>>, Json(change): Json<Change>) -
         return refused.into_response();
     }
     let workspace = match &change {
-        Change::Pin { workspace, .. }
+        Change::Remember { workspace, .. }
+        | Change::Edit { workspace, .. }
+        | Change::Pin { workspace, .. }
         | Change::Unpin { workspace, .. }
         | Change::Forget { workspace, .. }
         | Change::Consolidate { workspace }
@@ -226,6 +243,29 @@ async fn change(State(shared): State<Arc<Shared>>, Json(change): Json<Change>) -
     };
     let done = with_notes(shared, workspace, move |mut notes, _workspace, _options| {
         Ok(match change {
+            Change::Remember {
+                key,
+                kind,
+                text,
+                pinned,
+                ..
+            } => {
+                let parsed_kind = ops::parse_kind(kind.as_deref().unwrap_or("preference"))?;
+                let entry =
+                    notes.remember_project(&key, parsed_kind, &text, pinned == Some(true))?;
+                json!({ "memory": describe(&entry, false) })
+            }
+            Change::Edit {
+                key,
+                text,
+                kind,
+                pinned,
+                ..
+            } => {
+                let parsed_kind = kind.as_deref().map(ops::parse_kind).transpose()?;
+                let entry = notes.edit_project(&key, &text, parsed_kind, pinned)?;
+                json!({ "memory": describe(&entry, false) })
+            }
             Change::Pin { key, .. } => {
                 notes.set_pinned(Scope::Project, &key, true)?;
                 json!({"key": key, "done": true})
