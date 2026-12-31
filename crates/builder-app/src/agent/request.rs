@@ -1,5 +1,6 @@
 //! Build a bounded request without changing original conversation messages.
 use super::calibration::{Calibration, RequestSize};
+use super::compaction::CheckpointRoom;
 use super::{
     Agent, AgentEvent, estimate_history_text_tokens, estimate_image_tokens, estimate_tokens,
 };
@@ -13,7 +14,7 @@ use builder_core::{
     domain::memory::MemoryRepository,
     domain::protocol::{Message, Role},
     domain::research::{Phase, ResearchRepository},
-    domain::session::JournalRepository,
+    domain::session::{JournalRepository, SessionStateRepository},
     domain::usage::UsageRepository,
 };
 use builder_provider::Provider;
@@ -417,7 +418,7 @@ impl<P: Provider> Agent<P> {
     /// byte-identical across turns (preserving KV prefix caches).
     fn load_and_mask_history(
         &self,
-        store: &impl ImageRepository,
+        store: &mut (impl ImageRepository + SessionStateRepository),
         messages: &mut [Message],
         emit: &mut dyn FnMut(AgentEvent),
     ) -> Result<Option<Vec<Message>>> {
@@ -429,11 +430,19 @@ impl<P: Provider> Agent<P> {
         // line ranges even after earlier batches already masked older results.
         let unmasked = self.profile.auto_compact.then(|| messages.to_vec());
         if self.profile.auto_compact {
-            let mut watermark = self
-                .mask_watermark
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            watermark.apply(messages);
+            let _ = self.load_mask_watermark(store);
+            let pruned = {
+                let mut watermark = self
+                    .mask_watermark
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let before_len = watermark.len();
+                watermark.apply(messages);
+                watermark.len() != before_len
+            };
+            if pruned {
+                let _ = self.save_mask_watermark(store);
+            }
         }
         Ok(unmasked)
     }
@@ -444,7 +453,13 @@ impl<P: Provider> Agent<P> {
     /// `messages`, signaling that the trailing [`RuntimeBlock`] must be rebuilt.
     async fn compact_if_needed(
         &self,
-        store: &mut (impl JournalRepository + ExecutionRepository + UsageRepository + ImageRepository),
+        store: &mut (
+                 impl JournalRepository
+                 + ExecutionRepository
+                 + UsageRepository
+                 + ImageRepository
+                 + SessionStateRepository
+             ),
         messages: &mut Vec<Message>,
         block_tokens: usize,
         inputs: CompactionInputs<'_>,
@@ -473,12 +488,19 @@ impl<P: Provider> Agent<P> {
         }
 
         // Discrete watermark observation masking: commit ONE batch targeting
-        // ~45–50% of the window and pin those exact masked replacements in
-        // `mask_watermark` so subsequent rounds keep a byte-identical KV
-        // prefix until context crosses `compact_at_percent` again.
+        // comfortable headroom below `threshold` (preserving half of usable
+        // conversation headroom when overhead + reserved is large) and pin
+        // those exact masked replacements in `mask_watermark` so subsequent
+        // rounds keep a byte-identical KV prefix until the threshold is
+        // crossed again.
+        let fixed_tokens = current_size
+            .overhead
+            .saturating_add(current_size.images)
+            .saturating_add(reserved);
         let target = super::micro_compact::watermark_target_tokens(
             effective_context_tokens,
             self.profile.compact_at_percent,
+            fixed_tokens,
         );
         let calibrated_excess = (current_size.total() + reserved).saturating_sub(target);
         let raw_to_shed = meter
@@ -502,15 +524,28 @@ impl<P: Provider> Agent<P> {
                 .expect("unmasked_messages is always captured when auto_compact is enabled");
             watermark.plan_and_pin_batch(raw_messages, messages, &tool_seqs, outcomes, raw_to_shed)
         };
+        if stats.changed() {
+            let _ = self.save_mask_watermark(store);
+        }
         let trimmed = stats.changed() && stats.after_tokens < stats.before_tokens;
-        let size = meter.counted(messages, block_tokens);
-        if trimmed && !self.trim_reported.swap(true, Ordering::Relaxed) {
-            emit(AgentEvent::ContextTrimmed {
-                before: current_size.conversation,
-                after: size.conversation,
-                superseded_reads: stats.superseded_reads,
-                folded_outputs: stats.folded_outputs,
-            });
+        let raw_after = meter.raw(messages, block_tokens);
+        let size = meter.calibration.count(raw_after);
+        let accounting = self.accounting_for(
+            &meter.calibration,
+            raw_after,
+            reserved,
+            effective_context_tokens,
+        );
+        if trimmed {
+            emit(AgentEvent::ContextUpdated(accounting));
+            if !self.trim_reported.swap(true, Ordering::Relaxed) {
+                emit(AgentEvent::ContextTrimmed {
+                    before: current_size.conversation,
+                    after: size.conversation,
+                    superseded_reads: stats.superseded_reads,
+                    folded_outputs: stats.folded_outputs,
+                });
+            }
         }
 
         // Past the threshold the request may still fit the window. Then a
@@ -523,26 +558,46 @@ impl<P: Provider> Agent<P> {
             return Ok(false);
         }
 
+        emit(AgentEvent::ContextUpdated(accounting));
         emit(AgentEvent::AutoCompact {
             conversation: size.conversation,
+            images: size.images,
             overhead: size.overhead,
             reserved,
             threshold,
             context_tokens: effective_context_tokens,
         });
         match self
-            .checkpoint_context(store, emit, effective_context_tokens, reserved, !fits)
+            .checkpoint_context(
+                store,
+                emit,
+                CheckpointRoom {
+                    context_tokens: effective_context_tokens,
+                    reserved_output: reserved,
+                    calibration: &meter.calibration,
+                    overhead: size.overhead,
+                    must_free: !fits,
+                },
+            )
             .await
         {
-            Ok(_) => {
+            Ok(true) => {
                 self.checkpoint_failed.store(false, Ordering::Relaxed);
-                self.mask_watermark
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clear();
+                self.clear_mask_watermark();
                 *messages = store.messages(&self.session)?;
                 self.load_images(store, messages, emit)?;
                 Ok(true)
+            }
+            Ok(false) => {
+                // Nothing was compacted (e.g. PreCompact hook blocked or all
+                // messages belong to the active turn). Keep the masked
+                // `messages` and `mask_watermark` intact instead of reloading
+                // unmasked history; if the request still fits, defer retrying
+                // until it grows past the window or drops below threshold.
+                if fits {
+                    self.checkpoint_failed.store(true, Ordering::Relaxed);
+                }
+                Ok(false)
             }
             Err(error) if fits => {
                 self.checkpoint_failed.store(true, Ordering::Relaxed);
@@ -603,6 +658,7 @@ impl<P: Provider> Agent<P> {
                  + MemoryRepository
                  + ResearchRepository
                  + CodeIndexRepository
+                 + SessionStateRepository
              ),
         context: RequestContext<'_>,
         allowance: &OutputAllowance,
@@ -727,11 +783,22 @@ impl<P: Provider> Agent<P> {
         // and measured on what is sent.
         let estimate = meter.raw(&messages, block_tokens);
         let sending = meter.calibration.count(estimate).total();
+        // `reserved` can be the larger room a cut-off response asked for. It is
+        // what compaction aims at, not what the request needs: when nothing is
+        // left to compact, the retry goes out with the room there is.
         ensure!(
             sending + output_budget <= effective_context_tokens,
             "Context budget reached (estimated {sending} input + {} output / {}). History is intact. Use /compact, reduce the latest prompt, or verify context_tokens against the server's actual capacity.",
             output_budget,
             effective_context_tokens
+        );
+        let accounting = self.accounting_for(
+            &meter.calibration,
+            estimate,
+            reserved
+                .min(effective_context_tokens - sending)
+                .max(output_budget),
+            effective_context_tokens,
         );
 
         // The capacity notice depends only on the server and the settings,
@@ -753,6 +820,7 @@ impl<P: Provider> Agent<P> {
         // the convention the runtime continuation already uses.
         messages.extend(block.message());
         messages.extend(continuation);
+        emit(AgentEvent::ContextUpdated(accounting));
         emit(AgentEvent::PromptSize { tokens: sending });
         Ok(PreparedRequest {
             messages,
@@ -907,6 +975,182 @@ mod tests {
                     .is_some_and(|text| text.contains(REASONING_DROPPED_NOTICE))
             }),
             "stale pre-compaction reasoning notice persisted in prepared request"
+        );
+    }
+
+    #[tokio::test]
+    async fn checkpoint_ok_false_preserves_mask_watermark_and_defers_retry() {
+        use builder_core::domain::{
+            execution::{ExecutionRepository, ToolOutcome},
+            protocol::{Function, ToolCall},
+            session::SessionStateRepository,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::unenforced(dir.path()).unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let session = store
+            .create("ok-false", "local", workspace.root(), "You are Buildog.")
+            .unwrap();
+
+        // Omit any `is_from_user` message so `checkpoint_context` deterministically
+        // returns `Ok(false)`, while 6 tool rounds with an aged bulky shell log
+        // (`c1`) trigger `mask_watermark` pinning and leave the request above
+        // `compact_at_percent` (45%) while still fitting the 20k window.
+        let mut outcomes = HashMap::new();
+        for idx in 1..=6 {
+            let id = format!("c{idx}");
+            let mut call = Message::text(Role::Assistant, "");
+            call.tool_calls.push(ToolCall {
+                id: id.clone(),
+                kind: "function".into(),
+                function: Function {
+                    name: "shell".into(),
+                    arguments: r#"{"command":"echo log"}"#.into(),
+                },
+            });
+            store.append(&session, &call).unwrap();
+            store.claim_tool(&session, &id).unwrap();
+            let body = if idx == 1 {
+                format!(
+                    "head\n{}MIDDLE_OF_AGED_LOG{}\ntail",
+                    "x".repeat(3_000),
+                    "y".repeat(3_000)
+                )
+            } else {
+                format!("RECENT_BODY_{idx}_{}", "y".repeat(4_200))
+            };
+            store
+                .complete_tool_with_outcome(&session, &id, &body, ToolOutcome::Succeeded)
+                .unwrap();
+            outcomes.insert(id, ToolOutcome::Succeeded);
+        }
+
+        let mut profile = Profile {
+            tools: true,
+            auto_compact: true,
+            compact_at_percent: 45,
+            context_tokens: Some(20_000),
+            max_output_tokens: 512,
+            ..Profile::default()
+        };
+        profile.pipeline.enabled = false;
+
+        let agent = Agent::new(
+            CompactionProvider,
+            profile.clone(),
+            workspace.clone(),
+            session.clone(),
+            ApprovalMode::Ask,
+            None,
+        );
+
+        let messages = store.messages(&session).unwrap();
+        let history = store.history_messages(&session).unwrap();
+        let mut reported = ReportedWarnings::default();
+        let mut events = Vec::new();
+        let prepared = agent
+            .prepare_request(
+                &mut store,
+                RequestContext {
+                    messages,
+                    history: &history,
+                    outcomes: &outcomes,
+                    definitions: &[],
+                    parallel_notice: None,
+                    remaining: None,
+                    phase: &Phase::Locate,
+                    guidance: None,
+                    completion_gate_notice: None,
+                    continuation: None,
+                    todo_packet: None,
+                    effective_context_tokens: 20_000,
+                    plan_mode: false,
+                    reported_warnings: &mut reported,
+                },
+                &OutputAllowance::new(512),
+                &mut |e| events.push(e),
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::AutoCompact { .. })),
+            "expected AutoCompact to attempt checkpoint_context"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::Compacted { .. })),
+            "checkpoint_context should return Ok(false) on a single user turn"
+        );
+        // Ok(false) must NOT clear mask_watermark or re-inflate the folded message,
+        // and must set `checkpoint_failed = true` so subsequent rounds don't loop.
+        assert!(
+            !agent.mask_watermark.lock().unwrap().is_empty(),
+            "mask_watermark must be preserved on Ok(false)"
+        );
+        assert!(
+            !store.mask_watermark(&session).unwrap().is_empty(),
+            "persisted mask_watermark must remain stored on Ok(false)"
+        );
+        assert!(
+            agent.checkpoint_failed.load(Ordering::Relaxed),
+            "checkpoint_failed must be set on Ok(false) when request still fits"
+        );
+        let prepared_json = serde_json::to_string(&prepared.messages).unwrap();
+        assert!(
+            !prepared_json.contains("MIDDLE_OF_AGED_LOG"),
+            "Ok(false) must keep masked messages intact instead of reloading unmasked store messages"
+        );
+
+        // A brand-new Agent (remote turn / resume / manual compact) on the same
+        // session loads and replays the exact persisted mask watermark!
+        let fresh_agent = Agent::new(
+            CompactionProvider,
+            profile,
+            workspace,
+            session.clone(),
+            ApprovalMode::Ask,
+            None,
+        );
+        assert!(fresh_agent.mask_watermark.lock().unwrap().is_empty());
+        let messages2 = store.messages(&session).unwrap();
+        let mut reported2 = ReportedWarnings::default();
+        let prepared2 = fresh_agent
+            .prepare_request(
+                &mut store,
+                RequestContext {
+                    messages: messages2,
+                    history: &history,
+                    outcomes: &outcomes,
+                    definitions: &[],
+                    parallel_notice: None,
+                    remaining: None,
+                    phase: &Phase::Locate,
+                    guidance: None,
+                    completion_gate_notice: None,
+                    continuation: None,
+                    todo_packet: None,
+                    effective_context_tokens: 20_000,
+                    plan_mode: false,
+                    reported_warnings: &mut reported2,
+                },
+                &OutputAllowance::new(512),
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+        let prepared2_json = serde_json::to_string(&prepared2.messages).unwrap();
+        assert!(
+            !prepared2_json.contains("MIDDLE_OF_AGED_LOG"),
+            "fresh Agent must replay persisted mask_watermark from SQLite"
+        );
+        assert_eq!(
+            fresh_agent.mask_watermark.lock().unwrap().to_map(),
+            agent.mask_watermark.lock().unwrap().to_map()
         );
     }
 }

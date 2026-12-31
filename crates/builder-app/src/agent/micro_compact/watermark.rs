@@ -9,21 +9,32 @@ use builder_core::domain::{
     execution::ToolOutcome,
     protocol::{Message, Role},
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-/// Target calibrated prompt size after a discrete watermark observation-mask
-/// batch. Targets ~45–50% of `effective_context_tokens` (always strictly below
-/// `compact_at_percent - 5` and `< threshold`) so subsequent rounds grow
-/// append-only with a byte-identical KV prefix until the threshold is crossed
-/// again.
-pub fn watermark_target_tokens(effective_context_tokens: usize, compact_at_percent: u8) -> usize {
+/// Target calibrated budget (`conversation + images + overhead + reserved`)
+/// after a discrete watermark observation-mask batch. Targets ~45% of
+/// `effective_context_tokens` when fixed overhead + reserve is small, while
+/// always preserving at least half of the usable conversation headroom below
+/// `compact_threshold` when `fixed_tokens` (`overhead + images + reserved`)
+/// occupies a large fraction of the window. Always stays strictly below
+/// `threshold` so subsequent rounds grow append-only with a byte-identical KV
+/// prefix until the threshold is crossed again.
+pub fn watermark_target_tokens(
+    effective_context_tokens: usize,
+    compact_at_percent: u8,
+    fixed_tokens: usize,
+) -> usize {
     let trigger_percent = usize::from(compact_at_percent);
     let threshold = effective_context_tokens * trigger_percent / 100;
     let target_percent = OUTBOUND_MASK_TARGET_PERCENT
         .min(trigger_percent.saturating_sub(5))
         .max(25);
-    let target = effective_context_tokens * target_percent / 100;
-    target.min(threshold.saturating_sub(1))
+    let base_target = effective_context_tokens * target_percent / 100;
+    let usable_headroom = threshold.saturating_sub(fixed_tokens);
+    let headroom_target = fixed_tokens.saturating_add(usable_headroom / 2);
+    base_target
+        .max(headroom_target)
+        .min(threshold.saturating_sub(1))
 }
 
 /// Target calibrated prompt size after outbound micro-compaction.
@@ -194,5 +205,18 @@ impl MaskWatermark {
 
     pub fn len(&self) -> usize {
         self.pinned.len()
+    }
+
+    /// Snapshot pinned masks in deterministic key order for durable storage.
+    pub fn to_map(&self) -> BTreeMap<String, String> {
+        self.pinned
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    /// Replace all pinned masks from durable storage.
+    pub fn replace_from_map(&mut self, pinned: BTreeMap<String, String>) {
+        self.pinned = pinned.into_iter().collect();
     }
 }

@@ -57,11 +57,11 @@ async fn build_status_rows(
         IdleWorker::index_update_description,
     );
     let memory_status = resolve_memory_status(agent, idle_work);
-    let used = agent.context_used(store, &messages);
     let limit = agent.effective_context().await;
+    let accounting = agent.context_accounting(store, &messages, limit);
 
     let mut rows = Vec::new();
-    rows.extend(context_section(agent, &messages, used, limit));
+    rows.extend(context_section(agent, &messages, accounting));
     rows.extend(session_section(agent, state, limit, gate_status.as_ref()));
     rows.extend(code_index_section(
         index_status.as_ref(),
@@ -89,35 +89,58 @@ fn resolve_memory_status(agent: &Agent<Endpoint>, idle_work: Option<&IdleWorker>
 fn context_section(
     agent: &Agent<Endpoint>,
     messages: &[Message],
-    used: usize,
-    limit: usize,
+    accounting: builder_core::domain::context::ContextAccounting,
 ) -> Vec<ui::panel::Row> {
-    let percent = used.saturating_mul(100) / limit.max(1);
+    let percent = accounting.budget_percent();
+    let basis = if accounting.calibrated {
+        "calibrated"
+    } else {
+        "estimated"
+    };
+    let history_detail = if accounting.images > 0 {
+        format!(
+            "{} tokens ({} text + {} images, {basis})",
+            ui::panel::count(accounting.history()),
+            ui::panel::count(accounting.conversation),
+            ui::panel::count(accounting.images),
+        )
+    } else {
+        format!(
+            "{} tokens ({basis})",
+            ui::panel::count(accounting.history())
+        )
+    };
     vec![
         ui::panel::section("Context"),
         ui::panel::field("Messages", ui::panel::count(messages.len())),
-        ui::panel::meter_field(
-            "History",
+        ui::panel::meter_field_with_level(
+            "Budget",
             format!(
                 "{} of {} tokens",
-                ui::panel::count(used),
-                ui::panel::count(limit),
+                ui::panel::count(accounting.budget_used()),
+                ui::panel::count(accounting.window),
             ),
             percent,
+            accounting.level(),
             12,
             format!("{percent}%"),
         ),
+        ui::panel::field("History", history_detail),
         ui::panel::field(
             "Reserved",
             format!(
                 "{} output tokens",
-                ui::panel::count(agent.reserved_output(limit))
+                ui::panel::count(accounting.reserved_output)
             ),
         ),
         ui::panel::field(
             "Compaction",
             if agent.profile.auto_compact {
-                format!("auto at {}%", agent.profile.compact_at_percent)
+                format!(
+                    "auto at {}% ({} tokens)",
+                    accounting.compact_at_percent,
+                    ui::panel::count(accounting.compact_threshold()),
+                )
             } else {
                 "manual (/compact)".into()
             },

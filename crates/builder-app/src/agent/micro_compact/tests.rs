@@ -448,3 +448,18 @@ fn normalize_tool_path_handles_posix_and_windows_separators() {
     assert_eq!(normalize_tool_path("./src/a.rs"), "src/a.rs");
     assert_eq!(normalize_tool_path(".\\src\\a.rs "), "src/a.rs");
 }
+
+#[test]
+fn watermark_target_preserves_usable_conversation_headroom_when_fixed_floor_is_large() {
+    // 32k window, compact at 80% (threshold = 26_214), fixed overhead+reserved = 14_000 (43%).
+    // Usable conversation headroom = 26_214 - 14_000 = 12_214; keeping half leaves 20_107
+    // instead of the naive 45% * 32_768 = 14_745 that would evict ~97% of conversation.
+    let target = super::watermark_target_tokens(32_768, 80, 14_000);
+    let threshold = 32_768 * 80 / 100;
+    assert_eq!(target, 14_000 + (threshold - 14_000) / 2);
+    assert!(target < threshold);
+
+    // When fixed overhead is small (10% of 200k), base 45% target still applies.
+    let large_target = super::watermark_target_tokens(200_000, 80, 20_000);
+    assert_eq!(large_target, 90_000);
+}

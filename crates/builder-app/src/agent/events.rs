@@ -19,20 +19,37 @@ pub trait UserQuestionHandler: Send + Sync {
 #[derive(Debug)]
 pub enum AgentEvent {
     Model(Event),
+    /// Token usage from an auxiliary internal call (compaction fragments,
+    /// source-backed user memory extraction). Already persisted to the session
+    /// usage ledger; kept separate from `AgentEvent::Model(Event::Usage)` so
+    /// auxiliary calls never overwrite main-turn context meters or telemetry.
+    AuxiliaryUsage {
+        /// The model that answered, which can be the utility target's.
+        model: String,
+        /// Whether it runs on a local endpoint, which is what prices it.
+        local: bool,
+        usage: builder_core::domain::protocol::Usage,
+    },
+    /// Canonical context-window accounting updated (request prepared, trimmed,
+    /// calibrated, compacting, compacted, or model/profile/phase switched).
+    ContextUpdated(builder_core::domain::context::ContextAccounting),
     /// The calibrated size of the request about to be sent: the estimate,
     /// adjusted by the session's last accepted usage report when there is one.
     PromptSize {
         tokens: usize,
     },
     /// Why an automatic compaction was triggered. The terms are reported
-    /// separately because the schema and output reservations, not the
+    /// separately because the schema, images, and output reservations, not the
     /// conversation alone, are usually what crosses the threshold. Sizes here
     /// and in `Compacting`/`Compacted` are calibrated by the session's last
-    /// usage report when there is one, so they agree with each other.
+    /// usage report when there is one (with images unscaled), so they agree
+    /// with each other and with [`Self::ContextUpdated`].
     AutoCompact {
-        /// Tokens of conversation history.
+        /// Calibrated tokens of conversation text and sent reasoning.
         conversation: usize,
-        /// Tokens of tool definitions and runtime packets.
+        /// Unscaled image tokens (outside text-density calibration).
+        images: usize,
+        /// Calibrated tokens of tool definitions and runtime packets.
         overhead: usize,
         reserved: usize,
         threshold: usize,
@@ -66,6 +83,9 @@ pub enum AgentEvent {
     },
     OutputRecovery {
         budget: usize,
+        /// `true` when retrying a compaction summary fragment; `false` for a
+        /// normal assistant turn response.
+        compacting: bool,
     },
     SummaryRecovery {
         size: usize,
@@ -109,6 +129,10 @@ pub enum AgentEvent {
         /// the agent moved to another profile or endpoint.
         same_endpoint: bool,
         reason: super::TransitionReason,
+        /// Effective context window of the newly active model.
+        context_tokens: usize,
+        /// Reasoning effort of the newly active profile, if configured.
+        effort: Option<String>,
     },
     /// Automated `/plan execute --auto` Implement <-> Review workflow advanced
     /// or completed.

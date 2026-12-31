@@ -183,14 +183,50 @@ fn the_expected_handoff_tracks_the_fragment_and_then_what_the_model_wrote() {
 #[test]
 fn working_source_fills_the_room_compaction_frees() {
     // A manual compaction well below the threshold halves the prompt.
-    assert_eq!(working_budget(74_400, 6_000, 163_840, 75, 8_192), 31_200);
+    assert_eq!(working_budget(74_400, 6_000, 0, 163_840, 75, 8_192), 31_200);
     // At the threshold it lands at half of it.
-    assert_eq!(working_budget(130_000, 6_000, 163_840, 75, 8_192), 55_440);
-    assert_eq!(working_budget(25_000, 6_000, 32_768, 75, 4_096), 6_288);
+    assert_eq!(
+        working_budget(130_000, 6_000, 0, 163_840, 75, 8_192),
+        55_440
+    );
+    assert_eq!(working_budget(25_000, 6_000, 0, 32_768, 75, 4_096), 6_288);
     // Retained instructions and the handoff come first.
-    assert_eq!(working_budget(25_000, 14_000, 32_768, 75, 4_096), 0);
+    assert_eq!(working_budget(25_000, 14_000, 0, 32_768, 75, 4_096), 0);
     // Never past the room a response needs.
-    assert_eq!(working_budget(60_000, 2_000, 64_000, 90, 40_000), 20_976);
+    assert_eq!(working_budget(60_000, 2_000, 0, 64_000, 90, 40_000), 20_976);
+    // Request overhead reduces both the half-threshold target and window room
+    // so working reads/edits never push post-compaction context back near threshold.
+    assert_eq!(
+        working_budget(130_000, 6_000, 8_000, 163_840, 75, 8_192),
+        47_440
+    );
+    assert_eq!(
+        working_budget(60_000, 2_000, 10_000, 64_000, 90, 40_000),
+        10_976
+    );
+}
+
+#[test]
+fn working_set_meter_accounts_for_piecewise_linear_calibration_past_anchor() {
+    use super::working_set::WorkingSetMeter;
+    use crate::agent::calibration::Calibration;
+    use builder_core::domain::usage::UsageSample;
+
+    // Anchor at 10_000 raw -> 5_000 accepted (0.5 density up to 10_000, 1.0 raw above).
+    let cal = Calibration::from_sample_for_test(UsageSample {
+        conversation: 10_000,
+        overhead: 0,
+        accepted: 5_000,
+    });
+    // Baseline is already at the anchor (10_000 raw = 5_000 calibrated).
+    // Any added pair past the anchor counts at 1.0x raw, NOT 0.5x!
+    let mut meter = WorkingSetMeter::new(&cal, 10_000);
+    // Budget is 2_500 calibrated tokens. Adding a 2_000-raw pair costs 2_000
+    // (fits), and adding another 1_000-raw pair would cost 3_000 > 2_500 (rejected),
+    // even though `cal.conversation(2_000) + cal.conversation(1_000)` would only be 1_500!
+    assert!(meter.try_add(2_000, 2_500));
+    assert!(!meter.try_add(1_000, 2_500));
+    assert!(meter.try_add(500, 2_500));
 }
 
 #[test]
@@ -1262,4 +1298,221 @@ fn notes_since_the_last_answer_go_to_the_summarizer_within_the_limit() {
     assert!(tiny_bytes <= 10, "total {tiny_bytes} exceeded 10");
     assert!(tiny.values().any(|v| v.ends_with("39")));
     assert!(super::unreported_reasoning(&many, 0, |_| true).is_empty());
+}
+
+#[tokio::test]
+async fn calibrated_checkpoint_succeeds_at_80_percent_real_context_and_isolates_auxiliary_usage() {
+    use crate::agent::{Agent, AgentEvent, ApprovalMode, estimate_history_text_tokens};
+    use builder_config::Profile;
+    use builder_core::domain::{
+        protocol::{Message, Role, Usage},
+        session::{JournalRepository, SessionRepository},
+        usage::{UsageRepository, UsageSample},
+    };
+    use builder_provider::{Event, Provider};
+    use builder_store::Store;
+
+    struct UsageEmittingSummarizer;
+    impl Provider for UsageEmittingSummarizer {
+        async fn complete(
+            &self,
+            _messages: &[Message],
+            _tools: &[serde_json::Value],
+            emit: &mut dyn FnMut(Event),
+        ) -> anyhow::Result<Message> {
+            emit(Event::Usage(Usage {
+                prompt_tokens: Some(4_500),
+                completion_tokens: Some(120),
+                cached_tokens: None,
+                cache_creation_tokens: None,
+                timings: None,
+            }));
+            Ok(Message::text(
+                Role::Assistant,
+                "Goal: finish refactor. Established: checked modules. Next: apply fix.",
+            ))
+        }
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let session = store
+        .create("cal-80", "local", home.path(), "You are Buildog.")
+        .unwrap();
+    // Build a conversation whose RAW estimate (~22_000 tokens) EXCEEDS the
+    // 16_000-token window, while its calibrated real size (~11_000 tokens at
+    // density 0.5) is ~69% of the window (with reserved output = ~81%).
+    for i in 0..8 {
+        store
+            .append(
+                &session,
+                &Message::text(Role::User, format!("Turn {i}: inspect module {i}")),
+            )
+            .unwrap();
+        store
+            .append(
+                &session,
+                &Message::text(
+                    Role::Assistant,
+                    format!("Findings {i}: {}", "code ".repeat(1_050)),
+                ),
+            )
+            .unwrap();
+    }
+    store
+        .append(&session, &Message::text(Role::User, "apply the fix"))
+        .unwrap();
+
+    let profile = Profile {
+        context_tokens: Some(16_000),
+        max_output_tokens: 2_048,
+        auto_compact: true,
+        compact_at_percent: 80,
+        ..Profile::default()
+    };
+    let raw_before = estimate_history_text_tokens(&store.messages(&session).unwrap(), &profile);
+    assert!(
+        raw_before > 16_000,
+        "premise: raw tokens ({raw_before}) must exceed window (16_000)"
+    );
+
+    // Anchor calibration at 0.5 tokens/raw-estimate (~4 bytes/token).
+    let identity = serde_json::json!([profile.api.as_str(), profile.base_url, profile.model]);
+    let source = builder_core::domain::memory::digest(identity.to_string().as_bytes());
+    store
+        .save_usage_sample(
+            &session,
+            &source,
+            UsageSample {
+                conversation: raw_before,
+                overhead: 0,
+                accepted: raw_before / 2,
+            },
+        )
+        .unwrap();
+
+    let agent = Agent::new(
+        UsageEmittingSummarizer,
+        profile,
+        builder_tools::Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::ReadOnly,
+        None,
+    );
+
+    let mut events = Vec::new();
+    let compacted = agent
+        .compact(&mut store, &mut |e| events.push(e))
+        .await
+        .expect("calibrated checkpoint at ~80% real context must succeed even when raw > window");
+    assert!(compacted);
+
+    // Auxiliary summary Usage must NEVER appear as main AgentEvent::Model(Event::Usage).
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Model(Event::Usage(_)))),
+        "compaction usage must not pollute main AgentEvent::Model stream"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::AuxiliaryUsage { usage, .. } if usage.prompt_tokens == Some(4_500))),
+        "compaction usage should be emitted as AuxiliaryUsage"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::ContextUpdated(_))),
+        "compaction should emit ContextUpdated"
+    );
+    // Session usage ledger still records the compaction call accurately.
+    let ledger = store.session_usage(&session).unwrap();
+    assert_eq!(ledger.len(), 1);
+    assert!(ledger[0].prompt_tokens >= 4_500);
+}
+
+#[tokio::test]
+async fn manual_compact_ignores_stale_mask_watermark_when_auto_compact_disabled() {
+    use crate::agent::{Agent, ApprovalMode};
+    use builder_config::Profile;
+    use builder_core::domain::{
+        execution::{ExecutionRepository, ToolOutcome},
+        protocol::{Function, Message, Role, ToolCall},
+        session::{JournalRepository, SessionRepository},
+    };
+    use builder_provider::{Event, Provider};
+    use builder_store::Store;
+    use std::sync::{Arc, Mutex};
+
+    struct CapturingSummarizer(Arc<Mutex<Vec<String>>>);
+    impl Provider for CapturingSummarizer {
+        async fn complete(
+            &self,
+            messages: &[Message],
+            _tools: &[serde_json::Value],
+            _emit: &mut dyn FnMut(Event),
+        ) -> anyhow::Result<Message> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(serde_json::to_string(messages).unwrap());
+            Ok(Message::text(Role::Assistant, "Compacted handoff summary."))
+        }
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let session = store
+        .create("no-auto", "local", home.path(), "You are Buildog.")
+        .unwrap();
+    store
+        .append(&session, &Message::text(Role::User, "inspect log"))
+        .unwrap();
+    let mut call = Message::text(Role::Assistant, "");
+    call.tool_calls.push(ToolCall {
+        id: "c1".into(),
+        kind: "function".into(),
+        function: Function {
+            name: "shell".into(),
+            arguments: r#"{"command":"cat log"}"#.into(),
+        },
+    });
+    store.append(&session, &call).unwrap();
+    store.claim_tool(&session, "c1").unwrap();
+    let full_body = format!("UNIQUE_UNMASKED_TOKEN\n{}", "line\n".repeat(700));
+    store
+        .complete_tool_with_outcome(&session, "c1", &full_body, ToolOutcome::Succeeded)
+        .unwrap();
+    store
+        .append(&session, &Message::text(Role::User, "next step"))
+        .unwrap();
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let agent = Agent::new(
+        CapturingSummarizer(Arc::clone(&captured)),
+        Profile {
+            auto_compact: false,
+            context_tokens: Some(32_768),
+            max_output_tokens: 2_048,
+            ..Profile::default()
+        },
+        builder_tools::Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::ReadOnly,
+        None,
+    );
+    // Simulate a stale pinned mask left over from when auto_compact was on.
+    agent.mask_watermark.lock().unwrap().replace_from_map(
+        [("c1".to_owned(), "[stale masked placeholder]".to_owned())]
+            .into_iter()
+            .collect(),
+    );
+
+    assert!(agent.compact(&mut store, &mut |_| {}).await.unwrap());
+    let summary_prompts = captured.lock().unwrap().join("\n");
+    assert!(
+        summary_prompts.contains("UNIQUE_UNMASKED_TOKEN"),
+        "disabling auto_compact must not bake stale masks into manual /compact: {summary_prompts}"
+    );
 }

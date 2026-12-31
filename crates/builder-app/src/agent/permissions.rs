@@ -965,6 +965,8 @@ mod tests {
                 model: "cloud-model".into(),
                 same_endpoint,
                 reason: TransitionReason::StallEscalation,
+                context_tokens: 128_000,
+                effort: None,
             }
         }
 

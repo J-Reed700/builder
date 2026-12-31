@@ -7,21 +7,25 @@ pub(super) fn event_update(run: &Run, event: AgentEvent) {
     if !matches!(
         event,
         AgentEvent::Model(Event::Delta(_) | Event::Reasoning(_) | Event::Usage(_))
+            | AgentEvent::AuxiliaryUsage { .. }
+            | AgentEvent::ContextUpdated(_)
             | AgentEvent::CompactionProgress { .. }
             | AgentEvent::Model(Event::PromptProgress { .. } | Event::ToolProgress { .. })
     ) {
         state.transcript_version += 1;
     }
     match event {
+        AgentEvent::AuxiliaryUsage { .. } => {}
+        AgentEvent::ContextUpdated(accounting) => {
+            state.context = Some(accounting);
+        }
         AgentEvent::Model(Event::Usage(usage)) => {
+            let eff = usage.effective();
             state.usage = SnapshotUsage {
-                prompt_tokens: usage.effective_prompt_tokens(),
-                completion_tokens: usage.effective_completion_tokens(),
-                cached_tokens: usage.effective_cached_tokens(),
-                tok_per_sec: usage
-                    .timings
-                    .as_ref()
-                    .and_then(|timings| timings.predicted_per_second),
+                prompt_tokens: eff.prompt_tokens,
+                completion_tokens: eff.completion_tokens,
+                cached_tokens: eff.cached_tokens,
+                tok_per_sec: eff.predicted_per_second,
             };
         }
         AgentEvent::Model(Event::Delta(text)) => {
@@ -106,7 +110,37 @@ pub(super) fn event_update(run: &Run, event: AgentEvent) {
                     Activity::Thinking => "Model is thinking".into(),
                     Activity::PreparingTools => "Model is preparing tools".into(),
                 },
-                AgentEvent::AutoCompact { .. } => "Context is nearing its configured limit".into(),
+                AgentEvent::AutoCompact {
+                    conversation,
+                    images,
+                    overhead,
+                    reserved,
+                    threshold,
+                    context_tokens,
+                } => {
+                    let threshold_pct = threshold
+                        .saturating_mul(100)
+                        .saturating_add(context_tokens / 2)
+                        .checked_div(context_tokens)
+                        .unwrap_or(0);
+                    let accounting = builder_core::domain::context::ContextAccounting {
+                        conversation,
+                        images,
+                        overhead,
+                        reserved_output: reserved,
+                        window: context_tokens,
+                        compact_at_percent: u8::try_from(threshold_pct.min(100)).unwrap_or(100),
+                        calibrated: state.context.is_some_and(|c| c.calibrated),
+                    };
+                    state.context = Some(accounting);
+                    let total = accounting.budget_used();
+                    let percent = accounting.budget_percent();
+                    format!(
+                        "Context at {percent}% ({} / {}, auto-compact at {threshold_pct}%) · compacting older turns…",
+                        compact_tokens(total),
+                        compact_tokens(context_tokens),
+                    )
+                }
                 AgentEvent::ContextTrimmed {
                     before,
                     after,
@@ -118,12 +152,27 @@ pub(super) fn event_update(run: &Run, event: AgentEvent) {
                     superseded_reads,
                     folded_outputs,
                 ),
-                AgentEvent::Compacting { .. } => {
-                    "Summarizing older context; originals remain saved".into()
-                }
-                AgentEvent::Compacted { .. } => "Context summary saved".into(),
-                AgentEvent::OutputRecovery { .. } => {
-                    "Retrying an incomplete response with more output room".into()
+                AgentEvent::Compacting { before, .. } => format!(
+                    "Summarizing older context ({} tokens); originals remain saved",
+                    compact_tokens(before),
+                ),
+                AgentEvent::Compacted { before, after, .. } => format!(
+                    "Compacted · {} → {} tokens",
+                    compact_tokens(before),
+                    compact_tokens(after),
+                ),
+                AgentEvent::OutputRecovery { budget, compacting } => {
+                    if compacting {
+                        format!(
+                            "Summary hit output limit; retrying with {} tokens",
+                            compact_tokens(budget)
+                        )
+                    } else {
+                        format!(
+                            "Retrying an incomplete response with {} output tokens",
+                            compact_tokens(budget)
+                        )
+                    }
                 }
                 AgentEvent::SummaryRecovery { .. } => "Shortening the context summary".into(),
                 AgentEvent::ExplorationRecovery { .. } => {
@@ -177,6 +226,8 @@ pub(super) fn event_update(run: &Run, event: AgentEvent) {
                     | Event::ToolProgress { .. }
                     | Event::Usage(_),
                 )
+                | AgentEvent::AuxiliaryUsage { .. }
+                | AgentEvent::ContextUpdated(_)
                 | AgentEvent::PromptSize { .. }
                 | AgentEvent::CompactionProgress { .. } => return,
             };
@@ -211,4 +262,14 @@ pub(super) fn push_notice(state: &mut Snapshot, notice: String) {
         state.notices.pop_front();
     }
     state.notices.push_back(notice);
+}
+
+fn compact_tokens(tokens: usize) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.1}M", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        format!("{:.1}k", tokens as f64 / 1_000.0)
+    } else {
+        tokens.to_string()
+    }
 }

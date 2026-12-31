@@ -429,6 +429,16 @@ pub trait SessionStateRepository {
     fn save_observed(&mut self, session: &str, observed: &BTreeMap<PathBuf, String>) -> Result<()>;
     /// The file contents last saved as seen, or none.
     fn observed(&self, session: &str) -> Result<BTreeMap<PathBuf, String>>;
+    /// Save the session's pinned outbound observation masks (`tool_call_id ->
+    /// masked replacement`). Passing an empty map clears persisted masks so
+    /// subsequent turns, remote workers, and manual compaction stay in sync.
+    fn save_mask_watermark(
+        &mut self,
+        session: &str,
+        pinned: &BTreeMap<String, String>,
+    ) -> Result<()>;
+    /// The pinned outbound observation masks last saved for `session`, or empty.
+    fn mask_watermark(&self, session: &str) -> Result<BTreeMap<String, String>>;
 }
 
 /// Branching a session into an independent copy without mutating the parent.

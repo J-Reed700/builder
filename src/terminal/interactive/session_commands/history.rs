@@ -2,8 +2,9 @@
 //! changed.
 
 use anyhow::{Context, Result, bail};
-use builder::terminal::ui;
+use builder::terminal::{tui, ui};
 use builder_app::agent::{Agent, undo::UndoManager};
+use builder_core::domain::session::TurnRepository;
 use builder_provider::Endpoint;
 use builder_store::Store;
 
@@ -70,6 +71,7 @@ pub(in crate::interactive) fn handle_rewind_command(
     editor: &mut builder::terminal::input::Composer,
 ) -> Result<()> {
     let keep_files = parse_rewind_args(command)?;
+    let cutoff = store.rewind_cutoff_seq(&agent.session, 1);
     let outcome = UndoManager::new(&agent.workspace).undo_turns(
         store,
         &agent.session,
@@ -78,6 +80,7 @@ pub(in crate::interactive) fn handle_rewind_command(
         true,
     )?;
     agent.clear_mask_watermark();
+    forget_shown(cutoff);
     editor.set_draft(&outcome.prompt)?;
     if keep_files {
         tui_println!("Rewound last turn (files kept). Edit and press Enter to resend.");
@@ -109,9 +112,11 @@ pub(in crate::interactive) fn handle_undo_command(
     store: &mut Store,
 ) -> Result<()> {
     let turns = parse_undo_args(command)?;
+    let cutoff = store.rewind_cutoff_seq(&agent.session, turns);
     let outcome =
         UndoManager::new(&agent.workspace).undo_turns(store, &agent.session, turns, true, false)?;
     agent.clear_mask_watermark();
+    forget_shown(cutoff);
     let label = if outcome.turns_undone == 1 {
         "last turn".to_owned()
     } else {
@@ -128,4 +133,12 @@ pub(in crate::interactive) fn handle_undo_command(
         );
     }
     Ok(())
+}
+
+/// Take the turns from `cutoff` on out of the full-screen transcript. Before
+/// anything is said about it, or that would go with them.
+fn forget_shown(cutoff: Result<i64>) {
+    if let Ok(cutoff) = cutoff {
+        tui::rewind_to(cutoff);
+    }
 }

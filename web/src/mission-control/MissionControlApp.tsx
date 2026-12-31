@@ -4604,6 +4604,8 @@ export function MissionControlApp() {
           planMode={planMode}
           entries={entries}
           runState={activeRunState}
+          savedContext={sessionInfo?.context}
+          models={models}
           todos={sessionInfo?.todos}
           workspace={activeFolder || null}
           selectedWorktreeId={selectedWorktreeId}

@@ -1,10 +1,6 @@
 //! The output-token allowance of a run and the policy that grows it.
 use super::CONTEXT_HEADROOM;
 
-/// Most tokens set aside ahead of time for the retry of a response cut off at
-/// the output limit. The retries themselves are bounded only by the window.
-const MAX_RETRY_RESERVE: usize = 65_536;
-
 /// The output budget a window of `context` tokens can carry: `budget`, or a
 /// quarter of the window when the budget would leave the prompt no more than
 /// [`CONTEXT_HEADROOM`]. The one rule for a server whose window is smaller
@@ -42,8 +38,6 @@ pub(super) fn reserve_output(context: usize, budget: usize) -> usize {
 #[derive(Debug)]
 pub(super) struct OutputAllowance {
     tokens: usize,
-    /// The current response has already been given a larger allowance.
-    grown: bool,
     /// The response was cut off with less than `tokens` because the prompt
     /// left no more, so its retry needs this much room made.
     short_of_room: Option<usize>,
@@ -53,7 +47,6 @@ impl OutputAllowance {
     pub(super) fn new(tokens: usize) -> Self {
         Self {
             tokens,
-            grown: false,
             short_of_room: None,
         }
     }
@@ -80,23 +73,6 @@ impl OutputAllowance {
             .max(least)
     }
 
-    /// The most output the current response may need, for reserving room
-    /// before it starts: the allowance, or its first larger retry (up to
-    /// [`MAX_RETRY_RESERVE`]) while the response has not grown. Later retries
-    /// take what the window has left. Ignores the context, which `grow` also
-    /// checks: reserve at most half the window for it, or a small one has no
-    /// room left.
-    pub(super) fn largest_output(&self) -> usize {
-        if self.grown {
-            self.tokens
-        } else {
-            self.tokens
-                .saturating_mul(2)
-                .min(MAX_RETRY_RESERVE)
-                .max(self.tokens)
-        }
-    }
-
     /// Lowers the allowance to what a window of `context` tokens can carry
     /// (see [`fit_output`]). It is never raised.
     pub(super) fn fit_to(&mut self, context: usize) {
@@ -116,7 +92,6 @@ impl OutputAllowance {
         if larger <= self.tokens {
             return None;
         }
-        self.grown = true;
         self.tokens = larger;
         Some(larger)
     }
@@ -137,7 +112,6 @@ impl OutputAllowance {
         if self.short_of_room.is_some() || sent >= target {
             return None;
         }
-        self.grown = true;
         self.tokens = self.tokens.max(target);
         self.short_of_room = Some(target);
         Some(target)
@@ -150,7 +124,6 @@ impl OutputAllowance {
     /// never at the top of the retry loop: that would have room made again and
     /// again for the same response.
     pub(super) fn next_response(&mut self) {
-        self.grown = false;
         self.short_of_room = None;
     }
 }
@@ -297,31 +270,8 @@ mod tests {
     #[test]
     fn huge_values_saturate() {
         let mut allowance = OutputAllowance::new(usize::MAX);
-        assert_eq!(allowance.largest_output(), usize::MAX);
         assert_eq!(allowance.grow(usize::MAX), None);
         let mut allowance = OutputAllowance::new(4096);
         assert_eq!(allowance.grow(usize::MAX), Some(8192));
-    }
-
-    #[test]
-    fn a_retry_is_reserved_until_it_is_spent() {
-        let mut allowance = OutputAllowance::new(4096);
-        assert_eq!(allowance.largest_output(), 8192);
-        allowance.grow(ROOM);
-        assert_eq!(allowance.largest_output(), 8192);
-        allowance.next_response();
-        assert_eq!(allowance.largest_output(), 16384);
-    }
-
-    #[test]
-    fn at_most_the_reserve_ceiling_is_set_aside_for_a_retry() {
-        let mut allowance = OutputAllowance::new(MAX_RETRY_RESERVE);
-        assert_eq!(allowance.largest_output(), MAX_RETRY_RESERVE);
-        assert_eq!(
-            OutputAllowance::new(40_000).largest_output(),
-            MAX_RETRY_RESERVE
-        );
-        allowance.next_response();
-        assert_eq!(allowance.largest_output(), MAX_RETRY_RESERVE);
     }
 }

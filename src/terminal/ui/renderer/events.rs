@@ -23,6 +23,10 @@ impl Renderer {
     pub fn event(&mut self, event: AgentEvent) {
         match event {
             AgentEvent::Model(event) => self.model_event(event),
+            // Auxiliary calls (compaction fragments, user memory) are already
+            // recorded in the session ledger and must never pollute turn
+            // telemetry or the main context meter.
+            AgentEvent::AuxiliaryUsage { .. } | AgentEvent::ContextUpdated(_) => {}
             // A main request is starting, so any compaction before it is over,
             // including one that failed or was cancelled without `Compacted`.
             AgentEvent::PromptSize { tokens } => {
@@ -31,12 +35,14 @@ impl Renderer {
             }
             AgentEvent::AutoCompact {
                 conversation,
+                images,
                 overhead,
                 reserved,
                 threshold,
                 context_tokens,
             } => self.handle_auto_compact(
                 conversation,
+                images,
                 overhead,
                 reserved,
                 threshold,
@@ -98,7 +104,9 @@ impl Renderer {
                     theme::muted(&format!("Recovering after {calls} failed calls"))
                 );
             }
-            AgentEvent::OutputRecovery { budget } => self.handle_output_recovery(budget),
+            AgentEvent::OutputRecovery { budget, compacting } => {
+                self.handle_output_recovery(budget, compacting)
+            }
             AgentEvent::RepetitionNotice { name, count, limit } => {
                 self.collapse_thinking();
                 self.flush_read_group();
@@ -265,6 +273,7 @@ impl Renderer {
     fn handle_auto_compact(
         &mut self,
         conversation: usize,
+        images: usize,
         overhead: usize,
         reserved: usize,
         threshold: usize,
@@ -274,12 +283,20 @@ impl Renderer {
         self.flush_read_group();
         self.finish_stream();
         self.clear_spinner();
-        let total = conversation + overhead + reserved;
-        let percent = total * 100 / context_tokens.max(1);
+        let total = conversation
+            .saturating_add(images)
+            .saturating_add(overhead)
+            .saturating_add(reserved);
+        let percent = total.saturating_mul(100) / context_tokens.max(1);
+        let img_part = if images > 0 {
+            format!(" + {} images", token_count(images))
+        } else {
+            String::new()
+        };
         eprintln!(
             "\n  {}",
             theme::muted(&format!(
-                "Context {percent}% full · compacting ({} chat + {} tools + {} reserve)",
+                "Context {percent}% full · compacting ({} chat{img_part} + {} tools + {} reserve)",
                 token_count(conversation),
                 token_count(overhead),
                 token_count(reserved)
@@ -351,16 +368,12 @@ impl Renderer {
         }
     }
 
-    fn handle_output_recovery(&mut self, budget: usize) {
+    fn handle_output_recovery(&mut self, budget: usize, compacting: bool) {
         self.collapse_thinking();
         self.flush_read_group();
         self.finish_stream();
         self.clear_spinner();
-        let operation = if self.compacting {
-            "Summary"
-        } else {
-            "Response"
-        };
+        let operation = if compacting { "Summary" } else { "Response" };
         eprintln!(
             "\n  {}",
             theme::warning(&output_limit_line(operation, budget))
@@ -561,22 +574,20 @@ impl Renderer {
     }
 
     fn handle_usage(&mut self, usage: Usage) {
-        if let Some(prompt) = usage.prompt_tokens {
+        let eff = usage.effective();
+        if let Some(prompt) = eff.prompt_tokens {
             self.turn_input_tokens = self.turn_input_tokens.saturating_add(prompt);
         }
-        if let Some(completion) = usage.completion_tokens {
+        if let Some(completion) = eff.completion_tokens {
             self.turn_output_tokens = self.turn_output_tokens.saturating_add(completion);
         }
-        if let Some(cached) = usage.cached_tokens {
+        if let Some(cached) = eff.cached_tokens {
             self.turn_cached_tokens = self.turn_cached_tokens.saturating_add(cached);
         }
-        if let Some(tps) = usage.timings.and_then(|t| t.predicted_per_second)
-            && tps.is_finite()
-            && tps > 0.0
-        {
+        if let Some(tps) = eff.predicted_per_second {
             self.last_tok_per_sec = Some(tps);
         } else if let (Some(completion), Some(started)) =
-            (usage.completion_tokens, self.stream_started_at)
+            (eff.completion_tokens, self.stream_started_at)
         {
             let secs = started.elapsed().as_secs_f64();
             if completion > 0 && secs >= 0.05 {

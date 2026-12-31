@@ -125,22 +125,88 @@ fn price_name(model: &str) -> String {
     parts.join("-")
 }
 
-/// What calls cost, for a session whose endpoint is `local` (this machine or
-/// its own network) or not. A model without a known price is free on a local
-/// endpoint; anywhere else its cost is unknown, never zero.
-#[derive(Debug, Clone, Copy)]
+/// What calls cost. A model without a known price is free on a local endpoint;
+/// anywhere else its cost is unknown, never zero. The ledger names models, not
+/// endpoints, so which one a name stands for comes from what this run used,
+/// then from the profiles that name it, then from the endpoint in use.
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Costs {
+    /// Whether the endpoint in use is on this machine or its own network.
     pub(crate) local: bool,
+    /// The models this run has used.
+    used: Models,
+    /// The models the profiles name.
+    configured: Models,
+}
+
+/// Models by where they run. One name can be in both.
+#[derive(Debug, Clone, Default)]
+struct Models {
+    local: BTreeSet<String>,
+    hosted: BTreeSet<String>,
+}
+
+impl Models {
+    fn note(&mut self, model: &str, local: bool) {
+        if !model.is_empty() {
+            let side = if local {
+                &mut self.local
+            } else {
+                &mut self.hosted
+            };
+            side.insert(model.to_owned());
+        }
+    }
+
+    /// Whether every place `model` is known to run is local; `None` when it is
+    /// not known at all.
+    fn only_local(&self, model: &str) -> Option<bool> {
+        if self.hosted.contains(model) {
+            return Some(false);
+        }
+        self.local.contains(model).then_some(true)
+    }
 }
 
 impl Costs {
+    /// For a session on `profile`, whose ledger can hold models of the other
+    /// profiles from before a switch.
+    pub(crate) fn new(profile: &builder_config::Profile, config: &builder_config::Config) -> Self {
+        let mut costs = Self::default();
+        for configured in config.profiles.values() {
+            let local = configured.is_local();
+            costs.configured.note(&configured.model, local);
+            for model in configured.known_models() {
+                costs.configured.note(&model, local);
+            }
+        }
+        costs.note_route(&profile.model, profile.is_local());
+        costs
+    }
+
+    /// The conversation goes on with `model`.
+    pub(crate) fn note_route(&mut self, model: &str, local: bool) {
+        self.local = local;
+        self.note_model(model, local);
+    }
+
+    /// A call went to `model`, which need not be the conversation's.
+    pub(crate) fn note_model(&mut self, model: &str, local: bool) {
+        self.used.note(model, local);
+    }
+
     /// The estimated USD cost of these tokens on `model`, if its price is known.
-    pub(crate) fn of(self, model: &str, prompt: u64, cached: u64, output: u64) -> Option<f64> {
+    pub(crate) fn of(&self, model: &str, prompt: u64, cached: u64, output: u64) -> Option<f64> {
         let name = price_name(model);
         let Some((_, input_price, cached_price, output_price)) =
             PRICES.iter().find(|(priced, ..)| *priced == name)
         else {
-            return self.local.then_some(0.0);
+            let free = self
+                .used
+                .only_local(model)
+                .or_else(|| self.configured.only_local(model))
+                .unwrap_or(self.local);
+            return free.then_some(0.0);
         };
         let cached = cached.min(prompt);
         Some(
@@ -153,7 +219,7 @@ impl Costs {
 
     /// The estimated USD cost of a session's ledger; an error names the model
     /// whose price is not known.
-    pub(crate) fn total(self, usage: &[ModelUsage]) -> Result<f64> {
+    pub(crate) fn total(&self, usage: &[ModelUsage]) -> Result<f64> {
         // Not `sum`, which is -0.0 for a session that used nothing.
         usage.iter().try_fold(0.0, |total, u| {
             self.of(&u.model, u.prompt_tokens, u.cached_tokens, u.output_tokens)
@@ -175,7 +241,7 @@ pub(crate) fn unpriced(model: &str) -> anyhow::Error {
 pub(crate) struct Failure<'a> {
     pub(crate) error: &'a anyhow::Error,
     /// The session, its model and its ledger, once there is one.
-    pub(crate) session: Option<(&'a str, &'a str, &'a [ModelUsage], Costs)>,
+    pub(crate) session: Option<(&'a str, &'a str, &'a [ModelUsage], &'a Costs)>,
     /// What the model answered, if the answer is what was wrong.
     pub(crate) text: &'a str,
     pub(crate) duration_ms: u64,
@@ -661,7 +727,7 @@ impl<W: Write> NdjsonEmitter<W> {
         }));
     }
 
-    pub(crate) fn emit_agent_event(&mut self, model: &str, costs: Costs, event: &AgentEvent) {
+    pub(crate) fn emit_agent_event(&mut self, model: &str, costs: &Costs, event: &AgentEvent) {
         match event {
             AgentEvent::Model(Event::Delta(text)) => {
                 self.emit_frame(&json!({
@@ -675,10 +741,15 @@ impl<W: Write> NdjsonEmitter<W> {
                     "text": text,
                 }));
             }
-            AgentEvent::Model(Event::Usage(usage)) => {
-                let prompt = usage.effective_prompt_tokens().unwrap_or(0);
-                let cached = usage.cached_tokens.unwrap_or(0);
-                let output = usage.completion_tokens.unwrap_or(0);
+            AgentEvent::Model(Event::Usage(usage)) | AgentEvent::AuxiliaryUsage { usage, .. } => {
+                let model = match event {
+                    AgentEvent::AuxiliaryUsage { model, .. } => model,
+                    _ => model,
+                };
+                let eff = usage.effective();
+                let prompt = eff.prompt_tokens.unwrap_or(0);
+                let cached = eff.cached_tokens.unwrap_or(0);
+                let output = eff.completion_tokens.unwrap_or(0);
                 let cost_usd = costs.of(model, prompt, cached, output);
                 self.emit_frame(&json!({
                     "type": "usage",
@@ -719,7 +790,7 @@ impl<W: Write> NdjsonEmitter<W> {
         model: &str,
         text: &str,
         usage: &[ModelUsage],
-        costs: Costs,
+        costs: &Costs,
         duration_ms: u64,
     ) {
         self.emit_frame(&json!({
@@ -747,7 +818,16 @@ mod tests {
     use super::*;
     use builder_core::domain::protocol::Usage;
 
-    const HOSTED: Costs = Costs { local: false };
+    fn hosted() -> Costs {
+        Costs::default()
+    }
+
+    fn local() -> Costs {
+        Costs {
+            local: true,
+            ..Costs::default()
+        }
+    }
 
     /// One call with a million prompt tokens.
     fn used(model: &str) -> ModelUsage {
@@ -762,9 +842,10 @@ mod tests {
 
     #[test]
     fn a_price_is_only_for_the_model_it_names() {
-        let input = |model| HOSTED.of(model, 1_000_000, 0, 0);
+        let host = hosted();
+        let input = |model| host.of(model, 1_000_000, 0, 0);
         // $3/M input, $0.30/M cached, $15/M output: 1.50 + 0.15 + 1.50.
-        let cost = HOSTED
+        let cost = host
             .of("claude-sonnet-4-20250514", 1_000_000, 500_000, 100_000)
             .unwrap();
         assert!((cost - 3.15).abs() < 1e-6, "cost={cost}");
@@ -788,13 +869,63 @@ mod tests {
     #[test]
     fn an_unknown_price_is_free_only_on_a_local_endpoint() {
         let ledger = [used("gpt-4o"), used("qwen3-32b-q4_k_m")];
-        assert_eq!(Costs { local: true }.total(&ledger).unwrap(), 2.5);
-        assert!(HOSTED.total(&[]).unwrap().is_sign_positive());
-        let error = HOSTED.total(&ledger).unwrap_err().to_string();
+        assert_eq!(local().total(&ledger).unwrap(), 2.5);
+        assert!(hosted().total(&[]).unwrap().is_sign_positive());
+        let error = hosted().total(&ledger).unwrap_err().to_string();
         assert!(
             error.contains("'qwen3-32b-q4_k_m'") && error.contains("--max-rounds"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn mixed_local_to_cloud_escalation_prices_each_model_by_its_own_locality() {
+        let local_profile = builder_config::Profile {
+            base_url: "http://127.0.0.1:8080/v1".into(),
+            model: "qwen3-coder".into(),
+            ..builder_config::Profile::default()
+        };
+        let mut costs = Costs::new(&local_profile, &builder_config::Config::default());
+        assert_eq!(costs.of("qwen3-coder", 1_000_000, 0, 0), Some(0.0));
+
+        // Escalate from local -> cloud (`claude-sonnet-4-6`).
+        costs.note_route("claude-sonnet-4-6", false);
+        assert!(!costs.local);
+
+        // Ledger has both local `qwen3-coder` and cloud `claude-sonnet-4-6`:
+        // local model stays $0.0 while cloud model is priced accurately, and an
+        // unpriced cloud model is still rejected.
+        let ledger = [used("qwen3-coder"), used("claude-sonnet-4-6")];
+        assert_eq!(costs.total(&ledger).unwrap(), 3.0);
+        assert!(
+            costs
+                .total(&[used("qwen3-coder"), used("unknown-cloud-model")])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_name_that_also_runs_on_a_hosted_endpoint_is_not_taken_for_free() {
+        let profile = |base_url: &str, model: &str| builder_config::Profile {
+            base_url: base_url.into(),
+            model: model.into(),
+            ..builder_config::Profile::default()
+        };
+        let here = profile("http://127.0.0.1:8080/v1", "qwen3-32b");
+        let hosted = profile("https://api.example.com/v1", "qwen3-32b");
+        let mut config = builder_config::Config::default();
+        config.profiles.insert("here".into(), here.clone());
+        config.profiles.insert("hosted".into(), hosted.clone());
+
+        assert_eq!(Costs::new(&hosted, &config).of("qwen3-32b", 1, 0, 0), None);
+        let mut costs = Costs::new(&here, &config);
+        assert_eq!(costs.of("qwen3-32b", 1, 0, 0), Some(0.0));
+        costs.note_route("qwen3-32b", false);
+        assert_eq!(costs.of("qwen3-32b", 1, 0, 0), None);
+
+        // A resumed session's ledger can name a model no profile has any more.
+        assert_eq!(Costs::new(&here, &config).of("removed", 1, 0, 0), Some(0.0));
+        assert_eq!(Costs::new(&hosted, &config).of("removed", 1, 0, 0), None);
     }
 
     #[test]
@@ -811,8 +942,9 @@ mod tests {
         assert_eq!(early["text"], "not json");
         assert_eq!(early["is_error"], true);
         assert!(early["session_id"].is_null() && early["cost_usd"].is_null());
+        let host = hosted();
         let usage = [used("gpt-4o")];
-        failure.session = Some(("s1", "gpt-4o", &usage, HOSTED));
+        failure.session = Some(("s1", "gpt-4o", &usage, &host));
         let late = failure.json();
         assert_eq!(late["session_id"], "s1");
         assert_eq!(late["cost_usd"], 2.5);
@@ -925,23 +1057,24 @@ mod tests {
         .unwrap();
         assert_eq!(prompts, vec!["first", "second", "third"]);
 
+        let host = hosted();
         let mut buf = Vec::new();
         {
             let mut emitter = NdjsonEmitter::new(&mut buf);
             emitter.emit_init("s1", "gpt-4o", "openai", "/repo");
             emitter.emit_agent_event(
                 "gpt-4o",
-                HOSTED,
+                &host,
                 &AgentEvent::Model(Event::Delta("hi".into())),
             );
             emitter.emit_agent_event(
                 "gpt-4o",
-                HOSTED,
+                &host,
                 &AgentEvent::Model(Event::Reasoning("thinking".into())),
             );
             emitter.emit_agent_event(
                 "gpt-4o",
-                HOSTED,
+                &host,
                 &AgentEvent::ToolStarted {
                     name: "read_file".into(),
                     detail: "a.rs".into(),
@@ -949,7 +1082,7 @@ mod tests {
             );
             emitter.emit_agent_event(
                 "gpt-4o",
-                HOSTED,
+                &host,
                 &AgentEvent::ToolFinished {
                     name: "read_file".into(),
                     detail: "a.rs".into(),
@@ -959,7 +1092,7 @@ mod tests {
             );
             emitter.emit_agent_event(
                 "gpt-4o",
-                HOSTED,
+                &host,
                 &AgentEvent::Model(Event::Usage(Usage {
                     prompt_tokens: Some(100),
                     completion_tokens: Some(50),
@@ -967,7 +1100,7 @@ mod tests {
                     ..Default::default()
                 })),
             );
-            emitter.emit_result("s1", "gpt-4o", "hi", &[], HOSTED, 42);
+            emitter.emit_result("s1", "gpt-4o", "hi", &[], &host, 42);
         }
         let text = String::from_utf8(buf).unwrap();
         let types: Vec<String> = text

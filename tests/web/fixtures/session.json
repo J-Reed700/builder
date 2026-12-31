@@ -19,6 +19,16 @@
   "approval_locked": false,
   "plan_mode": false,
   "todos": null,
+  "context": {
+    "conversation": 0,
+    "images": 0,
+    "overhead": 0,
+    "reserved_output": 16384,
+    "window": 65536,
+    "compact_at_percent": 75,
+    "calibrated": false,
+    "window_known": false
+  },
   "session": {
     "id": "<id-1>",
     "title": "Do the fixture task",

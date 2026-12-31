@@ -161,16 +161,22 @@ fn render_header(state: &TuiState, row: Rect, meter: bool, buf: &mut Buffer, ink
             right.push(span(format!(" · {effort}"), ink.muted));
         }
     }
-    if let Some(limit) = meta.context_limit.filter(|&limit| limit > 0)
-        && meter
-        && row.width >= 66
-    {
-        let percent = meta.context_used.saturating_mul(100) / limit;
-        let width = if row.width >= 90 { 8 } else { 0 };
-        right.push(span("   ".to_owned(), ink.muted));
-        right.extend(ink.meter(percent, width, ink.level(percent), ink.canvas));
-        let gap = if width > 0 { " " } else { "" };
-        right.push(span(format!("{gap}{percent}%"), ink.muted));
+    if meter && row.width >= 66 {
+        let meter_spec = if let Some(ctx) = meta.context.filter(|c| c.window > 0) {
+            Some((ctx.budget_percent(), ink.context_level(ctx.level())))
+        } else {
+            meta.context_limit.filter(|&limit| limit > 0).map(|limit| {
+                let percent = meta.context_used.saturating_mul(100) / limit;
+                (percent, ink.level(percent))
+            })
+        };
+        if let Some((percent, color)) = meter_spec {
+            let width = if row.width >= 90 { 8 } else { 0 };
+            right.push(span("   ".to_owned(), ink.muted));
+            right.extend(ink.meter(percent, width, color, ink.canvas));
+            let gap = if width > 0 { " " } else { "" };
+            right.push(span(format!("{gap}{percent}%"), ink.muted));
+        }
     }
     let right = Line::from(right);
 

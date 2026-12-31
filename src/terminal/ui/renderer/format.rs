@@ -47,7 +47,10 @@ pub fn compaction_notice(event: &AgentEvent) -> Option<String> {
     match event {
         AgentEvent::Compacted { before, after, .. } => Some(compacted_line(*before, *after)),
         AgentEvent::SummaryRecovery { size, limit } => Some(over_target_line(*size, *limit)),
-        AgentEvent::OutputRecovery { budget } => Some(output_limit_line("Summary", *budget)),
+        AgentEvent::OutputRecovery { budget, compacting } => Some(output_limit_line(
+            if *compacting { "Summary" } else { "Response" },
+            *budget,
+        )),
         AgentEvent::MemoryNotice(note) => Some(note.clone()),
         AgentEvent::Model(Event::Retry { delay_ms, reason }) => {
             Some(crate::presentation::retry_line(reason, *delay_ms))

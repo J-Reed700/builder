@@ -38,6 +38,11 @@ import {
   searchFiles,
   stopSubagent,
 } from '../lib/api';
+import {
+  contextMeter,
+  formatTokens,
+  type ContextLevel,
+} from '../lib/context';
 import { isDesktopPage, pageReveal } from '../lib/desktop';
 import {
   SplitDiffView,
@@ -48,9 +53,11 @@ import {
 import type { DiffCommentAttachment } from '../lib/recovery';
 import type {
   ChangesResponse,
+  ContextAccounting,
   FileEntry,
   FileReadResponse,
   FileSearchMatch,
+  ModelCatalogEntry,
   RunSnapshot,
   SubagentSnapshot,
   TodoItem,
@@ -102,6 +109,12 @@ function extractTodoItems(raw?: TodoPayload | null): TodoItem[] {
   return raw.items ?? raw.todos ?? [];
 }
 
+const CONTEXT_BAR: Record<ContextLevel, string> = {
+  ok: 'fill-accent',
+  warn: 'fill-amber',
+  crit: 'fill-rose',
+};
+
 export type InspectorTabName = 'activity' | 'files' | 'changes' | 'subagents';
 
 export interface InspectorDrawerProps {
@@ -117,6 +130,8 @@ export interface InspectorDrawerProps {
   planMode: boolean;
   entries: TranscriptEntry[];
   runState: RunSnapshot | null;
+  savedContext?: ContextAccounting | null;
+  models: ModelCatalogEntry[];
   todos?: TodoPayload | null;
   workspace?: string | null;
   selectedWorktreeId?: string | null;
@@ -143,6 +158,8 @@ export function InspectorDrawer({
   planMode,
   entries,
   runState,
+  savedContext,
+  models,
   todos,
   workspace,
   selectedWorktreeId,
@@ -344,6 +361,13 @@ export function InspectorDrawer({
     [runState?.todos, todos],
   );
 
+  const meter = contextMeter({
+    saved: savedContext,
+    run: runState,
+    model: activeModel,
+    models,
+  });
+
   const breadcrumbs = useMemo(() => {
     const target = viewedFile?.path ?? currentDir;
     if (!target) return [];
@@ -455,6 +479,42 @@ export function InspectorDrawer({
               </dd>
             </div>
           </dl>
+
+          {meter && (
+            <div
+              id="context-meter"
+              className="mt-3 rounded-xl border border-line bg-bg-subtle/50 p-3"
+            >
+              <div className="mb-1.5 flex items-center justify-between text-[11px]">
+                <span className="font-semibold tracking-wider text-faint uppercase">
+                  Context
+                </span>
+                <span
+                  id="context-label"
+                  className="font-mono text-ink-soft tabular-nums"
+                >
+                  {formatTokens(meter.used)} / {formatTokens(meter.window)} (
+                  {meter.percent}%)
+                </span>
+              </div>
+              <svg
+                role="img"
+                aria-label={`Context ${meter.percent}% full`}
+                viewBox="0 0 100 4"
+                preserveAspectRatio="none"
+                className="block h-1.5 w-full overflow-hidden rounded-full"
+              >
+                <rect width="100" height="4" className="fill-line" />
+                <rect
+                  id="context-fill"
+                  data-level={meter.level}
+                  width={Math.min(100, meter.percent)}
+                  height="4"
+                  className={CONTEXT_BAR[meter.level]}
+                />
+              </svg>
+            </div>
+          )}
 
           {todoList.length > 0 && (
             <div className="mt-3 rounded-xl border border-line bg-bg-subtle/50 p-3">

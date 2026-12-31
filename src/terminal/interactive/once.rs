@@ -42,18 +42,16 @@ pub(crate) async fn run_once(
 ) -> Result<()> {
     let started = Instant::now();
     let mut said = String::new();
+    let mut costs = Costs::new(&agent.profile, &options.config);
     let result = run_once_inner(
-        agent, store, prompt, images, options, &sdk, started, &mut said,
+        agent, store, prompt, images, options, &sdk, started, &mut said, &mut costs,
     )
     .await;
     let Err(error) = result else { return Ok(()) };
     let usage = store.session_usage(&agent.session).unwrap_or_default();
-    let costs = Costs {
-        local: agent.profile.is_local(),
-    };
     Failure {
         error: &error,
-        session: Some((&agent.session, &agent.profile.model, &usage, costs)),
+        session: Some((&agent.session, &agent.profile.model, &usage, &costs)),
         text: &said,
         duration_ms: started.elapsed().as_millis() as u64,
     }
@@ -76,10 +74,8 @@ async fn run_once_inner(
     sdk: &RunSdkOptions,
     started: Instant,
     said: &mut String,
+    costs: &mut Costs,
 ) -> Result<()> {
-    let costs = Costs {
-        local: agent.profile.is_local(),
-    };
     if let Some(budget) = sdk.max_budget_usd {
         ensure!(
             budget.is_finite() && budget > 0.0,
@@ -165,7 +161,8 @@ async fn run_once_inner(
                 .as_deref(),
             schema.as_ref().map(schema_prompt_instruction).as_deref(),
         );
-        let sent = super::submit_prepared_with_context(agent, store, prepared, turn_ctx.as_deref());
+        let sent =
+            super::submit_prepared_with_context(agent, store, prepared, turn_ctx.as_deref(), None);
         state.person_sent(&sent);
         if let Err(error) = sent {
             run = Err(error);
@@ -181,6 +178,7 @@ async fn run_once_inner(
                     agent,
                     store,
                     &mut state,
+                    costs,
                     emitter.as_mut(),
                     sdk.max_budget_usd,
                     interrupt.as_mut(),
@@ -254,36 +252,68 @@ async fn drive_headless_turn(
     agent: &mut Agent<Endpoint>,
     store: &mut Store,
     state: &mut session::Session,
+    costs: &mut Costs,
     mut emitter: Option<&mut NdjsonEmitter>,
     max_budget_usd: Option<f64>,
     mut interrupt: Pin<&mut impl Future<Output = std::io::Result<()>>>,
 ) -> Result<()> {
-    let costs = Costs {
-        local: agent.profile.is_local(),
-    };
+    costs.note_route(&agent.profile.model, agent.profile.is_local());
     let switches_before = state.router.profile_switches();
     let baseline_cost = match max_budget_usd {
         Some(_) => costs.total(&store.session_usage(&agent.session)?)?,
         None => 0.0,
     };
-    let active_model = agent.profile.model.clone();
+    let mut active_model = agent.profile.model.clone();
     let approval_mode = agent.approval;
     let mut cumulative_cost = baseline_cost;
     let mut budget_exceeded: Option<f64> = None;
     let mut cancelled = false;
 
     let (budget_tx, mut budget_rx) = tokio::sync::watch::channel(false);
+    let profiles = &state.config.profiles;
     let permissions = std::cell::RefCell::new(&mut state.permissions);
 
     let run_result = {
         let mut emit = |event: AgentEvent| {
             permissions.borrow_mut().end_grants_on(&event);
-            if let AgentEvent::Model(Event::Usage(ref u)) = event {
+            if let AgentEvent::PhaseRouted {
+                ref profile,
+                ref model,
+                same_endpoint,
+                ..
+            } = event
+            {
+                active_model.clone_from(model);
+                let next_local = if same_endpoint {
+                    costs.local
+                } else {
+                    profiles
+                        .get(profile)
+                        .map_or(costs.local, builder_config::Profile::is_local)
+                };
+                costs.note_route(model, next_local);
+            }
+            let spent = match &event {
+                AgentEvent::Model(Event::Usage(usage)) => Some((active_model.as_str(), usage)),
+                // The calls that write a summary are spent like any other, on
+                // the utility target's model when there is one.
+                AgentEvent::AuxiliaryUsage {
+                    model,
+                    local,
+                    usage,
+                } => {
+                    costs.note_model(model, *local);
+                    Some((model.as_str(), usage))
+                }
+                _ => None,
+            };
+            if let Some((model, usage)) = spent {
+                let eff = usage.effective();
                 let cost = costs.of(
-                    &active_model,
-                    u.effective_prompt_tokens().unwrap_or(0),
-                    u.cached_tokens.unwrap_or(0),
-                    u.completion_tokens.unwrap_or(0),
+                    model,
+                    eff.prompt_tokens.unwrap_or(0),
+                    eff.cached_tokens.unwrap_or(0),
+                    eff.completion_tokens.unwrap_or(0),
                 );
                 cumulative_cost += cost.unwrap_or(0.0);
                 if let Some(cap) = max_budget_usd

@@ -191,6 +191,15 @@ impl Ink {
         }
     }
 
+    /// The colour for a canonical [`builder_core::domain::context::ContextLevel`].
+    pub fn context_level(self, level: builder_core::domain::context::ContextLevel) -> RColor {
+        match level {
+            builder_core::domain::context::ContextLevel::Ok => self.secondary,
+            builder_core::domain::context::ContextLevel::Warn => self.warning,
+            builder_core::domain::context::ContextLevel::Critical => self.danger,
+        }
+    }
+
     /// A thin gauge `width` cells wide.
     pub fn meter(self, percent: usize, width: usize, fg: RColor, bg: RColor) -> [Span<'static>; 2] {
         let percent = percent.min(100);

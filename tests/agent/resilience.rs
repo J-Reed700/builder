@@ -3291,7 +3291,7 @@ async fn compaction_output_limit_retries_with_more_room_then_checkpoints_or_cont
             .run(
                 &mut store,
                 &mut |event| match event {
-                    builder_app::agent::AgentEvent::OutputRecovery { budget } => {
+                    builder_app::agent::AgentEvent::OutputRecovery { budget, .. } => {
                         recoveries.push(budget)
                     }
                     builder_app::agent::AgentEvent::MemoryNotice(note) => notices.push(note),
@@ -4635,7 +4635,11 @@ async fn a_larger_output_allowance_sticks_for_the_next_response() {
         .run(
             &mut store,
             &mut |event| {
-                if let builder_app::agent::AgentEvent::OutputRecovery { budget } = event {
+                if let builder_app::agent::AgentEvent::OutputRecovery {
+                    budget,
+                    compacting: false,
+                } = event
+                {
                     recoveries.push(budget);
                 }
             },
@@ -5014,7 +5018,6 @@ async fn compaction_notices_quote_the_calibrated_conversation_size() {
     let server = server(vec![
         text_reply_with_usage("noted", REPORT),
         text_reply("Handoff of the earlier evidence."),
-        text_reply("Handoff of the earlier evidence."),
         text_reply("done"),
     ])
     .await;
@@ -5115,8 +5118,9 @@ async fn compaction_notices_quote_the_calibrated_conversation_size() {
     assert_eq!(summarizing, Some(conversation));
     let (before, after) = compacted.expect("compacted");
     assert_eq!(before, conversation);
-    // The retained history is everything saved but the final reply; it is
-    // smaller than the anchor, so it scales by the measured density alone.
+    // The retained history is everything saved but the final reply; its
+    // anchored share scales by the measured density and any excess above the
+    // anchor counts at the raw rate, matching `Calibration::conversation`.
     let mut retained = store.messages(&session).unwrap();
     assert_eq!(
         retained.pop().unwrap().content.as_deref(),
@@ -5124,8 +5128,10 @@ async fn compaction_notices_quote_the_calibrated_conversation_size() {
         "the last saved message is the final reply"
     );
     let retained = builder_app::agent::estimate_tokens(&retained);
-    assert!(retained < counted_conversation, "{retained}");
-    assert_eq!(after, scaled(retained));
+    let expected_after =
+        scaled(retained.min(counted_conversation)) + retained.saturating_sub(counted_conversation);
+    assert_eq!(after, expected_after);
+    assert!(after < before, "after {after} vs before {before}");
     assert!(after < retained, "calibrated {after} vs raw {retained}");
 }
 
@@ -5315,6 +5321,39 @@ async fn a_response_cut_off_by_a_full_window_compacts_and_gets_the_whole_allowan
         "it uses the room there is: {limits:?}"
     );
     assert_eq!(limits[3], 12_000);
+}
+
+/// A long first message is the whole conversation, so there is nothing to
+/// compact. The retry wants more room than the window has left, and must take
+/// what there is rather than refuse a request that fits.
+#[tokio::test]
+async fn a_cut_off_response_with_nothing_to_compact_takes_the_room_left() {
+    const WINDOW: usize = 20_000;
+    let server = server(vec![cut_off(), cut_off(), text_reply("done")]).await;
+    let mut profile = calibration_profile(&server);
+    profile.max_output_tokens = 2_000;
+    profile.compact_at_percent = 90;
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let session = store
+        .create("nothing to compact", "local", home.path(), "system")
+        .unwrap();
+    let agent = session_agent(&profile, home.path(), &session, 6);
+    agent.submit(&mut store, &"a".repeat(30_000)).unwrap();
+    let (sizes, _) = sizes_and_compactions(&agent, &mut store).await;
+    assert!(
+        sizes[0] + 2_000 < WINDOW && sizes[0] + 8_000 > WINDOW,
+        "premise: {sizes:?}"
+    );
+    let requests = server.mock.requests.lock().unwrap();
+    let limits: Vec<_> = requests
+        .iter()
+        .map(|request| request["max_tokens"].as_u64().unwrap() as usize)
+        .collect();
+    assert_eq!(limits.len(), 3, "{limits:?}");
+    assert_eq!(limits[0], 2_000);
+    assert!(limits[2] >= limits[1] && limits[1] > 2_000, "{limits:?}");
+    assert!(sizes[2] + limits[2] <= WINDOW, "{sizes:?} {limits:?}");
 }
 
 /// Run `agent` and collect the sizes it announces for each request.
@@ -5770,7 +5809,11 @@ async fn the_retry_is_sized_by_the_calibrated_prompt() {
         .run(
             &mut store,
             &mut |event| {
-                if let builder_app::agent::AgentEvent::OutputRecovery { budget } = event {
+                if let builder_app::agent::AgentEvent::OutputRecovery {
+                    budget,
+                    compacting: false,
+                } = event
+                {
                     recoveries.push(budget);
                 }
             },

@@ -523,6 +523,22 @@ pub(super) fn view(
             // resume does, so the warning stays until the next override edit
             // saves what is left.
             value["override_warnings"] = json!(chat.warnings);
+            if let Ok(messages) = store.messages(&session.id) {
+                let window = chat.effective.context_window(None);
+                let accounting = builder_app::agent::session_context_accounting(
+                    store,
+                    &session.id,
+                    &chat.effective,
+                    &messages,
+                    window,
+                );
+                value["context"] = json!(accounting);
+                // This reads the store and asks no server. Without a
+                // configured window the size is only the default, and the page
+                // knows better from the model list.
+                value["context"]["window_known"] =
+                    json!(chat.effective.known_window(None).is_some());
+            }
         }
         Err(error) => value["profile_error"] = json!(format!("{error:#}")),
     }

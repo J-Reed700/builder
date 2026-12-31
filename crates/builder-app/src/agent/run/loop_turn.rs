@@ -110,7 +110,12 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
             let sent_output = prepared.max_output_tokens;
             let attempt = self.store.begin_attempt(&self.access.agent().session)?;
             let (result, reported) = Box::pin(self.complete(&prepared.messages, sent_output)).await;
-            let recorded = self.calibrate(raw, reported);
+            let reserved = self.allowance.reserve(
+                self.access
+                    .agent()
+                    .reserved_output(effective_context_tokens),
+            );
+            let recorded = self.calibrate(raw, reported, reserved, effective_context_tokens);
 
             match result {
                 Ok(message) => {
@@ -225,27 +230,53 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
             .await;
     }
 
-    /// Room for the answer and its first larger retry, which may be more than a
-    /// small window has: then half of it, as compaction reserves, or the run
-    /// would end before its first request.
+    /// Stop delegating/exploring and hand off to the final report once the
+    /// next tool round's calibrated request (`history + tool definitions +
+    /// actual reserved output`) reaches `compact_threshold()`, matching
+    /// `prepare_request` / `ContextAccounting`. It sets aside no more for a
+    /// larger retry: up to half the window would be lost to one that may never
+    /// come.
     fn report_budget_exhausted(
         &self,
         messages: &[Message],
         effective_context_tokens: usize,
     ) -> bool {
-        self.config.budget_end == BudgetEnd::Report
-            && self
-                .access
-                .agent()
-                .tool_free_tokens(&*self.store, messages)
-                .saturating_add(
-                    self.allowance
-                        .largest_output()
-                        .min(effective_context_tokens / 2),
-                )
-                >= effective_context_tokens
-                    * usize::from(self.access.agent().profile.compact_at_percent)
-                    / 100
+        if self.config.budget_end != BudgetEnd::Report {
+            return false;
+        }
+        let agent = self.access.agent();
+        let reserved = self
+            .allowance
+            .reserve(agent.reserved_output(effective_context_tokens));
+        let definitions_overhead = builder_core::text::json_byte_len(&self.setup.definitions)
+            .map(|bytes| bytes / 2)
+            .unwrap_or(0);
+        let calibration = agent.load_calibration(&*self.store);
+        let mut visible_storage;
+        let visible: &[Message] = if agent.profile.auto_compact {
+            let wm = agent
+                .mask_watermark
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if wm.is_empty() {
+                messages
+            } else {
+                visible_storage = messages.to_vec();
+                wm.apply_readonly(&mut visible_storage);
+                drop(wm);
+                &visible_storage
+            }
+        } else {
+            messages
+        };
+        let raw = RequestSize {
+            conversation: crate::agent::estimate_history_text_tokens(visible, &agent.profile),
+            overhead: definitions_overhead,
+            images: crate::agent::estimate_image_tokens(visible, agent.profile.api),
+        };
+        let accounting =
+            agent.accounting_for(&calibration, raw, reserved, effective_context_tokens);
+        accounting.budget_used() >= accounting.compact_threshold()
     }
 
     async fn prepare_round_request(
@@ -368,10 +399,25 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
     /// The calibration the prompt size the server `reported` makes. Even a
     /// response cut off at the output limit reports its prompt. Calibration
     /// is advisory: failing to save it must not lose the response.
-    fn calibrate(&mut self, raw: RequestSize, reported: Option<usize>) -> Option<Calibration> {
+    fn calibrate(
+        &mut self,
+        raw: RequestSize,
+        reported: Option<usize>,
+        reserved: usize,
+        effective_context_tokens: usize,
+    ) -> Option<Calibration> {
         let reported = reported?;
         match self.access.agent().record_usage(self.store, raw, reported) {
-            Ok(calibration) => Some(calibration),
+            Ok(calibration) => {
+                let accounting = self.access.agent().accounting_for(
+                    &calibration,
+                    raw,
+                    reserved,
+                    effective_context_tokens,
+                );
+                (self.emit)(AgentEvent::ContextUpdated(accounting));
+                Some(calibration)
+            }
             Err(error) => {
                 (self.emit)(AgentEvent::MemoryNotice(format!(
                     "Prompt-size calibration not saved: {error:#}"
@@ -449,7 +495,10 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
             larger = self.allowance.grow(room);
         }
         if let Some(budget) = larger {
-            (self.emit)(AgentEvent::OutputRecovery { budget });
+            (self.emit)(AgentEvent::OutputRecovery {
+                budget,
+                compacting: false,
+            });
             return true;
         }
         false

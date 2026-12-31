@@ -174,6 +174,7 @@ pub struct BannerMeta<'a> {
     pub effort: Option<&'a str>,
     pub context_used: Option<usize>,
     pub context_limit: Option<usize>,
+    pub context_level: Option<builder_core::domain::context::ContextLevel>,
 }
 
 /// Complete inputs for pure banner formatting.
@@ -339,10 +340,15 @@ pub fn format_banner(
         let filled = (percent.min(100) * cells).div_ceil(100).min(cells);
         let bar_fill = "━".repeat(filled);
         let bar_rest = "─".repeat(cells - filled);
-        let bar_color = match percent {
-            0..=59 => success_c,
-            60..=84 => warning_c,
-            _ => danger_c,
+        let bar_color = match spec.meta.context_level {
+            Some(builder_core::domain::context::ContextLevel::Ok) => success_c,
+            Some(builder_core::domain::context::ContextLevel::Warn) => warning_c,
+            Some(builder_core::domain::context::ContextLevel::Critical) => danger_c,
+            None => match percent {
+                0..=59 => success_c,
+                60..=84 => warning_c,
+                _ => danger_c,
+            },
         };
         body.push(Line::from(vec![
             fx::styled_span(
@@ -562,6 +568,7 @@ mod tests {
             effort: Some("high"),
             context_used: Some(48_000),
             context_limit: Some(200_000),
+            context_level: None,
         };
         let spec = BannerSpec {
             profile: "local",
@@ -582,6 +589,20 @@ mod tests {
         assert!(plain.contains("session 01234567"), "{plain}");
         assert!(plain.contains("24%"), "{plain}");
         assert!(out.contains(&dark.fg_code(dark.palette.success)), "{out:?}");
+
+        // Explicit ContextLevel overrides fixed percentage bands.
+        let crit_spec = BannerSpec {
+            meta: BannerMeta {
+                context_level: Some(builder_core::domain::context::ContextLevel::Critical),
+                ..spec.meta
+            },
+            ..spec
+        };
+        let crit_out = format_banner(&crit_spec, 80, dark, true);
+        assert!(
+            crit_out.contains(&dark.fg_code(dark.palette.danger)),
+            "{crit_out:?}"
+        );
 
         for width in [12, 26, 31, 32, 40, 92] {
             let out = format_banner(&spec, width, dark, true);

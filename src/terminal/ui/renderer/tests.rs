@@ -637,7 +637,10 @@ mod event_tests {
         renderer.event(AgentEvent::MemoryNotice(
             "memory \x1b[31munavailable".into(),
         ));
-        renderer.event(AgentEvent::OutputRecovery { budget: 8192 });
+        renderer.event(AgentEvent::OutputRecovery {
+            budget: 8192,
+            compacting: false,
+        });
         renderer.event(AgentEvent::SummaryRecovery {
             size: 20_000,
             limit: 12_000,
@@ -645,6 +648,7 @@ mod event_tests {
 
         renderer.event(AgentEvent::AutoCompact {
             conversation: 70_000,
+            images: 0,
             overhead: 8_000,
             reserved: 4_000,
             threshold: 75_000,
@@ -655,7 +659,10 @@ mod event_tests {
             context_tokens: 100_000,
         });
         assert!(renderer.compacting);
-        renderer.event(AgentEvent::OutputRecovery { budget: 8192 });
+        renderer.event(AgentEvent::OutputRecovery {
+            budget: 8192,
+            compacting: true,
+        });
         renderer.event(AgentEvent::CompactionProgress {
             fraction: 0.0,
             fragment: 1,
@@ -1030,5 +1037,55 @@ mod spacing_tests {
 
         renderer.finish();
         crate::terminal::ui::subagent_dock::clear_session_monitor();
+    }
+
+    #[test]
+    fn renderer_auto_compact_includes_images_and_usage_supports_timings_only() {
+        use builder_core::domain::protocol::{Timings, Usage};
+
+        let mut renderer = Renderer::new(false);
+        // Conversation + overhead + reserved = 78_000 < threshold (80_000),
+        // but adding 4_000 image tokens brings total to 82_000 >= 80_000.
+        // Must NOT trigger debug_assert!(total >= threshold).
+        renderer.event(AgentEvent::AutoCompact {
+            conversation: 60_000,
+            images: 4_000,
+            overhead: 10_000,
+            reserved: 8_000,
+            threshold: 80_000,
+            context_tokens: 100_000,
+        });
+
+        // Timings-only server usage populates turn counters via Usage::effective().
+        renderer.event(AgentEvent::Model(Event::Usage(Usage {
+            prompt_tokens: None,
+            completion_tokens: None,
+            cached_tokens: None,
+            cache_creation_tokens: None,
+            timings: Some(Timings {
+                cache_n: Some(700),
+                prompt_n: Some(300),
+                predicted_n: Some(90),
+                prompt_per_second: None,
+                predicted_per_second: Some(52.0),
+            }),
+        })));
+        assert_eq!(renderer.turn_input_tokens, 1_000);
+        assert_eq!(renderer.turn_output_tokens, 90);
+        assert_eq!(renderer.turn_cached_tokens, 700);
+        assert_eq!(renderer.last_tok_per_sec, Some(52.0));
+
+        // AuxiliaryUsage must not pollute main turn counters.
+        renderer.event(AgentEvent::AuxiliaryUsage {
+            model: "m".into(),
+            local: true,
+            usage: Usage {
+                prompt_tokens: Some(5_000),
+                completion_tokens: Some(200),
+                ..Usage::default()
+            },
+        });
+        assert_eq!(renderer.turn_input_tokens, 1_000);
+        assert_eq!(renderer.turn_output_tokens, 90);
     }
 }

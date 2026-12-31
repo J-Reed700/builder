@@ -18,6 +18,7 @@ pub enum Row {
         label: String,
         prefix: String,
         percent: usize,
+        level: Option<builder_core::domain::context::ContextLevel>,
         cells: usize,
         suffix: String,
     },
@@ -44,6 +45,24 @@ pub fn meter_field(
         label: label.into(),
         prefix: prefix.into(),
         percent,
+        level: None,
+        cells,
+        suffix: suffix.into(),
+    }
+}
+pub fn meter_field_with_level(
+    label: impl Into<String>,
+    prefix: impl Into<String>,
+    percent: usize,
+    level: builder_core::domain::context::ContextLevel,
+    cells: usize,
+    suffix: impl Into<String>,
+) -> Row {
+    Row::MeterField {
+        label: label.into(),
+        prefix: prefix.into(),
+        percent,
+        level: Some(level),
         cells,
         suffix: suffix.into(),
     }
@@ -87,13 +106,31 @@ pub fn meter_with_theme(
     active_theme: theme::Theme,
     styled: bool,
 ) -> String {
+    meter_with_level_and_theme(percent, None, cells, active_theme, styled)
+}
+
+/// Proportion bar rendered with a canonical [`ContextLevel`] (when present),
+/// falling back to generic percentage bands only when `level` is `None`.
+pub fn meter_with_level_and_theme(
+    percent: usize,
+    level: Option<builder_core::domain::context::ContextLevel>,
+    cells: usize,
+    active_theme: theme::Theme,
+    styled: bool,
+) -> String {
+    use builder_core::domain::context::ContextLevel;
     let filled = (percent.min(100) * cells).div_ceil(100).min(cells);
     let bar = "━".repeat(filled);
     let rest = "─".repeat(cells - filled);
-    let painted_bar = match percent {
-        0..=59 => active_theme.success_styled(&bar, styled),
-        60..=84 => active_theme.warning_styled(&bar, styled),
-        _ => active_theme.danger_styled(&bar, styled),
+    let painted_bar = match level {
+        Some(ContextLevel::Ok) => active_theme.success_styled(&bar, styled),
+        Some(ContextLevel::Warn) => active_theme.warning_styled(&bar, styled),
+        Some(ContextLevel::Critical) => active_theme.danger_styled(&bar, styled),
+        None => match percent {
+            0..=59 => active_theme.success_styled(&bar, styled),
+            60..=84 => active_theme.warning_styled(&bar, styled),
+            _ => active_theme.danger_styled(&bar, styled),
+        },
     };
     format!("{painted_bar}{}", active_theme.border_styled(&rest, styled))
 }
@@ -175,13 +212,15 @@ pub fn render_with_theme(
                 label,
                 prefix,
                 percent,
+                level,
                 cells,
                 suffix,
             } => {
                 let label = ellipsize(&safe(label), column);
                 let prefix = safe(prefix);
                 let suffix = safe(suffix);
-                let bar = meter_with_theme(*percent, *cells, active_theme, styled);
+                let bar =
+                    meter_with_level_and_theme(*percent, *level, *cells, active_theme, styled);
                 let meter_part = if suffix.is_empty() {
                     bar
                 } else {
@@ -324,6 +363,50 @@ mod tests {
         assert_eq!(
             lines[3],
             format!("             {}{}  45%", "━".repeat(6), "─".repeat(6))
+        );
+    }
+
+    #[test]
+    fn meter_field_with_level_follows_canonical_context_level_bands() {
+        use builder_core::domain::context::ContextLevel;
+
+        let dark = theme::Theme::dark_truecolor();
+        // Low percentage (55%) at Critical (e.g., compact_at_percent = 50) uses danger color.
+        let crit_rows = [meter_field_with_level(
+            "Budget",
+            "55k / 100k",
+            55,
+            ContextLevel::Critical,
+            10,
+            "55%",
+        )];
+        let crit_row = render_with_theme("Status", "", &crit_rows, 80, dark, true)
+            .lines()
+            .nth(2)
+            .expect("meter row")
+            .to_owned();
+        assert!(
+            crit_row.contains(&dark.fg_code(dark.palette.danger)),
+            "expected danger color for ContextLevel::Critical: {crit_row:?}"
+        );
+
+        // Higher percentage (72%) at Ok (e.g., compact_at_percent = 95) uses success color.
+        let ok_rows = [meter_field_with_level(
+            "Budget",
+            "72k / 100k",
+            72,
+            ContextLevel::Ok,
+            10,
+            "72%",
+        )];
+        let ok_row = render_with_theme("Status", "", &ok_rows, 80, dark, true)
+            .lines()
+            .nth(2)
+            .expect("meter row")
+            .to_owned();
+        assert!(
+            ok_row.contains(&dark.fg_code(dark.palette.success)),
+            "expected success color for ContextLevel::Ok: {ok_row:?}"
         );
     }
 

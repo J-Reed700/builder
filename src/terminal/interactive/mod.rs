@@ -56,6 +56,7 @@ use builder_app::{
 };
 use builder_config::{self as config, Config, ProfileOverrides, Stack, TypedFlags};
 use builder_core::domain::protocol::{Message, Role};
+use builder_core::domain::session::TurnRepository;
 use builder_provider::Endpoint;
 use builder_store::Store;
 use console::style;
@@ -93,7 +94,7 @@ pub(crate) async fn run(
         agent.workspace.root().to_path_buf(),
         options.home.clone(),
     );
-    let mut chat = chat::Chat::open(agent, store, options)?;
+    let mut chat = chat::Chat::open(agent, store, options).await?;
     let start_outcome = chat.run_session_start().await;
     if let Some(ctx) = start_outcome.joined_context() {
         tui::out::notice(&ctx);
@@ -428,39 +429,95 @@ pub(crate) fn prepare_images<P>(
     }
 }
 
+/// The turn the session's latest message from a user started, for the
+/// full-screen transcript: what is shown from here on is taken back with it.
+pub(crate) fn mark_turn(store: &Store, session: &str) {
+    if tui::is_active()
+        && let Ok(seq) = store.rewind_cutoff_seq(session, 1)
+    {
+        tui::mark_turn(seq);
+    }
+}
+
+/// The card of a saved message the composer did not show itself, such as a
+/// queued one: hides raw expanded `<attached_file>` bodies behind a compact
+/// badge while keeping the person's prompt text intact.
+fn user_card_text(prepared: &images::Prepared) -> String {
+    let typed = prepared
+        .text
+        .find(ATTACHED_FILE)
+        .map_or(prepared.text.as_str(), |idx| &prepared.text[..idx])
+        .trim_end();
+    let attached_files = prepared.text.matches(ATTACHED_FILE).count();
+    let mut badges = Vec::new();
+    if attached_files > 0 {
+        badges.push(format!(
+            "{attached_files} {} attached",
+            if attached_files == 1 { "file" } else { "files" }
+        ));
+    }
+    if !prepared.images.is_empty() {
+        badges.push(format!(
+            "{} {}",
+            prepared.images.len(),
+            if prepared.images.len() == 1 {
+                "image"
+            } else {
+                "images"
+            }
+        ));
+    }
+    if badges.is_empty() {
+        typed.to_owned()
+    } else if typed.is_empty() {
+        format!("[{}]", badges.join(" · "))
+    } else {
+        format!("{typed}\n[{}]", badges.join(" · "))
+    }
+}
+
 /// Send the message with optional per-turn runtime context (e.g. from
-/// `UserPromptSubmit` hooks), printing one transcript line per attached picture.
+/// `UserPromptSubmit` hooks), pushing the user card in TUI mode once durably
+/// committed and printing one transcript line per attached picture. `shown` is
+/// the card's text when the person saw something shorter than what is sent.
 pub(crate) fn submit_prepared_with_context<P: builder_provider::Provider>(
     agent: &Agent<P>,
     store: &mut Store,
     prepared: images::Prepared,
     context: Option<&str>,
+    shown: Option<&str>,
 ) -> Result<()> {
-    agent.submit_with_images_and_context(
+    let submitted = agent.submit_with_images_and_context(
         store,
         &prepared.text,
         prepared.images.clone(),
         context,
-    )?;
-    for image in &prepared.images {
+    );
+    if builder_app::agent::in_journal(&submitted) {
         if tui::is_active() {
-            tui::out::notice(format!("attached {}", ui::safe(&image.summary())));
-            continue;
+            mark_turn(store, &agent.session);
+            tui::push_user_message(shown.map_or_else(|| user_card_text(&prepared), str::to_owned));
         }
-        eprintln!(
-            "  {} {}",
-            style("attached").dim(),
-            ui::safe(&image.summary())
-        );
-        eprintln!(
-            "{}",
-            images::render_attachment_preview(
-                image,
-                builder::terminal::input::is_plain_terminal(false)
-            )
-        );
+        for image in &prepared.images {
+            if tui::is_active() {
+                tui::out::notice(format!("attached {}", ui::safe(&image.summary())));
+                continue;
+            }
+            eprintln!(
+                "  {} {}",
+                style("attached").dim(),
+                ui::safe(&image.summary())
+            );
+            eprintln!(
+                "{}",
+                images::render_attachment_preview(
+                    image,
+                    builder::terminal::input::is_plain_terminal(false)
+                )
+            );
+        }
     }
-    Ok(())
+    submitted
 }
 
 #[cfg(test)]

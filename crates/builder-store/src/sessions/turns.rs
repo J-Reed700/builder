@@ -286,6 +286,10 @@ impl TurnRepository for Store {
             "DELETE FROM turn_file_checkpoints WHERE session_id=?1 AND turn_id>=?2",
             params![id, cutoff_seq],
         )?;
+        tx.execute(
+            "UPDATE session_state SET mask_watermark=NULL, updated_at=?2 WHERE session_id=?1",
+            params![id, now()],
+        )?;
         // Keep the current filesystem state explicit when removing tool context.
         if had_tool_calls {
             let notice = if files_restored {
@@ -353,10 +357,11 @@ impl TurnRepository for Store {
             "DELETE FROM turn_file_checkpoints WHERE session_id=?1",
             [id],
         )?;
-        // Where the routing stood and what the model had seen were the old
-        // conversation's: a restart before the next save must not resume them.
+        // Where the routing stood, what the model had seen, and any pinned
+        // outbound observation masks were the old conversation's: a restart
+        // before the next save must not resume them.
         tx.execute(
-            "UPDATE session_state SET routing=NULL, observed=NULL, updated_at=?2 WHERE session_id=?1",
+            "UPDATE session_state SET routing=NULL, observed=NULL, mask_watermark=NULL, updated_at=?2 WHERE session_id=?1",
             params![id, now()],
         )?;
         touch(&tx, id)?;

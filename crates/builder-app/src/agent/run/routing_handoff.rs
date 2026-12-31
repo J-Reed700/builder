@@ -53,13 +53,21 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
         let Some(transition) = transition else {
             return Ok(false);
         };
+        let window = agent.effective_context().await;
+        let effort = agent.profile.reasoning_effort.map(|e| e.to_string());
         (self.emit)(AgentEvent::PhaseRouted {
             phase: transition.to_phase,
             profile: transition.to_profile,
             model: transition.to_model,
             same_endpoint: transition.same_endpoint,
             reason: transition.reason,
+            context_tokens: window,
+            effort,
         });
+        if let Ok(messages) = self.store.messages(&agent.session) {
+            let accounting = agent.context_accounting(&*self.store, &messages, window);
+            (self.emit)(AgentEvent::ContextUpdated(accounting));
+        }
         if let Some(fit) = agent.context_fit().await {
             (self.emit)(AgentEvent::MemoryNotice(fit.notice()));
         }
@@ -71,7 +79,6 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
         ))
         .await;
         *self.allowance = OutputAllowance::new(agent.profile.max_output_tokens);
-        let window = agent.effective_context().await;
         crate::agent::request_notes::announce(
             &agent.notes_shown,
             &agent.profile,

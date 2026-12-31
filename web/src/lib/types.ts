@@ -31,6 +31,19 @@ export interface SnapshotUsage {
   tok_per_sec?: number | null;
 }
 
+/** The server's count of what the next request takes, in tokens. */
+export interface ContextAccounting {
+  conversation: number;
+  images: number;
+  overhead: number;
+  reserved_output: number;
+  window: number;
+  compact_at_percent: number;
+  calibrated: boolean;
+  /** False between runs when the window is only the profile's assumption. */
+  window_known?: boolean;
+}
+
 export interface TodoItem {
   id?: string;
   content: string;
@@ -57,6 +70,7 @@ export interface RunSnapshot {
   todos?: TodoPayload | null;
   approval?: ApprovalRequest | null;
   usage?: SnapshotUsage;
+  context?: ContextAccounting | null;
   error?: string | null;
 }
 
@@ -247,6 +261,7 @@ export interface SessionInfoResponse {
   tip?: number;
   approval_locked?: boolean;
   plan_mode?: boolean;
+  context?: ContextAccounting | null;
   todos?: TodoPayload | null;
   folder?: string;
   pending?: boolean;

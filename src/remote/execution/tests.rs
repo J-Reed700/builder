@@ -548,3 +548,117 @@ async fn sse_events_emits_initial_and_live_updates_and_closes_on_shutdown() {
         .unwrap();
     assert!(ended.is_none());
 }
+
+#[test]
+fn remote_session_view_and_snapshot_expose_canonical_context_and_ignore_auxiliary_usage() {
+    use crate::remote::{Run, Snapshot, execution::events::event_update, locked};
+    use builder_app::agent::AgentEvent;
+    use builder_core::domain::{
+        context::ContextAccounting,
+        protocol::{Message, Role, Usage},
+        session::{JournalRepository, SessionRepository},
+    };
+    use std::sync::{Mutex, atomic::AtomicBool};
+
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    Config::default().save(home.path()).unwrap();
+    let config = Config::load(home.path()).unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let id = store
+        .create("ctx-parity", "local", workspace.path(), "You are Buildog.")
+        .unwrap();
+    store
+        .append(&id, &Message::text(Role::User, "hello world"))
+        .unwrap();
+    let session = store.session(&id).unwrap();
+    let options = RemoteOptions {
+        home: home.path().into(),
+        config_home: home.path().into(),
+        workspace: workspace.path().into(),
+        ..options_with_approval(ApprovalMode::Ask)
+    };
+    let view = crate::remote::session::view(&options, &config, &store, &session).unwrap();
+    let ctx: ContextAccounting = serde_json::from_value(view["context"].clone())
+        .expect("GET /api/sessions/{id} includes context");
+    assert!(ctx.window > 0);
+    assert!(ctx.conversation > 0);
+    assert!(ctx.reserved_output > 0);
+    // Nothing gives this profile a window, so the one counted against is only
+    // the default, and the page is told so.
+    assert_eq!(view["context"]["window_known"], false);
+
+    // Live Snapshot updates via ContextUpdated, ignores AuxiliaryUsage, and
+    // formats AutoCompact / Compacting / Compacted notices with real numbers.
+    let run = Run {
+        snapshot: Mutex::new(Snapshot::default()),
+        done: AtomicBool::new(false),
+    };
+    let updated = ContextAccounting {
+        conversation: 60_000,
+        images: 4_000,
+        overhead: 8_000,
+        reserved_output: 8_000,
+        window: 100_000,
+        compact_at_percent: 80,
+        calibrated: true,
+    };
+    event_update(&run, AgentEvent::ContextUpdated(updated));
+    assert_eq!(locked(&run.snapshot).context, Some(updated));
+
+    event_update(
+        &run,
+        AgentEvent::AuxiliaryUsage {
+            model: "m".into(),
+            local: true,
+            usage: Usage {
+                prompt_tokens: Some(1_234),
+                completion_tokens: Some(56),
+                ..Usage::default()
+            },
+        },
+    );
+    assert_eq!(locked(&run.snapshot).usage.prompt_tokens, None);
+    assert_eq!(locked(&run.snapshot).context, Some(updated));
+
+    event_update(
+        &run,
+        AgentEvent::AutoCompact {
+            conversation: 60_000,
+            images: 4_000,
+            overhead: 8_000,
+            reserved: 8_000,
+            threshold: 80_000,
+            context_tokens: 100_000,
+        },
+    );
+    event_update(
+        &run,
+        AgentEvent::Compacting {
+            before: 64_000,
+            context_tokens: 100_000,
+        },
+    );
+    event_update(
+        &run,
+        AgentEvent::Compacted {
+            before: 64_000,
+            after: 18_000,
+            context_tokens: 100_000,
+        },
+    );
+    let notices: Vec<String> = locked(&run.snapshot).notices.iter().cloned().collect();
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.contains("80%") && n.contains("80.0k")),
+        "{notices:?}"
+    );
+    assert!(notices.iter().any(|n| n.contains("64.0k")), "{notices:?}");
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.contains("64.0k") && n.contains("18.0k")),
+        "{notices:?}"
+    );
+}

@@ -112,8 +112,27 @@ impl Paint {
 
     fn context(&self, state: &TuiState) -> Vec<Row> {
         let ink = self.ink;
-        let used = state.meta.context_used;
         let count = |tokens: usize| compact_count(tokens as u64);
+        if let Some(ctx) = state.meta.context.filter(|c| c.window > 0) {
+            let percent = ctx.budget_percent();
+            let meter = ink.meter(
+                percent,
+                self.width,
+                ink.context_level(ctx.level()),
+                ink.sidebar,
+            );
+            let tokens = format!(
+                "{} of {} tokens",
+                count(ctx.budget_used()),
+                count(ctx.window)
+            );
+            return vec![
+                self.title("Context", format!("{percent}%")),
+                (Line::from(meter.to_vec()), Line::default()),
+                (self.text(tokens, ink.muted), Line::default()),
+            ];
+        }
+        let used = state.meta.context_used;
         let Some(limit) = state.meta.context_limit.filter(|&limit| limit > 0) else {
             let figure = format!("{} tokens", count(used));
             return vec![self.title("Context", figure)];

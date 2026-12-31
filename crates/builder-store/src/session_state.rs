@@ -21,6 +21,22 @@ CREATE TABLE IF NOT EXISTS session_state (
 );
 PRAGMA user_version=25;";
 
+/// Schema 27: persist pinned outbound observation masks per session so fresh
+/// agents (remote runs, manual `/compact` workers, `buildog resume`) share the
+/// exact same KV-cache-safe masked prefix.
+pub(super) fn add_mask_watermark(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    let present: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('session_state') WHERE name='mask_watermark')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !present {
+        tx.execute_batch("ALTER TABLE session_state ADD COLUMN mask_watermark TEXT;")?;
+    }
+    tx.execute_batch("PRAGMA user_version=27;")?;
+    Ok(())
+}
+
 /// The columns of `session_state`, named here once so a write can only name
 /// one of them.
 #[derive(Clone, Copy)]
@@ -28,6 +44,7 @@ enum Column {
     Routing,
     Approval,
     Observed,
+    MaskWatermark,
 }
 
 impl Column {
@@ -36,6 +53,7 @@ impl Column {
             Self::Routing => "routing",
             Self::Approval => "approval",
             Self::Observed => "observed",
+            Self::MaskWatermark => "mask_watermark",
         }
     }
 }
@@ -125,5 +143,105 @@ impl SessionStateRepository for Store {
         Ok(self
             .parsed_state(session, Column::Observed)?
             .unwrap_or_default())
+    }
+
+    fn save_mask_watermark(
+        &mut self,
+        session: &str,
+        pinned: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        if pinned.is_empty() {
+            let tx = self.journal_transaction()?;
+            let known: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)",
+                [session],
+                |r| r.get(0),
+            )?;
+            ensure!(known, "Unknown session '{session}'");
+            tx.execute(
+                "UPDATE session_state SET mask_watermark=NULL, updated_at=?2 WHERE session_id=?1",
+                params![session, now()],
+            )?;
+            tx.commit()?;
+            return Ok(());
+        }
+        self.write_state(
+            session,
+            Column::MaskWatermark,
+            &serde_json::to_string(pinned)?,
+        )
+    }
+
+    fn mask_watermark(&self, session: &str) -> Result<BTreeMap<String, String>> {
+        Ok(self
+            .parsed_state(session, Column::MaskWatermark)?
+            .unwrap_or_default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use builder_core::domain::protocol::{Message, Role};
+    use builder_core::domain::session::{JournalRepository, SessionRepository, TurnRepository};
+
+    #[test]
+    fn mask_watermark_persists_and_clears_atomically_on_checkpoint_rewind_and_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let version: u32 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 27);
+
+        let session = store
+            .create("wm", "local", dir.path(), "You are Buildog.")
+            .unwrap();
+        store
+            .append(&session, &Message::text(Role::User, "first"))
+            .unwrap();
+        store
+            .append(&session, &Message::text(Role::Assistant, "ok"))
+            .unwrap();
+
+        let pinned = BTreeMap::from([
+            ("call_1".to_owned(), "[folded 1]".to_owned()),
+            ("call_2".to_owned(), "[folded 2]".to_owned()),
+        ]);
+        store.save_mask_watermark(&session, &pinned).unwrap();
+        assert_eq!(store.mask_watermark(&session).unwrap(), pinned);
+
+        // Checkpoint clears persisted mask_watermark atomically.
+        let current = store.messages(&session).unwrap();
+        store
+            .checkpoint(
+                &session,
+                &current,
+                &[
+                    Message::text(Role::System, "You are Buildog."),
+                    Message::text(Role::Assistant, "[Compacted handoff]\nsummary"),
+                ],
+            )
+            .unwrap();
+        assert!(store.mask_watermark(&session).unwrap().is_empty());
+
+        // Rewind clears persisted mask_watermark atomically.
+        store
+            .append(&session, &Message::text(Role::User, "second"))
+            .unwrap();
+        store
+            .append(&session, &Message::text(Role::Assistant, "done"))
+            .unwrap();
+        store.save_mask_watermark(&session, &pinned).unwrap();
+        assert_eq!(store.mask_watermark(&session).unwrap().len(), 2);
+        store.rewind_turns(&session, 1, false, false).unwrap();
+        assert!(store.mask_watermark(&session).unwrap().is_empty());
+
+        // Clear clears persisted mask_watermark atomically.
+        store.save_mask_watermark(&session, &pinned).unwrap();
+        assert_eq!(store.mask_watermark(&session).unwrap().len(), 2);
+        store.clear(&session).unwrap();
+        assert!(store.mask_watermark(&session).unwrap().is_empty());
     }
 }

@@ -310,6 +310,21 @@ pub fn discard_cancelled_turn() {
     });
 }
 
+/// Say that what is shown from here on belongs to the turn that message `seq`
+/// of the journal started.
+pub fn mark_turn(seq: i64) {
+    with_active(|active| active.state.mark_turn(seq));
+}
+
+/// Remove what the turns from message `cutoff` of the journal on showed
+/// (`/undo`, `/rewind`). Call it before saying what was taken back.
+pub fn rewind_to(cutoff: i64) {
+    with_active(|active| {
+        active.state.rewind_to(cutoff);
+        flush_locked(active);
+    });
+}
+
 /// Mark the start of a new agent turn.
 pub fn start_turn() {
     with_active(|active| {
@@ -633,6 +648,7 @@ mod tests {
             approval_label: "auto · all tools approved".into(),
             plan_mode: false,
             paused: false,
+            context: None,
             context_used: 18_400,
             context_limit: Some(131_072),
             routing_summary: vec![
