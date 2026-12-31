@@ -130,11 +130,23 @@ pub fn peek_queued_prompts() -> Vec<String> {
 }
 
 /// What has been typed during the turn and not queued yet, the cell its cursor
-/// is in, and the commands that match it.
-pub fn typed_ahead() -> (String, usize, Vec<PopupRow>) {
+/// is in, the commands that match it, and whether the command palette is open.
+pub fn typed_ahead() -> (String, usize, Vec<PopupRow>, bool) {
     let queue = prompt_queue().lock().unwrap_or_else(|e| e.into_inner());
     let (preview, cursor) = queue.draft_preview();
-    (preview, cursor, queue.menu())
+    (preview, cursor, queue.menu(), queue.is_palette_open())
+}
+
+/// Open or close the live-turn command palette (`Ctrl+K` / clicking `^K commands`).
+pub fn toggle_turn_palette() {
+    let mut queue = prompt_queue().lock().unwrap_or_else(|e| e.into_inner());
+    queue.toggle_palette();
+}
+
+/// Close the live-turn command palette if open, restoring any saved type-ahead draft.
+pub fn close_turn_palette() -> bool {
+    let mut queue = prompt_queue().lock().unwrap_or_else(|e| e.into_inner());
+    queue.close_palette()
 }
 
 /// Put the queued prompts back into the draft the next composer opens with.
@@ -1413,6 +1425,14 @@ impl Composer {
     }
 
     fn handle_panel_key(&mut self, key: KeyEvent, ctrl: bool) -> Outcome {
+        if ctrl && matches!(key.code, KeyCode::Char('k' | 'K')) {
+            self.panel.focused = false;
+            self.toggle_palette();
+            return Outcome::Continue;
+        }
+        if ctrl && matches!(key.code, KeyCode::Char('b' | 'B')) {
+            return Outcome::BackgroundForeground;
+        }
         if ctrl && key.code == KeyCode::Char('c') {
             self.panel.focused = false;
             return Outcome::Continue;
@@ -1465,15 +1485,7 @@ impl Composer {
             'b' => return Outcome::BackgroundForeground,
             'g' => return Outcome::ExternalEditor,
             'j' => self.insert("\n"),
-            'k' => {
-                if self.palette.is_some()
-                    || self.buffer.draft.cursor == self.buffer.draft.atoms.len()
-                {
-                    self.toggle_palette();
-                } else {
-                    self.buffer.kill_to_eol();
-                }
-            }
+            'k' => self.toggle_palette(),
             'o' => self.toggle_tools(),
             't' => self.toggle_agents(),
             'r' => self.start_reverse_search(),
@@ -1878,7 +1890,7 @@ mod tests {
         let mut editor = Composer::default();
         editor.insert("alpha beta gamma");
         editor.handle(key(KeyCode::Left, KeyModifiers::ALT), 80);
-        editor.handle(key(KeyCode::Char('k'), KeyModifiers::CONTROL), 80);
+        editor.handle(key(KeyCode::Char('d'), KeyModifiers::ALT), 80);
         assert_eq!(editor.buffer.content(), "alpha beta ");
 
         editor.handle(key(KeyCode::Backspace, KeyModifiers::ALT), 80);
@@ -2103,6 +2115,22 @@ mod tests {
         release.kind = KeyEventKind::Release;
         editor.handle(Event::Key(release), 80);
         assert!(editor.buffer.is_empty());
+
+        // Ctrl+K opens the palette even when cursor is mid-line and restores the draft on Esc.
+        editor.insert("alpha beta gamma");
+        editor.handle(key(KeyCode::Left, KeyModifiers::ALT), 80);
+        editor.handle(ctrl_k(), 80);
+        assert!(editor.palette.is_some());
+        assert!(!editor.popup_rows().is_empty());
+        editor.handle(key(KeyCode::Esc, KeyModifiers::NONE), 80);
+        assert!(editor.palette.is_none());
+        assert_eq!(editor.buffer.content(), "alpha beta gamma");
+
+        // Ctrl+K also opens the palette when the subagent panel is focused.
+        editor.panel.focused = true;
+        editor.handle(ctrl_k(), 80);
+        assert!(!editor.panel.focused);
+        assert!(editor.palette.is_some());
     }
 
     #[test]

@@ -312,11 +312,11 @@ pub fn discard_cancelled_turn() {
 
 /// Mark the start of a new agent turn.
 pub fn start_turn() {
+    crate::terminal::input::close_turn_palette();
     with_active(|active| {
         active.state.composer_active = false;
         // A queued prompt can start a turn while another is being typed.
         load_typeahead(&mut active.state);
-        active.state.composer.palette_open = false;
         active.state.composer.subagent_dock_lines.clear();
         active.state.composer.panel_lines.clear();
         active.state.composer.tools_label.clear();
@@ -345,16 +345,21 @@ pub fn on_agent_event(event: AgentEvent) {
 /// Update live turn type-ahead input & queued prompt previews while a turn runs.
 pub fn sync_turn_typeahead() {
     with_active(|active| {
+        let was_open = active.state.composer.palette_open;
         load_typeahead(&mut active.state);
+        if was_open != active.state.composer.palette_open {
+            active.screen.invalidate();
+        }
         flush_locked(active);
     });
 }
 
 fn load_typeahead(state: &mut TuiState) {
-    let (draft, cursor, menu) = crate::terminal::input::typed_ahead();
+    let (draft, cursor, menu, palette_open) = crate::terminal::input::typed_ahead();
     state.live_turn_input = draft;
     state.live_turn_cursor = cursor;
     state.composer.popup_rows = menu;
+    state.composer.palette_open = palette_open;
     state.composer.queued_prompts = crate::terminal::input::peek_queued_prompts();
 }
 
@@ -379,9 +384,14 @@ pub fn set_compaction(progress: Option<(String, f64)>) {
 
 /// Mark the current agent turn finished.
 pub fn finish_turn(interrupted: bool) {
+    let had_palette = crate::terminal::input::close_turn_palette();
     with_active(|active| {
         active.state.finish_turn(interrupted);
         active.state.clear_typeahead();
+        active.state.composer.palette_open = false;
+        if had_palette {
+            active.screen.invalidate();
+        }
         sync_live_subagent_dock(active);
         flush_locked(active);
     });

@@ -25,6 +25,8 @@ pub struct PromptQueue {
     cursor: usize,
     /// The command chosen in the menu, counted from its first.
     completion: usize,
+    /// Draft and cursor put aside while the live-turn `Ctrl+K` command palette is open.
+    palette: Option<(String, usize)>,
     queued_bytes: usize,
 }
 
@@ -58,6 +60,47 @@ impl PromptQueue {
         }
     }
 
+    /// Whether the live-turn command palette (`Ctrl+K`) is currently open.
+    pub fn is_palette_open(&self) -> bool {
+        self.palette.is_some()
+    }
+
+    /// Open or close the live-turn command palette, preserving the in-progress draft.
+    pub fn toggle_palette(&mut self) {
+        if self.close_palette() {
+            return;
+        }
+        let saved = (std::mem::take(&mut self.draft), self.cursor);
+        self.palette = Some(saved);
+        self.draft = "/".to_owned();
+        self.cursor = 1;
+        self.completion = 0;
+    }
+
+    /// Close the live-turn command palette and restore the saved type-ahead draft.
+    pub fn close_palette(&mut self) -> bool {
+        let Some((draft, cursor)) = self.palette.take() else {
+            return false;
+        };
+        self.draft = draft;
+        self.cursor = cursor.min(self.draft.len());
+        self.completion = 0;
+        true
+    }
+
+    fn suggestions(&self) -> Vec<super::commands::Suggestion> {
+        if self.palette.is_some() {
+            let trimmed = self.draft.trim_start();
+            if trimmed.starts_with('/') {
+                command_suggestions(&self.draft)
+            } else {
+                command_suggestions(&format!("/{trimmed}"))
+            }
+        } else {
+            command_suggestions(&self.draft)
+        }
+    }
+
     /// [`feed_event`](Self::feed_event) where the draft and its menu are on the
     /// screen: Up and Down choose a command or, with nothing typed, Up takes
     /// back the last queued prompt. Tab and Enter complete as in the composer.
@@ -65,7 +108,69 @@ impl PromptQueue {
         if let Event::Key(key) = event
             && key.kind != KeyEventKind::Release
         {
-            let options = command_suggestions(&self.draft);
+            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+            if ctrl && matches!(key.code, KeyCode::Char('k' | 'K')) {
+                self.toggle_palette();
+                return None;
+            }
+            if self.palette.is_some() {
+                if key.code == KeyCode::Esc
+                    || (ctrl && matches!(key.code, KeyCode::Char('c' | 'C')))
+                {
+                    self.close_palette();
+                    return None;
+                }
+                let options = self.suggestions();
+                let count = options.len();
+                match key.code {
+                    KeyCode::Up if count > 0 => {
+                        self.completion = (self.completion + count - 1) % count;
+                        return None;
+                    }
+                    KeyCode::Down if count > 0 => {
+                        self.completion = (self.completion + 1) % count;
+                        return None;
+                    }
+                    KeyCode::Tab if count > 0 => {
+                        let chosen = &options[self.completion % count].insert;
+                        self.draft.clone_from(chosen);
+                        self.cursor = self.draft.len();
+                        self.completion = 0;
+                        return None;
+                    }
+                    KeyCode::Enter
+                        if !key
+                            .modifiers
+                            .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
+                    {
+                        if count > 0 {
+                            let chosen = &options[self.completion % count].insert;
+                            if self.draft != *chosen {
+                                self.draft.clone_from(chosen);
+                                self.cursor = self.draft.len();
+                                self.completion = 0;
+                                return None;
+                            }
+                        }
+                        let line = format!("/{}", self.draft.trim().trim_start_matches('/'));
+                        let name = line.split_whitespace().next().unwrap_or_default();
+                        crate::terminal::ui::find_for_help(name)?;
+                        self.draft = line;
+                        self.cursor = self.draft.len();
+                        let committed = self.commit_draft();
+                        self.close_palette();
+                        return committed;
+                    }
+                    KeyCode::Char('/') if !ctrl && self.draft.trim() == "/" => {
+                        return None;
+                    }
+                    _ => {}
+                }
+                self.completion = 0;
+                self.edit(key);
+                return None;
+            }
+            let options = self.suggestions();
             let count = options.len();
             match key.code {
                 KeyCode::Up if self.draft.is_empty() => {
@@ -238,6 +343,7 @@ impl PromptQueue {
 
     /// Drain the unsubmitted partial `draft` back to the composer buffer.
     pub fn take_draft(&mut self) -> String {
+        self.close_palette();
         let draft = std::mem::take(&mut self.draft);
         self.cursor = 0;
         draft.trim_end_matches('\n').to_owned()
@@ -263,12 +369,13 @@ impl PromptQueue {
 
     /// The commands that match the draft.
     pub fn menu(&self) -> Vec<PopupRow> {
-        format_popup_rows(&command_suggestions(&self.draft), self.completion)
+        format_popup_rows(&self.suggestions(), self.completion)
     }
 
     /// Put the queued prompts back into the draft, ahead of what is still being
     /// typed: the turn they waited for stopped, so they are not sent unseen.
     pub fn recall(&mut self) {
+        self.close_palette();
         if self.entries.is_empty() {
             return;
         }
@@ -461,13 +568,60 @@ mod tests {
         press(&mut queue, KeyCode::Left);
         queue.feed_shown(&ctrl('w'));
         assert_eq!(queue.draft_preview(), draft("one  ⏎ xcaf", 4));
-        queue.feed_shown(&ctrl('k'));
+        queue.feed_event(&ctrl('k'));
         assert_eq!(queue.draft_preview(), draft("one xcaf", 4));
-        queue.feed_shown(&ctrl('k'));
+        queue.feed_event(&ctrl('k'));
         assert_eq!(queue.draft_preview(), draft("one ", 4));
         queue.feed_shown(&key(KeyCode::Left, KeyModifiers::ALT));
         press(&mut queue, KeyCode::Delete);
         queue.feed_shown(&key(KeyCode::Right, KeyModifiers::ALT));
         assert_eq!(queue.draft_preview(), draft("ne ", 2));
+    }
+
+    #[test]
+    fn ctrl_k_opens_command_palette_and_queues_commands_during_turn() {
+        let ctrl = |c| key(KeyCode::Char(c), KeyModifiers::CONTROL);
+        let mut queue = PromptQueue::default();
+        queue.feed_shown(&Event::Paste("follow up task".into()));
+        press(&mut queue, KeyCode::Left);
+        press(&mut queue, KeyCode::Left);
+        assert_eq!(queue.draft_preview(), draft("follow up task", 12));
+
+        // Ctrl+K opens the command palette even with cursor mid-line and lists commands.
+        queue.feed_shown(&ctrl('k'));
+        assert!(queue.is_palette_open());
+        assert_eq!(queue.draft_preview(), draft("/", 1));
+        assert!(!queue.menu().is_empty());
+
+        // Typing filters commands; Esc closes palette and restores saved draft & cursor.
+        for c in "stat".chars() {
+            press(&mut queue, KeyCode::Char(c));
+        }
+        assert!(queue.menu()[0].text.contains("/status"));
+        press(&mut queue, KeyCode::Esc);
+        assert!(!queue.is_palette_open());
+        assert_eq!(queue.draft_preview(), draft("follow up task", 12));
+
+        // Opening again, completing, and pressing Enter queues the command and restores draft.
+        queue.feed_shown(&ctrl('k'));
+        for c in "stat".chars() {
+            press(&mut queue, KeyCode::Char(c));
+        }
+        assert_eq!(press(&mut queue, KeyCode::Enter), None);
+        assert_eq!(queue.draft_preview().0.trim(), "/status");
+        assert_eq!(
+            press(&mut queue, KeyCode::Enter).as_deref(),
+            Some("/status")
+        );
+        assert!(!queue.is_palette_open());
+        assert_eq!(queue.previews(), ["/status"]);
+        assert_eq!(queue.draft_preview(), draft("follow up task", 12));
+
+        // Unknown text in palette is not queued; take_draft closes palette and returns real draft.
+        queue.feed_shown(&ctrl('k'));
+        queue.feed_shown(&Event::Paste("zzqqxx".into()));
+        assert_eq!(press(&mut queue, KeyCode::Enter), None);
+        assert_eq!(queue.take_draft(), "follow up task");
+        assert!(!queue.is_palette_open());
     }
 }
