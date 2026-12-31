@@ -48,7 +48,7 @@ import type {
   WorktreeSummary,
 } from './types';
 
-const TOKEN_STORAGE_KEY = 'builder-remote-token';
+const TOKEN_STORAGE_KEY = 'buildog-remote-token';
 const REQUEST_TIMEOUT_MS = 12_000;
 const SSE_SILENCE_MS = 40_000;
 const SSE_RETRY_MIN_MS = 3_000;
@@ -168,7 +168,7 @@ export async function apiRequest<T>(
   const response = await fetch(`/api/${path}`, {
     method: body !== undefined ? 'POST' : 'GET',
     headers: {
-      'X-Builder-Token': activeToken,
+      'X-Buildog-Token': activeToken,
       ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
     },
     body: body !== undefined ? JSON.stringify(body) : undefined,
@@ -803,7 +803,7 @@ export function connectEventStream(handlers: {
       const response = await fetch('/api/events', {
         method: 'GET',
         headers: {
-          'X-Builder-Token': activeToken,
+          'X-Buildog-Token': activeToken,
           Accept: 'text/event-stream',
         },
         signal: currentController.signal,

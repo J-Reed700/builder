@@ -279,7 +279,7 @@ fn push_closing_handle(handles: &mut Vec<JoinHandle<()>>, handle: JoinHandle<()>
 impl Desktop {
     /// Find Buildog's folders and tidy them, as the command line does.
     pub fn load() -> Result<Self> {
-        let chosen = std::env::var_os("BUILDER_HOME").map(PathBuf::from);
+        let chosen = std::env::var_os("BUILDOG_HOME").map(PathBuf::from);
         let home = builder_config::home(chosen.clone())?;
         let config_home = builder_config::location::directory(chosen.as_deref())?;
         builder_provider::local_server::set_default_home(home.clone());
@@ -702,12 +702,12 @@ fn open_window(app: &AppHandle, project: &Project, origin: &Url) -> Result<()> {
     Ok(())
 }
 
-/// What the page knows before it starts. The presence of `builderDesktop` is
+/// What the page knows before it starts. The presence of `buildogDesktop` is
 /// how it knows that it runs in this app.
 fn introduction(project: &Project, light: Option<bool>) -> String {
     let token = serde_json::json!(project.control.token());
     let mut script = format!(
-        "Object.defineProperty(window, 'builderDesktop', {{ value: Object.freeze({{ \
+        "Object.defineProperty(window, 'buildogDesktop', {{ value: Object.freeze({{ \
            token: {token}, \
            invoke: (command, args) => window.__TAURI_INTERNALS__.invoke(command, args) }}) }});"
     );
@@ -718,7 +718,7 @@ fn introduction(project: &Project, light: Option<bool>) -> String {
         script.push_str(&format!(
             "if (!sessionStorage.getItem('themed')) {{ \
                sessionStorage.setItem('themed', '1'); \
-               localStorage.setItem('builder-remote-theme', '{theme}'); }}"
+               localStorage.setItem('buildog-remote-theme', '{theme}'); }}"
         ));
     }
     script

@@ -93,7 +93,7 @@ pub(super) fn should_refresh(root: &Path, path: &Path) -> bool {
             component.as_os_str().to_str(),
             Some(
                 ".git"
-                    | ".builder"
+                    | ".buildog"
                     | "target"
                     | "node_modules"
                     | "vendor"

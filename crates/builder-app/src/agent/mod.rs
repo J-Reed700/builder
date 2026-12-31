@@ -147,7 +147,7 @@ pub const SYSTEM_WITHOUT_SUBAGENTS: &str = system_prompt!(
 /// round. It is a user-role message only because chat templates accept system
 /// messages at the start alone; the label keeps the model from reading it as a
 /// new instruction. Tests and tooling skip messages that start with it.
-pub const RUNTIME_CONTEXT_HEADER: &str = "[Builder runtime context, not a user request: reference for this round only; the conversation above is the task]";
+pub const RUNTIME_CONTEXT_HEADER: &str = "[Buildog runtime context, not a user request: reference for this round only; the conversation above is the task]";
 /// The words every plan-mode refusal starts with, spelled once for both
 /// constants below.
 macro_rules! plan_mode_refusal_prefix {
@@ -842,7 +842,7 @@ impl Agent<Endpoint> {
     /// `config` sets it up, utility calls on `small` (the profile
     /// `routing.small` resolves to, [`Self::route_utility_to`]), and the
     /// workspace's extensions (MCP servers and skills) through the one
-    /// trust-gated loader, so an untrusted workspace's `.builder/mcp.json` is
+    /// trust-gated loader, so an untrusted workspace's `.buildog/mcp.json` is
     /// never spawned. Extensions that fail to load leave the agent without
     /// them and do not stop it: the error comes back beside it, for the
     /// frontend to show.

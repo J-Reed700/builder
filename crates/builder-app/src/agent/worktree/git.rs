@@ -11,7 +11,7 @@ use std::{
     process::Command,
 };
 
-/// The lock on `.builder/worktrees/<id>.lock`, held by the process that owns
+/// The lock on `.buildog/worktrees/<id>.lock`, held by the process that owns
 /// worktree `<id>` for as long as it lives. The operating system releases it
 /// when that process ends, however it ends.
 #[derive(Debug)]
@@ -53,7 +53,7 @@ impl OwnerLock {
     }
 }
 
-/// Remove the worktrees under `.builder/worktrees` whose owner lock no live
+/// Remove the worktrees under `.buildog/worktrees` whose owner lock no live
 /// process holds: their process ended without removing them. A worktree with
 /// no lock file was made before owners were kept and is left alone, as it may
 /// belong to an older Builder that is still running.

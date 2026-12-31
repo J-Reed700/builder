@@ -11,7 +11,7 @@ with:
 - `latest.json`, which installed apps read once a day to find the new version
 - the command-line archives with checksums
 
-It also pushes the gateway image to `ghcr.io/j-reed700/builder-gateway`.
+It also pushes the gateway image to `ghcr.io/j-reed700/buildog-gateway`.
 
 Starting the workflow by hand builds the same files and attaches them to the run,
 without publishing anything.
@@ -29,7 +29,7 @@ key it was built for. The public half is in `desktop/tauri.conf.json`. Store the
 private half as a secret:
 
 ```sh
-gh secret set TAURI_SIGNING_PRIVATE_KEY < ~/.tauri/builder.key
+gh secret set TAURI_SIGNING_PRIVATE_KEY < ~/.tauri/buildog.key
 ```
 
 Keep a backup of that file. Without it, installed apps can never be updated again.

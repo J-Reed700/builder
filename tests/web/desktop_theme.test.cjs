@@ -13,7 +13,7 @@ describe('Tauri 2 Native Desktop Bridge & Studio Theme', () => {
   });
 
   afterEach(() => {
-    delete window.builderDesktop;
+    delete window.buildogDesktop;
     delete window.__TAURI_INTERNALS__;
     localStorage.clear();
     document.documentElement.removeAttribute('data-theme');
@@ -57,10 +57,10 @@ describe('Tauri 2 Native Desktop Bridge & Studio Theme', () => {
     );
     delete window.__TAURI_INTERNALS__;
 
-    // window.builderDesktop bridge (Main Project window)
+    // window.buildogDesktop bridge (Main Project window)
     const pageCalls = [];
     let failPorts = false;
-    window.builderDesktop = {
+    window.buildogDesktop = {
       token: 'desktop-host-token',
       invoke: jest.fn(async (cmd, args) => {
         pageCalls.push([cmd, args]);
@@ -137,7 +137,7 @@ describe('Tauri 2 Native Desktop Bridge & Studio Theme', () => {
     expect(events).toHaveLength(1);
   });
 
-  test('useStudioTheme detects stored/attribute/system theme, toggles, and syncs with builderDesktop', async () => {
+  test('useStudioTheme detects stored/attribute/system theme, toggles, and syncs with buildogDesktop', async () => {
     let rejectTheme = false;
     const invoke = jest.fn(async (cmd) => {
       if (cmd === 'page_theme' && rejectTheme) {
@@ -145,7 +145,7 @@ describe('Tauri 2 Native Desktop Bridge & Studio Theme', () => {
       }
       return null;
     });
-    window.builderDesktop = { token: 't', invoke };
+    window.buildogDesktop = { token: 't', invoke };
 
     let current = null;
     function Probe() {
@@ -169,7 +169,7 @@ describe('Tauri 2 Native Desktop Bridge & Studio Theme', () => {
     });
     expect(current.theme).toBe('dark');
     expect(document.documentElement.getAttribute('data-theme')).toBe('dark');
-    expect(localStorage.getItem('builder-remote-theme')).toBe('dark');
+    expect(localStorage.getItem('buildog-remote-theme')).toBe('dark');
     expect(invoke).toHaveBeenCalledWith('page_theme', {
       light: false,
       chosen: true,
@@ -187,7 +187,7 @@ describe('Tauri 2 Native Desktop Bridge & Studio Theme', () => {
     });
 
     // 2. From localStorage directly + matchMedia light fallback + storage error tolerance
-    localStorage.setItem('builder-remote-theme', 'dark');
+    localStorage.setItem('buildog-remote-theme', 'dark');
     await act(async () => {
       root = createRoot(div);
       root.render(React.createElement(Probe));

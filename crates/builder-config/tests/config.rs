@@ -512,21 +512,21 @@ fn local_endpoints_are_classified_by_one_function_for_urls_profiles_and_presets(
 fn validate_all_warns_on_missing_env_headers_and_literal_secret_env_refs() {
     let mut config = Config::default();
     let profile = config.profiles.get_mut("local").unwrap();
-    profile.api_key = Some(Secret::Literal("env:BUILDER_MISSING_API_KEY_TEST".into()));
+    profile.api_key = Some(Secret::Literal("env:BUILDOG_MISSING_API_KEY_TEST".into()));
     profile.headers.insert(
         "Authorization".into(),
-        Secret::Literal("Bearer ${BUILDER_MISSING_HEADER_REF_TEST}".into()),
+        Secret::Literal("Bearer ${BUILDOG_MISSING_HEADER_REF_TEST}".into()),
     );
     profile
         .env_headers
-        .insert("X-Tenant".into(), "BUILDER_MISSING_ENV_HEADER_TEST".into());
+        .insert("X-Tenant".into(), "BUILDOG_MISSING_ENV_HEADER_TEST".into());
 
     let issues = config.validate_all();
     let messages: Vec<&str> = issues.iter().map(|i| i.message.as_str()).collect();
     for var in [
-        "BUILDER_MISSING_API_KEY_TEST",
-        "BUILDER_MISSING_HEADER_REF_TEST",
-        "BUILDER_MISSING_ENV_HEADER_TEST",
+        "BUILDOG_MISSING_API_KEY_TEST",
+        "BUILDOG_MISSING_HEADER_REF_TEST",
+        "BUILDOG_MISSING_ENV_HEADER_TEST",
     ] {
         assert!(
             messages.iter().any(|m| m.contains(var)),

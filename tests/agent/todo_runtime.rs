@@ -62,7 +62,7 @@ fn todo_packet(messages: &[Message]) -> Option<&str> {
     messages
         .iter()
         .filter_map(|message| message.content.as_deref())
-        .find_map(|text| text.find("Builder todo list").map(|i| &text[i..]))
+        .find_map(|text| text.find("Buildog todo list").map(|i| &text[i..]))
 }
 
 struct Fixture {

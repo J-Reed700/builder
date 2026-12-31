@@ -5,7 +5,7 @@
 //! (filters, hooks, fsmonitor) or change the bytes that are stored, and the
 //! user's index, HEAD and refs are never touched. The objects and the index
 //! (kept so an unchanged file is not hashed again) live under
-//! `.builder/git-shadows`, out of reach of the repository's `git gc`; objects
+//! `.buildog/git-shadows`, out of reach of the repository's `git gc`; objects
 //! the repository already has are read from there instead of being copied.
 
 use anyhow::{Context, Result, bail, ensure};
@@ -21,7 +21,7 @@ use std::{
     time::UNIX_EPOCH,
 };
 
-pub(super) const SHADOW_SUBDIR: &str = ".builder/git-shadows";
+pub(super) const SHADOW_SUBDIR: &str = ".buildog/git-shadows";
 /// How long an undo record's content is kept.
 const KEEP_OBJECTS: &str = "--expire=2.weeks.ago";
 
@@ -149,7 +149,7 @@ impl ShadowRepo {
                 "--exclude-standard",
                 "--",
                 ".",
-                ":(exclude).builder",
+                ":(exclude).buildog",
             ]),
             None,
         )?)
@@ -164,7 +164,7 @@ impl ShadowRepo {
                 "--exclude-standard",
                 "--",
                 ".",
-                ":(exclude).builder",
+                ":(exclude).buildog",
             ]),
             None,
         ) {
@@ -441,11 +441,11 @@ fn run(command: &mut Command, stdin: Option<&[u8]>) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
-/// `.builder/git-shadows`, created if needed. The workspace may not be
+/// `.buildog/git-shadows`, created if needed. The workspace may not be
 /// trusted, so neither directory may lead somewhere else.
 pub(super) fn shadow_dir(root: &Path) -> Result<PathBuf> {
     let dir = root.join(SHADOW_SUBDIR);
-    refuse_symlink(&root.join(".builder"))?;
+    refuse_symlink(&root.join(".buildog"))?;
     refuse_symlink(&dir)?;
     fs::create_dir_all(&dir)?;
     Ok(dir)

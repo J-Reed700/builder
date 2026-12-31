@@ -152,7 +152,7 @@ impl Workspace {
                 || segment == "."
                 || segment == ".."
                 || segment.eq_ignore_ascii_case(".git")
-                || segment.eq_ignore_ascii_case(".builder")
+                || segment.eq_ignore_ascii_case(".buildog")
                 || segment.contains(['*', '?', '[', ']', '{', '}', '\\'])
             {
                 break;
@@ -174,7 +174,7 @@ impl Workspace {
             .sort_by_file_name(|a, b| a.cmp(b))
             .filter_entry(|entry| {
                 !entry.file_name().to_str().is_some_and(|name| {
-                    name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case(".builder")
+                    name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case(".buildog")
                 })
             })
             .build()

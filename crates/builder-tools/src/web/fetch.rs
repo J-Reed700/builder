@@ -39,7 +39,7 @@ pub struct WebFetchRequest {
 
 /// Fetch `request.url` safely with strict SSRF protection, bounded download
 /// size, HTML-to-Markdown conversion, secret redaction, and spill-to-disk
-/// bounding inside `workspace_root/.builder/tool-outputs/`.
+/// bounding inside `workspace_root/.buildog/tool-outputs/`.
 pub async fn web_fetch(workspace_root: &Path, request: &WebFetchRequest) -> Result<String> {
     web_fetch_with_policy(workspace_root, request, SsrfPolicy::Strict).await
 }
