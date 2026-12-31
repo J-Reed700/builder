@@ -1,0 +1,295 @@
+@import "tailwindcss";
+
+/* ============================================================================
+ * Buildog Studio — Obsidian Dark & Daylight Light Design System (Tailwind v4)
+ * ============================================================================ */
+
+:root {
+  color-scheme: dark;
+  --studio-bg: #090b10;
+  --studio-bg-subtle: #0e1118;
+  --studio-surface: #131722;
+  --studio-raised: #191f2d;
+  --studio-hover: #21283a;
+  --studio-selected: #1b243b;
+  --studio-ink: #eef2ff;
+  --studio-ink-soft: #cfd7e8;
+  --studio-muted: #8b95ad;
+  --studio-faint: #5f6a82;
+  --studio-line: rgba(255, 255, 255, 0.085);
+  --studio-line-strong: rgba(255, 255, 255, 0.16);
+  --studio-accent: #6c8cff;
+  --studio-accent-hover: #839eff;
+  --studio-accent-ink: #070a12;
+  --studio-accent-soft: rgba(108, 140, 255, 0.14);
+  --studio-accent-ring: rgba(108, 140, 255, 0.3);
+  --studio-cyan: #67e8f9;
+  --studio-cyan-soft: rgba(103, 232, 249, 0.13);
+  --studio-cyan-line: rgba(103, 232, 249, 0.3);
+  --studio-green: #34d399;
+  --studio-green-soft: rgba(52, 211, 153, 0.13);
+  --studio-green-line: rgba(52, 211, 153, 0.32);
+  --studio-amber: #fbbf24;
+  --studio-amber-soft: rgba(251, 191, 36, 0.12);
+  --studio-amber-line: rgba(251, 191, 36, 0.32);
+  --studio-rose: #fb7185;
+  --studio-rose-soft: rgba(251, 113, 133, 0.13);
+  --studio-rose-line: rgba(251, 113, 133, 0.34);
+  --studio-violet: #a78bfa;
+  --studio-violet-soft: rgba(167, 139, 250, 0.14);
+  --studio-violet-line: rgba(167, 139, 250, 0.34);
+  --studio-code-bg: #07090e;
+  --studio-backdrop: rgba(4, 6, 11, 0.68);
+  --studio-shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.3), 0 1px 0 rgba(255, 255, 255, 0.03) inset;
+  --studio-shadow-md: 0 10px 28px rgba(0, 0, 0, 0.45), 0 1px 0 rgba(255, 255, 255, 0.05) inset;
+  --studio-shadow-xl: 0 24px 72px rgba(0, 0, 0, 0.64), 0 1px 0 rgba(255, 255, 255, 0.07) inset;
+}
+
+html[data-theme="light"] {
+  color-scheme: light;
+  --studio-bg: #f6f7fb;
+  --studio-bg-subtle: #eff2f8;
+  --studio-surface: #ffffff;
+  --studio-raised: #f2f4fa;
+  --studio-hover: #e7ecf6;
+  --studio-selected: #e8eeff;
+  --studio-ink: #0f172a;
+  --studio-ink-soft: #283147;
+  --studio-muted: #5a667e;
+  --studio-faint: #8490a7;
+  --studio-line: rgba(15, 23, 42, 0.09);
+  --studio-line-strong: rgba(15, 23, 42, 0.17);
+  --studio-accent: #4f46e5;
+  --studio-accent-hover: #4338ca;
+  --studio-accent-ink: #ffffff;
+  --studio-accent-soft: rgba(79, 70, 229, 0.1);
+  --studio-accent-ring: rgba(79, 70, 229, 0.24);
+  --studio-cyan: #0284c7;
+  --studio-cyan-soft: rgba(2, 132, 199, 0.1);
+  --studio-cyan-line: rgba(2, 132, 199, 0.26);
+  --studio-green: #059669;
+  --studio-green-soft: rgba(5, 150, 105, 0.11);
+  --studio-green-line: rgba(5, 150, 105, 0.28);
+  --studio-amber: #b45309;
+  --studio-amber-soft: rgba(217, 119, 6, 0.1);
+  --studio-amber-line: rgba(217, 119, 6, 0.3);
+  --studio-rose: #e11d48;
+  --studio-rose-soft: rgba(225, 29, 72, 0.09);
+  --studio-rose-line: rgba(225, 29, 72, 0.28);
+  --studio-violet: #7c3aed;
+  --studio-violet-soft: rgba(124, 58, 237, 0.1);
+  --studio-violet-line: rgba(124, 58, 237, 0.28);
+  --studio-code-bg: #f1f4fa;
+  --studio-backdrop: rgba(15, 23, 42, 0.36);
+  --studio-shadow-sm: 0 1px 4px rgba(15, 23, 42, 0.06), 0 1px 0 rgba(255, 255, 255, 0.7) inset;
+  --studio-shadow-md: 0 10px 28px rgba(15, 23, 42, 0.11);
+  --studio-shadow-xl: 0 24px 64px rgba(15, 23, 42, 0.18);
+}
+
+@theme {
+  --font-sans: "Inter", ui-sans-serif, -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  --color-bg: var(--studio-bg);
+  --color-bg-subtle: var(--studio-bg-subtle);
+  --color-surface: var(--studio-surface);
+  --color-raised: var(--studio-raised);
+  --color-hover: var(--studio-hover);
+  --color-selected: var(--studio-selected);
+  --color-ink: var(--studio-ink);
+  --color-ink-soft: var(--studio-ink-soft);
+  --color-muted: var(--studio-muted);
+  --color-faint: var(--studio-faint);
+  --color-line: var(--studio-line);
+  --color-line-strong: var(--studio-line-strong);
+  --color-accent: var(--studio-accent);
+  --color-accent-hover: var(--studio-accent-hover);
+  --color-accent-ink: var(--studio-accent-ink);
+  --color-accent-soft: var(--studio-accent-soft);
+  --color-accent-ring: var(--studio-accent-ring);
+  --color-cyan: var(--studio-cyan);
+  --color-cyan-soft: var(--studio-cyan-soft);
+  --color-cyan-line: var(--studio-cyan-line);
+  --color-green: var(--studio-green);
+  --color-green-soft: var(--studio-green-soft);
+  --color-green-line: var(--studio-green-line);
+  --color-amber: var(--studio-amber);
+  --color-amber-soft: var(--studio-amber-soft);
+  --color-amber-line: var(--studio-amber-line);
+  --color-rose: var(--studio-rose);
+  --color-rose-soft: var(--studio-rose-soft);
+  --color-rose-line: var(--studio-rose-line);
+  --color-violet: var(--studio-violet);
+  --color-violet-soft: var(--studio-violet-soft);
+  --color-violet-line: var(--studio-violet-line);
+  --color-code-bg: var(--studio-code-bg);
+  --color-backdrop: var(--studio-backdrop);
+
+  --shadow-studio-sm: var(--studio-shadow-sm);
+  --shadow-studio-md: var(--studio-shadow-md);
+  --shadow-studio-xl: var(--studio-shadow-xl);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  border-color: var(--studio-line);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  font-family: var(--font-sans);
+  font-size: 13.5px;
+  line-height: 1.48;
+  background-color: var(--studio-bg);
+  color: var(--studio-ink);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+button,
+input,
+textarea {
+  font: inherit;
+}
+
+/* Crisp keyboard-first focus rings (delegating transparent inner inputs to focus-within containers) */
+:where(button, a, [role="tab"], [role="combobox"], [role="slider"], [role="switch"]):focus-visible,
+:where(input:not(.bg-transparent), textarea:not(.bg-transparent)):focus-visible {
+  outline: 2px solid var(--studio-accent);
+  outline-offset: 1.5px;
+}
+
+/* Subtle custom Studio scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--studio-line-strong);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--studio-faint);
+}
+
+/* Radix UI & Studio Micro-interaction Animations */
+@keyframes studio-overlay-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes studio-overlay-out {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+
+@keyframes studio-dialog-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -48.5%) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1);
+  }
+}
+
+@keyframes studio-dialog-out {
+  from {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate(-50%, -48.5%) scale(0.98);
+  }
+}
+
+@keyframes studio-popover-in {
+  from {
+    opacity: 0;
+    transform: translateY(-3px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes studio-toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.studio-overlay[data-state="open"] {
+  animation: studio-overlay-in 150ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+.studio-overlay[data-state="closed"] {
+  animation: studio-overlay-out 120ms ease-in;
+}
+
+.studio-dialog-content[data-state="open"] {
+  animation: studio-dialog-in 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+.studio-dialog-content[data-state="closed"] {
+  animation: studio-dialog-out 120ms ease-in;
+}
+
+.studio-popover-content[data-state="open"] {
+  animation: studio-popover-in 140ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.studio-toast {
+  animation: studio-toast-in 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* cmdk selection styling */
+[cmdk-input]:focus,
+[cmdk-input]:focus-visible {
+  outline: none;
+}
+
+[cmdk-group-heading] {
+  padding: 6px 10px 4px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--studio-faint);
+  user-select: none;
+}
+
+[cmdk-item] {
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 90ms ease, color 90ms ease;
+}
+
+[cmdk-item][data-selected="true"] {
+  background-color: var(--studio-selected);
+  color: var(--studio-ink);
+}
+
+[cmdk-item][data-disabled="true"] {
+  opacity: 0.42;
+  pointer-events: none;
+}

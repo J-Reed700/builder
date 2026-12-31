@@ -1,0 +1,174 @@
+import type {
+  DesktopEventDetail,
+  LauncherProject,
+  PageProjectsResponse,
+  PageReadyResponse,
+  PreviewDetectPortsResponse,
+} from './types';
+
+interface BuilderDesktopBridge {
+  readonly token: string;
+  invoke: <T = unknown>(command: string, args?: Record<string, unknown>) => Promise<T>;
+}
+
+interface TauriInternalsBridge {
+  invoke: <T = unknown>(command: string, args?: Record<string, unknown>) => Promise<T>;
+}
+
+declare global {
+  interface Window {
+    builderDesktop?: BuilderDesktopBridge;
+    __TAURI_INTERNALS__?: TauriInternalsBridge;
+  }
+}
+
+function getPageDesktop(): BuilderDesktopBridge | null {
+  return window.builderDesktop ?? null;
+}
+
+function getTauriInternals(): TauriInternalsBridge | null {
+  return window.__TAURI_INTERNALS__ ?? null;
+}
+
+/** True when Mission Control runs inside a Tauri project window (`window.builderDesktop`). */
+export function isDesktopPage(): boolean {
+  return getPageDesktop() !== null;
+}
+
+/** True when the Launcher runs inside a Tauri window (`window.__TAURI_INTERNALS__` or `builderDesktop`). */
+export function isTauriWindow(): boolean {
+  return getPageDesktop() !== null || getTauriInternals() !== null;
+}
+
+/** Returns the pre-authenticated local host token injected by Tauri into the project webview. */
+export function getDesktopToken(): string | null {
+  return getPageDesktop()?.token ?? null;
+}
+
+/** Invoke a Tauri command via `builderDesktop.invoke` or `__TAURI_INTERNALS__.invoke`. */
+export async function invokeDesktop<T = unknown>(
+  command: string,
+  args?: Record<string, unknown>,
+): Promise<T> {
+  const bridge = getPageDesktop() ?? getTauriInternals();
+  if (!bridge) {
+    throw new Error(`Desktop bridge unavailable for command "${command}"`);
+  }
+  try {
+    return await bridge.invoke<T>(command, args);
+  } catch (reason) {
+    throw new Error(reason instanceof Error ? reason.message : String(reason));
+  }
+}
+
+// ----------------------------------------------------------------------------
+// Start Window (Native Project Launcher) Commands
+// ----------------------------------------------------------------------------
+
+export async function startProjects(): Promise<LauncherProject[]> {
+  return invokeDesktop<LauncherProject[]>('start_projects');
+}
+
+export async function startOpen(path: string | null): Promise<void> {
+  await invokeDesktop<void>('start_open', { path });
+}
+
+export async function startPinProject(path: string, pinned: boolean): Promise<void> {
+  await invokeDesktop<void>('start_pin_project', { path, pinned });
+}
+
+export async function startRemoveProject(path: string): Promise<void> {
+  await invokeDesktop<void>('start_remove_project', { path });
+}
+
+export async function startReveal(path: string): Promise<void> {
+  await invokeDesktop<void>('start_reveal', { path });
+}
+
+// ----------------------------------------------------------------------------
+// Main Project Window Commands (`page_*` & `update_install`)
+// ----------------------------------------------------------------------------
+
+export async function pageReady(): Promise<PageReadyResponse> {
+  return invokeDesktop<PageReadyResponse>('page_ready');
+}
+
+export async function pageTheme(light: boolean, chosen: boolean): Promise<void> {
+  if (!isDesktopPage()) return;
+  await invokeDesktop<void>('page_theme', { light, chosen });
+}
+
+export async function pageActivity(waiting: number, finished: boolean): Promise<void> {
+  if (!isDesktopPage()) return;
+  await invokeDesktop<void>('page_activity', { waiting, finished });
+}
+
+export async function pageProjects(): Promise<PageProjectsResponse> {
+  return invokeDesktop<PageProjectsResponse>('page_projects');
+}
+
+export async function pageOpenProject(path: string | null): Promise<void> {
+  await invokeDesktop<void>('page_open_project', { path });
+}
+
+export async function pageReveal(path: string | null = null): Promise<void> {
+  await invokeDesktop<void>('page_reveal', { path });
+}
+
+export async function updateInstall(): Promise<void> {
+  await invokeDesktop<void>('update_install');
+}
+
+// ----------------------------------------------------------------------------
+// Live Preview Studio Commands (`preview_*`)
+// ----------------------------------------------------------------------------
+
+export async function previewOpen(address: string): Promise<string> {
+  return invokeDesktop<string>('preview_open', { address });
+}
+
+export async function previewClose(): Promise<void> {
+  await invokeDesktop<void>('preview_close');
+}
+
+export async function previewReload(): Promise<void> {
+  await invokeDesktop<void>('preview_reload');
+}
+
+export async function previewPick(on: boolean): Promise<void> {
+  await invokeDesktop<void>('preview_pick', { on });
+}
+
+export async function previewSplit(x: number): Promise<void> {
+  await invokeDesktop<void>('preview_split', { x });
+}
+
+export async function previewDetectPorts(): Promise<PreviewDetectPortsResponse> {
+  if (!isDesktopPage()) return { urls: [] };
+  try {
+    return await invokeDesktop<PreviewDetectPortsResponse>('preview_detect_ports');
+  } catch {
+    return { urls: [] };
+  }
+}
+
+export async function previewNavigate(direction: 'back' | 'forward'): Promise<void> {
+  await invokeDesktop<void>('preview_navigate', { direction });
+}
+
+// ----------------------------------------------------------------------------
+// Native Desktop Event Bus (`CustomEvent('desktop', { detail })`)
+// ----------------------------------------------------------------------------
+
+export function subscribeDesktopEvents(
+  handler: (detail: DesktopEventDetail) => void,
+): () => void {
+  const listener = (event: Event) => {
+    const custom = event as CustomEvent<DesktopEventDetail>;
+    if (custom.detail && typeof custom.detail.type === 'string') {
+      handler(custom.detail);
+    }
+  };
+  window.addEventListener('desktop', listener);
+  return () => window.removeEventListener('desktop', listener);
+}

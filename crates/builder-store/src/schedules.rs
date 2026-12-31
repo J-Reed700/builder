@@ -257,6 +257,30 @@ impl ScheduleRepository for Store {
         Ok(())
     }
 
+    fn schedule_update(&mut self, id: &str, definition: &Definition, now: i64) -> Result<Schedule> {
+        definition.validate()?;
+        let next_due = definition.cadence.first(now)?;
+        let tx = self.journal_transaction()?;
+        ensure!(
+            tx.execute(
+                "UPDATE schedules
+                 SET definition=?2,
+                     next_due=?3,
+                     state=CASE WHEN state='completed' THEN 'active' ELSE state END
+                 WHERE id=?1 AND state!='deleted'",
+                params![id, serde_json::to_string(definition)?, next_due],
+            )? == 1,
+            "Schedule not found or deleted"
+        );
+        let updated = tx.query_row(
+            &format!("SELECT {SCHEDULE_COLUMNS} FROM schedules WHERE id=?1"),
+            [id],
+            schedule_row,
+        )?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
     fn schedule_enqueue(&mut self, id: &str, now: i64) -> Result<String> {
         let run = uuid::Uuid::new_v4().to_string();
         ensure!(

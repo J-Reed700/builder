@@ -19,7 +19,7 @@ class ChangedPartsTests(unittest.TestCase):
         self.assertEqual(changed.parts([]), NOTHING)
 
     def test_the_web_client_alone_affects_the_web_tests(self):
-        for path in ["remote/web/js/app.js", "tests/web/runs.test.cjs", "tests/browser/build.cjs", "package-lock.json"]:
+        for path in ["web/src/mission-control/MissionControlApp.tsx", "remote/web/js/app.js", "tests/web/runs.test.cjs", "tests/browser/build.cjs", "package-lock.json"]:
             self.assertEqual(changed.parts([path, "README.md"]), WEB_ONLY, path)
 
     def test_the_desktop_app_is_tested_on_every_system(self):

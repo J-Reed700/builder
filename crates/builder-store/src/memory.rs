@@ -233,7 +233,7 @@ impl MemoryRepository for Store {
             "Memory key/text exceeds limits or is empty"
         );
         ensure!(
-            (scope == "@user") == (memory.kind == MemoryKind::Preference),
+            scope != "@user" || memory.kind == MemoryKind::Preference,
             "Preference scope mismatch"
         );
         ensure!(expected < 1000, "Memory revision limit reached");
@@ -243,9 +243,7 @@ impl MemoryRepository for Store {
             let mut active_stmt = tx.prepare(
                 "SELECT EXISTS(SELECT 1 FROM messages WHERE session_id=?1 AND seq=?2 AND active=1)",
             )?;
-            let skip_origin = scope == "@user"
-                && memory.kind == MemoryKind::Preference
-                && memory.origin_session.is_empty();
+            let skip_origin = memory.origin_session.is_empty() && memory.evidence.is_empty();
             if !skip_origin {
                 let active: bool = active_stmt
                     .query_row(params![&memory.origin_session, memory.origin_seq], |r| {
