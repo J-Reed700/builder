@@ -112,12 +112,19 @@ where
     // The one read of the workspace's gated files for this run: the project
     // settings, hooks and MCP servers all come from it.
     let gate = builder_config::Gate::read(&definition.workspace, &config.trusted_workspaces)?;
-    let (stack, resolved) = crate::bootstrap::startup::start_profile(
-        &config,
-        &gate,
-        Some(&definition.profile),
-        &ProfileOverrides::default(),
-    )?;
+    let mut overrides = ProfileOverrides::default();
+    if let Some(model) = definition
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+    {
+        overrides.set_model(model)?;
+    }
+    let (stack, _) =
+        crate::bootstrap::startup::open_stack(&config, &gate, Some(&definition.profile))?;
+    let resolved = stack.resolve(overrides.clone(), &ProfileOverrides::default())?;
+    stack.config().check_run(stack.name(), &resolved.profile)?;
     let profile = resolved.profile;
     ensure!(
         profile.supports_chat(),
@@ -147,8 +154,16 @@ where
     )?;
     store.schedule_attach_session(&run.id, &session)?;
     let _guard = store.lock(&session)?;
-    // A scheduled run has no overrides and no flags of its own.
-    let inputs = SessionInputs::shared(&ProfileOverrides::default(), TypedFlags::default());
+    if !overrides.is_empty() {
+        crate::session::save_record(
+            store,
+            &session,
+            &definition.profile,
+            stack.base(),
+            &overrides,
+        )?;
+    }
+    let inputs = SessionInputs::shared(&overrides, TypedFlags::default());
     let small = crate::session::targets::utility_target(
         &stack,
         &config,
@@ -185,7 +200,7 @@ where
         &definition.profile,
         &agent.profile,
         stack.config(),
-        &ProfileOverrides::default(),
+        &resolved.overrides,
         crate::session::targets::admission(&stack, &config, inputs, None),
     );
     let ran = agent
