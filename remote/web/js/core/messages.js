@@ -7,7 +7,9 @@ import { icon } from './icons.js';
 import { describeToolCall, toolVerb } from './inspector.js';
 import { prose } from './markdown.js';
 
-const TOOL_FAIL_RX = /^(NOT RUN:|Error:|Blocked|Failed|exit [1-9])/i;
+const TOOL_DENIED_RX = /^DENIED:/i;
+const TOOL_UNCERTAIN_RX = /^(ERROR:\s*Execution uncertain|UNCERTAIN:)/i;
+const TOOL_FAIL_RX = /^(DENIED:|NOT RUN:|Error:|Blocked|Failed|CANCELLED:|exit [1-9])/i;
 const STEP_LABELS = {
   read_file: 'Read', list_files: 'Listed', search: 'Searched', code_search: 'Searched',
   write_file: 'Wrote', edit_file: 'Edited', multi_edit: 'Edited', apply_patch: 'Patched',
@@ -17,6 +19,26 @@ const STEP_LABELS = {
 
 function parseArgs(raw) {
   try { return JSON.parse(raw || '{}') || {}; } catch { return {}; }
+}
+
+/**
+ * Determine the canonical tool outcome (`'ok' | 'denied' | 'failed' | 'uncertain' | null`).
+ * Prefers backend-computed `entry.tool_outcome` and falls back to output prefix
+ * classification for legacy snapshots (including `DENIED:` so denied calls never
+ * render as green checkmarks).
+ */
+export function classifyToolOutcome(entry) {
+  if (!entry) return null;
+  if (typeof entry.tool_outcome === 'string' && entry.tool_outcome) {
+    return entry.tool_outcome;
+  }
+  const content = entry.message?.content ?? null;
+  if (content === null) return null;
+  const trimmed = String(content).trim();
+  if (TOOL_DENIED_RX.test(trimmed)) return 'denied';
+  if (TOOL_UNCERTAIN_RX.test(trimmed)) return 'uncertain';
+  if (TOOL_FAIL_RX.test(trimmed)) return 'failed';
+  return 'ok';
 }
 
 function fold(key, kind, title, contentNode, extraClass = '', expanded = new Set()) {
@@ -29,16 +51,18 @@ function fold(key, kind, title, contentNode, extraClass = '', expanded = new Set
   return details;
 }
 
-function renderStepCard(seq, index, call, pairedResult, expanded) {
+function renderStepCard(seq, index, call, pairedResult, expanded, callSummary) {
   const desc = describeToolCall(call);
   const args = parseArgs(call.function.arguments);
   const diffInfo = diffFromToolCall(desc.name, args);
   const resultText = pairedResult?.message?.content ?? null;
-  const failed = resultText !== null && TOOL_FAIL_RX.test(resultText.trim());
+  const outcome = classifyToolOutcome(pairedResult);
+  const failed = outcome !== null && outcome !== 'ok';
   const key = `${seq}:step:${call.id || index}`;
 
   const details = el('details', 'tool-step' + (failed ? ' result-err' : ''));
   details.dataset.key = key;
+  if (outcome) details.dataset.outcome = outcome;
   details.open = expanded.has(key);
 
   const summary = el('summary', 'tool-step-summary');
@@ -49,7 +73,8 @@ function renderStepCard(seq, index, call, pairedResult, expanded) {
   summary.append(pill);
 
   const verbWord = STEP_LABELS[desc.name];
-  if (verbWord && desc.target) summary.title = `${verbWord} ${desc.target}`;
+  if (callSummary) summary.title = callSummary;
+  else if (verbWord && desc.target) summary.title = `${verbWord} ${desc.target}`;
 
   if (diffInfo && (diffInfo.added || diffInfo.removed)) {
     const stats = el('span', 'diff-stats');
@@ -57,8 +82,9 @@ function renderStepCard(seq, index, call, pairedResult, expanded) {
     if (diffInfo.removed) stats.append(el('span', 'diff-stat-del', `-${diffInfo.removed}`));
     summary.append(stats);
   }
-  const badge = el('span', 'step-status ' + (resultText === null ? 'pending' : failed ? 'err' : 'ok'));
-  badge.append(icon(resultText === null ? 'circle' : failed ? 'close' : 'check'));
+  const badgeClass = outcome === null ? 'pending' : failed ? 'err' : 'ok';
+  const badge = el('span', 'step-status ' + badgeClass);
+  badge.append(icon(outcome === null ? 'circle' : failed ? 'close' : 'check'));
   summary.append(badge);
 
   const body = el('div', 'tool-step-body');
@@ -97,21 +123,27 @@ function buildPairing(entries) {
 function entrySignature(entry, pairedResults, rewindTurns) {
   const m = entry.message;
   return JSON.stringify([
-    entry.seq, entry.active, m.role, m.content ?? '', m.reasoning ?? '',
+    entry.seq, entry.active, entry.is_from_user ?? null, entry.tool_outcome ?? null,
+    entry.call_summaries || null, m.role, m.content ?? '', m.reasoning ?? '',
     m.tool_calls || null, m.images || null, entry.image_markers || null,
-    pairedResults.map(r => r ? [r.seq, r.message.content ?? ''] : null),
+    pairedResults.map(r => r ? [r.seq, r.tool_outcome ?? null, r.message.content ?? ''] : null),
     rewindTurns,
   ]);
 }
 
 // A note the runtime wrote in the user's role, such as a subagent's report. It belongs
-// to the turn it arrives in: `Message::is_from_user` is the host's side of this rule.
-const isNote = m => m.role === 'user' && !!m.content?.startsWith('[Builder runtime');
+// to the turn it arrives in: prefers backend `entry.is_from_user`, falling back to prefix.
+const isNote = entry => {
+  const m = entry.message;
+  if (m.role !== 'user') return false;
+  if (typeof entry.is_from_user === 'boolean') return !entry.is_from_user;
+  return Boolean(m.content?.startsWith('[Builder runtime'));
+};
 /** Whether `entry` starts a turn that has not been taken back. */
-export const isActiveTurn = entry => entry.active && entry.message.role === 'user' && !isNote(entry.message);
+export const isActiveTurn = entry => Boolean(entry.active) && entry.message.role === 'user' && !isNote(entry);
 
 function renderArticle(entry, pairedResults, expanded, options, rewindTurns) {
-  const m = entry.message, note = isNote(m);
+  const m = entry.message, note = isNote(entry);
   const article = el('article', 'message ' + (note ? 'system' : m.role));
   article.dataset.seq = String(entry.seq);
   if (!entry.active) article.setAttribute('aria-disabled', 'true');
@@ -146,15 +178,27 @@ function renderArticle(entry, pairedResults, expanded, options, rewindTurns) {
     if (m.content?.trim()) article.append(prose(m.content));
     if (m.tool_calls?.length) {
       const steps = el('div', 'tool-steps');
-      m.tool_calls.forEach((call, index) => steps.append(renderStepCard(entry.seq, index, call, pairedResults[index], expanded)));
+      m.tool_calls.forEach((call, index) => {
+        const callSummary = entry.call_summaries?.[index] || null;
+        steps.append(renderStepCard(entry.seq, index, call, pairedResults[index], expanded, callSummary));
+      });
       article.append(steps);
     }
   } else if (note) {
     article.append(fold(`${entry.seq}:note`, 'result', 'Background subagent report', el('pre', '', m.content), '', expanded));
   } else if (m.role === 'tool' || m.role === 'system') {
     const content = m.content || '', lineCount = content ? content.split('\n').length : 0;
-    const failed = m.role === 'tool' && TOOL_FAIL_RX.test(content.trim());
-    const summary = m.role === 'system' ? 'Workspace instructions' : failed ? 'Tool blocked / error' : `Tool result · ${lineCount} ${lineCount === 1 ? 'line' : 'lines'}`;
+    const outcome = m.role === 'tool' ? classifyToolOutcome(entry) : null;
+    const failed = outcome !== null && outcome !== 'ok';
+    const summary = m.role === 'system'
+      ? 'Workspace instructions'
+      : outcome === 'denied'
+        ? 'Tool denied'
+        : outcome === 'uncertain'
+          ? 'Tool outcome uncertain'
+          : failed
+            ? 'Tool blocked / error'
+            : `Tool result · ${lineCount} ${lineCount === 1 ? 'line' : 'lines'}`;
     article.append(fold(`${entry.seq}:result`, 'result', summary, el('pre', '', content), failed ? 'result-err' : '', expanded));
   } else {
     // Pictures sent with a message show by name, size and dimensions, never as bytes;

@@ -1,6 +1,5 @@
 {
   "workspace": "<workspace>",
-  "root": "<workspace>",
   "approval_mode": "ask",
   "approval_ceiling": "ask",
   "approval_locked": false,

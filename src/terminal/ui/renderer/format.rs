@@ -1,5 +1,6 @@
 //! Pure formatting helpers for counts, durations, and compaction notices.
 use crate::terminal::ui::compact_count;
+pub(super) use crate::terminal::ui::format::{long_duration, short_duration};
 use builder_app::agent::{AgentEvent, SummaryStage};
 use builder_provider::Event;
 
@@ -126,28 +127,4 @@ pub(super) fn short_reason(reason: &str) -> String {
             Some(format!("{} (HTTP {code})", said.trim()))
         })
         .unwrap_or_else(|| reason.to_owned())
-}
-
-pub(super) fn short_duration(seconds: f64) -> String {
-    if seconds < 10.0 {
-        format!("{seconds:.1}s")
-    } else if seconds < 60.0 {
-        format!("{seconds:.0}s")
-    } else {
-        long_duration(seconds)
-    }
-}
-
-pub(super) fn long_duration(seconds: f64) -> String {
-    if seconds < 1.0 {
-        return "<1s".into();
-    }
-    if seconds < 60.0 {
-        return format!("{seconds:.1}s");
-    }
-    let seconds = seconds.round() as u64;
-    match seconds {
-        0..=3599 => format!("{}m {:02}s", seconds / 60, seconds % 60),
-        _ => format!("{}h {:02}m", seconds / 3600, seconds % 3600 / 60),
-    }
 }

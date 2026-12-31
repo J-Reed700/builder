@@ -12,6 +12,7 @@ use super::{
     auth::problem,
     catalog::chat_folder,
     ceiling::{Mutation, admit},
+    error::ApiError,
 };
 use anyhow::Result;
 use axum::{
@@ -64,11 +65,13 @@ fn describe(entry: &Entry, stale: bool) -> Value {
     })
 }
 
-fn status(error: &MemoryError) -> StatusCode {
+fn api_error(error: MemoryError) -> ApiError {
     match error {
-        MemoryError::NotFound { .. } => StatusCode::NOT_FOUND,
-        MemoryError::Empty(_) | MemoryError::TooLong { .. } => StatusCode::BAD_REQUEST,
-        MemoryError::Conflict(_) | MemoryError::Store(_) => StatusCode::CONFLICT,
+        MemoryError::NotFound { .. } => ApiError::not_found(error.to_string()),
+        MemoryError::Empty(_) | MemoryError::TooLong { .. } => {
+            ApiError::bad_request(error.to_string())
+        }
+        MemoryError::Conflict(_) | MemoryError::Store(_) => ApiError::conflict(error.to_string()),
     }
 }
 
@@ -77,10 +80,9 @@ fn folder(
     store: &Store,
     options: &RemoteOptions,
     workspace: Option<&str>,
-) -> Result<Workspace, Box<Response>> {
-    chat_folder(store, options, workspace)
-        .and_then(|path| Workspace::read_only(&path))
-        .map_err(|error| Box::new(problem(StatusCode::BAD_REQUEST, &format!("{error:#}"))))
+) -> Result<Workspace, ApiError> {
+    let path = chat_folder(store, options, workspace)?;
+    Workspace::read_only(&path).map_err(|error| ApiError::bad_request(format!("{error:#}")))
 }
 
 /// Run `work` against the folder's notes off the async threads. It may block
@@ -91,25 +93,18 @@ async fn with_notes<T: Send + 'static>(
     work: impl FnOnce(StoreMemories<'_>, &Workspace, &RemoteOptions) -> Result<T, MemoryError>
     + Send
     + 'static,
-) -> Result<T, Box<Response>> {
-    let worked = tokio::task::spawn_blocking(move || -> Result<T, Box<Response>> {
-        let mut store = Store::open(&shared.options.home)
-            .map_err(|error| Box::new(problem(StatusCode::CONFLICT, &format!("{error:#}"))))?;
-        let workspace = folder(&store, &shared.options, workspace.as_deref())?;
-        work(
-            StoreMemories::new(&mut store, &workspace),
-            &workspace,
-            &shared.options,
-        )
-        .map_err(|error| Box::new(problem(status(&error), &error.to_string())))
-    })
-    .await;
-    worked.unwrap_or_else(|_| {
-        Err(Box::new(problem(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Memory worker failed",
-        )))
-    })
+) -> Result<T, ApiError> {
+    shared
+        .with_store_mut(move |shared, store| {
+            let workspace = folder(store, &shared.options, workspace.as_deref())?;
+            work(
+                StoreMemories::new(store, &workspace),
+                &workspace,
+                &shared.options,
+            )
+            .map_err(api_error)
+        })
+        .await
 }
 
 async fn list(State(shared): State<Arc<Shared>>, Query(query): Query<ListQuery>) -> Response {
@@ -184,7 +179,7 @@ async fn list(State(shared): State<Arc<Shared>>, Query(query): Query<ListQuery>)
                 .collect();
             Json(json!({ "memories": notes, "removable_stale": removable })).into_response()
         }
-        Err(response) => *response,
+        Err(error) => error.into_response(),
     }
 }
 
@@ -247,7 +242,7 @@ async fn change(State(shared): State<Arc<Shared>>, Json(change): Json<Change>) -
     .await;
     match done {
         Ok(value) => Json(value).into_response(),
-        Err(response) => *response,
+        Err(error) => error.into_response(),
     }
 }
 

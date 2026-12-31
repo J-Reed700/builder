@@ -4,8 +4,11 @@
 
 use super::render::{cache::RenderCache, transcript::TranscriptView};
 use crate::terminal::input::layout::wrap;
+pub use crate::terminal::ui::format::{DiffCardLine, DiffLineKind, format_duration};
 use crate::terminal::ui::{
-    compact_count, safe,
+    compact_count,
+    format::{is_read_only_tool, parse_tool_note, tool_label},
+    safe,
     stream::StreamBuffer,
     subagent_dock,
     theme::{self, Theme},
@@ -117,21 +120,6 @@ pub struct ModifiedFile {
     pub edits: usize,
 }
 
-/// One line inside a compact inline diff card in the transcript.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DiffLineKind {
-    Hunk,
-    Add,
-    Del,
-    Context,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DiffCardLine {
-    pub kind: DiffLineKind,
-    pub text: String,
-}
-
 /// One completed non-grouped tool call card in an assistant turn.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToolCard {
@@ -191,12 +179,21 @@ pub enum AssistantSegment {
     },
 }
 
+/// One segment in an assistant turn paired with its monotonic cache identity
+/// and mutation revision.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SegmentItem {
+    pub id: u64,
+    pub revision: u64,
+    pub segment: AssistantSegment,
+}
+
 /// One complete (or in-flight) assistant turn in the transcript.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AssistantBlock {
     pub model: String,
     pub thinking: Option<ThinkingBlock>,
-    pub segments: Vec<AssistantSegment>,
+    pub segments: Vec<SegmentItem>,
     pub telemetry: Option<TurnTelemetry>,
     pub streaming: bool,
 }
@@ -213,6 +210,15 @@ pub enum TranscriptEntry {
         tone: SystemTone,
         lines: Vec<String>,
     },
+}
+
+/// Top-level transcript entry paired with its monotonic cache identity and
+/// mutation revision.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TranscriptItem {
+    pub id: u64,
+    pub revision: u64,
+    pub entry: TranscriptEntry,
 }
 
 /// A permission question over the dimmed canvas.
@@ -456,7 +462,8 @@ impl Default for ActiveTurn {
 /// Complete state of the full-screen Ratatui workspace.
 pub struct TuiState {
     pub meta: SessionMeta,
-    pub transcript: Vec<TranscriptEntry>,
+    pub transcript: Vec<TranscriptItem>,
+    next_id: u64,
     pub todos: Option<TodoList>,
     pub modified_files: Vec<ModifiedFile>,
     pub last_telemetry: Option<TurnTelemetry>,
@@ -493,6 +500,7 @@ impl TuiState {
         Self {
             meta,
             transcript: Vec::new(),
+            next_id: 1,
             todos: None,
             modified_files: Vec::new(),
             last_telemetry: None,
@@ -587,16 +595,70 @@ impl TuiState {
         self.working = None;
     }
 
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn push_entry(&mut self, entry: TranscriptEntry) -> usize {
+        let id = self.alloc_id();
+        let idx = self.transcript.len();
+        self.transcript.push(TranscriptItem {
+            id,
+            revision: 0,
+            entry,
+        });
+        idx
+    }
+
+    fn push_segment_to_last(&mut self, segment: AssistantSegment) {
+        let id = self.alloc_id();
+        if let Some(TranscriptItem {
+            entry: TranscriptEntry::Assistant(block),
+            ..
+        }) = self.transcript.last_mut()
+        {
+            block.segments.push(SegmentItem {
+                id,
+                revision: 0,
+                segment,
+            });
+        }
+    }
+
+    fn append_assistant_markdown(&mut self, text: &str) {
+        if let Some(block) = active_assistant_mut(&mut self.transcript)
+            && let Some(item) = block.segments.last_mut()
+            && let AssistantSegment::Markdown(existing) = &mut item.segment
+        {
+            existing.push_str(text);
+            item.revision = item.revision.wrapping_add(1);
+            return;
+        }
+        let id = self.alloc_id();
+        if let Some(block) = active_assistant_mut(&mut self.transcript) {
+            block.segments.push(SegmentItem {
+                id,
+                revision: 0,
+                segment: AssistantSegment::Markdown(text.to_owned()),
+            });
+        }
+    }
+
     /// Remove the trailing cancelled partial assistant turn (and any paused
     /// notice appended right after it) when `/cancel` discards a pending turn.
     pub fn discard_cancelled_turn(&mut self) {
         while matches!(
-            self.transcript.last(),
+            self.transcript.last().map(|i| &i.entry),
             Some(TranscriptEntry::SystemCard { .. })
         ) {
             self.transcript.pop();
         }
-        if matches!(self.transcript.last(), Some(TranscriptEntry::Assistant(_))) {
+        if matches!(
+            self.transcript.last().map(|i| &i.entry),
+            Some(TranscriptEntry::Assistant(_))
+        ) {
             self.transcript.pop();
         }
         self.meta.paused = false;
@@ -613,8 +675,8 @@ impl TuiState {
         }
         let mut remaining = turns;
         let mut cutoff = None;
-        for (idx, entry) in self.transcript.iter().enumerate().rev() {
-            if matches!(entry, TranscriptEntry::User { .. }) {
+        for (idx, item) in self.transcript.iter().enumerate().rev() {
+            if matches!(item.entry, TranscriptEntry::User { .. }) {
                 remaining -= 1;
                 if remaining == 0 {
                     cutoff = Some(idx);
@@ -638,7 +700,7 @@ impl TuiState {
         if text.trim().is_empty() {
             return;
         }
-        self.transcript.push(TranscriptEntry::User { text });
+        self.push_entry(TranscriptEntry::User { text });
         self.snap_to_entry_top = None;
         self.scroll_from_bottom = 0;
     }
@@ -648,14 +710,19 @@ impl TuiState {
         if content.trim().is_empty() {
             return;
         }
-        self.transcript
-            .push(TranscriptEntry::Assistant(AssistantBlock {
-                model: self.meta.model.clone(),
-                thinking: None,
-                segments: vec![AssistantSegment::Markdown(content)],
-                telemetry: None,
-                streaming: false,
-            }));
+        let seg_id = self.alloc_id();
+        let model = self.meta.model.clone();
+        self.push_entry(TranscriptEntry::Assistant(AssistantBlock {
+            model,
+            thinking: None,
+            segments: vec![SegmentItem {
+                id: seg_id,
+                revision: 0,
+                segment: AssistantSegment::Markdown(content),
+            }],
+            telemetry: None,
+            streaming: false,
+        }));
         self.snap_to_entry_top = None;
         self.scroll_from_bottom = 0;
     }
@@ -669,9 +736,7 @@ impl TuiState {
         if title.is_none() && lines.iter().all(|l| l.trim().is_empty()) {
             return;
         }
-        let idx = self.transcript.len();
-        self.transcript
-            .push(TranscriptEntry::SystemCard { title, tone, lines });
+        let idx = self.push_entry(TranscriptEntry::SystemCard { title, tone, lines });
         self.scroll_from_bottom = 0;
         self.snap_to_entry_top = Some(idx);
     }
@@ -690,35 +755,45 @@ impl TuiState {
         }
         // Keep mid-turn notices inside the active assistant block so streaming
         // deltas keep appending cleanly to the same assistant turn.
-        if self.active_turn.is_some()
-            && let Some(block) = active_assistant_mut(&mut self.transcript)
-        {
+        if self.active_turn.is_some() && active_assistant_mut(&mut self.transcript).is_some() {
             for line in trimmed {
-                block.segments.push(AssistantSegment::Notice {
-                    icon: "·".to_owned(),
-                    tone,
-                    text: line,
-                });
+                let id = self.alloc_id();
+                if let Some(block) = active_assistant_mut(&mut self.transcript) {
+                    block.segments.push(SegmentItem {
+                        id,
+                        revision: 0,
+                        segment: AssistantSegment::Notice {
+                            icon: "·".to_owned(),
+                            tone,
+                            text: line,
+                        },
+                    });
+                }
             }
             return;
         }
         // When idle, group consecutive short untitled command lines of the same
         // tone into one clean card instead of stacking separate boxes per line.
         if trimmed.len() <= 3
-            && let Some(TranscriptEntry::SystemCard {
-                title: None,
-                tone: prev_tone,
-                lines: prev_lines,
+            && let Some(TranscriptItem {
+                revision,
+                entry:
+                    TranscriptEntry::SystemCard {
+                        title: None,
+                        tone: prev_tone,
+                        lines: prev_lines,
+                    },
+                ..
             }) = self.transcript.last_mut()
             && *prev_tone == tone
             && prev_lines.len() + trimmed.len() <= 8
         {
             prev_lines.extend(trimmed);
+            *revision = revision.wrapping_add(1);
             self.scroll_from_bottom = 0;
             return;
         }
-        let idx = self.transcript.len();
-        self.transcript.push(TranscriptEntry::SystemCard {
+        let idx = self.push_entry(TranscriptEntry::SystemCard {
             title: None,
             tone,
             lines: trimmed,
@@ -730,14 +805,14 @@ impl TuiState {
     pub fn start_turn(&mut self) {
         self.active_turn = Some(ActiveTurn::default());
         self.working = Some(WorkingBanner::new("Starting turn…", false));
-        self.transcript
-            .push(TranscriptEntry::Assistant(AssistantBlock {
-                model: self.meta.model.clone(),
-                thinking: None,
-                segments: Vec::new(),
-                telemetry: None,
-                streaming: true,
-            }));
+        let model = self.meta.model.clone();
+        self.push_entry(TranscriptEntry::Assistant(AssistantBlock {
+            model,
+            thinking: None,
+            segments: Vec::new(),
+            telemetry: None,
+            streaming: true,
+        }));
         self.snap_to_entry_top = None;
         self.scroll_from_bottom = 0;
         self.meta.paused = false;
@@ -1074,13 +1149,17 @@ impl TuiState {
                 self.todos = Some(list.clone());
                 self.flush_pending_reads();
                 self.flush_pending_stream();
-                if let Some(TranscriptEntry::Assistant(block)) = self.transcript.last_mut() {
-                    // Replace latest trailing todo card if consecutive, else append.
-                    if let Some(AssistantSegment::Todos(prev)) = block.segments.last_mut() {
-                        *prev = list;
-                    } else {
-                        block.segments.push(AssistantSegment::Todos(list));
-                    }
+                if let Some(TranscriptItem {
+                    entry: TranscriptEntry::Assistant(block),
+                    ..
+                }) = self.transcript.last_mut()
+                    && let Some(item) = block.segments.last_mut()
+                    && let AssistantSegment::Todos(prev) = &mut item.segment
+                {
+                    *prev = list;
+                    item.revision = item.revision.wrapping_add(1);
+                } else {
+                    self.push_segment_to_last(AssistantSegment::Todos(list));
                 }
             }
             AgentEvent::PhaseRouted {
@@ -1211,7 +1290,11 @@ impl TuiState {
                     turn.thinking_started_at = Some(now);
                 }
                 let clean_chunk = safe(&chunk);
-                if let Some(TranscriptEntry::Assistant(block)) = self.transcript.last_mut() {
+                if let Some(TranscriptItem {
+                    entry: TranscriptEntry::Assistant(block),
+                    ..
+                }) = self.transcript.last_mut()
+                {
                     let thinking = block.thinking.get_or_insert_with(|| ThinkingBlock {
                         preview: String::new(),
                         duration_secs: 0.0,
@@ -1234,15 +1317,17 @@ impl TuiState {
                 self.collapse_active_thinking();
                 self.flush_pending_reads();
                 let now = Instant::now();
-                if let Some(turn) = self.active_turn.as_mut() {
+                let out = if let Some(turn) = self.active_turn.as_mut() {
                     if turn.stream_started_at.is_none() {
                         turn.stream_started_at = Some(now);
                     }
                     turn.pending_stream.push(&chunk);
-                    let out = turn.pending_stream.take();
-                    if !out.is_empty() {
-                        append_assistant_markdown(&mut self.transcript, &out);
-                    }
+                    turn.pending_stream.take()
+                } else {
+                    String::new()
+                };
+                if !out.is_empty() {
+                    self.append_assistant_markdown(&out);
                 }
                 if let Some(banner) = self.working.as_mut() {
                     banner.label = "Streaming response".to_owned();
@@ -1256,7 +1341,7 @@ impl TuiState {
                 let detail = if calls > 1 {
                     format!("{calls} tool calls · {bytes} B")
                 } else {
-                    format!("{} · {bytes} B", tool_display_label(&name))
+                    format!("{} · {bytes} B", tool_label(&name))
                 };
                 if let Some(banner) = self.working.as_mut() {
                     banner.last_activity_at = Some(now);
@@ -1396,8 +1481,7 @@ impl TuiState {
 
         self.flush_pending_reads();
 
-        let (added, removed, inline_note, diff_lines, snippet_lines) =
-            parse_tool_note(note.as_deref(), failed);
+        let parsed = parse_tool_note(note.as_deref(), failed, 36);
         let skipped = note
             .as_deref()
             .is_some_and(|n| n.starts_with(builder_tools::SKIPPED));
@@ -1417,26 +1501,28 @@ impl TuiState {
                 .map_or(detail.as_str(), |(p, _)| p)
                 .trim();
             if !file_path.is_empty() {
-                self.record_modified_file(file_path, added.unwrap_or(0), removed.unwrap_or(0));
+                self.record_modified_file(
+                    file_path,
+                    parsed.added.unwrap_or(0),
+                    parsed.removed.unwrap_or(0),
+                );
             }
         }
 
         let card = ToolCard {
-            label: tool_display_label(&name),
+            label: tool_label(&name),
             name,
             detail,
-            added,
-            removed,
-            inline_note,
-            diff_lines,
-            snippet_lines,
+            added: parsed.added,
+            removed: parsed.removed,
+            inline_note: parsed.inline_note,
+            diff_lines: parsed.diff_lines,
+            snippet_lines: parsed.snippet_lines,
             failed: failed || exit_failed,
             skipped,
             elapsed_secs,
         };
-        if let Some(TranscriptEntry::Assistant(block)) = self.transcript.last_mut() {
-            block.segments.push(AssistantSegment::Tool(card));
-        }
+        self.push_segment_to_last(AssistantSegment::Tool(card));
     }
 
     fn record_modified_file(&mut self, path: &str, added: usize, removed: usize) {
@@ -1464,7 +1550,10 @@ impl TuiState {
             if let Some(turn) = self.active_turn.as_mut() {
                 turn.thought_secs += secs;
             }
-            if let Some(TranscriptEntry::Assistant(block)) = self.transcript.last_mut()
+            if let Some(TranscriptItem {
+                entry: TranscriptEntry::Assistant(block),
+                ..
+            }) = self.transcript.last_mut()
                 && let Some(thinking) = block.thinking.as_mut()
             {
                 thinking.duration_secs += secs;
@@ -1481,7 +1570,7 @@ impl TuiState {
         if let Some(text) = tail
             && !text.is_empty()
         {
-            append_assistant_markdown(&mut self.transcript, &text);
+            self.append_assistant_markdown(&text);
         }
     }
 
@@ -1494,9 +1583,7 @@ impl TuiState {
         if reads.is_empty() {
             return;
         }
-        if let Some(TranscriptEntry::Assistant(block)) = self.transcript.last_mut() {
-            block.segments.push(AssistantSegment::ReadGroup(reads));
-        }
+        self.push_segment_to_last(AssistantSegment::ReadGroup(reads));
     }
 
     fn settle_retries(&mut self) {
@@ -1522,8 +1609,11 @@ impl TuiState {
     fn push_assistant_notice(&mut self, icon: &str, tone: SystemTone, text: String) {
         self.flush_pending_reads();
         self.flush_pending_stream();
-        if let Some(TranscriptEntry::Assistant(block)) = self.transcript.last_mut() {
-            block.segments.push(AssistantSegment::Notice {
+        if matches!(
+            self.transcript.last().map(|i| &i.entry),
+            Some(TranscriptEntry::Assistant(_))
+        ) {
+            self.push_segment_to_last(AssistantSegment::Notice {
                 icon: icon.to_owned(),
                 tone,
                 text,
@@ -1534,23 +1624,14 @@ impl TuiState {
     }
 }
 
-fn active_assistant_mut(transcript: &mut [TranscriptEntry]) -> Option<&mut AssistantBlock> {
-    transcript.iter_mut().rev().find_map(|entry| match entry {
-        TranscriptEntry::Assistant(block) if block.streaming => Some(block),
-        _ => None,
-    })
-}
-
-fn append_assistant_markdown(transcript: &mut [TranscriptEntry], text: &str) {
-    if let Some(block) = active_assistant_mut(transcript) {
-        if let Some(AssistantSegment::Markdown(existing)) = block.segments.last_mut() {
-            existing.push_str(text);
-        } else {
-            block
-                .segments
-                .push(AssistantSegment::Markdown(text.to_owned()));
-        }
-    }
+fn active_assistant_mut(transcript: &mut [TranscriptItem]) -> Option<&mut AssistantBlock> {
+    transcript
+        .iter_mut()
+        .rev()
+        .find_map(|item| match &mut item.entry {
+            TranscriptEntry::Assistant(block) if block.streaming => Some(block),
+            _ => None,
+        })
 }
 
 fn append_thinking_preview(buf: &mut String, chunk: &str) {
@@ -1594,7 +1675,7 @@ fn format_running_tools(turn: &ActiveTurn) -> String {
     let latest = turn.subagent_live.values().max_by_key(|s| s.actions);
     match (turn.running_tools.as_slice(), latest) {
         ([(name, detail)], None) => {
-            let label = tool_display_label(name);
+            let label = tool_label(name);
             let clean = safe(detail);
             if clean.is_empty() {
                 label
@@ -1643,137 +1724,6 @@ fn format_running_tools(turn: &ActiveTurn) -> String {
     }
 }
 
-pub fn format_duration(secs: f64) -> String {
-    if secs < 0.1 {
-        format!("{}ms", (secs * 1000.0).round() as u64)
-    } else if secs < 60.0 {
-        format!("{secs:.1}s")
-    } else {
-        let mins = (secs / 60.0).floor() as u64;
-        let rem = (secs % 60.0).round() as u64;
-        format!("{mins}m {rem}s")
-    }
-}
-
-fn is_read_only_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "read_file"
-            | "list_files"
-            | "search"
-            | "code_search"
-            | "memory_search"
-            | "memory_get"
-            | "read_skill"
-            | "shell_logs"
-    )
-}
-
-pub fn tool_display_label(name: &str) -> String {
-    match name {
-        "read_file" => "Read".into(),
-        "edit_file" | "multi_edit" | "apply_patch" => "Edit".into(),
-        "write_file" => "Write".into(),
-        "list_files" => "List".into(),
-        "search" => "Search".into(),
-        "code_search" => "Code search".into(),
-        "shell" => "Run".into(),
-        "shell_bg" => "Start job".into(),
-        "shell_logs" => "Job logs".into(),
-        "shell_stop" => "Stop job".into(),
-        "web_fetch" => "Fetch".into(),
-        "web_search" => "Web search".into(),
-        "lsp" => "LSP".into(),
-        "read_skill" => "Skill".into(),
-        builder_tools::SUBAGENT_TOOL => "Subagent".into(),
-        builder_tools::REVIEW_TOOL => "Review".into(),
-        builder_tools::ASK_USER_TOOL => "Question".into(),
-        builder_tools::PHASE_HANDOFF_TOOL => "Handoff".into(),
-        builder_core::domain::todo::TOOL => "Todo".into(),
-        _ => {
-            let words = safe(name).replace('_', " ");
-            let mut chars = words.trim().chars();
-            chars
-                .next()
-                .map(|first| first.to_uppercase().chain(chars).collect())
-                .unwrap_or_default()
-        }
-    }
-}
-
-type ParsedToolNote = (
-    Option<usize>,
-    Option<usize>,
-    Option<String>,
-    Vec<DiffCardLine>,
-    Vec<String>,
-);
-
-fn parse_tool_note(note: Option<&str>, failed: bool) -> ParsedToolNote {
-    let Some(raw) = note.filter(|s| !s.trim().is_empty()) else {
-        return (None, None, None, Vec::new(), Vec::new());
-    };
-    let mut lines = raw.lines();
-    let first = lines.next().unwrap_or("").trim();
-    let rest: Vec<String> = lines.map(str::to_owned).collect();
-
-    if !failed && let Some((added, removed, rem)) = parse_delta_prefix(first) {
-        let inline = (!rem.is_empty()).then(|| rem.to_owned());
-        let mut diff_lines = Vec::new();
-        for line in rest {
-            let kind = if line.starts_with("@@") {
-                DiffLineKind::Hunk
-            } else if line.starts_with('+') && !line.starts_with("+++") {
-                DiffLineKind::Add
-            } else if line.starts_with('-') && !line.starts_with("---") {
-                DiffLineKind::Del
-            } else {
-                DiffLineKind::Context
-            };
-            diff_lines.push(DiffCardLine { kind, text: line });
-        }
-        return (Some(added), Some(removed), inline, diff_lines, Vec::new());
-    }
-
-    if first.starts_with("exit ") && first.len() <= 28 {
-        return (None, None, Some(first.to_owned()), Vec::new(), rest);
-    }
-
-    if !failed && rest.is_empty() && first.len() <= 36 {
-        return (None, None, Some(first.to_owned()), Vec::new(), Vec::new());
-    }
-
-    let mut snippets = Vec::with_capacity(1 + rest.len());
-    snippets.push(first.to_owned());
-    snippets.extend(rest);
-    (None, None, None, Vec::new(), snippets)
-}
-
-fn parse_delta_prefix(line: &str) -> Option<(usize, usize, &str)> {
-    let mut rest = line.trim_start();
-    let mut added = None;
-    let mut removed = None;
-    if let Some(after) = rest.strip_prefix('+') {
-        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
-        if digits > 0 {
-            added = after[..digits].parse::<usize>().ok();
-            rest = after[digits..].trim_start();
-        }
-    }
-    if let Some(after) = rest.strip_prefix('-') {
-        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
-        if digits > 0 {
-            removed = after[..digits].parse::<usize>().ok();
-            rest = after[digits..].trim_start();
-        }
-    }
-    if added.is_none() && removed.is_none() {
-        return None;
-    }
-    let rem = rest.strip_prefix('·').map_or(rest, str::trim_start);
-    Some((added.unwrap_or(0), removed.unwrap_or(0), rem))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1802,13 +1752,17 @@ mod tests {
             threshold: 234_086,
             context_tokens: 260_096,
         });
-        let Some(TranscriptEntry::Assistant(block)) = state.transcript.last() else {
+        let Some(TranscriptItem {
+            entry: TranscriptEntry::Assistant(block),
+            ..
+        }) = state.transcript.last()
+        else {
             panic!("expected assistant turn");
         };
         let notice_texts: Vec<&str> = block
             .segments
             .iter()
-            .filter_map(|s| match s {
+            .filter_map(|s| match &s.segment {
                 AssistantSegment::Notice { text, .. } => Some(text.as_str()),
                 _ => None,
             })
@@ -1952,13 +1906,17 @@ mod tests {
         assert_eq!(telemetry.cached_tokens, 1_500);
         assert_eq!(telemetry.tok_per_sec, Some(61.5));
 
-        let Some(TranscriptEntry::Assistant(block)) = state.transcript.last() else {
+        let Some(TranscriptItem {
+            entry: TranscriptEntry::Assistant(block),
+            ..
+        }) = state.transcript.last()
+        else {
             panic!("expected assistant block");
         };
         let notices: Vec<&str> = block
             .segments
             .iter()
-            .filter_map(|s| match s {
+            .filter_map(|s| match &s.segment {
                 AssistantSegment::Notice { text, .. } => Some(text.as_str()),
                 _ => None,
             })
@@ -1981,7 +1939,7 @@ mod tests {
         );
         assert!(
             block.segments.iter().any(|s| matches!(
-                s,
+                &s.segment,
                 AssistantSegment::Tool(card) if card.name == builder_tools::SUBAGENT_TOOL && card.failed
             )),
             "failed subagent tool must appear as a ToolCard in the transcript"

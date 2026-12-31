@@ -6,7 +6,6 @@
 
 use super::{
     Shared,
-    auth::problem,
     catalog::scoped_session,
     changes::{collect_changes, count_changes},
     error::ApiError,
@@ -15,7 +14,6 @@ use super::{
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
-    http::StatusCode,
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -77,14 +75,8 @@ async fn respond(
     shared: Arc<Shared>,
     work: impl FnOnce(&Shared, &Store) -> Result<Value, ApiError> + Send + 'static,
 ) -> Response {
-    let result = tokio::task::spawn_blocking(move || {
-        let store = Store::open(&shared.options.home)?;
-        work(&shared, &store)
-    })
-    .await;
-    match result {
-        Ok(Ok(value)) => Json(value).into_response(),
-        Ok(Err(error)) => error.into_response(),
-        Err(_) => problem(StatusCode::INTERNAL_SERVER_ERROR, "Worktree worker failed"),
+    match shared.with_store(work).await {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => error.into_response(),
     }
 }

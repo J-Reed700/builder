@@ -375,6 +375,7 @@ mod tests {
                         request_id,
                         status,
                         body,
+                        ..
                     } = serde_json::from_str(&text).unwrap()
                     else {
                         panic!("unexpected host message");

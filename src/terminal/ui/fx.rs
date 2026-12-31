@@ -5,7 +5,7 @@
 //! and subtle shimmer) on the buffer, and serializes the styled cells into
 //! ANSI lines that integrate seamlessly into the inline terminal stream.
 
-use super::theme::{Color as ThemeColor, ColorDepth, Polarity, Theme};
+use super::theme::{Color as ThemeColor, ColorDepth, Theme};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color as RColor, Modifier, Style as RStyle};
@@ -28,43 +28,17 @@ pub struct CardSurfaces {
 
 impl CardSurfaces {
     pub fn for_theme(theme: Theme) -> Self {
-        match (theme.polarity, theme.depth) {
-            (Polarity::Dark, ColorDepth::TrueColor) => Self {
-                card_bg: RColor::Rgb(20, 24, 34),          // #141822
-                header_bg: RColor::Rgb(26, 32, 46),        // #1a202e
-                diff_card_bg: RColor::Rgb(14, 19, 27),     // #0e131b
-                border_accent: RColor::Rgb(108, 140, 255), // #6c8cff
-                border_subtle: RColor::Rgb(62, 74, 102),
-                border_success: RColor::Rgb(52, 211, 153), // #34d399
-                border_warning: RColor::Rgb(251, 191, 36), // #fbbf24
-            },
-            (Polarity::Dark, ColorDepth::Color256) => Self {
-                card_bg: RColor::Indexed(234),
-                header_bg: RColor::Indexed(236),
-                diff_card_bg: RColor::Indexed(233),
-                border_accent: RColor::Indexed(75),
-                border_subtle: RColor::Indexed(240),
-                border_success: RColor::Indexed(114),
-                border_warning: RColor::Indexed(215),
-            },
-            (Polarity::Light, ColorDepth::TrueColor) => Self {
-                card_bg: RColor::Rgb(246, 247, 251),
-                header_bg: RColor::Rgb(236, 240, 249),
-                diff_card_bg: RColor::Rgb(250, 251, 254),
-                border_accent: RColor::Rgb(79, 70, 229),
-                border_subtle: RColor::Rgb(180, 188, 204),
-                border_success: RColor::Rgb(5, 150, 105),
-                border_warning: RColor::Rgb(180, 83, 9),
-            },
-            (Polarity::Light, ColorDepth::Color256) => Self {
-                card_bg: RColor::Indexed(255),
-                header_bg: RColor::Indexed(254),
-                diff_card_bg: RColor::Indexed(255),
-                border_accent: RColor::Indexed(26),
-                border_subtle: RColor::Indexed(248),
-                border_success: RColor::Indexed(28),
-                border_warning: RColor::Indexed(136),
-            },
+        let surfaces = theme.surfaces();
+        let palette = theme.palette;
+        let depth = theme.depth;
+        Self {
+            card_bg: to_ratatui_color(surfaces.card_bg, depth),
+            header_bg: to_ratatui_color(surfaces.elevated_bg, depth),
+            diff_card_bg: to_ratatui_color(surfaces.code_bg, depth),
+            border_accent: to_ratatui_color(surfaces.border_focus, depth),
+            border_subtle: to_ratatui_color(palette.border, depth),
+            border_success: to_ratatui_color(palette.success, depth),
+            border_warning: to_ratatui_color(palette.warning, depth),
         }
     }
 }
@@ -344,7 +318,15 @@ mod tests {
         let plain2 = console::strip_ansi_codes(&lines[2]);
         assert!(plain2.starts_with('╰'));
         assert!(plain2.ends_with('╯'));
-        // Verify TrueColor card surface background (#141822) was emitted.
-        assert!(lines[1].contains("48;2;20;24;34"));
+        // Verify TrueColor card surface background from Theme::surfaces() (#141a26) was emitted.
+        assert!(lines[1].contains("48;2;20;26;38"), "{:?}", lines[1]);
+
+        // Verify CardSurfaces honors distinct ThemePresets instead of only polarity.
+        let nord = CardSurfaces::for_theme(Theme::from_preset(
+            crate::terminal::ui::theme::ThemePreset::Nord,
+            ColorDepth::TrueColor,
+        ));
+        assert_eq!(nord.card_bg, RColor::Rgb(46, 52, 64));
+        assert_ne!(nord.card_bg, surfaces.card_bg);
     }
 }

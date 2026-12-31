@@ -280,6 +280,7 @@ async fn pairing_relay_and_lost_mutation_fail_closed_without_replay() {
                 request_id,
                 status: 200,
                 body: json!({"workspace":"fixture"}).to_string(),
+                content_type: None,
             })
             .unwrap()
             .into(),
@@ -1251,6 +1252,7 @@ async fn mcp_apps_frame_uses_html_content_type_and_isolated_csp_while_main_page_
             request_id,
             status: 200,
             body: "<!doctype html><html><body>frame</body></html>".into(),
+            content_type: Some("text/html; charset=utf-8".into()),
         })
         .unwrap()
         .into(),
@@ -1269,6 +1271,94 @@ async fn mcp_apps_frame_uses_html_content_type_and_isolated_csp_while_main_page_
     assert!(frame_csp.contains("frame-ancestors 'self'"), "{frame_csp}");
     assert!(frame_csp.contains("default-src 'none'"), "{frame_csp}");
     assert!(frame_csp.contains("form-action 'none'"), "{frame_csp}");
+
+    drop(host);
+    server.abort();
+}
+
+#[tokio::test]
+async fn gateway_ignores_additive_host_frames_and_matches_host_security_headers() {
+    let (_data, origin, server) = start().await;
+    let client = Client::new();
+
+    // Non-MCP-frame responses must emit Permissions-Policy and COOP matching the direct host.
+    let page = client.get(&origin).send().await.unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    assert_eq!(page.headers()["cross-origin-opener-policy"], "same-origin");
+    assert_eq!(page.headers()["x-frame-options"], "DENY");
+    assert!(
+        page.headers()["permissions-policy"]
+            .to_str()
+            .unwrap()
+            .contains("camera=()"),
+        "gateway must emit permissions-policy"
+    );
+
+    let code = invitation(&client, &origin).await;
+    let socket_url = origin.replace("http://", "ws://") + "/api/gateway/connect";
+    let (mut host, _) = connect_async(&socket_url).await.unwrap();
+    host.send(ClientMessage::Text(
+        serde_json::to_string(&HostMessage::Hello {
+            protocol: PROTOCOL_VERSION,
+            device_id: Uuid::new_v4().to_string(),
+            device_name: "test computer".into(),
+            credential: Credential::Enroll { code },
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let _ = host.next().await.unwrap().unwrap();
+
+    // Send an unknown additive JSON frame; the gateway must ignore it without dropping the link.
+    host.send(ClientMessage::Text(
+        r#"{"type":"future_telemetry","seq":42}"#.into(),
+    ))
+    .await
+    .unwrap();
+
+    // A subsequent relayed request must still succeed and preserve custom content_type.
+    let req_client = client.clone();
+    let req_origin = origin.clone();
+    let browser = tokio::spawn(async move {
+        req_client
+            .get(format!("{req_origin}/api/custom-text"))
+            .header("Remote-User", "owner")
+            .send()
+            .await
+            .unwrap()
+    });
+    let req: GatewayMessage = serde_json::from_str(
+        host.next()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap()
+            .as_str(),
+    )
+    .unwrap();
+    let GatewayMessage::Request { request_id, .. } = req else {
+        panic!("expected gateway request after additive frame");
+    };
+    host.send(ClientMessage::Text(
+        serde_json::to_string(&HostMessage::Response {
+            request_id,
+            status: 200,
+            body: "plain payload".into(),
+            content_type: Some("text/plain; charset=utf-8".into()),
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    let resp = browser.await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["content-type"], "text/plain; charset=utf-8");
+    assert_eq!(resp.text().await.unwrap(), "plain payload");
 
     drop(host);
     server.abort();

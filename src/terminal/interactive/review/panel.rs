@@ -581,8 +581,9 @@ async fn run_reviewer(
     // every approval mode).
     let (report, driven) = match review::enter(&mut reviewer, run.brief.clone(), None) {
         Ok(saved) => {
+            let mode = builder::terminal::FrontendMode::resolve(!run.plain, run.plain);
             let driven = match reviewer.submit(store, run.prompt) {
-                Ok(()) => drive_isolated(&mut reviewer, store, !run.plain, permissions).await,
+                Ok(()) => drive_isolated(&mut reviewer, store, mode, permissions).await,
                 Err(error) => Err(error),
             };
             let report = review::take_report(&reviewer);

@@ -2,7 +2,7 @@
 import { api } from '../core/api.js';
 import { controls } from '../core/composer.js';
 import { $, el, error, notice } from '../core/dom.js';
-import { app, onSessionOpen } from '../core/state.js';
+import { app } from '../core/state.js';
 
 let appsVersion = 0;
 const mountedFrames = new Set();
@@ -139,5 +139,3 @@ export function resetMcpApps() {
   panel.replaceChildren();
   panel.hidden = true;
 }
-
-onSessionOpen(() => loadMcpApps());

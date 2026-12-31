@@ -6,10 +6,10 @@ use super::{
     progress::ModelActivity,
     tool_row::{
         ReadEntry, ToolRowInput, format_read_group, format_tool_result_lines,
-        format_tool_result_lines_with_links, tool_label,
+        format_tool_result_lines_with_links,
     },
 };
-use crate::terminal::ui::{compact_count, theme::Theme};
+use crate::terminal::ui::{compact_count, format::tool_label, theme::Theme};
 use builder_app::agent::{AgentEvent, SubagentActivity, SummaryStage};
 use builder_provider::{Activity, Event};
 
@@ -18,7 +18,7 @@ mod timing_tests {
 
     #[test]
     fn reasoning_reports_live_data_without_resetting_total_elapsed_time() {
-        let mut renderer = Renderer::new(false);
+        let mut renderer = Renderer::new(true);
         renderer.start_spinner("Sending".into(), true);
         renderer
             .spinner
@@ -1085,5 +1085,50 @@ mod spacing_tests {
         }));
         assert_eq!(renderer.turn_input_tokens, 1_000);
         assert_eq!(renderer.turn_output_tokens, 90);
+    }
+
+    #[test]
+    fn plain_interactive_mode_disables_spinners_osc_progress_and_cursor_up_dock() {
+        use crate::terminal::FrontendMode;
+
+        let mut renderer = Renderer::for_mode(FrontendMode::PlainInteractive);
+        assert!(renderer.interactive);
+        assert!(!renderer.animated);
+        assert!(!renderer.osc_progress.is_enabled());
+        assert!(!renderer.sync_session_monitor);
+
+        renderer.event(AgentEvent::Model(Event::Attempt {
+            number: 1,
+            maximum: 3,
+        }));
+        assert!(
+            renderer.spinner.is_none(),
+            "PlainInteractive must not start animated indicatif spinners"
+        );
+        assert!(!renderer.osc_progress.is_active());
+
+        renderer.event(AgentEvent::ToolStarted {
+            name: "shell".into(),
+            detail: "echo hi".into(),
+        });
+        assert!(renderer.spinner.is_none());
+
+        renderer.event(AgentEvent::CompactionProgress {
+            fraction: 0.5,
+            fragment: 1,
+            stage: SummaryStage::Waiting,
+        });
+        assert!(renderer.spinner.is_none());
+        assert!(!renderer.osc_progress.is_active());
+
+        renderer.event(AgentEvent::Model(Event::Retry {
+            delay_ms: 500,
+            reason: "busy".into(),
+        }));
+        assert!(renderer.spinner.is_none());
+
+        renderer.draw_monitor_dock();
+        assert_eq!(renderer.monitor_drawn_lines, 0);
+        renderer.finish();
     }
 }

@@ -5,14 +5,53 @@ export const app = {
   token: '', connection: 0, gatewayMode: false,
   selected: null, states: [], subagents: [], subagentApprovals: [], subagentSlots: [], mcpAppApprovals: [], info: null, epoch: 0,
   items: [], nextBefore: null, viewLimited: false, historyKey: '', metaKey: '',
-  sessionItems: [], newFolder: '', newModel: '', planMode: false, planFor: '', attachments: [],
+  sessionItems: [], newFolder: '', newModel: '', planMode: false, planFor: '', serverPlanMode: undefined, planDirty: false, attachments: [],
   diffMode: 'split', selectedWorktree: null,
   inspectorOpen: false, inspectorTab: 'activity', sidebarCollapsed: false,
   modelContextWindows: new Map(),
   // The approval the person chose, kept while a chat locked read-only shows its own.
   unlockedApproval: undefined,
   approvalCeiling: undefined,
+  readOnlyHost: false,
+  approvalTitle: '',
+  maxConcurrentRuns: 4,
 };
+
+/** Reset all session, host, approval, and view fields cleanly on disconnect. */
+export function resetStore() {
+  app.selected = null;
+  app.states = [];
+  app.subagents = [];
+  app.subagentApprovals = [];
+  app.subagentSlots = [];
+  app.mcpAppApprovals = [];
+  app.info = null;
+  app.items = [];
+  app.nextBefore = null;
+  app.viewLimited = false;
+  app.historyKey = '';
+  app.metaKey = '';
+  app.sessionItems = [];
+  app.newFolder = '';
+  app.newModel = '';
+  app.planMode = false;
+  app.planFor = '';
+  app.serverPlanMode = undefined;
+  app.planDirty = false;
+  app.attachments = [];
+  app.diffMode = 'split';
+  app.selectedWorktree = null;
+  app.inspectorOpen = false;
+  app.inspectorTab = 'activity';
+  app.sidebarCollapsed = false;
+  app.modelContextWindows.clear();
+  app.unlockedApproval = undefined;
+  app.approvalCeiling = undefined;
+  app.readOnlyHost = false;
+  app.approvalTitle = '';
+  app.maxConcurrentRuns = 4;
+}
+
 const sessionListeners = new Set();
 export function onSessionOpen(fn) { sessionListeners.add(fn); }
 export function notifySessionOpen(id) { for (const fn of sessionListeners) fn(id); }

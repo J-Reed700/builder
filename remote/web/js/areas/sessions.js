@@ -114,9 +114,17 @@ export async function metadata() {
   if (id !== app.selected || version !== app.epoch) return;
   const first = app.info?.id !== id;
   app.info = result;
-  // The chat's saved plan mode is taken when it opens; after that the toggle
-  // is this tab's, and every run sends it.
-  if (app.planFor !== id) { app.planFor = id; app.planMode = Boolean(result.plan_mode); }
+  // Sync plan mode from the authoritative server snapshot whenever the chat
+  // opens, when no local unsubmitted toggle is pending, or whenever the server
+  // state itself moved (e.g., `/plan` changed from CLI or another tab).
+  const serverPlan = Boolean(result.plan_mode);
+  const serverChanged = app.planFor === id && app.serverPlanMode !== undefined && serverPlan !== app.serverPlanMode;
+  if (app.planFor !== id || serverChanged || !app.planDirty) {
+    app.planFor = id;
+    app.planMode = serverPlan;
+    app.planDirty = false;
+  }
+  app.serverPlanMode = serverPlan;
   $('title').textContent = app.info.title; controls();
   // Said when the chat opens, not on every refresh of its state; together,
   // since each notice replaces the one before.
@@ -128,7 +136,8 @@ export async function openSession(id, title) {
   if (!saveDraft()) return;
   setDrawer(false);
   $('chat-tools').open = false;
-  if (!id) { app.planMode = false; app.planFor = ''; }
+  if (!id) { app.planMode = false; app.planFor = ''; app.serverPlanMode = undefined; app.planDirty = false; }
+  else if (app.planFor !== id) { app.serverPlanMode = undefined; app.planDirty = false; }
   app.selected = id; app.epoch++; app.info = null; app.newModel = ''; app.viewLimited = false; app.items = []; app.nextBefore = null; app.historyKey = ''; app.metaKey = ''; app.attachments = []; renderAttachments();
   resetDrawerFiles(); resetChanges(); renderDiffComments();
   $('prompt').value = drafts.get(draftKey()) || ''; autoGrowPrompt(); $('title').textContent = title || 'New conversation';

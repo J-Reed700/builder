@@ -188,21 +188,29 @@ describe('sandboxed MCP App widgets', () => {
     expect(fakeWin.postMessage).toHaveBeenLastCalledWith({ type: 'mcp_app_result', ok: false, text: 'Read-only forbidden' }, '*');
   });
 
-  test('handles missing /api/mcp/apps route and resource fetch errors cleanly', async () => {
-    app = await boot({ chats: [chat('one', 'Chat')] });
+  test('handles missing /api/mcp/apps route, manual refresh, and preserves iframes across chat switches', async () => {
+    app = await boot({ chats: [chat('one', 'Chat 1'), chat('two', 'Chat 2')] });
     route('/api/mcp/apps', { error: 'Not found' }, 404);
     await app.login();
     expect(app.get('mcp-apps-panel').hidden).toBe(true);
 
-    // Resource read failure still mounts fallback safely.
+    // Manual refresh loads apps even when resource fetch fails, and switching
+    // chats does not tear down or remount the host-global iframes.
     route('/api/mcp/apps', { apps: [{ server: 's', uri: 'ui://s/w', name: 'Widget', tools: [] }] });
     route('/api/mcp/apps/resource', { error: 'read err' }, 409);
-    await app.open('one');
+    const { loadMcpApps } = await import('../../remote/web/js/areas/mcp_apps.js');
+    await loadMcpApps();
     expect(app.get('mcp-apps-panel').hidden).toBe(false);
+    const iframeBefore = app.get('mcp-apps-panel').querySelector('iframe.mcp-app-frame');
+    const loadsBefore = app.calls.filter(c => c.path === '/api/mcp/apps').length;
+
+    await app.open('one');
+    await app.open('two');
+    expect(app.calls.filter(c => c.path === '/api/mcp/apps')).toHaveLength(loadsBefore);
+    expect(app.get('mcp-apps-panel').querySelector('iframe.mcp-app-frame')).toBe(iframeBefore);
 
     await app.click('disconnect');
     expect(app.get('mcp-apps-panel').hidden).toBe(true);
-    const { loadMcpApps } = await import('../../remote/web/js/areas/mcp_apps.js');
     await loadMcpApps();
     expect(app.get('mcp-apps-panel').hidden).toBe(true);
   });

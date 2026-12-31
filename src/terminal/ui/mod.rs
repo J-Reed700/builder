@@ -2,6 +2,7 @@
 mod ansi;
 pub mod diff;
 mod dock_list;
+pub mod format;
 pub mod fx;
 mod help;
 pub mod image_render;
@@ -64,14 +65,7 @@ pub fn reveal(text: &str) -> String {
     out
 }
 
-/// Format a count compactly for live progress and status rows (e.g. `42`, `12.3k`).
-pub fn compact_count(count: u64) -> String {
-    if count < 1000 {
-        count.to_string()
-    } else {
-        format!("{:.1}k", count as f64 / 1000.0)
-    }
-}
+pub use format::compact_count;
 
 /// Human-readable label for a session's approval mode, shared across the
 /// banner, composer status bar, `/status`, and `/approval`.

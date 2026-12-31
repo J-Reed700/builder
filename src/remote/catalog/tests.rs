@@ -280,3 +280,137 @@ fn no_reviewer_is_a_conflict_with_the_routers_message() {
     assert_eq!(error.status, StatusCode::CONFLICT);
     assert!(error.message.contains("No reviewer role"), "{error:?}");
 }
+
+#[test]
+fn classify_tool_outcome_distinguishes_denied_failed_uncertain_and_ok() {
+    use super::queries::classify_tool_outcome;
+    use builder_core::domain::execution::ToolOutcome as Durable;
+    use builder_remote_protocol::ToolOutcome;
+
+    assert_eq!(
+        classify_tool_outcome(Some(Durable::Denied), "ok"),
+        ToolOutcome::Denied
+    );
+    assert_eq!(
+        classify_tool_outcome(Some(Durable::Uncertain), "ok"),
+        ToolOutcome::Uncertain
+    );
+    assert_eq!(
+        classify_tool_outcome(Some(Durable::Succeeded), "DENIED: quoted in output"),
+        ToolOutcome::Ok
+    );
+    assert_eq!(
+        classify_tool_outcome(None, "DENIED: user refused shell command"),
+        ToolOutcome::Denied
+    );
+    assert_eq!(
+        classify_tool_outcome(None, "NOT RUN: plan mode active"),
+        ToolOutcome::Failed
+    );
+    assert_eq!(
+        classify_tool_outcome(None, "ERROR: Execution uncertain after interruption."),
+        ToolOutcome::Uncertain
+    );
+    assert_eq!(
+        classify_tool_outcome(None, "exit 2\nfailed"),
+        ToolOutcome::Failed
+    );
+    assert_eq!(
+        classify_tool_outcome(None, "exit 0\nall tests passed"),
+        ToolOutcome::Ok
+    );
+}
+
+#[tokio::test]
+async fn folder_error_403_consistency_and_folders_picker_hides_forbidden_dirs() {
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    let ws = tempfile::tempdir().unwrap();
+    let data = ws.path().join("builder-data");
+    let visible = ws.path().join("visible-app");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&visible).unwrap();
+    std::fs::create_dir_all(ws.path().join(".git")).unwrap();
+    builder_config::Config::default().save(&data).unwrap();
+
+    let control = RemoteControl::new(RemoteOptions {
+        home: data.clone(),
+        config_home: data.clone(),
+        workspace: ws.path().into(),
+        profile: None,
+        flags: Default::default(),
+        approval: ApprovalMode::Ask,
+        max_rounds: None,
+        origin: "http://127.0.0.1:7432".into(),
+    })
+    .unwrap();
+    let token = control.token().to_owned();
+    let app = control.router();
+
+    // GET /api/folders must hide the excluded data dir (same predicate as resolve_chat_folder).
+    let req = Request::builder()
+        .method("GET")
+        .uri("/api/folders")
+        .header("x-builder-token", &token)
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 8192).await.unwrap())
+            .unwrap();
+    assert_eq!(body["folders"], serde_json::json!(["visible-app"]));
+
+    // Forbidden folders (.git, builder-data) consistently return 403 across routes.
+    for uri in [
+        "/api/folders?path=.git",
+        "/api/folders?path=builder-data",
+        "/api/files?workspace=.git",
+        "/api/memories?workspace=.git",
+        "/api/schedules?workspace=.git",
+    ] {
+        let req = Request::builder()
+            .method("GET")
+            .uri(uri)
+            .header("x-builder-token", &token)
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "expected 403 Forbidden for {uri}"
+        );
+    }
+
+    // Core 200 OK JSON responses must not leak the raw absolute workspace path.
+    let ws_canon = dunce::canonicalize(ws.path()).unwrap();
+    let ws_abs = ws_canon.to_string_lossy().into_owned();
+    let status_req = Request::builder()
+        .method("GET")
+        .uri("/api/status")
+        .header("x-builder-token", &token)
+        .body(Body::empty())
+        .unwrap();
+    let status_resp = app.clone().oneshot(status_req).await.unwrap();
+    assert_eq!(status_resp.status(), StatusCode::OK);
+    let status_text = String::from_utf8(
+        axum::body::to_bytes(status_resp.into_body(), 65536)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        !status_text.contains(&ws_abs),
+        "/api/status leaked absolute workspace path: {status_text}"
+    );
+    let status_json: serde_json::Value = serde_json::from_str(&status_text).unwrap();
+    assert!(
+        status_json.get("root").is_none(),
+        "/api/status must omit root"
+    );
+    control.shutdown().await;
+}

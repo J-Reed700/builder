@@ -215,6 +215,68 @@ describe('SSE live streaming and polling fallback', () => {
     await app.flush();
     expect(app.get('error').hidden).toBe(true);
   });
+
+  test('SSE reader stays non-blocking behind slow sessions fetch and retries without dropping runsKey on transient failure', async () => {
+    const live = stream();
+    let failSessions = false;
+    let slowSessions = null;
+    app = await boot({
+      overrides: [{ match: c => c.path === '/api/events', handle: call => live.open(call) }],
+    });
+    await app.login();
+    await app.open();
+
+    // 1. Slow /api/sessions fetch must not block subsequent SSE frames from updating live preview.
+    slowSessions = deferred();
+    app.override(c => c.path === '/api/sessions', () => slowSessions.promise);
+    app.state.states = [{ session: 'one', run_id: 'r-slow', phase: 'running', preview: 'frame-1', notices: [] }];
+    live.push(`event: status\ndata: ${JSON.stringify(app.state)}\n\n`);
+    await app.flush();
+    expect(app.get('preview').textContent).toContain('frame-1');
+
+    // Second frame arrives while /api/sessions is still pending — UI updates immediately.
+    app.state.states = [{ session: 'one', run_id: 'r-slow', phase: 'running', preview: 'frame-2', notices: [] }];
+    live.push(`event: status\ndata: ${JSON.stringify(app.state)}\n\n`);
+    await app.flush();
+    expect(app.get('preview').textContent).toContain('frame-2');
+    slowSessions.resolve(response({ sessions: app.chats, next_offset: null }));
+    await app.flush();
+
+    // 2. Transient /api/sessions failure must NOT commit runsKey so catch-up retries and succeeds.
+    failSessions = true;
+    app.override(c => c.path === '/api/sessions', () => failSessions
+      ? response({ error: 'transient db busy' }, 503)
+      : response({ sessions: [{ ...app.chats[0], title: 'Refreshed Title' }], next_offset: null }));
+    app.state.states = [{ session: 'one', run_id: 'r-retry', phase: 'complete', notices: [] }];
+    live.push(`event: status\ndata: ${JSON.stringify(app.state)}\n\n`);
+    await app.flush();
+    expect(app.get('sessions').textContent).not.toContain('Refreshed Title');
+
+    failSessions = false;
+    await jest.advanceTimersByTimeAsync(2000);
+    expect(app.get('sessions').textContent).toContain('Refreshed Title');
+  });
+
+  test('max_concurrent_runs from /api/status drives running-count and planMode syncs from server refresh', async () => {
+    app = await boot({ status: { max_concurrent_runs: 8 } });
+    await app.login();
+    await app.open('one');
+    expect(app.get('running-count').textContent).toContain('0 of 8 chats running');
+
+    // Simulate CLI / another tab enabling plan_mode on the server for the already-open chat.
+    app.details.get('one').plan_mode = true;
+    app.state.states = [{ session: 'one', run_id: 'r-cli', phase: 'complete', notices: [], transcript_version: 5 }];
+    await app.poll();
+    expect(app.get('plan-toggle').getAttribute('aria-pressed')).toBe('true');
+    expect(app.get('plan-banner').hidden).toBe(false);
+
+    // And disabling plan_mode remotely syncs back to false on refresh.
+    app.details.get('one').plan_mode = false;
+    app.state.states = [{ session: 'one', run_id: 'r-cli-2', phase: 'complete', notices: [], transcript_version: 6 }];
+    await app.poll();
+    expect(app.get('plan-toggle').getAttribute('aria-pressed')).toBe('false');
+    expect(app.get('plan-banner').hidden).toBe(true);
+  });
 });
 
 describe('syntax highlighting, unified diffs, paired tool steps, and incremental patching', () => {

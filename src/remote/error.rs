@@ -50,6 +50,9 @@ impl ApiError {
     pub(super) fn too_large(message: impl Into<String>) -> Self {
         Self::new(StatusCode::PAYLOAD_TOO_LARGE, message)
     }
+    pub(super) fn unsupported_media(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, message)
+    }
     pub(super) fn internal(message: impl Into<String>) -> Self {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, message)
     }
@@ -98,6 +101,15 @@ impl From<std::io::Error> for ApiError {
 impl From<Refused> for ApiError {
     fn from(refused: Refused) -> Self {
         Self::forbidden(refused.message())
+    }
+}
+
+impl From<super::catalog::FolderError> for ApiError {
+    fn from(error: super::catalog::FolderError) -> Self {
+        match error {
+            super::catalog::FolderError::Invalid(message) => Self::bad_request(message),
+            super::catalog::FolderError::Forbidden(message) => Self::forbidden(message),
+        }
     }
 }
 

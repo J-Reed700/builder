@@ -26,6 +26,7 @@ pub struct FrameOutput {
     pub cursor: Option<(u16, u16)>,
     pub transcript: TranscriptView,
     pub hit_regions: Vec<HitRegion>,
+    pub dock_height: u16,
 }
 
 /// Render the entire full-screen workspace into `buf`.
@@ -52,6 +53,7 @@ pub fn render_workspace(state: &TuiState, buf: &mut Buffer, styled: bool) -> Fra
                 ..TranscriptView::default()
             },
             hit_regions,
+            dock_height: area.height,
         };
     }
 
@@ -101,6 +103,7 @@ pub fn render_workspace(state: &TuiState, buf: &mut Buffer, styled: bool) -> Fra
         cursor: modal_cursor.or(cursor),
         transcript,
         hit_regions,
+        dock_height: dock.height(),
     }
 }
 

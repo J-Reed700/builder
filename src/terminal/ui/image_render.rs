@@ -2,10 +2,12 @@
 //! (`\x1b_Ga=T,f=100,...\x1b\\`), Unicode half-block (`▀`/`▄`) true-color
 //! fallback, and plain badge (`[Image: <name> <W>x<H>]`) fallback.
 
-use super::safe;
-use super::viewport::{Buffer, CellColor, Rect, Style};
+use super::{fx::buffer_to_ansi_lines, safe};
 use base64::Engine as _;
 use builder_core::domain::image as core_image;
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::{Color as RColor, Style as RStyle};
 
 const KITTY_CHUNK_SIZE: usize = 4096;
 /// More pixels than any preview has cells for.
@@ -151,8 +153,7 @@ impl ImagePreview {
             let area = Rect::new(0, 0, cols, rows);
             let mut buf = Buffer::empty(area);
             self.paint_halfblocks(area, &mut buf);
-            return buf
-                .to_ansi_lines(true)
+            return buffer_to_ansi_lines(&buf, true)
                 .into_iter()
                 .map(|line| format!("  {line}"))
                 .collect::<Vec<_>>()
@@ -184,18 +185,20 @@ impl ImagePreview {
         Some(out)
     }
 
-    /// Render the preview into an inline viewport cell-grid [`Buffer`].
+    /// Render the preview into a Ratatui [`Buffer`].
     pub fn render_to_buffer(&self, area: Rect, buf: &mut Buffer) {
-        let clipped = buf.area.intersection(area);
+        let clipped = buf.area().intersection(area);
         if clipped.is_empty() {
             return;
         }
+        let badge_style = RStyle::default().fg(RColor::Rgb(125, 207, 255));
         if self.protocol == ImageProtocol::PlainBadge || clipped.width < 12 || clipped.height < 1 {
-            buf.set_string(
+            buf.set_stringn(
                 clipped.x,
                 clipped.y,
-                &self.plain_badge(),
-                Style::default().fg(CellColor::Rgb(125, 207, 255)),
+                self.plain_badge(),
+                usize::from(clipped.width),
+                badge_style,
             );
             return;
         }
@@ -203,11 +206,12 @@ impl ImagePreview {
         if self.thumbnail.is_some() {
             self.paint_halfblocks(clipped, buf);
         } else {
-            buf.set_string(
+            buf.set_stringn(
                 clipped.x,
                 clipped.y,
-                &self.plain_badge(),
-                Style::default().fg(CellColor::Rgb(125, 207, 255)),
+                self.plain_badge(),
+                usize::from(clipped.width),
+                badge_style,
             );
         }
     }
@@ -229,11 +233,13 @@ impl ImagePreview {
                 let px = (col * width) / cols;
                 let top = sample_rgb(&picture.rgba, width, px, py_top);
                 let bot = sample_rgb(&picture.rgba, width, px, py_bot);
-                if let Some(cell) = buf.cell_mut(area.x + col as u16, area.y + row as u16) {
+                if let Some(cell) = buf.cell_mut((area.x + col as u16, area.y + row as u16)) {
                     cell.set_char('▀');
-                    cell.style = Style::default()
-                        .fg(CellColor::Rgb(top.0, top.1, top.2))
-                        .bg(CellColor::Rgb(bot.0, bot.1, bot.2));
+                    cell.set_style(
+                        RStyle::default()
+                            .fg(RColor::Rgb(top.0, top.1, top.2))
+                            .bg(RColor::Rgb(bot.0, bot.1, bot.2)),
+                    );
                 }
             }
         }
@@ -329,24 +335,34 @@ mod tests {
             half.thumbnail.is_some() && half.png.is_none(),
             "only the small copy is kept"
         );
+        let row_text = |buf: &Buffer, y: u16| -> String {
+            let mut out = String::new();
+            for x in buf.area().left()..buf.area().right() {
+                if let Some(cell) = buf.cell((x, y)) {
+                    out.push_str(cell.symbol());
+                }
+            }
+            out.trim_end().to_owned()
+        };
+
         let area = Rect::new(0, 0, 16, 2);
         let mut buf = Buffer::empty(area);
         half.render_to_buffer(area, &mut buf);
-        let top_cell = buf.cell(0, 0).unwrap();
-        assert_eq!(top_cell.symbol, "▀");
-        assert_eq!(top_cell.style.fg, Some(CellColor::Rgb(125, 207, 255)));
-        let bot_cell = buf.cell(0, 1).unwrap();
-        assert_eq!(bot_cell.symbol, "▀");
-        assert_eq!(bot_cell.style.fg, Some(CellColor::Rgb(0, 211, 153)));
+        let top_cell = buf.cell((0, 0)).unwrap();
+        assert_eq!(top_cell.symbol(), "▀");
+        assert_eq!(top_cell.style().fg, Some(RColor::Rgb(125, 207, 255)));
+        let bot_cell = buf.cell((0, 1)).unwrap();
+        assert_eq!(bot_cell.symbol(), "▀");
+        assert_eq!(bot_cell.style().fg, Some(RColor::Rgb(0, 211, 153)));
 
         let mut narrow_buf = Buffer::empty(Rect::new(0, 0, 10, 2));
         half.render_to_buffer(Rect::new(0, 0, 10, 2), &mut narrow_buf);
-        assert!(narrow_buf.row_text(0).starts_with("[Image:"));
+        assert!(row_text(&narrow_buf, 0).starts_with("[Image:"));
 
         let plain = ImagePreview::from_bytes("diagram.png", &png, ImageCapabilities::plain_badge())
             .unwrap();
         let mut plain_buf = Buffer::empty(Rect::new(0, 0, 40, 1));
         plain.render_to_buffer(Rect::new(0, 0, 40, 1), &mut plain_buf);
-        assert_eq!(plain_buf.row_text(0), "[Image: diagram.png 8x4]");
+        assert_eq!(row_text(&plain_buf, 0), "[Image: diagram.png 8x4]");
     }
 }

@@ -524,19 +524,7 @@ fn draw_transcript(
         Some((x.min(input.right() - 1), input.y))
     };
 
-    if crate::terminal::tui::is_active() {
-        return crate::terminal::tui::render_overlay(paint);
-    }
-
-    let (cols, rows) = terminal::size()?;
-    let area = Rect::new(0, 0, cols.max(20), rows.max(8));
-    let mut buf = RBuf::empty(area);
-    let active_theme = theme::current();
-    let styled = console::colors_enabled();
-    menu::paint_standalone_backdrop(area, &mut buf, active_theme, styled);
-    let body = menu::dialog_area(cols, rows);
-    let cursor = paint(body, &mut buf, active_theme, styled);
-    menu::flush_standalone_buffer(&buf, cursor, styled)
+    menu::render_dialog(paint)
 }
 
 #[cfg(test)]

@@ -196,7 +196,12 @@ async fn host_socket(shared: Arc<Shared>, mut socket: WebSocket, mut slot: Preau
                 match incoming {
                     Some(Ok(Message::Text(text))) if text.len() <= MAX_WIRE_MESSAGE => {
                         match serde_json::from_str::<HostMessage>(&text) {
-                            Ok(HostMessage::Response { request_id, status, body }) if body.len() <= MAX_RESPONSE_BODY => {
+                            Ok(HostMessage::Response {
+                                request_id,
+                                status,
+                                body,
+                                content_type,
+                            }) if body.len() <= MAX_RESPONSE_BODY => {
                                 let pending = {
                                     let mut pending = locked(&shared.pending);
                                     if pending.get(&request_id).is_some_and(|request| request.generation == generation) {
@@ -206,10 +211,18 @@ async fn host_socket(shared: Arc<Shared>, mut socket: WebSocket, mut slot: Preau
                                     }
                                 };
                                 if let Some(pending) = pending {
-                                    let _ = pending.reply.send(DeviceResponse { status, body });
+                                    let _ = pending.reply.send(DeviceResponse {
+                                        status,
+                                        body,
+                                        content_type,
+                                    });
                                 }
                             }
-                            _ => break,
+                            Ok(HostMessage::Response { .. } | HostMessage::Hello { .. }) => break,
+                            // Ignore additive wire frames introduced by newer hosts while still
+                            // rejecting malformed or non-JSON frames.
+                            Err(error) if error.is_data() => {}
+                            Err(_) => break,
                         }
                     }
                     Some(Ok(Message::Ping(value))) => {

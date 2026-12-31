@@ -114,7 +114,8 @@ export async function run(action, options = {}) {
     if (comments.length) setDiffComments([], key);
     if (queuedSend && queued.get(key) === submittedDraft) queued.delete(key);
     // A new chat keeps the plan mode it was sent with: the host saves it when the run ends.
-    if (!id) app.planFor = result.session;
+    if (!id) { app.planFor = result.session; app.planDirty = true; }
+    else { app.planDirty = false; }
     if (app.selected === id) await openSession(result.session);
     await sessions(); await refresh();
   }
@@ -195,10 +196,10 @@ $('allow').onclick = () => approve(true, 'once'); $('deny').onclick = () => appr
 $('allow-grant').onclick = () => approve(true, 'grant');
 document.querySelectorAll('[data-prompt]').forEach(button => { button.onclick = () => { $('prompt').value = button.dataset.prompt; autoGrowPrompt(); saveDraft(); $('prompt').focus(); }; });
 // Plan mode is saved with the chat: the toggle starts from it, and each run sends it.
-$('plan-toggle').onclick = () => { app.planMode = !app.planMode; controls(); };
-$('execute-plan').onclick = () => { app.planMode = false; controls(); };
+$('plan-toggle').onclick = () => { app.planMode = !app.planMode; app.planDirty = true; controls(); };
+$('execute-plan').onclick = () => { app.planMode = false; app.planDirty = true; controls(); };
 $('auto-execute-plan').onclick = () => {
-  app.planMode = false; controls();
+  app.planMode = false; app.planDirty = true; controls();
   const extra = $('prompt').value.trim();
   const prompt = extra ? `Execute the approved plan cleanly and verify your changes.\n\nAdditional instructions: ${extra}` : 'Execute the approved plan cleanly and verify your changes.';
   run({ action: 'message', prompt }, { auto_execute: true });

@@ -6,6 +6,7 @@
 pub mod buffer;
 pub mod clipboard;
 pub mod commands;
+mod editor_cmd;
 pub mod file_picker;
 pub mod fuzzy;
 pub mod history;
@@ -15,35 +16,32 @@ pub mod menu;
 pub mod model;
 pub mod model_settings;
 pub mod pipeline;
+mod popup;
 pub mod queue;
+mod reverse_search;
 pub mod review_panel;
 pub mod routing;
 mod screen;
 pub mod sessions;
 pub mod subagents;
+mod submission;
 pub mod tasks;
 
 use crate::terminal::tui::events;
-use crate::terminal::ui::{
-    image_render::{ImageCapabilities, ImagePreview},
-    safe, theme, timeline,
-    viewport::PopupRow,
-};
+use crate::terminal::ui::{image_render::ImagePreview, safe, theme, timeline, viewport::PopupRow};
 use buffer::{Buffer, Draft};
-use commands::{MAX_VISIBLE_ROWS, Suggestion, command_suggestions, format_popup_rows};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use file_picker::{FileIndex, FileMatch};
-use fuzzy::fuzzy_score;
+use file_picker::FileIndex;
 use history::HistoryStore;
 use layout::Layout;
+use popup::ActivePopup;
 use queue::PromptQueue;
+use reverse_search::ReverseSearch;
 use screen::{FrameInput, Screen};
 use std::{
     collections::VecDeque,
-    fs::OpenOptions,
-    io::{self, IsTerminal, Read, Write},
+    io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
-    process::Command,
     sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
@@ -261,13 +259,6 @@ struct NoopPoll;
 #[cfg(test)]
 impl ComposerPoll for NoopPoll {}
 
-struct StatusOnlyPoll<F>(F);
-impl<F: FnMut() -> Option<String>> ComposerPoll for StatusOnlyPoll<F> {
-    fn status_update(&mut self) -> Option<String> {
-        (self.0)()
-    }
-}
-
 enum Outcome {
     Continue,
     Clipboard,
@@ -278,23 +269,6 @@ enum Outcome {
     InspectSubagent(String),
     StopSubagent(String),
     BackgroundForeground,
-}
-
-#[derive(Clone)]
-struct ReverseSearch {
-    query: String,
-    match_offset: usize,
-    saved_draft: Draft,
-}
-
-enum ActivePopup {
-    None,
-    Commands(Vec<Suggestion>),
-    Files {
-        start: usize,
-        matches: Vec<FileMatch>,
-    },
-    ReverseSearch(Vec<usize>),
 }
 
 pub struct Composer {
@@ -439,21 +413,6 @@ impl Composer {
         }
         self.buffer.restore(Draft::default());
         Ok(Input::Submit(text))
-    }
-
-    pub fn read(&mut self, status: &str) -> io::Result<Input> {
-        self.read_with_status(status, || None)
-    }
-
-    /// Read a draft while allowing the caller to update the status line from
-    /// background work. This is used by long-running context compaction so a
-    /// user can keep composing the next message instead of waiting at a
-    /// blocked prompt.
-    pub fn read_with_status<F>(&mut self, status: &str, status_update: F) -> io::Result<Input>
-    where
-        F: FnMut() -> Option<String>,
-    {
-        self.read_interactive(status, &mut StatusOnlyPoll(status_update))
     }
 
     /// Read a draft while rendering the live subagent panel below the prompt,
@@ -611,29 +570,6 @@ impl Composer {
         })
     }
 
-    fn cache_image_preview(&mut self, path: &Path) {
-        let Ok(meta) = std::fs::metadata(path) else {
-            return;
-        };
-        if !meta.is_file() || meta.len() > builder_core::domain::image::MAX_IMAGE_BYTES {
-            return;
-        }
-        let Ok(bytes) = std::fs::read(path) else {
-            return;
-        };
-        let name = path.file_name().map_or_else(
-            || "image.png".to_owned(),
-            |n| n.to_string_lossy().into_owned(),
-        );
-        let caps = ImageCapabilities::detect(io::stdout().is_terminal(), is_plain_terminal(false));
-        if let Ok(preview) = ImagePreview::from_bytes(&name, &bytes, caps) {
-            if self.image_previews.len() >= 4 {
-                self.image_previews.remove(0);
-            }
-            self.image_previews.push(preview);
-        }
-    }
-
     fn pending_background_input(&self, poll: &mut dyn ComposerPoll) -> Option<Input> {
         if poll.has_pending_approval() {
             return Some(Input::SubagentApproval);
@@ -712,195 +648,6 @@ impl Composer {
         Ok(outcome)
     }
 
-    fn read_clipboard_into_draft(
-        &mut self,
-        screen: &mut Screen,
-        status: &str,
-        poll: &mut dyn ComposerPoll,
-    ) -> io::Result<()> {
-        self.note = "Reading clipboard directly…".into();
-        self.draw_frame(screen, status, poll.has_pending_completion())?;
-        match clipboard::read(buffer::MAX_INPUT_BYTES - self.buffer.draft.bytes) {
-            Ok(text) if text.is_empty() => match clipboard::read_image_clipboard() {
-                Ok(Some(img)) => {
-                    self.completion = 0;
-                    self.menu_dismissed = false;
-                    let temp_path = img.path;
-                    self.note =
-                        match self
-                            .buffer
-                            .insert_image(img.raw_token, img.width, img.height, true)
-                        {
-                            Ok(label) => {
-                                self.cache_image_preview(&temp_path);
-                                self.pending_clipboard_images.push(temp_path);
-                                format!("{label} pasted · enter to send · ^Z undo")
-                            }
-                            Err(error) => {
-                                let _ = std::fs::remove_file(temp_path);
-                                error.into()
-                            }
-                        };
-                }
-                Ok(None) => {
-                    self.note = "Clipboard is empty or contains no text".into();
-                }
-                Err(error) => self.note = error.to_string(),
-            },
-            Ok(text) => {
-                self.handle_with(Event::Paste(text), screen.content_width, poll);
-            }
-            Err(error) => self.note = error.to_string(),
-        }
-        self.draw_frame(screen, status, poll.has_pending_completion())
-    }
-
-    fn open_external_editor(
-        &mut self,
-        mut screen: Screen,
-        status: &str,
-        poll: &mut dyn ComposerPoll,
-    ) -> io::Result<Screen> {
-        let original = self.buffer.content();
-        let edited = {
-            let _ext = crate::terminal::tui::suspend_for_external();
-            run_external_editor(&original)
-        };
-        match edited {
-            Ok(Some(updated)) => {
-                if let Err(err) = self.buffer.replace_all(&updated, updated.len() > 16 * 1024) {
-                    self.note = err.into();
-                } else {
-                    self.history_index = None;
-                    self.note = "Draft updated from external editor · ^Z undo".into();
-                }
-            }
-            Ok(None) => {
-                self.note = "Draft unchanged".into();
-            }
-            Err(err) => {
-                self.note = format!("External editor failed: {err}");
-            }
-        }
-        self.draw_frame(&mut screen, status, poll.has_pending_completion())?;
-        Ok(screen)
-    }
-
-    fn finalize_submission(&mut self, mut screen: Screen) -> io::Result<String> {
-        let text = self.buffer.content();
-        self.cleanup_unsubmitted_clipboard_images(&text);
-        let attached_files = self.buffer.attached_files();
-        let workspace = self.workspace_dir();
-        let expanded = file_picker::expand_attached_files(&workspace, &attached_files);
-        screen.clear()?;
-        let preview_width = screen.content_width;
-        self.print_submitted_preview(&text, &expanded, preview_width);
-        self.remember();
-        self.buffer.restore(self.palette.take().unwrap_or_default());
-        if expanded.appendix.is_empty() {
-            Ok(text)
-        } else {
-            Ok(format!("{text}{}", expanded.appendix))
-        }
-    }
-
-    /// Delete any clipboard temp PNGs that were removed from the draft before
-    /// submission; submitted ones are handed off to `interactive::images::load`,
-    /// which reads and deletes them.
-    fn cleanup_unsubmitted_clipboard_images(&mut self, submitted_text: &str) {
-        for path in self.pending_clipboard_images.drain(..) {
-            let needle = path.to_string_lossy();
-            if !submitted_text.contains(needle.as_ref()) {
-                let _ = std::fs::remove_file(path);
-            }
-        }
-    }
-
-    fn print_submitted_preview(
-        &self,
-        text: &str,
-        expanded: &file_picker::ExpandedFiles,
-        preview_width: usize,
-    ) {
-        let mut meta = Vec::new();
-        if self.buffer.pastes() > 0 {
-            meta.push(format!(
-                "{} · {} paste {}",
-                buffer::size(text.len()),
-                self.buffer.pastes(),
-                if self.buffer.pastes() == 1 {
-                    "block"
-                } else {
-                    "blocks"
-                }
-            ));
-        }
-        if !expanded.attached.is_empty() {
-            meta.push(format!(
-                "{} {} attached",
-                expanded.attached.len(),
-                if expanded.attached.len() == 1 {
-                    "file"
-                } else {
-                    "files"
-                }
-            ));
-        }
-        if self.buffer.images() > 0 {
-            meta.push(format!(
-                "{} {}",
-                self.buffer.images(),
-                if self.buffer.images() == 1 {
-                    "image"
-                } else {
-                    "images"
-                }
-            ));
-        }
-        let label = meta.join(" · ");
-        let visible = self
-            .buffer
-            .draft
-            .atoms
-            .iter()
-            .map(|atom| atom.display())
-            .collect::<String>();
-        if crate::terminal::tui::is_active() {
-            // User message cards are pushed by the authoritative submission
-            // path after image validation, lifecycle hooks, and journal commit
-            // so rejected prompts never leave orphan cards in the transcript.
-            for warning in &expanded.warnings {
-                crate::terminal::tui::out::warning(safe(warning));
-            }
-            return;
-        }
-        let preview = layout::wrap(&visible, preview_width);
-        println!(
-            "\n  {} {}",
-            theme::accent("›"),
-            theme::title(&if label.is_empty() {
-                "You".into()
-            } else {
-                format!("You · {label}")
-            })
-        );
-        for line in preview.iter().take(6) {
-            println!("    {}", safe(line));
-        }
-        if preview.len() > 6 {
-            println!(
-                "    {}",
-                theme::muted(&format!(
-                    "… {} more lines · full prompt saved",
-                    preview.len() - 6
-                ))
-            );
-        }
-        for warning in &expanded.warnings {
-            eprintln!("    {}", theme::warning(&safe(warning)));
-        }
-    }
-
     fn workspace_dir(&self) -> PathBuf {
         self.file_index
             .root()
@@ -939,229 +686,6 @@ impl Composer {
                 self.buffer.restore(self.history[index + 1].clone());
                 self.history_index = Some(index + 1);
             }
-        }
-    }
-
-    fn reverse_search_matches(&self, query: &str) -> Vec<usize> {
-        let q = query.trim();
-        let q_lower = q.to_lowercase();
-        let mut substring = Vec::new();
-        let mut fuzzy_only = Vec::new();
-        for (idx, draft) in self.history.iter().enumerate().rev() {
-            let text = draft_text(draft);
-            if q.is_empty() || text.to_lowercase().contains(&q_lower) {
-                substring.push(idx);
-            } else if let Some(score) = fuzzy_score(q, &text) {
-                fuzzy_only.push((score, idx));
-            }
-        }
-        fuzzy_only.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-        substring.extend(fuzzy_only.into_iter().map(|(_, idx)| idx));
-        substring
-    }
-
-    fn active_popup(&mut self) -> ActivePopup {
-        if let Some(search) = &self.search {
-            return ActivePopup::ReverseSearch(self.reverse_search_matches(&search.query));
-        }
-        if self.menu_dismissed {
-            return ActivePopup::None;
-        }
-        if let Some((start, query)) = self.buffer.active_file_query() {
-            let matches = self.file_index.search_matches(&query, 50);
-            if !matches.is_empty() {
-                return ActivePopup::Files { start, matches };
-            }
-        }
-        if self.palette.is_some()
-            || (self.buffer.pastes() == 0 && self.buffer.files() == 0 && self.buffer.images() == 0)
-        {
-            let content = self.buffer.content();
-            let query = if self.palette.is_some() {
-                format!("/{}", content.trim_start().trim_start_matches('/'))
-            } else {
-                content
-            };
-            let items = command_suggestions(&query);
-            if !items.is_empty() {
-                return ActivePopup::Commands(items);
-            }
-        }
-        ActivePopup::None
-    }
-
-    fn popup_rows(&mut self) -> Vec<PopupRow> {
-        match self.active_popup() {
-            ActivePopup::None => Vec::new(),
-            ActivePopup::Commands(options) => format_popup_rows(&options, self.completion),
-            ActivePopup::Files { matches, .. } => {
-                let visible = MAX_VISIBLE_ROWS.min(matches.len());
-                let selected = self.completion % matches.len();
-                let half = visible / 2;
-                let start = selected
-                    .saturating_sub(half)
-                    .min(matches.len().saturating_sub(visible));
-                matches[start..start + visible]
-                    .iter()
-                    .enumerate()
-                    .map(|(offset, m)| {
-                        let is_selected = start + offset == selected;
-                        let prefix = if is_selected { "› @" } else { "  @" };
-                        let text = format!("{prefix}{}", m.path);
-                        let match_indices = m
-                            .match_indices
-                            .iter()
-                            .map(|&idx| idx + prefix.chars().count())
-                            .collect();
-                        PopupRow {
-                            text,
-                            selected: is_selected,
-                            anchor_hint: m.line_anchor.as_ref().map(|a| format!("#{a}")),
-                            match_indices,
-                        }
-                    })
-                    .collect()
-            }
-            ActivePopup::ReverseSearch(matches) => {
-                let Some(search) = &self.search else {
-                    return Vec::new();
-                };
-                if matches.is_empty() {
-                    return vec![PopupRow {
-                        text: format!("  (no history matches for {:?})", safe(&search.query)),
-                        selected: false,
-                        anchor_hint: None,
-                        match_indices: Vec::new(),
-                    }];
-                }
-                let selected = search.match_offset % matches.len();
-                let items: Vec<Suggestion> = matches
-                    .iter()
-                    .map(|&idx| {
-                        let single = single_line_preview(&draft_text(&self.history[idx]));
-                        Suggestion {
-                            insert: String::new(),
-                            label: single,
-                            description: "",
-                        }
-                    })
-                    .collect();
-                format_popup_rows(&items, selected)
-            }
-        }
-    }
-
-    #[cfg(test)]
-    fn menu(&mut self) -> Vec<String> {
-        self.popup_rows()
-            .into_iter()
-            .map(|row| match row.anchor_hint {
-                Some(anchor) => format!("{}  {anchor}", row.text),
-                None => row.text,
-            })
-            .collect()
-    }
-
-    fn hint(&mut self) -> String {
-        if let Some(search) = &self.search {
-            let matches = self.reverse_search_matches(&search.query);
-            let status = if matches.is_empty() {
-                "0 matches".to_owned()
-            } else {
-                format!(
-                    "{}/{}",
-                    (search.match_offset % matches.len()) + 1,
-                    matches.len()
-                )
-            };
-            return format!(
-                "search \"{}\" ({status}) · ^R older · enter accept · esc cancel",
-                safe(&search.query)
-            );
-        }
-        if !self.note.is_empty() {
-            return self.note.clone();
-        }
-        match self.active_popup() {
-            ActivePopup::Commands(suggestions) => {
-                let selected = self.completion % suggestions.len();
-                let command = &suggestions[selected].insert;
-                let action = if self.buffer.content() == *command {
-                    "run"
-                } else {
-                    "choose"
-                };
-                format!(
-                    "{}/{} · enter {action} · tab complete · esc close",
-                    selected + 1,
-                    suggestions.len()
-                )
-            }
-            ActivePopup::Files { matches, .. } => {
-                let selected = self.completion % matches.len();
-                format!(
-                    "@{} · {}/{} · enter attach · esc close",
-                    matches[selected].display_token(),
-                    selected + 1,
-                    matches.len()
-                )
-            }
-            ActivePopup::ReverseSearch(_) => String::new(),
-            ActivePopup::None => {
-                if let Some(index) = self.history_index {
-                    return format!(
-                        "history {}/{} · ↓ newer · enter send",
-                        index + 1,
-                        self.history.len()
-                    );
-                }
-                if self.buffer.is_empty() {
-                    "/ commands · @ files · ↑ history".into()
-                } else {
-                    "enter send · shift+enter newline · ^G editor".into()
-                }
-            }
-        }
-    }
-
-    fn complete(&mut self) -> bool {
-        match self.active_popup() {
-            ActivePopup::Commands(options) => {
-                let command = options[self.completion % options.len()].insert.clone();
-                self.buffer.clear();
-                self.insert(&command);
-                self.completion = 0;
-                true
-            }
-            ActivePopup::Files { start, matches } => {
-                let chosen = &matches[self.completion % matches.len()];
-                let path = chosen.path.clone();
-                let token = chosen.display_token();
-                self.completion = 0;
-                self.menu_dismissed = false;
-                let cwd = self.workspace_dir();
-                if chosen.line_anchor.is_none()
-                    && let Some(img) = clipboard::validate_workspace_image(&cwd, &path)
-                {
-                    match self.buffer.insert_image_replacing(
-                        start,
-                        img.raw_token,
-                        img.width,
-                        img.height,
-                        true,
-                    ) {
-                        Ok(label) => {
-                            self.cache_image_preview(&img.path);
-                            self.note = format!("{label} attached · enter to send · ^Z undo");
-                        }
-                        Err(error) => self.note = error.into(),
-                    }
-                } else if let Err(error) = self.buffer.insert_file_replacing(start, token) {
-                    self.note = error.into();
-                }
-                true
-            }
-            ActivePopup::ReverseSearch(_) | ActivePopup::None => false,
         }
     }
 
@@ -1311,101 +835,6 @@ impl Composer {
         Outcome::Continue
     }
 
-    fn handle_reverse_search_key(&mut self, key: KeyEvent, ctrl: bool) -> Outcome {
-        match key.code {
-            KeyCode::Esc => self.cancel_reverse_search(),
-            KeyCode::Char('c' | 'g') if ctrl => self.cancel_reverse_search(),
-            KeyCode::Char('r') if ctrl => self.step_reverse_search(true),
-            KeyCode::Char('s') if ctrl => self.step_reverse_search(false),
-            KeyCode::Up => self.step_reverse_search(true),
-            KeyCode::Down => self.step_reverse_search(false),
-            KeyCode::Enter | KeyCode::Tab => self.accept_reverse_search(),
-            KeyCode::Backspace => {
-                if let Some(search) = &mut self.search {
-                    search.query.pop();
-                    search.match_offset = 0;
-                }
-                self.preview_reverse_search();
-            }
-            KeyCode::Char('u') if ctrl => {
-                if let Some(search) = &mut self.search {
-                    search.query.clear();
-                    search.match_offset = 0;
-                }
-                self.preview_reverse_search();
-            }
-            KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
-                if let Some(search) = &mut self.search {
-                    search.query.push(c);
-                    search.match_offset = 0;
-                }
-                self.preview_reverse_search();
-            }
-            _ => {}
-        }
-        Outcome::Continue
-    }
-
-    fn start_reverse_search(&mut self) {
-        if self.history.is_empty() {
-            self.note = "No prompt history yet".into();
-            return;
-        }
-        let saved = self.buffer.draft.clone();
-        self.search = Some(ReverseSearch {
-            query: String::new(),
-            match_offset: 0,
-            saved_draft: saved,
-        });
-        self.preview_reverse_search();
-    }
-
-    fn step_reverse_search(&mut self, older: bool) {
-        let Some(query) = self.search.as_ref().map(|s| s.query.clone()) else {
-            return;
-        };
-        let count = self.reverse_search_matches(&query).len();
-        if count == 0 {
-            return;
-        }
-        if let Some(search) = &mut self.search {
-            search.match_offset = if older {
-                (search.match_offset + 1) % count
-            } else {
-                (search.match_offset + count - 1) % count
-            };
-        }
-        self.preview_reverse_search();
-    }
-
-    fn preview_reverse_search(&mut self) {
-        let Some((query, offset, saved)) = self
-            .search
-            .as_ref()
-            .map(|s| (s.query.clone(), s.match_offset, s.saved_draft.clone()))
-        else {
-            return;
-        };
-        let matches = self.reverse_search_matches(&query);
-        if let Some(&idx) = matches.get(offset % matches.len().max(1)) {
-            self.buffer.restore(self.history[idx].clone());
-        } else {
-            self.buffer.restore(saved);
-        }
-    }
-
-    fn accept_reverse_search(&mut self) {
-        self.preview_reverse_search();
-        self.search = None;
-        self.history_index = None;
-    }
-
-    fn cancel_reverse_search(&mut self) {
-        if let Some(search) = self.search.take() {
-            self.buffer.restore(search.saved_draft);
-        }
-    }
-
     fn handle_panel_key(&mut self, key: KeyEvent, ctrl: bool) -> Outcome {
         if ctrl && key.code == KeyCode::Char('c') {
             self.panel.focused = false;
@@ -1539,29 +968,6 @@ impl Composer {
         true
     }
 
-    fn has_completion_popup(&mut self) -> bool {
-        matches!(
-            self.active_popup(),
-            ActivePopup::Commands(_) | ActivePopup::Files { .. }
-        )
-    }
-
-    fn step_completion(&mut self, forward: bool) {
-        let count = match self.active_popup() {
-            ActivePopup::Commands(items) => items.len(),
-            ActivePopup::Files { matches, .. } => matches.len(),
-            ActivePopup::ReverseSearch(_) | ActivePopup::None => 0,
-        };
-        if count == 0 {
-            return;
-        }
-        self.completion = if forward {
-            (self.completion + 1) % count
-        } else {
-            (self.completion + count - 1) % count
-        };
-    }
-
     fn handle_vertical_navigation(&mut self, down: bool, width: usize) {
         let layout = Layout::new(&self.buffer, width);
         let at_bottom = layout.cursor.0 + 1 == layout.lines.len();
@@ -1590,98 +996,10 @@ impl Composer {
     }
 }
 
-fn draft_text(draft: &Draft) -> String {
-    let mut out = String::with_capacity(draft.bytes);
-    for atom in &draft.atoms {
-        out.push_str(atom.content());
-    }
-    out
-}
-
-fn single_line_preview(text: &str) -> String {
-    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    layout::ellipsize(&safe(&collapsed), 72)
-}
-
-struct TempDraftFile {
-    path: PathBuf,
-}
-
-impl Drop for TempDraftFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
-fn resolve_editor_command() -> Vec<String> {
-    let raw = std::env::var("VISUAL")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .or_else(|| {
-            std::env::var("EDITOR")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-        })
-        .unwrap_or_else(|| {
-            if cfg!(windows) {
-                "notepad".to_owned()
-            } else {
-                "vi".to_owned()
-            }
-        });
-    shell_words::split(&raw).unwrap_or_else(|_| vec![raw])
-}
-
-fn run_external_editor(initial: &str) -> io::Result<Option<String>> {
-    let parts = resolve_editor_command();
-    let Some((program, args)) = parts.split_first() else {
-        return Err(io::Error::other("No external editor configured"));
-    };
-    let path = std::env::temp_dir().join(format!("builder-draft-{}.md", uuid::Uuid::new_v4()));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    {
-        let mut file = options.open(&path)?;
-        file.write_all(initial.as_bytes())?;
-        file.flush()?;
-    }
-    let _guard = TempDraftFile { path: path.clone() };
-
-    let status = Command::new(program).args(args).arg(&path).status()?;
-    if !status.success() {
-        return Err(io::Error::other(format!(
-            "editor exited with status {status}"
-        )));
-    }
-    let mut edited = String::new();
-    std::fs::File::open(&path)?
-        .take(buffer::MAX_INPUT_BYTES as u64 + 1)
-        .read_to_string(&mut edited)?;
-    if edited.len() > buffer::MAX_INPUT_BYTES {
-        return Err(io::Error::other("Edited draft exceeds the 4 MiB limit"));
-    }
-    // Strip a single trailing newline editors append when the original lacked one.
-    if !initial.ends_with('\n') && edited.ends_with('\n') {
-        edited.pop();
-        if edited.ends_with('\r') {
-            edited.pop();
-        }
-    }
-    if edited == initial {
-        Ok(None)
-    } else {
-        Ok(Some(edited))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use commands::MAX_VISIBLE_ROWS;
     use crossterm::event::KeyEvent;
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> Event {

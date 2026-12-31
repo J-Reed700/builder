@@ -42,41 +42,31 @@ pub fn manage(notes: &mut dyn Memories, settings: &MemorySettings, plain: bool) 
         let body = menu::dialog_area(columns, rows);
         let body_rows = body.height.saturating_sub(2).max(8);
         state.fit(body_rows);
-        let paint = |area: Rect, buf: &mut Buffer, active_theme: theme::Theme, styled: bool| {
-            let ink = Ink::new(active_theme, styled);
-            let width = area.width.saturating_sub(4).clamp(40, 120);
-            let lines = render_manager(&state, usize::from(width) - 2, body_rows);
-            let height = (lines.len() as u16 + 2).min(area.height).max(6);
-            let title = Title {
-                mark: "◆",
-                tone: ink.accent,
-                text: "Memory",
-                aside: &summary(&state),
-            };
-            let inner = frame(buf, centered_rect(area, width, height), area, ink, &title);
-            let base = ink.on(ink.primary, ink.card);
-            for (y, raw) in (inner.top()..inner.bottom()).zip(&lines) {
-                let row = Rect {
-                    y,
-                    height: 1,
-                    ..inner
+        menu::render_dialog(
+            |area: Rect, buf: &mut Buffer, active_theme: theme::Theme, styled: bool| {
+                let ink = Ink::new(active_theme, styled);
+                let width = area.width.saturating_sub(4).clamp(40, 120);
+                let lines = render_manager(&state, usize::from(width) - 2, body_rows);
+                let height = (lines.len() as u16 + 2).min(area.height).max(6);
+                let title = Title {
+                    mark: "◆",
+                    tone: ink.accent,
+                    text: "Memory",
+                    aside: &summary(&state),
                 };
-                put(buf, row, ansi_to_ratatui_line(raw, base, styled));
-            }
-            None
-        };
-
-        if crate::terminal::tui::is_active() {
-            crate::terminal::tui::render_overlay(paint)?;
-        } else {
-            let area = Rect::new(0, 0, columns.max(20), rows.max(8));
-            let mut buf = Buffer::empty(area);
-            let active_theme = theme::current();
-            let styled = console::colors_enabled();
-            menu::paint_standalone_backdrop(area, &mut buf, active_theme, styled);
-            paint(body, &mut buf, active_theme, styled);
-            menu::flush_standalone_buffer(&buf, None, styled)?;
-        }
+                let inner = frame(buf, centered_rect(area, width, height), area, ink, &title);
+                let base = ink.on(ink.primary, ink.card);
+                for (y, raw) in (inner.top()..inner.bottom()).zip(&lines) {
+                    let row = Rect {
+                        y,
+                        height: 1,
+                        ..inner
+                    };
+                    put(buf, row, ansi_to_ratatui_line(raw, base, styled));
+                }
+                None
+            },
+        )?;
 
         let Some(key) = menu::read_key(state.takes_text())? else {
             continue;

@@ -5,8 +5,9 @@
 
 use super::grid::{Ink, TEXT_INSET, TEXT_MARGIN, column, put, put_right};
 use crate::terminal::tui::markdown_lines::{ansi_to_ratatui_line, fit_around, fit_cells};
-use crate::terminal::tui::state::{ClickTarget, HitRegion, TuiState, format_duration};
+use crate::terminal::tui::state::{ClickTarget, HitRegion, TuiState};
 use crate::terminal::ui::{
+    format::{SPINNER_FRAMES, format_duration},
     safe,
     theme::Theme,
     viewport::{EditorSegment, PopupRow, SegmentKind},
@@ -18,7 +19,6 @@ use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 pub const MAX_EDITOR_ROWS: usize = 6;
 const MAX_QUEUED_ROWS: usize = 3;
 const MAX_PANEL_ROWS: usize = 10;

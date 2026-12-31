@@ -262,3 +262,28 @@ test('unchanged polls preserve session button nodes and disconnect clears pendin
   await jest.advanceTimersByTimeAsync(500);
   expect(app.calls.filter(c => c.path === '/api/sessions')).toHaveLength(callsBefore);
 });
+
+test('disconnect resets all store fields via resetStore including host ceiling and history keys', async () => {
+  app = await boot({ status: { approval_locked: true, approval_ceiling: 'read-only', max_concurrent_runs: 7 } });
+  await app.login();
+  await app.open('one');
+  const { app: store } = await import('../../remote/web/js/core/state.js');
+  store.viewLimited = true;
+  store.nextBefore = 42;
+  store.unlockedApproval = 'ask';
+  store.modelContextWindows.set('m1', 32768);
+  expect(store.readOnlyHost).toBe(true);
+  expect(store.maxConcurrentRuns).toBe(7);
+
+  await app.click('disconnect');
+  expect(store.readOnlyHost).toBe(false);
+  expect(store.approvalTitle).toBe('');
+  expect(store.unlockedApproval).toBeUndefined();
+  expect(store.approvalCeiling).toBeUndefined();
+  expect(store.historyKey).toBe('');
+  expect(store.metaKey).toBe('');
+  expect(store.nextBefore).toBeNull();
+  expect(store.viewLimited).toBe(false);
+  expect(store.maxConcurrentRuns).toBe(4);
+  expect(store.modelContextWindows.size).toBe(0);
+});

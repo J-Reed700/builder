@@ -78,8 +78,8 @@ export function renderDiffComments() {
 }
 
 const previewCache = new WeakMap(), todoCache = new WeakMap();
-export function controls() {
-  const s = state(), key = draftKey(), pending = posting.has(key), queuedPrompt = queued.get(key), archived = app.info?.archived;
+
+function syncSendControls(s, pending, queuedPrompt, archived) {
   // While memory is updated the answer is saved, and the next message can go.
   const canStop = !compacting(s) && active(s);
   const sendBtn = $('send');
@@ -94,14 +94,21 @@ export function controls() {
     sendIcon.replaceWith?.(replacement);
   }
   $('prompt').disabled = !!archived;
-  $('retry').hidden = !app.selected || busy() || !app.info?.pending || archived; $('retry').disabled = pending;
-  $('cancel-turn').hidden = $('retry').hidden; $('cancel-turn').disabled = pending;
+  $('retry').hidden = !app.selected || busy() || !app.info?.pending || archived;
+  $('retry').disabled = pending;
+  $('cancel-turn').hidden = $('retry').hidden;
+  $('cancel-turn').disabled = pending;
   $('pause').hidden = !active(s) && s.phase !== 'maintaining';
   $('phase').textContent = archived ? 'Archived · restore this chat to continue' : queuedPrompt ? 'Queued · sends after compaction' : pending ? 'Saving your request…' : phaseLabel(s.phase);
   $('phase').setAttribute('data-phase', s.phase || 'idle');
   $('activity').textContent = busy() ? s.notices?.at(-1) || '' : '';
+}
+
+function syncLivePreview(s) {
   const liveText = (s.preview || '') + (s.preview_limited ? '\n[Preview limit reached. The complete committed response will appear in history.]' : '');
-  $('live').hidden = !s.preview && !s.thinking; $('thinking-live').hidden = !s.thinking; $('thinking').textContent = s.thinking || '';
+  $('live').hidden = !s.preview && !s.thinking;
+  $('thinking-live').hidden = !s.thinking;
+  $('thinking').textContent = s.thinking || '';
   const previewEl = $('preview'), streaming = active(s) && !!liveText;
   const previewSig = `${liveText}|${streaming}`;
   if (previewCache.get(previewEl) !== previewSig) {
@@ -112,19 +119,26 @@ export function controls() {
       previewEl.replaceChildren(rendered);
     } else previewEl.replaceChildren();
   }
-  todoBoard(s);
-  renderApproval(s.approval, s.run_id);
-  $('chat-error').hidden = !s.error; $('chat-error').textContent = s.error || '';
+}
+
+function syncChatActions(s, pending, archived) {
+  $('chat-error').hidden = !s.error;
+  $('chat-error').textContent = s.error || '';
   $('archive-option').hidden = !app.selected;
-  $('empty').hidden = app.items.length > 0 || busy(); $('chat-tools').hidden = !app.selected;
-  for (const id of ['rename', 'archive-chat', 'rewind', 'undo', 'clear-chat', 'compact']) $(id).disabled = pending || busy() || s.phase === 'maintaining' || !app.info;
+  $('empty').hidden = app.items.length > 0 || busy();
+  $('chat-tools').hidden = !app.selected;
+  for (const id of ['rename', 'archive-chat', 'rewind', 'undo', 'clear-chat', 'compact']) {
+    $(id).disabled = pending || busy() || s.phase === 'maintaining' || !app.info;
+  }
   const noUserTurn = !!archived || !app.items.some(isActiveTurn);
   $('rewind').disabled ||= noUserTurn;
   $('undo').disabled ||= noUserTurn;
   $('clear-chat').disabled ||= noUserTurn;
   $('compact').disabled ||= !!archived || !!app.info?.pending;
   setText($('archive-chat'), archived ? 'Restore chat' : 'Archive');
+}
 
+function syncApprovalSelect() {
   // A chat started `--approval read-only` stays read-only on every run. The
   // person's own choice comes back when they leave it, within the host's ceiling.
   const approvalSelect = $('approval-mode'), chatLocked = !!(app.selected && app.info?.approval_locked);
@@ -141,7 +155,9 @@ export function controls() {
   setText($('undo'), keepsFiles ? 'Undo last turn (read-only)' : 'Undo last turn and restore files');
   setText($('rewind'), keepsFiles ? 'Rewind last turn (read-only)' : 'Rewind last turn and restore files');
   approvalSelect.title = chatLocked ? 'Started with --approval read-only' : app.approvalTitle || '';
+}
 
+function syncComposerPickers(pending, archived) {
   // Hide locked Profile & Folder pickers in the composer once a chat is open; show them in topbar/inspector.
   $('profile').disabled = !!app.selected || pending;
   $('folder').disabled = !!app.selected || pending;
@@ -163,8 +179,20 @@ export function controls() {
   $('plan-toggle').setAttribute('aria-pressed', String(app.planMode));
   $('plan-banner').hidden = !app.planMode;
   $('attach-open').disabled = pending || !!archived;
+}
+
+export function controls() {
+  const s = state(), key = draftKey(), pending = posting.has(key), queuedPrompt = queued.get(key), archived = app.info?.archived;
+  syncSendControls(s, pending, queuedPrompt, archived);
+  syncLivePreview(s);
+  todoBoard(s);
+  renderApproval(s.approval, s.run_id);
+  syncChatActions(s, pending, archived);
+  syncApprovalSelect();
+  syncComposerPickers(pending, archived);
   const count = app.states.filter(r => active(r) || r.phase === 'maintaining').length;
-  $('running-count').textContent = `${count} of 4 chats running · drafts stay in this ${desktop ? 'window' : 'tab'}`;
+  const maxRuns = app.maxConcurrentRuns || 4;
+  $('running-count').textContent = `${count} of ${maxRuns} chats running · drafts stay in this ${desktop ? 'window' : 'tab'}`;
   if (app.inspectorOpen) renderInspector();
 }
 

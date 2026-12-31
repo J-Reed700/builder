@@ -239,3 +239,56 @@ test('the rewound-messages switch with no chat open loads no history', async () 
   expect(app.calls.slice(before).some(c => c.path.endsWith('/messages'))).toBe(false);
   expect(app.get('error').hidden).toBe(true);
 });
+
+test('DENIED tool calls render as errors (never green checkmarks) via backend tool_outcome or fallback regex', async () => {
+  await ready();
+  app.messages.set('one', [
+    entry(1, 'user', 'Run commands', true),
+    {
+      ...entry(2, 'assistant', '', true, {
+        tool_calls: [
+          { id: 'c-denied-backend', function: { name: 'shell', arguments: JSON.stringify({ command: 'rm -rf /tmp/x' }) } },
+          { id: 'c-denied-fallback', function: { name: 'shell', arguments: JSON.stringify({ command: 'touch secret' }) } },
+          { id: 'c-ok', function: { name: 'shell', arguments: JSON.stringify({ command: 'echo ok' }) } },
+        ],
+      }),
+      is_from_user: false,
+      call_summaries: ['shell · rm -rf /tmp/x', 'shell · touch secret', 'shell · echo ok'],
+    },
+    {
+      ...entry(3, 'tool', 'User refused this action', true, { tool_call_id: 'c-denied-backend' }),
+      is_from_user: false,
+      tool_outcome: 'denied',
+    },
+    {
+      ...entry(4, 'tool', 'DENIED: user refused shell command', true, { tool_call_id: 'c-denied-fallback' }),
+    },
+    {
+      ...entry(5, 'tool', 'ok', true, { tool_call_id: 'c-ok' }),
+      is_from_user: false,
+      tool_outcome: 'ok',
+    },
+  ]);
+  await app.open('one');
+
+  const steps = [...app.get('messages').querySelectorAll('details.tool-step')];
+  expect(steps).toHaveLength(3);
+
+  // Backend tool_outcome: 'denied'
+  expect(steps[0].classList.contains('result-err')).toBe(true);
+  expect(steps[0].dataset.outcome).toBe('denied');
+  expect(steps[0].querySelector('.step-status').classList.contains('err')).toBe(true);
+  expect(steps[0].querySelector('.step-status').classList.contains('ok')).toBe(false);
+  expect(steps[0].querySelector('summary').title).toBe('shell · rm -rf /tmp/x');
+
+  // Legacy fallback regex matching DENIED:
+  expect(steps[1].classList.contains('result-err')).toBe(true);
+  expect(steps[1].dataset.outcome).toBe('denied');
+  expect(steps[1].querySelector('.step-status').classList.contains('err')).toBe(true);
+  expect(steps[1].querySelector('.step-status').classList.contains('ok')).toBe(false);
+
+  // Succeeded tool call still renders ok checkmark
+  expect(steps[2].classList.contains('result-err')).toBe(false);
+  expect(steps[2].dataset.outcome).toBe('ok');
+  expect(steps[2].querySelector('.step-status').classList.contains('ok')).toBe(true);
+});

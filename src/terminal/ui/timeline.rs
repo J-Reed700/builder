@@ -1,8 +1,9 @@
 //! The tools a turn ran. The footer counts them, and `Ctrl+O` opens the list
 //! above the composer.
 use super::dock_list::{DockList, ListRow};
+use super::format::tool_label;
+use super::safe;
 use super::theme::Theme;
-use super::{renderer::tool_label, safe};
 use std::sync::{Mutex, OnceLock};
 
 /// The most rows of calls an open list shows: the last ones.

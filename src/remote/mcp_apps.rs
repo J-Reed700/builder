@@ -25,6 +25,7 @@ use builder_app::agent::{
 };
 use builder_config::{Config, Gate, trust::MCP_FILE};
 use builder_core::domain::{routing::RoutingRepository, session::SessionStateRepository};
+use builder_remote_protocol::ApprovalAcceptedResponse;
 use builder_store::Store;
 use builder_tools::{
     Action, SandboxPolicy, Workspace,
@@ -34,7 +35,7 @@ use builder_tools::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -42,6 +43,7 @@ use uuid::Uuid;
 
 const MAX_RESOURCE_BYTES: usize = 128 * 1024;
 const MAX_PENDING_MCP_APPROVALS: usize = 32;
+const MAX_EXPIRED_MCP_APPROVALS: usize = 64;
 const APPROVAL_TTL: Duration = Duration::from_secs(120);
 /// The page and the gateway give up on a request after 12 seconds, so a tool
 /// that takes longer has to be reported before that.
@@ -55,6 +57,47 @@ pub(super) struct McpAppApprovalPending {
     pub description: String,
     pub arguments: Value,
     pub created_at: Instant,
+}
+
+#[derive(Default)]
+pub(super) struct McpApprovalStore {
+    pending: HashMap<String, McpAppApprovalPending>,
+    expired: VecDeque<String>,
+}
+
+impl McpApprovalStore {
+    fn sweep(&mut self, now: Instant) {
+        let mut stale = Vec::new();
+        self.pending.retain(|id, item| {
+            let keep = now.duration_since(item.created_at) < APPROVAL_TTL;
+            if !keep {
+                stale.push(id.clone());
+            }
+            keep
+        });
+        for id in stale {
+            self.remember_expired(id);
+        }
+    }
+
+    fn remember_expired(&mut self, id: String) {
+        if self.expired.iter().any(|seen| seen == &id) {
+            return;
+        }
+        self.expired.push_back(id);
+        while self.expired.len() > MAX_EXPIRED_MCP_APPROVALS {
+            self.expired.pop_front();
+        }
+    }
+
+    fn take_expired(&mut self, id: &str) -> bool {
+        if let Some(pos) = self.expired.iter().position(|seen| seen == id) {
+            self.expired.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 const SANDBOX_FRAME_HTML: &str = r#"<!doctype html>
@@ -640,16 +683,16 @@ async fn call_tool(
         PolicyDecision::Prompt => {
             let approval_id = Uuid::new_v4().to_string();
             {
-                let mut map = locked(&shared.mcp_app_approvals);
+                let mut store = locked(&shared.mcp_app_approvals);
                 let now = Instant::now();
-                map.retain(|_, pending| now.duration_since(pending.created_at) < APPROVAL_TTL);
-                if map.len() >= MAX_PENDING_MCP_APPROVALS {
+                store.sweep(now);
+                if store.pending.len() >= MAX_PENDING_MCP_APPROVALS {
                     return problem(
                         StatusCode::TOO_MANY_REQUESTS,
                         "Too many pending MCP app approvals",
                     );
                 }
-                map.insert(
+                store.pending.insert(
                     approval_id.clone(),
                     McpAppApprovalPending {
                         id: approval_id.clone(),
@@ -724,19 +767,13 @@ async fn run_tool(
     Ok(format_tool_result(server, tool, &output))
 }
 
-/// An answer to `POST /api/approval`, of which only these fields matter to a
-/// widget's call: it is approved once, so it has no scope.
-#[derive(Deserialize)]
-struct McpApprovalReply {
-    approval_id: String,
-    allow: bool,
-}
-
 pub(super) fn pending_approvals(shared: &Shared) -> Vec<Value> {
-    let mut map = locked(&shared.mcp_app_approvals);
+    let mut store = locked(&shared.mcp_app_approvals);
     let now = Instant::now();
-    map.retain(|_, pending| now.duration_since(pending.created_at) < APPROVAL_TTL);
-    map.values()
+    store.sweep(now);
+    store
+        .pending
+        .values()
         .map(|pending| {
             json!({
                 "id": pending.id,
@@ -749,24 +786,44 @@ pub(super) fn pending_approvals(shared: &Shared) -> Vec<Value> {
         .collect()
 }
 
-pub(super) async fn try_answer_approval(shared: &Arc<Shared>, raw_body: &[u8]) -> Option<Response> {
-    let parsed: McpApprovalReply = serde_json::from_slice(raw_body).ok()?;
+pub(super) async fn try_answer_approval(
+    shared: &Arc<Shared>,
+    approval_id: &str,
+    allow: bool,
+) -> Option<Response> {
     let pending = {
-        let mut map = locked(&shared.mcp_app_approvals);
+        let mut store = locked(&shared.mcp_app_approvals);
         let now = Instant::now();
-        map.retain(|_, item| now.duration_since(item.created_at) < APPROVAL_TTL);
-        map.remove(&parsed.approval_id)?
+        store.sweep(now);
+        if let Some(pending) = store.pending.remove(approval_id) {
+            pending
+        } else if store.take_expired(approval_id) {
+            return Some(problem(StatusCode::CONFLICT, "Approval expired"));
+        } else {
+            return None;
+        }
     };
     shared.notify_event();
 
-    if !parsed.allow {
-        return Some(Json(json!({ "accepted": true, "status": "denied" })).into_response());
+    if !allow {
+        return Some(
+            Json(ApprovalAcceptedResponse {
+                accepted: true,
+                status: Some("denied".into()),
+                result: None,
+            })
+            .into_response(),
+        );
     }
 
     let result = run_tool(shared, &pending.server, &pending.tool, pending.arguments).await;
     Some(match result {
-        Ok(result) => Json(json!({ "accepted": true, "status": "completed", "result": result }))
-            .into_response(),
+        Ok(result) => Json(ApprovalAcceptedResponse {
+            accepted: true,
+            status: Some("completed".into()),
+            result: Some(result),
+        })
+        .into_response(),
         Err(error) => error.into_response(),
     })
 }
@@ -940,5 +997,57 @@ mod tests {
             payload.get("spilled_path").is_none(),
             "200 OK JSON response must not expose internal spilled_path: {payload}"
         );
+    }
+
+    #[tokio::test]
+    async fn expired_mcp_approval_returns_approval_expired_not_stale_run() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let ws = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let control = test_shared(ws.path(), home.path(), home.path());
+        let expired_id = "mcp-expired-1".to_owned();
+        locked(&control.shared.mcp_app_approvals).pending.insert(
+            expired_id.clone(),
+            McpAppApprovalPending {
+                id: expired_id.clone(),
+                session_id: None,
+                server: "demo".into(),
+                tool: "ping".into(),
+                description: "mcp · demo:ping".into(),
+                arguments: json!({}),
+                created_at: Instant::now() - APPROVAL_TTL - Duration::from_secs(5),
+            },
+        );
+        // Even if `pending_approvals` sweeps the expired entry before POST arrives,
+        // answering it must report "Approval expired" rather than "This run is no longer current".
+        assert!(pending_approvals(&control.shared).is_empty());
+
+        let app = control.router();
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/approval")
+            .header("x-builder-token", control.token())
+            .header("origin", &control.shared.options.origin)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "approval_id": expired_id, "allow": true }).to_string(),
+            ))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(
+            text.contains("Approval expired"),
+            "expected 'Approval expired', got {text}"
+        );
+        assert!(
+            !text.contains("This run is no longer current"),
+            "expired MCP approval must not fall through to run lookup: {text}"
+        );
+        control.shutdown().await;
     }
 }

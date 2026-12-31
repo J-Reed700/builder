@@ -5,7 +5,7 @@ import { desktop } from '../core/desktop.js';
 import { $, clearNotices, copyText, el, error } from '../core/dom.js';
 import { setDrawer } from '../core/drawer.js';
 import { setInspector } from '../core/inspector.js';
-import { active, app, state } from '../core/state.js';
+import { active, app, resetStore, state } from '../core/state.js';
 import { resetChanges } from './changes.js';
 import { renderAttachments, resetFiles } from './files.js';
 import { loadMcpApps, resetMcpApps } from './mcp_apps.js';
@@ -20,6 +20,11 @@ import { loadWorktrees, renderWorktrees, resetWorktrees } from './worktrees.js';
 
 let polling = false, gatewayPoll = false, gatewayTimer = null, runsKey = '', subagentVer = null, afterRefresh;
 let sseAbort = null, sseActive = false, sseRetryTimer = null, sseWatchdog = null;
+// Serialized session-list reconciler + latest-wins transcript reconciler:
+// decouples SSE frame ingestion from async HTTP fetches (`sessions()`,
+// `history()`, `metadata()`) so `reader.read()` never stalls behind slow HTTP
+// calls and transient `sessions()` failures never commit stale `runsKey`.
+let pendingSessionSync = null, sessionSyncPromise = null, transcriptSyncSeq = 0;
 // The host sends a comment every 15 s; a stream silent for longer than this is
 // a dead connection that no error will ever report.
 const SSE_SILENCE_MS = 40000, SSE_RETRY_MS = 3000, SSE_RETRY_MAX_MS = 60000;
@@ -27,7 +32,7 @@ let sseWorked = false, sseRetryDelay = SSE_RETRY_MS;
 // How many statuses the host has pushed. See `refresh`.
 let pushes = 0;
 // A pushed status is not pushed again, so one that could not be shown (its
-// history request failed) is asked for until it is.
+// history or sessions request failed) is asked for until it is.
 const CATCH_UP_MS = 2000, CATCH_UP_MAX_MS = 30000;
 let catchUpTimer = null, catchUpDelay = CATCH_UP_MS;
 function shown() { clearTimeout(catchUpTimer); catchUpTimer = null; catchUpDelay = CATCH_UP_MS; }
@@ -120,11 +125,19 @@ function countOn() {
   }, 1000);
 }
 
-async function applyStatus(result) {
+/** Apply synchronous UI state from a status snapshot immediately (zero network awaits). */
+function applyStatusSync(result) {
   if (!app.token) return;
-  app.states = result.states; app.subagents = result.subagents || []; app.subagentApprovals = result.subagent_approvals || []; app.subagentSlots = result.subagent_slots || [];
+  app.states = result.states || [];
+  app.subagents = result.subagents || [];
+  app.subagentApprovals = result.subagent_approvals || [];
+  app.subagentSlots = result.subagent_slots || [];
   app.mcpAppApprovals = result.mcp_app_approvals || [];
-  $('workspace').textContent = result.workspace; $('workspace').title = result.workspace;
+  if (Number.isInteger(result.max_concurrent_runs) && result.max_concurrent_runs > 0) {
+    app.maxConcurrentRuns = result.max_concurrent_runs;
+  }
+  $('workspace').textContent = result.workspace;
+  $('workspace').title = result.workspace;
   applyApprovalCeiling(result);
   // After `controls`, which sets the select for the open chat.
   controls();
@@ -136,26 +149,81 @@ async function applyStatus(result) {
   const activeSubagents = app.subagents.some(sa => isSubagentActive(sa.status));
   const quiet = allKey === runsKey && !activeSubagents && !app.states.some(s => active(s) || s.phase === 'maintaining');
   idleSteps = quiet ? idleSteps + 1 : 0;
-  if (allKey !== runsKey || result.subagent_version !== subagentVer) {
-    const runsMoved = allKey !== runsKey;
-    runsKey = allKey;
-    subagentVer = result.subagent_version;
-    if (runsMoved) await sessions();
-    loadWorktrees();
+}
+
+/**
+ * Serialize `sessions()` refreshes so concurrent frames coalesce to the latest
+ * snapshot and `runsKey`/`subagentVer` commit ONLY after `sessions()` succeeds.
+ */
+function syncSessions(result) {
+  pendingSessionSync = {
+    allKey: app.states.map(s => s.run_id + ':' + s.phase).join('|'),
+    subagentVersion: result.subagent_version,
+    connVersion: app.connection,
+  };
+  if (!sessionSyncPromise) {
+    sessionSyncPromise = (async () => {
+      // Yield a microtask so `sessionSyncPromise` is assigned before `finally` can run
+      // even when a pass performs no async `sessions()` fetch.
+      await Promise.resolve();
+      let lastError = null;
+      try {
+        while (pendingSessionSync) {
+          const next = pendingSessionSync;
+          pendingSessionSync = null;
+          if (!app.token || next.connVersion !== app.connection) continue;
+          const runsMoved = next.allKey !== runsKey;
+          const subagentsMoved = next.subagentVersion !== subagentVer;
+          if (!runsMoved && !subagentsMoved) {
+            lastError = null;
+            continue;
+          }
+          try {
+            if (runsMoved) {
+              await sessions();
+              if (next.connVersion !== app.connection) continue;
+              runsKey = next.allKey;
+            }
+            subagentVer = next.subagentVersion;
+            loadWorktrees();
+            lastError = null;
+          } catch (e) {
+            lastError = e;
+          }
+        }
+      } finally {
+        sessionSyncPromise = null;
+      }
+      if (lastError) throw lastError;
+    })();
   }
+  return sessionSyncPromise;
+}
+
+/**
+ * Reconcile transcript history + metadata for the open chat. Newer snapshots
+ * supersede in-flight slow history fetches without stalling behind them.
+ */
+async function syncTranscript(connVersion) {
+  if (!app.token || connVersion !== app.connection) return;
   const s = state(), key = [s.run_id, s.phase, s.notices?.length, s.transcript_version, app.selected].join('|');
   // The chat's stored state changes with a run or a transcript, not with each notice.
   const stored = [s.run_id, s.phase, s.transcript_version, app.selected].join('|');
   if (app.selected && key !== app.historyKey) {
-    const version = app.epoch;
+    const version = app.epoch, seq = ++transcriptSyncSeq;
     await Promise.all([history(), ...(stored !== app.metaKey ? [metadata()] : [])]);
-    if (version === app.epoch) {
+    if (connVersion === app.connection && version === app.epoch && seq >= transcriptSyncSeq) {
       app.historyKey = key;
       app.metaKey = stored;
       refreshTimeline();
     }
   }
-  afterRefresh();
+  if (connVersion === app.connection) afterRefresh?.();
+}
+
+async function reconcileStatus(result) {
+  const connVersion = app.connection;
+  await Promise.all([syncSessions(result), syncTranscript(connVersion)]);
 }
 
 export async function refresh() {
@@ -166,7 +234,8 @@ export async function refresh() {
     // A status pushed since the request can be newer than its answer, and is not
     // pushed again. Any later change is.
     if (pushes !== before) return;
-    await applyStatus(result);
+    applyStatusSync(result);
+    await reconcileStatus(result);
     shown();
   } catch (e) {
     if (app.token) error(e.message + ' · No action is automatically resubmitted.');
@@ -220,7 +289,12 @@ async function startEvents() {
         try {
           const pushed = JSON.parse(dataLines.join('\n'));
           pushes++;
-          await applyStatus(pushed); shown();
+          // Synchronous state application only — async fetches run on the
+          // decoupled reconciler so `reader.read()` never stalls behind HTTP.
+          applyStatusSync(pushed);
+          reconcileStatus(pushed).then(shown, () => {
+            if (version === app.connection && sseActive) catchUp();
+          });
         } catch { catchUp(); }
       }
     }
@@ -240,7 +314,12 @@ async function startEvents() {
 async function connect(value, remember) {
   const version = ++app.connection; app.token = value; sseWorked = false; sseRetryDelay = SSE_RETRY_MS;
   try {
-    const [result, profiles] = await Promise.all([api('status'), api('profiles')]); app.states = result.states;
+    const [result, profiles] = await Promise.all([api('status'), api('profiles')]);
+    if (version !== app.connection) return;
+    app.states = result.states || [];
+    if (Number.isInteger(result.max_concurrent_runs) && result.max_concurrent_runs > 0) {
+      app.maxConcurrentRuns = result.max_concurrent_runs;
+    }
     if (!app.gatewayMode) rememberToken(remember ? app.token : '');
     $('approval-mode').value = result.approval_locked ? 'read-only' : desktop ? 'ask' : result.approval_mode || 'ask'; applyApprovalCeiling(result);
     const options = (label = p => `${p.name} · ${p.model}`) => profiles.profiles.map(p => { const option = el('option', '', label(p)); option.value = p.name; option.dataset.model = p.model; return option; });
@@ -250,7 +329,7 @@ async function connect(value, remember) {
     const schedulable = options(); schedulable.unshift($('sched-profile').firstElementChild); $('sched-profile').replaceChildren(...schedulable);
     stopGatewayPoll();
     $('login').hidden = true; $('gateway-setup').hidden = true; $('desktop-error').hidden = true; $('app').hidden = false; $('error').hidden = true;
-    await Promise.all([sessions(), loadCommands()]);
+    await Promise.all([sessions(), loadCommands(), loadMcpApps()]);
     const latest = app.states.at(-1); if (latest?.session) await openSession(latest.session); else await openSession(null);
     await refresh(); idleSteps = 0; schedulePoll(); startEvents();
   } catch (e) {
@@ -266,10 +345,14 @@ $('desktop-retry').onclick = () => connect(desktop.token, false);
 $('profile').onchange = () => { app.newModel = ''; syncComposerModels(); };
 $('disconnect').onclick = () => {
   clearTimeout(pollTimer); pollTimer = null; stopEvents();
-  app.token = app.gatewayMode ? 'gateway' : ''; rememberToken(''); app.newFolder = ''; app.newModel = ''; app.planMode = false; app.planFor = ''; app.attachments = []; clearCommands(); renderAttachments(); setDrawer(false); setInspector(false);
+  pendingSessionSync = null; transcriptSyncSeq++;
+  app.token = app.gatewayMode ? 'gateway' : ''; rememberToken('');
+  app.connection++; app.epoch++;
+  resetStore();
+  clearCommands(); renderAttachments(); setDrawer(false); setInspector(false);
   resetFiles(); resetChanges(); resetMemories(); resetModels(); resetSubagents(); resetTimeline(); resetMcpApps(); $('model').replaceChildren();
   for (const id of DIALOGS) $(id).close();
-  app.connection++; app.epoch++; resetSessions(); app.selected = null; app.items = []; app.states = []; app.subagents = []; app.subagentApprovals = []; app.subagentSlots = []; app.mcpAppApprovals = []; app.info = null; app.sessionItems = []; drafts.clear(); clearDiffComments(); queued.clear(); posting.clear(); subagentVer = null; runsKey = ''; resetWorktrees();
+  resetSessions(); drafts.clear(); clearDiffComments(); queued.clear(); posting.clear(); subagentVer = null; runsKey = ''; resetWorktrees();
   $('app').hidden = true; if (app.gatewayMode) showGatewaySetup(); else $('login').hidden = false;
   $('messages').replaceChildren(); $('sessions').replaceChildren(); $('prompt').value = ''; $('error').hidden = true; clearNotices();
 };

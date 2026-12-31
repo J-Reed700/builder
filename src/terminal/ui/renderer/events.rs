@@ -6,10 +6,14 @@ use super::{
         summary_stage, token_count,
     },
     progress::SUMMARIZING,
-    tool_row::{ReadEntry, is_read_only_tool, tool_label},
+    tool_row::ReadEntry,
 };
 use crate::presentation::{context_trimmed_line, retry_line};
-use crate::terminal::ui::{compact_count, paragraph, print_todo_changes, safe, theme};
+use crate::terminal::ui::{
+    compact_count,
+    format::{is_read_only_tool, tool_label},
+    paragraph, print_todo_changes, safe, theme,
+};
 use builder_app::agent::{AgentEvent, SummaryStage};
 use builder_core::domain::protocol::Usage;
 use builder_provider::{Activity, Event};
@@ -88,7 +92,7 @@ impl Renderer {
             AgentEvent::ModelLoading { model } => {
                 self.suspend();
                 let message = format!("Loading {}", safe(&model));
-                if self.interactive {
+                if self.animated {
                     self.start_spinner(message, false);
                 } else {
                     eprintln!("  {message}…");
@@ -353,7 +357,7 @@ impl Renderer {
     }
 
     fn handle_compaction_progress(&mut self, fraction: f64, fragment: usize, stage: SummaryStage) {
-        if !self.interactive {
+        if !self.animated {
             return;
         }
         if !self.summary_bar {

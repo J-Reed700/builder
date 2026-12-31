@@ -20,7 +20,7 @@ use builder_app::{
 };
 use builder_config::Config;
 use builder_core::domain::session::{
-    ChatListRepository, JournalRepository, SessionLocks, SessionRepository, SessionStateRepository,
+    ChatListRepository, JournalRepository, SessionRepository, SessionStateRepository,
     TurnRepository,
 };
 use builder_store::Store;
@@ -103,38 +103,34 @@ pub(super) async fn manage_chat(
             "Pause this chat and wait for it to stop before changing it",
         );
     }
-    let result = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
-        let mut store = Store::open(&shared.options.home)?;
-        scoped_session(&store, &shared.options, &id)?;
-        // Everything a change reads of the chat and writes back happens under
-        // its lock, so no run starts between the two.
-        let _guard = store.lock(&id)?;
-        let rewrites = matches!(
-            change,
-            ChatChange::Cancel { .. }
-                | ChatChange::Rewind { .. }
-                | ChatChange::Undo { .. }
-                | ChatChange::Clear { .. }
-        );
-        let value = apply(&shared, &mut store, &id, change)?;
-        // A change to the saved transcript makes the finished run's status
-        // stale. A rename or a profile change does not: the run's outcome, and
-        // the error of a failed one, stay visible.
-        if rewrites {
-            let mut registry = locked(&shared.registry);
-            registry.runs.remove(&id);
-            registry.order.retain(|entry| entry != &id);
-        }
-        Ok(value)
-    })
-    .await;
-    match result {
-        Ok(Ok(value)) => Json(value).into_response(),
-        Ok(Err(error)) => error.into_response(),
-        Err(_) => problem(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Chat update failed; inspect saved history",
-        ),
+    match shared
+        .with_store_mut(move |shared, store| {
+            scoped_session(store, &shared.options, &id)?;
+            // Everything a change reads of the chat and writes back happens under
+            // its lock, so no run starts between the two.
+            let _guard = Shared::lock_session(store, &id)?;
+            let rewrites = matches!(
+                change,
+                ChatChange::Cancel { .. }
+                    | ChatChange::Rewind { .. }
+                    | ChatChange::Undo { .. }
+                    | ChatChange::Clear { .. }
+            );
+            let value = apply(shared, store, &id, change)?;
+            // A change to the saved transcript makes the finished run's status
+            // stale. A rename or a profile change does not: the run's outcome, and
+            // the error of a failed one, stay visible.
+            if rewrites {
+                let mut registry = locked(&shared.registry);
+                registry.runs.remove(&id);
+                registry.order.retain(|entry| entry != &id);
+            }
+            Ok(value)
+        })
+        .await
+    {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => error.into_response(),
     }
 }
 

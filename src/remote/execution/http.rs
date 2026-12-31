@@ -10,7 +10,7 @@ use crate::remote::{
     error::ApiError,
     locked,
     session::{self, OverrideEdit},
-    subagents,
+    subagents, workspace_display_name,
 };
 use axum::{
     Json, Router,
@@ -23,6 +23,7 @@ use axum::{
     routing::{get, post},
 };
 use builder_app::agent::ApprovalMode;
+use builder_remote_protocol::{ApprovalReply, StatusResponse};
 use futures_util::stream;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -54,20 +55,19 @@ pub(crate) fn router() -> Router<Arc<Shared>> {
 
 async fn approval_dispatch(
     State(shared): State<Arc<Shared>>,
-    bytes: axum::body::Bytes,
+    Json(reply): Json<ApprovalReply>,
 ) -> Response {
-    if let Some(response) = crate::remote::mcp_apps::try_answer_approval(&shared, &bytes).await {
+    if let Some(response) =
+        crate::remote::mcp_apps::try_answer_approval(&shared, &reply.approval_id, reply.allow).await
+    {
         return response;
     }
-    match Json::<super::approvals::ApprovalReply>::from_bytes(&bytes) {
-        Ok(reply) => approval(State(shared), reply).await,
-        Err(rejection) => rejection.into_response(),
-    }
+    approval(State(shared), Json(reply)).await
 }
 
 /// Build the pure read-only status snapshot shared by `GET /api/status` and
 /// `GET /api/events`.
-pub(super) fn status_payload(shared: &Shared) -> Value {
+pub(super) fn status_payload(shared: &Shared) -> StatusResponse {
     let registry = locked(&shared.registry);
     let states: Vec<Value> = registry
         .order
@@ -79,7 +79,12 @@ pub(super) fn status_payload(shared: &Shared) -> Value {
         .last()
         .cloned()
         .unwrap_or_else(|| json!(Snapshot::default()));
-    let subagents = shared.subagents.panel_snapshots(None);
+    let subagents = shared
+        .subagents
+        .panel_snapshots(None)
+        .into_iter()
+        .map(|snap| serde_json::to_value(snap).unwrap())
+        .collect();
     let subagent_version = shared.subagents.version();
     let subagent_approvals: Vec<Value> = {
         let map = locked(&shared.subagent_approvals);
@@ -99,27 +104,27 @@ pub(super) fn status_payload(shared: &Shared) -> Value {
             })
             .collect()
     };
+    let subagent_slots = shared
+        .subagents
+        .slot_summary()
+        .into_iter()
+        .map(|slot| serde_json::to_value(slot).unwrap())
+        .collect();
     let mcp_app_approvals = crate::remote::mcp_apps::pending_approvals(shared);
-    let mut payload = json!({
-        "workspace": shared.options.workspace,
-        "root": shared.options.workspace,
-        "approval_mode": shared.options.approval.name(),
-        "approval_ceiling": shared.options.approval.name(),
-        "approval_locked": shared.options.approval == ApprovalMode::ReadOnly,
-        "state": latest,
-        "states": states,
-        "subagents": subagents,
-        "subagent_version": subagent_version,
-        "subagent_approvals": subagent_approvals,
-        "subagent_slots": shared.subagents.slot_summary(),
-        "max_concurrent_runs": MAX_RUNS
-    });
-    if !mcp_app_approvals.is_empty()
-        && let Some(obj) = payload.as_object_mut()
-    {
-        obj.insert("mcp_app_approvals".into(), Value::Array(mcp_app_approvals));
+    StatusResponse {
+        workspace: workspace_display_name(&shared.options.workspace),
+        approval_mode: shared.options.approval.name().to_owned(),
+        approval_ceiling: shared.options.approval.name().to_owned(),
+        approval_locked: shared.options.approval == ApprovalMode::ReadOnly,
+        state: latest,
+        states,
+        subagents,
+        subagent_version,
+        subagent_approvals,
+        subagent_slots,
+        max_concurrent_runs: MAX_RUNS,
+        mcp_app_approvals,
     }
-    payload
 }
 
 /// Pure read-only status snapshot. Subagent approval draining and completion
@@ -158,7 +163,7 @@ async fn events(State(shared): State<Arc<Shared>>) -> Response {
         if !state.sent_initial {
             state.sent_initial = true;
             let _ = state.events_rx.borrow_and_update();
-            let data = status_payload(&state.shared).to_string();
+            let data = serde_json::to_string(&status_payload(&state.shared)).unwrap_or_default();
             return Some((
                 Ok::<SseEvent, Infallible>(SseEvent::default().event("status").data(data)),
                 state,
@@ -176,7 +181,7 @@ async fn events(State(shared): State<Arc<Shared>>) -> Response {
                 }
                 tokio::time::sleep(SSE_COALESCE).await;
                 let _ = state.events_rx.borrow_and_update();
-                let data = status_payload(&state.shared).to_string();
+                let data = serde_json::to_string(&status_payload(&state.shared)).unwrap_or_default();
                 Some((
                     Ok::<SseEvent, Infallible>(SseEvent::default().event("status").data(data)),
                     state,

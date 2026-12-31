@@ -115,7 +115,7 @@ pub(super) fn save_credential(path: &Path, credential: &SavedCredential) -> Resu
 }
 
 pub(super) fn is_hex_secret(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    builder_remote_protocol::is_hex_secret(value)
 }
 
 #[cfg(test)]

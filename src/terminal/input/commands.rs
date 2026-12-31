@@ -130,107 +130,16 @@ pub fn format_popup_rows(options: &[Suggestion], selected: usize) -> Vec<PopupRo
         .collect()
 }
 
-struct SubcommandSpec {
-    /// Text appended after `<cmd> `.
-    arg: &'static str,
-    /// Whether completing this subcommand should add a trailing space because
-    /// another argument follows.
-    trailing_space: bool,
-    description: &'static str,
-}
-
-const fn sub(arg: &'static str, trailing_space: bool, description: &'static str) -> SubcommandSpec {
-    SubcommandSpec {
-        arg,
-        trailing_space,
-        description,
-    }
-}
-
-const PLAN_SUBS: &[SubcommandSpec] = &[
-    sub(
-        "on",
-        false,
-        "Enter read-only plan mode (uses routing.planner)",
-    ),
-    sub("off", false, "Leave plan mode and allow edits"),
-    sub("execute", false, "Leave plan mode and start implementing"),
-    sub(
-        "execute --auto",
-        false,
-        "Run automated implement/review cycles",
-    ),
-    sub(
-        "execute --auto --max-cycles",
-        true,
-        "Automated cycles with custom max review cycles (1–10)",
-    ),
-    sub("status", false, "Show whether plan mode is on"),
-];
-
-const APPROVAL_SUBS: &[SubcommandSpec] = &[
-    sub("ask", false, "Ask before edits and commands"),
-    sub("read-only", false, "Read-only tools only"),
-    sub("trust", false, "Auto-approve edits and commands"),
-];
-
-const EFFORT_SUBS: &[SubcommandSpec] = &[
-    sub("none", false, "Disable reasoning"),
-    sub("minimal", false, "Minimal reasoning"),
-    sub("low", false, "Low reasoning"),
-    sub("medium", false, "Medium reasoning"),
-    sub("high", false, "High reasoning"),
-    sub("xhigh", false, "Extra-high reasoning"),
-    sub("max", false, "Maximum reasoning"),
-    sub("unset", false, "Use the model's default"),
-    sub("auto", false, "Alias for unset"),
-];
-
-const MODEL_SUBS: &[SubcommandSpec] = &[
-    sub("reset", false, "Revert session model to config.toml"),
-    sub("save", false, "Save the active model to config.toml"),
-    sub("--no-switch", true, "Select without pre-warming on server"),
-    sub("--lazy", true, "Alias for --no-switch"),
-    sub("--save", true, "Save the chosen model to config.toml"),
-];
-
-const ROUTING_SUBS: &[SubcommandSpec] = &[
-    sub("planner", true, "Model or profile/model for plan mode"),
-    sub(
-        "implementer",
-        true,
-        "Model or profile/model for implementation",
-    ),
-    sub("reviewer", true, "Model or profile/model for reviews"),
-    sub(
-        "small",
-        true,
-        "Model or profile/model for compaction/memory",
-    ),
-    sub("panel", false, "Pick ordered models for sequential /review"),
-    sub(
-        "tune",
-        false,
-        "Tune per-model reasoning and sampling settings",
-    ),
-    sub("stall on", false, "Escalate to reviewer on repeated stalls"),
-    sub("stall off", false, "Disable automatic stall escalation"),
-    sub("cycles", true, "Max review cycles for /plan execute --auto"),
-    sub("reset", false, "Revert session routing to config.toml"),
-    sub("save", false, "Save session routing to config.toml"),
-];
-
 fn subcommand_suggestions(cmd: &str, rest: &str) -> Vec<Suggestion> {
-    let specs = match cmd {
-        "/plan" => PLAN_SUBS,
-        "/approval" => APPROVAL_SUBS,
-        "/effort" => EFFORT_SUBS,
-        "/model" => MODEL_SUBS,
-        "/routing" => ROUTING_SUBS,
-        _ => return Vec::new(),
+    let Some(command) = crate::presentation::command_table::find(cmd) else {
+        return Vec::new();
     };
+    let specs = command.subcommands();
+    if specs.is_empty() {
+        return Vec::new();
+    }
     let query = rest.trim_start();
-    let make = |spec: &SubcommandSpec| {
+    let make = |spec: &crate::presentation::command_table::SubcommandOption| {
         let mut insert = format!("{cmd} {}", spec.arg);
         if spec.trailing_space {
             insert.push(' ');

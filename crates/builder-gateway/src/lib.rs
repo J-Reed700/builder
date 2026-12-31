@@ -106,6 +106,7 @@ struct Connection {
 struct DeviceResponse {
     status: u16,
     body: String,
+    content_type: Option<String>,
 }
 
 struct PendingRequest {

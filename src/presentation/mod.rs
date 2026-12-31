@@ -2,10 +2,36 @@
 //! CLI, and remote adapters, and the one table of slash commands they list. No
 //! terminal ANSI codes, HTTP calls, or runtime state belong here.
 pub mod command_table;
-use builder_app::agent::SubagentActivity;
+use builder_app::agent::{
+    Approval, ApprovalMode, SubagentActivity,
+    permissions::{PermissionPolicy, PolicyDecision},
+};
 use builder_core::domain::protocol::Message;
 use builder_provider::{GateStatus, ModelEntry};
 use builder_store::Session;
+
+/// Shared approval evaluation used across the interactive terminal driver,
+/// headless `run_once`, and the ACP stdio server.
+///
+/// A configured ask (`approval.ask_reason.is_some()`) always bypasses session
+/// grants and invokes `prompt` with `Some(reason)`. Every other action is
+/// decided by `permissions.evaluate(mode, approval.action)`, invoking `prompt`
+/// with `None` only on [`PolicyDecision::Prompt`].
+pub fn authorize_approval(
+    permissions: &mut PermissionPolicy,
+    mode: ApprovalMode,
+    approval: &Approval<'_>,
+    prompt: impl FnOnce(&mut PermissionPolicy, &Approval<'_>, Option<&str>) -> bool,
+) -> bool {
+    if let Some(reason) = approval.ask_reason {
+        return prompt(permissions, approval, Some(reason));
+    }
+    match permissions.evaluate(mode, approval.action) {
+        PolicyDecision::Allow => true,
+        PolicyDecision::Deny => false,
+        PolicyDecision::Prompt => prompt(permissions, approval, None),
+    }
+}
 
 /// What a subagent is doing, as a lowercase phrase.
 pub fn subagent_activity(activity: &SubagentActivity) -> String {

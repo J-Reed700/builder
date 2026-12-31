@@ -9,18 +9,23 @@ mod tool_row;
 
 pub use format::{compaction_notice, summary_stage};
 
-use self::format::{Retries, long_duration, short_duration};
+use self::format::Retries;
 use self::progress::ModelActivity;
 use self::tool_row::ReadEntry;
-pub(in crate::terminal::ui) use self::tool_row::tool_label;
+use super::format::{long_duration, short_duration};
 use super::osc_progress::{OscProgressGuard, supports_osc_9_4};
 use super::subagent_dock;
 use super::{compact_count, stream, theme};
+use crate::terminal::FrontendMode;
 use builder_app::agent::SubagentActivity;
 use std::io::{self, IsTerminal, Write};
 
 pub struct Renderer {
     interactive: bool,
+    /// Whether live terminal animations (indicatif spinners, OSC 9;4 escapes,
+    /// and ANSI cursor-up monitor docks) are enabled. Disabled in `--plain`
+    /// (`FrontendMode::PlainInteractive`) and `FrontendMode::Headless`.
+    animated: bool,
     started: bool,
     spinner: Option<indicatif::ProgressBar>,
     osc_progress: OscProgressGuard,
@@ -90,12 +95,27 @@ pub(super) struct SubagentStatus {
 
 impl Renderer {
     pub fn new(interactive: bool) -> Self {
-        let hyperlinks = theme::supports_hyperlinks();
+        Self::with_flags(interactive, interactive)
+    }
+
+    /// Construct a renderer tailored to `mode`: `PlainInteractive` streams
+    /// prose and tool rows without animated spinners, OSC 9;4 progress
+    /// escapes, or ANSI cursor-up subagent monitor docks.
+    pub fn for_mode(mode: FrontendMode) -> Self {
+        match mode {
+            FrontendMode::FullscreenTui | FrontendMode::Headless => Self::with_flags(false, false),
+            FrontendMode::PlainInteractive => Self::with_flags(true, false),
+        }
+    }
+
+    fn with_flags(interactive: bool, animated: bool) -> Self {
+        let hyperlinks = animated && theme::supports_hyperlinks();
         Self {
             interactive,
+            animated,
             started: false,
             spinner: None,
-            osc_progress: OscProgressGuard::new(interactive && supports_osc_9_4()),
+            osc_progress: OscProgressGuard::new(animated && supports_osc_9_4()),
             pending: stream::StreamBuffer::default(),
             started_at: std::time::Instant::now(),
             bytes: 0,
@@ -114,8 +134,8 @@ impl Renderer {
             ))
             .with_hyperlinks(hyperlinks),
             hyperlinks,
-            sync_session_timeline: interactive && io::stdout().is_terminal(),
-            sync_session_monitor: !cfg!(test) && interactive && io::stdout().is_terminal(),
+            sync_session_timeline: animated && io::stdout().is_terminal(),
+            sync_session_monitor: !cfg!(test) && animated && io::stdout().is_terminal(),
             monitor_drawn_lines: 0,
             line_open: false,
             after_tool: false,
@@ -146,6 +166,16 @@ impl Renderer {
         renderer
     }
 
+    /// A headed turn tailored to `mode` (used by `/review --panel` reviewers).
+    pub fn headed_for_mode(mode: FrontendMode) -> Self {
+        let mut renderer = Self::for_mode(mode);
+        renderer.heading_printed = true;
+        renderer.headed = true;
+        renderer.sync_session_timeline = false;
+        renderer.sync_session_monitor = false;
+        renderer
+    }
+
     #[cfg(test)]
     pub(super) fn with_session_monitor_sync(mut self, enabled: bool) -> Self {
         self.sync_session_monitor = enabled;
@@ -159,7 +189,7 @@ impl Renderer {
         rows: &[crate::terminal::input::subagents::AgentRow],
         slots: &[crate::terminal::input::subagents::SlotSummaryRow],
     ) {
-        if !self.interactive || !self.sync_session_monitor {
+        if !self.animated || !self.sync_session_monitor {
             return;
         }
         subagent_dock::sync_slot_summary(slots);
@@ -193,7 +223,7 @@ impl Renderer {
     /// Drawing leaves the cursor at the start of that row, so it waits while
     /// a line of the answer is still being written there.
     pub(super) fn draw_monitor_dock(&mut self) {
-        if !self.interactive || !self.sync_session_monitor || (self.started && self.line_open) {
+        if !self.animated || !self.sync_session_monitor || (self.started && self.line_open) {
             return;
         }
         let width = (console::Term::stderr().size().1 as usize).clamp(20, 100);
@@ -234,7 +264,7 @@ impl Renderer {
 
     /// Show again what was running before [`Self::suspend`].
     pub fn resume(&mut self) {
-        if self.interactive && !self.running.is_empty() {
+        if self.animated && !self.running.is_empty() {
             self.start_running_spinner();
             self.osc_progress.set_indeterminate();
             self.draw_monitor_dock();

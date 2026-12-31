@@ -47,6 +47,7 @@ pub(super) async fn dispatch(
             return Ok::<_, anyhow::Error>((
                 501,
                 json_error("Live event streaming is not supported over gateway relay"),
+                Some("application/json; charset=utf-8".to_owned()),
             ));
         }
         let method: Method = request
@@ -71,25 +72,32 @@ pub(super) async fn dispatch(
             .await
             .context("Remote API failed")?;
         let status = response.status().as_u16();
+        let content_type = response
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
         let bytes = to_bytes(response.into_body(), MAX_RESPONSE_BODY)
             .await
             .context("Remote API response exceeded the gateway limit")?;
         let body =
             String::from_utf8(bytes.to_vec()).context("Remote API returned non-UTF-8 data")?;
-        Ok::<_, anyhow::Error>((status, body))
+        Ok::<_, anyhow::Error>((status, body, content_type))
     }
     .await;
-    let (status, body) = match response {
+    let (status, body, content_type) = match response {
         Ok(response) => response,
         Err(error) => (
             502,
             json_error(&format!("Host rejected the gateway request: {error:#}")),
+            Some("application/json; charset=utf-8".to_owned()),
         ),
     };
     HostMessage::Response {
         request_id: request.request_id,
         status,
         body,
+        content_type,
     }
 }
 
@@ -99,6 +107,7 @@ pub(super) fn refusal(request_id: String, status: u16, message: &str) -> HostMes
         request_id,
         status,
         body: json_error(message),
+        content_type: Some("application/json; charset=utf-8".to_owned()),
     }
 }
 
@@ -197,6 +206,7 @@ mod tests {
             request_id: request_id.clone(),
             status: 200,
             body: "\u{1}".repeat(MAX_RESPONSE_BODY),
+            content_type: None,
         };
         let text = encode(&message);
         assert!(text.len() <= MAX_WIRE_MESSAGE);

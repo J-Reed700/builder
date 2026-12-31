@@ -182,16 +182,15 @@ pub(super) fn dialog_area(columns: u16, rows: u16) -> Rect {
     }
 }
 
-/// Repaint the menu as a centred dialog, keeping the
-/// highlighted row inside the body with a two-row margin.
-pub fn draw(view: &View<'_>, scroll: &mut usize) -> io::Result<()> {
+/// Paint a dialog either as an overlay above the active full-screen TUI
+/// workspace or onto a standalone Ratatui buffer when invoked outside the TUI.
+pub(super) fn render_dialog<F>(paint: F) -> io::Result<()>
+where
+    F: FnOnce(Rect, &mut Buffer, theme::Theme, bool) -> Option<(u16, u16)>,
+{
     if crate::terminal::tui::is_active() {
-        return crate::terminal::tui::render_overlay(|area, buf, active_theme, styled| {
-            paint_menu(view, scroll, area, buf, active_theme, styled);
-            None
-        });
+        return crate::terminal::tui::render_overlay(paint);
     }
-
     let (columns, rows) = terminal::size()?;
     let w = columns.max(20);
     let h = rows.max(8);
@@ -202,12 +201,21 @@ pub fn draw(view: &View<'_>, scroll: &mut usize) -> io::Result<()> {
 
     paint_standalone_backdrop(area, &mut buf, active_theme, styled);
     let body = dialog_area(columns, rows);
-    paint_menu(view, scroll, body, &mut buf, active_theme, styled);
-    flush_standalone_buffer(&buf, None, styled)
+    let cursor = paint(body, &mut buf, active_theme, styled);
+    flush_standalone_buffer(&buf, cursor, styled)
+}
+
+/// Repaint the menu as a centred dialog, keeping the
+/// highlighted row inside the body with a two-row margin.
+pub fn draw(view: &View<'_>, scroll: &mut usize) -> io::Result<()> {
+    render_dialog(|area, buf, active_theme, styled| {
+        paint_menu(view, scroll, area, buf, active_theme, styled);
+        None
+    })
 }
 
 /// What a menu opened by a command lies on: the canvas, and the name on top.
-pub(super) fn paint_standalone_backdrop(
+fn paint_standalone_backdrop(
     area: Rect,
     buf: &mut Buffer,
     active_theme: theme::Theme,
@@ -231,7 +239,7 @@ pub(super) fn paint_standalone_backdrop(
 }
 
 /// Flush a standalone Ratatui `Buffer` to stdout cleanly inside a synchronized update.
-pub(super) fn flush_standalone_buffer(
+fn flush_standalone_buffer(
     buf: &Buffer,
     cursor_pos: Option<(u16, u16)>,
     styled: bool,

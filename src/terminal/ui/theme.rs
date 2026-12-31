@@ -582,10 +582,6 @@ impl Theme {
         color.bg_sgr(self.depth)
     }
 
-    pub fn to_cell_color(&self, color: Color) -> super::viewport::CellColor {
-        super::viewport::CellColor::from_theme_color(color, self.depth)
-    }
-
     pub fn paint(&self, sgr: &str, text: &str, styled: bool) -> String {
         if !styled || text.is_empty() {
             return text.to_owned();

@@ -144,18 +144,8 @@ pub(super) fn validate_proxy_secret(secret: &str) -> Result<()> {
 }
 
 pub(super) fn validate_origin(origin: &str) -> Result<()> {
-    let Some(authority) = origin
-        .strip_prefix("http://")
-        .or_else(|| origin.strip_prefix("https://"))
-    else {
-        anyhow::bail!("BUILDER_GATEWAY_ORIGIN must start with http:// or https://");
-    };
-    ensure!(
-        !authority.is_empty()
-            && !authority.contains(['/', '?', '#', '@', '"', '\''])
-            && !authority.chars().any(char::is_whitespace),
-        "BUILDER_GATEWAY_ORIGIN must be an exact browser origin"
-    );
+    builder_remote_protocol::validate_origin(origin)
+        .map_err(|reason| anyhow::anyhow!("BUILDER_GATEWAY_ORIGIN: {reason}"))?;
     HeaderValue::from_str(origin).context("Invalid BUILDER_GATEWAY_ORIGIN")?;
     Ok(())
 }
@@ -169,7 +159,7 @@ pub(super) fn hash(value: &str) -> String {
 }
 
 pub(super) fn is_hex_secret(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    builder_remote_protocol::is_hex_secret(value)
 }
 
 pub(super) fn constant_time_equal(left: &str, right: &str) -> bool {
@@ -177,34 +167,22 @@ pub(super) fn constant_time_equal(left: &str, right: &str) -> bool {
 }
 
 pub(super) async fn security_headers(request: Request, next: Next) -> Response {
-    let is_mcp_frame = request.uri().path() == "/api/mcp/apps/frame";
+    let is_mcp_frame = request.uri().path() == builder_remote_protocol::MCP_FRAME_PATH;
     let mut response = next.run(request).await;
-    for (key, value) in [
-        ("cache-control", "no-store"),
-        ("x-content-type-options", "nosniff"),
-        ("referrer-policy", "no-referrer"),
-    ] {
+    for &(key, value) in builder_remote_protocol::COMMON_SECURITY_HEADERS {
         response
             .headers_mut()
             .insert(key, HeaderValue::from_static(value));
     }
-    if is_mcp_frame {
-        response.headers_mut().insert(
-            "content-security-policy",
-            HeaderValue::from_static(
-                "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'",
-            ),
-        );
+    let specific = if is_mcp_frame {
+        builder_remote_protocol::MCP_FRAME_SECURITY_HEADERS
     } else {
+        builder_remote_protocol::DEFAULT_SECURITY_HEADERS
+    };
+    for &(key, value) in specific {
         response
             .headers_mut()
-            .insert("x-frame-options", HeaderValue::from_static("DENY"));
-        response.headers_mut().insert(
-            "content-security-policy",
-            HeaderValue::from_static(
-                "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; frame-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
-            ),
-        );
+            .insert(key, HeaderValue::from_static(value));
     }
     response
 }

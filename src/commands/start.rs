@@ -345,34 +345,24 @@ async fn open_workspace_and_session(
         resolved,
         ..
     } = selection;
-    let small = stack.utility_target(
+    let agent = equip_endpoint_agent(
+        Agent::new(
+            provider,
+            resolved.profile.clone(),
+            workspace,
+            session,
+            approval.mode,
+            cli.max_rounds.map(usize::from),
+        )
+        .with_tool_filter(tool_filter),
         config,
+        &dirs.config_home,
+        &stack,
         &resolved.profile,
-        &SessionInputs {
-            overrides,
-            flags: typed.clone(),
-        },
-    )?;
-    let (agent, extensions_failed) = Agent::new(
-        provider,
-        resolved.profile,
-        workspace,
-        session,
-        approval.mode,
-        cli.max_rounds.map(usize::from),
+        overrides,
+        typed.clone(),
     )
-    .with_tool_filter(tool_filter)
-    .equip(config, &dirs.config_home, small)?;
-    if let Some(error) = extensions_failed {
-        eprintln!(
-            "  {} extensions unavailable: {}",
-            style("!").yellow(),
-            ui::safe(&format!("{error:#}"))
-        );
-    }
-    if let Some(fit) = agent.context_fit().await {
-        eprintln!("{}", fit.notice());
-    }
+    .await?;
     Ok(Some(PreparedSession {
         agent,
         stack,
@@ -385,6 +375,41 @@ async fn open_workspace_and_session(
         interrupt,
         _lock_guard: lock_guard,
     }))
+}
+
+/// Equip an [`Endpoint`]-backed agent with memory, `routing.small` utility
+/// routing, trust-gated extensions, and a server `context_fit()` check.
+/// Shared between interactive/one-shot sessions (`start.rs`) and `builder acp`
+/// (`acp.rs`).
+pub(crate) async fn equip_endpoint_agent(
+    agent: Agent<Endpoint>,
+    config: &Config,
+    config_home: &Path,
+    stack: &Stack,
+    resolved_profile: &Profile,
+    overrides: ProfileOverrides,
+    typed: TypedFlags,
+) -> Result<Agent<Endpoint>> {
+    let small = stack.utility_target(
+        config,
+        resolved_profile,
+        &SessionInputs {
+            overrides,
+            flags: typed,
+        },
+    )?;
+    let (agent, extensions_failed) = agent.equip(config, config_home, small)?;
+    if let Some(error) = extensions_failed {
+        eprintln!(
+            "  {} extensions unavailable: {}",
+            style("!").yellow(),
+            ui::safe(&format!("{error:#}"))
+        );
+    }
+    if let Some(fit) = agent.context_fit().await {
+        eprintln!("{}", fit.notice());
+    }
+    Ok(agent)
 }
 
 /// Phase 4: hand control to the one-shot or interactive session loop and shut

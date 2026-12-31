@@ -53,7 +53,8 @@ pub(super) async fn run_single_review(
             // No subagent manager: a managed subagent may go on in the
             // background, past the checkout this review removes when it
             // ends. Without one each subagent runs inside the turn.
-            drive_foreground(agent, store, true, plain, state, idle_work, None).await
+            let mode = builder::terminal::FrontendMode::resolve(true, plain);
+            drive_foreground(agent, store, mode, state, idle_work, None).await
         }
         Err(error) => Err(error),
     };

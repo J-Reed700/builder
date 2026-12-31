@@ -35,12 +35,24 @@ impl Group {
     }
 }
 
-/// One documented argument or flag of a command, as shown by its help panel.
+/// One documented argument or flag of a command, as shown by its help panel
+/// and used to drive subcommand autocomplete.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ArgOption {
     /// How the argument is written, e.g. `archived` or `--keep-files`.
     pub term: &'static str,
     /// What it does, in one line.
+    pub description: &'static str,
+    /// Subcommand completions inserted after `<cmd> ` for the composer palette:
+    /// each entry is `(arg, trailing_space)`. Empty for placeholder arguments.
+    pub completions: &'static [(&'static str, bool)],
+}
+
+/// One subcommand completion entry derived from [`Command::options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubcommandOption {
+    pub arg: &'static str,
+    pub trailing_space: bool,
     pub description: &'static str,
 }
 
@@ -75,6 +87,21 @@ impl Command {
             format!("{} ", self.name)
         }
     }
+
+    /// Subcommand completions driven directly from [`Self::options`].
+    pub fn subcommands(&self) -> Vec<SubcommandOption> {
+        let mut out = Vec::new();
+        for option in self.options {
+            for &(arg, trailing_space) in option.completions {
+                out.push(SubcommandOption {
+                    arg,
+                    trailing_space,
+                    description: option.description,
+                });
+            }
+        }
+        out
+    }
 }
 
 const fn row(
@@ -96,7 +123,23 @@ const fn row(
 }
 
 const fn opt(term: &'static str, description: &'static str) -> ArgOption {
-    ArgOption { term, description }
+    ArgOption {
+        term,
+        description,
+        completions: &[],
+    }
+}
+
+const fn opt_sub(
+    term: &'static str,
+    description: &'static str,
+    completions: &'static [(&'static str, bool)],
+) -> ArgOption {
+    ArgOption {
+        term,
+        description,
+        completions,
+    }
 }
 
 use Group::{Configuration, Context, Conversation, Session};
@@ -150,14 +193,27 @@ pub const COMMANDS: &[Command] = &[
         &[
             opt("name", "Model ID or alias (omit to open picker)"),
             opt("profile/model", "Switch profile and model together"),
-            opt(
+            opt_sub(
                 "--no-switch",
                 "Select without asking the server to load it first",
+                &[("--no-switch", true)],
             ),
-            opt("--lazy", "Alias for --no-switch"),
-            opt("--save", "Save the chosen model to config.toml"),
-            opt("reset", "Revert session model to config.toml"),
-            opt("save", "Save the active model to config.toml"),
+            opt_sub("--lazy", "Alias for --no-switch", &[("--lazy", true)]),
+            opt_sub(
+                "--save",
+                "Save the chosen model to config.toml",
+                &[("--save", true)],
+            ),
+            opt_sub(
+                "reset",
+                "Revert session model to config.toml",
+                &[("reset", false)],
+            ),
+            opt_sub(
+                "save",
+                "Save the active model to config.toml",
+                &[("save", false)],
+            ),
         ],
     ),
     row(
@@ -189,15 +245,19 @@ pub const COMMANDS: &[Command] = &[
         "/effort [none|minimal|low|medium|high|xhigh|max|unset|auto]",
         false,
         &[
-            opt("none", "Disable reasoning (omit arg to view current)"),
-            opt("minimal", "Minimal reasoning"),
-            opt("low", "Low reasoning"),
-            opt("medium", "Medium reasoning"),
-            opt("high", "High reasoning"),
-            opt("xhigh", "Extra-high reasoning"),
-            opt("max", "Maximum reasoning"),
-            opt("unset", "Use the model's default"),
-            opt("auto", "Alias for unset"),
+            opt_sub(
+                "none",
+                "Disable reasoning (omit arg to view current)",
+                &[("none", false)],
+            ),
+            opt_sub("minimal", "Minimal reasoning", &[("minimal", false)]),
+            opt_sub("low", "Low reasoning", &[("low", false)]),
+            opt_sub("medium", "Medium reasoning", &[("medium", false)]),
+            opt_sub("high", "High reasoning", &[("high", false)]),
+            opt_sub("xhigh", "Extra-high reasoning", &[("xhigh", false)]),
+            opt_sub("max", "Maximum reasoning", &[("max", false)]),
+            opt_sub("unset", "Use the model's default", &[("unset", false)]),
+            opt_sub("auto", "Alias for unset", &[("auto", false)]),
         ],
     ),
     row(
@@ -207,9 +267,17 @@ pub const COMMANDS: &[Command] = &[
         "/approval [ask|read-only|trust]",
         false,
         &[
-            opt("ask", "Ask before edits and commands (omit arg to view)"),
-            opt("read-only", "Read-only tools only"),
-            opt("trust", "Auto-approve edits and commands"),
+            opt_sub(
+                "ask",
+                "Ask before edits and commands (omit arg to view)",
+                &[("ask", false)],
+            ),
+            opt_sub("read-only", "Read-only tools only", &[("read-only", false)]),
+            opt_sub(
+                "trust",
+                "Auto-approve edits and commands",
+                &[("trust", false)],
+            ),
         ],
     ),
     row(
@@ -219,19 +287,33 @@ pub const COMMANDS: &[Command] = &[
         "/plan [on|off|execute [--auto [--max-cycles N] [instructions]]|status]",
         true,
         &[
-            opt("on", "Enter read-only plan mode (uses routing.planner)"),
-            opt("off", "Leave plan mode and allow edits"),
-            opt("execute", "Leave plan mode and start implementing"),
-            opt(
+            opt_sub(
+                "on",
+                "Enter read-only plan mode (uses routing.planner)",
+                &[("on", false)],
+            ),
+            opt_sub("off", "Leave plan mode and allow edits", &[("off", false)]),
+            opt_sub(
+                "execute",
+                "Leave plan mode and start implementing",
+                &[("execute", false)],
+            ),
+            opt_sub(
                 "--auto",
                 "With execute: run automated implement/review cycles",
+                &[("execute --auto", false)],
             ),
-            opt(
+            opt_sub(
                 "--max-cycles N",
                 "With execute --auto: max review cycles (1–10)",
+                &[("execute --auto --max-cycles", true)],
             ),
             opt("instructions", "With execute --auto: extra prompt text"),
-            opt("status", "Show whether plan mode is on"),
+            opt_sub(
+                "status",
+                "Show whether plan mode is on",
+                &[("status", false)],
+            ),
         ],
     ),
     row(
@@ -252,37 +334,56 @@ pub const COMMANDS: &[Command] = &[
         "/routing [role <target|unset>|panel|tune [role]|stall on|off|cycles N|reset|save]",
         true,
         &[
-            opt(
+            opt_sub(
                 "planner <target|unset>",
                 "Model or profile/model for plan mode (omit args for menu)",
+                &[("planner", true)],
             ),
-            opt(
+            opt_sub(
                 "implementer <target|unset>",
                 "Model or profile/model for implementation",
+                &[("implementer", true)],
             ),
-            opt(
+            opt_sub(
                 "reviewer <target|unset>",
                 "Model or profile/model for reviews and escalation",
+                &[("reviewer", true)],
             ),
-            opt(
+            opt_sub(
                 "small <target|unset>",
                 "Model or profile/model for compaction and memory",
+                &[("small", true)],
             ),
-            opt(
+            opt_sub(
                 "panel [m1,m2,...|unset]",
                 "Ordered models for sequential /review (omit args for picker)",
+                &[("panel", false)],
             ),
-            opt(
+            opt_sub(
                 "tune [role]",
                 "Tune per-model reasoning, budget, and sampling settings",
+                &[("tune", false)],
             ),
-            opt("stall on|off", "Escalate to reviewer on repeated stalls"),
-            opt(
+            opt_sub(
+                "stall on|off",
+                "Escalate to reviewer on repeated stalls",
+                &[("stall on", false), ("stall off", false)],
+            ),
+            opt_sub(
                 "cycles N",
                 "Max review cycles for /plan execute --auto (1–10)",
+                &[("cycles", true)],
             ),
-            opt("reset", "Revert session routing to config.toml"),
-            opt("save", "Save session routing to config.toml"),
+            opt_sub(
+                "reset",
+                "Revert session routing to config.toml",
+                &[("reset", false)],
+            ),
+            opt_sub(
+                "save",
+                "Save session routing to config.toml",
+                &[("save", false)],
+            ),
         ],
     ),
     row(
@@ -580,6 +681,176 @@ pub fn remote() -> impl Iterator<Item = &'static Command> {
     COMMANDS.iter().filter(|command| command.remote)
 }
 
+/// Typed representation of every built-in slash command dispatched by the
+/// interactive REPL. Adding a command to [`COMMANDS`] requires a variant here
+/// and an exhaustive arm in the REPL dispatcher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlashCommand<'a> {
+    Help(&'a str),
+    Exit,
+    Tasks,
+    Trust,
+    Settings,
+    Status,
+    Cost,
+    History { archived: bool },
+    Todo,
+    Cancel,
+    Compact,
+    Clear,
+    Retry,
+    Schedule(&'a str),
+    Memory(&'a str),
+    Model(&'a str),
+    Set(&'a str),
+    Profile(&'a str),
+    Connect(&'a str),
+    Approval(&'a str),
+    Plan(&'a str),
+    Escalate(&'a str),
+    Effort(&'a str),
+    Routing(&'a str),
+    Theme(&'a str),
+    Rewind(&'a str),
+    Undo(&'a str),
+    Fork(&'a str),
+    Attach(&'a str),
+    Review(&'a str),
+    Image(&'a str),
+}
+
+impl<'a> SlashCommand<'a> {
+    /// Parse a trimmed input line into a typed built-in [`SlashCommand`].
+    /// Returns `None` for ordinary prompts, custom workspace commands, or
+    /// malformed/unknown slash invocations (which fall through to
+    /// `unknown_command`).
+    pub fn parse(line: &'a str) -> Option<Self> {
+        let exact = match line {
+            "/exit" | "/quit" => Some(Self::Exit),
+            "/tasks" => Some(Self::Tasks),
+            "/trust" => Some(Self::Trust),
+            "/settings" | "/pipeline" => Some(Self::Settings),
+            "/status" => Some(Self::Status),
+            "/cost" => Some(Self::Cost),
+            "/history" => Some(Self::History { archived: false }),
+            "/history archived" => Some(Self::History { archived: true }),
+            "/todo" => Some(Self::Todo),
+            "/cancel" => Some(Self::Cancel),
+            "/compact" => Some(Self::Compact),
+            "/clear" => Some(Self::Clear),
+            "/retry" => Some(Self::Retry),
+            _ => None,
+        };
+        if exact.is_some() {
+            return exact;
+        }
+        if let Some(args) = arguments(line, "/help") {
+            return Some(Self::Help(args));
+        }
+        if arguments(line, "/schedule").is_some() {
+            return Some(Self::Schedule(line));
+        }
+        if let Some(args) = arguments(line, "/memory") {
+            return Some(Self::Memory(args));
+        }
+        if let Some(args) = arguments(line, "/model") {
+            return Some(Self::Model(args));
+        }
+        if let Some(args) = arguments(line, "/set") {
+            return Some(Self::Set(args));
+        }
+        if let Some(args) = arguments(line, "/profile") {
+            return Some(Self::Profile(args));
+        }
+        if let Some(args) = arguments(line, "/connect") {
+            return Some(Self::Connect(args));
+        }
+        if let Some(args) = arguments(line, "/approval") {
+            return Some(Self::Approval(args));
+        }
+        if let Some(args) = arguments(line, "/plan") {
+            return Some(Self::Plan(args));
+        }
+        if let Some(args) = arguments(line, "/escalate") {
+            return Some(Self::Escalate(args));
+        }
+        if let Some(args) = arguments(line, "/effort") {
+            return Some(Self::Effort(args));
+        }
+        if let Some(args) = arguments(line, "/routing") {
+            return Some(Self::Routing(args));
+        }
+        if let Some(args) = arguments(line, "/theme") {
+            return Some(Self::Theme(args));
+        }
+        if arguments(line, "/rewind").is_some() {
+            return Some(Self::Rewind(line));
+        }
+        if arguments(line, "/undo").is_some() {
+            return Some(Self::Undo(line));
+        }
+        if let Some(args) = arguments(line, "/fork") {
+            return Some(Self::Fork(args));
+        }
+        if let Some(path) = line.strip_prefix("/attach ")
+            && !line.contains('\n')
+        {
+            return Some(Self::Attach(path.trim()));
+        }
+        if let Some(args) = arguments(line, "/review") {
+            return Some(Self::Review(args));
+        }
+        if let Some(args) = arguments(line, "/image") {
+            return Some(Self::Image(args));
+        }
+        None
+    }
+
+    /// Canonical table name for this command (matches [`Command::name`]).
+    pub const fn canonical_name(self) -> &'static str {
+        match self {
+            Self::Help(_) => "/help",
+            Self::Exit => "/exit",
+            Self::Tasks => "/tasks",
+            Self::Trust => "/trust",
+            Self::Settings => "/settings",
+            Self::Status => "/status",
+            Self::Cost => "/cost",
+            Self::History { .. } => "/history",
+            Self::Todo => "/todo",
+            Self::Cancel => "/cancel",
+            Self::Compact => "/compact",
+            Self::Clear => "/clear",
+            Self::Retry => "/retry",
+            Self::Schedule(_) => "/schedule",
+            Self::Memory(_) => "/memory",
+            Self::Model(_) => "/model",
+            Self::Set(_) => "/set",
+            Self::Profile(_) => "/profile",
+            Self::Connect(_) => "/connect",
+            Self::Approval(_) => "/approval",
+            Self::Plan(_) => "/plan",
+            Self::Escalate(_) => "/escalate",
+            Self::Effort(_) => "/effort",
+            Self::Routing(_) => "/routing",
+            Self::Theme(_) => "/theme",
+            Self::Rewind(_) => "/rewind",
+            Self::Undo(_) => "/undo",
+            Self::Fork(_) => "/fork",
+            Self::Attach(_) => "/attach",
+            Self::Review(_) => "/review",
+            Self::Image(_) => "/image",
+        }
+    }
+}
+
+/// The arguments of `line` when it is the command `name`: what follows the
+/// name, from the space on.
+pub fn arguments<'l>(line: &'l str, name: &str) -> Option<&'l str> {
+    let rest = line.strip_prefix(name)?;
+    (rest.is_empty() || rest.starts_with(' ')).then_some(rest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -666,5 +937,37 @@ mod tests {
         assert!(names.contains(&"/model") && names.contains(&"/memory"));
         assert!(!names.contains(&"/trust") && !names.contains(&"/exit"));
         assert_eq!(names.len(), COMMANDS.iter().filter(|c| c.remote).count());
+    }
+
+    #[test]
+    fn slash_command_parser_matches_every_command_and_alias_in_the_table() {
+        for command in COMMANDS {
+            let sample = if command.name == "/attach" {
+                "/attach src/lib.rs"
+            } else {
+                command.name
+            };
+            let parsed = SlashCommand::parse(sample)
+                .unwrap_or_else(|| panic!("{} failed to parse", command.name));
+            assert_eq!(parsed.canonical_name(), command.name);
+        }
+        for &(alias, target) in ALIASES {
+            let parsed = SlashCommand::parse(alias)
+                .unwrap_or_else(|| panic!("alias {alias} failed to parse"));
+            assert_eq!(parsed.canonical_name(), target);
+        }
+        assert_eq!(arguments("/model", "/model"), Some(""));
+        assert_eq!(arguments("/model qwen", "/model"), Some(" qwen"));
+        assert_eq!(arguments("/settings", "/set"), None);
+        assert_eq!(arguments("/models", "/model"), None);
+        assert_eq!(arguments("hello /model", "/model"), None);
+        assert_eq!(SlashCommand::parse("/attach"), None);
+        assert_eq!(SlashCommand::parse("/attach a\nb"), None);
+        assert_eq!(
+            SlashCommand::parse("/history archived"),
+            Some(SlashCommand::History { archived: true })
+        );
+        assert_eq!(SlashCommand::parse("/status extra"), None);
+        assert_eq!(SlashCommand::parse("/unknown"), None);
     }
 }

@@ -5,7 +5,7 @@ use crate::locked;
 use axum::{
     body::{Body, to_bytes},
     extract::{Request, State},
-    http::{Method, StatusCode},
+    http::{HeaderValue, Method, StatusCode, header::CONTENT_TYPE},
     response::{IntoResponse, Response},
 };
 use builder_remote_protocol::{GatewayMessage, MAX_REQUEST_BODY};
@@ -44,7 +44,6 @@ pub(super) async fn proxy(State(shared): State<Arc<Shared>>, request: Request) -
     {
         return *response;
     }
-    let is_mcp_frame = method == Method::GET && request.uri().path() == "/api/mcp/apps/frame";
     let path = request
         .uri()
         .path_and_query()
@@ -124,17 +123,14 @@ pub(super) async fn proxy(State(shared): State<Arc<Shared>>, request: Request) -
         Ok(Ok(device_response)) => {
             let status =
                 StatusCode::from_u16(device_response.status).unwrap_or(StatusCode::BAD_GATEWAY);
-            let content_type = if is_mcp_frame && status == StatusCode::OK {
-                "text/html; charset=utf-8"
-            } else {
-                "application/json; charset=utf-8"
-            };
-            (
-                status,
-                [("content-type", content_type)],
-                Body::from(device_response.body),
-            )
-                .into_response()
+            let content_type = device_response
+                .content_type
+                .as_deref()
+                .and_then(|value| HeaderValue::from_str(value).ok())
+                .unwrap_or_else(|| HeaderValue::from_static("application/json; charset=utf-8"));
+            let mut response = (status, Body::from(device_response.body)).into_response();
+            response.headers_mut().insert(CONTENT_TYPE, content_type);
+            response
         }
         Ok(Err(_)) | Err(_) => uncertain_response(&method),
     }
