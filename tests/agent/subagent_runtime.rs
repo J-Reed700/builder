@@ -621,7 +621,7 @@ async fn a_subagent_starts_from_the_parents_prompt_calibration() {
 async fn a_subagent_still_runs_when_the_parents_calibration_cannot_be_copied() {
     let mut f = Fixture::new();
     // The parent's own sample saves; only the child's insert is refused.
-    rusqlite::Connection::open(f.home.path().join("builder.sqlite3"))
+    rusqlite::Connection::open(f.home.path().join("buildog.sqlite3"))
         .unwrap()
         .execute_batch(&format!(
             "CREATE TRIGGER refuse_child_samples BEFORE INSERT ON usage_samples

@@ -227,8 +227,9 @@ test('canceling a paused turn saves the cancellation without another model reque
   // By id: an open dialog hides the page from role queries, so a role check
   // would pass before the host has saved the cancellation.
   await expect(page.locator('#retry')).toHaveCount(0);
-  const sessions = await host.api('sessions'); const detail = await host.api(`sessions/${sessions.sessions[0].id}`);
-  expect(detail.pending).toBe(false); expect(host.requests).toHaveLength(1);
+  const { sessions } = await host.api('sessions');
+  await expect.poll(async () => (await host.api(`sessions/${sessions[0].id}`)).pending).toBe(false);
+  expect(host.requests).toHaveLength(1);
 });
 
 test('compaction queues the latest edited draft and preserves the original transcript', async ({ page, host }) => {
@@ -271,7 +272,7 @@ test('long unbroken output fits the viewport and drawer keyboard focus stays con
 // that lacks a route skips its journey, so each one starts running as soon as
 // the route exists (see docs/TESTING.md).
 async function needsRoute(test, host, path) {
-  const res = await fetch(`${host.url}/api/${path}`, { headers: { 'X-Builder-Token': host.token } });
+  const res = await fetch(`${host.url}/api/${path}`, { headers: { 'X-Buildog-Token': host.token } });
   test.skip(res.status === 404, `this host has no /api/${path}`);
 }
 async function tool(page, name) {

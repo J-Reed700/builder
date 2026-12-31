@@ -52,7 +52,7 @@ async fn main() -> Result<()> {
         ensure!(case.workspace.is_absolute(), "Workspace must be absolute");
         case.expectation.validate(&case.relevant)?;
     }
-    let memory = if let Some(model) = std::env::var_os("BUILDER_LOCAL_MODEL_DIR") {
+    let memory = if let Some(model) = std::env::var_os("BUILDOG_LOCAL_MODEL_DIR") {
         let mut config = builder_config::Config::default();
         config.memory.enabled = true;
         config.memory.embedding_backend = builder_config::EmbeddingBackend::Local;

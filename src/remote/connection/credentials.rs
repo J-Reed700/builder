@@ -155,7 +155,7 @@ mod tests {
 
     #[test]
     fn credential_path_is_a_private_digest_per_origin() {
-        let home = Path::new("/home/user/.builder");
+        let home = Path::new("/home/user/.buildog");
         let a = credential_path(home, "https://a.example.com");
         let b = credential_path(home, "https://b.example.com");
         assert_ne!(a, b);

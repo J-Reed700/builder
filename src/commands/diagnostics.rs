@@ -407,7 +407,7 @@ mod tests {
             detail: detail.into(),
         };
         let line = |check: &Check| {
-            terminal_line(check, Path::new("/home/me/.builder"), "http://h/v1", None)
+            terminal_line(check, Path::new("/home/me/.buildog"), "http://h/v1", None)
         };
         assert_eq!(
             line(&check("configuration", CheckStatus::Ok, "valid")).as_deref(),
@@ -419,7 +419,7 @@ mod tests {
         );
         assert_eq!(
             line(&check("durable storage", CheckStatus::Ok, "available")).as_deref(),
-            Some("✓ durable storage: /home/me/.builder")
+            Some("✓ durable storage: /home/me/.buildog")
         );
         assert_eq!(
             line(&check("endpoint", CheckStatus::Ok, "configured")).as_deref(),

@@ -12,7 +12,7 @@ pub struct Cli {
     #[arg(
         long,
         global = true,
-        env = "BUILDER_HOME",
+        env = "BUILDOG_HOME",
         help = "Config and session storage directory"
     )]
     pub home: Option<PathBuf>,
@@ -121,7 +121,7 @@ pub enum Command {
         command: Option<RemoteCommand>,
         #[arg(long, default_value = "127.0.0.1:7432")]
         listen: std::net::SocketAddr,
-        /// Allowed browser origin (e.g. https://builder.example.com).
+        /// Allowed browser origin (e.g. https://buildog.example.com).
         #[arg(long)]
         origin: Option<String>,
     },
@@ -215,6 +215,8 @@ pub enum Command {
         #[command(subcommand)]
         command: Option<LocalCommand>,
     },
+    /// Migrate legacy Builder config, sessions, and project files to Buildog.
+    Migrate(crate::commands::migrate::MigrateArgs),
 }
 
 #[derive(Subcommand)]
@@ -276,7 +278,7 @@ pub struct LocalSetupArgs {
 pub enum RemoteCommand {
     /// Pair and connect this workspace to a Buildog Gateway.
     Connect {
-        /// Gateway origin (e.g. https://builder.example.com).
+        /// Gateway origin (e.g. https://buildog.example.com).
         gateway: String,
         /// One-time pairing code from the gateway dashboard.
         #[arg(long)]
@@ -568,7 +570,7 @@ mod tests {
             "project",
             "remote",
             "connect",
-            "https://builder.example.com",
+            "https://buildog.example.com",
             "--code",
             "abc",
         ])

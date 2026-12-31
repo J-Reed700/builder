@@ -55,7 +55,7 @@ def main():
         run("cargo", "test", *manifest)
         run("cargo", "build", *manifest)
         built = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "desktop/target")).resolve()
-        run(sys.executable, "tests/desktop/smoke.py", str(built / "debug" / ("builder-desktop" + suffix)))
+        run(sys.executable, "tests/desktop/smoke.py", str(built / "debug" / ("buildog-desktop" + suffix)))
     if args.docker:
         run(sys.executable, "tests/remote/container.py", binary)
 

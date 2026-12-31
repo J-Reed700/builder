@@ -5,6 +5,7 @@
 mod code_index;
 mod database;
 mod images;
+pub mod legacy;
 mod memory;
 mod migrations;
 mod provider;
@@ -107,12 +108,15 @@ fn sql_placeholders(start: usize, count: usize) -> String {
 ///
 /// [`Message::is_from_user`]: builder_core::domain::protocol::Message::is_from_user
 fn from_user() -> String {
-    use builder_core::domain::markers::RUNTIME_PREFIX;
-    format!(
-        "(json_extract(body,'$.role')='user'
-          AND substr(COALESCE(json_extract(body,'$.content'),''),1,{})<>'{RUNTIME_PREFIX}')",
-        RUNTIME_PREFIX.chars().count()
-    )
+    use builder_core::domain::markers::RUNTIME_PREFIXES;
+    let mut sql = "(json_extract(body,'$.role')='user'".to_owned();
+    for prefix in RUNTIME_PREFIXES {
+        sql += &format!(
+            " AND substr(COALESCE(json_extract(body,'$.content'),''),1,{})<>'{prefix}'",
+            prefix.chars().count()
+        );
+    }
+    sql + ")"
 }
 
 fn now() -> String {

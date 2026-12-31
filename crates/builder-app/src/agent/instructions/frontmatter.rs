@@ -1,4 +1,4 @@
-//! YAML frontmatter parser for `.builder/rules/*.md` files.
+//! YAML frontmatter parser for `.buildog/rules/*.md` files.
 use anyhow::{Context, Result, bail, ensure};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -9,7 +9,7 @@ pub struct ParsedRule {
     pub body: String,
 }
 
-/// Parse the YAML frontmatter of a `.builder/rules/*.md` file.
+/// Parse the YAML frontmatter of a `.buildog/rules/*.md` file.
 ///
 /// Supported keys:
 /// - `globs` or `paths`: inline array (`["a", "b"]`), block list (`- item`), or scalar string

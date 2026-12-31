@@ -2,8 +2,8 @@
 
 fn main() {
     #[cfg(unix)]
-    builder_desktop::shell_env::adopt();
-    if let Err(error) = builder_desktop::run() {
+    buildog_desktop::shell_env::adopt();
+    if let Err(error) = buildog_desktop::run() {
         eprintln!("{error:#}");
         std::process::exit(1);
     }

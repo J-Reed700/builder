@@ -41,7 +41,7 @@ impl UndoManager<'_> {
     ///    and deletes files newly created in those turns (see the module docs
     ///    for what is and is not atomic).
     /// 2. Rewinds the conversation turns and clears their checkpoints in SQLite.
-    /// 3. Prunes newly unreferenced backups in `.builder/backups/`.
+    /// 3. Prunes newly unreferenced backups in `.buildog/backups/`.
     pub fn undo_turns(
         &self,
         store: &mut (impl JournalRepository + TurnRepository + FileCheckpointRepository),

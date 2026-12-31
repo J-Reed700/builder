@@ -129,7 +129,7 @@ identifies itself as one.
 
 ### Storage
 
-`builder.sqlite3` holds sessions, tool claims, undo data, usage, images, memory and
+`buildog.sqlite3` holds sessions, tool claims, undo data, usage, images, memory and
 schedules. Each checkout's code index is a separate database that can be rebuilt, so
 indexing never blocks a conversation.
 

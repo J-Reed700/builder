@@ -99,7 +99,7 @@ async fn instruction_hierarchy_preserves_static_kv_prefix_and_injects_dynamic_ru
     let workspace_dir = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
 
-    // 1. Static layer: user-global + root AGENTS.md + CLAUDE.md + .builder/AGENTS.md
+    // 1. Static layer: user-global + root AGENTS.md + CLAUDE.md + .buildog/AGENTS.md
     std::fs::write(
         config_home.path().join("AGENTS.md"),
         "USER_GLOBAL_RULE: prefer small cohesive commits.",
@@ -115,10 +115,10 @@ async fn instruction_hierarchy_preserves_static_kv_prefix_and_injects_dynamic_ru
         "WORKSPACE_ROOT_CLAUDE: keep modules orthogonal.",
     )
     .unwrap();
-    std::fs::create_dir_all(workspace_dir.path().join(".builder/rules")).unwrap();
+    std::fs::create_dir_all(workspace_dir.path().join(".buildog/rules")).unwrap();
     std::fs::write(
-        workspace_dir.path().join(".builder/AGENTS.md"),
-        "DOT_BUILDER_AGENTS: respect KV cache invariants.",
+        workspace_dir.path().join(".buildog/AGENTS.md"),
+        "DOT_BUILDOG_AGENTS: respect KV cache invariants.",
     )
     .unwrap();
 
@@ -140,12 +140,12 @@ async fn instruction_hierarchy_preserves_static_kv_prefix_and_injects_dynamic_ru
     )
     .unwrap();
     std::fs::write(
-        workspace_dir.path().join(".builder/rules/rust-engine.md"),
+        workspace_dir.path().join(".buildog/rules/rust-engine.md"),
         "---\nglobs:\n  - \"crates/engine/**/*.rs\"\n---\nGLOB_RULE_ENGINE: emit structured metrics on every tick.",
     )
     .unwrap();
     std::fs::write(
-        workspace_dir.path().join(".builder/rules/docs-only.md"),
+        workspace_dir.path().join(".buildog/rules/docs-only.md"),
         "---\npaths: [\"docs/**/*.md\"]\n---\nGLOB_RULE_DOCS: use active voice.",
     )
     .unwrap();
@@ -160,7 +160,7 @@ async fn instruction_hierarchy_preserves_static_kv_prefix_and_injects_dynamic_ru
     assert!(system.contains("USER_GLOBAL_RULE"));
     assert!(system.contains("WORKSPACE_ROOT_AGENTS"));
     assert!(system.contains("WORKSPACE_ROOT_CLAUDE"));
-    assert!(system.contains("DOT_BUILDER_AGENTS"));
+    assert!(system.contains("DOT_BUILDOG_AGENTS"));
     assert!(!system.contains("SUBDIR_CRATES_AGENTS"));
     assert!(!system.contains("GLOB_RULE_ENGINE"));
 
@@ -411,9 +411,9 @@ async fn instruction_warnings_are_reported_once_per_run_in_every_workspace() {
     let mut store = Store::open(home.path()).unwrap();
     for _ in 0..2 {
         let workspace_dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(workspace_dir.path().join(".builder/rules")).unwrap();
+        std::fs::create_dir_all(workspace_dir.path().join(".buildog/rules")).unwrap();
         std::fs::write(
-            workspace_dir.path().join(".builder/rules/broken.md"),
+            workspace_dir.path().join(".buildog/rules/broken.md"),
             "no frontmatter at all",
         )
         .unwrap();
