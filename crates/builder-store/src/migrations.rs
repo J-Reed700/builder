@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, TransactionBehavior};
 
 /// The schema this build writes; a journal from a newer build is refused.
-const CURRENT: u32 = 26;
+const CURRENT: u32 = 27;
 
 pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
     let mut version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -259,6 +259,20 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
                     ON schedule_runs(status, occurrence);
                  PRAGMA user_version=26;",
             )?;
+        }
+        tx.commit()?;
+    }
+    if version < 27 {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("Authoritative journal is busy while applying a schema migration")?;
+        version = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        ensure!(
+            version <= CURRENT,
+            "Session database was created by a newer Buildog version; upgrade Buildog"
+        );
+        if version < 27 {
+            session_state::add_mask_watermark(&tx)?;
         }
         tx.commit()?;
     }

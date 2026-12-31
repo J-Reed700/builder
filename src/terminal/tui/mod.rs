@@ -310,6 +310,14 @@ pub fn discard_cancelled_turn() {
     });
 }
 
+/// Remove the last `turns` user turns from the TUI transcript (`/undo`, `/rewind`).
+pub fn rewind_turns(turns: usize) {
+    with_active(|active| {
+        active.state.rewind_turns(turns);
+        flush_locked(active);
+    });
+}
+
 /// Mark the start of a new agent turn.
 pub fn start_turn() {
     with_active(|active| {
@@ -625,6 +633,7 @@ mod tests {
             approval_label: "auto · all tools approved".into(),
             plan_mode: false,
             paused: false,
+            context: None,
             context_used: 18_400,
             context_limit: Some(131_072),
             routing_summary: vec![

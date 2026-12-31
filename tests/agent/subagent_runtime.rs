@@ -476,8 +476,9 @@ async fn a_subagent_has_no_round_budget() {
     assert!(children.iter().all(|(_, tools)| !tools.is_empty()));
 }
 
-/// A 24k-token context that two 10 KiB reads fill to the point where a
-/// subagent must report.
+/// A 24k-token context that two 10 KiB reads fill past `compact_at_percent`
+/// when paired with tool definitions and reserved output, so a subagent must
+/// report instead of compacting.
 fn crowded(f: &Fixture) -> Profile {
     let line = format!("{}\n", "evidence ".repeat(8));
     for name in ["a.txt", "b.txt"] {
@@ -486,6 +487,7 @@ fn crowded(f: &Fixture) -> Profile {
     Profile {
         context_tokens: Some(24576),
         max_output_tokens: 4096,
+        compact_at_percent: 72,
         ..Profile::default()
     }
 }
@@ -527,6 +529,51 @@ async fn a_full_subagent_reports_instead_of_compacting() {
             .unwrap()
             .contains("Stop investigating")
     );
+}
+
+#[tokio::test]
+async fn subagent_is_not_cut_off_at_25_percent_when_max_output_is_half_the_window() {
+    let mut f = Fixture::new();
+    let line = format!("{}\n", "evidence ".repeat(8));
+    std::fs::write(f.root.path().join("a.txt"), line.repeat(150)).unwrap();
+    std::fs::write(f.root.path().join("b.txt"), "small file\n").unwrap();
+    // 32k window with max_output_tokens = 16k and compact_at_percent = 75:
+    // Previously `largest_output().min(window / 2)` reserved 16k (50%), cutting
+    // off subagents as soon as history exceeded 25% (~8k tokens). With actual
+    // reserved output (25% = 8,192), reading `a.txt` (~6k) leaves plenty of
+    // room for a second tool round before reporting.
+    let profile = Profile {
+        context_tokens: Some(32_768),
+        max_output_tokens: 16_384,
+        compact_at_percent: 75,
+        ..Profile::default()
+    };
+    let task = delegate("sub", "read both", "Read a.txt then b.txt.");
+    let router = Router::new(
+        vec![
+            calls(&[(&task.0, task.1, task.2)]),
+            Message::text(Role::Assistant, "Done."),
+        ],
+        vec![(
+            "Read a.txt then b.txt.",
+            vec![
+                calls(&[("a", "read_file", json!({"path":"a.txt"}))]),
+                calls(&[("b", "read_file", json!({"path":"b.txt"}))]),
+                Message::text(Role::Assistant, "Read both a.txt and b.txt."),
+            ],
+        )],
+    );
+    let agent = f.agent(profile, router);
+    f.run(&agent).await.0.unwrap();
+    let report = f.store.tool_result(&f.session, "sub").unwrap().unwrap();
+    assert!(
+        report.contains("Read both a.txt and b.txt."),
+        "subagent should not be cut off early after one 6k read: {report}"
+    );
+    // All 3 child requests ran with tools (never cut off into forced report).
+    let children = agent.provider.child_requests();
+    assert_eq!(children.len(), 3);
+    assert!(children.iter().all(|(_, tools)| !tools.is_empty()));
 }
 
 #[tokio::test]

@@ -587,4 +587,57 @@ describe('date-grouped sessions, hover quick actions, and sidebar persistence', 
       document.createElementNS = orig;
     }
   });
+
+  test('inspector context meter renders authoritative server ContextAccounting without modelContextWindows', async () => {
+    app = await boot({
+      chats: [chat('ctx1', 'Context chat')],
+    });
+    app.details.set('ctx1', {
+      id: 'ctx1',
+      title: 'Context chat',
+      profile: 'local',
+      model: 'unknown-local-model',
+      overrides: [],
+      override_warnings: [],
+      archived: false,
+      tip: 1,
+      context: {
+        conversation: 50000,
+        images: 4000,
+        overhead: 10000,
+        reserved_output: 8000,
+        window: 100000,
+        compact_at_percent: 80,
+        calibrated: true,
+      },
+    });
+    await app.login();
+    await app.open('ctx1');
+    await app.click('inspector-toggle');
+
+    expect(app.get('context-meter').hidden).toBe(false);
+    expect(app.get('context-label').textContent).toBe('72.0k / 100.0k (72%)');
+    expect(app.get('context-fill').getAttribute('data-level')).toBe('warn');
+
+    // Live SSE Snapshot context supersedes session info and updates to critical at >= compact_at_percent.
+    app.state.states = [{
+      session: 'ctx1',
+      run_id: 'r1',
+      phase: 'running',
+      notices: [],
+      transcript_version: 1,
+      context: {
+        conversation: 62000,
+        images: 4000,
+        overhead: 8000,
+        reserved_output: 8000,
+        window: 100000,
+        compact_at_percent: 80,
+        calibrated: true,
+      },
+    }];
+    await app.poll();
+    expect(app.get('context-label').textContent).toBe('82.0k / 100.0k (82%)');
+    expect(app.get('context-fill').getAttribute('data-level')).toBe('crit');
+  });
 });

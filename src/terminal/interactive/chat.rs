@@ -29,6 +29,7 @@ use builder_app::{
     maintenance::{self, IdleWorker},
     session,
 };
+use builder_core::domain::context::ContextAccounting;
 use builder_core::domain::protocol::Role;
 use builder_core::domain::session::{JournalRepository, TurnRepository};
 use builder_core::domain::subagent::SubagentRepository;
@@ -37,7 +38,7 @@ use builder_store::Store;
 use console::style;
 use std::{
     io::{self, IsTerminal},
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
 };
 
 /// Said when a turn closed with a tool whose outcome is not known.
@@ -74,7 +75,7 @@ enum Flow {
 
 impl<'a> Chat<'a> {
     /// Open the session where it was left, and say what it holds.
-    pub(super) fn open(
+    pub(super) async fn open(
         agent: &'a mut Agent<Endpoint>,
         store: &'a mut Store,
         options: SessionOptions,
@@ -103,6 +104,8 @@ impl<'a> Chat<'a> {
         // session was left.
         state.resume_state(store, agent)?;
         let existing = store.messages(&agent.session)?;
+        let window = agent.effective_context().await;
+        let accounting = agent.context_accounting(&*store, &existing, window);
         let effort = agent
             .profile
             .reasoning_effort
@@ -113,13 +116,7 @@ impl<'a> Chat<'a> {
             || !io::stdin().is_terminal();
 
         let tui_session = if !plain {
-            let meta = build_session_meta(
-                agent,
-                &state,
-                agent.context_used(store, &existing),
-                agent.profile.context_tokens,
-                pending(&existing),
-            );
+            let meta = build_session_meta(agent, &state, accounting, pending(&existing));
             match tui::TuiSession::enter(meta) {
                 Ok(session) => Some(session),
                 Err(_) => {
@@ -134,11 +131,8 @@ impl<'a> Chat<'a> {
         if tui_session.is_none() {
             let banner_meta = ui::BannerMeta {
                 effort: effort.as_deref(),
-                context_used: agent
-                    .profile
-                    .context_tokens
-                    .map(|_| agent.context_used(store, &existing)),
-                context_limit: agent.profile.context_tokens,
+                context_used: Some(accounting.budget_used()),
+                context_limit: Some(accounting.window),
             };
             ui::banner_with_meta(
                 &state.profile_name,
@@ -263,7 +257,6 @@ impl<'a> Chat<'a> {
                 let preview = ui::safe(&queued.split_whitespace().collect::<Vec<_>>().join(" "));
                 if tui::is_active() {
                     tui::out::notice(format!("↳ Running queued: {preview}"));
-                    tui::push_user_message(&queued);
                 } else {
                     eprintln!("\n  {} {}", style("↳ Running queued:").cyan(), preview);
                 }
@@ -346,6 +339,13 @@ impl<'a> Chat<'a> {
             if self.answer_approval() {
                 continue;
             }
+            if self
+                .compaction
+                .as_mut()
+                .is_some_and(CompactionTask::take_finished_success)
+            {
+                self.sync_after_manual_compaction();
+            }
             let session = &self.agent.session;
             let messages = self.store.messages(session)?;
             if self.idle_work.is_none()
@@ -359,13 +359,14 @@ impl<'a> Chat<'a> {
                 self.idle_work = start_idle_work(self.agent, &self.state);
             }
             let window = self.agent.effective_context().await;
-            let used = self.agent.context_used(&*self.store, &messages);
+            let accounting = self
+                .agent
+                .context_accounting(&*self.store, &messages, window);
             if self.tui_session.is_some() {
                 tui::sync_meta(build_session_meta(
                     self.agent,
                     &self.state,
-                    used,
-                    Some(window),
+                    accounting,
                     pending(&messages),
                 ));
             }
@@ -387,8 +388,8 @@ impl<'a> Chat<'a> {
             }
             let mut poll = InteractivePoll {
                 parent_session: session.clone(),
-                main_context_used: used,
-                main_context_window: window,
+                main_context_used: accounting.budget_used(),
+                main_context_window: accounting.window,
                 compaction: self.compaction.as_mut(),
                 subagents: Arc::clone(&self.subagents),
                 deliver,
@@ -552,17 +553,28 @@ impl<'a> Chat<'a> {
             _ if arguments(line, "/rewind").is_some() => {
                 self.pause_upkeep().await;
                 let rewound = handle_rewind_command(line, self.agent, self.store, &mut self.editor);
+                let ok = rewound.is_ok();
                 self.took_back(rewound);
+                if ok {
+                    self.sync_tui_after_rewind(1).await;
+                }
             }
             _ if arguments(line, "/undo").is_some() => {
                 self.pause_upkeep().await;
                 let undone = handle_undo_command(line, self.agent, self.store);
-                self.took_back(undone);
+                let turns = undone.as_ref().ok().copied();
+                self.took_back(undone.map(|_| ()));
+                if let Some(turns) = turns {
+                    self.sync_tui_after_rewind(turns).await;
+                }
             }
             _ if let Some(args) = arguments(line, "/fork") => {
                 self.pause_upkeep().await;
                 match handle_fork_command(args, self.agent, self.store, &mut self.state) {
-                    Ok(guard) => self.fork_locks.push(guard),
+                    Ok(guard) => {
+                        self.fork_locks.push(guard);
+                        self.sync_tui_meta().await;
+                    }
                     Err(error) => report(&error),
                 }
             }
@@ -725,9 +737,19 @@ impl<'a> Chat<'a> {
             tui::out::println("  Message queued until context compaction finishes.");
         }
         match wait_for_compaction(&mut self.compaction, self.plain).await {
-            Ok(_) if !queued => {}
-            Ok(true) => tui::out::println("  Context compacted · sending queued message."),
-            Ok(false) => tui::out::println("  Compaction finished · sending queued message."),
+            Ok(compacted) => {
+                if compacted {
+                    self.sync_after_manual_compaction();
+                    self.sync_tui_meta().await;
+                }
+                if queued {
+                    if compacted {
+                        tui::out::println("  Context compacted · sending queued message.");
+                    } else {
+                        tui::out::println("  Compaction finished · sending queued message.");
+                    }
+                }
+            }
             Err(error) => {
                 report(&error);
                 if queued {
@@ -735,6 +757,47 @@ impl<'a> Chat<'a> {
                 }
             }
         }
+    }
+
+    /// Reset agent compaction latches and reload the (now empty) persisted
+    /// mask watermark after a background `/compact` worker finishes.
+    fn sync_after_manual_compaction(&self) {
+        self.agent.checkpoint_failed.store(false, Ordering::Relaxed);
+        self.agent.trim_reported.store(false, Ordering::Relaxed);
+        let _ = self.agent.reload_mask_watermark(self.store);
+    }
+
+    /// Refresh full-screen TUI metadata and context accounting immediately.
+    async fn sync_tui_meta(&self) {
+        if self.tui_session.is_none() {
+            return;
+        }
+        let Ok(messages) = self.store.messages(&self.agent.session) else {
+            return;
+        };
+        let window = self.agent.effective_context().await;
+        let accounting = self
+            .agent
+            .context_accounting(&*self.store, &messages, window);
+        tui::sync_meta(build_session_meta(
+            self.agent,
+            &self.state,
+            accounting,
+            pending(&messages),
+        ));
+        tui::redraw();
+    }
+
+    /// Refresh TUI transcript, todos, and context accounting after `/undo` or `/rewind`.
+    async fn sync_tui_after_rewind(&self, turns: usize) {
+        if self.tui_session.is_none() {
+            return;
+        }
+        tui::rewind_turns(turns);
+        if let Ok(todos) = self.store.todos(&self.agent.session) {
+            tui::set_todos(todos);
+        }
+        self.sync_tui_meta().await;
     }
 
     /// `/trust`: the same review and question as `buildog trust`.
@@ -837,6 +900,9 @@ impl<'a> Chat<'a> {
                 // The workflow is the router's: it lasts through a pause and
                 // `/retry`, and is saved with the routing, until its turn ends.
                 if in_journal(&sent) {
+                    if tui::is_active() {
+                        tui::push_user_message(&auto.prompt);
+                    }
                     self.state.router.start_workflow(auto.workflow);
                 }
                 match sent {
@@ -913,8 +979,11 @@ impl<'a> Chat<'a> {
         // The new conversation's model has seen no file.
         self.agent.workspace.restore_observed(Default::default());
         self.agent.clear_mask_watermark();
+        self.agent.checkpoint_failed.store(false, Ordering::Relaxed);
+        self.agent.trim_reported.store(false, Ordering::Relaxed);
         if tui::is_active() {
             tui::clear_transcript();
+            self.sync_tui_meta().await;
         } else if !self.plain {
             use crossterm::{
                 cursor, execute,
@@ -953,6 +1022,9 @@ impl<'a> Chat<'a> {
             builder_core::domain::markers::ATTACHMENT_HEADER
         );
         let sent = self.agent.submit(self.store, &text);
+        if in_journal(&sent) && tui::is_active() {
+            tui::push_user_message(format!("Attached {}", ui::safe(path)));
+        }
         self.send(sent).await;
     }
 
@@ -1004,29 +1076,19 @@ impl<'a> Chat<'a> {
 fn build_session_meta(
     agent: &Agent<Endpoint>,
     state: &session::Session,
-    context_used: usize,
-    context_limit: Option<usize>,
+    context: ContextAccounting,
     paused: bool,
 ) -> tui::state::SessionMeta {
-    let routing_summary = state
-        .overrides()
-        .iter()
-        .filter_map(|(key, action)| {
-            let role = key.strip_prefix("routing.")?;
-            let short = match role {
-                "planner" => "Plan",
-                "implementer" => "Impl",
-                "reviewer" => "Rev",
-                "small" => "Small",
-                other => other,
-            };
-            let val = match action {
-                builder_config::OverrideAction::Set(v) => v.clone(),
-                builder_config::OverrideAction::Unset => "unset".into(),
-            };
-            Some((short.to_owned(), val))
-        })
-        .collect();
+    let routing = state.router.routing();
+    let routing_summary = [
+        ("Plan", routing.planner.as_ref()),
+        ("Impl", routing.implementer.as_ref()),
+        ("Rev", routing.reviewer.as_ref()),
+        ("Small", routing.small.as_ref()),
+    ]
+    .into_iter()
+    .filter_map(|(label, target)| target.map(|t| (label.to_owned(), t.to_string())))
+    .collect();
     tui::state::SessionMeta {
         profile: state.profile_name.clone(),
         model: agent.profile.model.clone(),
@@ -1039,8 +1101,9 @@ fn build_session_meta(
         approval_label: approval_label(agent.approval).to_owned(),
         plan_mode: state.router.plan_mode(),
         paused,
-        context_used,
-        context_limit,
+        context: Some(context),
+        context_used: context.budget_used(),
+        context_limit: Some(context.window),
         routing_summary,
     }
 }

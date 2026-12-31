@@ -85,10 +85,11 @@ impl Progress {
                 }
                 (None, Event::Delta(_)) => SubagentActivity::Writing,
                 (None, Event::Usage(usage)) => {
+                    let eff = usage.effective();
                     self.total_tokens = self
                         .total_tokens
-                        .saturating_add(usage.prompt_tokens.unwrap_or(0))
-                        .saturating_add(usage.completion_tokens.unwrap_or(0));
+                        .saturating_add(eff.prompt_tokens.unwrap_or(0))
+                        .saturating_add(eff.completion_tokens.unwrap_or(0));
                     return None;
                 }
             },

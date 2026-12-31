@@ -69,6 +69,46 @@ mod progress_tests {
     }
 
     #[test]
+    fn progress_counts_timings_only_usage_and_ignores_auxiliary_usage() {
+        use builder_core::domain::protocol::{Timings, Usage};
+
+        let mut progress = Progress::default();
+        let now = Instant::now();
+        let timings_only = Usage {
+            prompt_tokens: None,
+            completion_tokens: None,
+            cached_tokens: None,
+            cache_creation_tokens: None,
+            timings: Some(Timings {
+                cache_n: Some(600),
+                prompt_n: Some(400),
+                predicted_n: Some(80),
+                prompt_per_second: None,
+                predicted_per_second: Some(35.0),
+            }),
+        };
+        assert!(
+            progress
+                .observe(model(Event::Usage(timings_only)), now)
+                .is_none()
+        );
+        assert_eq!(progress.total_tokens, 1_080);
+
+        // Auxiliary compaction/memory usage must not inflate subagent main tokens.
+        let aux = Usage {
+            prompt_tokens: Some(9_999),
+            completion_tokens: Some(500),
+            ..Usage::default()
+        };
+        assert!(
+            progress
+                .observe(AgentEvent::AuxiliaryUsage(aux), now)
+                .is_none()
+        );
+        assert_eq!(progress.total_tokens, 1_080);
+    }
+
+    #[test]
     fn compaction_requests_are_not_rounds_and_retries_are_not_new_rounds() {
         let mut progress = Progress::default();
         let mut now = Instant::now();

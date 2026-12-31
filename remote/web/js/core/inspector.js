@@ -60,21 +60,33 @@ function collectActivity() {
   return feed;
 }
 
-function renderContextMeter(usage) {
+function renderContextMeter(ctx, usage) {
   const meter = $('context-meter');
-  const used = usage?.prompt_tokens;
-  const activeModel = app.info?.model || $('model').value;
-  const win = app.modelContextWindows.get(activeModel) || 0;
-  if (used == null || win <= 0) {
-    meter.hidden = true;
-    return;
+  let used, win, pct, level;
+  if (ctx && ctx.window > 0) {
+    win = ctx.window;
+    used = (ctx.conversation || 0) + (ctx.images || 0) + (ctx.overhead || 0) + (ctx.reserved_output || 0);
+    pct = Math.min(100, Math.floor((used * 100) / win));
+    const compactAt = ctx.compact_at_percent || 80;
+    const threshold = Math.floor((win * compactAt) / 100);
+    level = (threshold > 0 && used >= threshold) ? 'crit'
+      : pct >= Math.max(0, compactAt - 15) ? 'warn' : 'ok';
+  } else {
+    used = usage?.prompt_tokens;
+    const activeModel = app.info?.model || $('model').value;
+    win = app.modelContextWindows.get(activeModel) || 0;
+    if (used == null || win <= 0) {
+      meter.hidden = true;
+      return;
+    }
+    pct = Math.min(100, Math.round((used / win) * 100));
+    level = pct >= 90 ? 'crit' : pct >= 70 ? 'warn' : 'ok';
   }
-  const pct = Math.min(100, Math.round((used / win) * 100));
   meter.hidden = false;
   $('context-label').textContent = `${fmtTokens(used)} / ${fmtTokens(win)} (${pct}%)`;
   const fill = $('context-fill');
   if (fill.style) fill.style.width = `${pct}%`;
-  fill.setAttribute('data-level', pct >= 90 ? 'crit' : pct >= 70 ? 'warn' : 'ok');
+  fill.setAttribute('data-level', level);
 }
 
 const inspectorCache = new WeakMap();
@@ -93,7 +105,9 @@ export function renderInspector() {
     if (u.prompt_tokens > 0 && u.cached_tokens != null) rows.push(['Cached', `${Math.round((u.cached_tokens / u.prompt_tokens) * 100)}%`]);
     if (u.tok_per_sec > 0) rows.push(['Speed', `${Number(u.tok_per_sec).toFixed(1)} tok/s`]);
   }
-  renderContextMeter(u);
+  const activeModel = app.info?.model || $('model').value;
+  const legacyLive = !s.context && u?.prompt_tokens != null && (app.modelContextWindows.get(activeModel) || 0) > 0;
+  renderContextMeter(s.context || (legacyLive ? null : app.info?.context), u);
   const list = s.todos || app.info?.todos || [], recent = feed.slice(-40).reverse();
   const panel = $('inspector'), key = JSON.stringify([feed.length, rows, list, recent]);
   if (inspectorCache.get(panel) === key) return;

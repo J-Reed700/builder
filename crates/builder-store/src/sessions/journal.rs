@@ -189,6 +189,10 @@ impl JournalRepository for Store {
             "INSERT INTO context_checkpoints(session_id,through_seq,context,created_at) VALUES (?1,?2,?3,?4)",
             params![id, through, serde_json::to_string(context)?, now()],
         )?;
+        tx.execute(
+            "UPDATE session_state SET mask_watermark=NULL, updated_at=?2 WHERE session_id=?1",
+            params![id, now()],
+        )?;
         touch(&tx, id)?;
         tx.commit()?;
         Ok(())

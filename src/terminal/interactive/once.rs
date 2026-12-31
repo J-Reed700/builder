@@ -258,7 +258,7 @@ async fn drive_headless_turn(
     max_budget_usd: Option<f64>,
     mut interrupt: Pin<&mut impl Future<Output = std::io::Result<()>>>,
 ) -> Result<()> {
-    let costs = Costs {
+    let mut costs = Costs {
         local: agent.profile.is_local(),
     };
     let switches_before = state.router.profile_switches();
@@ -266,24 +266,40 @@ async fn drive_headless_turn(
         Some(_) => costs.total(&store.session_usage(&agent.session)?)?,
         None => 0.0,
     };
-    let active_model = agent.profile.model.clone();
+    let mut active_model = agent.profile.model.clone();
     let approval_mode = agent.approval;
     let mut cumulative_cost = baseline_cost;
     let mut budget_exceeded: Option<f64> = None;
     let mut cancelled = false;
 
     let (budget_tx, mut budget_rx) = tokio::sync::watch::channel(false);
+    let profiles = &state.config.profiles;
     let permissions = std::cell::RefCell::new(&mut state.permissions);
 
     let run_result = {
         let mut emit = |event: AgentEvent| {
             permissions.borrow_mut().end_grants_on(&event);
+            if let AgentEvent::PhaseRouted {
+                ref profile,
+                ref model,
+                same_endpoint,
+                ..
+            } = event
+            {
+                active_model.clone_from(model);
+                if !same_endpoint && let Some(target) = profiles.get(profile) {
+                    costs = Costs {
+                        local: target.is_local(),
+                    };
+                }
+            }
             if let AgentEvent::Model(Event::Usage(ref u)) = event {
+                let eff = u.effective();
                 let cost = costs.of(
                     &active_model,
-                    u.effective_prompt_tokens().unwrap_or(0),
-                    u.cached_tokens.unwrap_or(0),
-                    u.completion_tokens.unwrap_or(0),
+                    eff.prompt_tokens.unwrap_or(0),
+                    eff.cached_tokens.unwrap_or(0),
+                    eff.completion_tokens.unwrap_or(0),
                 );
                 cumulative_cost += cost.unwrap_or(0.0);
                 if let Some(cap) = max_budget_usd

@@ -866,15 +866,9 @@ impl Composer {
             .map(|atom| atom.display())
             .collect::<String>();
         if crate::terminal::tui::is_active() {
-            let trimmed = text.trim();
-            if !trimmed.starts_with('/') {
-                let shown = if label.is_empty() {
-                    visible
-                } else {
-                    format!("{visible}\n[{label}]")
-                };
-                crate::terminal::tui::push_user_message(shown);
-            }
+            // User message cards are pushed by the authoritative submission
+            // path after image validation, lifecycle hooks, and journal commit
+            // so rejected prompts never leave orphan cards in the transcript.
             for warning in &expanded.warnings {
                 crate::terminal::tui::out::warning(safe(warning));
             }

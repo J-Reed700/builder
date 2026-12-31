@@ -13,7 +13,7 @@ use crate::terminal::ui::{
     viewport::ViewportFrame,
 };
 use builder_app::agent::{AgentEvent, ApprovalMode, SubagentActivity};
-use builder_core::domain::todo::List as TodoList;
+use builder_core::domain::{context::ContextAccounting, todo::List as TodoList};
 use builder_provider::{Activity, Event as ModelEvent};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -53,9 +53,22 @@ pub struct SessionMeta {
     pub approval_label: String,
     pub plan_mode: bool,
     pub paused: bool,
+    /// Canonical context accounting (single source of truth for header,
+    /// sidebar, and compaction banners).
+    pub context: Option<ContextAccounting>,
     pub context_used: usize,
     pub context_limit: Option<usize>,
     pub routing_summary: Vec<(String, String)>,
+}
+
+impl SessionMeta {
+    /// Update canonical context accounting and keep legacy `context_used` /
+    /// `context_limit` fields synchronized on the same occupancy scale.
+    pub fn set_context(&mut self, accounting: ContextAccounting) {
+        self.context = Some(accounting);
+        self.context_used = accounting.budget_used();
+        self.context_limit = Some(accounting.window);
+    }
 }
 
 /// Live progress indicator shown above the composer during an active turn.
@@ -592,6 +605,34 @@ impl TuiState {
         self.snap_to_entry_top = None;
     }
 
+    /// Remove the last `turns` user turns (and everything emitted after them)
+    /// from the transcript when `/undo` or `/rewind` rewinds the journal.
+    pub fn rewind_turns(&mut self, turns: usize) {
+        if turns == 0 {
+            return;
+        }
+        let mut remaining = turns;
+        let mut cutoff = None;
+        for (idx, entry) in self.transcript.iter().enumerate().rev() {
+            if matches!(entry, TranscriptEntry::User { .. }) {
+                remaining -= 1;
+                if remaining == 0 {
+                    cutoff = Some(idx);
+                    break;
+                }
+            }
+        }
+        if let Some(idx) = cutoff {
+            self.transcript.truncate(idx);
+            self.rendered.take();
+        }
+        self.meta.paused = false;
+        self.active_turn = None;
+        self.working = None;
+        self.scroll_from_bottom = 0;
+        self.snap_to_entry_top = None;
+    }
+
     pub fn push_user_message(&mut self, text: impl Into<String>) {
         let text = text.into();
         if text.trim().is_empty() {
@@ -768,8 +809,17 @@ impl TuiState {
         }
         match event {
             AgentEvent::Model(model_event) => self.apply_model_event(model_event),
+            // Auxiliary calls (compaction fragments, user memory) are recorded
+            // in the session usage ledger and must not overwrite main-turn
+            // telemetry or the context meter.
+            AgentEvent::AuxiliaryUsage(_) => {}
+            AgentEvent::ContextUpdated(accounting) => {
+                self.meta.set_context(accounting);
+            }
             AgentEvent::PromptSize { tokens } => {
-                self.meta.context_used = tokens;
+                if self.meta.context.is_none() {
+                    self.meta.context_used = tokens;
+                }
                 if let Some(turn) = self.active_turn.as_mut() {
                     turn.compacting = false;
                     turn.prompt_tokens = tokens;
@@ -777,17 +827,25 @@ impl TuiState {
             }
             AgentEvent::AutoCompact {
                 conversation,
+                images,
                 overhead,
                 reserved,
                 threshold,
                 context_tokens,
             } => {
-                self.meta.context_used = conversation + overhead;
-                self.meta.context_limit = Some(context_tokens);
                 let denom = context_tokens.max(1);
-                let total = conversation + overhead + reserved;
-                let percent = total.saturating_mul(100) / denom;
                 let threshold_pct = (threshold.saturating_mul(100) + denom / 2) / denom;
+                let accounting = ContextAccounting {
+                    conversation,
+                    images,
+                    overhead,
+                    reserved_output: reserved,
+                    window: context_tokens,
+                    compact_at_percent: u8::try_from(threshold_pct.min(100)).unwrap_or(100),
+                    calibrated: self.meta.context.is_some_and(|c| c.calibrated),
+                };
+                self.meta.set_context(accounting);
+                let percent = accounting.budget_percent();
                 let text = format!(
                     "Context at {percent}% (auto-compact at {threshold_pct}%) · compacting older turns…"
                 );
@@ -799,7 +857,9 @@ impl TuiState {
                 superseded_reads,
                 folded_outputs,
             } => {
-                self.meta.context_used = after;
+                if self.meta.context.is_none() {
+                    self.meta.context_used = after;
+                }
                 let freed = before.saturating_sub(after);
                 let percent = freed.saturating_mul(100) / before.max(1);
                 if percent >= MIN_TRIM_PERCENT {
@@ -816,12 +876,17 @@ impl TuiState {
                 before,
                 context_tokens,
             } => {
-                self.meta.context_used = before;
-                self.meta.context_limit = Some(context_tokens);
                 if let Some(turn) = self.active_turn.as_mut() {
                     turn.compacting = true;
                 }
-                let pct = before.saturating_mul(100) / context_tokens.max(1);
+                let pct = match self.meta.context.filter(|c| c.window == context_tokens) {
+                    Some(ctx) => ctx.budget_percent(),
+                    None => {
+                        self.meta.context_used = before;
+                        self.meta.context_limit = Some(context_tokens);
+                        before.saturating_mul(100) / context_tokens.max(1)
+                    }
+                };
                 let mut banner = WorkingBanner::new("Summarizing context", false);
                 banner.detail = Some(format!("from {pct}%"));
                 banner.progress_fraction = Some(0.0);
@@ -832,8 +897,10 @@ impl TuiState {
                 after,
                 context_tokens,
             } => {
-                self.meta.context_used = after;
-                self.meta.context_limit = Some(context_tokens);
+                if self.meta.context.is_none() {
+                    self.meta.context_used = after;
+                    self.meta.context_limit = Some(context_tokens);
+                }
                 if let Some(turn) = self.active_turn.as_mut() {
                     turn.compacting = false;
                 }
@@ -892,12 +959,13 @@ impl TuiState {
                     format!("Recovering after {calls} failed calls"),
                 );
             }
-            AgentEvent::OutputRecovery { budget } => {
+            AgentEvent::OutputRecovery { budget, compacting } => {
+                let subject = if compacting { "Summary" } else { "Response" };
                 self.push_assistant_notice(
                     "↺",
                     SystemTone::Warning,
                     format!(
-                        "Summary hit output limit · retrying with {} tokens",
+                        "{subject} hit output limit · retrying with {} tokens",
                         compact_count(budget as u64)
                     ),
                 );
@@ -1012,11 +1080,20 @@ impl TuiState {
                 model,
                 same_endpoint,
                 reason,
+                context_tokens,
+                effort,
                 ..
             } => {
                 self.meta.model = model.clone();
                 if !same_endpoint {
                     self.meta.profile = profile.clone();
+                }
+                self.meta.effort = effort;
+                if context_tokens > 0 {
+                    self.meta.context_limit = Some(context_tokens);
+                    if let Some(ctx) = self.meta.context.as_mut() {
+                        ctx.window = context_tokens;
+                    }
                 }
                 let place = if same_endpoint {
                     String::new()
@@ -1180,23 +1257,21 @@ impl TuiState {
                 }
             }
             ModelEvent::Usage(usage) => {
+                let eff = usage.effective();
                 if let Some(turn) = self.active_turn.as_mut() {
-                    if let Some(prompt) = usage.prompt_tokens {
+                    if let Some(prompt) = eff.prompt_tokens {
                         turn.input_tokens = turn.input_tokens.saturating_add(prompt);
                     }
-                    if let Some(completion) = usage.completion_tokens {
+                    if let Some(completion) = eff.completion_tokens {
                         turn.output_tokens = turn.output_tokens.saturating_add(completion);
                     }
-                    if let Some(cached) = usage.cached_tokens {
+                    if let Some(cached) = eff.cached_tokens {
                         turn.cached_tokens = turn.cached_tokens.saturating_add(cached);
                     }
-                    if let Some(tps) = usage.timings.and_then(|t| t.predicted_per_second)
-                        && tps.is_finite()
-                        && tps > 0.0
-                    {
+                    if let Some(tps) = eff.predicted_per_second {
                         turn.last_tok_per_sec = Some(tps);
                     } else if let (Some(completion), Some(started)) =
-                        (usage.completion_tokens, turn.stream_started_at)
+                        (eff.completion_tokens, turn.stream_started_at)
                     {
                         let secs = started.elapsed().as_secs_f64();
                         if secs >= 0.05 && completion > 0 {
@@ -1204,7 +1279,8 @@ impl TuiState {
                         }
                     }
                 }
-                if let Some(prompt) = usage.prompt_tokens
+                if self.meta.context.is_none()
+                    && let Some(prompt) = eff.prompt_tokens
                     && prompt > 0
                 {
                     self.meta.context_used = prompt as usize;
@@ -1276,8 +1352,9 @@ impl TuiState {
             parallel,
         );
 
-        // Subagents & research stay in the dedicated monitor panel (and sidebar),
-        // never cluttering the main transcript with static completion rows.
+        // Successful subagents & research stay in the dedicated monitor panel
+        // (and sidebar); failed ones still surface in the transcript so errors
+        // are never silently swallowed.
         if subagent_dock::MonitorKind::from_tool_name(&name).is_some() {
             subagent_dock::record_tool_finished(
                 &name,
@@ -1286,7 +1363,9 @@ impl TuiState {
                 failed,
                 elapsed_ms,
             );
-            return;
+            if !failed {
+                return;
+            }
         }
 
         // Successful `todo_write` is rendered directly via the dedicated `TodosUpdated` board.
@@ -1709,6 +1788,7 @@ mod tests {
 
         state.apply_agent_event(AgentEvent::AutoCompact {
             conversation: 290_000,
+            images: 0,
             overhead: 20_600,
             reserved: 32_768,
             threshold: 234_086,
@@ -1752,5 +1832,155 @@ mod tests {
             },
         });
         assert_eq!(state.working.as_ref().unwrap().started_at, initial_started);
+    }
+
+    #[test]
+    fn tui_state_uses_canonical_context_accounting_and_handles_all_phase1_events() {
+        use builder_app::agent::{MacroPhase, TransitionReason};
+        use builder_core::domain::context::{ContextAccounting, ContextLevel};
+        use builder_core::domain::protocol::{Timings, Usage};
+
+        let mut state = TuiState::new(SessionMeta::default());
+        state.start_turn();
+
+        // 1. Canonical ContextUpdated drives meta.context, context_used, context_limit.
+        let accounting = ContextAccounting {
+            conversation: 58_000,
+            images: 4_000,
+            overhead: 10_000,
+            reserved_output: 8_000,
+            window: 100_000,
+            compact_at_percent: 80,
+            calibrated: true,
+        };
+        assert_eq!(accounting.budget_used(), 80_000);
+        assert_eq!(accounting.budget_percent(), 80);
+        assert_eq!(accounting.level(), ContextLevel::Critical);
+        state.apply_agent_event(AgentEvent::ContextUpdated(accounting));
+        assert_eq!(state.meta.context, Some(accounting));
+        assert_eq!(state.meta.context_used, 80_000);
+        assert_eq!(state.meta.context_limit, Some(100_000));
+
+        // 2. AutoCompact with images matches exact budget_percent (80%).
+        state.apply_agent_event(AgentEvent::AutoCompact {
+            conversation: 58_000,
+            images: 4_000,
+            overhead: 10_000,
+            reserved: 8_000,
+            threshold: 80_000,
+            context_tokens: 100_000,
+        });
+        // 3. Compacting banner uses the exact same canonical budget_percent (80%).
+        state.apply_agent_event(AgentEvent::Compacting {
+            before: 62_000,
+            context_tokens: 100_000,
+        });
+        assert_eq!(
+            state.working.as_ref().and_then(|w| w.detail.as_deref()),
+            Some("from 80%")
+        );
+
+        // 4. AuxiliaryUsage must NOT overwrite context meter or turn telemetry.
+        state.apply_agent_event(AgentEvent::AuxiliaryUsage(Usage {
+            prompt_tokens: Some(3_333),
+            completion_tokens: Some(222),
+            cached_tokens: Some(1_111),
+            cache_creation_tokens: None,
+            timings: None,
+        }));
+        assert_eq!(state.meta.context_used, 80_000);
+
+        // 5. Timings-only main Usage populates turn telemetry via Usage::effective().
+        state.apply_agent_event(AgentEvent::Model(ModelEvent::Usage(Usage {
+            prompt_tokens: None,
+            completion_tokens: None,
+            cached_tokens: None,
+            cache_creation_tokens: None,
+            timings: Some(Timings {
+                cache_n: Some(1_500),
+                prompt_n: Some(500),
+                predicted_n: Some(120),
+                prompt_per_second: None,
+                predicted_per_second: Some(61.5),
+            }),
+        })));
+
+        // 6. OutputRecovery distinguishes normal responses from compaction summaries.
+        state.apply_agent_event(AgentEvent::OutputRecovery {
+            budget: 16_384,
+            compacting: false,
+        });
+        state.apply_agent_event(AgentEvent::OutputRecovery {
+            budget: 8_192,
+            compacting: true,
+        });
+
+        // 7. Failed monitored subagent tool is NOT swallowed in the transcript.
+        state.apply_agent_event(AgentEvent::ToolStarted {
+            name: builder_tools::SUBAGENT_TOOL.into(),
+            detail: "inspect parser".into(),
+        });
+        state.apply_agent_event(AgentEvent::ToolFinished {
+            name: builder_tools::SUBAGENT_TOOL.into(),
+            detail: "inspect parser".into(),
+            note: Some("subagent failed: timeout".into()),
+            failed: true,
+        });
+
+        // 8. PhaseRouted updates model, effort, and context_limit immediately.
+        state.apply_agent_event(AgentEvent::PhaseRouted {
+            phase: MacroPhase::Implement,
+            profile: "cloud".into(),
+            model: "claude-sonnet-4-6".into(),
+            same_endpoint: false,
+            reason: TransitionReason::ImplementationEntered,
+            context_tokens: 200_000,
+            effort: Some("high".into()),
+        });
+        assert_eq!(state.meta.model, "claude-sonnet-4-6");
+        assert_eq!(state.meta.effort.as_deref(), Some("high"));
+        assert_eq!(state.meta.context_limit, Some(200_000));
+
+        state.finish_turn(false);
+        let telemetry = state.last_telemetry.as_ref().expect("turn telemetry");
+        assert_eq!(telemetry.input_tokens, 2_000);
+        assert_eq!(telemetry.output_tokens, 120);
+        assert_eq!(telemetry.cached_tokens, 1_500);
+        assert_eq!(telemetry.tok_per_sec, Some(61.5));
+
+        let Some(TranscriptEntry::Assistant(block)) = state.transcript.last() else {
+            panic!("expected assistant block");
+        };
+        let notices: Vec<&str> = block
+            .segments
+            .iter()
+            .filter_map(|s| match s {
+                AssistantSegment::Notice { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            notices.iter().any(|n| n.contains("Context at 80%")),
+            "{notices:?}"
+        );
+        assert!(
+            notices
+                .iter()
+                .any(|n| n.contains("Response hit output limit")),
+            "{notices:?}"
+        );
+        assert!(
+            notices
+                .iter()
+                .any(|n| n.contains("Summary hit output limit")),
+            "{notices:?}"
+        );
+        assert!(
+            block.segments.iter().any(|s| matches!(
+                s,
+                AssistantSegment::Tool(card) if card.name == builder_tools::SUBAGENT_TOOL && card.failed
+            )),
+            "failed subagent tool must appear as a ToolCard in the transcript"
+        );
     }
 }

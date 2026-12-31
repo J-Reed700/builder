@@ -202,6 +202,16 @@ impl Timings {
     }
 }
 
+/// Normalized token counts from a [`Usage`] report, preferring explicit usage
+/// fields and falling back to llama.cpp / Strata `timings` counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct EffectiveUsage {
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    pub cached_tokens: Option<u64>,
+    pub predicted_per_second: Option<f64>,
+}
+
 /// Real token usage and optional inference timings reported by a model server.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Usage {
@@ -224,6 +234,22 @@ impl Usage {
             && self.cached_tokens.is_none()
             && self.cache_creation_tokens.is_none()
             && self.timings.as_ref().is_none_or(Timings::is_empty)
+    }
+
+    /// Normalized view over this usage report so consumers never drop
+    /// llama.cpp / Strata `timings`-only servers.
+    #[must_use]
+    pub fn effective(&self) -> EffectiveUsage {
+        EffectiveUsage {
+            prompt_tokens: self.effective_prompt_tokens(),
+            completion_tokens: self.effective_completion_tokens(),
+            cached_tokens: self.effective_cached_tokens(),
+            predicted_per_second: self
+                .timings
+                .as_ref()
+                .and_then(|t| t.predicted_per_second)
+                .filter(|tps| tps.is_finite() && *tps > 0.0),
+        }
     }
 
     /// Best known total prompt tokens for the request, preferring `usage.prompt_tokens`
@@ -542,5 +568,27 @@ mod tests {
             reasoned.prompt_bytes().unwrap(),
             plain.prompt_bytes().unwrap()
         );
+    }
+
+    #[test]
+    fn effective_usage_falls_back_to_timings_only_counters() {
+        let timings_only = Usage {
+            prompt_tokens: None,
+            completion_tokens: None,
+            cached_tokens: None,
+            cache_creation_tokens: None,
+            timings: Some(Timings {
+                cache_n: Some(1_200),
+                prompt_n: Some(300),
+                predicted_n: Some(75),
+                prompt_per_second: Some(900.0),
+                predicted_per_second: Some(48.5),
+            }),
+        };
+        let eff = timings_only.effective();
+        assert_eq!(eff.prompt_tokens, Some(1_500));
+        assert_eq!(eff.completion_tokens, Some(75));
+        assert_eq!(eff.cached_tokens, Some(1_200));
+        assert_eq!(eff.predicted_per_second, Some(48.5));
     }
 }

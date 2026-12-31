@@ -48,6 +48,7 @@ use builder_core::domain::{
 };
 use builder_provider::{Endpoint, Provider};
 use builder_tools::Workspace;
+pub use calibration::session_context_accounting;
 pub use events::{AgentEvent, SubagentActivity, SummaryStage, UserQuestionHandler};
 pub use micro_compact::{
     ActiveTurnProtection, CompactionBudget, MICRO_COMPACT_BULKY_BYTES, MICRO_COMPACT_RECENT_ROUNDS,
@@ -712,6 +713,44 @@ impl<P> Agent<P> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+    }
+
+    /// Hydrate `mask_watermark` from durable storage if the in-memory watermark
+    /// is currently empty (used on session resume, fresh remote agents, and
+    /// manual `/compact` workers).
+    pub fn load_mask_watermark(&self, store: &impl SessionStateRepository) -> Result<()> {
+        let mut watermark = self
+            .mask_watermark
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if watermark.is_empty() {
+            let persisted = store.mask_watermark(&self.session)?;
+            if !persisted.is_empty() {
+                watermark.replace_from_map(persisted);
+            }
+        }
+        Ok(())
+    }
+
+    /// Replace `mask_watermark` unconditionally from durable storage (used
+    /// after an out-of-band worker completes manual `/compact`).
+    pub fn reload_mask_watermark(&self, store: &impl SessionStateRepository) -> Result<()> {
+        let persisted = store.mask_watermark(&self.session)?;
+        self.mask_watermark
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace_from_map(persisted);
+        Ok(())
+    }
+
+    /// Persist the current `mask_watermark` to durable storage.
+    pub fn save_mask_watermark(&self, store: &mut impl SessionStateRepository) -> Result<()> {
+        let pinned = self
+            .mask_watermark
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .to_map();
+        store.save_mask_watermark(&self.session, &pinned)
     }
 
     /// Run `SessionStart` lifecycle hooks for this agent's workspace.

@@ -260,6 +260,10 @@ async fn drive_opened(
         state.save_state(store, agent)?;
         return Err(error);
     }
+    if let Ok(messages) = store.messages(session) {
+        let window = agent.effective_context().await;
+        locked(&run.snapshot).context = Some(agent.context_accounting(&*store, &messages, window));
+    }
     let mut emit = |event: AgentEvent| {
         locked(policy).end_grants_on(&event);
         event_update(run, event);
@@ -320,6 +324,10 @@ async fn drive_opened(
     state.sync_after_run(agent, store, switches_before).await;
     tell(run, state);
     state.save_state(store, agent)?;
+    if let Ok(messages) = store.messages(session) {
+        let window = agent.effective_context().await;
+        locked(&run.snapshot).context = Some(agent.context_accounting(&*store, &messages, window));
+    }
     let assessment =
         if matches!(result, Some(Ok(()))) && !matches!(request.operation, RunAction::Compact) {
             Some(builder_app::agent::completion::assess_in_detail(

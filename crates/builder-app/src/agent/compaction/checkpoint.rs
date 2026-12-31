@@ -3,9 +3,8 @@
 //! the new context is put together.
 
 use crate::agent::micro_compact::ResultKind;
-use crate::agent::{CONTEXT_HEADROOM, estimate_history_tokens, estimate_tokens, pending};
+use crate::agent::{CONTEXT_HEADROOM, estimate_tokens, pending};
 use anyhow::{Result, ensure};
-use builder_config::Profile;
 use builder_core::domain::{
     execution::ToolOutcome,
     protocol::{Message, Role},
@@ -118,27 +117,29 @@ pub(super) fn unreported_reasoning(
 }
 
 /// Find the starting index of the verbatim tail while keeping assistant tool
-/// requests paired with all of their tool results.
+/// requests paired with all of their tool results. Uses `measure` (calibrated
+/// history tokens) so the tail budget is compared on the same scale as `before`
+/// and `context_tokens`.
 pub(super) fn find_tail_boundary(
     original: &[Message],
-    profile: &Profile,
     context_tokens: usize,
     before: usize,
+    measure: &impl Fn(&[Message]) -> usize,
 ) -> usize {
     let tail_budget = (context_tokens / 8).min(12000).min(before / 4);
     let mut boundary = original.len();
-    let mut tail_tokens = 0;
     while boundary > 0 {
         let mut start = boundary - 1;
         // A tool result always stays with its assistant request.
         while start > 0 && original[start].role == Role::Tool {
             start -= 1;
         }
-        let cost = estimate_history_tokens(&original[start..boundary], profile);
-        if tail_tokens + cost > tail_budget {
+        // Measure the whole candidate tail at once so piecewise-linear
+        // calibration (density up to the anchor, raw beyond) and rounding
+        // agree exactly with `sent(&original[boundary..])`.
+        if measure(&original[start..]) > tail_budget {
             break;
         }
-        tail_tokens += cost;
         boundary = start;
     }
     boundary

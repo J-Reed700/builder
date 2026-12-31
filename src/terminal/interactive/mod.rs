@@ -93,7 +93,7 @@ pub(crate) async fn run(
         agent.workspace.root().to_path_buf(),
         options.home.clone(),
     );
-    let mut chat = chat::Chat::open(agent, store, options)?;
+    let mut chat = chat::Chat::open(agent, store, options).await?;
     let start_outcome = chat.run_session_start().await;
     if let Some(ctx) = start_outcome.joined_context() {
         tui::out::notice(&ctx);
@@ -428,39 +428,82 @@ pub(crate) fn prepare_images<P>(
     }
 }
 
+/// Format the user transcript card for a durably submitted prompt: hides raw
+/// expanded `<attached_file>` bodies behind a compact badge while keeping the
+/// person's prompt text intact.
+fn user_card_text(prepared: &images::Prepared) -> String {
+    let typed = prepared
+        .text
+        .find(ATTACHED_FILE)
+        .map_or(prepared.text.as_str(), |idx| &prepared.text[..idx])
+        .trim_end();
+    let attached_files = prepared.text.matches(ATTACHED_FILE).count();
+    let mut badges = Vec::new();
+    if attached_files > 0 {
+        badges.push(format!(
+            "{attached_files} {} attached",
+            if attached_files == 1 { "file" } else { "files" }
+        ));
+    }
+    if !prepared.images.is_empty() {
+        badges.push(format!(
+            "{} {}",
+            prepared.images.len(),
+            if prepared.images.len() == 1 {
+                "image"
+            } else {
+                "images"
+            }
+        ));
+    }
+    if badges.is_empty() {
+        typed.to_owned()
+    } else if typed.is_empty() {
+        format!("[{}]", badges.join(" · "))
+    } else {
+        format!("{typed}\n[{}]", badges.join(" · "))
+    }
+}
+
 /// Send the message with optional per-turn runtime context (e.g. from
-/// `UserPromptSubmit` hooks), printing one transcript line per attached picture.
+/// `UserPromptSubmit` hooks), pushing the user card in TUI mode once durably
+/// committed and printing one transcript line per attached picture.
 pub(crate) fn submit_prepared_with_context<P: builder_provider::Provider>(
     agent: &Agent<P>,
     store: &mut Store,
     prepared: images::Prepared,
     context: Option<&str>,
 ) -> Result<()> {
-    agent.submit_with_images_and_context(
+    let submitted = agent.submit_with_images_and_context(
         store,
         &prepared.text,
         prepared.images.clone(),
         context,
-    )?;
-    for image in &prepared.images {
+    );
+    if builder_app::agent::in_journal(&submitted) {
         if tui::is_active() {
-            tui::out::notice(format!("attached {}", ui::safe(&image.summary())));
-            continue;
+            tui::push_user_message(user_card_text(&prepared));
         }
-        eprintln!(
-            "  {} {}",
-            style("attached").dim(),
-            ui::safe(&image.summary())
-        );
-        eprintln!(
-            "{}",
-            images::render_attachment_preview(
-                image,
-                builder::terminal::input::is_plain_terminal(false)
-            )
-        );
+        for image in &prepared.images {
+            if tui::is_active() {
+                tui::out::notice(format!("attached {}", ui::safe(&image.summary())));
+                continue;
+            }
+            eprintln!(
+                "  {} {}",
+                style("attached").dim(),
+                ui::safe(&image.summary())
+            );
+            eprintln!(
+                "{}",
+                images::render_attachment_preview(
+                    image,
+                    builder::terminal::input::is_plain_terminal(false)
+                )
+            );
+        }
     }
-    Ok(())
+    submitted
 }
 
 #[cfg(test)]

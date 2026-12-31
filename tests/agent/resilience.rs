@@ -3108,7 +3108,7 @@ async fn compaction_output_limit_retries_once_then_checkpoints_or_continues_unco
             .run(
                 &mut store,
                 &mut |event| match event {
-                    builder_app::agent::AgentEvent::OutputRecovery { budget } => {
+                    builder_app::agent::AgentEvent::OutputRecovery { budget, .. } => {
                         recoveries.push(budget)
                     }
                     builder_app::agent::AgentEvent::MemoryNotice(note) => notices.push(note),
@@ -4444,7 +4444,11 @@ async fn a_larger_output_allowance_sticks_and_doubles_once_per_response_up_to_th
         .run(
             &mut store,
             &mut |event| {
-                if let builder_app::agent::AgentEvent::OutputRecovery { budget } = event {
+                if let builder_app::agent::AgentEvent::OutputRecovery {
+                    budget,
+                    compacting: false,
+                } = event
+                {
                     recoveries.push(budget);
                 }
             },
@@ -4823,7 +4827,6 @@ async fn compaction_notices_quote_the_calibrated_conversation_size() {
     let server = server(vec![
         text_reply_with_usage("noted", REPORT),
         text_reply("Handoff of the earlier evidence."),
-        text_reply("Handoff of the earlier evidence."),
         text_reply("done"),
     ])
     .await;
@@ -4924,8 +4927,9 @@ async fn compaction_notices_quote_the_calibrated_conversation_size() {
     assert_eq!(summarizing, Some(conversation));
     let (before, after) = compacted.expect("compacted");
     assert_eq!(before, conversation);
-    // The retained history is everything saved but the final reply; it is
-    // smaller than the anchor, so it scales by the measured density alone.
+    // The retained history is everything saved but the final reply; its
+    // anchored share scales by the measured density and any excess above the
+    // anchor counts at the raw rate, matching `Calibration::conversation`.
     let mut retained = store.messages(&session).unwrap();
     assert_eq!(
         retained.pop().unwrap().content.as_deref(),
@@ -4933,8 +4937,10 @@ async fn compaction_notices_quote_the_calibrated_conversation_size() {
         "the last saved message is the final reply"
     );
     let retained = builder_app::agent::estimate_tokens(&retained);
-    assert!(retained < counted_conversation, "{retained}");
-    assert_eq!(after, scaled(retained));
+    let expected_after =
+        scaled(retained.min(counted_conversation)) + retained.saturating_sub(counted_conversation);
+    assert_eq!(after, expected_after);
+    assert!(after < before, "after {after} vs before {before}");
     assert!(after < retained, "calibrated {after} vs raw {retained}");
 }
 
@@ -5579,7 +5585,11 @@ async fn the_retry_is_sized_by_the_calibrated_prompt() {
         .run(
             &mut store,
             &mut |event| {
-                if let builder_app::agent::AgentEvent::OutputRecovery { budget } = event {
+                if let builder_app::agent::AgentEvent::OutputRecovery {
+                    budget,
+                    compacting: false,
+                } = event
+                {
                     recoveries.push(budget);
                 }
             },

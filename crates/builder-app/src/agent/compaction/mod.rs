@@ -11,17 +11,18 @@ use super::micro_compact::{
     micro_compact_messages_with_seqs,
 };
 
-use super::{allowance::OutputAllowance, usage};
+use super::{allowance::OutputAllowance, calibration::Calibration, usage};
 use crate::agent::{
-    Agent, AgentEvent, CONTEXT_HEADROOM, SummaryStage, estimate_history_tokens, estimate_tokens,
-    pending,
+    Agent, AgentEvent, CONTEXT_HEADROOM, SummaryStage, estimate_history_text_tokens,
+    estimate_image_tokens, estimate_tokens, pending,
 };
 use anyhow::{Context, Result, ensure};
 use builder_config::ReasoningHistory;
 use builder_core::domain::{
+    context::ContextAccounting,
     execution::{AttemptOutcome, ExecutionRepository},
     protocol::{Message, Role},
-    session::JournalRepository,
+    session::{JournalRepository, SessionStateRepository},
     usage::UsageRepository,
 };
 use builder_provider::{Event, OutputLimit, Provider};
@@ -70,13 +71,21 @@ struct FragmentSummaryParams<'a> {
 impl<P: Provider> Agent<P> {
     pub async fn compact(
         &self,
-        store: &mut (impl JournalRepository + ExecutionRepository + UsageRepository),
+        store: &mut (
+                 impl JournalRepository + ExecutionRepository + UsageRepository + SessionStateRepository
+             ),
         emit: &mut dyn FnMut(AgentEvent),
     ) -> Result<bool> {
+        // Hydrate any persisted outbound masks when this agent starts fresh
+        // (e.g. manual `/compact` worker threads or remote compact requests).
+        if self.profile.auto_compact {
+            let _ = self.load_mask_watermark(store);
+        }
         let context_tokens = self.effective_context().await;
         let reserved = self.reserved_output(context_tokens);
+        let calibration = self.load_calibration(store);
         let compacted = self
-            .checkpoint_context(store, emit, context_tokens, reserved)
+            .checkpoint_context(store, emit, context_tokens, reserved, &calibration, 0)
             .await?;
         // A checkpoint that works again ends the wait after a failed one.
         self.checkpoint_failed
@@ -87,12 +96,18 @@ impl<P: Provider> Agent<P> {
     /// Checkpoint against a window of `context_tokens`: what the server
     /// offers now, which a run has already resolved for its round, reserving
     /// at least `reserved_output` tokens for the next response.
+    ///
+    /// Every history-size check and emitted event uses calibrated token counts
+    /// (text density applied to conversation text only; images unscaled) so
+    /// compaction never spuriously fails at 75–90% real context.
     pub(super) async fn checkpoint_context(
         &self,
         store: &mut (impl JournalRepository + ExecutionRepository + UsageRepository),
         emit: &mut dyn FnMut(AgentEvent),
         context_tokens: usize,
         reserved_output: usize,
+        calibration: &Calibration,
+        overhead: usize,
     ) -> Result<bool> {
         let original = store.messages(&self.session)?;
         ensure_no_pending_tool_batch(&original)?;
@@ -100,24 +115,33 @@ impl<P: Provider> Agent<P> {
             return Ok(false);
         };
         // The history as the model has been reading it, with superseded reads
-        // and old bulky output already shortened. It is what this replaces, so
-        // it is what is measured, split, and summarized: re-inflating already
-        // folded tail results would compare masked `before` against unmasked
-        // `after` and could fail compaction. The saved history keeps every
+        // and old bulky output already shortened when `auto_compact` is on.
+        // Guard behind `auto_compact` so disabling `auto_compact` never bakes
+        // stale masks into a manual `/compact`. The saved history keeps every
         // original.
         let mut visible = original.clone();
-        self.mask_watermark
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .apply_readonly(&mut visible);
-        // Measured as sent: the retained tail goes back with its reasoning
-        // when the profile sends reasoning.
-        let sent = |messages: &[Message]| estimate_history_tokens(messages, &self.profile);
+        if self.profile.auto_compact {
+            self.mask_watermark
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .apply_readonly(&mut visible);
+        }
+        // Measured as sent, calibrated by the session's text-density sample
+        // with images unscaled so every check, hook, and event agrees with
+        // `RequestMeter` and `ContextAccounting`.
+        let sent = |messages: &[Message]| self.calibrated_history(calibration, messages);
+        let accounting_for_history = |messages: &[Message]| ContextAccounting {
+            conversation: calibration
+                .conversation(estimate_history_text_tokens(messages, &self.profile)),
+            images: estimate_image_tokens(messages, self.profile.api),
+            overhead,
+            reserved_output,
+            window: context_tokens,
+            compact_at_percent: self.profile.compact_at_percent,
+            calibrated: calibration.is_calibrated(),
+        };
         let before = sent(&visible);
-        // The same server count the request budget uses, so these notices
-        // agree with the automatic-compaction trigger that precedes them.
-        let calibration = self.load_calibration(store);
-        let boundary = find_tail_boundary(&visible, &self.profile, context_tokens, before);
+        let boundary = find_tail_boundary(&visible, context_tokens, before, &sent);
 
         // Do not shrink a single new user prompt or silently shorten instructions.
         let (older_at, older): (Vec<_>, Vec<_>) = visible[..boundary]
@@ -142,7 +166,7 @@ impl<P: Provider> Agent<P> {
         let initial_budget = max_output_tokens
             .min((context_tokens / 4).max(1024))
             .min(16384);
-        let summary_limit = handoff_limit(estimate_tokens(&older), context_tokens);
+        let summary_limit = handoff_limit(sent(&older), context_tokens);
         // Conservative estimator charges roughly one token per two UTF-8 bytes.
         let summary_byte_limit = summary_limit.saturating_mul(2).saturating_sub(128);
         let history = store.history_messages(&self.session)?;
@@ -175,8 +199,9 @@ impl<P: Provider> Agent<P> {
             return Ok(false);
         }
 
+        emit(AgentEvent::ContextUpdated(accounting_for_history(&visible)));
         emit(AgentEvent::Compacting {
-            before: calibration.conversation(before),
+            before,
             context_tokens,
         });
         // The summary requests go to the utility target when there is one, so
@@ -187,7 +212,10 @@ impl<P: Provider> Agent<P> {
         let protected_users = summarizer
             .user_memory(store, &tail_users, summary_window, emit)
             .await?;
-        let inventory_cost = estimate_tokens(&[Message::text(Role::Assistant, &inventory)]);
+        let inventory_cost = calibration.conversation(estimate_tokens(&[Message::text(
+            Role::Assistant,
+            &inventory,
+        )]));
         // Reserve retry headroom before choosing fragments so a length failure
         // can retry identical input with a larger output allowance. A fresh
         // allowance knows the most one response may need, its retry and the
@@ -243,7 +271,7 @@ impl<P: Provider> Agent<P> {
         // Measured against the handoff actually written, not its ceiling.
         let working_budget = working_budget(
             before,
-            sent(&retained) + estimate_tokens(std::slice::from_ref(&handoff)),
+            sent(&retained) + sent(std::slice::from_ref(&handoff)),
             context_tokens,
             self.profile.compact_at_percent,
             reserved_output,
@@ -254,12 +282,14 @@ impl<P: Provider> Agent<P> {
             &visible[boundary..],
             &outcomes,
             (working_budget / 2).min(2048),
+            &sent,
         );
         let working = working_reads(
             &history,
             &visible[boundary..],
             &self.workspace,
-            working_budget.saturating_sub(estimate_tokens(&edits)),
+            working_budget.saturating_sub(sent(&edits)),
+            &sent,
         );
         let context = CheckpointParts {
             systems,
@@ -280,9 +310,10 @@ impl<P: Provider> Agent<P> {
         );
         store.checkpoint(&self.session, &original, &context)?;
         self.clear_mask_watermark();
+        emit(AgentEvent::ContextUpdated(accounting_for_history(&context)));
         emit(AgentEvent::Compacted {
-            before: calibration.conversation(before),
-            after: calibration.conversation(after),
+            before,
+            after,
             context_tokens,
         });
         Ok(true)
@@ -392,8 +423,13 @@ impl<P: Provider> Agent<P> {
                         emit(params.progress.event(stage, prefill_reported));
                     }
                     // Summary text is checkpoint data, not a user-facing answer.
-                    if !matches!(event, Event::Delta(_) | Event::PromptProgress { .. }) {
-                        emit(AgentEvent::Model(event));
+                    // Usage is already recorded to the session ledger; keep it
+                    // off the main `AgentEvent::Model` stream so auxiliary calls
+                    // never overwrite main-turn context meters or telemetry.
+                    match event {
+                        Event::Delta(_) | Event::PromptProgress { .. } => {}
+                        Event::Usage(usage) => emit(AgentEvent::AuxiliaryUsage(usage)),
+                        other => emit(AgentEvent::Model(other)),
                     }
                 })
                 .await;
@@ -462,7 +498,10 @@ impl<P: Provider> Agent<P> {
                                 estimate_tokens(&request).saturating_add(CONTEXT_HEADROOM),
                             ))
                     {
-                        emit(AgentEvent::OutputRecovery { budget });
+                        emit(AgentEvent::OutputRecovery {
+                            budget,
+                            compacting: true,
+                        });
                         continue;
                     }
                     return Err(error).context("Compaction failed; original context is intact");

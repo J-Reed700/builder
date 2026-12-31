@@ -27,6 +27,15 @@
       "cached_tokens": 100,
       "tok_per_sec": 42.5
     },
+    "context": {
+      "conversation": 1897,
+      "images": 0,
+      "overhead": 0,
+      "reserved_output": 16384,
+      "window": 65536,
+      "compact_at_percent": 75,
+      "calibrated": false
+    },
     "error": null
   },
   "states": [
@@ -52,6 +61,15 @@
         "completion_tokens": 30,
         "cached_tokens": 100,
         "tok_per_sec": 42.5
+      },
+      "context": {
+        "conversation": 1897,
+        "images": 0,
+        "overhead": 0,
+        "reserved_output": 16384,
+        "window": 65536,
+        "compact_at_percent": 75,
+        "calibrated": false
       },
       "error": null
     }

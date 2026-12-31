@@ -102,12 +102,13 @@ pub(in crate::interactive) fn handle_rewind_command(
 }
 
 /// Handle `/undo [n]`: restores tracked workspace files from the last `n` turns
-/// (default 1) and archives those conversation turns cleanly.
+/// (default 1) and archives those conversation turns cleanly. Returns the
+/// number of turns undone.
 pub(in crate::interactive) fn handle_undo_command(
     command: &str,
     agent: &Agent<Endpoint>,
     store: &mut Store,
-) -> Result<()> {
+) -> Result<usize> {
     let turns = parse_undo_args(command)?;
     let outcome =
         UndoManager::new(&agent.workspace).undo_turns(store, &agent.session, turns, true, false)?;
@@ -127,5 +128,5 @@ pub(in crate::interactive) fn handle_undo_command(
             "An interrupted tool has an uncertain outcome. Inspect the workspace before continuing."
         );
     }
-    Ok(())
+    Ok(outcome.turns_undone)
 }

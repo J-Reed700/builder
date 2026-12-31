@@ -676,9 +676,10 @@ impl<W: Write> NdjsonEmitter<W> {
                 }));
             }
             AgentEvent::Model(Event::Usage(usage)) => {
-                let prompt = usage.effective_prompt_tokens().unwrap_or(0);
-                let cached = usage.cached_tokens.unwrap_or(0);
-                let output = usage.completion_tokens.unwrap_or(0);
+                let eff = usage.effective();
+                let prompt = eff.prompt_tokens.unwrap_or(0);
+                let cached = eff.cached_tokens.unwrap_or(0);
+                let output = eff.completion_tokens.unwrap_or(0);
                 let cost_usd = costs.of(model, prompt, cached, output);
                 self.emit_frame(&json!({
                     "type": "usage",

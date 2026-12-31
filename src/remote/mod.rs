@@ -197,6 +197,9 @@ struct Snapshot {
     todos: Option<builder_core::domain::todo::List>,
     approval: Option<ApprovalRequest>,
     usage: SnapshotUsage,
+    /// Canonical context-window accounting for the active run (single source of
+    /// truth for the web/desktop context meter).
+    context: Option<builder_core::domain::context::ContextAccounting>,
     error: Option<String>,
     /// What answering the pending approval with `scope: "grant"` records.
     #[serde(skip)]

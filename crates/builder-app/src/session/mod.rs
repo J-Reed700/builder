@@ -253,6 +253,7 @@ impl Session {
             .set_workspace_root(agent.workspace.root().to_path_buf());
         self.saved =
             SavedState::restore(store, &agent.session, &mut self.router, &agent.workspace)?;
+        agent.load_mask_watermark(store)?;
         Ok(())
     }
 

@@ -2,8 +2,8 @@
 //! and edited, and current source for the files the work is on, sized to the
 //! room the checkpoint frees.
 
+use crate::agent::CONTEXT_HEADROOM;
 use crate::agent::micro_compact::{ResultKind, parse_returned_line_range, parse_source_hash};
-use crate::agent::{CONTEXT_HEADROOM, estimate_tokens};
 use builder_core::domain::{
     execution::ToolOutcome,
     protocol::{Message, Role},
@@ -186,6 +186,7 @@ pub(super) fn working_edits(
     tail: &[Message],
     outcomes: &std::collections::HashMap<String, ToolOutcome>,
     budget: usize,
+    measure: &impl Fn(&[Message]) -> usize,
 ) -> Vec<Message> {
     let calls: std::collections::HashMap<_, _> = history
         .iter()
@@ -215,7 +216,7 @@ pub(super) fn working_edits(
         );
         request.tool_calls.push((*call).clone());
         let pair = vec![request, result.clone()];
-        let cost = estimate_tokens(&pair);
+        let cost = measure(&pair);
         if used + cost > budget {
             continue;
         }
@@ -240,6 +241,7 @@ pub(super) fn working_reads(
     tail: &[Message],
     workspace: &builder_tools::Workspace,
     budget: usize,
+    measure: &impl Fn(&[Message]) -> usize,
 ) -> Vec<Message> {
     let calls: std::collections::HashMap<_, _> = history
         .iter()
@@ -289,7 +291,7 @@ pub(super) fn working_reads(
         );
         request.tool_calls.push((*call).clone());
         let pair = vec![request, result.clone()];
-        let cost = estimate_tokens(&pair);
+        let cost = measure(&pair);
         if used + cost > budget {
             continue;
         }

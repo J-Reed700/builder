@@ -17,12 +17,17 @@
 //! report carries no tool definitions or runtime packets, a fragment is a slice
 //! of the history under a summarizer prompt), so the server's count for them
 //! would not be a measurement of that request's conversation and overhead.
-use super::{Agent, AgentEvent, estimate_history_text_tokens, estimate_image_tokens};
+use super::{
+    Agent, AgentEvent, allowance::reserve_output, estimate_history_text_tokens,
+    estimate_image_tokens, micro_compact::MaskWatermark,
+};
 use anyhow::Result;
 use builder_config::Profile;
 use builder_core::domain::{
+    context::ContextAccounting,
     memory::digest,
     protocol::Message,
+    session::SessionStateRepository,
     usage::{UsageRepository, UsageSample},
 };
 use builder_provider::Provider;
@@ -89,6 +94,11 @@ impl Calibration {
     /// so an unreadable store reads as uncalibrated.
     fn stored(store: &dyn UsageRepository, session: &str, source: &str) -> Self {
         Self::try_stored(store, session, source).unwrap_or(Self(None))
+    }
+
+    /// Whether this calibration holds an accepted server usage sample.
+    pub(super) fn is_calibrated(&self) -> bool {
+        self.0.is_some()
     }
 
     /// What the server would count for each part of a request estimated at
@@ -220,6 +230,47 @@ fn source(profile: &Profile) -> String {
     digest(identity.to_string().as_bytes())
 }
 
+/// Compute canonical [`ContextAccounting`] for a saved session without
+/// needing a live [`Agent`] (used by `GET /api/sessions/{id}` and shared with
+/// [`Agent::context_accounting`]). Applies persisted observation masks when
+/// `profile.auto_compact` is enabled and anchors text counts to the session's
+/// stored calibration sample while keeping image tokens unscaled.
+pub fn session_context_accounting(
+    store: &(impl UsageRepository + SessionStateRepository),
+    session: &str,
+    profile: &Profile,
+    messages: &[Message],
+    window: usize,
+) -> ContextAccounting {
+    let mut masked_storage;
+    let visible: &[Message] = if profile.auto_compact {
+        let persisted = store.mask_watermark(session).unwrap_or_default();
+        if persisted.is_empty() {
+            messages
+        } else {
+            let mut wm = MaskWatermark::default();
+            wm.replace_from_map(persisted);
+            masked_storage = messages.to_vec();
+            wm.apply_readonly(&mut masked_storage);
+            &masked_storage
+        }
+    } else {
+        messages
+    };
+    let calibration = Calibration::stored(store, session, &source(profile));
+    let conversation = calibration.conversation(estimate_history_text_tokens(visible, profile));
+    let images = estimate_image_tokens(visible, profile.api);
+    ContextAccounting {
+        conversation,
+        images,
+        overhead: 0,
+        reserved_output: reserve_output(window, profile.max_output_tokens),
+        window,
+        compact_at_percent: profile.compact_at_percent,
+        calibrated: calibration.is_calibrated(),
+    }
+}
+
 impl<P: Provider> Agent<P> {
     /// The session's calibration for this profile's endpoint and model.
     ///
@@ -230,6 +281,80 @@ impl<P: Provider> Agent<P> {
         Calibration::stored(store, &self.session, &source(&self.profile))
     }
 
+    /// Calibrated history token count: text + sent reasoning scaled by the
+    /// session's text-density calibration, plus unscaled image tokens. Images
+    /// are never scaled by text density.
+    pub(super) fn calibrated_history(
+        &self,
+        calibration: &Calibration,
+        messages: &[Message],
+    ) -> usize {
+        calibration.conversation(estimate_history_text_tokens(messages, &self.profile))
+            + estimate_image_tokens(messages, self.profile.api)
+    }
+
+    /// Build canonical [`ContextAccounting`] from a calibrated [`RequestSize`]
+    /// and policy reservation.
+    pub(super) fn accounting_for(
+        &self,
+        calibration: &Calibration,
+        raw: RequestSize,
+        reserved_output: usize,
+        window: usize,
+    ) -> ContextAccounting {
+        let counted = calibration.count(raw);
+        ContextAccounting {
+            conversation: counted.conversation,
+            images: counted.images,
+            overhead: counted.overhead,
+            reserved_output,
+            window,
+            compact_at_percent: self.profile.compact_at_percent,
+            calibrated: calibration.is_calibrated(),
+        }
+    }
+
+    /// Canonical [`ContextAccounting`] for the saved conversation when idle or
+    /// between rounds (`overhead = 0`), respecting pinned observation masks
+    /// when `auto_compact` is enabled.
+    pub fn context_accounting(
+        &self,
+        store: &dyn UsageRepository,
+        messages: &[Message],
+        window: usize,
+    ) -> ContextAccounting {
+        let mut masked_storage;
+        let visible: &[Message] = if self.profile.auto_compact {
+            let watermark = self
+                .mask_watermark
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if watermark.is_empty() {
+                messages
+            } else {
+                masked_storage = messages.to_vec();
+                watermark.apply_readonly(&mut masked_storage);
+                drop(watermark);
+                &masked_storage
+            }
+        } else {
+            messages
+        };
+        let calibration = self.load_calibration(store);
+        let conversation =
+            calibration.conversation(estimate_history_text_tokens(visible, &self.profile));
+        let images = estimate_image_tokens(visible, self.profile.api);
+        ContextAccounting {
+            conversation,
+            images,
+            overhead: 0,
+            reserved_output: self.reserved_output(window),
+            window,
+            compact_at_percent: self.profile.compact_at_percent,
+            calibrated: calibration.is_calibrated(),
+        }
+    }
+
     /// The conversation as the server would count it in a request without
     /// tool definitions or runtime packets.
     pub(super) fn tool_free_tokens(
@@ -237,9 +362,8 @@ impl<P: Provider> Agent<P> {
         store: &dyn UsageRepository,
         messages: &[Message],
     ) -> usize {
-        self.load_calibration(store)
-            .conversation(estimate_history_text_tokens(messages, &self.profile))
-            + estimate_image_tokens(messages, self.profile.api)
+        let calibration = self.load_calibration(store);
+        self.calibrated_history(&calibration, messages)
     }
 
     /// How much of the window the saved conversation takes as the next request
@@ -248,19 +372,8 @@ impl<P: Provider> Agent<P> {
     /// count replaces the byte estimate, which is about twice the real size,
     /// once there is one.
     pub fn context_used(&self, store: &dyn UsageRepository, messages: &[Message]) -> usize {
-        if self.profile.auto_compact {
-            let watermark = self
-                .mask_watermark
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if !watermark.is_empty() {
-                let mut masked = messages.to_vec();
-                watermark.apply_readonly(&mut masked);
-                drop(watermark);
-                return self.tool_free_tokens(store, &masked);
-            }
-        }
-        self.tool_free_tokens(store, messages)
+        let window = self.profile.context_window(None);
+        self.context_accounting(store, messages, window).history()
     }
 
     /// Record that the server counted `reported` prompt tokens for a request

@@ -259,9 +259,15 @@ impl<P: Provider> Agent<P> {
                 },
                 &mut |event| {
                     tally.observe(&event);
-                    // Do not expose provisional memory as a user-facing answer.
-                    if !matches!(event, builder_provider::Event::Delta(_)) {
-                        emit(AgentEvent::Model(event));
+                    // Do not expose provisional memory as a user-facing answer,
+                    // and keep auxiliary usage off the main `AgentEvent::Model`
+                    // stream so it never overwrites main-turn context meters.
+                    match event {
+                        builder_provider::Event::Delta(_) => {}
+                        builder_provider::Event::Usage(usage) => {
+                            emit(AgentEvent::AuxiliaryUsage(usage))
+                        }
+                        other => emit(AgentEvent::Model(other)),
                     }
                 },
             )

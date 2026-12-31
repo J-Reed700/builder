@@ -27,6 +27,7 @@ pub(super) struct CompactionTask {
     state: std::sync::Arc<CompactionState>,
     cancel: Option<tokio::sync::oneshot::Sender<()>>,
     cancelled: bool,
+    synced: bool,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -77,6 +78,23 @@ impl CompactionTask {
             .result
             .lock()
             .is_ok_and(|result| result.is_some())
+    }
+
+    /// Returns `true` once when a finished compaction succeeded and has not
+    /// yet been synchronized back into the main `Agent` and `TuiState`.
+    pub(super) fn take_finished_success(&mut self) -> bool {
+        if self.synced {
+            return false;
+        }
+        let succeeded = self
+            .state
+            .result
+            .lock()
+            .is_ok_and(|result| matches!(result.as_ref(), Some(Ok(true))));
+        if succeeded {
+            self.synced = true;
+        }
+        succeeded
     }
 
     pub(super) fn cancel(&mut self) {
@@ -213,6 +231,7 @@ pub(super) fn start_compaction(
         state,
         cancel: Some(cancel),
         cancelled: false,
+        synced: false,
         worker: Some(worker),
     })
 }
@@ -501,6 +520,7 @@ mod tests {
             }),
             cancel: None,
             cancelled: false,
+            synced: false,
             worker: None,
         };
         assert_eq!(
@@ -532,8 +552,20 @@ mod tests {
             Some("Summary over target (2.0k tokens > 1.0k tokens) · tightening")
         );
         assert_eq!(
-            notice(AgentEvent::OutputRecovery { budget: 8_000 }).as_deref(),
+            notice(AgentEvent::OutputRecovery {
+                budget: 8_000,
+                compacting: true,
+            })
+            .as_deref(),
             Some("Summary hit output limit · retrying with 8.0k tokens")
+        );
+        assert_eq!(
+            notice(AgentEvent::OutputRecovery {
+                budget: 8_000,
+                compacting: false,
+            })
+            .as_deref(),
+            Some("Response hit output limit · retrying with 8.0k tokens")
         );
         assert_eq!(
             notice(AgentEvent::MemoryNotice("kept".into())).as_deref(),

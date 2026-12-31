@@ -343,7 +343,7 @@ fn v11_upgrade_preserves_journal_and_archives_legacy_index_in_place() {
     assert_eq!(
         main.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
             .unwrap(),
-        26
+        27
     );
     assert_eq!(
         main.query_row("SELECT COUNT(*) FROM code_index_state", [], |row| {
@@ -1175,7 +1175,7 @@ fn v17_upgrade_adds_usage_samples_and_keeps_conversations() {
     let version: u32 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 26);
+    assert_eq!(version, 27);
 }
 
 /// What resuming a session does to its record: read the overrides and, when
@@ -1504,7 +1504,7 @@ fn a_version_19_journal_upgrades_with_turn_context_and_schedule_requests() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
             .unwrap(),
-        26
+        27
     );
     db.query_row("SELECT COUNT(*) FROM schedule_requests", [], |r| {
         r.get::<_, u32>(0)
@@ -2122,7 +2122,18 @@ fn schema_v25_upgrades_to_v26_with_missing_indexes() {
     let version: u32 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 26);
+    assert_eq!(version, 27);
+    let has_mask_watermark: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('session_state') WHERE name='mask_watermark')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        has_mask_watermark,
+        "mask_watermark column missing after v27 migration"
+    );
     for idx in [
         "context_checkpoints_session_id",
         "attempts_session_status",

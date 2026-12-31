@@ -3,6 +3,7 @@
 //! shared digest/vector math. None of them depends on storage or an adapter
 //! (`tests/architecture/main.rs`).
 pub mod code_index;
+pub mod context;
 pub mod embedding;
 pub mod execution;
 pub mod image;
