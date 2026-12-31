@@ -298,7 +298,7 @@ dependencies = [
 
 [[package]]
 name = "builder"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -347,7 +347,7 @@ dependencies = [
 
 [[package]]
 name = "builder-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "builder-config",
@@ -372,7 +372,7 @@ dependencies = [
 
 [[package]]
 name = "builder-config"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "builder-config",
@@ -394,7 +394,7 @@ dependencies = [
 
 [[package]]
 name = "builder-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -408,7 +408,7 @@ dependencies = [
 
 [[package]]
 name = "builder-embedding"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "builder-core",
@@ -421,7 +421,7 @@ dependencies = [
 
 [[package]]
 name = "builder-gateway"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -440,7 +440,7 @@ dependencies = [
 
 [[package]]
 name = "builder-provider"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -464,7 +464,7 @@ dependencies = [
 
 [[package]]
 name = "builder-remote-protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -472,7 +472,7 @@ dependencies = [
 
 [[package]]
 name = "builder-store"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "builder-config",
@@ -491,7 +491,7 @@ dependencies = [
 
 [[package]]
 name = "builder-tools"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
