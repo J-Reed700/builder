@@ -5,7 +5,7 @@ use builder_core::domain::{
     protocol::{Message, ToolCall},
     research::{Record, Request, ResearchRepository, Workflow},
 };
-use rusqlite::{params, params_from_iter};
+use rusqlite::{OptionalExtension, params, params_from_iter};
 use std::collections::{HashMap, HashSet};
 
 type SessionCallIndex = HashMap<String, HashMap<String, Vec<(Request, serde_json::Value)>>>;
@@ -223,18 +223,58 @@ impl ResearchRepository for Store {
         offset: usize,
         bytes: usize,
     ) -> Result<serde_json::Value> {
-        let (body, active): (String, bool) = self.conn.query_row(
-            "SELECT body,active FROM messages WHERE session_id=?1 AND seq=?2",
-            params![session, seq],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
+        let prev_seq: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT seq FROM messages WHERE session_id=?1 AND seq<?2 ORDER BY seq DESC LIMIT 1",
+                params![session, seq],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let next_seq: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT seq FROM messages WHERE session_id=?1 AND seq>?2 ORDER BY seq ASC LIMIT 1",
+                params![session, seq],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some((body, active)): Option<(String, bool)> = self
+            .conn
+            .query_row(
+                "SELECT body,active FROM messages WHERE session_id=?1 AND seq=?2",
+                params![session, seq],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+        else {
+            let nearby = match (prev_seq, next_seq) {
+                (Some(prev), Some(next)) => format!("nearest valid seqs: prev={prev}, next={next}"),
+                (Some(prev), None) => format!("nearest valid seq: prev={prev} (no later messages)"),
+                (None, Some(next)) => {
+                    format!("nearest valid seq: next={next} (no earlier messages)")
+                }
+                (None, None) => "this session has no stored messages".to_owned(),
+            };
+            anyhow::bail!(
+                "No message with seq {seq} in this session (seq IDs are not contiguous; {nearby}). Use history_search or prev_seq/next_seq from a valid history_read."
+            );
+        };
         ensure!(
-            offset <= body.len() && body.is_char_boundary(offset),
-            "Invalid UTF-8 byte offset"
+            offset <= body.len(),
+            "Offset {offset} exceeds message {seq} length ({} bytes); pass 0 or the previous page's next_offset",
+            body.len()
+        );
+        ensure!(
+            body.is_char_boundary(offset),
+            "Offset {offset} is not on a UTF-8 character boundary in message {seq} (nearest valid offset: {}); pass 0 or the previous page's next_offset",
+            body.floor_char_boundary(offset)
         );
         let end = body.floor_char_boundary(offset.saturating_add(bytes.clamp(256, 8000)));
         Ok(serde_json::json!({
             "seq": seq,
+            "prev_seq": prev_seq,
+            "next_seq": next_seq,
             "active": active,
             "offset": offset,
             "next_offset": if end < body.len() { Some(end) } else { None },
@@ -375,5 +415,89 @@ mod tests {
                 "{plan:#?}\n{sql}"
             );
         }
+    }
+
+    #[test]
+    fn evidence_page_exposes_adjacent_seqs_and_explains_non_contiguous_gaps() {
+        use builder_core::domain::{
+            protocol::{Message, Role},
+            session::{JournalRepository, SessionRepository},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let s1 = store.create("s1", "p", dir.path(), "sys").unwrap();
+        let s2 = store.create("s2", "p", dir.path(), "sys").unwrap();
+
+        store
+            .append(&s1, &Message::text(Role::User, "first — café"))
+            .unwrap();
+        store
+            .append(&s2, &Message::text(Role::User, "other session"))
+            .unwrap();
+        store
+            .append(&s1, &Message::text(Role::Assistant, "second"))
+            .unwrap();
+
+        let s1_seqs: Vec<i64> = store
+            .conn
+            .prepare("SELECT seq FROM messages WHERE session_id=?1 ORDER BY seq")
+            .unwrap()
+            .query_map([&s1], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let s2_seqs: Vec<i64> = store
+            .conn
+            .prepare("SELECT seq FROM messages WHERE session_id=?1 ORDER BY seq")
+            .unwrap()
+            .query_map([&s2], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        // s1_seqs = [system, first, second], s2_seqs = [system, other]
+        let seq_sys = s1_seqs[0];
+        let seq1 = s1_seqs[1];
+        let seq3 = s1_seqs[2];
+        let gap_seq = s2_seqs[1];
+        assert!(seq1 < gap_seq && gap_seq < seq3);
+
+        let page1 = store.evidence_page(&s1, seq1, 0).unwrap();
+        assert_eq!(page1["prev_seq"], seq_sys);
+        assert_eq!(page1["next_seq"], seq3);
+
+        let page3 = store.evidence_page(&s1, seq3, 0).unwrap();
+        assert_eq!(page3["prev_seq"], seq1);
+        assert_eq!(page3["next_seq"], serde_json::Value::Null);
+
+        let missing = store
+            .evidence_page(&s1, gap_seq, 0)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            missing.contains(&format!("No message with seq {gap_seq}")),
+            "{missing}"
+        );
+        assert!(
+            missing.contains(&format!("prev={seq1}, next={seq3}")),
+            "{missing}"
+        );
+        assert!(!missing.contains("Query returned no rows"), "{missing}");
+
+        // Mid-character offset inside the multi-byte em-dash reports nearest valid boundary.
+        let body = page1["original_json_page"].as_str().unwrap();
+        let em_dash = body.find('—').unwrap();
+        let bad_offset = store
+            .evidence_page(&s1, seq1, em_dash + 1)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            bad_offset.contains("UTF-8 character boundary"),
+            "{bad_offset}"
+        );
+        assert!(
+            bad_offset.contains(&format!("nearest valid offset: {em_dash}")),
+            "{bad_offset}"
+        );
     }
 }

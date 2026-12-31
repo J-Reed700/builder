@@ -342,7 +342,12 @@ async fn failing_and_mutating_checks_cannot_promote_learning() {
         f.run("failed", verify("exit 1")).await.unwrap()["passed"],
         false
     );
-    assert!(f.run("learnfail", learn(&["failed"], None)).await.is_err());
+    let refused = f
+        .run("learnfail", learn(&["failed"], None))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("did not pass its latest run"), "{refused}");
     assert_eq!(
         f.run("mutating", verify("printf changed > consumer.rs"))
             .await
@@ -359,6 +364,68 @@ async fn failing_and_mutating_checks_cannot_promote_learning() {
             .await
             .is_err()
     );
+    f.run(
+        "seen",
+        Request::Observe {
+            artifacts: vec![artifact()],
+        },
+    )
+    .await
+    .unwrap();
+    let refused = f
+        .run("learnobserve", learn(&["seen"], None))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("takes verify record IDs; seen is a observe record"),
+        "{refused}"
+    );
+    f.run("pass", verify("test -f consumer.rs")).await.unwrap();
+    f.change("{\"response\":{\"value\":2}}");
+    let refused = f
+        .run("learnstale", learn(&["pass"], None))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("\"pass\" is stale"), "{refused}");
+}
+
+#[tokio::test]
+async fn a_refused_finish_asks_only_for_the_stale_checks_its_plan_needs() {
+    use builder_core::domain::research::Completion;
+    let mut f = Fixture::new();
+    f.run(
+        "plan",
+        Request::Plan {
+            criteria: vec!["Response contract regression".into()],
+        },
+    )
+    .await
+    .unwrap();
+    f.run("needed", verify("test -f consumer.rs"))
+        .await
+        .unwrap();
+    let mut extra = verify("test -f contract.json");
+    if let Request::Verify { criterion, .. } = &mut extra {
+        *criterion = "Something the plan does not ask for".into();
+    }
+    f.run("extra", extra).await.unwrap();
+    f.change("{\"response\":{\"value\":2}}");
+    let refused = f
+        .run(
+            "finish",
+            Request::Finish {
+                outcome: Completion::Verified,
+                explanation: "Both checks passed".into(),
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("stale checks to recheck: "), "{refused}");
+    assert!(refused.contains(":needed"), "{refused}");
+    assert!(!refused.contains(":extra"), "{refused}");
 }
 
 #[tokio::test]
