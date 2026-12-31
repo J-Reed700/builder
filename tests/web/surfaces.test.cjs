@@ -581,12 +581,25 @@ describe('composer model list', () => {
     route('/api/models', { profile: 'local', models: [{ id: 'a' }, { id: 'a' }, { id: '' }, { id: 'b' }] });
     await app.login();
     const options = () => [...app.get('model').options].map(o => o.value);
-    expect(options()).toEqual(['a', 'b']);
+    expect(options()).toEqual(['fixture', 'a', 'b']);
     route('/api/models', { profile: 'local', models: [] }); await app.change('profile', 'local');
     expect(options()).toEqual(['fixture']);
     expect(app.get('model').value).toBe('fixture');
     await app.change('profile', 'bare'); expect(options()).toEqual([]);
     route('/api/models', { error: 'offline' }, 502); await app.change('profile', 'bare'); expect(options()).toEqual([]);
+  });
+  test('a new chat shows the model it will run', async () => {
+    app = await boot({ chats: [], overrides: [{ match: c => c.path === '/api/profiles', handle: () => response({ default_profile: 'local', profiles: [{ name: 'local', model: 'unlisted' }, { name: 'bare', model: '' }] }) }] });
+    route('/api/models', { profile: 'local', models: [{ id: 'a' }, { id: 'b' }] });
+    route('/api/run', { error: 'stopped here' }, 500, 'POST');
+    await app.login();
+    expect([...app.get('profile').options].map(o => o.text)).toEqual(['local', 'bare']);
+    const sent = async () => { await app.type('prompt', 'hello'); await app.submit('composer'); return post('/api/run').model; };
+    expect(app.get('model').value).toBe('unlisted');
+    expect(await sent()).toBeUndefined();
+    await app.change('profile', 'bare');
+    expect(app.get('model').value).toBe('a');
+    expect(await sent()).toBe('a');
   });
 });
 
@@ -1252,7 +1265,9 @@ describe('composer live model picker and theme toggle', () => {
     route('/api/models', { profile: 'other', models: [{ id: 'other-live', context_window: 65536 }] });
     await app.change('profile', 'other');
     expect(app.calls.findLast(c => c.path === '/api/models').query.get('profile')).toBe('other');
-    expect(app.get('model').value).toBe('other-live');
+    // It runs the profile's own model unless another is chosen.
+    expect(app.get('model').value).toBe('second');
+    expect([...app.get('model').options].map(o => o.value)).toContain('other-live');
   });
 
   test('switches model on an open chat via set_overrides and falls back cleanly on catalog failure', async () => {
