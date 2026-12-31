@@ -26,6 +26,12 @@ use std::path::Path;
 /// review's own evidence begins.
 pub const HEADER: &str = "Buildog code review:";
 
+/// Whether `text` is the request that starts a review, in a chat saved before
+/// Builder was renamed as well.
+pub fn is_review_request(text: &str) -> bool {
+    text.starts_with(HEADER) || text.starts_with("Builder code review:")
+}
+
 /// Where an item came from: the built-in list, the project's
 /// `.buildog/review.md`, or a new symbol in the diff.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,11 +192,7 @@ pub fn start(history: &[Message]) -> Option<usize> {
     history
         .iter()
         .rposition(|message| {
-            message.role == Role::User
-                && message
-                    .content
-                    .as_deref()
-                    .is_some_and(|text| text.starts_with(HEADER))
+            message.role == Role::User && message.content.as_deref().is_some_and(is_review_request)
         })
         .map(|index| index + 1)
 }

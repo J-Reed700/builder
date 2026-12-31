@@ -197,7 +197,7 @@ impl<P: Provider> Agent<P> {
                     && !message
                         .content
                         .as_deref()
-                        .is_some_and(|text| text.starts_with(crate::review::HEADER))
+                        .is_some_and(crate::review::is_review_request)
             })
             .cloned()
             .collect();

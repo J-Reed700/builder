@@ -5,9 +5,17 @@
 /// asked for: the per-round context packet, continuation nudges and notes.
 pub const RUNTIME_PREFIX: &str = "[Buildog runtime";
 
-/// Prefix used in sessions saved before the Builder → Buildog rename, kept so
-/// migrated session journals still recognise older runtime notes.
-const LEGACY_RUNTIME_PREFIX: &str = "[Builder runtime";
+/// Every prefix a saved runtime note may start with: [`RUNTIME_PREFIX`], and
+/// the one written before Builder was renamed, which migrated chats still hold.
+/// Code that recognises a note uses this or [`is_runtime_note`].
+pub const RUNTIME_PREFIXES: [&str; 2] = [RUNTIME_PREFIX, "[Builder runtime"];
+
+/// Whether the runtime, not the user, wrote this user-role message.
+pub fn is_runtime_note(content: &str) -> bool {
+    RUNTIME_PREFIXES
+        .iter()
+        .any(|prefix| content.starts_with(prefix))
+}
 
 /// Header of the user-role message that carries the source-backed memory
 /// snapshot, followed by its JSON.
@@ -24,14 +32,10 @@ pub const SCHEDULED_PROMPT_HEADER: &str = "Scheduled task instruction:\n";
 /// begin a new user task turn (unlike `SCHEDULED_PROMPT_HEADER`, which starts
 /// a real scheduled task turn).
 pub fn is_non_turn_user_marker(content: &str) -> bool {
-    [
-        RUNTIME_PREFIX,
-        LEGACY_RUNTIME_PREFIX,
-        MEMORY_SNAPSHOT_HEADER,
-        ATTACHMENT_HEADER,
-    ]
-    .iter()
-    .any(|marker| content.starts_with(marker))
+    is_runtime_note(content)
+        || [MEMORY_SNAPSHOT_HEADER, ATTACHMENT_HEADER]
+            .iter()
+            .any(|marker| content.starts_with(marker))
 }
 
 /// Whether a user-role message is one the runtime stored on the user's behalf.
@@ -48,7 +52,8 @@ mod tests {
     #[test]
     fn every_marker_is_recognised_and_typed_text_is_not() {
         for marker in [
-            RUNTIME_PREFIX,
+            RUNTIME_PREFIXES[0],
+            RUNTIME_PREFIXES[1],
             MEMORY_SNAPSHOT_HEADER,
             ATTACHMENT_HEADER,
             SCHEDULED_PROMPT_HEADER,

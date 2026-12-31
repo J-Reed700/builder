@@ -100,12 +100,12 @@ pub fn is_sensitive_path(relative: &Path) -> bool {
             (".aws", "credentials" | "config" | "sso")
                 | (".docker", "config.json")
                 | (".kube", "config")
-                | (".config", "gcloud" | "hub")
+                | (".config", "gcloud" | "hub" | "builder")
                 | ("gh", "hosts.yml")
                 | (".cargo", "credentials" | "credentials.toml")
                 // Builder's own project files: a local profile may hold an
                 // `api_key`, and hooks and MCP servers carry commands and tokens.
-                | (".buildog", "config.local.toml" | "hooks.toml" | "mcp.json")
+                | (".buildog" | ".builder", "config.local.toml" | "hooks.toml" | "mcp.json")
         ) {
             return true;
         }
@@ -239,6 +239,8 @@ mod tests {
             ".buildog/config.local.toml",
             "app/.buildog/hooks.toml",
             ".buildog/mcp.json",
+            ".builder/config.local.toml",
+            "home/.config/builder/config.toml",
             ".gnupg/secring.gpg",
             ".gnupg/private-keys-v1.d/key.key",
             "home/.gnupg/trustdb.gpg",

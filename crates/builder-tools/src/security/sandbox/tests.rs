@@ -177,6 +177,7 @@ fn bwrap_args_hide_credential_dirs_and_files_and_protect_workspace_paths() {
         ".ssh",
         ".config/gh",
         ".config/hub",
+        ".config/builder",
         ".azure",
         ".terraform.d",
     ] {
@@ -203,6 +204,7 @@ fn bwrap_args_hide_credential_dirs_and_files_and_protect_workspace_paths() {
         ".ssh",
         ".config/gh",
         ".config/hub",
+        ".config/builder",
         ".azure",
         ".terraform.d",
     ] {
@@ -375,6 +377,27 @@ fn sandbox_setting_is_parsed_strictly() {
             SandboxMode::Unrecognized(other.to_owned())
         );
     }
+}
+
+#[test]
+fn a_sandbox_asked_for_under_the_old_name_stays_on() {
+    let ask = |set: &[(&str, &str)]| {
+        renamed_env("SANDBOX", |name| {
+            set.iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_owned())
+        })
+    };
+    assert_eq!(ask(&[]), None);
+    assert_eq!(ask(&[("BUILDER_SANDBOX", "1")]).as_deref(), Some("1"));
+    assert_eq!(
+        ask(&[("BUILDER_SANDBOX", "1"), ("BUILDOG_SANDBOX", " ")]).as_deref(),
+        Some("1")
+    );
+    assert_eq!(
+        ask(&[("BUILDER_SANDBOX", "1"), ("BUILDOG_SANDBOX", "0")]).as_deref(),
+        Some("0")
+    );
 }
 
 #[test]

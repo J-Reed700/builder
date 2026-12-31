@@ -1418,9 +1418,13 @@ fn a_runtime_note_belongs_to_the_turn_it_arrives_in() {
         format!("{RUNTIME_PREFIX}, not a new request] a report"),
     );
     store.append(&id, &note).unwrap();
+    // A note saved before the rename, in a migrated chat.
+    let old_note = Message::text(Role::User, "[Builder runtime, not a new request] a report");
+    store.append(&id, &old_note).unwrap();
 
     // Every query agrees with `Message::is_from_user`.
-    assert!(sent.iter().all(Message::is_from_user) && !note.is_from_user());
+    assert!(sent.iter().all(Message::is_from_user));
+    assert!(!note.is_from_user() && !old_note.is_from_user());
     let said: Vec<Message> = store
         .user_sources(&id)
         .unwrap()

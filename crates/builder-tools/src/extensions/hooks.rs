@@ -308,7 +308,10 @@ impl HookRunner {
     /// or invalid is not skipped: the runner blocks every call until it is
     /// fixed (see [`Self::load_error`]).
     pub fn load_for_workspace(workspace: &Gated, config_dir: &Path) -> Self {
-        let user_path = if std::env::var("BUILDOG_DISABLE_USER_HOOKS").ok().as_deref() == Some("1")
+        // The old name still counts: ignoring it would run hooks turned off.
+        let user_path = if ["BUILDOG_DISABLE_USER_HOOKS", "BUILDER_DISABLE_USER_HOOKS"]
+            .iter()
+            .any(|name| std::env::var(name).as_deref() == Ok("1"))
         {
             None
         } else {

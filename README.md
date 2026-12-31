@@ -120,6 +120,15 @@ buildog migrate --project            # also migrate .builder.toml and .builder/ 
 buildog migrate --move               # move files and remove empty legacy folders
 ```
 
+Close Builder before using `--move`. Buildog reminds you at startup until you have
+migrated. A sandbox turned on with `BUILDER_SANDBOX` stays on, and Buildog names
+any other `BUILDER_*` setting that needs its new name.
+
+If you installed Builder's scheduler or remote-control service, stop and remove
+the old one (`ai.builder.scheduler`, `builder-scheduler.service` or
+`builder-remote.service`), then install Buildog's as described in
+[Scheduling](docs/SCHEDULING.md) and [Remote control](docs/REMOTE_CONTROL.md).
+
 ## Connect a model
 
 Use a preset (`buildog config presets` lists them):

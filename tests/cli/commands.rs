@@ -2335,6 +2335,21 @@ async fn migrate_command_copies_and_moves_legacy_builder_files_to_buildog() {
     assert!(!workspace.path().join(".builder.toml").exists());
     assert!(!workspace.path().join(".builder").exists());
 
+    // A home kept across the rename says so until it is migrated in place.
+    let kept = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        new_home.path().join("buildog.sqlite3"),
+        kept.path().join("builder.sqlite3"),
+    )
+    .unwrap();
+    let before = builder(kept.path(), workspace.path(), &["sessions"]).await;
+    assert!(stderr(&before).contains("Run `buildog migrate`"));
+    assert!(!ok(&before).contains("local"));
+    ok(&builder(kept.path(), workspace.path(), &["migrate"]).await);
+    let after = builder(kept.path(), workspace.path(), &["sessions"]).await;
+    assert!(!stderr(&after).contains("buildog migrate"));
+    assert!(ok(&after).contains("local"));
+
     // The migrated database is immediately readable by `buildog sessions`.
     let sessions = builder(new_home.path(), workspace.path(), &["sessions"]).await;
     let sessions_text = ok(&sessions);

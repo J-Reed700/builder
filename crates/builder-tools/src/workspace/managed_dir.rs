@@ -65,10 +65,13 @@ impl ManagedDir {
 
     /// Strip `.buildog/<subdir>/` (or `./.buildog/<subdir>/`) from a
     /// slash-normalized relative path, returning the bare filename segment.
+    /// A chat saved before the rename names `.builder/`, whose files
+    /// `buildog migrate --project` puts in the same place here.
     pub(super) fn strip_relative_prefix<'a>(&self, normalized: &'a str) -> Option<&'a str> {
+        let normalized = normalized.strip_prefix("./").unwrap_or(normalized);
         let rest = normalized
-            .strip_prefix("./.buildog/")
-            .or_else(|| normalized.strip_prefix(".buildog/"))?;
+            .strip_prefix(".buildog/")
+            .or_else(|| normalized.strip_prefix(".builder/"))?;
         rest.strip_prefix(self.subdir)?.strip_prefix('/')
     }
 

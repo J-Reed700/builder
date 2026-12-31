@@ -55,7 +55,7 @@ fn private_database_options() -> std::fs::OpenOptions {
 /// the file beside a live SQLite connection would release that connection's
 /// WAL-mode shared lock. A second Builder process could then checkpoint and
 /// truncate the WAL underneath it, causing `SQLITE_IOERR_SHORT_READ`.
-fn ensure_private_file(path: &Path) -> Result<()> {
+pub(super) fn ensure_private_file(path: &Path) -> Result<()> {
     match private_database_options().open(path) {
         Ok(_) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),

@@ -9,7 +9,7 @@ use std::{
 /// Builder's user configuration directory: the single place it is resolved.
 /// An explicit `override_home` (`--home` or `BUILDOG_HOME`, which the CLI
 /// merges into one option) wins, then an absolute `XDG_CONFIG_HOME` plus
-/// `builder`, then `~/.config/buildog`. Everything that reads or protects user
+/// `buildog`, then `~/.config/buildog`. Everything that reads or protects user
 /// configuration (config, hooks, MCP servers, skills, file-tool policy, the
 /// sandbox's hidden list) takes this resolved path instead of recomputing it.
 pub fn directory(override_home: Option<&Path>) -> Result<PathBuf> {
@@ -27,8 +27,12 @@ pub fn directory(override_home: Option<&Path>) -> Result<PathBuf> {
 }
 
 /// Legacy pre-rename Builder configuration directory (`~/.config/builder` or
-/// `$XDG_CONFIG_HOME/builder`), used only by `buildog migrate`.
+/// `$XDG_CONFIG_HOME/builder`, or what `BUILDER_HOME` still names), for
+/// `buildog migrate` and the notice that points to it.
 pub fn legacy_directory() -> Result<PathBuf> {
+    if let Some(path) = crate::legacy_home_override() {
+        return Ok(path);
+    }
     let base =
         directories::BaseDirs::new().context("Cannot find user directory; set BUILDOG_HOME")?;
     directory_from_named(

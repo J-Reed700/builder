@@ -127,7 +127,13 @@ pub fn prune_backups_with_policy(
             max_count: policy.max_count,
             max_bytes: policy.max_bytes,
         },
-        |name| protected.contains(name) || protected.contains(&format!("{BACKUPS_REL_DIR}/{name}")),
+        |name| {
+            // The second path is how a chat saved before the rename names it.
+            protected.contains(name)
+                || [BACKUPS_REL_DIR, ".builder/backups"]
+                    .iter()
+                    .any(|dir| protected.contains(&format!("{dir}/{name}")))
+        },
     )?;
     Ok(BackupPruneStats {
         removed_files: stats.removed_files,
@@ -158,11 +164,16 @@ mod tests {
         write_fake_backup(&dir, "04-newer", &[b'd'; 100]);
         write_fake_backup(&dir, "05-newest", &[b'e'; 100]);
 
-        let protected = HashSet::from([format!("{BACKUPS_REL_DIR}/02-protected")]);
+        write_fake_backup(&dir, "00-old-chat", &[]);
+
+        let protected = HashSet::from([
+            format!("{BACKUPS_REL_DIR}/02-protected"),
+            ".builder/backups/00-old-chat".to_owned(),
+        ]);
         let stats = prune_backups_with_policy(
             temp.path(),
             BackupRetentionPolicy {
-                max_count: 3,
+                max_count: 4,
                 max_bytes: 350,
             },
             &protected,
@@ -171,8 +182,9 @@ mod tests {
 
         assert_eq!(stats.removed_files, 2);
         assert_eq!(stats.freed_bytes, 200);
-        assert_eq!(stats.remaining_files, 3);
+        assert_eq!(stats.remaining_files, 4);
         assert_eq!(stats.remaining_bytes, 300);
+        assert!(dir.join("00-old-chat").exists());
 
         assert!(!dir.join("01-oldest").exists());
         assert!(dir.join("02-protected").exists(), "protected must survive");
@@ -191,7 +203,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(stats2.removed_files, 1);
-        assert_eq!(stats2.remaining_files, 2);
+        assert_eq!(stats2.remaining_files, 3);
         assert_eq!(stats2.remaining_bytes, 200);
         assert!(dir.join("02-protected").exists());
         assert!(!dir.join("04-newer").exists());
@@ -206,6 +218,12 @@ mod tests {
 
         let resolved = validate_backup_path(temp.path(), ".buildog/backups/abc-123").unwrap();
         assert_eq!(resolved, dunce::canonicalize(&valid).unwrap());
+        // As a chat saved before the rename recorded it.
+        assert_eq!(
+            validate_backup_path(temp.path(), ".builder/backups/abc-123").unwrap(),
+            resolved
+        );
+        assert!(validate_backup_path(temp.path(), ".builder/backups/../write.lock").is_err());
 
         assert!(validate_backup_path(temp.path(), ".buildog/backups/../write.lock").is_err());
         assert!(validate_backup_path(temp.path(), "/etc/passwd").is_err());

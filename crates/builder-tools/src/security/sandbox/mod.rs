@@ -44,6 +44,8 @@ pub(crate) const HIDDEN_HOME_DIRS: &[&str] = &[
     ".config/gcloud",
     ".config/gh",
     ".config/hub",
+    // Provider keys that `buildog migrate` leaves in Builder's old directory.
+    ".config/builder",
     ".kube",
     ".docker",
     ".gnupg",
@@ -52,7 +54,7 @@ pub(crate) const HIDDEN_HOME_DIRS: &[&str] = &[
 ];
 
 /// Credential directories under `$XDG_CONFIG_HOME` when set outside `$HOME/.config`.
-pub(crate) const HIDDEN_XDG_CONFIG_DIRS: &[&str] = &["gcloud", "gh", "hub"];
+pub(crate) const HIDDEN_XDG_CONFIG_DIRS: &[&str] = &["gcloud", "gh", "hub", "builder"];
 
 /// Credential files under `$CARGO_HOME` when set outside `$HOME/.cargo`.
 pub(crate) const HIDDEN_CARGO_FILES: &[&str] = &["credentials.toml", "credentials"];
@@ -323,6 +325,15 @@ fn set_value(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|value| !value.is_empty())
 }
 
+/// The value of `BUILDOG_<setting>`, or of `BUILDER_<setting>` when that says
+/// nothing.
+fn renamed_env(setting: &str, read: impl Fn(&str) -> Option<String>) -> Option<String> {
+    ["BUILDOG_", "BUILDER_"]
+        .iter()
+        .filter_map(|prefix| read(&format!("{prefix}{setting}")))
+        .find(|value| set_value(Some(value)).is_some())
+}
+
 impl SandboxMode {
     /// The mode a `BUILDOG_SANDBOX` value and the `[sandbox] enabled` config
     /// setting ask for. A set variable decides, whichever way it points and
@@ -372,6 +383,8 @@ pub struct SandboxPolicy {
     /// workspace list, user hooks and MCP servers), hidden when sandboxed
     /// wherever it lives. `None` hides nothing.
     pub config_dir: Option<PathBuf>,
+    /// The directory `BUILDER_HOME` still names, which may hold the same.
+    pub legacy_home: Option<PathBuf>,
 }
 
 impl SandboxPolicy {
@@ -382,6 +395,7 @@ impl SandboxPolicy {
             home: home_dir(),
             xdg_config_home: xdg_config_home_dir(),
             cargo_home: cargo_home_dir(),
+            legacy_home: builder_config::legacy_home_override(),
             ..Self::default()
         }
     }
@@ -391,13 +405,15 @@ impl SandboxPolicy {
     /// - `BUILDOG_SANDBOX_NETWORK` over `allow_network` permits network access
     ///   inside the sandbox; a value that is not a recognized on/off spelling
     ///   leaves it off
+    /// - either variable's `BUILDER_` name still counts when the new one is not
+    ///   set, so a sandbox asked for before the rename never turns itself off
     /// - `extra_ro_binds`, `extra_rw_binds`, and `allowed_domains` are carried
     ///   over from `[sandbox]`
     pub fn from_config_and_env(config: &SandboxConfig) -> Self {
         Self::resolve(
             config,
-            std::env::var("BUILDOG_SANDBOX").ok().as_deref(),
-            std::env::var("BUILDOG_SANDBOX_NETWORK").ok().as_deref(),
+            renamed_env("SANDBOX", |name| std::env::var(name).ok()).as_deref(),
+            renamed_env("SANDBOX_NETWORK", |name| std::env::var(name).ok()).as_deref(),
         )
     }
 
@@ -419,6 +435,7 @@ impl SandboxPolicy {
             home: home_dir(),
             xdg_config_home: xdg_config_home_dir(),
             cargo_home: cargo_home_dir(),
+            legacy_home: builder_config::legacy_home_override(),
             ..Self::default()
         }
     }
@@ -460,6 +477,7 @@ impl SandboxPolicy {
             );
         }
         raw_dirs.extend(self.config_dir.clone());
+        raw_dirs.extend(self.legacy_home.clone());
         (raw_dirs, raw_files)
     }
 

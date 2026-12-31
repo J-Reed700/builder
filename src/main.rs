@@ -74,6 +74,7 @@ async fn app(cli: Cli) -> Result<()> {
     if let Some(Command::Migrate(args)) = &cli.command {
         return commands::migrate::run(args, &cli.workspace, &home, &config_home);
     }
+    commands::migrate::notice(cli.home.is_some(), &home, &config_home);
     if config::location::migrate_legacy(&home, &config_home)? {
         eprintln!(
             "Configuration copied to {}. Existing data and the original config remain in {}.",

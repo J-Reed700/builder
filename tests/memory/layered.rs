@@ -420,16 +420,18 @@ async fn a_marker_in_the_verbatim_checkpoint_tail_is_not_internal_memory() -> Re
 /// cursor used to stop there, at that checkpoint and every later one.
 #[tokio::test]
 async fn long_messages_do_not_hold_back_the_instructions_after_them() -> Result<()> {
-    let review = format!(
-        "Builder code review: uncommitted changes\n{}",
-        "+line\n".repeat(4000)
-    );
+    let review = |header| format!("{header} uncommitted changes\n{}", "+line\n".repeat(4000));
+    let reviews = [
+        review(builder_app::review::HEADER),
+        // Saved before the rename.
+        review("Builder code review:"),
+    ];
     let long = "Pasted log line. ".repeat(5000);
     let too_long = "Pasted log line. ".repeat(20_000);
     let temp = tempfile::tempdir()?;
     let mut store = Store::open(temp.path())?;
     let session = store.create("long messages", "test", temp.path(), "System.")?;
-    for text in [&review, &long, &too_long] {
+    for text in reviews.iter().chain([&long, &too_long]) {
         store.append(&session, &Message::text(Role::User, text))?;
         store.append(&session, &Message::text(Role::Assistant, "Noted."))?;
     }
@@ -472,7 +474,9 @@ async fn long_messages_do_not_hold_back_the_instructions_after_them() -> Result<
     assert!(asked.contains(&long.as_str()), "it fits when sent alone");
     assert!(!asked.contains(&too_long.as_str()));
     assert!(
-        !asked.contains(&review.as_str()),
+        !reviews
+            .iter()
+            .any(|review| asked.contains(&review.as_str())),
         "a review request is not something the user said"
     );
     let active = store.messages(&session)?;

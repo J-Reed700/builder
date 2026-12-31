@@ -7,6 +7,7 @@ use builder_config::{
     self as config,
     migrate::{MigrationOptions, MigrationPaths, detect_legacy_env_vars},
 };
+use builder_store::legacy::{ImportOptions, LEGACY_JOURNAL, LegacyImport, import_legacy_journal};
 use std::path::{Path, PathBuf};
 
 #[derive(clap::Args)]
@@ -39,12 +40,16 @@ pub(crate) fn run(
     new_data: &Path,
     new_config: &Path,
 ) -> Result<()> {
+    // A home kept across the rename holds the old journal itself.
+    let kept = new_data.join(LEGACY_JOURNAL).is_file();
     let legacy_config = match &args.from_config {
         Some(path) => Some(path.clone()),
+        None if kept => Some(new_config.to_path_buf()),
         None => config::location::legacy_directory().ok(),
     };
     let legacy_data = match &args.from_data {
         Some(path) => Some(path.clone()),
+        None if kept => Some(new_data.to_path_buf()),
         None => config::legacy_home().ok(),
     };
     let project = args.project.as_ref().map(|maybe_path| {
@@ -66,8 +71,28 @@ pub(crate) fn run(
         force: args.force,
     };
 
+    // The journal goes first: if it is in use, nothing else has moved yet.
+    let journal = match &paths.legacy_data {
+        Some(old) => import_legacy_journal(
+            old,
+            new_data,
+            ImportOptions {
+                dry_run: args.dry_run,
+                force: args.force,
+                remove_old: args.remove_old,
+            },
+        )?,
+        None => LegacyImport::Missing,
+    };
     let mut report = config::migrate::migrate(&paths, options)?;
-    report.legacy_env_vars = detect_legacy_env_vars(std::env::vars().map(|(k, _)| k));
+    match journal {
+        LegacyImport::Missing => {}
+        LegacyImport::Symlink(path) => report.skipped_symlinks.insert(0, path),
+        LegacyImport::Kept(path) => report.skipped_existing.insert(0, path),
+        LegacyImport::Imported { from, to } => report.migrated.insert(0, (from, to)),
+    }
+    report.legacy_env_vars =
+        detect_legacy_env_vars(std::env::vars_os().filter_map(|(key, _)| key.into_string().ok()));
 
     let verb = if args.dry_run {
         if args.remove_old {
@@ -125,4 +150,42 @@ pub(crate) fn run(
     }
 
     Ok(())
+}
+
+/// Say once per start that Builder's files are still waiting to be migrated or
+/// that a renamed variable is set, instead of seeming to have lost them. With
+/// an explicit home (`--home`, `BUILDOG_HOME`) only that home is looked at.
+pub(crate) fn notice(explicit_home: bool, new_data: &Path, new_config: &Path) {
+    let (legacy_config, legacy_data) = if explicit_home || new_data.join(LEGACY_JOURNAL).is_file() {
+        (None, Some(new_data.to_path_buf()))
+    } else {
+        (
+            config::location::legacy_directory().ok(),
+            config::legacy_home().ok(),
+        )
+    };
+    let pending = config::migrate::pending(&MigrationPaths {
+        legacy_config,
+        new_config: new_config.to_path_buf(),
+        legacy_data,
+        new_data: new_data.to_path_buf(),
+        project: None,
+    });
+    if !pending.is_empty() {
+        let dirs: Vec<String> = pending
+            .iter()
+            .map(|dir| ui::safe(&dir.display().to_string()))
+            .collect();
+        eprintln!(
+            "Builder is now Buildog. Your earlier settings and chats are still in {}. Run `buildog migrate` to bring them over.",
+            dirs.join(" and ")
+        );
+    }
+    for (old, new) in
+        detect_legacy_env_vars(std::env::vars_os().filter_map(|(key, _)| key.into_string().ok()))
+    {
+        if std::env::var_os(&new).is_none() {
+            eprintln!("{old} was renamed; set {new} instead.");
+        }
+    }
 }

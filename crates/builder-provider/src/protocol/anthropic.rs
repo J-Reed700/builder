@@ -82,8 +82,7 @@ fn text_block(text: &str) -> Value {
 fn is_ephemeral_runtime_block(block: &Value) -> bool {
     block["type"] == "text"
         && block["text"].as_str().is_some_and(|text| {
-            text.starts_with(builder_core::domain::markers::RUNTIME_PREFIX)
-                || text.starts_with("<system>\n")
+            builder_core::domain::markers::is_runtime_note(text) || text.starts_with("<system>\n")
         })
 }
 
