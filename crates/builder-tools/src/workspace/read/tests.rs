@@ -96,8 +96,8 @@ fn a_search_that_finds_nothing_says_what_was_searched() {
         "{ignored}"
     );
     // A protected or gated file is not named.
-    std::fs::create_dir(root.join(".builder")).unwrap();
-    std::fs::write(root.join(".builder/hooks.toml"), "secret = true\n").unwrap();
+    std::fs::create_dir(root.join(".buildog")).unwrap();
+    std::fs::write(root.join(".buildog/hooks.toml"), "secret = true\n").unwrap();
     assert!(!search("KEY", Some("**/.env"), false).contains("such as"));
     assert!(!search("secret", Some("**/hooks.toml"), false).contains("such as"));
     let listed = workspace

@@ -5,7 +5,7 @@
 //! (see [`snapshot`]) and undo reverts only the differences between the two:
 //! a file edited between commands is never taken for a command's work. What
 //! changes *while* a command runs cannot be told apart, so undo saves the
-//! current content of a file under `.builder/backups` before it overwrites or
+//! current content of a file under `.buildog/backups` before it overwrites or
 //! deletes it. A command Builder never saw the end of has no second snapshot;
 //! undo names what differs since and leaves it alone.
 //!
@@ -513,7 +513,7 @@ fn set_executable(_path: &Path, _executable: bool) -> Result<()> {
 }
 
 fn is_internal(path: &str) -> bool {
-    matches!(path.split(['/', '\\']).next(), Some(".builder" | ".git"))
+    matches!(path.split(['/', '\\']).next(), Some(".buildog" | ".git"))
 }
 
 fn record_file(root: &Path, session_id: &str) -> Option<PathBuf> {

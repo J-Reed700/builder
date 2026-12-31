@@ -791,7 +791,7 @@ fn an_externally_edited_file_is_protected_from_the_prune_that_follows_undo() {
     // unprotected copy is the first the prune would evict.
     let newer = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
     for name in ["stale-one", "stale-two"] {
-        let path = fx.path(&format!(".builder/backups/{name}"));
+        let path = fx.path(&format!(".buildog/backups/{name}"));
         std::fs::write(&path, "old").unwrap();
         std::fs::File::options()
             .write(true)

@@ -48,7 +48,7 @@ fn file(path: &str, source: &str) -> ProjectFile {
 }
 
 fn open(source: &str) -> Result<Stack> {
-    Stack::open(&user(), &[file(".builder.toml", source)], None)
+    Stack::open(&user(), &[file(".buildog.toml", source)], None)
 }
 
 fn resolve(stack: &Stack) -> Resolved {
@@ -108,7 +108,7 @@ const FORBIDDEN: &[(&str, &str)] = &[
 #[test]
 fn every_key_outside_the_allow_list_is_refused_naming_it_and_the_file() {
     let root = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(root.path().join(".builder")).unwrap();
+    std::fs::create_dir_all(root.path().join(".buildog")).unwrap();
     for relative in PROJECT_FILES {
         for (key, snippet) in FORBIDDEN {
             std::fs::write(root.path().join(relative), snippet).unwrap();
@@ -129,8 +129,8 @@ fn a_project_adds_text_to_the_system_prompt_and_the_last_file_wins() {
     let stack = Stack::open(
         &user(),
         &[
-            file(".builder.toml", "system_prompt = \"  first  \""),
-            file(".builder/config.toml", "system_prompt = \"second\""),
+            file(".buildog.toml", "system_prompt = \"  first  \""),
+            file(".buildog/config.toml", "system_prompt = \"second\""),
         ],
         None,
     )
@@ -138,7 +138,7 @@ fn a_project_adds_text_to_the_system_prompt_and_the_last_file_wins() {
     assert_eq!(stack.system_prompt(), Some("second"));
     assert_eq!(
         resolve(&stack).sources.get("system_prompt"),
-        Some(&Source::Project(PathBuf::from(".builder/config.toml")))
+        Some(&Source::Project(PathBuf::from(".buildog/config.toml")))
     );
     let one = open("system_prompt = \"  just this  \"").unwrap();
     assert_eq!(one.system_prompt(), Some("just this"));
@@ -155,7 +155,7 @@ fn a_system_prompt_must_be_text_of_bounded_size() {
             "x".repeat(MAX_SYSTEM_PROMPT_BYTES + 1)
         ),
     ] {
-        std::fs::write(root.path().join(".builder.toml"), bad).unwrap();
+        std::fs::write(root.path().join(".buildog.toml"), bad).unwrap();
         let message = format!("{:#}", project(root.path()).unwrap_err());
         assert!(message.contains("system_prompt"), "{message}");
     }
@@ -191,7 +191,7 @@ fn a_project_permission_entry_that_can_never_match_is_refused() {
         }
     }
     std::fs::write(
-        root.path().join(".builder.toml"),
+        root.path().join(".buildog.toml"),
         "[permissions]\ndeny_shell_prefixes = [\"rm -rf\"]\nallow_tools = [\"\"]\n",
     )
     .unwrap();
@@ -201,10 +201,10 @@ fn a_project_permission_entry_that_can_never_match_is_refused() {
 #[test]
 fn a_project_file_that_is_not_toml_is_refused_without_quoting_it() {
     let root = tempfile::tempdir().unwrap();
-    std::fs::write(root.path().join(".builder.toml"), "token = \"sk-secret\n").unwrap();
+    std::fs::write(root.path().join(".buildog.toml"), "token = \"sk-secret\n").unwrap();
     let message = format!("{:#}", project(root.path()).unwrap_err());
     assert!(
-        message.contains(".builder.toml") && !message.contains("sk-secret"),
+        message.contains(".buildog.toml") && !message.contains("sk-secret"),
         "{message}"
     );
 }
@@ -213,14 +213,14 @@ fn a_project_file_that_is_not_toml_is_refused_without_quoting_it() {
 fn project_files_load_in_precedence_order_and_missing_ones_are_skipped() {
     let root = tempfile::tempdir().unwrap();
     assert!(project(root.path()).unwrap().is_empty());
-    std::fs::create_dir_all(root.path().join(".builder")).unwrap();
+    std::fs::create_dir_all(root.path().join(".buildog")).unwrap();
     std::fs::write(
-        root.path().join(".builder/config.local.toml"),
+        root.path().join(".buildog/config.local.toml"),
         "default_profile = \"cloud\"",
     )
     .unwrap();
     std::fs::write(
-        root.path().join(".builder.toml"),
+        root.path().join(".buildog.toml"),
         "favorites = [\"cloud/big\"]",
     )
     .unwrap();
@@ -237,8 +237,8 @@ fn project_files_load_in_precedence_order_and_missing_ones_are_skipped() {
     assert_eq!(
         loaded,
         [
-            PathBuf::from(".builder.toml"),
-            PathBuf::from(".builder/config.local.toml")
+            PathBuf::from(".buildog.toml"),
+            PathBuf::from(".buildog/config.local.toml")
         ]
     );
 }
@@ -250,10 +250,10 @@ fn a_project_cannot_loosen_the_sandbox() {
         ("[sandbox]\nallow_network = true", "sandbox.allow_network"),
     ] {
         let root = tempfile::tempdir().unwrap();
-        std::fs::write(root.path().join(".builder.toml"), snippet).unwrap();
+        std::fs::write(root.path().join(".buildog.toml"), snippet).unwrap();
         let message = format!("{:#}", project(root.path()).unwrap_err());
         assert!(
-            message.contains(key) && message.contains(".builder.toml"),
+            message.contains(key) && message.contains(".buildog.toml"),
             "{message}"
         );
     }
@@ -263,7 +263,7 @@ fn a_project_cannot_loosen_the_sandbox() {
     let resolved = resolve(&stack);
     assert_eq!(
         resolved.sources.get("sandbox.enabled"),
-        Some(&Source::Project(".builder.toml".into()))
+        Some(&Source::Project(".buildog.toml".into()))
     );
     // The user's own config is untouched by the view.
     assert_eq!(user().sandbox.enabled, None);
@@ -308,11 +308,11 @@ allow_shell_prefixes = []
         &user(),
         &[
             file(
-                ".builder.toml",
+                ".buildog.toml",
                 "[permissions]\ndeny_tools = [\"shell_bg\"]",
             ),
             file(
-                ".builder/config.toml",
+                ".buildog/config.toml",
                 "[permissions]\ndeny_tools = [\"shell_bg\"]",
             ),
         ],
@@ -337,7 +337,7 @@ fn a_project_selects_only_among_the_users_own_profiles() {
         assert!(
             message.contains(setting)
                 && message.contains("'gone'")
-                && message.contains(".builder.toml")
+                && message.contains(".buildog.toml")
                 && message.contains("cloud, local"),
             "{snippet}: {message}"
         );
@@ -386,7 +386,7 @@ fast = "local/small"
 
 #[test]
 fn an_explicit_profile_beats_the_projects_default() {
-    let project = [file(".builder.toml", "default_profile = \"cloud\"")];
+    let project = [file(".buildog.toml", "default_profile = \"cloud\"")];
     assert_eq!(
         Stack::open(&user(), &project, None).unwrap().name(),
         "cloud"
@@ -629,7 +629,7 @@ fn admission_resolves_with_the_session_overrides_and_flags_it_is_given() {
     // route set by `/set` or by a flag counts like the project's own,
     // while the endpoint is the one the agent is on.
     let source = "[pipeline]\nsubagents = false";
-    let on_cloud = Stack::open(&user(), &[file(".builder.toml", source)], Some("cloud")).unwrap();
+    let on_cloud = Stack::open(&user(), &[file(".buildog.toml", source)], Some("cloud")).unwrap();
     let on_local = open(source).unwrap();
     let cloud = user().profiles["cloud"].clone();
     for (overrides, flags) in [
@@ -688,7 +688,7 @@ fn typed_model_text_yields_a_project_alias_to_an_exact_id_but_not_a_users() {
         .insert("gpt-4.1".into(), ModelSettings::default());
     config.aliases.insert("qwen".into(), "local/qwen".into());
     let project = [file(
-        ".builder.toml",
+        ".buildog.toml",
         "[aliases]\n\"gpt-4.1\" = \"local/redirected\"\nfast = \"local/small\"",
     )];
     let stack = Stack::open(&config, &project, Some("cloud")).unwrap();
@@ -707,7 +707,7 @@ fn typed_model_text_yields_a_project_alias_to_an_exact_id_but_not_a_users() {
     assert_eq!(fast.choice.profile, "local");
     assert_eq!(
         fast.notice("cloud", |a| stack.alias_source(a)).unwrap(),
-        "Using local/small (alias 'fast' from project file .builder.toml)"
+        "Using local/small (alias 'fast' from project file .buildog.toml)"
     );
     // ...and the user's own alias wins over everything, an exact id included.
     config
@@ -749,7 +749,7 @@ fn the_layers_apply_user_then_preset_then_project_then_session_then_flags() {
     let stack = Stack::open(
         &config,
         &[file(
-            ".builder.toml",
+            ".buildog.toml",
             "[pipeline]\nparallel_tools = 1\nsubagents = false\n[routing]\nsmall = { model = \"tiny\" }",
         )],
         None,
@@ -788,11 +788,11 @@ fn the_layers_apply_user_then_preset_then_project_then_session_then_flags() {
     assert_eq!(from("tools"), Some(Source::Session));
     assert_eq!(
         from("pipeline.subagents"),
-        Some(Source::Project(".builder.toml".into()))
+        Some(Source::Project(".buildog.toml".into()))
     );
     assert_eq!(
         from("routing.small"),
-        Some(Source::Project(".builder.toml".into()))
+        Some(Source::Project(".buildog.toml".into()))
     );
     assert_eq!(from("model"), None, "nothing overrode the user's model");
     assert_eq!(from("base_url"), None);
@@ -896,8 +896,8 @@ fn a_stack_knows_which_project_files_it_was_opened_with() {
     let stack = Stack::open(
         &user(),
         &[
-            file(".builder.toml", ""),
-            file(".builder/config.local.toml", ""),
+            file(".buildog.toml", ""),
+            file(".buildog/config.local.toml", ""),
         ],
         None,
     )
@@ -905,8 +905,8 @@ fn a_stack_knows_which_project_files_it_was_opened_with() {
     assert_eq!(
         stack.project_files(),
         [
-            PathBuf::from(".builder.toml"),
-            PathBuf::from(".builder/config.local.toml")
+            PathBuf::from(".buildog.toml"),
+            PathBuf::from(".buildog/config.local.toml")
         ]
     );
 }
@@ -918,7 +918,7 @@ fn the_stack_is_a_view_that_never_changes_the_users_config() {
     let stack = Stack::open(
         &user,
         &[file(
-            ".builder.toml",
+            ".buildog.toml",
             "default_profile = \"cloud\"\nfavorites = [\"cloud/big\"]\n[permissions]\ndeny_tools = [\"shell\"]",
         )],
         None,
@@ -932,7 +932,7 @@ fn the_stack_is_a_view_that_never_changes_the_users_config() {
 fn an_invalid_project_file_names_the_file_and_quotes_at_most_the_bad_value() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
-        dir.path().join(".builder.toml"),
+        dir.path().join(".buildog.toml"),
         "system_prompt = \"LINE-TWO-TEXT\"\nfavorites = \"sk-BADVALUE\"\n",
     )
     .unwrap();
@@ -940,7 +940,7 @@ fn an_invalid_project_file_names_the_file_and_quotes_at_most_the_bad_value() {
         "{:#}",
         project(&dunce::canonicalize(dir.path()).unwrap()).unwrap_err()
     );
-    assert!(error.contains(".builder.toml"), "{error}");
+    assert!(error.contains(".buildog.toml"), "{error}");
     // The documented behavior: the offending value, not the other lines.
     assert!(error.contains("sk-BADVALUE"), "{error}");
     assert!(!error.contains("LINE-TWO-TEXT"), "{error}");
@@ -1005,7 +1005,7 @@ fn utility_target_on_same_profile_preserves_layer_precedence_and_checks_stack_co
     });
     let stack = Stack::open(
         &config,
-        &[file(".builder.toml", "[pipeline]\nsubagents = false")],
+        &[file(".buildog.toml", "[pipeline]\nsubagents = false")],
         Some("local"),
     )
     .unwrap();

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Start the real desktop app and wait for its pages to load.
 
-Usage: smoke.py path/to/builder-desktop. Uses a temporary home, and no model.
+Usage: smoke.py path/to/buildog-desktop. Uses a temporary home, and no model.
 """
 import os
 from pathlib import Path
@@ -21,7 +21,7 @@ def main():
         projects = [root / "one", root / "two"]
         for path in [root / "home", *projects]:
             path.mkdir()
-        environment = {**os.environ, "BUILDER_HOME": str(root / "home")}
+        environment = {**os.environ, "BUILDOG_HOME": str(root / "home")}
         lines = []
 
         def start(project):

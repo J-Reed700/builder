@@ -82,8 +82,7 @@ fn text_block(text: &str) -> Value {
 fn is_ephemeral_runtime_block(block: &Value) -> bool {
     block["type"] == "text"
         && block["text"].as_str().is_some_and(|text| {
-            text.starts_with(builder_core::domain::markers::RUNTIME_PREFIX)
-                || text.starts_with("<system>\n")
+            builder_core::domain::markers::is_runtime_note(text) || text.starts_with("<system>\n")
         })
 }
 
@@ -1041,10 +1040,10 @@ mod tests {
     #[test]
     fn every_runtime_authored_text_block_is_ephemeral() {
         for text in [
-            "[Builder runtime context, not a user request] notes",
-            "[Builder runtime continuation, not a new user request] go on",
+            "[Buildog runtime context, not a user request] notes",
+            "[Buildog runtime continuation, not a new user request] go on",
             // The subagent's conclusion request has a comma after "runtime".
-            "[Builder runtime, not a new request] Stop investigating",
+            "[Buildog runtime, not a new request] Stop investigating",
             "<system>\nlate note",
         ] {
             assert!(is_ephemeral_runtime_block(&text_block(text)), "{text}");
@@ -1069,7 +1068,7 @@ mod tests {
             Message::tool("call_2", "two".into()),
             Message::text(
                 Role::User,
-                "[Builder runtime context, not a user request] dynamic notes",
+                "[Buildog runtime context, not a user request] dynamic notes",
             ),
             Message::text(Role::System, "late note"),
         ];
@@ -1818,7 +1817,7 @@ mod tests {
                 arguments: r#"{"path":"a.rs"}"#.into(),
             },
         });
-        // Even with a trailing ephemeral `[Builder runtime...` user packet,
+        // Even with a trailing ephemeral `[Buildog runtime...` user packet,
         // `thinking_for` must still recognize the unsigned active tool loop and
         // suppress thinking rather than sending an invalid thinking request.
         let messages = [
@@ -1827,7 +1826,7 @@ mod tests {
             Message::tool("c1", "contents".into()),
             Message::text(
                 Role::User,
-                "[Builder runtime context, not a user request]\npacket",
+                "[Buildog runtime context, not a user request]\npacket",
             ),
         ];
         assert!(

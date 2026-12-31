@@ -36,7 +36,7 @@ pub(super) const WORKTREE_TOOLS: [&str; 9] = [
 pub(crate) const MAX_REPORT_BYTES: usize = 16 * 1024;
 pub(super) const MAX_WORKTREE_DIFF_BYTES: usize = 12 * 1024;
 pub(super) const MAX_WORKTREE_REPORT_BYTES: usize = 24 * 1024;
-pub(super) const CONCLUDE: &str = "[Builder runtime, not a new request] Stop investigating: tools are no longer available. Write your final report now from what you already found. Answer the delegated question as far as the evidence allows, cite paths with line numbers, and state what remains unknown.";
+pub(super) const CONCLUDE: &str = "[Buildog runtime, not a new request] Stop investigating: tools are no longer available. Write your final report now from what you already found. Answer the delegated question as far as the evidence allows, cite paths with line numbers, and state what remains unknown.";
 /// Longest request summary in an evidence report.
 pub(super) const EVIDENCE_REQUEST_BYTES: usize = 200;
 /// Streamed model data reaches the parent at most this often.
@@ -111,7 +111,7 @@ pub(crate) struct IsolationSpec {
 }
 
 /// Build child session parameters, optionally applying a declarative custom
-/// subagent persona (`.builder/agents/*.md`).
+/// subagent persona (`.buildog/agents/*.md`).
 ///
 /// Security invariants:
 /// - A persona marked `read_only: true` always runs in [`ApprovalMode::ReadOnly`]
@@ -414,7 +414,7 @@ mod tests {
             system_prompt: "Inspect carefully.".into(),
             scope: AgentScope::WorkspaceBuilder,
             source_path: PathBuf::from("restricted.md"),
-            display_path: ".builder/agents/restricted.md".into(),
+            display_path: ".buildog/agents/restricted.md".into(),
         };
         let spec =
             isolation_spec_with_custom(SubagentIsolation::Worktree, true, "audit", Some(&persona));

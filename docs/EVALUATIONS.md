@@ -9,7 +9,7 @@ model that you start yourself. Results are graded by code, never by another mode
 cargo run --locked --example retrieval_eval -- eval/retrieval/cases.json
 ```
 
-Set `BUILDER_LOCAL_MODEL_DIR` to an installed MiniLM directory to test search by meaning
+Set `BUILDOG_LOCAL_MODEL_DIR` to an installed MiniLM directory to test search by meaning
 too.
 
 Each case in the file names a project, a question and the lines that should be found:
@@ -42,7 +42,7 @@ there, it was found but ranked too low. If not, it was never found.
 These use the profiles in your configuration directory, and temporary projects.
 
 ```sh
-export BUILDER_LIVE_CONFIG_HOME="$HOME/.config/builder"
+export BUILDOG_LIVE_CONFIG_HOME="$HOME/.config/buildog"
 
 # Continue work after a summary, follow corrections, avoid repeating mistakes
 cargo test --test agent llm_evals::live_behavior_suite -- --ignored --nocapture
@@ -62,16 +62,16 @@ cargo test --test agent review_eval -- --ignored --nocapture
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `BUILDER_EVAL_PROFILE` | default profile | Profile to test |
-| `BUILDER_EVAL_CASE` | all | One case, or a pull request number for `review_eval` |
-| `BUILDER_EVAL_MODE` | `compacted` | `compacted` (prepared summary), `history` or `generated` (the model writes the summaries) |
-| `BUILDER_EVAL_MEMORY` | `off` | Turn memory on |
-| `BUILDER_EVAL_REPEATS` | 1 | Runs per case, up to 10 |
-| `BUILDER_EVAL_TIMEOUT_SECS` | 180 | Time limit per run (`review_eval`: 3600) |
-| `BUILDER_EVAL_REQUEST_TIMEOUT_SECS` | 60 | Time limit per request (`review_eval`: 300) |
-| `BUILDER_EVAL_IDLE_TIMEOUT_SECS` | 45 | Longest silence per request |
-| `BUILDER_EVAL_REPORT` | | Write a JSON report to this new file |
-| `BUILDER_EVAL_TRACE_DIR` | | Save the messages to this new directory |
+| `BUILDOG_EVAL_PROFILE` | default profile | Profile to test |
+| `BUILDOG_EVAL_CASE` | all | One case, or a pull request number for `review_eval` |
+| `BUILDOG_EVAL_MODE` | `compacted` | `compacted` (prepared summary), `history` or `generated` (the model writes the summaries) |
+| `BUILDOG_EVAL_MEMORY` | `off` | Turn memory on |
+| `BUILDOG_EVAL_REPEATS` | 1 | Runs per case, up to 10 |
+| `BUILDOG_EVAL_TIMEOUT_SECS` | 180 | Time limit per run (`review_eval`: 3600) |
+| `BUILDOG_EVAL_REQUEST_TIMEOUT_SECS` | 60 | Time limit per request (`review_eval`: 300) |
+| `BUILDOG_EVAL_IDLE_TIMEOUT_SECS` | 45 | Longest silence per request |
+| `BUILDOG_EVAL_REPORT` | | Write a JSON report to this new file |
+| `BUILDOG_EVAL_TRACE_DIR` | | Save the messages to this new directory |
 
 `live_behavior_suite` reads all of these. `review_eval` reads the profile, case and first
 two time limits. The 128-turn and memory tests read the profile and report. The edit
@@ -80,9 +80,9 @@ test always uses the default profile.
 To compare a model with and without memory and the research tool:
 
 ```sh
-BUILDER_RESEARCH_EVAL_HOME="$HOME/.config/builder" \
-BUILDER_RESEARCH_EVAL_PROFILE=local \
-BUILDER_RESEARCH_EVAL_REPETITIONS=3 \
-BUILDER_RESEARCH_EVAL_OUTPUT=/tmp/research-eval.json \
+BUILDOG_RESEARCH_EVAL_HOME="$HOME/.config/buildog" \
+BUILDOG_RESEARCH_EVAL_PROFILE=local \
+BUILDOG_RESEARCH_EVAL_REPETITIONS=3 \
+BUILDOG_RESEARCH_EVAL_OUTPUT=/tmp/research-eval.json \
   cargo test --test research evals::same_model_baseline_memory_and_research_ablation -- --ignored --nocapture
 ```

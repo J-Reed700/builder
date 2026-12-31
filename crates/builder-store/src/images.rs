@@ -373,8 +373,8 @@ mod tests {
         const MARK: &[u8] = b"expired-picture-marker-5e0c3a91";
         let home = tempfile::tempdir().unwrap();
         let mut store = Store::open(home.path()).unwrap();
-        let database = home.path().join("builder.sqlite3");
-        let wal = home.path().join("builder.sqlite3-wal");
+        let database = home.path().join("buildog.sqlite3");
+        let wal = home.path().join("buildog.sqlite3-wal");
         let keeper = put(&mut store, "keep.png", &blob(&[7u8; 1000]));
         let mut old = Vec::new();
         for n in 0..6u8 {

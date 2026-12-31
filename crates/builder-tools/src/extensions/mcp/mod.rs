@@ -3,13 +3,13 @@
 //! (`2024-11-05`) transports, OAuth/Bearer token refresh, Tools, Resources,
 //! Prompts, and client Roots.
 //!
-//! Discovers optional MCP server configurations from `~/.config/builder/mcp.json`
-//! (user-global) and `<workspace>/.builder/mcp.json` (workspace-local, trust-gated;
+//! Discovers optional MCP server configurations from `~/.config/buildog/mcp.json`
+//! (user-global) and `<workspace>/.buildog/mcp.json` (workspace-local, trust-gated;
 //! user-global entries take precedence and cannot be shadowed by workspace entries).
 //! When no `mcp.json` exists, discovery is a zero-overhead no-op.
 //!
 //! Security & reliability invariants:
-//! - Workspace `.builder/mcp.json` is strictly trust-gated so untrusted
+//! - Workspace `.buildog/mcp.json` is strictly trust-gated so untrusted
 //!   repositories can never spawn stdio servers or connect to remote HTTP/SSE servers.
 //! - Child processes run with [`crate::security::env::apply_scrubbed_env`] plus only the
 //!   explicit per-server `env` overrides declared in `mcp.json`.

@@ -272,7 +272,7 @@ async fn disabled_research_and_verification_cannot_execute_queued_calls_in_trust
                 m.content
                     .as_deref()
                     .unwrap_or("")
-                    .starts_with("Builder research policy:")
+                    .starts_with("Buildog research policy:")
             }));
         } else {
             let operations = research_operations(research.unwrap());

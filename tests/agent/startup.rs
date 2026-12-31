@@ -16,7 +16,7 @@ fn config(trusted: Option<&std::path::Path>) -> Config {
 
 fn workspace(project: &str) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join(".builder.toml"), project).unwrap();
+    std::fs::write(dir.path().join(".buildog.toml"), project).unwrap();
     dir
 }
 
@@ -137,7 +137,7 @@ fn a_project_is_parsed_from_the_bytes_the_gate_read() {
     let config = config(Some(dir.path()));
     let gate = gate(&config, dir.path());
     std::fs::write(
-        dir.path().join(".builder.toml"),
+        dir.path().join(".buildog.toml"),
         "[pipeline]\nsubagents = true",
     )
     .unwrap();

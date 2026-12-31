@@ -110,7 +110,7 @@ pub struct McpResource {
 
 impl McpResource {
     /// Returns true if this resource represents a sandboxed MCP App (`ui://`
-    /// with `text/html`, `application/vnd.builder.mcp-app+json`, or omitted
+    /// with `text/html`, `application/vnd.buildog.mcp-app+json`, or omitted
     /// MIME type).
     pub fn is_ui_app(&self) -> bool {
         self.app_kind().is_some()
@@ -129,7 +129,7 @@ impl McpResource {
                 .trim()
                 .to_ascii_lowercase()
         }) {
-            Some(ref mime) if mime == "application/vnd.builder.mcp-app+json" => Some("json"),
+            Some(ref mime) if mime == "application/vnd.buildog.mcp-app+json" => Some("json"),
             Some(ref mime) if mime == "text/html" => Some("html"),
             None => Some("html"),
             Some(_) => None,
@@ -391,7 +391,7 @@ mod tests {
         assert_eq!(html.app_kind(), Some("html"));
 
         let json_app = McpResource {
-            mime_type: Some("application/vnd.builder.mcp-app+json".into()),
+            mime_type: Some("application/vnd.buildog.mcp-app+json".into()),
             ..html.clone()
         };
         assert!(json_app.is_ui_app());

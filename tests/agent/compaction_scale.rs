@@ -141,11 +141,11 @@ async fn many_user_turns_keep_active_context_bounded() -> Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "real endpoint; requires BUILDER_LIVE_CONFIG_HOME"]
+#[ignore = "real endpoint; requires BUILDOG_LIVE_CONFIG_HOME"]
 async fn live_many_turns_preserve_early_middle_and_recent_findings() -> Result<()> {
-    let config = Config::load(Path::new(&std::env::var("BUILDER_LIVE_CONFIG_HOME")?))?;
+    let config = Config::load(Path::new(&std::env::var("BUILDOG_LIVE_CONFIG_HOME")?))?;
     let (profile_name, mut profile) =
-        config.profile(std::env::var("BUILDER_EVAL_PROFILE").ok().as_deref())?;
+        config.profile(std::env::var("BUILDOG_EVAL_PROFILE").ok().as_deref())?;
     profile.tools = false;
     profile.auto_compact = false;
     profile.pipeline.enabled = false;
@@ -211,7 +211,7 @@ async fn live_many_turns_preserve_early_middle_and_recent_findings() -> Result<(
     }
     let report = json!({"rounds":rounds,"passed":failures.is_empty(),"failures":failures,"before":measurements(&before),"after":measurements(&compacted),"expected":expected,"answer":answer,"memory":compacted.iter().filter_map(|m|m.content.as_deref()).find(|s|s.starts_with("[Source-backed user memory v1]")),"handoff":compacted.iter().filter_map(|m|m.content.as_deref()).find(|s|s.starts_with("[Compacted handoff")),"elapsed_ms":started.elapsed().as_millis()});
     eprintln!("{report}");
-    if let Ok(path) = std::env::var("BUILDER_EVAL_REPORT") {
+    if let Ok(path) = std::env::var("BUILDOG_EVAL_REPORT") {
         use std::io::Write;
         let mut file = std::fs::OpenOptions::new()
             .write(true)

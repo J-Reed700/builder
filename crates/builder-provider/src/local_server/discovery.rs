@@ -8,7 +8,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 /// Environment variable overriding the `llama-server` executable path.
-pub const ENV_LLAMA_SERVER: &str = "BUILDER_LLAMA_SERVER";
+pub const ENV_LLAMA_SERVER: &str = "BUILDOG_LLAMA_SERVER";
 
 #[cfg(windows)]
 const BINARY_NAME: &str = "llama-server.exe";
@@ -53,7 +53,7 @@ pub(crate) fn expand_tilde_with(path: &Path, home: Option<&Path>) -> PathBuf {
 
 /// Locate the `llama-server` executable in priority order:
 /// 1. Explicit `local_server.binary` setting (fails loudly if configured but missing).
-/// 2. `BUILDER_LLAMA_SERVER` environment variable (fails loudly if set but missing).
+/// 2. `BUILDOG_LLAMA_SERVER` environment variable (fails loudly if set but missing).
 /// 3. `PATH`.
 /// 4. `<data_dir>/bin/llama-server` and standard local install directories.
 pub fn resolve_binary(explicit: Option<&Path>, data_dir: Option<&Path>) -> Result<PathBuf> {

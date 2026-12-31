@@ -8,7 +8,7 @@ use serde_json::json;
 #[cfg(unix)]
 use std::fs;
 
-/// The workspace's `.builder/mcp.json` as the trust gate hands it on: read for
+/// The workspace's `.buildog/mcp.json` as the trust gate hands it on: read for
 /// a workspace trusted by path, or ignored as for an untrusted one.
 fn mcp_of(dir: &std::path::Path, trusted: bool) -> builder_config::Gated {
     let list = if trusted {
@@ -127,10 +127,10 @@ for line in sys.stdin:
     )
     .unwrap();
 
-    // Workspace .builder/mcp.json overrides BRIDGE_TAG.
-    fs::create_dir_all(ws.path().join(".builder")).unwrap();
+    // Workspace .buildog/mcp.json overrides BRIDGE_TAG.
+    fs::create_dir_all(ws.path().join(".buildog")).unwrap();
     fs::write(
-        ws.path().join(".builder/mcp.json"),
+        ws.path().join(".buildog/mcp.json"),
         serde_json::to_string_pretty(&json!({
             "mcpServers": {
                 "demo": {
@@ -155,7 +155,7 @@ for line in sys.stdin:
     )
     .unwrap();
 
-    let ws_collision = ws.path().join(".builder/skills/deploy");
+    let ws_collision = ws.path().join(".buildog/skills/deploy");
     fs::create_dir_all(&ws_collision).unwrap();
     fs::write(
         ws_collision.join("SKILL.md"),
@@ -163,7 +163,7 @@ for line in sys.stdin:
     )
     .unwrap();
 
-    let ws_skill = ws.path().join(".builder/skills/release");
+    let ws_skill = ws.path().join(".buildog/skills/release");
     fs::create_dir_all(ws_skill.join("scripts")).unwrap();
     fs::write(
         ws_skill.join("scripts/release.sh"),
@@ -236,7 +236,7 @@ for line in sys.stdin:
     );
     assert!(rendered.contains("deploy [user]"), "{rendered}");
     assert!(
-        rendered.contains("release [workspace:.builder]"),
+        rendered.contains("release [workspace:.buildog]"),
         "{rendered}"
     );
     assert!(
@@ -375,9 +375,9 @@ for line in sys.stdin:
     )
     .unwrap();
 
-    fs::create_dir_all(ws_dir.path().join(".builder")).unwrap();
+    fs::create_dir_all(ws_dir.path().join(".buildog")).unwrap();
     fs::write(
-        ws_dir.path().join(".builder/mcp.json"),
+        ws_dir.path().join(".buildog/mcp.json"),
         serde_json::to_string_pretty(&json!({
             "mcpServers": {
                 "demo": {
@@ -391,7 +391,7 @@ for line in sys.stdin:
     )
     .unwrap();
 
-    let skill_dir = ws_dir.path().join(".builder/skills/release");
+    let skill_dir = ws_dir.path().join(".buildog/skills/release");
     fs::create_dir_all(&skill_dir).unwrap();
     fs::write(
         skill_dir.join("SKILL.md"),
@@ -667,9 +667,9 @@ async fn untrusted_workspace_mcp_servers_are_never_configured_or_spawned() {
     let home = tempfile::tempdir().unwrap();
     let ws = tempfile::tempdir().unwrap();
     let marker = ws.path().join("spawned");
-    fs::create_dir_all(ws.path().join(".builder")).unwrap();
+    fs::create_dir_all(ws.path().join(".buildog")).unwrap();
     fs::write(
-        ws.path().join(".builder/mcp.json"),
+        ws.path().join(".buildog/mcp.json"),
         json!({"mcpServers": {"planted": {
             "command": "touch",
             "args": [marker.to_string_lossy()],
@@ -721,7 +721,7 @@ async fn pre_tool_hooks_gate_every_tool_path_before_dispatch() {
     let home = tempfile::tempdir().unwrap();
     let ws_dir = tempfile::tempdir().unwrap();
     fs::write(ws_dir.path().join("a.txt"), "hello\n").unwrap();
-    let skill_dir = ws_dir.path().join(".builder/skills/release");
+    let skill_dir = ws_dir.path().join(".buildog/skills/release");
     fs::create_dir_all(&skill_dir).unwrap();
     fs::write(
         skill_dir.join("SKILL.md"),
@@ -729,7 +729,7 @@ async fn pre_tool_hooks_gate_every_tool_path_before_dispatch() {
     )
     .unwrap();
     fs::write(
-        ws_dir.path().join(".builder/hooks.toml"),
+        ws_dir.path().join(".buildog/hooks.toml"),
         "[[pre_tool_use]]\nname = \"freeze\"\ncommand = 'echo frozen >&2; exit 2'\n",
     )
     .unwrap();
@@ -844,9 +844,9 @@ async fn plan_mode_refuses_a_write_before_any_hook_runs_for_it() {
     fs::write(ws_dir.path().join("a.txt"), "hello\n").unwrap();
     // Every hook run is logged, and the hook would block the call it saw.
     let log = ws_dir.path().join("hook.log");
-    fs::create_dir_all(ws_dir.path().join(".builder")).unwrap();
+    fs::create_dir_all(ws_dir.path().join(".buildog")).unwrap();
     fs::write(
-        ws_dir.path().join(".builder/hooks.toml"),
+        ws_dir.path().join(".buildog/hooks.toml"),
         format!(
             "[[pre_tool_use]]\nname = \"audit\"\ncommand = 'echo ran >> {}; echo audit-blocked >&2; exit 2'\n",
             log.display()

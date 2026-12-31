@@ -421,7 +421,7 @@ pub fn validate_allowed_domain(entry: &str) -> Result<String> {
 /// The `[sandbox]` table: whether shell commands run in the OS sandbox,
 /// whether that sandbox may use the network, extra host path binds, and
 /// domain-allowlisted egress proxy domains. Unset leaves the default (off,
-/// no network); the `BUILDER_SANDBOX` and `BUILDER_SANDBOX_NETWORK`
+/// no network); the `BUILDOG_SANDBOX` and `BUILDOG_SANDBOX_NETWORK`
 /// environment variables, when set, win over it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]

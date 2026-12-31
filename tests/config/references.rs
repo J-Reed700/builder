@@ -14,7 +14,7 @@ profile = "clod"
 
 fn builder(home: &Path, args: &[&str]) -> Output {
     std::process::Command::new(env!("CARGO_BIN_EXE_buildog"))
-        .env_remove("BUILDER_HOME")
+        .env_remove("BUILDOG_HOME")
         .arg("--home")
         .arg(home)
         .arg("-C")

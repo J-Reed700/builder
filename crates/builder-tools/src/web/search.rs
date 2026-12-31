@@ -84,46 +84,46 @@ pub async fn web_search_with_backend(
 }
 
 /// Select the default search backend from environment configuration:
-/// 1. Explicit `BUILDER_WEB_SEARCH_PROVIDER` (`duckduckgo`, `tavily`, `brave`, `bing`, `searxng`)
+/// 1. Explicit `BUILDOG_WEB_SEARCH_PROVIDER` (`duckduckgo`, `tavily`, `brave`, `bing`, `searxng`)
 /// 2. Auto-detect configured API keys / endpoint (`TAVILY_API_KEY`, `BRAVE_SEARCH_API_KEY`,
-///    `BING_SEARCH_API_KEY`, `BUILDER_SEARXNG_URL` / `SEARXNG_URL`)
+///    `BING_SEARCH_API_KEY`, `BUILDOG_SEARXNG_URL` / `SEARXNG_URL`)
 /// 3. Zero-API-key `DuckDuckGoBackend` fallback.
 pub fn default_search_backend() -> Result<Box<dyn SearchBackend>> {
-    let provider = env_non_empty("BUILDER_WEB_SEARCH_PROVIDER").map(|s| s.to_ascii_lowercase());
+    let provider = env_non_empty("BUILDOG_WEB_SEARCH_PROVIDER").map(|s| s.to_ascii_lowercase());
     let tavily_key =
-        env_non_empty("TAVILY_API_KEY").or_else(|| env_non_empty("BUILDER_TAVILY_API_KEY"));
+        env_non_empty("TAVILY_API_KEY").or_else(|| env_non_empty("BUILDOG_TAVILY_API_KEY"));
     let brave_key =
-        env_non_empty("BRAVE_SEARCH_API_KEY").or_else(|| env_non_empty("BUILDER_BRAVE_API_KEY"));
+        env_non_empty("BRAVE_SEARCH_API_KEY").or_else(|| env_non_empty("BUILDOG_BRAVE_API_KEY"));
     let bing_key =
-        env_non_empty("BING_SEARCH_API_KEY").or_else(|| env_non_empty("BUILDER_BING_API_KEY"));
-    let searxng_url = env_non_empty("BUILDER_SEARXNG_URL").or_else(|| env_non_empty("SEARXNG_URL"));
+        env_non_empty("BING_SEARCH_API_KEY").or_else(|| env_non_empty("BUILDOG_BING_API_KEY"));
+    let searxng_url = env_non_empty("BUILDOG_SEARXNG_URL").or_else(|| env_non_empty("SEARXNG_URL"));
 
     match provider.as_deref() {
         Some("duckduckgo" | "ddg") => Ok(Box::new(DuckDuckGoBackend::new())),
         Some("tavily") => {
             let key = tavily_key
-                .context("TAVILY_API_KEY is required when BUILDER_WEB_SEARCH_PROVIDER=tavily")?;
+                .context("TAVILY_API_KEY is required when BUILDOG_WEB_SEARCH_PROVIDER=tavily")?;
             Ok(Box::new(TavilyBackend::new(key)))
         }
         Some("brave") => {
             let key = brave_key.context(
-                "BRAVE_SEARCH_API_KEY is required when BUILDER_WEB_SEARCH_PROVIDER=brave",
+                "BRAVE_SEARCH_API_KEY is required when BUILDOG_WEB_SEARCH_PROVIDER=brave",
             )?;
             Ok(Box::new(BraveBackend::new(key)))
         }
         Some("bing") => {
             let key = bing_key
-                .context("BING_SEARCH_API_KEY is required when BUILDER_WEB_SEARCH_PROVIDER=bing")?;
+                .context("BING_SEARCH_API_KEY is required when BUILDOG_WEB_SEARCH_PROVIDER=bing")?;
             Ok(Box::new(BingBackend::new(key)))
         }
         Some("searxng") => {
             let url = searxng_url.context(
-                "BUILDER_SEARXNG_URL is required when BUILDER_WEB_SEARCH_PROVIDER=searxng",
+                "BUILDOG_SEARXNG_URL is required when BUILDOG_WEB_SEARCH_PROVIDER=searxng",
             )?;
             Ok(Box::new(SearxngBackend::new(url)?))
         }
         Some(other) => bail!(
-            "Unknown BUILDER_WEB_SEARCH_PROVIDER `{other}`; expected one of: duckduckgo, tavily, brave, bing, searxng"
+            "Unknown BUILDOG_WEB_SEARCH_PROVIDER `{other}`; expected one of: duckduckgo, tavily, brave, bing, searxng"
         ),
         None => {
             if let Some(key) = tavily_key {

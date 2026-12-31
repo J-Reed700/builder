@@ -458,7 +458,7 @@ fn a_header_read_from_the_environment_is_resolved_and_a_missing_variable_is_name
 
     profile
         .env_headers
-        .insert("X-Tenant".into(), "BUILDER_TEST_MISSING_ENV_VAR_999".into());
+        .insert("X-Tenant".into(), "BUILDOG_TEST_MISSING_ENV_VAR_999".into());
     let error = format!(
         "{:#}",
         Endpoint::new(profile)
@@ -466,7 +466,7 @@ fn a_header_read_from_the_environment_is_resolved_and_a_missing_variable_is_name
             .expect("a missing variable fails")
     );
     assert!(
-        error.contains("BUILDER_TEST_MISSING_ENV_VAR_999") && error.contains("X-Tenant"),
+        error.contains("BUILDOG_TEST_MISSING_ENV_VAR_999") && error.contains("X-Tenant"),
         "{error}"
     );
 }

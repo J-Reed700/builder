@@ -9,6 +9,8 @@ pub const HIDDEN_HOME_DIRS: &[&str] = &[
     ".config/gcloud",
     ".config/gh",
     ".config/hub",
+    // Provider keys that `buildog migrate` leaves in Builder's old directory.
+    ".config/builder",
     ".kube",
     ".docker",
     ".gnupg",
@@ -17,7 +19,7 @@ pub const HIDDEN_HOME_DIRS: &[&str] = &[
 ];
 
 /// Credential directories under `$XDG_CONFIG_HOME` when set outside `$HOME/.config`.
-pub const HIDDEN_XDG_CONFIG_DIRS: &[&str] = &["gcloud", "gh", "hub"];
+pub const HIDDEN_XDG_CONFIG_DIRS: &[&str] = &["gcloud", "gh", "hub", "builder"];
 
 /// Credential files under `$CARGO_HOME` when set outside `$HOME/.cargo`.
 pub const HIDDEN_CARGO_FILES: &[&str] = &["credentials.toml", "credentials"];
@@ -105,10 +107,13 @@ pub fn is_sensitive_path_pair(parent: &str, child: &str) -> bool {
         (".aws", "credentials" | "config" | "sso")
             | (".docker", "config.json")
             | (".kube", "config")
-            | (".config", "gcloud" | "hub")
+            | (".config", "gcloud" | "hub" | "builder")
             | ("gh", "hosts.yml")
             | (".cargo", "credentials" | "credentials.toml")
-            | (".builder", "config.local.toml" | "hooks.toml" | "mcp.json")
+            | (
+                ".buildog" | ".builder",
+                "config.local.toml" | "hooks.toml" | "mcp.json"
+            )
     ) || (parent == ".ssh"
         && !child.ends_with(".pub")
         && child != "known_hosts"

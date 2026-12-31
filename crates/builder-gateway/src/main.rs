@@ -5,23 +5,23 @@ use std::{net::SocketAddr, path::PathBuf};
 #[tokio::main]
 async fn main() {
     if let Err(error) = run().await {
-        eprintln!("builder-gateway: {error:#}");
+        eprintln!("buildog-gateway: {error:#}");
         std::process::exit(1);
     }
 }
 
 async fn run() -> Result<()> {
-    let listen: SocketAddr = environment("BUILDER_GATEWAY_LISTEN", "0.0.0.0:8080")
+    let listen: SocketAddr = environment("BUILDOG_GATEWAY_LISTEN", "0.0.0.0:8080")
         .parse()
-        .context("BUILDER_GATEWAY_LISTEN must be an IP address and port")?;
-    let origin = environment("BUILDER_GATEWAY_ORIGIN", "http://127.0.0.1:8080");
-    let identity_header = environment("BUILDER_GATEWAY_AUTH_HEADER", "Remote-User");
-    let proxy_secret = optional_environment("BUILDER_GATEWAY_PROXY_SECRET");
-    let proxy_secret_header = optional_environment("BUILDER_GATEWAY_PROXY_SECRET_HEADER");
-    let trusted_proxies = optional_environment("BUILDER_GATEWAY_TRUSTED_PROXIES")
+        .context("BUILDOG_GATEWAY_LISTEN must be an IP address and port")?;
+    let origin = environment("BUILDOG_GATEWAY_ORIGIN", "http://127.0.0.1:8080");
+    let identity_header = environment("BUILDOG_GATEWAY_AUTH_HEADER", "Remote-User");
+    let proxy_secret = optional_environment("BUILDOG_GATEWAY_PROXY_SECRET");
+    let proxy_secret_header = optional_environment("BUILDOG_GATEWAY_PROXY_SECRET_HEADER");
+    let trusted_proxies = optional_environment("BUILDOG_GATEWAY_TRUSTED_PROXIES")
         .into_iter()
         .collect();
-    let data = PathBuf::from(environment("BUILDER_GATEWAY_DATA", "/data"));
+    let data = PathBuf::from(environment("BUILDOG_GATEWAY_DATA", "/data"));
     let gateway = Gateway::new(GatewayOptions {
         origin,
         identity_header: (identity_header != "none").then_some(identity_header),
@@ -31,7 +31,7 @@ async fn run() -> Result<()> {
         data,
     })?;
     if let Some(warning) = gateway.security_warning() {
-        eprintln!("builder-gateway: {warning}");
+        eprintln!("buildog-gateway: {warning}");
     }
     let listener = tokio::net::TcpListener::bind(listen).await?;
     eprintln!(

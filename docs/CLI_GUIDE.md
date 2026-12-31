@@ -29,6 +29,7 @@
 | `buildog schedule ...`, `buildog daemon` | Manage and run [scheduled tasks](SCHEDULING.md) |
 | `buildog remote`, `buildog remote connect URL` | Use Buildog in a [browser](REMOTE_CONTROL.md) |
 | `buildog acp` | Serve an editor over the Agent Client Protocol (stdin/stdout) |
+| `buildog migrate [--dry-run] [--move] [--project [PATH]]` | Copy or move legacy `builder` config, sessions, and project files into Buildog |
 
 Options for any command:
 
@@ -46,7 +47,7 @@ Options for any command:
 | `--auto` | Same as `--approval trust` |
 | `--max-rounds N` | Stop after this many model calls |
 | `--plain` | Plain line prompt; `NO_COLOR` turns off color |
-| `--home DIR` | Keep configuration and data in this directory (or set `BUILDER_HOME`) |
+| `--home DIR` | Keep configuration and data in this directory (or set `BUILDOG_HOME`) |
 
 ### Scripting
 
@@ -125,7 +126,7 @@ allow specific tools and commands under [Permissions](#permissions).
 `/undo` and `/rewind` put back files that Buildog's edit tools changed. In a git
 repository they also put back what shell commands changed, except ignored files,
 symlinks, nested repositories and very large files. If you edited a file since,
-your version is copied to `.builder/backups/` first. File permissions are not
+your version is copied to `.buildog/backups/` first. File permissions are not
 restored.
 
 ### Images
@@ -140,8 +141,8 @@ Unused images are deleted after `image_retention_days` (default 30; 0 keeps them
 
 | What | Where |
 | --- | --- |
-| Settings, hooks, MCP servers, skills | `~/.config/builder` |
-| Sessions, indexes, local models | `~/Library/Application Support/dev.builder.builder` (macOS), `~/.local/share/builder` (Linux) |
+| Settings, hooks, MCP servers, skills | `~/.config/buildog` |
+| Sessions, indexes, local models | `~/Library/Application Support/dev.buildog.buildog` (macOS), `~/.local/share/buildog` (Linux) |
 
 ```sh
 buildog config init | validate | show [--effective]
@@ -230,8 +231,8 @@ and approvals, so nothing meant for one server reaches another.
 
 ### Project settings
 
-A [trusted](#trusting-a-repository) repository can set these in `.builder.toml`,
-`.builder/config.toml` or `.builder/config.local.toml`:
+A [trusted](#trusting-a-repository) repository can set these in `.buildog.toml`,
+`.buildog/config.toml` or `.buildog/config.local.toml`:
 
 ```toml
 default_profile = "claude"                   # one of your own profiles
@@ -355,7 +356,7 @@ and image support.
 
 - A file has to be read before it is edited, and an edit fails if the file changed
   since.
-- Long output is cut, and the full text is saved under `.builder/tool-outputs/`.
+- Long output is cut, and the full text is saved under `.buildog/tool-outputs/`.
 - Commands have no time limit unless `pipeline.command_timeout_secs` is set.
 - `shell_logs` can wait for a background command to finish, up to 10 minutes per call.
 - `web_search` uses DuckDuckGo. To use another service, set `TAVILY_API_KEY`,
@@ -399,8 +400,8 @@ limit.
 
 ### Trusting a repository
 
-A repository can contain settings that run commands: `.builder.toml` and
-`.builder/` files for configuration, hooks, MCP servers, skills, commands and
+A repository can contain settings that run commands: `.buildog.toml` and
+`.buildog/` files for configuration, hooks, MCP servers, skills, commands and
 agents. Buildog ignores them until you accept them, at startup or with
 `buildog trust`. If the settings, hooks or MCP file changes, you are asked again.
 
@@ -415,24 +416,24 @@ extra_ro_binds = ["/opt/data"]           # more paths to read
 extra_rw_binds = ["/var/tmp/build"]      # more paths to write
 ```
 
-`BUILDER_SANDBOX=1` and `BUILDER_SANDBOX_NETWORK=1` do the same for one run.
+`BUILDOG_SANDBOX=1` and `BUILDOG_SANDBOX_NETWORK=1` do the same for one run.
 
 Commands can then write only to the project and a temporary directory, have no
 network, and can't read credentials such as `~/.ssh` and `~/.aws`. Inside the
-project, `.builder`, `.git/hooks` and `.git/config` are read-only, so `git config`
+project, `.buildog`, `.git/hooks` and `.git/config` are read-only, so `git config`
 fails. Linux uses `bwrap`, which you need to install, and macOS uses its built-in
 `sandbox-exec`. If the sandbox can't start, commands are refused.
 
 ## Instructions and extensions
 
-Files in `~/.config/builder` apply everywhere. The same files under a project's
-`.builder/` apply there, once you [trust](#trusting-a-repository) it.
+Files in `~/.config/buildog` apply everywhere. The same files under a project's
+`.buildog/` apply there, once you [trust](#trusting-a-repository) it.
 
 ### Instructions
 
 Buildog reads `AGENTS.md` and `CLAUDE.md` from the project root, and from other
 directories when it touches files there. No trust is needed. Rules in
-`.builder/rules/*.md` apply to matching files:
+`.buildog/rules/*.md` apply to matching files:
 
 ```markdown
 ---

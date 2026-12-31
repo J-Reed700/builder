@@ -326,11 +326,11 @@ mod tests {
     #[test]
     fn a_missing_variable_names_itself_in_the_error() {
         for value in [
-            "env:BUILDER_TEST_UNSET_VAR",
-            "Bearer ${BUILDER_TEST_UNSET_VAR}",
+            "env:BUILDOG_TEST_UNSET_VAR",
+            "Bearer ${BUILDOG_TEST_UNSET_VAR}",
         ] {
             let error = literal(value).resolve().unwrap_err().to_string();
-            assert!(error.contains("BUILDER_TEST_UNSET_VAR"), "{error}");
+            assert!(error.contains("BUILDOG_TEST_UNSET_VAR"), "{error}");
         }
     }
 

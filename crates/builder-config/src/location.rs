@@ -7,9 +7,9 @@ use std::{
 };
 
 /// Builder's user configuration directory: the single place it is resolved.
-/// An explicit `override_home` (`--home` or `BUILDER_HOME`, which the CLI
+/// An explicit `override_home` (`--home` or `BUILDOG_HOME`, which the CLI
 /// merges into one option) wins, then an absolute `XDG_CONFIG_HOME` plus
-/// `builder`, then `~/.config/builder`. Everything that reads or protects user
+/// `buildog`, then `~/.config/buildog`. Everything that reads or protects user
 /// configuration (config, hooks, MCP servers, skills, file-tool policy, the
 /// sandbox's hidden list) takes this resolved path instead of recomputing it.
 pub fn directory(override_home: Option<&Path>) -> Result<PathBuf> {
@@ -17,7 +17,7 @@ pub fn directory(override_home: Option<&Path>) -> Result<PathBuf> {
         return Ok(path.to_owned());
     }
     let base =
-        directories::BaseDirs::new().context("Cannot find user directory; set BUILDER_HOME")?;
+        directories::BaseDirs::new().context("Cannot find user directory; set BUILDOG_HOME")?;
     directory_from(
         base.home_dir(),
         std::env::var_os("XDG_CONFIG_HOME")
@@ -25,15 +25,38 @@ pub fn directory(override_home: Option<&Path>) -> Result<PathBuf> {
             .map(Path::new),
     )
 }
+
+/// Legacy pre-rename Builder configuration directory (`~/.config/builder` or
+/// `$XDG_CONFIG_HOME/builder`, or what `BUILDER_HOME` still names), for
+/// `buildog migrate` and the notice that points to it.
+pub fn legacy_directory() -> Result<PathBuf> {
+    if let Some(path) = crate::legacy_home_override() {
+        return Ok(path);
+    }
+    let base =
+        directories::BaseDirs::new().context("Cannot find user directory; set BUILDOG_HOME")?;
+    directory_from_named(
+        base.home_dir(),
+        std::env::var_os("XDG_CONFIG_HOME")
+            .as_deref()
+            .map(Path::new),
+        "builder",
+    )
+}
+
 fn directory_from(user: &Path, xdg: Option<&Path>) -> Result<PathBuf> {
+    directory_from_named(user, xdg, "buildog")
+}
+
+fn directory_from_named(user: &Path, xdg: Option<&Path>, app: &str) -> Result<PathBuf> {
     if let Some(path) = xdg.filter(|p| !p.as_os_str().is_empty()) {
         ensure!(
             path.is_absolute(),
             "XDG_CONFIG_HOME must be an absolute directory"
         );
-        Ok(path.join("builder"))
+        Ok(path.join(app))
     } else {
-        Ok(user.join(".config").join("builder"))
+        Ok(user.join(".config").join(app))
     }
 }
 
@@ -107,11 +130,11 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         assert_eq!(
             directory_from(root.path(), None).unwrap(),
-            root.path().join(".config/builder")
+            root.path().join(".config/buildog")
         );
         assert_eq!(
             directory_from(root.path(), Some(root.path())).unwrap(),
-            root.path().join("builder")
+            root.path().join("buildog")
         );
         assert!(directory_from(root.path(), Some(Path::new("relative"))).is_err());
         assert_eq!(directory(Some(root.path())).unwrap(), root.path());
@@ -122,7 +145,7 @@ mod tests {
         let new = tempfile::tempdir().unwrap();
         let source = "# Keep my comments\ndefault_profile='private'\n[profiles.private]\nbase_url='https://example.com/v1'\nmodel='model'\n[profiles.private.headers]\nAuthorization='Basic fixture'\n";
         std::fs::write(old.path().join("config.toml"), source).unwrap();
-        std::fs::write(old.path().join("builder.sqlite3"), b"untouched fixture").unwrap();
+        std::fs::write(old.path().join("buildog.sqlite3"), b"untouched fixture").unwrap();
         assert!(migrate_legacy(old.path(), new.path()).unwrap());
         assert_eq!(
             std::fs::read_to_string(new.path().join("config.toml")).unwrap(),
@@ -133,7 +156,7 @@ mod tests {
             source
         );
         assert_eq!(
-            std::fs::read(old.path().join("builder.sqlite3")).unwrap(),
+            std::fs::read(old.path().join("buildog.sqlite3")).unwrap(),
             b"untouched fixture"
         );
         std::fs::write(new.path().join("config.toml"), "new user config").unwrap();

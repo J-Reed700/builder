@@ -1,5 +1,5 @@
 //! What `/review` reviews, gathered by Builder rather than the model: the
-//! diff, and a detached checkout of its head under `.builder/worktrees`. The
+//! diff, and a detached checkout of its head under `.buildog/worktrees`. The
 //! user's checkout is never switched, stashed or written; fetching a pull
 //! request adds objects to the repository and updates `origin`'s tracking
 //! ref of its base, as any `git fetch` does.

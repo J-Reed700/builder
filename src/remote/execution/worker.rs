@@ -40,7 +40,7 @@ pub(super) fn spawn_worker(
     permit: tokio::sync::OwnedSemaphorePermit,
 ) -> std::io::Result<()> {
     std::thread::Builder::new()
-        .name("builder-remote".into())
+        .name("buildog-remote".into())
         .stack_size(WORKER_STACK_BYTES)
         .spawn(move || {
             let finish = FinishRun(run.clone());

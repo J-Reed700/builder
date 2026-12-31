@@ -3,9 +3,9 @@
 
 use std::path::{Path, PathBuf};
 
-/// Validate an extension root directory (e.g. `<home>/skills`, `<ws>/.builder/commands`)
+/// Validate an extension root directory (e.g. `<home>/skills`, `<ws>/.buildog/commands`)
 /// without following symlinks on either the directory itself or its parent
-/// workspace container (`.builder` / `.agents`).
+/// workspace container (`.buildog` / `.agents`).
 ///
 /// Returns:
 /// - `Ok(Some(canonical_root))` when the directory exists and is safe to scan.
@@ -57,7 +57,7 @@ pub(super) fn collapse_whitespace(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Format a user-facing relative or `~/.config/builder/...` path for an extension file.
+/// Format a user-facing relative or `~/.config/buildog/...` path for an extension file.
 pub(super) fn format_display_path(
     file: &Path,
     workspace_root: Option<&Path>,
@@ -70,7 +70,7 @@ pub(super) fn format_display_path(
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or(fallback_name);
-        return format!("~/.config/builder/{user_subdir}/{name}");
+        return format!("~/.config/buildog/{user_subdir}/{name}");
     }
     if let Some(ws) = workspace_root
         && let Ok(canon_ws) = dunce::canonicalize(ws)
