@@ -9,6 +9,8 @@ mod set;
 
 pub(crate) use args::split_args;
 pub(crate) use effort::handle_effort_command;
-pub(crate) use gate::{await_gate_swap, await_gate_swap_with_label, prewarm_gate_if_needed};
+pub(crate) use gate::{
+    await_gate_swap, await_gate_swap_with_label, cancelled_by_key, prewarm_gate_if_needed,
+};
 pub(crate) use model::{handle_model_command, served_ids};
 pub(super) use set::handle_set_command;

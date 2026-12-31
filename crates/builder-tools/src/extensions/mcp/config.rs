@@ -270,6 +270,10 @@ impl McpServerConfig {
 pub struct McpConfig {
     #[serde(rename = "mcpServers", alias = "mcp_servers")]
     pub mcp_servers: BTreeMap<String, McpServerConfig>,
+    /// Non-fatal diagnostics recorded while loading/merging (e.g. a workspace
+    /// server ignored because it would shadow a user-global server).
+    #[serde(skip)]
+    pub warnings: Vec<String>,
 }
 
 impl McpConfig {
@@ -337,6 +341,33 @@ impl McpConfig {
         for (name, server) in override_cfg.mcp_servers {
             self.mcp_servers.insert(name, server);
         }
+        self.warnings.extend(override_cfg.warnings);
+    }
+
+    /// Merge workspace entries into `self` without allowing them to shadow
+    /// existing user-global server names. Any attempted shadow is ignored and
+    /// recorded in [`Self::warnings`].
+    pub fn merge_workspace(&mut self, workspace_cfg: Self) {
+        use std::collections::btree_map::Entry;
+        for (name, server) in workspace_cfg.mcp_servers {
+            match self.mcp_servers.entry(name) {
+                Entry::Occupied(occupied) => {
+                    self.warnings.push(format!(
+                        "Ignored workspace MCP server '{}' from {MCP_FILE} because it would shadow a user-global MCP server",
+                        occupied.key()
+                    ));
+                }
+                Entry::Vacant(vacant) => {
+                    vacant.insert(server);
+                }
+            }
+        }
+        self.warnings.extend(workspace_cfg.warnings);
+    }
+
+    /// Non-fatal warnings recorded when loading/merging MCP configuration.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
     }
 
     /// Load and merge MCP configs from the optional `user_config_dir`
@@ -345,9 +376,11 @@ impl McpConfig {
     /// [`MCP_FILE`], which is nothing for an untrusted workspace. A workspace
     /// file that was refused (a link, too large) is an error.
     ///
-    /// Missing files are ignored cleanly. Workspace entries override user-global
-    /// entries with the same server name. Untrusted repositories can never
-    /// configure or connect either stdio or remote MCP servers.
+    /// Missing files are ignored cleanly. User-global entries take precedence
+    /// and cannot be shadowed by workspace entries of the same server name
+    /// (matching skills, custom commands, and custom agents). Untrusted
+    /// repositories can never configure or connect either stdio or remote MCP
+    /// servers.
     pub fn load(user_config_dir: Option<&Path>, workspace: &Gated) -> Result<Self> {
         let mut combined = Self::default();
 
@@ -361,7 +394,7 @@ impl McpConfig {
         if let Some(raw) = workspace.text(format_args!("MCP config {MCP_FILE}"))? {
             let cfg = Self::from_json(raw)
                 .with_context(|| format!("Failed to parse MCP config {MCP_FILE}"))?;
-            combined.merge(cfg);
+            combined.merge_workspace(cfg);
         }
 
         combined.validate()?;

@@ -40,12 +40,12 @@ pub fn manage(notes: &mut dyn Memories, settings: &MemorySettings, plain: bool) 
     loop {
         let (columns, rows) = terminal::size()?;
         let body = menu::dialog_area(columns, rows);
-        let rows = body.height.saturating_sub(2).max(8);
-        state.fit(rows);
+        let body_rows = body.height.saturating_sub(2).max(8);
+        state.fit(body_rows);
         let paint = |area: Rect, buf: &mut Buffer, active_theme: theme::Theme, styled: bool| {
             let ink = Ink::new(active_theme, styled);
             let width = area.width.saturating_sub(4).clamp(40, 120);
-            let lines = render_manager(&state, usize::from(width) - 2, rows);
+            let lines = render_manager(&state, usize::from(width) - 2, body_rows);
             let height = (lines.len() as u16 + 2).min(area.height).max(6);
             let title = Title {
                 mark: "◆",

@@ -552,6 +552,7 @@ async fn message_subagent(
                 message,
                 profile,
                 workspace,
+                tool_filter: None,
                 provider,
                 gate_active,
             },

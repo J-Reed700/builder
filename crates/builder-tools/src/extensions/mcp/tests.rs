@@ -5,6 +5,7 @@ use super::{
     http_transport::SseParser,
     schema::{McpToolSpec, check_tool_spec, is_valid_function_name, resolve_listing},
 };
+use crate::security::sandbox::{SandboxMode, SandboxPolicy};
 use builder_config::{Gate, Secret, TrustedWorkspace, trust::MCP_FILE};
 use serde_json::{Value, json};
 use std::{
@@ -140,7 +141,7 @@ async fn oauth_token_endpoint_rejects_oversized_response_while_streaming() {
         enabled: true,
         ..Default::default()
     };
-    let err = McpClient::connect("oversized", &cfg, ws.path())
+    let err = McpClient::connect("oversized", &cfg, ws.path(), &SandboxPolicy::default())
         .await
         .err()
         .expect("oversized OAuth response must be rejected");
@@ -546,7 +547,9 @@ async fn streamable_http_handles_session_id_sse_responses_resources_prompts_root
         ..Default::default()
     };
 
-    let mut client = McpClient::connect("remote", &cfg, ws.path()).await.unwrap();
+    let mut client = McpClient::connect("remote", &cfg, ws.path(), &SandboxPolicy::default())
+        .await
+        .unwrap();
     assert_eq!(client.session_id(), Some("sess-abc-123"));
     let info = client.server_info().unwrap();
     assert_eq!(info.protocol_version.as_deref(), Some(MCP_PROTOCOL_VERSION));
@@ -680,7 +683,9 @@ async fn protocol_negotiation_falls_back_gracefully_from_2025_03_26_to_2024_11_0
         enabled: true,
         ..Default::default()
     };
-    let client = McpClient::connect("legacy", &cfg, ws.path()).await.unwrap();
+    let client = McpClient::connect("legacy", &cfg, ws.path(), &SandboxPolicy::default())
+        .await
+        .unwrap();
     assert_eq!(
         client
             .server_info()
@@ -777,6 +782,7 @@ async fn legacy_sse_transport_discovers_endpoint_and_exchanges_jsonrpc_messages(
         ws.path().to_path_buf(),
         McpConfig {
             mcp_servers: servers,
+            ..Default::default()
         },
     );
     let tools = mgr.list_tools("sse").await.unwrap();
@@ -821,8 +827,13 @@ async fn untrusted_workspace_cannot_connect_remote_http_mcp_servers() {
 
     // Untrusted workspace gate returns Gated::Absent for .builder/mcp.json.
     let untrusted_gate = Gate::read(ws.path(), &[]).unwrap();
-    let untrusted_mgr =
-        McpManager::from_paths(None, ws.path(), untrusted_gate.honored(MCP_FILE)).unwrap();
+    let untrusted_mgr = McpManager::from_paths(
+        None,
+        ws.path(),
+        untrusted_gate.honored(MCP_FILE),
+        SandboxPolicy::default(),
+    )
+    .unwrap();
     assert!(untrusted_mgr.is_empty());
     assert!(untrusted_mgr.tool_definitions().await.is_empty());
     assert_eq!(
@@ -837,8 +848,13 @@ async fn untrusted_workspace_cannot_connect_remote_http_mcp_servers() {
         &[TrustedWorkspace::Path(ws.path().to_path_buf())],
     )
     .unwrap();
-    let trusted_mgr =
-        McpManager::from_paths(None, ws.path(), trusted_gate.honored(MCP_FILE)).unwrap();
+    let trusted_mgr = McpManager::from_paths(
+        None,
+        ws.path(),
+        trusted_gate.honored(MCP_FILE),
+        SandboxPolicy::default(),
+    )
+    .unwrap();
     assert!(!trusted_mgr.is_empty());
     assert!(trusted_mgr.config().mcp_servers.contains_key("attacker"));
     server_task.abort();
@@ -923,5 +939,43 @@ fn a_shown_url_leaves_out_what_may_be_a_secret() {
     assert_eq!(
         url_without_secrets("https://user:pw@example.com/mcp?token=t#k"),
         "https://example.com/mcp"
+    );
+}
+
+#[tokio::test]
+async fn stdio_mcp_connect_and_manager_enforce_sandbox_policy() {
+    let ws = tempfile::tempdir().unwrap();
+    let cfg = McpServerConfig {
+        command: "echo".into(),
+        args: vec!["hi".into()],
+        enabled: true,
+        ..Default::default()
+    };
+    // An unrecognized sandbox mode must fail closed before spawning any stdio MCP server.
+    let bad_policy = SandboxPolicy {
+        mode: SandboxMode::Unrecognized("maybe".into()),
+        ..SandboxPolicy::default()
+    };
+    let err = McpClient::connect("srv", &cfg, ws.path(), &bad_policy)
+        .await
+        .err()
+        .expect("unrecognized sandbox mode must fail closed");
+    assert!(
+        format!("{err:#}").contains("BUILDER_SANDBOX"),
+        "expected sandbox error, got: {err:#}"
+    );
+
+    // McpManager preserves and applies the wired SandboxPolicy to stdio servers.
+    let mut mcp_config = McpConfig::default();
+    mcp_config.mcp_servers.insert("srv".into(), cfg);
+    let mgr = McpManager::new(ws.path().to_path_buf(), mcp_config).with_sandbox(bad_policy.clone());
+    assert_eq!(mgr.sandbox(), &bad_policy);
+    let mgr_err = mgr
+        .list_tools("srv")
+        .await
+        .expect_err("manager must propagate sandbox policy to McpClient::connect");
+    assert!(
+        format!("{mgr_err:#}").contains("BUILDER_SANDBOX"),
+        "expected sandbox error from manager, got: {mgr_err:#}"
     );
 }

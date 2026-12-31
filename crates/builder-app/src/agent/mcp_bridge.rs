@@ -6,6 +6,7 @@
 
 use anyhow::Result;
 use builder_tools::{
+    SandboxPolicy,
     extensions::agents::{AgentRegistry, AgentWarning, CustomAgent},
     extensions::commands::{CommandRegistry, CommandWarning, CustomCommand},
     extensions::mcp::{
@@ -158,19 +159,27 @@ impl ExtensionRuntime {
         workspace_root: &Path,
         workspace_mcp: &builder_config::Gated,
     ) -> Result<Self> {
-        Self::load_with_trust(builder_home, workspace_root, workspace_mcp, true)
+        Self::load_with_trust(
+            builder_home,
+            workspace_root,
+            workspace_mcp,
+            true,
+            SandboxPolicy::default(),
+        )
     }
 
     /// Discover MCP servers, `SKILL.md` skills, `.builder/commands/*.md` custom
     /// commands, and `.builder/agents/*.md` custom subagents while gating all
-    /// workspace discovery on `workspace_trusted` (`gate.is_trusted()`).
+    /// workspace discovery on `workspace_trusted` (`gate.is_trusted()`), and
+    /// applying `sandbox` to stdio MCP server processes.
     pub fn load_with_trust(
         builder_home: Option<&Path>,
         workspace_root: &Path,
         workspace_mcp: &builder_config::Gated,
         workspace_trusted: bool,
+        sandbox: SandboxPolicy,
     ) -> Result<Self> {
-        let mcp = McpManager::from_paths(builder_home, workspace_root, workspace_mcp)?;
+        let mcp = McpManager::from_paths(builder_home, workspace_root, workspace_mcp, sandbox)?;
         let skills_root = workspace_trusted.then_some(workspace_root);
         let skills = SkillRegistry::discover_from_paths(builder_home, skills_root)?;
         let commands = CommandRegistry::discover_trusted(
@@ -391,6 +400,7 @@ mod tests {
             ws.path(),
             &builder_config::Gated::Absent,
             false,
+            SandboxPolicy::default(),
         )
         .unwrap();
         assert_eq!(untrusted.skills().list().len(), 1);
@@ -404,6 +414,7 @@ mod tests {
             ws.path(),
             &builder_config::Gated::Absent,
             true,
+            SandboxPolicy::default(),
         )
         .unwrap();
         assert_eq!(trusted.skills().list().len(), 2);

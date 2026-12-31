@@ -102,6 +102,8 @@ impl ToolAllowlist {
 /// Mode-specific child session parameters shared by direct delegation and
 /// managed subagent workers.
 pub(crate) struct IsolationSpec {
+    pub isolation: SubagentIsolation,
+    pub apply_patch: bool,
     pub title: String,
     pub system: Cow<'static, str>,
     pub tools: ToolAllowlist,
@@ -113,12 +115,13 @@ pub(crate) struct IsolationSpec {
 ///
 /// Security invariants:
 /// - A persona marked `read_only: true` always runs in [`ApprovalMode::ReadOnly`]
-///   with tools restricted to [`INSPECTION_TOOLS`], even if worktree isolation
-///   was requested.
+///   with [`SubagentIsolation::ReadOnly`], `apply_patch = false`, and tools
+///   restricted to [`INSPECTION_TOOLS`], even if worktree isolation was requested.
 /// - Custom `tools` are intersected with the mode's permitted tool list so a
 ///   persona can only narrow, never expand, the subagent sandbox.
 pub(crate) fn isolation_spec_with_custom(
     isolation: SubagentIsolation,
+    apply_patch: bool,
     description: &str,
     custom: Option<&builder_tools::extensions::agents::CustomAgent>,
 ) -> IsolationSpec {
@@ -128,6 +131,7 @@ pub(crate) fn isolation_spec_with_custom(
     } else {
         isolation
     };
+    let effective_apply_patch = apply_patch && effective_isolation == SubagentIsolation::Worktree;
     let (base_title, base_system, allowed_pool, approval_mode) = match effective_isolation {
         SubagentIsolation::ReadOnly => (
             format!("subagent · {trimmed}"),
@@ -144,6 +148,8 @@ pub(crate) fn isolation_spec_with_custom(
     };
     let Some(persona) = custom else {
         return IsolationSpec {
+            isolation: effective_isolation,
+            apply_patch: effective_apply_patch,
             title: base_title,
             system: Cow::Borrowed(base_system),
             tools: ToolAllowlist::Static(allowed_pool),
@@ -174,6 +180,8 @@ pub(crate) fn isolation_spec_with_custom(
         None => ToolAllowlist::Static(allowed_pool),
     };
     IsolationSpec {
+        isolation: effective_isolation,
+        apply_patch: effective_apply_patch,
         title,
         system,
         tools,
@@ -408,7 +416,10 @@ mod tests {
             source_path: PathBuf::from("restricted.md"),
             display_path: ".builder/agents/restricted.md".into(),
         };
-        let spec = isolation_spec_with_custom(SubagentIsolation::Worktree, "audit", Some(&persona));
+        let spec =
+            isolation_spec_with_custom(SubagentIsolation::Worktree, true, "audit", Some(&persona));
+        assert_eq!(spec.isolation, SubagentIsolation::ReadOnly);
+        assert!(!spec.apply_patch);
         assert_eq!(spec.approval_mode, ApprovalMode::ReadOnly);
         for tool in INSPECTION_TOOLS.iter().chain(WORKTREE_TOOLS.iter()) {
             assert!(

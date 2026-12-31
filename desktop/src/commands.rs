@@ -130,7 +130,7 @@ pub async fn preview_open(webview: Webview, address: String) -> Answer<String> {
 #[tauri::command]
 pub async fn preview_close(webview: Webview) -> Answer<()> {
     let project = asking(&webview)?;
-    preview::close(webview.app_handle(), project.id).map_err(said)
+    preview::close(webview.app_handle(), &project).map_err(said)
 }
 
 #[tauri::command]
@@ -144,7 +144,7 @@ pub async fn preview_reload(webview: Webview) -> Answer<()> {
 #[tauri::command]
 pub async fn preview_pick(webview: Webview, on: bool) -> Answer<()> {
     let project = asking(&webview)?;
-    preview::pick(webview.app_handle(), project.id, on).map_err(said)
+    preview::pick(webview.app_handle(), &project, on).map_err(said)
 }
 
 /// Move the divider between the chat and the preview.
@@ -158,6 +158,9 @@ pub async fn preview_split(webview: Webview, x: f64) -> Answer<()> {
 #[tauri::command]
 pub async fn preview_picked(webview: Webview, element: Element) -> Answer<()> {
     let project = asking(&webview)?;
+    if !preview::take_picking(&project.picking) {
+        return Err("Preview element picker is not active".into());
+    }
     let app = webview.app_handle();
     // The address comes from the web view, not from the page in it.
     let url = webview.url().map_err(|error| error.to_string())?;
@@ -174,6 +177,9 @@ pub async fn preview_picked(webview: Webview, element: Element) -> Answer<()> {
 #[tauri::command]
 pub async fn preview_pick_ended(webview: Webview) -> Answer<()> {
     let project = asking(&webview)?;
+    if !preview::take_picking(&project.picking) {
+        return Err("Preview element picker is not active".into());
+    }
     let app = webview.app_handle();
     tell(app, project.id, json!({ "type": "pick-ended" }));
     back_to_chat(app, project.id);

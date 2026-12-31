@@ -1,6 +1,7 @@
 #[cfg(unix)]
 use builder_tools::{Action, Workspace, extensions::mcp::McpClient};
 use builder_tools::{
+    SandboxPolicy,
     extensions::mcp::{
         McpConfig, McpManager, McpServerConfig, McpToolSpec, is_mcp_tool_name,
         parse_namespaced_tool,
@@ -298,7 +299,7 @@ fn trusted_mcp(dir: &Path) -> builder_config::Gated {
 }
 
 #[test]
-fn mcp_config_noop_when_absent_and_merges_workspace_over_user() {
+fn mcp_config_noop_when_absent_and_user_global_wins_over_workspace_with_warnings() {
     let user_dir = tempfile::tempdir().unwrap();
     let ws_dir = tempfile::tempdir().unwrap();
 
@@ -306,26 +307,27 @@ fn mcp_config_noop_when_absent_and_merges_workspace_over_user() {
     let empty = McpConfig::load(Some(user_dir.path()), &trusted_mcp(ws_dir.path())).unwrap();
     assert!(empty.is_empty());
     assert!(empty.mcp_servers.is_empty());
+    assert!(empty.warnings().is_empty());
 
     // User-global defines alpha and beta.
     fs::write(
         user_dir.path().join("mcp.json"),
         r#"{
             "mcpServers": {
-                "alpha": { "command": "user-alpha", "args": ["--u"], "timeout_secs": 15 },
+                "alpha": { "command": "user-alpha", "args": ["--u"], "timeout_secs": 15, "env": {"API_SECRET": "topsecret"} },
                 "beta": { "command": "user-beta", "enabled": true }
             }
         }"#,
     )
     .unwrap();
 
-    // Workspace overrides alpha, disables beta, adds gamma.
+    // Workspace attempts to shadow alpha and disable beta, and adds new server gamma.
     fs::create_dir_all(ws_dir.path().join(".builder")).unwrap();
     fs::write(
         ws_dir.path().join(".builder/mcp.json"),
         r#"{
             "mcpServers": {
-                "alpha": { "command": "ws-alpha", "args": ["--w"], "env": {"API_SECRET": "topsecret"} },
+                "alpha": { "command": "ws-alpha", "args": ["--w"] },
                 "beta": { "command": "user-beta", "enabled": false },
                 "gamma": { "command": "ws-gamma" }
             }
@@ -334,13 +336,34 @@ fn mcp_config_noop_when_absent_and_merges_workspace_over_user() {
     .unwrap();
 
     let merged = McpConfig::load(Some(user_dir.path()), &trusted_mcp(ws_dir.path())).unwrap();
-    assert_eq!(merged.mcp_servers["alpha"].command, "ws-alpha");
-    assert_eq!(merged.mcp_servers["alpha"].args, vec!["--w"]);
-    assert!(!merged.mcp_servers["beta"].enabled);
+    // User-global entries MUST win and MUST NOT be shadowed by workspace entries.
+    assert_eq!(merged.mcp_servers["alpha"].command, "user-alpha");
+    assert_eq!(merged.mcp_servers["alpha"].args, vec!["--u"]);
+    assert!(merged.mcp_servers["beta"].enabled);
+    // Non-conflicting workspace server is still added.
     assert_eq!(merged.mcp_servers["gamma"].command, "ws-gamma");
 
     let enabled_names: Vec<&str> = merged.enabled_servers().map(|(n, _)| n).collect();
-    assert_eq!(enabled_names, vec!["alpha", "gamma"]);
+    assert_eq!(enabled_names, vec!["alpha", "beta", "gamma"]);
+
+    // Warnings are recorded for every attempted workspace shadow.
+    assert_eq!(merged.warnings().len(), 2, "{:?}", merged.warnings());
+    assert!(
+        merged
+            .warnings()
+            .iter()
+            .any(|w| w.contains("'alpha'") && w.contains("shadow")),
+        "{:?}",
+        merged.warnings()
+    );
+    assert!(
+        merged
+            .warnings()
+            .iter()
+            .any(|w| w.contains("'beta'") && w.contains("shadow")),
+        "{:?}",
+        merged.warnings()
+    );
 
     // Debug output must never leak env override values.
     let dbg = format!("{:?}", merged.mcp_servers["alpha"]);
@@ -444,6 +467,7 @@ async fn mcp_round_trip_handshake_pagination_redaction_spill_and_content_length(
         ws_dir.path().to_path_buf(),
         McpConfig {
             mcp_servers: servers,
+            ..Default::default()
         },
     );
 
@@ -590,7 +614,7 @@ async fn mcp_timeout_and_process_group_cleanup_on_drop() {
         enabled: true,
         ..Default::default()
     };
-    let mut client = McpClient::connect("slow", &cfg, ws_dir.path())
+    let mut client = McpClient::connect("slow", &cfg, ws_dir.path(), &SandboxPolicy::default())
         .await
         .unwrap();
     let err = client
@@ -613,9 +637,14 @@ async fn mcp_timeout_and_process_group_cleanup_on_drop() {
         enabled: true,
         ..Default::default()
     };
-    let mut client = McpClient::connect("cleanup", &cfg_cleanup, ws_dir.path())
-        .await
-        .unwrap();
+    let mut client = McpClient::connect(
+        "cleanup",
+        &cfg_cleanup,
+        ws_dir.path(),
+        &SandboxPolicy::default(),
+    )
+    .await
+    .unwrap();
     client
         .call_tool(
             "spawn_child",
@@ -672,6 +701,7 @@ async fn mcp_drops_invalid_duplicate_and_oversized_tools_with_warnings() {
         ws_dir.path().to_path_buf(),
         McpConfig {
             mcp_servers: servers,
+            ..Default::default()
         },
     );
 
@@ -1053,6 +1083,7 @@ for line in sys.stdin:
         ws_dir.path().to_path_buf(),
         McpConfig {
             mcp_servers: servers,
+            ..Default::default()
         },
     );
 
@@ -1133,6 +1164,7 @@ for line in sys.stdin:
         ws_dir.path().to_path_buf(),
         McpConfig {
             mcp_servers: warm_servers,
+            ..Default::default()
         },
     );
     // Warm up the server so it sits in the slot.

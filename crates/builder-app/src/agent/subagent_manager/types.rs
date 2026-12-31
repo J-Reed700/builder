@@ -116,6 +116,8 @@ pub struct FollowupSubagentRequest {
     pub message: String,
     pub profile: Profile,
     pub workspace: Workspace,
+    /// The parent's own tool filter, which the follow-up turn stays within.
+    pub tool_filter: Option<ToolFilter>,
     pub provider: Box<dyn DynProvider + Send + Sync>,
     pub gate_active: bool,
 }

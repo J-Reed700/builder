@@ -222,12 +222,19 @@ pub(super) fn encode(
         }
     }
     // Judged on the final body: reasoning is off only by an explicit `none`.
-    let reasoning_on = effort::openai_reasoning_on(
-        &runtime.model,
-        body.get("reasoning")
-            .and_then(|reasoning| reasoning.get("effort"))
-            .and_then(Value::as_str),
-    );
+    let reasoning_on = if options.suppress_thinking {
+        let wire = match reasoning {
+            effort::Responses::Effort(level) => Some(level),
+            _ => None,
+        };
+        effort::openai_reasoning_on(&runtime.model, wire)
+    } else {
+        effective_reasoning_on(
+            &runtime.model,
+            runtime.reasoning_effort,
+            &runtime.extra_body,
+        )
+    };
     effort::enforce_sampling(
         &mut body,
         Api::OpenAiResponses,
@@ -713,6 +720,24 @@ pub(super) async fn stream(
     state.parts.finish(emit)
 }
 
+/// Whether reasoning is effectively on for the Responses API given `model`,
+/// configured `effort`, and `extra_body`. Shared by `encode()` and
+/// `DESCRIPTOR.reasoning_on` so request notes and wire encoding never disagree.
+fn effective_reasoning_on(
+    model: &str,
+    effort: Option<ReasoningEffort>,
+    extra_body: &std::collections::BTreeMap<String, Value>,
+) -> bool {
+    let wire = match extra_body.get("reasoning") {
+        Some(reasoning) => reasoning.get("effort").and_then(Value::as_str),
+        None => match effort::responses(model, effort, false) {
+            effort::Responses::Effort(level) => Some(level),
+            _ => None,
+        },
+    };
+    effort::openai_reasoning_on(model, wire)
+}
+
 /// How Responses carries a reasoning level and which sampling fields it takes:
 /// no `top_k`, `min_p` or penalties exist on this wire.
 pub(super) const DESCRIPTOR: Descriptor = Descriptor {
@@ -720,13 +745,7 @@ pub(super) const DESCRIPTOR: Descriptor = Descriptor {
     unsupported_sampling: &["top_k", "min_p", "presence_penalty", "frequency_penalty"],
     rejected_sampling: effort::rejected_by_reasoning_family,
     rejection_why: |model| format!("{model} reasons and rejects them"),
-    reasoning_on: |model, effort, _, _| {
-        let wire = match effort::responses(model, effort, false) {
-            effort::Responses::Effort(level) => Some(level),
-            _ => None,
-        };
-        effort::openai_reasoning_on(model, wire)
-    },
+    reasoning_on: |model, effort, _, extra_body| effective_reasoning_on(model, effort, extra_body),
     effort_note: |model, level, _| {
         (effort::responses(model, Some(level), false) == effort::Responses::NotReasoning)
             .then(|| effort::ignored(level, "this model does not reason"))
@@ -1509,6 +1528,75 @@ mod tests {
         assert!(
             serialized.contains("no longer in the conversation"),
             "{serialized}"
+        );
+    }
+
+    #[test]
+    fn descriptor_reasoning_on_matches_encode_with_extra_body_reasoning_overrides() {
+        // 1. gpt-5.1 defaults to reasoning off, but extra_body.reasoning.effort = "high" turns it ON.
+        let mut p_on = Profile {
+            api: Api::OpenAiResponses,
+            base_url: "https://api.openai.com/v1".into(),
+            model: "gpt-5.1".into(),
+            ..Profile::default()
+        };
+        p_on.completion.temperature = Some(0.6);
+        p_on.extra_body
+            .insert("reasoning".into(), json!({"effort": "high"}));
+        let sent_on = body(&SessionRuntimeConfig::from(&p_on), &user(), &[]);
+        assert!(sent_on.get("temperature").is_none(), "{sent_on}");
+        assert!((DESCRIPTOR.reasoning_on)(
+            "gpt-5.1",
+            None,
+            4096,
+            &p_on.extra_body
+        ));
+        assert!(
+            !effort::request_notes(
+                p_on.api,
+                &p_on.model,
+                p_on.reasoning_effort,
+                p_on.reasoning_budget_tokens,
+                4096,
+                &p_on.completion,
+                &p_on.extra_body,
+            )
+            .is_empty(),
+            "request_notes must report dropped temperature when extra_body.reasoning.effort turns reasoning on"
+        );
+
+        // 2. gpt-5.1 with effort = High, but extra_body.reasoning.effort = "none" turns it OFF.
+        let mut p_off = Profile {
+            api: Api::OpenAiResponses,
+            base_url: "https://api.openai.com/v1".into(),
+            model: "gpt-5.1".into(),
+            reasoning_effort: Some(ReasoningEffort::High),
+            ..Profile::default()
+        };
+        p_off.completion.temperature = Some(0.6);
+        p_off
+            .extra_body
+            .insert("reasoning".into(), json!({"effort": "none"}));
+        let sent_off = body(&SessionRuntimeConfig::from(&p_off), &user(), &[]);
+        assert_eq!(sent_off["temperature"], json!(0.6));
+        assert!(!(DESCRIPTOR.reasoning_on)(
+            "gpt-5.1",
+            Some(ReasoningEffort::High),
+            4096,
+            &p_off.extra_body
+        ));
+        assert!(
+            effort::request_notes(
+                p_off.api,
+                &p_off.model,
+                p_off.reasoning_effort,
+                p_off.reasoning_budget_tokens,
+                4096,
+                &p_off.completion,
+                &p_off.extra_body,
+            )
+            .is_empty(),
+            "request_notes must agree with encode() when extra_body.reasoning.effort = none"
         );
     }
 }

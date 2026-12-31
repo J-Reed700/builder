@@ -28,6 +28,7 @@ pub mod macos;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use crate::paths::canonicalize_existing_prefix;
 use crate::security::env;
 use anyhow::{Result, bail, ensure};
 use builder_config::{SandboxConfig, trust};
@@ -237,31 +238,6 @@ pub(crate) fn create_protected_dirs(workspace_root: &Path) -> Result<()> {
 /// consistent with canonical `starts_with` checks.
 pub(crate) fn canonical_mount_path(path: &Path) -> PathBuf {
     dunce::canonicalize(path).unwrap_or_else(|_| canonicalize_existing_prefix(path))
-}
-
-/// Canonicalize the deepest existing ancestor of `path` with `dunce::canonicalize`
-/// and re-append any non-existent trailing components. Critical on macOS where
-/// `/var` -> `/private/var` and `/tmp` -> `/private/tmp` even for paths that do
-/// not exist yet.
-pub(crate) fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
-    let mut existing = path.to_path_buf();
-    let mut tail = Vec::new();
-    while !existing.exists() {
-        match existing.file_name() {
-            Some(name) => {
-                tail.push(name.to_os_string());
-                if !existing.pop() {
-                    return path.to_owned();
-                }
-            }
-            None => return path.to_owned(),
-        }
-    }
-    let mut canonical = dunce::canonicalize(&existing).unwrap_or(existing);
-    for component in tail.into_iter().rev() {
-        canonical.push(component);
-    }
-    canonical
 }
 
 /// The existing workspace paths to re-bind read-only on top of the writable workspace.

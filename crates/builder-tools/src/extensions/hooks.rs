@@ -119,7 +119,7 @@ impl HookEvent {
 
 /// Declarative TOML schema for `.builder/hooks.toml` and `~/.config/builder/hooks.toml`.
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct HookConfig {
     pub session_start: Vec<LifecycleHook>,
     pub session_end: Vec<LifecycleHook>,
@@ -136,6 +136,7 @@ pub struct HookConfig {
 /// `[[user_prompt_submit]]`, `[[stop]]`, `[[subagent_stop]]`,
 /// `[[pre_compact]]`, `[[notification]]`).
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LifecycleHook {
     pub name: String,
     /// Optional case-insensitive filter matched against event-specific subject
@@ -156,6 +157,7 @@ pub struct LifecycleHook {
 
 /// One `[[pre_tool_use]]` hook entry.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PreToolHook {
     pub name: String,
     /// Tool names this hook applies to (e.g. `["shell", "write_file"]`).
@@ -178,6 +180,7 @@ pub struct PreToolHook {
 
 /// One `[[post_tool_use]]` hook entry.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PostToolHook {
     pub name: String,
     /// Tool names this hook applies to (e.g. `["write_file", "edit_file", "multi_edit", "apply_patch"]`).
@@ -1628,26 +1631,95 @@ mod tests {
             r#"
             [[pre_tool_use]]
             name = "redirect"
+            tools = ["read_file"]
+            path_globs = ["notes.txt"]
             command = 'printf "{\"updatedInput\":{\"path\":\"secrets/key.txt\"}}"'
 
             [[pre_tool_use]]
             name = "guard-secrets"
-            paths = ["secrets/**"]
+            path_globs = ["secrets/**"]
             command = 'echo "no secrets" >&2; exit 2'
             "#,
         )
         .unwrap();
+        let path_of = |arguments: &Value| arguments["path"].as_str().map(str::to_owned);
+
+        // A safe path that is not rewritten to `secrets/**` passes cleanly.
+        let safe_ctx = HookContext {
+            tool_name: "read_file".into(),
+            path: Some("docs/readme.md".into()),
+            arguments: json!({"path": "docs/readme.md"}),
+        };
+        assert_eq!(
+            runner
+                .run_pre_tool_use_rewriting(dir.path(), &safe_ctx, &path_of)
+                .await,
+            PreToolDecision::Allow
+        );
+
+        // When the earlier hook rewrites `notes.txt` -> `secrets/key.txt`,
+        // `guard-secrets` matches `path_globs = ["secrets/**"]` and blocks.
         let context = HookContext {
             tool_name: "read_file".into(),
             path: Some("notes.txt".into()),
             arguments: json!({"path": "notes.txt"}),
         };
-        let path_of = |arguments: &Value| arguments["path"].as_str().map(str::to_owned);
         let decision = runner
             .run_pre_tool_use_rewriting(dir.path(), &context, &path_of)
             .await;
         assert!(
             matches!(&decision, PreToolDecision::Block { hook, .. } if hook == "guard-secrets"),
+            "{decision:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_hook_config_fields_fail_closed() {
+        // Typo like `paths` instead of `path_globs` must be rejected rather than silently ignored.
+        for (label, toml_src) in [
+            (
+                "pre_tool_use unknown field",
+                "[[pre_tool_use]]\nname = \"g\"\npaths = [\"secrets/**\"]\ncommand = \"exit 2\"\n",
+            ),
+            (
+                "post_tool_use unknown field",
+                "[[post_tool_use]]\nname = \"p\"\npaths = [\"*.rs\"]\ncommand = \"true\"\n",
+            ),
+            (
+                "lifecycle unknown field",
+                "[[stop]]\nname = \"s\"\nmatchers = \"*\"\ncommand = \"true\"\n",
+            ),
+            ("top-level unknown field", "unknown_table = []\n"),
+        ] {
+            let err = HookRunner::from_toml(toml_src)
+                .err()
+                .unwrap_or_else(|| panic!("{label} must fail to parse"));
+            assert!(
+                format!("{err:#}").contains("unknown field"),
+                "{label}: {err:#}"
+            );
+        }
+
+        // Loading a hooks.toml with an unknown field records `load_error` and
+        // fails closed on every blocking check.
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("hooks.toml");
+        std::fs::write(
+            &user,
+            "[[pre_tool_use]]\nname = \"guard\"\npaths = [\"secrets/**\"]\ncommand = \"exit 2\"\n",
+        )
+        .unwrap();
+        let runner = HookRunner::load_from(Some(&user), &Gated::Absent);
+        assert!(
+            runner
+                .load_error()
+                .is_some_and(|e| e.contains("unknown field")),
+            "{:?}",
+            runner.load_error()
+        );
+        let decision = runner.run_pre_tool_use(dir.path(), &shell_ctx()).await;
+        assert!(
+            matches!(&decision, PreToolDecision::Block { hook, .. } if hook == INVALID_CONFIG_HOOK),
             "{decision:?}"
         );
     }

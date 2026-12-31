@@ -331,7 +331,7 @@ pub(crate) fn normalize_action_path(raw: &str, workspace_root: Option<&Path>) ->
         } else {
             canonical_root.join(candidate)
         };
-        let resolved = crate::workspace::canonicalize_existing_prefix(&joined);
+        let resolved = crate::paths::canonicalize_existing_prefix(&joined);
         let rel = resolved.strip_prefix(&canonical_root).ok()?;
         return path_to_forward_slashes(rel);
     }

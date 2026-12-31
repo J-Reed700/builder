@@ -9,6 +9,7 @@ use super::{
         McpServerInfo, McpServerStatus, McpToolList, McpToolSpec, ToolDefinition,
     },
 };
+use crate::security::sandbox::SandboxPolicy;
 use anyhow::{Context, Result, bail, ensure};
 use builder_config::Gated;
 use serde_json::Value;
@@ -25,6 +26,7 @@ type ClientSlot = Arc<Mutex<Option<McpClient>>>;
 pub struct McpManager {
     workspace_root: PathBuf,
     config: McpConfig,
+    sandbox: SandboxPolicy,
     slots: Mutex<HashMap<String, ClientSlot>>,
     tool_cache: Mutex<BTreeMap<String, Vec<McpToolSpec>>>,
     ui_tools_cache: Mutex<HashMap<String, BTreeMap<String, String>>>,
@@ -39,6 +41,7 @@ impl McpManager {
         Self {
             workspace_root,
             config,
+            sandbox: SandboxPolicy::default(),
             slots: Mutex::new(HashMap::new()),
             tool_cache: Mutex::new(BTreeMap::new()),
             ui_tools_cache: Mutex::new(HashMap::new()),
@@ -48,17 +51,35 @@ impl McpManager {
         }
     }
 
+    /// Attach an OS [`SandboxPolicy`] applied when spawning stdio MCP servers.
+    pub fn with_sandbox(mut self, sandbox: SandboxPolicy) -> Self {
+        self.sandbox = sandbox;
+        self
+    }
+
+    /// Active OS [`SandboxPolicy`] used for stdio MCP server processes.
+    pub fn sandbox(&self) -> &SandboxPolicy {
+        &self.sandbox
+    }
+
     /// Discover MCP servers from explicit `user_config_dir` plus the
     /// workspace's own `.builder/mcp.json` as `workspace_mcp` (what the trust
     /// gate honored, so nothing for an untrusted workspace). `workspace_root`
-    /// is the servers' working directory and advertised root either way.
+    /// is the servers' working directory and advertised root either way, and
+    /// `sandbox` governs stdio server sandboxing.
     pub fn from_paths(
         user_config_dir: Option<&Path>,
         workspace_root: &Path,
         workspace_mcp: &Gated,
+        sandbox: SandboxPolicy,
     ) -> Result<Self> {
         let config = McpConfig::load(user_config_dir, workspace_mcp)?;
-        Ok(Self::new(workspace_root.to_path_buf(), config))
+        Ok(Self::new(workspace_root.to_path_buf(), config).with_sandbox(sandbox))
+    }
+
+    /// Configuration-level warnings recorded while loading MCP configs.
+    pub fn config_warnings(&self) -> &[String] {
+        self.config.warnings()
     }
 
     /// Access the merged [`McpConfig`].
@@ -120,13 +141,16 @@ impl McpManager {
                 Err(_) => {
                     drop(warm);
                     let mut fresh =
-                        McpClient::connect(server_name, &cfg, &self.workspace_root).await?;
+                        McpClient::connect(server_name, &cfg, &self.workspace_root, &self.sandbox)
+                            .await?;
                     let val = op(&mut fresh).await?;
                     (fresh, val)
                 }
             },
             None => {
-                let mut fresh = McpClient::connect(server_name, &cfg, &self.workspace_root).await?;
+                let mut fresh =
+                    McpClient::connect(server_name, &cfg, &self.workspace_root, &self.sandbox)
+                        .await?;
                 let val = op(&mut fresh).await?;
                 (fresh, val)
             }
@@ -356,8 +380,13 @@ impl McpManager {
                     let dead_before_write = !dispatched && !warm.is_alive();
                     drop(warm);
                     if dead_before_write {
-                        let mut fresh =
-                            McpClient::connect(server_name, &cfg, &self.workspace_root).await?;
+                        let mut fresh = McpClient::connect(
+                            server_name,
+                            &cfg,
+                            &self.workspace_root,
+                            &self.sandbox,
+                        )
+                        .await?;
                         let out = fresh.call_tool(tool_name, arguments).await?;
                         (fresh, out)
                     } else {
@@ -370,7 +399,9 @@ impl McpManager {
                 }
             },
             None => {
-                let mut fresh = McpClient::connect(server_name, &cfg, &self.workspace_root).await?;
+                let mut fresh =
+                    McpClient::connect(server_name, &cfg, &self.workspace_root, &self.sandbox)
+                        .await?;
                 let out = fresh.call_tool(tool_name, arguments).await?;
                 (fresh, out)
             }
@@ -431,6 +462,13 @@ impl McpManager {
             } else {
                 false
             };
+            let mut warnings = tool_warnings.get(name).cloned().unwrap_or_default();
+            let shadow_marker = format!("'{name}'");
+            for w in self.config.warnings() {
+                if w.contains(&shadow_marker) {
+                    warnings.push(w.clone());
+                }
+            }
             statuses.push(McpServerStatus {
                 name: name.clone(),
                 transport: cfg.effective_transport().as_str().to_owned(),
@@ -442,7 +480,7 @@ impl McpManager {
                 tool_count: tool_cache.get(name).map_or(0, Vec::len),
                 server_info: info_cache.get(name).cloned(),
                 last_error: last_errors.get(name).cloned(),
-                warnings: tool_warnings.get(name).cloned().unwrap_or_default(),
+                warnings,
             });
         }
         statuses

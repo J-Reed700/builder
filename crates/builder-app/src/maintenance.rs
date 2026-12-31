@@ -173,16 +173,8 @@ where
                 return;
             };
             runtime.block_on(async move {
-                let setup = (|| -> Result<_> {
-                    Ok((
-                        MemoryRuntime::from_config(&config)?,
-                        IdleExtraction::new(extraction?.as_ref(), &profile, &utility)?,
-                        Workspace::read_only(&workspace)?,
-                        open_store()?,
-                    ))
-                })();
-                let (memory, extraction, workspace, mut store) = match setup {
-                    Ok(setup) => setup,
+                let workspace = match Workspace::read_only(&workspace) {
+                    Ok(ws) => ws,
                     Err(error) => {
                         if let Ok(mut status) = worker_memory_status.lock() {
                             *status = format!("maintenance could not start: {error}");
@@ -190,6 +182,14 @@ where
                         return;
                     }
                 };
+                // Initialize memory and code-index subsystems independently so
+                // a broken/missing extraction profile or disabled memory never
+                // prevents background code indexing from running.
+                let memory_runtime = MemoryRuntime::from_config(&config);
+                let embeddings = memory_runtime
+                    .as_ref()
+                    .ok()
+                    .and_then(|runtime| runtime.as_ref().map(|m| m.embeddings()));
                 let maintenance = async {
                     let mut code_watch = if profile.pipeline.code_index
                         && profile.pipeline.code_index_background
@@ -205,11 +205,40 @@ where
                     // Separate connections let extraction retry
                     // while a large code-vector queue is still being drained.
                     let memory_work = async {
-                        let Some(memory) = &memory else {
-                            if let Ok(mut status) = worker_memory_status.lock() {
-                                *status = "disabled".into();
+                        let memory = match &memory_runtime {
+                            Ok(Some(memory)) => memory,
+                            Ok(None) => {
+                                if let Ok(mut status) = worker_memory_status.lock() {
+                                    *status = "disabled".into();
+                                }
+                                return;
                             }
-                            return;
+                            Err(error) => {
+                                if let Ok(mut status) = worker_memory_status.lock() {
+                                    *status = format!("memory unavailable: {error}");
+                                }
+                                return;
+                            }
+                        };
+                        let extraction = match extraction.and_then(|target| {
+                            IdleExtraction::new(target.as_ref(), &profile, &utility)
+                        }) {
+                            Ok(extraction) => extraction,
+                            Err(error) => {
+                                if let Ok(mut status) = worker_memory_status.lock() {
+                                    *status = format!("memory extraction unavailable: {error}");
+                                }
+                                return;
+                            }
+                        };
+                        let mut store = match open_store() {
+                            Ok(store) => store,
+                            Err(error) => {
+                                if let Ok(mut status) = worker_memory_status.lock() {
+                                    *status = format!("memory store unavailable: {error}");
+                                }
+                                return;
+                            }
                         };
                         loop {
                             let pass = memory
@@ -232,7 +261,7 @@ where
                             let _ = crate::code_index::maintain(
                                 &mut code_store,
                                 &workspace,
-                                memory.as_ref().map(|memory| memory.embeddings()),
+                                embeddings,
                                 &profile.pipeline,
                                 code_watch.as_mut(),
                             )
@@ -311,5 +340,74 @@ mod tests {
         stopped_tx.send(()).unwrap();
         reap(&mut task);
         assert!(task.is_none());
+    }
+
+    #[tokio::test]
+    async fn broken_extraction_profile_does_not_prevent_background_code_indexing() {
+        use crate::agent::ApprovalMode;
+        use builder_core::domain::code_index::CodeIndexRepository;
+        use builder_store::Store;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("lib.rs"),
+            "pub fn isolated_maintenance_marker() -> usize { 42 }\n",
+        )
+        .unwrap();
+
+        let mut profile = Profile::default();
+        profile.pipeline.code_index = true;
+        profile.pipeline.code_index_background = true;
+        profile.pipeline.code_index_watch = false;
+        profile.pipeline.code_index_refresh_secs = 60;
+
+        let agent = Agent::new(
+            Endpoint::new(profile.clone()).unwrap(),
+            profile,
+            Workspace::unenforced(dir.path()).unwrap(),
+            "maint-session".into(),
+            ApprovalMode::Trust,
+            None,
+        );
+        let config = Config::default();
+        let home_path = home.path().to_path_buf();
+        let worker = start(
+            &agent,
+            &config,
+            Err(anyhow::anyhow!("broken extraction profile")),
+            move || Store::open(&home_path),
+        )
+        .expect("maintenance worker must start when background code_index is enabled");
+
+        let store = Store::open(home.path()).unwrap();
+        let ws_key = builder_tools::Workspace::read_only(dir.path())
+            .unwrap()
+            .root()
+            .to_string_lossy()
+            .into_owned();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut indexed = false;
+        while std::time::Instant::now() < deadline {
+            if store
+                .code_index_status(&ws_key)
+                .ok()
+                .flatten()
+                .is_some_and(|s| s.files > 0)
+            {
+                indexed = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let mut slot = Some(worker);
+        stop(&mut slot).await;
+        if let Some(w) = slot.take() {
+            let _ = w.stopped.await;
+        }
+        assert!(
+            indexed,
+            "background code indexing must succeed even when extraction profile setup fails"
+        );
     }
 }

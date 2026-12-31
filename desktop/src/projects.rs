@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU32, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     },
 };
 use tauri::{
@@ -44,6 +44,8 @@ pub struct Project {
     pub zoom: Mutex<f64>,
     /// The chat's share of the window while the preview is open.
     pub share: Mutex<f64>,
+    /// Whether the user explicitly started element picking in the preview.
+    pub picking: AtomicBool,
     /// Requests that wait for the user's approval.
     waiting: AtomicUsize,
     server: JoinHandle<()>,
@@ -307,6 +309,7 @@ async fn open_project(app: &AppHandle, path: &Path) -> Result<()> {
         control,
         zoom: Mutex::new(1.0),
         share: Mutex::new(0.5),
+        picking: AtomicBool::new(false),
         waiting: AtomicUsize::new(0),
         server: tauri::async_runtime::spawn(async move {
             if let Err(error) = axum::serve(listener, router).await {
@@ -460,7 +463,9 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
             locked(&desktop.projects).remove(&project.id);
             desktop.save(|_| ());
             let stopping = tauri::async_runtime::spawn(async move { project.stop().await });
-            locked(&desktop.closing).push(stopping);
+            let mut closing = locked(&desktop.closing);
+            closing.retain(|h| !h.inner().is_finished());
+            closing.push(stopping);
         }
         _ => {}
     }

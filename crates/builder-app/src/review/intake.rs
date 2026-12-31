@@ -165,6 +165,8 @@ fn pull_request(root: &Path, number: u64) -> Result<Intake> {
 fn pull_request_base(root: &Path, number: u64) -> Option<String> {
     let output = Command::new("gh")
         .current_dir(root)
+        .env_clear()
+        .envs(builder_tools::security::env::scrubbed_env())
         .env("GH_PROMPT_DISABLED", "1")
         .args([
             "pr",
@@ -235,6 +237,8 @@ fn short(sha: &str) -> &str {
 fn git(root: &Path, args: &[&str]) -> Result<String> {
     let output = Command::new("git")
         .current_dir(root)
+        .env_clear()
+        .envs(builder_tools::security::env::scrubbed_env())
         .env("GIT_TERMINAL_PROMPT", "0")
         .args(args)
         .output()

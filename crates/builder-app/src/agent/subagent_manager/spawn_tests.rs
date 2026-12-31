@@ -98,6 +98,7 @@ fn spawn_thread_failure_leaves_no_fake_crash_or_orphaned_running_row() {
                 message: "follow up".into(),
                 profile,
                 workspace,
+                tool_filter: None,
                 provider: Box::new(DummyProvider),
                 gate_active: false,
             },

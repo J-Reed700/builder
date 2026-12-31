@@ -1403,3 +1403,55 @@ async fn macos_seatbelt_egress_proxy_mode_allows_only_proxy_port() {
         "sandboxed child must reach ONLY the local egress proxy port and be blocked from other ports"
     );
 }
+
+#[test]
+fn sandbox_binds_normalize_relative_paths_and_dotdot_in_missing_tails() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dunce::canonicalize(dir.path()).unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+
+    // Relative non-existent path is resolved against cwd (never left relative).
+    let cwd = dunce::canonicalize(std::env::current_dir().unwrap()).unwrap();
+    let rel_bind = PathBuf::from("nonexistent-sandbox-bind/sub");
+    assert_eq!(
+        canonical_mount_path(&rel_bind),
+        cwd.join("nonexistent-sandbox-bind/sub")
+    );
+
+    // `missing/../target` resolves the `..` component even when `missing` does
+    // not exist, instead of emitting a literal `missing/../target` bind path.
+    let dotdot_bind = dir.path().join("missing/../target");
+    assert_eq!(canonical_mount_path(&dotdot_bind), base.join("target"));
+
+    let mut policy = SandboxPolicy {
+        home: None,
+        xdg_config_home: None,
+        cargo_home: None,
+        ..SandboxPolicy::strict()
+    };
+    policy.extra_rw_binds.push(rel_bind);
+    policy.extra_rw_binds.push(dotdot_bind);
+
+    let profile = seatbelt_profile(ws.path(), &policy, tmp.path(), None).unwrap();
+    let expected_rel = format!(
+        "(allow file-write* (subpath \"{}\"))",
+        cwd.join("nonexistent-sandbox-bind/sub").display()
+    );
+    let expected_target = format!(
+        "(allow file-write* (subpath \"{}\"))",
+        base.join("target").display()
+    );
+    assert!(
+        profile.contains(&expected_rel),
+        "relative bind must be made absolute in Seatbelt profile: {profile}"
+    );
+    assert!(
+        profile.contains(&expected_target),
+        "missing/../target bind must collapse `..` in Seatbelt profile: {profile}"
+    );
+    assert!(
+        !profile.contains("missing/../target"),
+        "raw `missing/../target` must not appear in Seatbelt profile: {profile}"
+    );
+}

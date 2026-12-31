@@ -92,6 +92,7 @@ pub async fn static_checks(input: StaticChecks<'_>) -> StaticReport {
         input.workspace.root(),
         input.workspace.honored_mcp(),
         workspace_trusted,
+        input.workspace.sandbox().clone(),
     ) {
         Err(error) => checks.push(Check::new(
             "extensions",

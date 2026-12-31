@@ -5,7 +5,11 @@
 //! - `POST /api/mcp/apps/call` (approval-gated tool invocation)
 
 use super::{
-    Shared, auth::problem, catalog::scoped_session, error::ApiError, execution::run_approval,
+    Shared,
+    auth::problem,
+    catalog::scoped_session,
+    error::ApiError,
+    execution::{ForgetUngranted, run_approval},
     locked,
 };
 use axum::{
@@ -20,12 +24,12 @@ use builder_app::agent::{
     permissions::{PermissionPolicy, PolicyDecision},
 };
 use builder_config::{Config, Gate, trust::MCP_FILE};
-use builder_core::domain::session::SessionStateRepository;
+use builder_core::domain::{routing::RoutingRepository, session::SessionStateRepository};
 use builder_store::Store;
 use builder_tools::{
-    Action,
-    extensions::mcp::{McpManager, validate_server_name},
-    security::{permission_rules::ToolRuleMatcher, redact::redact_secrets},
+    Action, SandboxPolicy, Workspace,
+    extensions::mcp::{McpManager, parse_namespaced_tool, validate_server_name},
+    security::{permission_rules::Verdict, redact::redact_secrets},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -237,20 +241,29 @@ pub(super) async fn sandbox_frame() -> Response {
         .into_response()
 }
 
-/// The host's MCP servers, started again when `mcp.json` or the folder's trust
-/// has changed what they are.
+/// The host's MCP servers, started again when `mcp.json`, the folder's trust,
+/// or the sandbox policy has changed.
 async fn get_mcp_manager(shared: &Shared) -> Result<Arc<McpManager>, ApiError> {
     let config = Config::load(&shared.options.config_home)?;
     let gate = Gate::read(&shared.options.workspace, &config.trusted_workspaces)?;
+    let (stack, _) = builder_app::bootstrap::startup::open_stack(
+        &config,
+        &gate,
+        shared.options.profile.as_deref(),
+    )?;
+    let sandbox = SandboxPolicy::from_config_and_env(&stack.config().sandbox)
+        .with_config_dir(shared.options.config_home.clone());
     let current = McpManager::from_paths(
         Some(&shared.options.config_home),
         &shared.options.workspace,
         gate.honored(MCP_FILE),
+        sandbox,
     )?;
 
     let mut slot = shared.mcp_manager.lock().await;
     if let Some(running) = slot.as_ref()
         && running.config() == current.config()
+        && running.sandbox() == current.sandbox()
     {
         return Ok(Arc::clone(running));
     }
@@ -390,22 +403,36 @@ struct CallToolRequest {
     plan_mode: bool,
 }
 
-/// What the permissions of the chat say about a widget's tool call.
-fn decide(
+/// Resolved policy state for a widget's MCP tool call before async hooks run.
+enum StaticDecision {
+    PlanMode,
+    Deny,
+    Proceed {
+        workspace: Box<Workspace>,
+        permissions: Box<builder_config::PermissionsConfig>,
+        asked_by_rule: bool,
+    },
+}
+
+/// Evaluate workspace permissions, persisted session lock/plan_mode, and
+/// canonical `[permissions]` rules for a widget's tool call.
+fn static_decide(
     shared: &Shared,
     session: Option<&str>,
     mode: ApprovalMode,
+    client_plan_mode: bool,
     action: &Action,
-) -> Result<PolicyDecision, ApiError> {
+) -> Result<StaticDecision, ApiError> {
     let store = Store::open(&shared.options.home)?;
     let mut workspace = shared.options.workspace.clone();
+    let mut persisted_plan_mode = false;
     if let Some(id) = session {
         workspace = scoped_session(&store, &shared.options, id)?.workspace;
         if store.approval(id)?.is_some_and(|saved| saved.locked) {
-            return Ok(PolicyDecision::Deny);
+            return Ok(StaticDecision::Deny);
         }
+        persisted_plan_mode = store.routing(id)?.is_some_and(|record| record.plan_mode);
     }
-    let workspace = dunce::canonicalize(workspace)?;
     let config = Config::load(&shared.options.config_home)?;
     let gate = Gate::read(&workspace, &config.trusted_workspaces)?;
     let (stack, _) = builder_app::bootstrap::startup::open_stack(
@@ -413,25 +440,146 @@ fn decide(
         &gate,
         shared.options.profile.as_deref(),
     )?;
-    let permissions = &stack.config().permissions;
-    let listed = |entries: &[String]| {
-        ToolRuleMatcher::from_entries(entries)
-            .matches(action, Some(&workspace))
-            .is_some()
-    };
-    if listed(&permissions.deny_tools) {
-        return Ok(PolicyDecision::Deny);
+    let opened_workspace = Workspace::open(
+        &workspace,
+        &gate,
+        &shared.options.config_home,
+        builder_tools::WorkspacePolicy::of(stack.config()),
+    )?;
+    let verdict = opened_workspace.permissions().verdict(action);
+    if matches!(verdict, Verdict::Deny(_)) {
+        return Ok(StaticDecision::Deny);
     }
+    if client_plan_mode || persisted_plan_mode {
+        return Ok(StaticDecision::PlanMode);
+    }
+    if mode == ApprovalMode::ReadOnly {
+        return Ok(StaticDecision::Deny);
+    }
+    Ok(StaticDecision::Proceed {
+        workspace: Box::new(opened_workspace),
+        permissions: Box::new(stack.config().permissions.clone()),
+        asked_by_rule: matches!(verdict, Verdict::Ask(_)),
+    })
+}
+
+/// Evaluate session/config [`PermissionPolicy`] for `action`, always setting
+/// `workspace_root` on `Some(id)` (matching `execution/worker.rs`) and cleaning
+/// up ungranted session policy entries on return.
+fn evaluate_policy(
+    shared: &Shared,
+    session: Option<&str>,
+    mode: ApprovalMode,
+    workspace_root: &std::path::Path,
+    permissions: &builder_config::PermissionsConfig,
+    action: &Action,
+    force_prompt: bool,
+) -> PolicyDecision {
     let decision = match session {
-        Some(id) => locked(&shared.policy(id, permissions)).evaluate(mode, action),
+        Some(id) => {
+            // `_forget` is declared before `policy` so `policy` drops first
+            // and `forget_ungranted` observes `Arc::strong_count == 1`.
+            let _forget = ForgetUngranted {
+                shared,
+                session: id,
+            };
+            let policy = shared.policy(id, permissions);
+            let mut guard = locked(&policy);
+            guard.set_workspace_root(workspace_root.to_path_buf());
+            guard.evaluate(mode, action)
+        }
         None => PermissionPolicy::from_config(permissions)
-            .with_workspace_root(workspace.clone())
+            .with_workspace_root(workspace_root.to_path_buf())
             .evaluate(mode, action),
     };
-    if decision == PolicyDecision::Allow && listed(&permissions.ask_tools) {
-        return Ok(PolicyDecision::Prompt);
+    if decision == PolicyDecision::Allow && force_prompt {
+        PolicyDecision::Prompt
+    } else {
+        decision
     }
-    Ok(decision)
+}
+
+/// Full decision pipeline for a widget's MCP tool call: canonical workspace
+/// permission rules, persisted plan mode & lock, `PreToolUse` hooks, and
+/// session/config [`PermissionPolicy`].
+async fn decide(
+    shared: &Arc<Shared>,
+    session: Option<String>,
+    mode: ApprovalMode,
+    client_plan_mode: bool,
+    mut action: Action,
+) -> Result<(PolicyDecision, Action, Option<String>), ApiError> {
+    let shared_for_static = Arc::clone(shared);
+    let session_for_static = session.clone();
+    let action_for_static = action.clone();
+    let static_outcome = tokio::task::spawn_blocking(move || {
+        static_decide(
+            &shared_for_static,
+            session_for_static.as_deref(),
+            mode,
+            client_plan_mode,
+            &action_for_static,
+        )
+    })
+    .await
+    .map_err(|_| ApiError::internal("Policy check failed"))??;
+
+    let (workspace, permissions, mut force_prompt) = match static_outcome {
+        StaticDecision::PlanMode => {
+            return Ok((
+                PolicyDecision::Deny,
+                action,
+                Some("MCP app tool calls are disabled in plan mode".into()),
+            ));
+        }
+        StaticDecision::Deny => return Ok((PolicyDecision::Deny, action, None)),
+        StaticDecision::Proceed {
+            workspace,
+            permissions,
+            asked_by_rule,
+        } => (workspace, permissions, asked_by_rule),
+    };
+
+    // Run `PreToolUse` hooks identically to the main agent admission path.
+    match workspace.gate_with_effect(&action).await {
+        Ok(effect) => {
+            if let Some(updated) = effect.updated_action {
+                let Action::McpTool { ref name, .. } = updated else {
+                    return Ok((PolicyDecision::Deny, action, None));
+                };
+                if parse_namespaced_tool(name).is_none() {
+                    return Ok((PolicyDecision::Deny, action, None));
+                }
+                match workspace.permissions().verdict(&updated) {
+                    Verdict::Deny(_) => return Ok((PolicyDecision::Deny, updated, None)),
+                    Verdict::Ask(_) => force_prompt = true,
+                    _ => {}
+                }
+                action = updated;
+            }
+            if effect.ask.is_some() {
+                force_prompt = true;
+            }
+        }
+        Err(error) => {
+            return Ok((
+                PolicyDecision::Deny,
+                action,
+                Some(redact_secrets(&format!("{error:#}")).into_owned()),
+            ));
+        }
+    }
+
+    let decision = evaluate_policy(
+        shared,
+        session.as_deref(),
+        mode,
+        workspace.root(),
+        &permissions,
+        &action,
+        force_prompt,
+    );
+    Ok((decision, action, None))
 }
 
 async fn call_tool(
@@ -459,32 +607,32 @@ async fn call_tool(
         Ok(mode) => mode,
         Err(error) => return error.into_response(),
     };
-    if body.plan_mode {
-        return problem(
-            StatusCode::FORBIDDEN,
-            "MCP app tool calls are disabled in plan mode",
-        );
-    }
 
     let action = Action::McpTool {
         name: format!("mcp__{}__{tool}", body.server),
         arguments: arguments.clone(),
     };
-    let description = action.description();
-    let shared_for_check = Arc::clone(&shared);
-    let session = body.session.clone();
-    let decision = tokio::task::spawn_blocking(move || {
-        decide(&shared_for_check, session.as_deref(), mode, &action)
-    })
-    .await;
-    let decision = match decision {
-        Ok(Ok(decision)) => decision,
-        Ok(Err(error)) => return error.into_response(),
-        Err(_) => return problem(StatusCode::INTERNAL_SERVER_ERROR, "Policy check failed"),
+    let (decision, effective_action, deny_reason) =
+        match decide(&shared, body.session.clone(), mode, body.plan_mode, action).await {
+            Ok(outcome) => outcome,
+            Err(error) => return error.into_response(),
+        };
+    let (effective_server, effective_tool, effective_arguments) = match &effective_action {
+        Action::McpTool { name, arguments } => match parse_namespaced_tool(name) {
+            Some((srv, tl)) => (srv.to_owned(), tl.to_owned(), arguments.clone()),
+            None => return problem(StatusCode::FORBIDDEN, "MCP app tool call is denied"),
+        },
+        _ => return problem(StatusCode::FORBIDDEN, "MCP app tool call is denied"),
     };
+    let description = effective_action.description();
 
     match decision {
-        PolicyDecision::Deny => problem(StatusCode::FORBIDDEN, "MCP app tool call is denied"),
+        PolicyDecision::Deny => problem(
+            StatusCode::FORBIDDEN,
+            deny_reason
+                .as_deref()
+                .unwrap_or("MCP app tool call is denied"),
+        ),
         PolicyDecision::Prompt => {
             let approval_id = Uuid::new_v4().to_string();
             {
@@ -502,10 +650,10 @@ async fn call_tool(
                     McpAppApprovalPending {
                         id: approval_id.clone(),
                         session_id: body.session,
-                        server: body.server.clone(),
-                        tool: tool.clone(),
+                        server: effective_server.clone(),
+                        tool: effective_tool.clone(),
                         description: description.clone(),
-                        arguments,
+                        arguments: effective_arguments,
                         created_at: now,
                     },
                 );
@@ -516,18 +664,41 @@ async fn call_tool(
                 Json(json!({
                     "status": "awaiting_approval",
                     "approval_id": approval_id,
-                    "server": body.server,
-                    "tool": tool,
+                    "server": effective_server,
+                    "tool": effective_tool,
                     "description": description,
                 })),
             )
                 .into_response()
         }
-        PolicyDecision::Allow => match run_tool(&shared, &body.server, &tool, arguments).await {
-            Ok(result) => Json(result).into_response(),
-            Err(error) => error.into_response(),
-        },
+        PolicyDecision::Allow => {
+            match run_tool(
+                &shared,
+                &effective_server,
+                &effective_tool,
+                effective_arguments,
+            )
+            .await
+            {
+                Ok(result) => Json(result).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
     }
+}
+
+fn format_tool_result(
+    server: &str,
+    tool: &str,
+    output: &builder_tools::extensions::mcp::McpCallOutput,
+) -> Value {
+    json!({
+        "status": "completed",
+        "server": server,
+        "tool": tool,
+        "text": redact_secrets(&output.text),
+        "is_error": output.is_error,
+    })
 }
 
 async fn run_tool(
@@ -546,14 +717,7 @@ async fn run_tool(
             ))
         })?
         .map_err(|error| ApiError::conflict(redact_secrets(&format!("{error:#}"))))?;
-    Ok(json!({
-        "status": "completed",
-        "server": server,
-        "tool": tool,
-        "text": redact_secrets(&output.text),
-        "is_error": output.is_error,
-        "spilled_path": output.spilled_path,
-    }))
+    Ok(format_tool_result(server, tool, &output))
 }
 
 /// An answer to `POST /api/approval`, of which only these fields matter to a
@@ -601,4 +765,176 @@ pub(super) async fn try_answer_approval(shared: &Arc<Shared>, raw_body: &[u8]) -
             .into_response(),
         Err(error) => error.into_response(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::remote::{RemoteControl, RemoteOptions};
+    use builder_core::domain::{
+        routing::{MacroPhase, RoutingRecord, RoutingRepository},
+        session::SessionRepository,
+    };
+    use builder_tools::extensions::mcp::McpCallOutput;
+
+    fn test_shared(
+        ws: &std::path::Path,
+        home: &std::path::Path,
+        config_home: &std::path::Path,
+    ) -> RemoteControl {
+        RemoteControl::new(RemoteOptions {
+            home: home.to_path_buf(),
+            config_home: config_home.to_path_buf(),
+            workspace: ws.to_path_buf(),
+            profile: None,
+            flags: Default::default(),
+            approval: ApprovalMode::Trust,
+            max_rounds: None,
+            origin: "http://127.0.0.1:0".into(),
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn persisted_plan_mode_enforced_even_when_client_sends_false() {
+        let ws = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let cfg = tempfile::tempdir().unwrap();
+        let control = test_shared(ws.path(), home.path(), cfg.path());
+
+        let mut store = Store::open(home.path()).unwrap();
+        let session = store
+            .create("plan-chat", "local", ws.path(), "system")
+            .unwrap();
+        store
+            .save_routing(
+                &session,
+                &RoutingRecord {
+                    home: None,
+                    phase: MacroPhase::Plan,
+                    plan_mode: true,
+                    escalated: false,
+                    reviewing: false,
+                    review_profile: None,
+                    stall_handoff: 0,
+                    workflow: None,
+                },
+            )
+            .unwrap();
+
+        let action = Action::McpTool {
+            name: "mcp__demo__ping".into(),
+            arguments: json!({}),
+        };
+        let (decision, _, reason) = decide(
+            &control.shared,
+            Some(session.clone()),
+            ApprovalMode::Trust,
+            false, // client tries to bypass plan mode
+            action,
+        )
+        .await
+        .unwrap();
+        assert_eq!(decision, PolicyDecision::Deny);
+        assert!(
+            reason.as_deref().is_some_and(|r| r.contains("plan mode")),
+            "{reason:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn decide_sets_workspace_root_on_session_policy_and_cleans_up_ungranted_entries() {
+        let ws = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let cfg = tempfile::tempdir().unwrap();
+        let control = test_shared(ws.path(), home.path(), cfg.path());
+
+        let mut store = Store::open(home.path()).unwrap();
+        let session = store.create("chat", "local", ws.path(), "system").unwrap();
+
+        // 1. Ungranted session policy is cleaned up after decide() finishes.
+        let action = Action::McpTool {
+            name: "mcp__demo__ping".into(),
+            arguments: json!({}),
+        };
+        let (decision, _, _) = decide(
+            &control.shared,
+            Some(session.clone()),
+            ApprovalMode::Ask,
+            false,
+            action.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(decision, PolicyDecision::Prompt);
+        assert!(
+            !locked(&control.shared.policies)
+                .entries
+                .contains_key(&session),
+            "ungranted session policy entry must be cleaned up by ForgetUngranted"
+        );
+
+        // 2. When a session policy entry already exists with a grant, decide()
+        //    sets `workspace_root` on it and preserves the granted entry.
+        let ws_canon = dunce::canonicalize(ws.path()).unwrap();
+        let perms = builder_config::PermissionsConfig::default();
+        {
+            let policy = control.shared.policy(&session, &perms);
+            let mut guard = locked(&policy);
+            // Grant the action for the session so the entry is retained after decide().
+            assert!(guard.ask_with(&action, |_, _| {
+                builder_app::agent::permissions::ApprovalChoice::Always
+            }));
+        }
+        let (decision_allow, _, _) = decide(
+            &control.shared,
+            Some(session.clone()),
+            ApprovalMode::Ask,
+            false,
+            action,
+        )
+        .await
+        .unwrap();
+        assert_eq!(decision_allow, PolicyDecision::Allow);
+        let retained = locked(&control.shared.policies)
+            .entries
+            .get(&session)
+            .cloned()
+            .expect("granted session policy must remain retained");
+        // Verify workspace_root was set by evaluating a path-scoped workspace allow rule.
+        let mut scoped_perms = builder_config::PermissionsConfig::default();
+        scoped_perms.allow_tools.push("Write(allowed/**)".into());
+        locked(&retained).reload_config(&scoped_perms);
+        let write_allowed = Action::WriteFile {
+            path: ws_canon
+                .join("allowed/note.txt")
+                .to_string_lossy()
+                .into_owned(),
+            content: "hi".into(),
+        };
+        assert_eq!(
+            locked(&retained).evaluate(ApprovalMode::Ask, &write_allowed),
+            PolicyDecision::Allow,
+            "workspace_root must be set on session policy so workspace-relative rules match"
+        );
+    }
+
+    #[test]
+    fn tool_result_json_omits_spilled_path() {
+        let output = McpCallOutput {
+            text: "ok".into(),
+            is_error: false,
+            spilled_path: Some(".builder/tool-outputs/secret-id.log".into()),
+        };
+        let payload = format_tool_result("demo", "ping", &output);
+        assert_eq!(payload["status"], "completed");
+        assert_eq!(payload["server"], "demo");
+        assert_eq!(payload["tool"], "ping");
+        assert_eq!(payload["text"], "ok");
+        assert_eq!(payload["is_error"], false);
+        assert!(
+            payload.get("spilled_path").is_none(),
+            "200 OK JSON response must not expose internal spilled_path: {payload}"
+        );
+    }
 }

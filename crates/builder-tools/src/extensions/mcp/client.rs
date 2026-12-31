@@ -19,7 +19,10 @@ use super::{
     transport::{read_json_frame, write_json_line},
 };
 use crate::{
-    security::{env, redact},
+    security::{
+        redact,
+        sandbox::{self, SandboxPolicy},
+    },
     workspace::{SPILL_THRESHOLD_BYTES, maybe_spill},
 };
 use anyhow::{Context, Result, anyhow, ensure};
@@ -93,11 +96,12 @@ impl McpClient {
         server_name: &str,
         config: &McpServerConfig,
         workspace_root: &Path,
+        sandbox: &SandboxPolicy,
     ) -> Result<Self> {
         validate_server_name(server_name)?;
         let transport = match config.effective_transport() {
             McpTransportKind::Stdio => {
-                ClientTransport::Stdio(spawn_stdio(server_name, config, workspace_root)?)
+                ClientTransport::Stdio(spawn_stdio(server_name, config, workspace_root, sandbox)?)
             }
             McpTransportKind::StreamableHttp => {
                 ClientTransport::StreamableHttp(StreamableHttpTransport::new(server_name, config)?)
@@ -878,18 +882,17 @@ fn spawn_stdio(
     server_name: &str,
     config: &McpServerConfig,
     workspace_root: &Path,
+    sandbox: &SandboxPolicy,
 ) -> Result<StdioTransport> {
     ensure!(
         !config.command.trim().is_empty(),
         "MCP server '{server_name}' has an empty command"
     );
 
-    let mut command = tokio::process::Command::new(&config.command);
-    env::apply_scrubbed_env(&mut command);
+    let (mut command, _sandboxed) =
+        sandbox::wrap_program_command(workspace_root, &config.command, &config.args, sandbox)?;
     command.envs(&config.env);
     command
-        .args(&config.args)
-        .current_dir(workspace_root)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

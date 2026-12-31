@@ -48,7 +48,7 @@ pub(crate) async fn await_gate_swap_with_label<T>(
 /// Resolves when Ctrl+C or Esc is pressed in the full-screen chat, where Ctrl+C
 /// is a key and not a signal, and keeps the working banner moving meanwhile.
 /// What else is typed is left for the message box.
-pub(super) async fn cancelled_by_key() {
+pub(crate) async fn cancelled_by_key() {
     if !tui::is_active() {
         return std::future::pending().await;
     }

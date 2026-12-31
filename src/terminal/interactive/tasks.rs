@@ -354,6 +354,7 @@ pub(super) fn inspect_subagent_transcript(
                         message,
                         profile,
                         workspace: agent.workspace.clone(),
+                        tool_filter: agent.tool_filter.clone(),
                         provider,
                         gate_active,
                     },

@@ -5,7 +5,11 @@ use crate::projects::{Desktop, Project, locked, open_outside, page_of, tell, win
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{path::Path, time::Duration};
+use std::{
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 use tauri::{
     AppHandle, LogicalSize, Manager, PhysicalPosition, PhysicalSize, Rect, Webview, WebviewUrl,
     webview::{NewWindowResponse, PageLoadEvent, WebviewBuilder},
@@ -19,6 +23,44 @@ const SMALLEST: (f64, f64) = (900.0, 480.0);
 const SHARES: std::ops::RangeInclusive<f64> = 0.3..=0.7;
 /// Highlights the element under the pointer and reports the one clicked.
 const PICK: &str = include_str!("pick.js");
+
+/// Whether `url` points to a loopback host on this computer using `http` or `https`.
+fn is_loopback_origin(url: &Url) -> bool {
+    let here = match url.host() {
+        Some(Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+        Some(Host::Ipv4(ip)) => ip.is_loopback() || ip.is_unspecified(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback() || ip.is_unspecified(),
+        None => false,
+    };
+    here && matches!(url.scheme(), "http" | "https")
+}
+
+/// How the preview webview handles a navigation attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NavigationAction {
+    /// Loopback `http`/`https` origin allowed inside the preview webview.
+    Allow,
+    /// Non-loopback `http`/`https` link: hand off to the user's browser and block in preview.
+    OpenOutside,
+    /// Disallowed scheme (`data:`, `blob:`, `file:`, `javascript:`, `about:`, etc.).
+    Deny,
+}
+
+fn navigation_action(to: &Url) -> NavigationAction {
+    if is_loopback_origin(to) {
+        NavigationAction::Allow
+    } else if matches!(to.scheme(), "http" | "https") {
+        NavigationAction::OpenOutside
+    } else {
+        NavigationAction::Deny
+    }
+}
+
+/// Consume an active picking state (`true -> false`). Returns `false` when the
+/// user did not initiate picking, rejecting unsolicited JS invocations.
+pub fn take_picking(picking: &AtomicBool) -> bool {
+    picking.swap(false, Ordering::AcqRel)
+}
 
 /// The address a person means by `3000`, `localhost:3000/cart` or a full URL.
 /// Only this computer's own servers: this is a preview, not a browser.
@@ -36,13 +78,7 @@ pub fn address(typed: &str) -> Result<Url> {
     let mut url = Url::parse(&full).context("Type an address such as http://localhost:3000")?;
     // Servers also print the address they listen on, which is not always one to
     // visit. `capabilities/preview.json` knows the two names left here.
-    let here = match url.host() {
-        Some(Host::Domain(name)) => name == "localhost",
-        Some(Host::Ipv4(ip)) => ip.is_loopback() || ip.is_unspecified(),
-        Some(Host::Ipv6(ip)) => ip.is_loopback() || ip.is_unspecified(),
-        None => false,
-    };
-    if !here || !matches!(url.scheme(), "http" | "https") {
+    if !is_loopback_origin(&url) {
         bail!("The preview shows apps running on this computer, such as http://localhost:3000");
     }
     if url.host_str() != Some("127.0.0.1") {
@@ -107,7 +143,14 @@ fn create(app: &AppHandle, project: &Project, url: Url) -> Result<()> {
         // The user is still in the chat.
         .focused(false)
         .devtools(true)
-        .on_navigation(|to| matches!(to.scheme(), "http" | "https" | "about" | "blob" | "data"))
+        .on_navigation(|to| match navigation_action(to) {
+            NavigationAction::Allow => true,
+            NavigationAction::OpenOutside => {
+                open_outside(to);
+                false
+            }
+            NavigationAction::Deny => false,
+        })
         .on_new_window(|url, _| {
             open_outside(&url);
             NewWindowResponse::Deny
@@ -124,7 +167,9 @@ fn create(app: &AppHandle, project: &Project, url: Url) -> Result<()> {
 }
 
 /// Close the preview and give its room back to the chat.
-pub fn close(app: &AppHandle, id: u32) -> Result<()> {
+pub fn close(app: &AppHandle, project: &Project) -> Result<()> {
+    project.picking.store(false, Ordering::Release);
+    let id = project.id;
     let Some(view) = view(app, id) else {
         return Ok(());
     };
@@ -172,9 +217,13 @@ fn place(view: &Webview, x: i32, width: u32, height: u32) -> Result<()> {
 }
 
 /// Start or stop choosing an element.
-pub fn pick(app: &AppHandle, id: u32, on: bool) -> Result<()> {
-    let view = view(app, id).context("The preview is closed")?;
-    view.eval(format!("window.__builderPick?.({on})"))?;
+pub fn pick(app: &AppHandle, project: &Project, on: bool) -> Result<()> {
+    let view = view(app, project.id).context("The preview is closed")?;
+    project.picking.store(on, Ordering::Release);
+    if let Err(err) = view.eval(format!("window.__builderPick?.({on})")) {
+        project.picking.store(false, Ordering::Release);
+        return Err(err.into());
+    }
     if on {
         // So that Esc reaches it.
         view.set_focus()?;
@@ -307,5 +356,69 @@ mod tests {
         assert_eq!(element.selector, "#pay");
         assert!(element.text.starts_with("Pay now x"));
         assert_eq!(element.text.chars().count(), 300);
+    }
+
+    #[test]
+    fn preview_navigation_only_allows_loopback_origins() {
+        for allowed in [
+            "http://localhost:3000/",
+            "https://localhost:8443/app",
+            "http://127.0.0.1:5173/page",
+            "http://[::1]:3000/",
+            "http://0.0.0.0:8000/",
+        ] {
+            let url = Url::parse(allowed).unwrap();
+            assert_eq!(
+                navigation_action(&url),
+                NavigationAction::Allow,
+                "expected loopback origin to be allowed: {allowed}"
+            );
+        }
+
+        for external in [
+            "https://example.com/",
+            "http://evil.test/phish",
+            "http://localhost.evil.com:3000/",
+            "http://192.168.1.5:3000/",
+        ] {
+            let url = Url::parse(external).unwrap();
+            assert_eq!(
+                navigation_action(&url),
+                NavigationAction::OpenOutside,
+                "expected external http/https URL to open outside: {external}"
+            );
+        }
+
+        for denied in [
+            "data:text/html,<script>alert(1)</script>",
+            "blob:http://localhost:3000/550e8400-e29b-41d4-a716-446655440000",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "about:blank",
+        ] {
+            let url = Url::parse(denied).unwrap();
+            assert_eq!(
+                navigation_action(&url),
+                NavigationAction::Deny,
+                "expected non-http(s) scheme to be denied: {denied}"
+            );
+        }
+    }
+
+    #[test]
+    fn picking_guard_rejects_unsolicited_and_duplicate_reports() {
+        let picking = AtomicBool::new(false);
+        // Unsolicited report while picker is inactive must be rejected.
+        assert!(!take_picking(&picking));
+
+        // Explicit user start allows exactly one completion report.
+        picking.store(true, Ordering::Release);
+        assert!(take_picking(&picking));
+        assert!(!take_picking(&picking), "second report must be rejected");
+
+        // Cancelling picking before a report arrives rejects any subsequent report.
+        picking.store(true, Ordering::Release);
+        picking.store(false, Ordering::Release);
+        assert!(!take_picking(&picking));
     }
 }

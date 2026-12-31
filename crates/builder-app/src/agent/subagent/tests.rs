@@ -891,6 +891,77 @@ mod foreground_strictness_tests {
         let error = format!("{:#}", result.err().expect("the call fails"));
         assert!(error.contains("Permission denied"), "{error}");
     }
+
+    #[tokio::test]
+    async fn delegate_worktree_with_read_only_custom_persona_skips_worktree_and_records_readonly() {
+        use builder_core::domain::subagent::{SubagentIsolation, SubagentRepository};
+        use builder_tools::extensions::{
+            agents::{AgentRegistry, AgentScope, CustomAgent},
+            mcp::{McpConfig, McpManager},
+            skills::SkillRegistry,
+        };
+
+        // Plain (non-git) directory: creating a git worktree would fail.
+        let dir = tempfile::tempdir().unwrap();
+        let ws_agents = dir.path().join(".builder/agents");
+        std::fs::create_dir_all(&ws_agents).unwrap();
+        std::fs::write(
+            ws_agents.join("auditor.md"),
+            "---\nname: auditor\ndescription: Read-only auditor\nread_only: true\ntools: [read_file]\n---\nAudit code.\n",
+        )
+        .unwrap();
+
+        let agents = AgentRegistry::discover_trusted(None, Some(dir.path()), true).unwrap();
+        assert_eq!(agents.len(), 1);
+        let _: &CustomAgent = agents.get("auditor").unwrap();
+        assert_eq!(
+            agents.get("auditor").unwrap().scope,
+            AgentScope::WorkspaceBuilder
+        );
+
+        let extensions = crate::agent::mcp_bridge::ExtensionRuntime::from_parts(
+            McpManager::new(dir.path().to_path_buf(), McpConfig::default()),
+            SkillRegistry::empty(),
+        )
+        .with_agents(agents);
+
+        let (store, agent) = parent(dir.path(), || {
+            Ok(Message::text(Role::Assistant, "Read-only audit report."))
+        });
+        let agent = agent.with_extensions(extensions);
+        let parent_session = agent.session.clone();
+
+        let mut emit = |_: AgentEvent| {};
+        let emit = RefCell::new(&mut emit as &mut dyn FnMut(AgentEvent));
+
+        let result = agent
+            .delegate_worktree(
+                &store,
+                &call(),
+                WorktreeSubagentRequest {
+                    description: "@auditor audit repo",
+                    prompt: "Inspect everything",
+                    apply_patch: true,
+                    model: None,
+                },
+                &emit,
+            )
+            .await
+            .expect("read-only persona must succeed without creating a git worktree");
+
+        assert!(
+            result.report.contains("Read-only audit report."),
+            "{}",
+            result.report
+        );
+        assert!(
+            !dir.path().join(".builder/worktrees").exists(),
+            "no worktree directory may be created for a read_only persona"
+        );
+        let children = store.list_subagents(&parent_session).unwrap();
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].isolation, SubagentIsolation::ReadOnly);
+    }
 }
 
 mod worktree_child_tests {

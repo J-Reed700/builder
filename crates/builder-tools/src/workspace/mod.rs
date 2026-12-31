@@ -35,7 +35,6 @@ pub use backups::{
 pub(crate) use bg_shell::MAX_WAIT_SECS;
 pub use bg_shell::{BgJobInfo, BgJobStatus, BgShellManager};
 pub use patch::{FileEdit, MAX_PATCH_EDITS};
-pub(crate) use paths::canonicalize_existing_prefix;
 pub use policy::is_sensitive_path;
 pub(crate) use read::{NO_FILES, NO_MATCHES};
 #[cfg(unix)]

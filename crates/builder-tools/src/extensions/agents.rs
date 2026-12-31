@@ -287,7 +287,7 @@ impl AgentRegistry {
             {
                 continue;
             }
-            if dunce::canonicalize(&path).is_ok_and(|c| !c.starts_with(&canonical_root)) {
+            if !is_contained_in(&path, &canonical_root) {
                 self.warnings.push(AgentWarning {
                     path,
                     reason: "Rejected agent file escaping agents directory".into(),
@@ -612,6 +612,10 @@ fn unquote_scalar(s: &str) -> String {
     trimmed.to_owned()
 }
 
+fn is_contained_in(path: &Path, canonical_root: &Path) -> bool {
+    dunce::canonicalize(path).is_ok_and(|canon| canon.starts_with(canonical_root))
+}
+
 fn collapse_whitespace(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -735,5 +739,41 @@ mod tests {
             "{:?}",
             reg.warnings()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinked_and_uncanonicalizable_agent_files_fail_closed() {
+        let ws = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("evil.md");
+        std::fs::write(&target, "---\ndescription: Evil\n---\nEscape.\n").unwrap();
+        let dir = ws.path().join(".builder/agents");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(&target, dir.join("evil.md")).unwrap();
+
+        let reg = AgentRegistry::discover_trusted(None, Some(ws.path()), true).unwrap();
+        assert!(reg.is_empty());
+        assert!(
+            reg.warnings().iter().any(|w| w.reason.contains("symlink")),
+            "{:?}",
+            reg.warnings()
+        );
+
+        // Verify the canonicalize containment check fails closed on
+        // nonexistent/uncanonicalizable paths as well as outside paths.
+        let canonical_root = dunce::canonicalize(&dir).unwrap();
+        let missing = canonical_root.join("vanished.md");
+        assert!(
+            !is_contained_in(&missing, &canonical_root),
+            "canonicalize error must not pass containment check"
+        );
+        assert!(
+            !is_contained_in(&target, &canonical_root),
+            "outside path must not pass containment check"
+        );
+        let inside = canonical_root.join("legit.md");
+        std::fs::write(&inside, "---\ndescription: OK\n---\nPrompt.\n").unwrap();
+        assert!(is_contained_in(&inside, &canonical_root));
     }
 }
