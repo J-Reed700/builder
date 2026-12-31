@@ -173,7 +173,7 @@ fn a_read_only_persona_asked_to_use_a_worktree_is_recorded_as_read_only() {
     worker.expect("the worker was handed over")();
     let records = parent_store.list_subagents(&parent).unwrap();
     assert_eq!(records[0].status, SubagentStatus::Completed);
-    assert!(!dir.path().join(".builder/worktrees").exists());
+    assert!(!dir.path().join(".buildog/worktrees").exists());
 }
 
 #[test]

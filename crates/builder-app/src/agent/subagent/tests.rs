@@ -744,7 +744,7 @@ mod foreground_strictness_tests {
     #[tokio::test]
     async fn a_read_only_persona_asked_to_use_a_worktree_runs_without_one() {
         let dir = tempfile::tempdir().unwrap();
-        let personas = dir.path().join(".builder/agents");
+        let personas = dir.path().join(".buildog/agents");
         std::fs::create_dir_all(&personas).unwrap();
         std::fs::write(
             personas.join("auditor.md"),
@@ -795,7 +795,7 @@ mod foreground_strictness_tests {
             done.report
         );
         assert!(!done.report.contains("Worktree changes"), "{}", done.report);
-        assert!(!dir.path().join(".builder/worktrees").exists());
+        assert!(!dir.path().join(".buildog/worktrees").exists());
         let children = store.list_subagents(&agent.session).unwrap();
         assert_eq!(children.len(), 1);
         assert_eq!(children[0].isolation, SubagentIsolation::ReadOnly);
