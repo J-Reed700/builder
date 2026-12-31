@@ -1,4 +1,4 @@
-// Runs in every page the preview shows. After `__builderPick(true)`, the
+// Runs in every page the preview shows. After `__buildogPick(true)`, the
 // element under the pointer is outlined, and a click reports it to Buildog
 // instead of reaching the page.
 (() => {
@@ -143,5 +143,5 @@
     invoke('preview_pick_ended');
   });
 
-  Object.defineProperty(window, '__builderPick', { value: on => (on ? start() : stop()) });
+  Object.defineProperty(window, '__buildogPick', { value: on => (on ? start() : stop()) });
 })();

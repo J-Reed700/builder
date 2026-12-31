@@ -312,7 +312,7 @@ async fn web_fetch_extracts_redacts_secrets_follows_safe_redirects_and_spills_la
         "{bin_err:#}"
     );
 
-    // 3. Large page spills to `.builder/tool-outputs/web-fetch-*.log`.
+    // 3. Large page spills to `.buildog/tool-outputs/web-fetch-*.log`.
     let spilled = web_fetch_with_policy(
         dir.path(),
         &WebFetchRequest {
@@ -325,7 +325,7 @@ async fn web_fetch_extracts_redacts_secrets_follows_safe_redirects_and_spills_la
     .await
     .unwrap();
     assert!(
-        spilled.contains(".builder/tool-outputs/web-fetch-"),
+        spilled.contains(".buildog/tool-outputs/web-fetch-"),
         "{spilled}"
     );
     assert!(spilled.contains("middle truncated"), "{spilled}");

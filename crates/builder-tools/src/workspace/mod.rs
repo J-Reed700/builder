@@ -61,7 +61,7 @@ pub struct Workspace {
     sandbox: SandboxPolicy,
     bg_shells: Arc<BgShellManager>,
     hooks: HookRunner,
-    /// The workspace's `.builder/mcp.json` as the trust gate honored it: nothing
+    /// The workspace's `.buildog/mcp.json` as the trust gate honored it: nothing
     /// unless the workspace is trusted.
     mcp: Gated,
     /// The notice for gated files an untrusted workspace has, from the gate.
@@ -142,7 +142,7 @@ pub struct WorkspacePolicy {
 }
 
 impl WorkspacePolicy {
-    /// No deny or ask rules, the sandbox off unless `BUILDER_SANDBOX` turns it
+    /// No deny or ask rules, the sandbox off unless `BUILDOG_SANDBOX` turns it
     /// on. Only for a view that cannot execute ([`Workspace::read_only`]) and
     /// for a child that overwrites it with its parent's.
     fn none() -> Self {
@@ -173,7 +173,7 @@ impl Workspace {
     /// A view of `root` that can only read: [`Self::execute`] refuses every
     /// mutating action and every shell command, so nothing that holds one can
     /// change the workspace or run a command through it. It honors none of the
-    /// workspace's own `.builder` configuration and loads the user's own hooks
+    /// workspace's own `.buildog` configuration and loads the user's own hooks
     /// from the default configuration directory. For what only reads and
     /// indexes (the memory commands and worker, folder resolution); anything
     /// that runs tool calls opens with [`Self::open`] and the stack's policy.
@@ -188,7 +188,7 @@ impl Workspace {
         Ok(view)
     }
 
-    /// A workspace that enforces nothing, honoring none of its own `.builder`
+    /// A workspace that enforces nothing, honoring none of its own `.buildog`
     /// configuration, for tests. Only available under the `test-support`
     /// feature, so a production caller has to choose [`Self::read_only`] or
     /// [`Self::open`].
@@ -209,7 +209,7 @@ impl Workspace {
     /// configuration directory as resolved once by the application: user
     /// hooks load from it, file tools refuse to touch it, and the sandbox
     /// hides it. `policy` is the `[permissions]` and `[sandbox]` config in
-    /// effect; the `BUILDER_SANDBOX*` variables still win over the sandbox.
+    /// effect; the `BUILDOG_SANDBOX*` variables still win over the sandbox.
     pub fn open(
         root: &Path,
         gate: &Gate,
@@ -256,7 +256,7 @@ impl Workspace {
     /// A workspace rooted at `root` (a worktree or scratch copy) that runs
     /// under this workspace's rules: the same hooks, permission rules, sandbox
     /// policy, backup retention policy, and user configuration directory. Its
-    /// observed-file and undo state is its own, and its own `.builder`
+    /// observed-file and undo state is its own, and its own `.buildog`
     /// configuration is never honored, so only what this workspace already
     /// enforces applies.
     pub fn child_at(&self, root: &Path) -> Result<Self> {
@@ -282,7 +282,7 @@ impl Workspace {
         &self.config_dir
     }
 
-    /// The workspace's `.builder/mcp.json` as the trust gate read and honored
+    /// The workspace's `.buildog/mcp.json` as the trust gate read and honored
     /// it, for [`crate::extensions::mcp::McpManager::from_paths`]: absent unless trusted.
     pub fn honored_mcp(&self) -> &Gated {
         &self.mcp
@@ -307,7 +307,7 @@ impl Workspace {
         &self.root
     }
 
-    /// Configure the bounded retention policy for `.builder/backups/`.
+    /// Configure the bounded retention policy for `.buildog/backups/`.
     pub fn with_backup_policy(mut self, policy: BackupRetentionPolicy) -> Self {
         self.backup_policy = policy;
         self
@@ -322,13 +322,13 @@ impl Workspace {
             .unwrap_or_else(|e| e.into_inner()) = protected;
     }
 
-    /// Prune oldest unreferenced backups under `.builder/backups/` using the
+    /// Prune oldest unreferenced backups under `.buildog/backups/` using the
     /// workspace's configured retention policy.
     pub fn prune_backups(&self, protected: &HashSet<String>) -> Result<BackupPruneStats> {
         self.prune_backups_with_policy(self.backup_policy, protected)
     }
 
-    /// Prune oldest unreferenced backups under `.builder/backups/` using an
+    /// Prune oldest unreferenced backups under `.buildog/backups/` using an
     /// explicit retention policy.
     pub fn prune_backups_with_policy(
         &self,
@@ -374,7 +374,7 @@ impl Workspace {
     }
 
     /// Create a pre-change backup snapshot of an existing workspace-relative file
-    /// under `.builder/backups/` and return `(relative_backup_path, before_sha256)`.
+    /// under `.buildog/backups/` and return `(relative_backup_path, before_sha256)`.
     /// Enforces workspace containment, symlink safety, sensitive-path policy, and
     /// the 2 MiB file size bound.
     pub fn create_file_backup(&self, relative_path: &str) -> Result<(String, String)> {
@@ -437,7 +437,7 @@ impl Workspace {
             .atomic_write_file(
                 &resolved,
                 bytes,
-                ".builder-undo",
+                ".buildog-undo",
                 "Refusing to restore over a symlink",
                 || Ok(()),
             )?

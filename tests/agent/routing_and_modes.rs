@@ -1075,7 +1075,7 @@ async fn a_trusted_projects_deny_rule_refuses_a_tool_in_a_chat_run() {
             ..Default::default()
         };
         if let Some(project) = project {
-            std::fs::write(ws.path().join(".builder.toml"), project).unwrap();
+            std::fs::write(ws.path().join(".buildog.toml"), project).unwrap();
             config
                 .trusted_workspaces
                 .push(builder_config::TrustedWorkspace::Path(

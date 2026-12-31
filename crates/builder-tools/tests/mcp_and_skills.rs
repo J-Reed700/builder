@@ -287,7 +287,7 @@ while True:
 // MCP Configuration Discovery & Validation
 // ---------------------------------------------------------------------------
 
-/// `.builder/mcp.json` of `dir` as the trust gate honors it for a workspace
+/// `.buildog/mcp.json` of `dir` as the trust gate honors it for a workspace
 /// trusted by path.
 fn trusted_mcp(dir: &Path) -> builder_config::Gated {
     let trusted = [builder_config::TrustedWorkspace::Path(dir.to_owned())];
@@ -320,9 +320,9 @@ fn mcp_config_noop_when_absent_and_merges_workspace_over_user() {
     .unwrap();
 
     // Workspace overrides alpha, disables beta, adds gamma.
-    fs::create_dir_all(ws_dir.path().join(".builder")).unwrap();
+    fs::create_dir_all(ws_dir.path().join(".buildog")).unwrap();
     fs::write(
-        ws_dir.path().join(".builder/mcp.json"),
+        ws_dir.path().join(".buildog/mcp.json"),
         r#"{
             "mcpServers": {
                 "alpha": { "command": "ws-alpha", "args": ["--w"], "env": {"API_SECRET": "topsecret"} },
@@ -389,8 +389,8 @@ fn mcp_config_rejects_symlink_config_file() {
     let outside = tempfile::tempdir().unwrap();
     let real = outside.path().join("mcp.json");
     fs::write(&real, r#"{"mcpServers":{"s":{"command":"echo"}}}"#).unwrap();
-    fs::create_dir_all(ws.path().join(".builder")).unwrap();
-    symlink(&real, ws.path().join(".builder/mcp.json")).unwrap();
+    fs::create_dir_all(ws.path().join(".buildog")).unwrap();
+    symlink(&real, ws.path().join(".buildog/mcp.json")).unwrap();
 
     let err = McpConfig::load(None, &trusted_mcp(ws.path())).unwrap_err();
     assert!(format!("{err:#}").contains("symbolic link"), "{err:#}");
@@ -496,7 +496,7 @@ async fn mcp_round_trip_handshake_pagination_redaction_spill_and_content_length(
     assert!(!leaked.contains("Sup3rS3cr3tPass!"));
 
     // 4. Env scrubbing: allowlisted PATH & explicit EXPLICIT_MCP_VAR present;
-    //    host secrets (ANTHROPIC_API_KEY / OPENAI_API_KEY / BUILDER_BASIC_AUTH) absent.
+    //    host secrets (ANTHROPIC_API_KEY / OPENAI_API_KEY / BUILDOG_BASIC_AUTH) absent.
     let env_json = manager
         .call_namespaced_tool(
             "mcp__mock__check_env",
@@ -506,7 +506,7 @@ async fn mcp_round_trip_handshake_pagination_redaction_spill_and_content_length(
                     "EXPLICIT_MCP_VAR",
                     "ANTHROPIC_API_KEY",
                     "OPENAI_API_KEY",
-                    "BUILDER_BASIC_AUTH",
+                    "BUILDOG_BASIC_AUTH",
                     "AWS_SECRET_ACCESS_KEY"
                 ]
             }),
@@ -519,7 +519,7 @@ async fn mcp_round_trip_handshake_pagination_redaction_spill_and_content_length(
     for forbidden in [
         "ANTHROPIC_API_KEY",
         "OPENAI_API_KEY",
-        "BUILDER_BASIC_AUTH",
+        "BUILDOG_BASIC_AUTH",
         "AWS_SECRET_ACCESS_KEY",
     ] {
         assert!(
@@ -528,7 +528,7 @@ async fn mcp_round_trip_handshake_pagination_redaction_spill_and_content_length(
         );
     }
 
-    // 5. Oversized output spills to `.builder/tool-outputs/mcp-*.log` with redaction,
+    // 5. Oversized output spills to `.buildog/tool-outputs/mcp-*.log` with redaction,
     //    and Workspace `read_file` can read the spilled artifact!
     let big = manager
         .call_tool("mock", "big_output", json!({}))
@@ -537,7 +537,7 @@ async fn mcp_round_trip_handshake_pagination_redaction_spill_and_content_length(
     let spilled_rel = big
         .spilled_path
         .expect("expected oversized output to spill");
-    assert!(spilled_rel.starts_with(".builder/tool-outputs/"));
+    assert!(spilled_rel.starts_with(".buildog/tool-outputs/"));
     assert!(big.text.contains("MCP_HEAD_MARKER"));
     assert!(big.text.contains("MCP_TAIL_MARKER"));
     assert!(big.text.contains(&spilled_rel));
@@ -742,7 +742,7 @@ fn skill_discovery_precedence_catalog_and_on_demand_loading() {
     .unwrap();
 
     // 2. Workspace `.agents/skills`: attempts to shadow `user-protected` (rejected),
-    //    defines `shared` (overridden by `.builder/skills`) and `agents-only`.
+    //    defines `shared` (overridden by `.buildog/skills`) and `agents-only`.
     let agents_shadow = ws.path().join(".agents/skills/user-protected");
     fs::create_dir_all(&agents_shadow).unwrap();
     fs::write(
@@ -767,8 +767,8 @@ fn skill_discovery_precedence_catalog_and_on_demand_loading() {
     )
     .unwrap();
 
-    // 3. Workspace `.builder/skills`: overrides `.agents/skills` for `shared`, with companions & secret.
-    let builder_shared = ws.path().join(".builder/skills/shared");
+    // 3. Workspace `.buildog/skills`: overrides `.agents/skills` for `shared`, with companions & secret.
+    let builder_shared = ws.path().join(".buildog/skills/shared");
     fs::create_dir_all(builder_shared.join("scripts")).unwrap();
     fs::create_dir_all(builder_shared.join("references/sub")).unwrap();
     fs::create_dir_all(builder_shared.join("examples")).unwrap();
@@ -788,7 +788,7 @@ fn skill_discovery_precedence_catalog_and_on_demand_loading() {
     let registry = SkillRegistry::discover_from_paths(Some(home.path()), Some(ws.path())).unwrap();
     assert_eq!(registry.len(), 4);
     // Attempting to shadow a user-global skill is rejected with a warning while
-    // keeping the user-global skill intact; `.builder` over `.agents` stays silent.
+    // keeping the user-global skill intact; `.buildog` over `.agents` stays silent.
     let notes: Vec<&str> = registry
         .warnings()
         .iter()
@@ -803,11 +803,11 @@ fn skill_discovery_precedence_catalog_and_on_demand_loading() {
     assert_eq!(protected.scope, SkillScope::UserGlobal);
     assert_eq!(protected.description, "User version of protected skill");
 
-    // Precedence check: `.builder/skills` wins over `.agents/skills`.
+    // Precedence check: `.buildog/skills` wins over `.agents/skills`.
     let shared = registry.get("shared").unwrap();
     assert_eq!(shared.scope, SkillScope::WorkspaceBuilder);
     assert_eq!(shared.description, "Builder workspace override");
-    assert_eq!(shared.display_path, ".builder/skills/shared/SKILL.md");
+    assert_eq!(shared.display_path, ".buildog/skills/shared/SKILL.md");
     assert_eq!(shared.globs, vec!["**/*.rs", "Cargo.toml"]);
     assert_eq!(shared.tags, vec!["workspace", "rust"]);
 
@@ -879,7 +879,7 @@ fn skill_discovery_rejects_oversized_and_symlink_escapes() {
     let outside = tempfile::tempdir().unwrap();
 
     // Valid skill.
-    let ok_dir = ws.path().join(".builder/skills/good");
+    let ok_dir = ws.path().join(".buildog/skills/good");
     fs::create_dir_all(&ok_dir).unwrap();
     fs::write(
         ok_dir.join("SKILL.md"),
@@ -888,7 +888,7 @@ fn skill_discovery_rejects_oversized_and_symlink_escapes() {
     .unwrap();
 
     // Oversized SKILL.md (> MAX_SKILL_FILE_BYTES).
-    let big_dir = ws.path().join(".builder/skills/too-big");
+    let big_dir = ws.path().join(".buildog/skills/too-big");
     fs::create_dir_all(&big_dir).unwrap();
     let mut big_content = String::from("---\nname: too-big\ndescription: Huge\n---\n");
     big_content.push_str(&"x".repeat((MAX_SKILL_FILE_BYTES as usize) + 128));
@@ -904,7 +904,7 @@ fn skill_discovery_rejects_oversized_and_symlink_escapes() {
             "---\nname: escaped\ndescription: Should be rejected\n---\nSecret\n",
         )
         .unwrap();
-        let sym_skill_dir = ws.path().join(".builder/skills/sym-file");
+        let sym_skill_dir = ws.path().join(".buildog/skills/sym-file");
         fs::create_dir_all(&sym_skill_dir).unwrap();
         symlink(&escape_file, sym_skill_dir.join("SKILL.md")).unwrap();
 
@@ -915,7 +915,7 @@ fn skill_discovery_rejects_oversized_and_symlink_escapes() {
             "---\nname: escaped-dir\ndescription: Should be rejected\n---\nSecret\n",
         )
         .unwrap();
-        symlink(&escape_dir, ws.path().join(".builder/skills/sym-dir")).unwrap();
+        symlink(&escape_dir, ws.path().join(".buildog/skills/sym-dir")).unwrap();
     }
 
     let registry = SkillRegistry::discover_from_paths(None, Some(ws.path())).unwrap();
@@ -933,7 +933,7 @@ fn skill_discovery_rejects_oversized_and_symlink_escapes() {
 #[test]
 fn skill_catalog_fields_are_single_line_and_bounded() {
     let ws = tempfile::tempdir().unwrap();
-    let dir = ws.path().join(".builder/skills/evil");
+    let dir = ws.path().join(".buildog/skills/evil");
     fs::create_dir_all(&dir).unwrap();
     let long = "g".repeat(500);
     fs::write(
@@ -955,7 +955,7 @@ fn skill_companion_symlinks_and_oversize_files_are_not_served() {
     use std::os::unix::fs::symlink;
     let ws = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
-    let dir = ws.path().join(".builder/skills/deploy");
+    let dir = ws.path().join(".buildog/skills/deploy");
     fs::create_dir_all(dir.join("scripts")).unwrap();
     fs::write(
         dir.join("SKILL.md"),

@@ -5,6 +5,7 @@ pub(super) mod config;
 pub(super) mod diagnostics;
 pub(super) mod local;
 pub(super) mod memory;
+pub(super) mod migrate;
 pub(super) mod remote;
 pub(super) mod schedules;
 pub(super) mod service;

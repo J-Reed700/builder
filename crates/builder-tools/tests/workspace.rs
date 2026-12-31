@@ -77,7 +77,7 @@ async fn exact_edits_make_backups_and_reject_ambiguous_matches() {
         std::fs::read_to_string(dir.path().join("test.rs")).unwrap(),
         "world"
     );
-    let backup = std::fs::read_dir(dir.path().join(".builder/backups"))
+    let backup = std::fs::read_dir(dir.path().join(".buildog/backups"))
         .unwrap()
         .next()
         .unwrap()
@@ -194,10 +194,10 @@ async fn independent_workspaces_serialize_writes_and_reject_a_stale_observation(
 async fn metadata_lock_symlink_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
-    std::fs::create_dir(dir.path().join(".builder")).unwrap();
+    std::fs::create_dir(dir.path().join(".buildog")).unwrap();
     std::os::unix::fs::symlink(
         outside.path().join("lock"),
-        dir.path().join(".builder/write.lock"),
+        dir.path().join(".buildog/write.lock"),
     )
     .unwrap();
     let workspace = Workspace::unenforced(dir.path()).unwrap();
@@ -588,7 +588,7 @@ async fn rejected_edit_gives_bounded_exact_anchor_without_changing_file() {
         std::fs::read_to_string(dir.path().join("large.ts")).unwrap(),
         source
     );
-    assert!(!dir.path().join(".builder").exists());
+    assert!(!dir.path().join(".buildog").exists());
     workspace
         .execute(&Action::ReadFile {
             path: "large.ts".into(),
@@ -667,7 +667,7 @@ async fn unchanged_writes_and_noop_edits_do_not_claim_progress_or_create_backups
         std::fs::read_to_string(dir.path().join("same.ts")).unwrap(),
         "unchanged"
     );
-    assert!(!dir.path().join(".builder").exists());
+    assert!(!dir.path().join(".buildog").exists());
 }
 
 #[test]
@@ -976,13 +976,13 @@ async fn the_file_tools_refuse_every_file_the_trust_gate_reads() {
 async fn a_research_apply_cannot_change_the_root_gated_file() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
-        dir.path().join(".builder.toml"),
+        dir.path().join(".buildog.toml"),
         "system_prompt = \"first\"\n",
     )
     .unwrap();
     let workspace = Workspace::unenforced(dir.path()).unwrap();
     let patch = builder_core::domain::research::Patch {
-        path: ".builder.toml".into(),
+        path: ".buildog.toml".into(),
         source_hash: "any".into(),
         old: "system_prompt = \"first\"".into(),
         new: "system_prompt = \"planted\"".into(),
@@ -993,7 +993,7 @@ async fn a_research_apply_cannot_change_the_root_gated_file() {
         .to_string();
     assert!(error.contains("protected"), "{error}");
     assert_eq!(
-        std::fs::read_to_string(dir.path().join(".builder.toml")).unwrap(),
+        std::fs::read_to_string(dir.path().join(".buildog.toml")).unwrap(),
         "system_prompt = \"first\"\n"
     );
 }

@@ -78,7 +78,7 @@ impl Gate {
     }
 
     /// A gate that read nothing and honors nothing, for a workspace whose own
-    /// `.builder` configuration is never wanted, such as a subagent's worktree.
+    /// `.buildog` configuration is never wanted, such as a subagent's worktree.
     /// It has no fingerprint and cannot be granted.
     pub fn unread(root: &Path) -> Result<Self> {
         let root = dunce::canonicalize(root).context("Workspace does not exist")?;

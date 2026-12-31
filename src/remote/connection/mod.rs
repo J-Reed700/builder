@@ -276,10 +276,10 @@ mod tests {
 
     #[test]
     fn gateway_url_is_restricted_to_an_origin() {
-        let (origin, socket) = gateway_urls("https://builder.example.com").unwrap();
-        assert_eq!(origin, "https://builder.example.com");
-        assert_eq!(socket, "wss://builder.example.com/api/gateway/connect");
-        assert!(gateway_urls("https://builder.example.com/path").is_err());
+        let (origin, socket) = gateway_urls("https://buildog.example.com").unwrap();
+        assert_eq!(origin, "https://buildog.example.com");
+        assert_eq!(socket, "wss://buildog.example.com/api/gateway/connect");
+        assert!(gateway_urls("https://buildog.example.com/path").is_err());
         assert!(gateway_urls("file:///tmp/socket").is_err());
     }
 
@@ -289,17 +289,17 @@ mod tests {
         assert_eq!(origin, "http://localhost:8080");
         assert_eq!(socket, "ws://localhost:8080/api/gateway/connect");
         assert_eq!(
-            gateway_urls("https://builder.example.com/").unwrap().0,
-            "https://builder.example.com",
+            gateway_urls("https://buildog.example.com/").unwrap().0,
+            "https://buildog.example.com",
             "a bare trailing slash is the same origin"
         );
         for bad in [
-            "https://user:pw@builder.example.com",
-            "https://builder.example.com/?x=1",
-            "https://builder.example.com/#frag",
-            "ws://builder.example.com",
+            "https://user:pw@buildog.example.com",
+            "https://buildog.example.com/?x=1",
+            "https://buildog.example.com/#frag",
+            "ws://buildog.example.com",
             "https://",
-            "builder.example.com",
+            "buildog.example.com",
             "",
         ] {
             assert!(gateway_urls(bad).is_err(), "{bad:?} must be rejected");

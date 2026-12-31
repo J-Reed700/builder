@@ -1,5 +1,5 @@
-//! Declarative custom slash command dispatch (`.builder/commands/*.md` and
-//! `~/.config/builder/commands/*.md`).
+//! Declarative custom slash command dispatch (`.buildog/commands/*.md` and
+//! `~/.config/buildog/commands/*.md`).
 
 use builder_app::agent::Agent;
 use builder_provider::Endpoint;

@@ -88,7 +88,7 @@ describe('Typed Host API & Server-First Model Discovery (web/src/lib/api.ts)', (
     });
     expect(res.workspace).toBe('/repo');
     expect(seen[0][0]).toBe('/api/status');
-    expect(seen[0][1].headers['X-Builder-Token']).toBe('tok-123');
+    expect(seen[0][1].headers['X-Buildog-Token']).toBe('tok-123');
 
     // Without AbortSignal.timeout
     const origTimeout = AbortSignal.timeout;

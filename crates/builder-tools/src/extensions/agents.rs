@@ -1,8 +1,8 @@
 //! Declarative custom subagent personas loaded from Markdown files.
 //!
 //! Scans:
-//! 1. `<builder_home>/agents/*.md` (`~/.config/builder/agents/*.md`)
-//! 2. `<workspace>/.builder/agents/*.md` (only when workspace is trusted)
+//! 1. `<builder_home>/agents/*.md` (`~/.config/buildog/agents/*.md`)
+//! 2. `<workspace>/.buildog/agents/*.md` (only when workspace is trusted)
 //!
 //! User-global personas are authoritative and cannot be shadowed by workspace
 //! personas of the same name.
@@ -60,7 +60,7 @@ impl fmt::Display for AgentScope {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::UserGlobal => "user",
-            Self::WorkspaceBuilder => "workspace:.builder",
+            Self::WorkspaceBuilder => "workspace:.buildog",
         })
     }
 }
@@ -104,7 +104,7 @@ impl AgentRegistry {
 
     /// Discover custom subagent personas with explicit workspace trust gating.
     ///
-    /// When `workspace_trusted` is `false`, `<workspace>/.builder/agents` is
+    /// When `workspace_trusted` is `false`, `<workspace>/.buildog/agents` is
     /// skipped and only user-global personas load.
     pub fn discover_trusted(
         builder_home: Option<&Path>,
@@ -117,7 +117,7 @@ impl AgentRegistry {
             registry.scan_root(&root, AgentScope::UserGlobal, None);
         }
         if workspace_trusted && let Some(ws) = workspace_root {
-            let root = ws.join(".builder").join("agents");
+            let root = ws.join(".buildog").join("agents");
             registry.scan_root(&root, AgentScope::WorkspaceBuilder, Some(ws));
         }
         Ok(registry)
@@ -622,7 +622,7 @@ fn format_display_path(file: &Path, workspace_root: Option<&Path>, scope: AgentS
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("agent.md");
-        return format!("~/.config/builder/agents/{name}");
+        return format!("~/.config/buildog/agents/{name}");
     }
     if let Some(ws) = workspace_root
         && let Ok(canon_ws) = dunce::canonicalize(ws)
@@ -650,7 +650,7 @@ mod tests {
         )
         .unwrap();
 
-        let ws_agents = ws.path().join(".builder/agents");
+        let ws_agents = ws.path().join(".buildog/agents");
         std::fs::create_dir_all(&ws_agents).unwrap();
         std::fs::write(
             ws_agents.join("auditor.md"),
@@ -663,7 +663,7 @@ mod tests {
         )
         .unwrap();
 
-        // Untrusted workspace skips `.builder/agents`.
+        // Untrusted workspace skips `.buildog/agents`.
         let untrusted =
             AgentRegistry::discover_trusted(Some(home.path()), Some(ws.path()), false).unwrap();
         assert_eq!(untrusted.len(), 1);
@@ -718,7 +718,7 @@ mod tests {
     #[test]
     fn rejects_forbidden_recursive_tools() {
         let ws = tempfile::tempdir().unwrap();
-        let ws_agents = ws.path().join(".builder/agents");
+        let ws_agents = ws.path().join(".buildog/agents");
         std::fs::create_dir_all(&ws_agents).unwrap();
         std::fs::write(
             ws_agents.join("bad.md"),

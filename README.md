@@ -75,17 +75,59 @@ cd buildog
 
 This installs `buildog` to `~/.local/bin`. Set `BUILDOG_INSTALL_DIR` to change
 that. On Windows, run `cargo install --path . --bin buildog --locked` instead.
+To run the CLI directly in debug mode without installing, use `cargo run --`.
 
-To build the desktop app yourself you also need Node.js 22+ and
-[Tauri's system packages](https://v2.tauri.app/start/prerequisites/):
+### Desktop app from source
+
+You need Rust 1.95+ and
+[Tauri's system packages](https://v2.tauri.app/start/prerequisites/). Node.js 22+
+is only needed for the Tauri CLI (`tauri:dev` and `tauri:build`).
+
+**Dev / debug mode** (enables Web Inspector DevTools and skips auto-update checks):
 
 ```sh
-cd desktop
-npx @tauri-apps/cli@2 build
+# Watch desktop/ and restart on changes
+npm run tauri:dev
+
+# Or run directly with Cargo (no Node.js needed)
+cargo run --manifest-path desktop/Cargo.toml
 ```
 
-The app and its installer are then in `desktop/target/release/bundle`. It uses the
-same configuration and chats as `buildog`.
+Pass a workspace path with `cargo run --manifest-path desktop/Cargo.toml -- /path/to/project`
+(or `npm run tauri:dev -- -- -- /path/to/project`).
+
+**Release build and installer:**
+
+```sh
+npm run tauri:build
+```
+
+The app and its installer are then in `desktop/target/release/bundle`. Both dev
+and release builds use the same configuration and chats as `buildog`.
+
+## Migrating from Builder
+
+Buildog uses `~/.config/buildog`, its own `buildog` data directory (`buildog.sqlite3`),
+`.buildog.toml` / `.buildog/` in projects, and `BUILDOG_*` environment variables.
+
+If you have existing configuration or sessions from older `builder` versions, run the
+migration utility to bring them over:
+
+```sh
+buildog migrate --dry-run            # preview what will be copied
+buildog migrate                      # copy config, sessions, and data safely
+buildog migrate --project            # also migrate .builder.toml and .builder/ in this repo
+buildog migrate --move               # move files and remove empty legacy folders
+```
+
+Close Builder before using `--move`. Buildog reminds you at startup until you have
+migrated. A sandbox turned on with `BUILDER_SANDBOX` stays on, and Buildog names
+any other `BUILDER_*` setting that needs its new name.
+
+If you installed Builder's scheduler or remote-control service, stop and remove
+the old one (`ai.builder.scheduler`, `builder-scheduler.service` or
+`builder-remote.service`), then install Buildog's as described in
+[Scheduling](docs/SCHEDULING.md) and [Remote control](docs/REMOTE_CONTROL.md).
 
 ## Connect a model
 
@@ -102,8 +144,7 @@ Or let Buildog run `llama-server` for a `.gguf` file:
 buildog local setup /path/to/model.gguf --default
 ```
 
-Or edit `~/.config/builder/config.toml` (Buildog was called Builder, and settings and
-chats stay where they were):
+Or edit `~/.config/buildog/config.toml`:
 
 ```toml
 default_profile = "local"

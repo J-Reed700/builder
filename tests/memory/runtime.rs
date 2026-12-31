@@ -353,7 +353,7 @@ async fn memory_is_loaded_automatically_and_new_user_correction_supersedes_old_t
         m.content
             .as_deref()
             .unwrap_or("")
-            .contains("Builder memory reference")
+            .contains("Buildog memory reference")
     }));
 }
 
@@ -525,7 +525,7 @@ async fn automatic_packet_is_bounded_even_with_large_preferences_and_task() {
 async fn live_embedding_index_survives_restart_and_retrieves_in_another_session() {
     use builder_config::Config;
     let mut config = Config::load(std::path::Path::new(
-        &std::env::var("BUILDER_LIVE_CONFIG_HOME").unwrap(),
+        &std::env::var("BUILDOG_LIVE_CONFIG_HOME").unwrap(),
     ))
     .unwrap();
     config.memory.enabled = true;
@@ -881,7 +881,7 @@ async fn default_local_memory_never_contacts_a_saved_remote_profile() {
 #[ignore = "Needs the explicitly installed local model; performs no model download or remote embedding request"]
 async fn local_semantic_vectors_persist_and_retrieve_offline() {
     use builder_config::{Config, EmbeddingBackend};
-    let root = std::path::PathBuf::from(std::env::var("BUILDER_LOCAL_MODEL_DIR").unwrap());
+    let root = std::path::PathBuf::from(std::env::var("BUILDOG_LOCAL_MODEL_DIR").unwrap());
     let local = builder_embedding::LocalEmbedding::new(Some(root.clone()));
     let vector = local.embed("An automobile is a vehicle.").await.unwrap();
     assert_eq!(vector.len(), 384);
@@ -1146,7 +1146,7 @@ async fn indexed_navigation_is_supplied_to_the_agent_without_memory_or_discovery
     let text = requests[0]
         .iter()
         .filter_map(|m| m.content.as_deref())
-        .find_map(|s| s.find("Builder code-index reference").map(|i| &s[i..]))
+        .find_map(|s| s.find("Buildog code-index reference").map(|i| &s[i..]))
         .expect("automatic indexed context");
     assert!(
         text.contains("shield.rs")
@@ -1159,7 +1159,7 @@ async fn indexed_navigation_is_supplied_to_the_agent_without_memory_or_discovery
             .unwrap()
             .iter()
             .filter_map(|m| m.content.as_deref())
-            .any(|s| s.contains("Builder code-index reference")),
+            .any(|s| s.contains("Buildog code-index reference")),
         "derived context must not pollute durable history"
     );
 }

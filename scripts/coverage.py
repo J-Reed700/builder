@@ -51,7 +51,7 @@ def main():
         else:
             print("Unix PTY coverage is unavailable on Windows.")
         run("cargo", "run", "--locked", "--example", "retrieval_eval", "--", "eval/retrieval/cases.json", env=env)
-        env["BUILDER_TEST_BINARY"] = binary
+        env["BUILDOG_TEST_BINARY"] = binary
         run("npm.cmd" if os.name == "nt" else "npm", "run", "test:browser", "--", "--project=chromium", env=env)
     extra_gate = ["--fail-under-lines", "83"] if args.extended else []
     run("cargo", "llvm-cov", "report", "--workspace", "--json", "--output-path", str(output / "coverage.json"), *extra_gate)

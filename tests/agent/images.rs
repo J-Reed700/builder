@@ -238,7 +238,7 @@ async fn a_missing_or_damaged_blob_is_a_marker_with_one_notice_not_an_error() {
     let mut damaged = s.picture("damaged.png");
     let mut altered = png();
     *altered.last_mut().unwrap() ^= 1;
-    rusqlite::Connection::open(s._dir.path().join("builder.sqlite3"))
+    rusqlite::Connection::open(s._dir.path().join("buildog.sqlite3"))
         .unwrap()
         .execute(
             "INSERT INTO image_blobs(hash,media_type,data,last_used) VALUES (?1,'image/png',?2,0)",

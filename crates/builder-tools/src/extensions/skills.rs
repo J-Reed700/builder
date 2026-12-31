@@ -1,13 +1,13 @@
 //! `SKILL.md` skill discovery and progressive on-demand loader.
 //!
 //! Scans standard skill roots while keeping user-global skills authoritative:
-//! 1. `<builder_home>/skills/*/SKILL.md` (`~/.config/builder/skills/*/SKILL.md`)
+//! 1. `<builder_home>/skills/*/SKILL.md` (`~/.config/buildog/skills/*/SKILL.md`)
 //! 2. `<workspace>/.agents/skills/*/SKILL.md`
-//! 3. `<workspace>/.builder/skills/*/SKILL.md`
+//! 3. `<workspace>/.buildog/skills/*/SKILL.md`
 //!
 //! User-global skills cannot be shadowed by workspace skills of the same name
 //! (a collision is rejected with a warning, keeping the user-global skill).
-//! Between workspace roots, `.builder/skills` overrides `.agents/skills`.
+//! Between workspace roots, `.buildog/skills` overrides `.agents/skills`.
 //!
 //! Progressive disclosure keeps token cost near zero until a skill is actually
 //! needed:
@@ -51,11 +51,11 @@ const COMPANION_DIRS: &[&str] = &["scripts", "references", "examples"];
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SkillScope {
-    /// `~/.config/builder/skills/*/SKILL.md` (or `<builder_home>/skills/*/SKILL.md`).
+    /// `~/.config/buildog/skills/*/SKILL.md` (or `<builder_home>/skills/*/SKILL.md`).
     UserGlobal,
     /// `<workspace>/.agents/skills/*/SKILL.md`.
     WorkspaceAgents,
-    /// `<workspace>/.builder/skills/*/SKILL.md`.
+    /// `<workspace>/.buildog/skills/*/SKILL.md`.
     WorkspaceBuilder,
 }
 
@@ -64,7 +64,7 @@ impl fmt::Display for SkillScope {
         f.write_str(match self {
             Self::UserGlobal => "user",
             Self::WorkspaceAgents => "workspace:.agents",
-            Self::WorkspaceBuilder => "workspace:.builder",
+            Self::WorkspaceBuilder => "workspace:.buildog",
         })
     }
 }
@@ -179,7 +179,7 @@ impl SkillRegistry {
     /// directories:
     /// 1. `<builder_home>/skills/*/SKILL.md` (authoritative; never shadowed by workspace skills)
     /// 2. `<workspace_root>/.agents/skills/*/SKILL.md`
-    /// 3. `<workspace_root>/.builder/skills/*/SKILL.md` (overrides `.agents/skills`)
+    /// 3. `<workspace_root>/.buildog/skills/*/SKILL.md` (overrides `.agents/skills`)
     pub fn discover_from_paths(
         builder_home: Option<&Path>,
         workspace_root: Option<&Path>,
@@ -190,7 +190,7 @@ impl SkillRegistry {
     /// Discover skills with an explicit workspace trust flag.
     ///
     /// When `workspace_trusted` is `false`, workspace skill directories
-    /// (`.agents/skills` and `.builder/skills`) are skipped and only
+    /// (`.agents/skills` and `.buildog/skills`) are skipped and only
     /// user-global skills are discovered. Even when `workspace_trusted` is
     /// `true`, workspace skills can never overwrite a user-global skill of the
     /// same name.
@@ -210,7 +210,7 @@ impl SkillRegistry {
             let agents_root = ws.join(".agents").join("skills");
             registry.scan_root(&agents_root, SkillScope::WorkspaceAgents, Some(ws));
 
-            let builder_root = ws.join(".builder").join("skills");
+            let builder_root = ws.join(".buildog").join("skills");
             registry.scan_root(&builder_root, SkillScope::WorkspaceBuilder, Some(ws));
         }
 
@@ -362,7 +362,7 @@ impl SkillRegistry {
         if !skills_root.exists() && std::fs::symlink_metadata(skills_root).is_err() {
             return;
         }
-        // Reject symlinked container directories (e.g. `.builder`, `.agents`, `skills`).
+        // Reject symlinked container directories (e.g. `.buildog`, `.agents`, `skills`).
         if let Some(parent) = skills_root.parent()
             && workspace_root.is_some()
             && let Ok(meta) = std::fs::symlink_metadata(parent)
@@ -1044,7 +1044,7 @@ mod hardening_tests {
         )
         .unwrap();
 
-        let ws_shadow = ws.path().join(".builder/skills/deploy");
+        let ws_shadow = ws.path().join(".buildog/skills/deploy");
         std::fs::create_dir_all(&ws_shadow).unwrap();
         std::fs::write(
             ws_shadow.join("SKILL.md"),
@@ -1052,7 +1052,7 @@ mod hardening_tests {
         )
         .unwrap();
 
-        let ws_only = ws.path().join(".builder/skills/local-only");
+        let ws_only = ws.path().join(".buildog/skills/local-only");
         std::fs::create_dir_all(&ws_only).unwrap();
         std::fs::write(
             ws_only.join("SKILL.md"),
@@ -1088,7 +1088,7 @@ mod hardening_tests {
     #[test]
     fn companion_truncation_note_uses_display_path_not_host_absolute_path() {
         let ws = tempfile::tempdir().unwrap();
-        let dir = ws.path().join(".builder/skills/deploy");
+        let dir = ws.path().join(".buildog/skills/deploy");
         std::fs::create_dir_all(dir.join("scripts")).unwrap();
         std::fs::write(
             dir.join("SKILL.md"),
@@ -1102,7 +1102,7 @@ mod hardening_tests {
             .read_companion("deploy", "scripts/long.txt")
             .unwrap();
         assert!(
-            text.contains("inspect .builder/skills/deploy/scripts/long.txt directly"),
+            text.contains("inspect .buildog/skills/deploy/scripts/long.txt directly"),
             "{text}"
         );
         let host_root = dunce::canonicalize(ws.path()).unwrap();
