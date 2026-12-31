@@ -419,6 +419,8 @@ export function MissionControlApp() {
     new Map(),
   );
   const runStatesRef = useRef<RunSnapshot[]>([]);
+  /** How many status snapshots the page has applied. */
+  const statusAppliedRef = useRef(0);
   const [planSaver] = useState(
     () =>
       new PlanModeSaver({
@@ -767,6 +769,7 @@ export function MissionControlApp() {
   // --------------------------------------------------------------------------
   const applyStatusSnapshot = useCallback(
     async (result: HostStatusResponse) => {
+      statusAppliedRef.current += 1;
       setHostStatus(result);
       runStatesRef.current = result.states ?? [];
       void planSaver.flush();
@@ -855,6 +858,21 @@ export function MissionControlApp() {
       }
     },
     [desktop, refreshSessionsList, fetchHistoryAndMeta],
+  );
+
+  /**
+   * Ask for the status and show it, unless a newer snapshot was shown while the
+   * reply was on its way: the live stream would not correct the older one.
+   */
+  const refreshStatus = useCallback(
+    async (wanted?: (snap: HostStatusResponse) => boolean) => {
+      const applied = statusAppliedRef.current;
+      const snap = await getStatus();
+      if (wanted && !wanted(snap)) return false;
+      if (applied === statusAppliedRef.current) await applyStatusSnapshot(snap);
+      return true;
+    },
+    [applyStatusSnapshot],
   );
 
   // --------------------------------------------------------------------------
@@ -1150,9 +1168,7 @@ export function MissionControlApp() {
 
     const pollTimer = setInterval(() => {
       if (!liveFlag && !document.hidden) {
-        void getStatus()
-          .then((snap) => applyStatusSnapshot(snap))
-          .catch((err) => {
+        void refreshStatus().catch((err) => {
             setBannerError(
               `${err instanceof Error ? err.message : 'Status check failed'} · No action is automatically resubmitted.`,
             );
@@ -1164,7 +1180,7 @@ export function MissionControlApp() {
       sub.close();
       clearInterval(pollTimer);
     };
-  }, [connected, demoMode, applyStatusSnapshot]);
+  }, [connected, demoMode, applyStatusSnapshot, refreshStatus]);
 
   // Reload sessions list on search or archived filter change
   useEffect(() => {
@@ -1337,8 +1353,7 @@ export function MissionControlApp() {
           await openSession(res.session);
         }
         await refreshSessionsList(false);
-        const snap = await getStatus();
-        await applyStatusSnapshot(snap);
+        await refreshStatus();
       } catch (err) {
         if (epoch !== getConnectionEpoch()) return;
         if (wasQueuedSend) {
@@ -1352,11 +1367,10 @@ export function MissionControlApp() {
         // Preserve draft and warn user — NEVER auto-replay an uncertain POST!
         setBannerError(`${message} · Check this chat before sending again.`);
         try {
-          const snap = await getStatus();
-          if (snap.states?.some((s) => s.run_id === requestId)) {
-            await refreshSessionsList(false);
-            await applyStatusSnapshot(snap);
-          }
+          const accepted = await refreshStatus((snap) =>
+            Boolean(snap.states?.some((s) => s.run_id === requestId)),
+          );
+          if (accepted) await refreshSessionsList(false);
         } catch {
           // Keep original uncertain error banner visible
         }
@@ -1390,7 +1404,7 @@ export function MissionControlApp() {
       inlineImages,
       openSession,
       refreshSessionsList,
-      applyStatusSnapshot,
+      refreshStatus,
     ],
   );
 
@@ -2236,8 +2250,7 @@ export function MissionControlApp() {
           prev.filter((a) => a.id !== activeApproval.id),
         );
       }
-      const snap = await getStatus();
-      await applyStatusSnapshot(snap);
+      await refreshStatus();
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Approval failed';
       setBannerError(message);
@@ -4058,7 +4071,7 @@ export function MissionControlApp() {
                       size="xs"
                       onClick={() =>
                         void pauseRun({ run_id: activeRunState.run_id! }).then(
-                          () => getStatus().then(applyStatusSnapshot),
+                          () => refreshStatus(),
                         )
                       }
                     >
@@ -4598,7 +4611,7 @@ export function MissionControlApp() {
                             void pauseRun({
                               run_id: activeRunState.run_id,
                             }).then(() =>
-                              getStatus().then(applyStatusSnapshot),
+                              refreshStatus(),
                             );
                           }
                         }}
