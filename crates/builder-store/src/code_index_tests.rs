@@ -420,3 +420,148 @@ fn chunks_for_paths_and_symbol_chunks_preserve_ordering_and_deduplicate() {
         ]
     );
 }
+
+/// Two files, `a.rs` and `b.rs`, with one chunk each per given text.
+fn checkout(a: &[&str], b: &[&str]) -> CodeIndexSnapshot {
+    let digest = |text: &str| builder_core::domain::memory::digest(text.as_bytes());
+    let mut files = Vec::new();
+    let mut chunks = Vec::new();
+    for (path, texts) in [("a.rs", a), ("b.rs", b)] {
+        if texts.is_empty() {
+            continue;
+        }
+        let hash = digest(&texts.join("\n"));
+        files.push(CodeIndexFile {
+            path: path.into(),
+            hash: hash.clone(),
+            source_bytes: 1,
+            language: "rust".into(),
+        });
+        for (index, text) in texts.iter().enumerate() {
+            chunks.push(CodeChunk {
+                id: digest(&format!("{path}{index}{hash}")),
+                path: path.into(),
+                file_hash: hash.clone(),
+                content_hash: digest(&format!("{path}{text}")),
+                language: "rust".into(),
+                kind: "declaration".into(),
+                start_line: index + 1,
+                end_line: index + 1,
+                symbols: vec![(*text).into()],
+                references: vec![],
+                content: (*text).into(),
+            });
+        }
+    }
+    CodeIndexSnapshot {
+        snapshot_hash: digest(&format!("{a:?}{b:?}")),
+        files,
+        chunks,
+        source_bytes: 2,
+        skipped: 0,
+    }
+}
+
+/// The text found for `term` by full text and by symbol, which must agree.
+fn found(store: &Store, term: &str) -> Vec<String> {
+    let terms = [term.to_owned()];
+    let text = |chunk: CodeChunk| chunk.content;
+    let lexical: Vec<_> = store
+        .code_index_lexical("repo", &terms, 10)
+        .unwrap()
+        .into_iter()
+        .map(|(chunk, _)| text(chunk))
+        .collect();
+    let symbols: Vec<_> = store
+        .code_index_symbol_chunks("repo", &terms, 10)
+        .unwrap()
+        .into_iter()
+        .map(|(chunk, ..)| text(chunk))
+        .collect();
+    assert_eq!(lexical, symbols, "{term}");
+    lexical
+}
+
+fn rows(store: &Store, table: &str) -> i64 {
+    store
+        .index("repo")
+        .unwrap()
+        .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+}
+
+#[test]
+fn publishing_rewrites_only_the_files_that_changed() {
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let writer = store.try_code_index_lock("repo").unwrap().unwrap();
+    store
+        .code_index_replace(&writer, &checkout(&["one", "two"], &["three"]))
+        .unwrap();
+    let generation = |store: &Store, path: &str| -> i64 {
+        store
+            .index("repo")
+            .unwrap()
+            .query_row(
+                "SELECT generation FROM code_index_files WHERE path=?1",
+                [path],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+
+    // An edit, with the unchanged file's rows after the ones it replaces.
+    store
+        .code_index_replace(&writer, &checkout(&["one", "four", "five"], &["three"]))
+        .unwrap();
+    assert_eq!(generation(&store, "a.rs"), 2);
+    assert_eq!(generation(&store, "b.rs"), 1, "b.rs was written again");
+    assert!(found(&store, "two").is_empty());
+    for text in ["one", "three", "four", "five"] {
+        assert_eq!(found(&store, text), [text]);
+    }
+    assert_eq!(rows(&store, "code_index_fts"), 4);
+
+    // A file dropped from the index comes back though its hash is the same.
+    store.code_index_remove_path(&writer, "b.rs").unwrap();
+    assert!(found(&store, "three").is_empty());
+    assert_eq!(rows(&store, "code_index_fts"), 3);
+    store
+        .code_index_replace(&writer, &checkout(&["one", "four", "five"], &["three"]))
+        .unwrap();
+    assert_eq!(found(&store, "three"), ["three"]);
+
+    // A deleted file leaves nothing behind.
+    store
+        .code_index_replace(&writer, &checkout(&[], &["three"]))
+        .unwrap();
+    assert!(found(&store, "one").is_empty());
+    for table in ["files", "chunks", "fts", "symbols"] {
+        assert_eq!(rows(&store, &format!("code_index_{table}")), 1, "{table}");
+    }
+}
+
+#[test]
+fn an_index_whose_chunks_were_renumbered_is_rebuilt() {
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let writer = store.try_code_index_lock("repo").unwrap().unwrap();
+    store
+        .code_index_replace(&writer, &checkout(&["one"], &["three"]))
+        .unwrap();
+    store
+        .index("repo")
+        .unwrap()
+        .execute("UPDATE code_index_chunks SET rowid=rowid+10", [])
+        .unwrap();
+    store
+        .code_index_replace(&writer, &checkout(&["two"], &["three"]))
+        .unwrap();
+    assert!(found(&store, "one").is_empty());
+    for text in ["two", "three"] {
+        assert_eq!(found(&store, text), [text]);
+    }
+    assert_eq!(rows(&store, "code_index_fts"), 2);
+}

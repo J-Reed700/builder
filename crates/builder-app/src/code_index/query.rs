@@ -7,14 +7,14 @@ use crate::retrieval::{
     embedding::EmbeddingRuntime,
     text::{identifier_parts, query_terms},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use builder_config::PipelineSettings;
 use builder_core::domain::{
     code_index::{
         CodeChunk, CodeHistoryEntry, CodeIndexRepository, CodeQuerySource, CodeQueryTelemetry,
     },
     protocol::{Message, Role},
-    session::JournalRepository,
+    session::{JournalRepository, Reopen},
     vector::vector_similarity,
 };
 use builder_tools::Workspace;
@@ -22,7 +22,7 @@ use serde_json::json;
 use std::collections::{BTreeSet, HashMap};
 
 pub async fn search(
-    store: &mut impl CodeIndexRepository,
+    store: &mut (impl CodeIndexRepository + Reopen),
     session: &str,
     workspace: &Workspace,
     embeddings: Option<&EmbeddingRuntime>,
@@ -45,7 +45,7 @@ pub async fn search(
 
 /// Developer evaluation trace; candidate metadata is kept outside model context.
 pub async fn search_with_trace(
-    store: &mut impl CodeIndexRepository,
+    store: &mut (impl CodeIndexRepository + Reopen),
     session: &str,
     workspace: &Workspace,
     embeddings: Option<&EmbeddingRuntime>,
@@ -196,11 +196,18 @@ fn candidate(ranked: &mut Candidates, chunk: CodeChunk) -> &mut Ranked {
 /// Publish a current lexical generation before ranking when no other holder
 /// is writing this checkout; background refresh makes this normally a
 /// content-hash no-op. The writer lock is released before ranking so
-/// maintenance is never held behind a search. A refresh that fails leaves the
-/// last published generation in place and returns why it may be behind; when
-/// commit history is on, whether it can be searched comes back too.
-async fn refresh(
-    store: &mut impl CodeIndexRepository,
+/// maintenance is never held behind a search.
+///
+/// Reading the whole checkout and writing what changed can take long, and the
+/// terminal draws and takes keys on the thread that awaits a search, so both
+/// happen on a thread of their own. It is not one of the runtime's blocking
+/// threads because quitting would wait for those.
+///
+/// A refresh that fails leaves the last published generation in place and
+/// returns why it may be behind; when commit history is on, whether it can be
+/// searched comes back too.
+async fn refresh<S: CodeIndexRepository + Reopen>(
+    store: &mut S,
     scope: &str,
     workspace: &Workspace,
     settings: &PipelineSettings,
@@ -208,7 +215,21 @@ async fn refresh(
     let mut refresh_error = None;
     let history_available = match store.try_code_index_lock(scope)? {
         Some(writer) => {
-            if let Err(error) = refresh_locked(store, &writer, workspace, settings) {
+            let mut own_store = store.reopen()?;
+            let (own_workspace, own_settings) = (workspace.clone(), settings.clone());
+            let (done, finished) = tokio::sync::oneshot::channel();
+            std::thread::Builder::new()
+                .name("code-index-refresh".to_owned())
+                .spawn(move || {
+                    let refreshed =
+                        refresh_locked(&mut own_store, &writer, &own_workspace, &own_settings);
+                    // Nobody waits any more when the search was interrupted.
+                    let _ = done.send((writer, refreshed));
+                })?;
+            let (writer, refreshed) = finished
+                .await
+                .context("The code index refresh stopped unexpectedly")?;
+            if let Err(error) = refreshed {
                 refresh_error = Some(clip(&format!("{error:#}"), 300));
             }
             if settings.code_history {
