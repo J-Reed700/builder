@@ -27,7 +27,7 @@
       "tok_per_sec": 42.5
     },
     "context": {
-      "conversation": 1897,
+      "conversation": 0,
       "images": 0,
       "overhead": 0,
       "reserved_output": 16384,
@@ -62,7 +62,7 @@
         "tok_per_sec": 42.5
       },
       "context": {
-        "conversation": 1897,
+        "conversation": 0,
         "images": 0,
         "overhead": 0,
         "reserved_output": 16384,

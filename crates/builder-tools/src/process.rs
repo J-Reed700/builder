@@ -4,7 +4,9 @@
 //! (`workspace::bg_shell`), hooks (`extensions::hooks`), LSP sessions
 //! (`code::semantic::session`), and stdio MCP clients (`extensions::mcp::client`).
 
-use anyhow::{Context, Result};
+#[cfg(unix)]
+use anyhow::Context;
+use anyhow::Result;
 use std::{process::ExitStatus, time::Duration};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 

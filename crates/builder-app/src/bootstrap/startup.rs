@@ -110,7 +110,7 @@ pub fn saved_overrides(
         .into_iter()
         .map(|message| format!("Warning: dropped saved override {message}; resuming without it."))
         .collect();
-    if !saved_endpoint.is_empty() && saved_endpoint != stack.base().endpoint_key() {
+    if !saved_endpoint.is_empty() && !stack.base().is_saved_endpoint(&saved_endpoint) {
         let dropped = restored.retain_portable()?;
         if !dropped.is_empty() {
             warnings.push(format!(

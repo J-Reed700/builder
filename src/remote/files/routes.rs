@@ -12,8 +12,10 @@ use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
 
-/// What `GET /api/file` returns of a larger file.
+/// What `GET /api/file` returns of a larger file by default.
 const READ_LIMIT: usize = 64 * 1024;
+/// What `GET /api/file?full=true` returns when the user expands a large file.
+const FULL_READ_LIMIT: usize = 512 * 1024;
 const LIST_LIMIT: usize = 2000;
 const SEARCH_DEFAULT_LIMIT: usize = 25;
 const SEARCH_MAX_LIMIT: usize = 100;
@@ -38,6 +40,7 @@ struct FilesQuery {
 struct FileQuery {
     workspace: Option<String>,
     path: String,
+    full: Option<bool>,
 }
 
 #[derive(Default, Deserialize)]
@@ -134,15 +137,23 @@ async fn search(State(shared): State<Arc<Shared>>, Query(query): Query<SearchQue
 
 async fn read(State(shared): State<Arc<Shared>>, Query(query): Query<FileQuery>) -> Response {
     let path = query.path;
+    let limit = if query.full == Some(true) {
+        FULL_READ_LIMIT
+    } else {
+        READ_LIMIT
+    };
     let read = with_policy(shared, query.workspace, move |policy| {
-        policy.read(&path, READ_LIMIT)
+        policy.read(&path, limit)
     })
     .await;
     match read {
-        Ok(read) => {
-            Json(json!({"path": read.path, "content": read.text, "truncated": read.truncated}))
-                .into_response()
-        }
+        Ok(read) => Json(json!({
+            "path": read.path,
+            "content": read.text,
+            "size": read.size,
+            "truncated": read.truncated,
+        }))
+        .into_response(),
         Err(error) => error.into_response(),
     }
 }

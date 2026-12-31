@@ -6,7 +6,7 @@ use super::{
     compaction::{CompactionTask, start_compaction, wait_for_compaction},
     cost,
     driver::drive_foreground,
-    handle_memory_command, handle_settings_command,
+    handle_memory_command, handle_settings_command, mark_turn,
     overrides::{handle_effort_command, handle_model_command, handle_set_command},
     permissions::{Refusal, prompt_subagent_approval},
     prepare_images, print_help_request, report, restored_answer, review,
@@ -195,7 +195,7 @@ impl<'a> Chat<'a> {
     /// line or a pipe, so only `--image` attaches; a file that cannot be used
     /// leaves it unsent, and the session opens.
     pub(super) async fn send_initial(&mut self, prompt: &str, images: &[String]) {
-        self.say(prompt, Attach::Flags(images)).await;
+        self.say(prompt, Attach::Flags(images), None).await;
     }
 
     /// Put back in the composer a message the last process left there.
@@ -577,16 +577,16 @@ impl<'a> Chat<'a> {
                     let ok = rewound.is_ok();
                     self.took_back(rewound);
                     if ok {
-                        self.sync_tui_after_rewind(1).await;
+                        self.sync_tui_after_rewind().await;
                     }
                 }
                 SlashCommand::Undo(raw) => {
                     self.pause_upkeep().await;
                     let undone = handle_undo_command(raw, self.agent, self.store);
-                    let turns = undone.as_ref().ok().copied();
-                    self.took_back(undone.map(|_| ()));
-                    if let Some(turns) = turns {
-                        self.sync_tui_after_rewind(turns).await;
+                    let ok = undone.is_ok();
+                    self.took_back(undone);
+                    if ok {
+                        self.sync_tui_after_rewind().await;
                     }
                 }
                 SlashCommand::Fork(args) => {
@@ -614,7 +614,7 @@ impl<'a> Chat<'a> {
                 ),
                 SlashCommand::Image(args) => {
                     self.pause_upkeep().await;
-                    self.say(args, Attach::Command).await;
+                    self.say(args, Attach::Command, None).await;
                 }
             }
             return Ok(Flow::Continue);
@@ -622,19 +622,23 @@ impl<'a> Chat<'a> {
         if let Some((name, expanded)) = resolve_custom_command(self.agent, line) {
             tui::out::notice(format!("command {}", ui::safe(&name)));
             self.pause_upkeep().await;
-            self.say(&expanded, Attach::Composer).await;
+            // What the person typed, not the prompt it stands for.
+            let shown = self.editor.shown(prompt).unwrap_or(line).to_owned();
+            self.say(&expanded, Attach::Composer, Some(&shown)).await;
         } else if let Some(problem) = unknown_command(line) {
             tui::out::warning(&problem);
         } else {
             self.pause_upkeep().await;
-            self.say(prompt, Attach::Composer).await;
+            let shown = self.editor.shown(prompt).map(str::to_owned);
+            self.say(prompt, Attach::Composer, shown.as_deref()).await;
         }
         Ok(Flow::Continue)
     }
 
     /// Save `text` as the person's message, with the pictures `attach` finds
-    /// in it, and drive the turn it starts.
-    async fn say(&mut self, text: &str, attach: Attach<'_>) {
+    /// in it, and drive the turn it starts. `shown` is what the person saw of
+    /// it, when that is not all of it.
+    async fn say(&mut self, text: &str, attach: Attach<'_>, shown: Option<&str>) {
         let prepared = match prepare_images(self.agent, text, attach) {
             Ok(prepared) => prepared,
             Err(error) => return report(&error),
@@ -643,8 +647,13 @@ impl<'a> Chat<'a> {
             Ok(ctx) => ctx,
             Err(error) => return report(&error),
         };
-        let sent =
-            submit_prepared_with_context(self.agent, self.store, prepared, hook_context.as_deref());
+        let sent = submit_prepared_with_context(
+            self.agent,
+            self.store,
+            prepared,
+            hook_context.as_deref(),
+            shown,
+        );
         self.send(sent).await;
     }
 
@@ -703,11 +712,6 @@ impl<'a> Chat<'a> {
         }
         self.pause_upkeep().await;
         let note = format_subagent_completion_prompt(&completed);
-        tui::out::notice(format!(
-            "{} background subagent{} finished — delivering report…",
-            completed.len(),
-            if completed.len() == 1 { "" } else { "s" }
-        ));
         let ids: Vec<String> = completed
             .iter()
             .map(|item| item.session_id.clone())
@@ -720,6 +724,12 @@ impl<'a> Chat<'a> {
             reported(submitted);
             return;
         }
+        mark_turn(self.store, &self.agent.session);
+        tui::out::notice(format!(
+            "{} background subagent{} finished — delivering report…",
+            ids.len(),
+            if ids.len() == 1 { "" } else { "s" }
+        ));
         // In the journal now, so delivered, even when the turn waits for an
         // inspection.
         let marked = self.store.set_subagents_delivered(&ids, true);
@@ -807,12 +817,12 @@ impl<'a> Chat<'a> {
         tui::redraw();
     }
 
-    /// Refresh TUI transcript, todos, and context accounting after `/undo` or `/rewind`.
-    async fn sync_tui_after_rewind(&self, turns: usize) {
+    /// Refresh TUI todos and context accounting after `/undo` or `/rewind`,
+    /// which took their turns out of the transcript themselves.
+    async fn sync_tui_after_rewind(&self) {
         if self.tui_session.is_none() {
             return;
         }
-        tui::rewind_turns(turns);
         if let Ok(todos) = self.store.todos(&self.agent.session) {
             tui::set_todos(todos);
         }
@@ -920,6 +930,7 @@ impl<'a> Chat<'a> {
                 // `/retry`, and is saved with the routing, until its turn ends.
                 if in_journal(&sent) {
                     if tui::is_active() {
+                        mark_turn(self.store, &self.agent.session);
                         tui::push_user_message(&auto.prompt);
                     }
                     self.state.router.start_workflow(auto.workflow);
@@ -1042,6 +1053,7 @@ impl<'a> Chat<'a> {
         );
         let sent = self.agent.submit(self.store, &text);
         if in_journal(&sent) && tui::is_active() {
+            mark_turn(self.store, &self.agent.session);
             tui::push_user_message(format!("Attached {}", ui::safe(path)));
         }
         self.send(sent).await;
@@ -1141,6 +1153,10 @@ fn show_restored(
         if tui::is_active() {
             tui::out::notice(format!("Restored {} messages from disk", existing.len()));
             if let Some(answer) = restored_answer(existing) {
+                // A paused turn has no answer yet: this one is an earlier turn's.
+                if !pending(existing) {
+                    mark_turn(store, &agent.session);
+                }
                 tui::push_restored_assistant(answer);
             }
             if let Some(list) = store

@@ -95,6 +95,8 @@ pub struct ParseOptions<'a> {
     pub list_keys: &'a [&'a str],
     /// Reject unexpected indented lines when no key is open.
     pub reject_stray_indented: bool,
+    /// Skip a line that is not `key: value` instead of rejecting the file.
+    pub skip_unkeyed_lines: bool,
     /// Reject empty items inside inline or block lists.
     pub reject_empty_list_items: bool,
     /// Label used in error messages (e.g. `"SKILL.md"`, `"command file"`).
@@ -186,6 +188,10 @@ fn parse_frontmatter_lines(
         }
 
         let Some((raw_key, raw_val)) = line.split_once(':') else {
+            if opts.skip_unkeyed_lines {
+                i += 1;
+                continue;
+            }
             bail!(
                 "Invalid YAML frontmatter line: '{}'",
                 clip_marked(trimmed, 80, ELLIPSIS)
@@ -217,7 +223,12 @@ fn parse_frontmatter_lines(
             let block = collect_indented_block(lines, &mut i, folded);
             fields.insert(key.to_owned(), FrontmatterValue::Scalar(block));
         } else if !val.is_empty() {
-            let parsed = parse_yaml_scalar(val)?;
+            // `"<path>" [options]` only starts with a quote: it is plain text.
+            let parsed = if is_partly_quoted(val) {
+                val.to_owned()
+            } else {
+                parse_yaml_scalar(val)?
+            };
             fields.insert(key.to_owned(), FrontmatterValue::Scalar(parsed));
         }
     }
@@ -322,9 +333,19 @@ fn collect_block_list(lines: &[&str], idx: &mut usize, reject_empty: bool) -> Re
     Ok(items)
 }
 
+/// Whether `val` opens with a quoted part and goes on after it.
+fn is_partly_quoted(val: &str) -> bool {
+    ['"', '\''].into_iter().any(|quote| {
+        val.strip_prefix(quote)
+            .is_some_and(|rest| rest.contains(quote) && !rest.ends_with(quote))
+    })
+}
+
 /// Parse an inline YAML list such as `["a", 'b', c]`.
 pub fn parse_inline_list(raw: &str, reject_empty: bool) -> Result<Vec<String>> {
-    let inner = raw
+    // A comment may follow the list.
+    let list = raw.find("] #").map_or(raw, |end| &raw[..=end]);
+    let inner = list
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .context("Unclosed inline YAML list in frontmatter")?
@@ -472,6 +493,7 @@ mod tests {
                 known_keys: &["name", "description", "tags", "globs"],
                 list_keys: &["tags", "globs"],
                 reject_stray_indented: true,
+                skip_unkeyed_lines: false,
                 reject_empty_list_items: true,
                 label: "SKILL.md",
             },
@@ -495,6 +517,7 @@ mod tests {
             known_keys: &["name", "globs"],
             list_keys: &["globs"],
             reject_stray_indented: true,
+            skip_unkeyed_lines: false,
             reject_empty_list_items: true,
             label: "doc",
         };
@@ -511,6 +534,7 @@ mod tests {
             known_keys: &["tools", "globs"],
             list_keys: &["tools", "globs"],
             reject_stray_indented: false,
+            skip_unkeyed_lines: false,
             reject_empty_list_items: false,
             label: "doc",
         };
@@ -530,5 +554,30 @@ mod tests {
             braced.list(&["globs"]).unwrap(),
             vec!["src/{a,b}.rs", "Cargo.toml"]
         );
+    }
+
+    #[test]
+    fn hints_that_only_start_quoted_and_lists_with_a_comment_are_read() {
+        let opts = ParseOptions {
+            required: false,
+            known_keys: &["hint", "globs"],
+            list_keys: &["globs"],
+            reject_stray_indented: false,
+            skip_unkeyed_lines: true,
+            reject_empty_list_items: false,
+            label: "command file",
+        };
+        let doc = parse_document(
+            "---\nhint: \"<path>\" [opts]\nnot a key\nglobs: [a, b] # note\n---\nbody",
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(doc.scalar(&["hint"]), Some("\"<path>\" [opts]"));
+        assert_eq!(doc.list(&["globs"]).unwrap(), ["a", "b"]);
+        let strict = ParseOptions {
+            skip_unkeyed_lines: false,
+            ..opts
+        };
+        assert!(parse_document("---\nnot a key\n---\n", &strict).is_err());
     }
 }

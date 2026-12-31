@@ -601,3 +601,33 @@ fn dense_top_k_ranks_and_filters_in_two_phases() {
         .unwrap();
     assert_eq!(unbounded.len(), 2);
 }
+
+#[test]
+fn the_first_symbol_asked_for_is_not_crowded_out_by_a_common_one() {
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let writer = store.try_code_index_lock("repo").unwrap().unwrap();
+    let mut many = snapshot("fn new() {}");
+    let (file, chunk) = (many.files[0].clone(), many.chunks[0].clone());
+    (many.files, many.chunks) = (0..6)
+        .map(|at| {
+            let path = if at == 5 {
+                "z.rs".to_owned()
+            } else {
+                format!("a{at}.rs")
+            };
+            let (mut file, mut chunk) = (file.clone(), chunk.clone());
+            file.path.clone_from(&path);
+            chunk.id = format!("chunk-{at}");
+            chunk.path = path;
+            chunk.symbols = vec![if at == 5 { "ShieldDrop" } else { "new" }.into()];
+            (file, chunk)
+        })
+        .unzip();
+    assert!(store.code_index_replace(&writer, &many).unwrap());
+    let hits = store
+        .code_index_symbol_chunks("repo", &["ShieldDrop".into(), "new".into()], 3)
+        .unwrap();
+    assert_eq!(hits.len(), 3);
+    assert_eq!(hits[0].1, "ShieldDrop");
+}

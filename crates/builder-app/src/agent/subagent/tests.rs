@@ -103,7 +103,14 @@ mod progress_tests {
         };
         assert!(
             progress
-                .observe(AgentEvent::AuxiliaryUsage(aux), now)
+                .observe(
+                    AgentEvent::AuxiliaryUsage {
+                        model: "m".into(),
+                        local: true,
+                        usage: aux
+                    },
+                    now
+                )
                 .is_none()
         );
         assert_eq!(progress.total_tokens, 1_080);
@@ -744,15 +751,12 @@ mod finalize_tests {
 /// managed worker ([`FinalizePolicy::Lenient`]) only part of its report fails
 /// the parent's tool call.
 mod foreground_strictness_tests {
-    #[cfg(unix)]
     use super::super::spec::WorktreeSubagentRequest;
     use crate::agent::{Agent, AgentEvent, ApprovalMode};
     use anyhow::Result;
     use builder_config::Profile;
-    #[cfg(unix)]
-    use builder_core::domain::protocol::Role;
     use builder_core::domain::{
-        protocol::{Function, Message, ToolCall},
+        protocol::{Function, Message, Role, ToolCall},
         session::SessionRepository,
     };
     use builder_provider::{Event, Provider};

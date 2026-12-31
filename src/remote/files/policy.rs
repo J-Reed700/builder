@@ -122,6 +122,8 @@ pub(crate) struct Contents {
     pub(crate) path: String,
     /// Its text, redacted: the last line after the blocklist.
     pub(crate) text: String,
+    /// Total file byte length on disk from its metadata.
+    pub(crate) size: u64,
     /// The bytes read from the disk, before redaction.
     pub(crate) raw_len: usize,
     /// Whether the file was longer than the limit.
@@ -408,7 +410,7 @@ impl Policy {
         &self,
         resolved: &Path,
         inside: PathBuf,
-    ) -> Result<(std::fs::File, PathBuf), FileError> {
+    ) -> Result<(std::fs::File, PathBuf, u64), FileError> {
         // Never a pipe, never a link.
         let (file, metadata) = regular_file::open(resolved)?;
         if has_other_links(&metadata, || file.try_clone()) {
@@ -421,12 +423,12 @@ impl Policy {
         // link. The handle is what gets read, so check it is the file that
         // `resolved` names now and that it still lies inside the folder.
         self.verify(&metadata, resolved)?;
-        Ok((file, inside))
+        Ok((file, inside, metadata.len()))
     }
 
     /// Open the visible regular file `relative`, checked against links
     /// and swaps. The one place a file is opened.
-    fn open(&self, relative: &str) -> Result<(std::fs::File, PathBuf), FileError> {
+    pub(crate) fn open(&self, relative: &str) -> Result<(std::fs::File, PathBuf, u64), FileError> {
         let (resolved, inside) = self.resolve(relative)?;
         self.open_resolved(&resolved, inside)
     }
@@ -434,8 +436,8 @@ impl Policy {
     /// Open the visible file `relative` and read at most `limit` bytes of it
     /// (never more than `limit + 1` bytes leave the disk).
     pub(crate) fn read(&self, relative: &str, limit: usize) -> Result<Contents, FileError> {
-        let (file, inside) = self.open(relative)?;
-        Self::read_open(file, &inside, &[], limit)
+        let (file, inside, size) = self.open(relative)?;
+        Self::read_open(file, &inside, size, &[], limit)
     }
 
     /// [`Self::read`] of a file already open, with the `prefix` already read
@@ -443,6 +445,7 @@ impl Policy {
     pub(super) fn read_open(
         mut file: std::fs::File,
         inside: &Path,
+        size: u64,
         prefix: &[u8],
         limit: usize,
     ) -> Result<Contents, FileError> {
@@ -476,6 +479,7 @@ impl Policy {
         Ok(Contents {
             path: show(inside),
             text: redact_secrets(&text).into_owned(),
+            size,
             raw_len,
             truncated,
         })

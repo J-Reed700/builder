@@ -426,6 +426,7 @@ fn parse_agent_document(raw: &str) -> Result<ParsedAgentDoc> {
             ],
             list_keys: &["tools"],
             reject_stray_indented: false,
+            skip_unkeyed_lines: false,
             reject_empty_list_items: false,
             label: "agent file",
         },

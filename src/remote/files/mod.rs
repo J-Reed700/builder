@@ -18,7 +18,7 @@ mod policy;
 mod routes;
 mod search;
 
-pub(super) use attachments::{Attachments, load_attachments};
+pub(super) use attachments::{Attachments, InlineImage, load_attachments};
 pub(super) use policy::{FileError, Policy};
 pub(super) use routes::{router, with_policy};
 

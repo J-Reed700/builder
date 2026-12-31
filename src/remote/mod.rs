@@ -4,6 +4,7 @@ mod auth;
 mod catalog;
 mod ceiling;
 mod changes;
+pub use changes::has_uncommitted_changes;
 mod commands;
 pub mod connection;
 mod diagnostics;

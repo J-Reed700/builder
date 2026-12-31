@@ -1078,11 +1078,15 @@ mod spacing_tests {
         assert_eq!(renderer.last_tok_per_sec, Some(52.0));
 
         // AuxiliaryUsage must not pollute main turn counters.
-        renderer.event(AgentEvent::AuxiliaryUsage(Usage {
-            prompt_tokens: Some(5_000),
-            completion_tokens: Some(200),
-            ..Usage::default()
-        }));
+        renderer.event(AgentEvent::AuxiliaryUsage {
+            model: "m".into(),
+            local: true,
+            usage: Usage {
+                prompt_tokens: Some(5_000),
+                completion_tokens: Some(200),
+                ..Usage::default()
+            },
+        });
         assert_eq!(renderer.turn_input_tokens, 1_000);
         assert_eq!(renderer.turn_output_tokens, 90);
     }

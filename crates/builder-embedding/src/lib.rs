@@ -250,9 +250,14 @@ async fn install_from(root: &Path, base: &str, files: &[Asset]) -> Result<()> {
             inspect_asset_on_disk(&check_root, (name, size, hash))
         })
         .await
-        .context("Local embedding asset check failed")??;
-        if status == DiskAssetStatus::Valid {
-            continue;
+        .context("Local embedding asset check failed")?;
+        match status {
+            Ok(DiskAssetStatus::Valid) => continue,
+            // A file cannot take the place of a directory.
+            Err(error) if root.join(name).is_dir() => return Err(error),
+            // Whatever else is there, such as a symlink or an unreadable
+            // file, is replaced: setup is what repairs an installation.
+            _ => {}
         }
         let url = format!("{base}/{name}");
         let response = client.get(url).send().await?.error_for_status()?;
@@ -360,19 +365,28 @@ impl LocalEmbedding {
     }
 
     async fn ensure_model(&self) -> Result<Arc<Mutex<TextEmbedding>>> {
-        let model = self
-            .model
-            .get_or_try_init(|| async {
-                let root = self.root.clone().context(
-                    "Local embeddings are not installed; open /memory and choose local setup",
-                )?;
+        if let Some(model) = self.model.get() {
+            return Ok(Arc::clone(model));
+        }
+        let cell = Arc::clone(&self.model);
+        let root = self
+            .root
+            .clone()
+            .context("Local embeddings are not installed; open /memory and choose local setup")?;
+        // On its own task, so a caller that stops waiting does not throw away
+        // a load that is under way or let a second one start beside it.
+        tokio::spawn(async move {
+            cell.get_or_try_init(|| async {
                 let loaded = tokio::task::spawn_blocking(move || load_model(&root))
                     .await
                     .context("Local embedding initializer failed")??;
                 Ok::<_, anyhow::Error>(Arc::new(Mutex::new(loaded)))
             })
-            .await?;
-        Ok(Arc::clone(model))
+            .await
+            .map(Arc::clone)
+        })
+        .await
+        .context("Local embedding initializer failed")?
     }
 
     pub async fn embed(&self, text: &str) -> Result<Vec<f32>> {

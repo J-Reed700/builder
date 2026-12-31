@@ -244,7 +244,7 @@ impl<P: Provider> Agent<P> {
             let call = structured::Call {
                 messages: &request,
                 output_tokens: budget,
-                output_ceiling: (budget * 2).min(room).max(budget),
+                output_ceiling: (budget * structured::GROWTH).min(room).max(budget),
                 context_tokens: context_tokens.saturating_sub(CONTEXT_HEADROOM),
             };
             let attempt = store.begin_attempt(&self.session)?;
@@ -264,9 +264,7 @@ impl<P: Provider> Agent<P> {
                     // stream so it never overwrites main-turn context meters.
                     match event {
                         builder_provider::Event::Delta(_) => {}
-                        builder_provider::Event::Usage(usage) => {
-                            emit(AgentEvent::AuxiliaryUsage(usage))
-                        }
+                        builder_provider::Event::Usage(usage) => emit(self.auxiliary_usage(usage)),
                         other => emit(AgentEvent::Model(other)),
                     }
                 },

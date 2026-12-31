@@ -99,6 +99,8 @@ pub struct Definition {
     pub prompt: String,
     pub workspace: PathBuf,
     pub profile: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     pub cadence: Cadence,
     pub access: Access,
     /// The wall-clock bound of an unattended run. There is no round budget.
@@ -115,6 +117,12 @@ impl Definition {
             "Prompt must contain 1–65536 bytes"
         );
         ensure!(!self.profile.is_empty(), "Profile is required");
+        if let Some(model) = &self.model {
+            ensure!(
+                !model.trim().is_empty() && model.len() <= 256,
+                "Model must contain 1–256 bytes"
+            );
+        }
         ensure!(
             !self.workspace.as_os_str().is_empty() && self.workspace.is_absolute(),
             "Workspace must be a non-empty absolute path"
@@ -338,6 +346,21 @@ pub fn parse_cadence_text(text: &str, now: i64) -> Result<Cadence> {
     parse_cadence(&input, now)
 }
 
+/// A cadence as [`parse_cadence_text`] reads it, so a client can show it in an
+/// editor and send it back unchanged.
+pub fn cadence_text(cadence: &Cadence) -> String {
+    match cadence {
+        Cadence::Every { .. } => format_cadence(cadence).replacen("Every", "every", 1),
+        Cadence::At { timestamp } => DateTime::from_timestamp(*timestamp, 0)
+            .map(|t| t.format("at %Y-%m-%dT%H:%M:%SZ").to_string())
+            .unwrap_or_default(),
+        Cadence::Cron {
+            expression,
+            timezone,
+        } => format!("cron {expression} {timezone}"),
+    }
+}
+
 /// A UTC date as the schedule commands print it.
 pub fn format_timestamp(timestamp: i64) -> String {
     DateTime::from_timestamp(timestamp, 0)
@@ -419,7 +442,11 @@ pub trait ScheduleRepository {
     /// Refused for a deleted schedule or while one of its runs is queued or
     /// running.
     fn schedule_resume(&mut self, id: &str, now: i64) -> Result<()>;
-    /// Queue a manual run of the schedule and return the run's ID.
+    /// Replace the definition of an existing non-deleted schedule and recompute
+    /// its `next_due` from `now`.
+    fn schedule_update(&mut self, id: &str, definition: &Definition, now: i64) -> Result<Schedule>;
+    /// Queue a manual run of the schedule and return the run's ID. The schedule
+    /// itself keeps its state and next due time, so a paused one stays paused.
     fn schedule_enqueue(&mut self, id: &str, now: i64) -> Result<String>;
     /// Caller owns the daemon lock. Claim and cadence advancement are atomic.
     fn schedule_claim(&mut self, owner: &Self::Owner, now: i64) -> Result<Option<(Schedule, Run)>>;
@@ -469,6 +496,20 @@ mod cadence_tests {
         assert_eq!(format_cadence(&cron), "0 9 * * 1-5 · America/Chicago");
         let cron = parse_cadence_text("cron  0 9 * * *", NOW).unwrap();
         assert_eq!(format_cadence(&cron), "0 9 * * * · UTC");
+    }
+
+    #[test]
+    fn cadence_text_reads_back_as_the_same_cadence() {
+        for text in [
+            "every 90m",
+            "every 2h",
+            "every 90s",
+            "at 2030-01-15T09:00:30Z",
+            "cron 0 9 * * MON-FRI America/Chicago",
+        ] {
+            let cadence = parse_cadence_text(text, NOW).unwrap();
+            assert_eq!(cadence_text(&cadence), text);
+        }
     }
 
     #[test]
@@ -550,11 +591,18 @@ mod cadence_tests {
             prompt: "Inspect status".into(),
             workspace: nonexistent_absolute,
             profile: "local".into(),
+            model: None,
             cadence: Cadence::Every { seconds: 300 },
             access: Access::ReadOnly,
             timeout_seconds: 60,
         };
         assert!(base.validate().is_ok());
+
+        let legacy: Definition = serde_json::from_str(
+            r#"{"name":"Legacy","prompt":"Check","workspace":"/tmp","profile":"local","cadence":{"kind":"every","seconds":300},"access":"read_only","timeout_seconds":60}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.model, None);
 
         let mut empty = base.clone();
         empty.workspace = PathBuf::new();

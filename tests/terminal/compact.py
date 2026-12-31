@@ -83,7 +83,16 @@ max_output_tokens = 4096
             assert first == 4000, first
             assert first < retry <= 2 * first, retry
             assert summary_requests[0]["messages"] == summary_requests[1]["messages"]
-            assert summary_requests[1]["messages"][1] == summary_requests[2]["messages"][1]
+            # The shortening retry sends the same instructions and evidence, and
+            # only ends differently.
+            system, shorter_system = (r["messages"][0] for r in summary_requests[1:3])
+            assert system == shorter_system
+            evidence, shorter_evidence = (
+                r["messages"][1]["content"].rsplit("\n\n[End of the transcript fragment. ", 1)
+                for r in summary_requests[1:3]
+            )
+            assert evidence[0] == shorter_evidence[0]
+            assert "much shorter" not in evidence[1] and "much shorter" in shorter_evidence[1]
             assert shortening == retry, shortening
             terminal.expect("Ask Buildog", after)
             mark = len(terminal.output)

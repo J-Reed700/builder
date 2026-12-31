@@ -34,6 +34,7 @@ pub fn parse_rule_frontmatter(raw: &str) -> Result<ParsedRule> {
             ],
             list_keys: &["globs", "paths"],
             reject_stray_indented: true,
+            skip_unkeyed_lines: false,
             reject_empty_list_items: true,
             label: "rule file",
         },

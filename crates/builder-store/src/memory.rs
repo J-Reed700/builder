@@ -307,15 +307,13 @@ impl MemoryWriter for Store {
             "Memory key/text exceeds limits or is empty"
         );
         ensure!(
-            (scope == "@user") == (memory.kind == MemoryKind::Preference),
+            scope != "@user" || memory.kind == MemoryKind::Preference,
             "Preference scope mismatch"
         );
         ensure!(expected < 1000, "Memory revision limit reached");
         let tx = self.journal_transaction()?;
         {
-            let skip_origin = scope == "@user"
-                && memory.kind == MemoryKind::Preference
-                && memory.origin_session.is_empty();
+            let skip_origin = memory.origin_session.is_empty() && memory.evidence.is_empty();
             let mut by_session: HashMap<&str, HashSet<i64>> = HashMap::new();
             if !skip_origin {
                 by_session

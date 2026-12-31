@@ -364,6 +364,7 @@ fn parse_command_document(raw: &str) -> Result<ParsedCommandDoc> {
             known_keys: &["name", "description", "argument_hint", "argument-hint"],
             list_keys: &[],
             reject_stray_indented: false,
+            skip_unkeyed_lines: true,
             reject_empty_list_items: false,
             label: "command file",
         },

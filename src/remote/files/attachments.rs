@@ -6,8 +6,13 @@ use crate::remote::{
     catalog::{resolve_chat_folder, scoped_session},
     error::ApiError,
 };
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
+};
 use builder_core::domain::image::ImageRef;
-use std::sync::Arc;
+use serde::Deserialize;
+use std::{io::Cursor, sync::Arc};
 
 /// All attachments of one message together.
 pub(crate) const ATTACHMENT_LIMIT: usize = 256 * 1024;
@@ -95,11 +100,11 @@ impl Policy {
             // The file is opened once: its first bytes say whether it is a
             // picture (by content, not name), and a text file goes on from
             // there.
-            let (mut file, inside) = self.open_resolved(&resolved, inside)?;
+            let (mut file, inside, size) = self.open_resolved(&resolved, inside)?;
             let head = builder_core::domain::image::sniff(&mut file)?;
             if builder_core::domain::image::media_type(&head).is_some() {
                 // A picture goes to the model as a picture, under its own caps.
-                builder_core::domain::image::check_size(&name, file.metadata()?.len())
+                builder_core::domain::image::check_size(&name, size)
                     .map_err(FileError::TooLarge)?;
                 let bytes = builder_core::domain::image::read_image(&name, &head, file)
                     .map_err(FileError::Invalid)?;
@@ -116,7 +121,7 @@ impl Policy {
                 .checked_sub(raw)
                 .filter(|left| *left > 0)
                 .ok_or_else(too_many_bytes)?;
-            let read = Self::read_open(file, &inside, &head, left)?;
+            let read = Self::read_open(file, &inside, size, &head, left)?;
             if read.truncated {
                 return Err(too_many_bytes());
             }
@@ -133,16 +138,81 @@ impl Policy {
     }
 }
 
-/// Read the files a run request attaches. They belong to the chat's folder:
-/// the saved chat's own, or the requested folder for a new one.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct InlineImage {
+    pub(crate) name: String,
+    pub(crate) data: String,
+}
+
+fn decode_inline_image(image: &InlineImage) -> Result<(String, Vec<u8>), ApiError> {
+    let trimmed_name = image.name.trim();
+    if trimmed_name.len() > 256 {
+        return Err(ApiError::bad_request(
+            "Inline image name may have at most 256 bytes",
+        ));
+    }
+    let name = if trimmed_name.is_empty() {
+        "image.png".to_owned()
+    } else {
+        trimmed_name.to_owned()
+    };
+    let raw = image.data.trim();
+    if raw.is_empty() {
+        return Err(ApiError::bad_request("Inline image data cannot be empty"));
+    }
+    let b64 = match raw.split_once(',') {
+        Some((header, payload))
+            if header
+                .trim_start()
+                .to_ascii_lowercase()
+                .starts_with("data:") =>
+        {
+            if !header.to_ascii_lowercase().contains(";base64") {
+                return Err(ApiError::bad_request(
+                    "Inline image data URL must be base64-encoded",
+                ));
+            }
+            payload.trim()
+        }
+        _ => raw,
+    };
+    let clean: std::borrow::Cow<'_, str> = if b64.bytes().any(|b| b.is_ascii_whitespace()) {
+        std::borrow::Cow::Owned(b64.chars().filter(|c| !c.is_ascii_whitespace()).collect())
+    } else {
+        std::borrow::Cow::Borrowed(b64)
+    };
+    let decoded = STANDARD
+        .decode(clean.as_bytes())
+        .or_else(|_| STANDARD_NO_PAD.decode(clean.as_bytes()))
+        .map_err(|_| ApiError::bad_request(format!("'{name}' is not valid base64 data")))?;
+    let total_len = decoded.len() as u64;
+    let mut cursor = Cursor::new(decoded.as_slice());
+    let head = builder_core::domain::image::sniff(&mut cursor)
+        .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    if builder_core::domain::image::media_type(&head).is_none() {
+        return Err(ApiError::bad_request(format!(
+            "{name} is not a PNG, JPEG, GIF or WebP image (judged by its content)"
+        )));
+    }
+    builder_core::domain::image::check_size(&name, total_len).map_err(ApiError::too_large)?;
+    let bytes = builder_core::domain::image::read_image(&name, &head, cursor)
+        .map_err(ApiError::bad_request)?;
+    Ok((name, bytes))
+}
+
+/// Read the files and inline images a run request attaches. Workspace files
+/// belong to the chat's folder: the saved chat's own, or the requested folder
+/// for a new one.
 pub(crate) async fn load_attachments(
     shared: &Arc<Shared>,
     is_message: bool,
     session: Option<&str>,
     workspace: Option<&str>,
     paths: &[String],
+    inline_images: &[InlineImage],
 ) -> Result<Attachments, ApiError> {
-    if paths.is_empty() {
+    if paths.is_empty() && inline_images.is_empty() {
         return Ok(Attachments::default());
     }
     if !is_message {
@@ -150,19 +220,36 @@ pub(crate) async fn load_attachments(
             "Only a message can carry attachments",
         ));
     }
-    let (session, workspace, paths) = (
+    let (session, workspace, paths, inline_images) = (
         session.map(str::to_owned),
         workspace.map(str::to_owned),
         paths.to_vec(),
+        inline_images.to_vec(),
     );
     shared
         .with_store(move |shared, store| {
-            let options = &shared.options;
-            let folder = match &session {
-                Some(id) => scoped_session(store, options, id)?.workspace,
-                None => resolve_chat_folder(store, options, workspace.as_deref())?,
+            let mut attachments = if paths.is_empty() {
+                Attachments::default()
+            } else {
+                let options = &shared.options;
+                let folder = match &session {
+                    Some(id) => scoped_session(store, options, id)?.workspace,
+                    None => resolve_chat_folder(store, options, workspace.as_deref())?,
+                };
+                Policy::new(options, &folder)?.attach(&paths)?
             };
-            Ok(Policy::new(options, &folder)?.attach(&paths)?)
+            for inline in &inline_images {
+                let (name, bytes) = decode_inline_image(inline)?;
+                // Validate decoding/fitting immediately so corrupt or bomb images
+                // fail before a session is created or locked.
+                ImageRef::attach(&name, &bytes).map_err(ApiError::bad_request)?;
+                attachments.images.push((name, bytes));
+                builder_core::domain::image::check_total(
+                    attachments.images.iter().map(|(_, b)| b.len() as u64),
+                )
+                .map_err(ApiError::too_large)?;
+            }
+            Ok(attachments)
         })
         .await
 }

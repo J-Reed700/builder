@@ -14,14 +14,21 @@ impl Composer {
         let expanded = file_picker::expand_attached_files(&workspace, &attached_files);
         screen.clear()?;
         let preview_width = screen.content_width;
-        self.print_submitted_preview(&text, &expanded, preview_width);
+        let shown = self.print_submitted_preview(&text, &expanded, preview_width);
         self.remember();
         self.buffer.restore(self.palette.take().unwrap_or_default());
-        if expanded.appendix.is_empty() {
-            Ok(text)
-        } else {
-            Ok(format!("{text}{}", expanded.appendix))
-        }
+        let text = format!("{text}{}", expanded.appendix);
+        self.submitted = Some((text.clone(), shown));
+        Ok(text)
+    }
+
+    /// How the composer showed `text` if it was the last line sent: a paste or
+    /// an attachment as its label, not its contents.
+    pub fn shown(&self, text: &str) -> Option<&str> {
+        self.submitted
+            .as_ref()
+            .filter(|(sent, _)| sent == text)
+            .map(|(_, shown)| shown.as_str())
     }
 
     /// Delete any clipboard temp PNGs that were removed from the draft before
@@ -36,12 +43,12 @@ impl Composer {
         }
     }
 
-    fn print_submitted_preview(
+    pub(super) fn print_submitted_preview(
         &self,
         text: &str,
         expanded: &file_picker::ExpandedFiles,
         preview_width: usize,
-    ) {
+    ) -> String {
         let mut meta = Vec::new();
         if self.buffer.pastes() > 0 {
             meta.push(format!(
@@ -92,7 +99,11 @@ impl Composer {
             for warning in &expanded.warnings {
                 crate::terminal::tui::out::warning(safe(warning));
             }
-            return;
+            return if label.is_empty() {
+                visible
+            } else {
+                format!("{visible}\n[{label}]")
+            };
         }
         let preview = layout::wrap(&visible, preview_width);
         println!(
@@ -119,5 +130,6 @@ impl Composer {
         for warning in &expanded.warnings {
             eprintln!("    {}", theme::warning(&safe(warning)));
         }
+        visible
     }
 }

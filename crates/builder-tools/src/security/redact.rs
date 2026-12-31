@@ -75,7 +75,10 @@ fn patterns() -> &'static SecretPatterns {
         set_patterns.extend(TOKEN_RULES.iter().map(|(pattern, _)| *pattern));
         set_patterns.push(url_pattern);
         set_patterns.push(&env_pattern);
-        let quick_set = RegexSet::new(&set_patterns).expect("valid secret quick-reject RegexSet");
+        // Without the word boundaries, which only ever makes the set match
+        // more: a Unicode `\b` moves the whole set to the slowest regex engine
+        // as soon as the text holds one character outside ASCII.
+        let quick_set = RegexSet::new(set_patterns.iter().map(|p| p.replace(r"\b", ""))).expect("valid secret quick-reject RegexSet");
 
         SecretPatterns {
             quick_set,

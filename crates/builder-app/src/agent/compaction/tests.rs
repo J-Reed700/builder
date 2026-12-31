@@ -1,6 +1,8 @@
+use super::checkpoint::extract_notes;
 use super::{SummaryProgress, expected_handoff, handoff_limit, working_budget};
 use crate::agent::{AgentEvent, SummaryStage};
 use builder_core::domain::execution::ExecutionRepository;
+use builder_core::domain::protocol::{Message, Role};
 use builder_core::domain::research::ResearchRepository;
 use builder_core::domain::session::{JournalRepository, SessionRepository};
 use builder_store::ToolOutcome;
@@ -11,6 +13,33 @@ fn fraction(progress: &SummaryProgress, stage: SummaryStage, prefill: bool) -> f
         AgentEvent::CompactionProgress { fraction, .. } => fraction,
         _ => unreachable!(),
     }
+}
+
+#[test]
+fn notes_from_an_unsummarized_part_keep_the_newest_in_order_within_the_limit() {
+    let mut messages: Vec<Message> = (0..10)
+        .map(|n| {
+            Message::text(
+                Role::Assistant,
+                format!("{}Conclusion {n}.", "é".repeat(3000)),
+            )
+        })
+        .collect();
+    messages.push(Message {
+        reasoning: Some("private note".into()),
+        ..Message::text(Role::Assistant, "")
+    });
+    messages.push(Message::text(Role::Tool, "tool output"));
+    let notes = extract_notes(&messages, 6000);
+    assert!(notes.len() <= 6000, "{}", notes.len());
+    assert!(notes.ends_with("\n\n- private note"), "{notes}");
+    assert!(!notes.contains("tool output"));
+    let at = |n: usize| notes.find(&format!("Conclusion {n}."));
+    assert!(at(8).unwrap() < at(9).unwrap());
+    assert_eq!(at(0), None);
+    // With no room or nothing to quote, it still says what happened.
+    assert!(extract_notes(&messages, 0).starts_with("[The model did not finish"));
+    assert!(extract_notes(&[], 6000).ends_with("earlier work.]"));
 }
 
 #[test]
@@ -1386,7 +1415,7 @@ async fn calibrated_checkpoint_succeeds_at_80_percent_real_context_and_isolates_
     assert!(
         events
             .iter()
-            .any(|e| matches!(e, AgentEvent::AuxiliaryUsage(u) if u.prompt_tokens == Some(4_500))),
+            .any(|e| matches!(e, AgentEvent::AuxiliaryUsage { usage, .. } if usage.prompt_tokens == Some(4_500))),
         "compaction usage should be emitted as AuxiliaryUsage"
     );
     assert!(

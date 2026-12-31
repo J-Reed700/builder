@@ -289,6 +289,8 @@ pub struct Composer {
     history_store: Option<HistoryStore>,
     pending_clipboard_images: Vec<PathBuf>,
     image_previews: Vec<ImagePreview>,
+    /// The last line sent, and how the composer showed it.
+    submitted: Option<(String, String)>,
 }
 
 impl Drop for Composer {
@@ -333,6 +335,7 @@ impl Composer {
             history_store,
             pending_clipboard_images: Vec::new(),
             image_previews: Vec::new(),
+            submitted: None,
         };
         composer.load_persisted_history();
         composer
@@ -1140,6 +1143,20 @@ mod tests {
             Outcome::Continue
         ));
         assert_eq!(editor.buffer.content(), "/exit\n/retry\n");
+    }
+
+    #[test]
+    fn a_large_paste_is_shown_as_its_label_and_only_for_the_line_sent() {
+        let mut editor = Composer::default();
+        let pasted = "a pasted line\n".repeat(2_000);
+        editor.handle(Event::Paste(pasted.clone()), 80);
+        assert_eq!(editor.buffer.pastes(), 1);
+        let files = file_picker::expand_attached_files(std::path::Path::new("."), &[]);
+        let shown = editor.print_submitted_preview(&pasted, &files, 80);
+        assert!(shown.len() < 1_000, "{} bytes shown", shown.len());
+        editor.submitted = Some((pasted.clone(), shown.clone()));
+        assert_eq!(editor.shown(&pasted), Some(shown.as_str()));
+        assert_eq!(editor.shown("another line"), None);
     }
 
     #[test]
