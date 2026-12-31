@@ -1966,6 +1966,37 @@ mod memory_routes {
     }
 
     #[tokio::test]
+    async fn remove_stale_needs_the_confirmed_count_and_keeps_pinned_and_user_notes() {
+        let host = Host::new(vec![], ApprovalMode::Ask).await;
+        seed(&host);
+        // The seeded finding cites nothing, so it is stale and can go. A search
+        // that shows no notes still counts it.
+        assert_eq!(host.get("memories").await["removable_stale"], 1);
+        let searched = host.get("memories?query=zzzzqqqq").await;
+        assert_eq!(searched["removable_stale"], 1, "{searched}");
+
+        let (status, _) = post(&host, json!({"action":"remove_stale"})).await;
+        assert!((400..500).contains(&status), "{status}");
+        let (status, body) = post(&host, json!({"action":"remove_stale","confirmed":0})).await;
+        assert_eq!(status, 409, "{body}");
+
+        post(&host, json!({"action":"pin","key":"build_tool"})).await;
+        assert_eq!(host.get("memories").await["removable_stale"], 0);
+        let (status, body) = post(&host, json!({"action":"remove_stale","confirmed":1})).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["report"]["removed"], 0);
+        assert_eq!(body["report"]["kept_protected"], 1);
+
+        post(&host, json!({"action":"unpin","key":"build_tool"})).await;
+        let (status, body) = post(&host, json!({"action":"remove_stale","confirmed":1})).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["report"]["removed"], 1);
+        let listed = host.get("memories").await;
+        assert!(listed["memories"].as_array().unwrap().is_empty());
+        assert_eq!(user_notes(&host), 1, "the @user note was not touched");
+    }
+
+    #[tokio::test]
     async fn a_remote_client_cannot_reach_an_at_user_memory_or_remember_anything() {
         let host = Host::new(vec![], ApprovalMode::Ask).await;
         seed(&host);
@@ -2008,6 +2039,7 @@ mod memory_routes {
             json!({"action":"pin","key":"build_tool"}),
             json!({"action":"unpin","key":"build_tool"}),
             json!({"action":"consolidate"}),
+            json!({"action":"remove_stale","confirmed":1}),
         ] {
             let (status, reply) = post(&host, body.clone()).await;
             assert_eq!(status, 403, "{body}: {reply}");
@@ -2059,10 +2091,11 @@ mod memory_routes {
         listed["memories"][0]["created_at"] = json!("2026-01-01T00:00:00+00:00");
         let (_, pinned) = post(&host, json!({"action":"pin","key":"build_tool"})).await;
         let (_, consolidated) = post(&host, json!({"action":"consolidate"})).await;
+        let (_, removed) = post(&host, json!({"action":"remove_stale","confirmed":0})).await;
         let (_, forgotten) = post(&host, json!({"action":"forget","key":"build_tool"})).await;
         let (_, missing) = post(&host, json!({"action":"forget","key":"build_tool"})).await;
         let post_fixture = json!({
-            "pin": pinned, "consolidate": consolidated,
+            "pin": pinned, "consolidate": consolidated, "remove_stale": removed,
             "forget": forgotten, "unknown_key": missing,
         });
         super::assert_fixture("memories", &listed);

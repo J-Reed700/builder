@@ -17,6 +17,14 @@
       "stale_ttl_days": 30
     }
   },
+  "remove_stale": {
+    "report": {
+      "removed": 0,
+      "kept_protected": 1,
+      "kept_unreadable": 0,
+      "kept_changed": 0
+    }
+  },
   "forget": {
     "key": "build_tool",
     "done": true

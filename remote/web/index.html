@@ -521,12 +521,20 @@ Automated review cycles <input id="routing-cycles" type="number" min="1" max="10
 </div>
 <div class="row">
 <button id="memory-consolidate" class="quiet" type="button" title="Merge duplicate notes and remove expired ones">Consolidate</button>
+<button id="memory-remove-stale" class="quiet" type="button" disabled>Remove stale notes</button>
 <button id="memory-close" class="quiet icon-btn" type="button" aria-label="Close">
 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
 </button>
 </div>
 </div>
-<p id="memory-status" role="status" hidden></p>
+<div id="memory-confirm" role="group" aria-labelledby="memory-confirm-text" hidden>
+<p id="memory-confirm-text"></p>
+<div class="row">
+<button id="memory-confirm-remove" class="danger" type="button"></button>
+<button id="memory-confirm-cancel" type="button">Cancel</button>
+</div>
+</div>
+<p id="memory-status" role="status" tabindex="-1" hidden></p>
 <label class="sr-only" for="memory-search">Search memories</label>
 <input id="memory-search" type="search" placeholder="Search memories">
 <div id="memory-list" class="cards"></div>

@@ -6,6 +6,7 @@ pub mod guard;
 mod idle;
 pub mod ops;
 mod retrieval;
+mod stale;
 mod tools;
 
 use crate::retrieval::embedding::EmbeddingRuntime;
