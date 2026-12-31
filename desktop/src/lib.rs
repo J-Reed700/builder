@@ -20,7 +20,7 @@ use tauri::{AppHandle, Manager, RunEvent};
 pub fn run() -> Result<()> {
     let desktop = Desktop::load()?;
     let app = tauri::Builder::default()
-        // First, so a second `builder-desktop path` hands its path over and quits.
+        // First, so a second `buildog-desktop path` hands its path over and quits.
         .plugin(tauri_plugin_single_instance::init(
             |app, args, folder| match requested(args.into_iter().skip(1), Path::new(&folder)) {
                 Some(path) => projects::open(app, path),
@@ -36,15 +36,23 @@ pub fn run() -> Result<()> {
         .invoke_handler(tauri::generate_handler![
             commands::start_projects,
             commands::start_open,
+            commands::start_pin_project,
+            commands::start_remove_project,
+            commands::start_reveal,
             commands::page_ready,
             commands::page_theme,
             commands::page_activity,
+            commands::page_projects,
+            commands::page_open_project,
+            commands::page_reveal,
             commands::update_install,
             commands::preview_open,
             commands::preview_close,
             commands::preview_reload,
             commands::preview_pick,
             commands::preview_split,
+            commands::preview_detect_ports,
+            commands::preview_navigate,
             commands::preview_picked,
             commands::preview_pick_ended,
         ])

@@ -1,0 +1,37 @@
+# systemd user unit for the Buildog remote-control host process.
+# Installed by remote/install-host-service.sh, which replaces @BUILDOG_BIN@ with
+# the absolute path of the buildog binary and creates ~/.config/buildog/remote.env.
+[Unit]
+Description=Buildog remote control host (workspace + model endpoint + SQLite)
+Documentation=https://github.com/J-Reed700/buildog/blob/main/docs/REMOTE_CONTROL.md
+After=network-online.target
+Wants=network-online.target
+# Never stop restarting: the connector retries outages itself, so a restart
+# here means a crash or a watchdog kill, and giving up would leave the host
+# offline until someone notices.
+StartLimitIntervalSec=0
+
+[Service]
+# The connector reports readiness, a one-line STATUS= (visible in
+# `systemctl --user status buildog-remote`), and watchdog pings while every
+# connection phase stays within its own deadline. A hang that escapes those
+# deadlines is killed and restarted within WatchdogSec.
+Type=notify
+NotifyAccess=main
+WatchdogSec=60
+# BUILDOG_REMOTE_WORKSPACE, BUILDOG_REMOTE_GATEWAY,
+# optional BUILDOG_REMOTE_ARGS / BUILDOG_HOME / BUILDOG_BASIC_AUTH.
+EnvironmentFile=@ENV_FILE@
+ExecStart=@BUILDOG_BIN@ -C ${BUILDOG_REMOTE_WORKSPACE} remote connect ${BUILDOG_REMOTE_GATEWAY} $BUILDOG_REMOTE_ARGS
+# Buildog shuts down cleanly on SIGINT (same as Ctrl+C in a terminal).
+KillSignal=SIGINT
+TimeoutStopSec=20
+Restart=always
+RestartSec=5
+# 78 (EX_CONFIG): the gateway refused this computer's credential. Restarting
+# cannot fix that; re-pair from the gateway dashboard instead.
+RestartPreventExitStatus=78
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

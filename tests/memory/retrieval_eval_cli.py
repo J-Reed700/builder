@@ -21,7 +21,7 @@ def run(cases):
         # Keep this a deterministic lexical test even on machines with models.
         import os
         environment = os.environ.copy()
-        environment.pop("BUILDER_LOCAL_MODEL_DIR", None)
+        environment.pop("BUILDOG_LOCAL_MODEL_DIR", None)
         return subprocess.run(
             [str(binary), str(manifest)], capture_output=True, text=True,
             timeout=60, check=False, env=environment,

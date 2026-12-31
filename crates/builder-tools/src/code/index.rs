@@ -39,7 +39,7 @@ pub fn capture(workspace: &Workspace, settings: &PipelineSettings) -> Result<Cod
                 entry.file_name().to_str(),
                 Some(
                     ".git"
-                        | ".builder"
+                        | ".buildog"
                         | "target"
                         | "node_modules"
                         | "vendor"

@@ -8,7 +8,7 @@
 //!   which are denied for both reads and writes (even if not yet created).
 //! - Allow writes ONLY inside the canonical workspace root, explicit
 //!   `extra_rw_binds`, and a scoped per-run temporary directory.
-//! - Deny writes to protected workspace paths (`.builder`, `.builder.toml`,
+//! - Deny writes to protected workspace paths (`.buildog`, `.buildog.toml`,
 //!   `.git/hooks`, `.git/config`, `.git/info/attributes`, and submodule
 //!   equivalents) AFTER the workspace write allow so they cannot be tampered
 //!   with from inside the sandbox.
@@ -65,7 +65,7 @@ impl SandboxBackend for SeatbeltBackend {
     ) -> Result<tokio::process::Command> {
         let Some(sandbox_exec) = functional_seatbelt() else {
             bail!(
-                "The shell sandbox is enabled (BUILDER_SANDBOX), but macOS `sandbox-exec` is not installed or cannot run here. Refusing to run the command unsandboxed; unset BUILDER_SANDBOX to disable."
+                "The shell sandbox is enabled (BUILDOG_SANDBOX), but macOS `sandbox-exec` is not installed or cannot run here. Refusing to run the command unsandboxed; unset BUILDOG_SANDBOX to disable."
             );
         };
         let effective_temp = match temp_dir {
@@ -200,7 +200,7 @@ fn macos_hidden_paths(policy: &SandboxPolicy) -> (Vec<PathBuf>, Vec<PathBuf>) {
 
 /// Protected workspace entries to deny writes to in SBPL, classified as
 /// `(path, is_subpath)` so directories deny whole subtrees and files (even
-/// absent ones such as `.builder.toml`) deny creation/modification.
+/// absent ones such as `.buildog.toml`) deny creation/modification.
 ///
 /// Also returns `immutable_dirs`: ancestor directories (such as `.git`,
 /// `.git/info`, `.git/modules`, and each submodule git dir and its `info`
@@ -296,8 +296,8 @@ fn hidden_path_parents<'a>(
 /// 3. Broad `(allow file-read*)` + `/dev/null` / `/dev/tty` device writes.
 /// 4. Explicit write allows ONLY for `workspace_root`, `temp_dir`, and
 ///    `policy.extra_rw_binds`.
-/// 5. Explicit write denies for protected workspace paths (`.builder`,
-///    `.builder.toml`, `.git/hooks`, `.git/config`, `.git/info/attributes`,
+/// 5. Explicit write denies for protected workspace paths (`.buildog`,
+///    `.buildog.toml`, `.git/hooks`, `.git/config`, `.git/info/attributes`,
 ///    and submodules) placed AFTER the workspace write allow.
 /// 6. Explicit read+write denies for all credential directories and files
 ///    placed LAST so neither `(allow file-read*)`, nor a `$HOME` workspace,

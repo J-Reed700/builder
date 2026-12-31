@@ -14,7 +14,7 @@ import sys
 DOCS = re.compile(r"[^/]+\.md|LICENSE|docs/.*|remote/README\.md")
 # The web client and the tests that only it is run by.
 WEB = re.compile(
-    r"remote/web/.*|tests/(web|browser)/.*|(jest|playwright)\.config\.cjs|package(-lock)?\.json"
+    r"web/.*|remote/web/.*|tests/(web|browser)/.*|(jest|playwright)\.config\.cjs|package(-lock)?\.json"
 )
 DESKTOP = re.compile(r"(tests/)?desktop/.*")
 SYSTEMS = ["ubuntu-latest", "macos-latest", "windows-latest"]

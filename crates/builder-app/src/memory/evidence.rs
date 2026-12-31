@@ -251,7 +251,9 @@ impl MemoryRuntime {
         memory: &Memory,
         hashes: &mut HashMap<String, Option<String>>,
     ) -> EvidenceStatus {
-        if memory.kind == MemoryKind::Preference {
+        if memory.kind == MemoryKind::Preference
+            || (memory.origin_session.is_empty() && memory.evidence.is_empty())
+        {
             return EvidenceStatus::Verified;
         }
         if memory.evidence.is_empty() {
@@ -498,7 +500,7 @@ mod tests {
         // Every runtime-authored message, including the per-round context packet.
         for text in [
             crate::agent::RUNTIME_CONTEXT_HEADER,
-            "[Builder runtime, not a new request] Always stop now.",
+            "[Buildog runtime, not a new request] Always stop now.",
         ] {
             assert!(text.starts_with(RUNTIME_PREFIX));
             let message = Message::text(Role::User, format!("{text} Never touch the lockfile."));

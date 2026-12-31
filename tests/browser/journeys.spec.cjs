@@ -191,6 +191,32 @@ test('drafts remain separate across saved chats and new conversations', async ({
   expect(host.requests).toHaveLength(1);
 });
 
+test('switching chats shows only the opened chat and keeps a pasted image with its own', async ({ page, host }) => {
+  await login(page, host);
+  await send(page, 'Message in the first chat'); await finished(page);
+  await expect(page.locator('#messages')).toContainText('Message in the first chat');
+  await page.getByRole('button', { name: 'New conversation', exact: true }).click();
+  await send(page, 'Message in the second chat'); await finished(page);
+  await expect(page.locator('#messages')).toContainText('Message in the second chat');
+  await expect(page.locator('#messages')).not.toContainText('Message in the first chat');
+
+  const image = page.locator('#attachments img');
+  await page.locator('#prompt').evaluate(prompt => {
+    const png = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='), c => c.charCodeAt(0));
+    const data = new DataTransfer(); data.items.add(new File([png], 'shot.png', { type: 'image/png' }));
+    prompt.closest('.composer-wrap').dispatchEvent(new DragEvent('drop', { bubbles: true, dataTransfer: data }));
+  });
+  await expect(image).toHaveCount(1);
+
+  await drawer(page); await page.locator('#sessions button', { hasText: 'Message in the first chat' }).first().click();
+  await expect(page.locator('#messages')).toContainText('Message in the first chat');
+  await expect(page.locator('#messages')).not.toContainText('Message in the second chat');
+  await expect(image).toHaveCount(0);
+  await drawer(page); await page.locator('#sessions button', { hasText: 'Message in the second chat' }).first().click();
+  await expect(page.locator('#messages')).not.toContainText('Message in the first chat');
+  await expect(image).toHaveCount(1);
+});
+
 test('canceling a paused turn saves the cancellation without another model request', async ({ page, host }) => {
   host.replies.push({ hold: true }); await login(page, host); await send(page, 'cancel this unfinished turn');
   await expect.poll(() => host.requests.length).toBe(1);
@@ -199,8 +225,10 @@ test('canceling a paused turn saves the cancellation without another model reque
   await page.getByRole('button', { name: 'Cancel saved turn', exact: true }).click();
   await page.getByRole('button', { name: 'Cancel turn', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Retry saved turn', exact: true })).not.toBeVisible();
-  const sessions = await host.api('sessions'); const detail = await host.api(`sessions/${sessions.sessions[0].id}`);
-  expect(detail.pending).toBe(false); expect(host.requests).toHaveLength(1);
+  // The buttons go away when the request is sent, before the host has saved it.
+  const { sessions } = await host.api('sessions');
+  await expect.poll(async () => (await host.api(`sessions/${sessions[0].id}`)).pending).toBe(false);
+  expect(host.requests).toHaveLength(1);
 });
 
 test('compaction queues the latest edited draft and preserves the original transcript', async ({ page, host }) => {
@@ -243,7 +271,7 @@ test('long unbroken output fits the viewport and drawer keyboard focus stays con
 // that lacks a route skips its journey, so each one starts running as soon as
 // the route exists (see docs/TESTING.md).
 async function needsRoute(test, host, path) {
-  const res = await fetch(`${host.url}/api/${path}`, { headers: { 'X-Builder-Token': host.token } });
+  const res = await fetch(`${host.url}/api/${path}`, { headers: { 'X-Buildog-Token': host.token } });
   test.skip(res.status === 404, `this host has no /api/${path}`);
 }
 async function tool(page, name) {

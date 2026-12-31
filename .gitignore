@@ -9,7 +9,7 @@
 /config.toml
 remote-token
 config-*.tmp
-.builder/
+.buildog/
 *.sqlite3*
 *.sqlite
 *.sqlite-wal

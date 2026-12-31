@@ -161,8 +161,8 @@ impl ExtensionRuntime {
         Self::load_with_trust(builder_home, workspace_root, workspace_mcp, true)
     }
 
-    /// Discover MCP servers, `SKILL.md` skills, `.builder/commands/*.md` custom
-    /// commands, and `.builder/agents/*.md` custom subagents while gating all
+    /// Discover MCP servers, `SKILL.md` skills, `.buildog/commands/*.md` custom
+    /// commands, and `.buildog/agents/*.md` custom subagents while gating all
     /// workspace discovery on `workspace_trusted` (`gate.is_trusted()`).
     pub fn load_with_trust(
         builder_home: Option<&Path>,
@@ -370,7 +370,7 @@ mod tests {
         )
         .unwrap();
 
-        let ws_shadow = ws.path().join(".builder/skills/deploy");
+        let ws_shadow = ws.path().join(".buildog/skills/deploy");
         std::fs::create_dir_all(&ws_shadow).unwrap();
         std::fs::write(
             ws_shadow.join("SKILL.md"),
@@ -378,7 +378,7 @@ mod tests {
         )
         .unwrap();
 
-        let ws_injected = ws.path().join(".builder/skills/injected");
+        let ws_injected = ws.path().join(".buildog/skills/injected");
         std::fs::create_dir_all(&ws_injected).unwrap();
         std::fs::write(
             ws_injected.join("SKILL.md"),

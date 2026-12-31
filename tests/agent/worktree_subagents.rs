@@ -360,7 +360,7 @@ async fn worktree_subagent_isolates_edits_captures_diff_and_cleans_up_with_zero_
     // Zero leaked worktrees and zero new branches.
     assert_eq!(git_worktree_count(f.root.path()), 1);
     assert_eq!(git_branch_count(f.root.path()), initial_branches);
-    assert!(!f.root.path().join(".builder/worktrees").exists());
+    assert!(!f.root.path().join(".buildog/worktrees").exists());
 
     // Child was offered write/edit/patch/shell tools, never nested subagents or bg daemons.
     let children = agent.provider.child_requests();
@@ -458,7 +458,7 @@ async fn worktree_subagent_apply_patch_applies_clean_changes_and_marks_changed()
         "from worktree\n"
     );
     assert_eq!(git_worktree_count(f.root.path()), 1);
-    assert!(!f.root.path().join(".builder/worktrees").exists());
+    assert!(!f.root.path().join(".buildog/worktrees").exists());
 
     let report = f
         .store
@@ -639,7 +639,7 @@ async fn non_git_workspace_returns_graceful_error_without_corrupting_workspace()
         ToolOutcome::Failed
     );
     assert!(agent.provider.child_requests().is_empty());
-    assert!(!f.root.path().join(".builder").exists());
+    assert!(!f.root.path().join(".buildog").exists());
 }
 
 #[tokio::test]
@@ -913,12 +913,12 @@ fn concurrent_isolated_worktrees_are_independent_and_clean_up_cleanly() {
     assert!(wt_b.path().exists());
     assert_eq!(git_worktree_count(repo.path()), 2);
 
-    // Dropping wt_b removes the last worktree and cleans up `.builder/worktrees`.
+    // Dropping wt_b removes the last worktree and cleans up `.buildog/worktrees`.
     let path_b = wt_b.path().to_path_buf();
     drop(wt_b);
     assert!(!path_b.exists());
     assert_eq!(git_worktree_count(repo.path()), 1);
-    assert!(!repo.path().join(".builder/worktrees").exists());
+    assert!(!repo.path().join(".buildog/worktrees").exists());
 }
 
 #[tokio::test]
@@ -1441,7 +1441,7 @@ async fn a_cleanup_failure_after_apply_is_a_warning_and_keeps_the_checkpoints() 
                     (
                         "s1",
                         "shell",
-                        json!({"command": "mkdir -p .builder/locked && touch .builder/locked/x && chmod 555 .builder/locked"}),
+                        json!({"command": "mkdir -p .buildog/locked && touch .buildog/locked/x && chmod 555 .buildog/locked"}),
                     ),
                 ]),
                 Message::text(Role::Assistant, "Finished."),
@@ -1455,10 +1455,10 @@ async fn a_cleanup_failure_after_apply_is_a_warning_and_keeps_the_checkpoints() 
     let unlock = || {
         let _ = Command::new("chmod")
             .args(["-R", "u+w"])
-            .arg(f.root.path().join(".builder"))
+            .arg(f.root.path().join(".buildog"))
             .status();
         let _ = fs::set_permissions(
-            f.root.path().join(".builder/worktrees"),
+            f.root.path().join(".buildog/worktrees"),
             fs::Permissions::from_mode(0o755),
         );
     };
@@ -1486,7 +1486,7 @@ async fn a_cleanup_failure_after_apply_is_a_warning_and_keeps_the_checkpoints() 
 async fn an_unrecordable_checkpoint_is_reported_instead_of_swallowed() {
     let mut f = Fixture::new_git();
     // Make recording any checkpoint fail, as a full disk or locked journal would.
-    rusqlite::Connection::open(f._home.path().join("builder.sqlite3"))
+    rusqlite::Connection::open(f._home.path().join("buildog.sqlite3"))
         .unwrap()
         .execute_batch(
             "CREATE TRIGGER refuse_checkpoint BEFORE INSERT ON turn_file_checkpoints

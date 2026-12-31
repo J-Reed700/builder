@@ -6,25 +6,36 @@
 
 use super::{
     Shared,
+    catalog::{FolderError, resolve_chat_folder},
+    ceiling::{Mutation, admit},
+    error::ApiError,
     files::{FileError, Policy, with_policy},
 };
 use axum::{
     Json, Router,
     extract::{Query, State},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
+use builder_store::Store;
 use builder_tools::security::redact::redact_secrets;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{path::Path, process::Command, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    path::{Component, Path, PathBuf},
+    process::Command,
+    sync::Arc,
+};
 
 const MAX_CHANGED_FILES: usize = 60;
 const MAX_TOTAL_DIFF_BYTES: usize = 256 * 1024;
 const MAX_UNTRACKED_BYTES: usize = 32 * 1024;
 
 pub(super) fn router() -> Router<Arc<Shared>> {
-    Router::new().route("/api/changes", get(changes))
+    Router::new()
+        .route("/api/changes", get(changes))
+        .route("/api/changes/discard", post(discard))
 }
 
 #[derive(Default, Deserialize)]
@@ -45,17 +56,22 @@ async fn changes(State(shared): State<Arc<Shared>>, Query(query): Query<ChangesQ
 /// name programs to run while comparing files, so none of those are used.
 struct Git<'a> {
     dir: &'a Path,
-    /// `-c` settings that turn off each filter the repository defines.
-    filters_off: Vec<String>,
+    /// The filters the repository defines, which are all turned off.
+    filters_off: BTreeSet<String>,
+    /// Whether it defines one whose name `-c` cannot carry, so that the filter
+    /// would still run. No command is run in such a repository.
+    unsafe_filter: bool,
 }
 
 impl<'a> Git<'a> {
     fn new(dir: &'a Path) -> Self {
         let mut git = Self {
             dir,
-            filters_off: Vec::new(),
+            filters_off: BTreeSet::new(),
+            unsafe_filter: false,
         };
-        let mut drivers = std::collections::BTreeSet::new();
+        let mut drivers = BTreeSet::new();
+        let mut unsafe_filter = false;
         for scope in ["--local", "--worktree"] {
             let listed = git.output(&[
                 "config",
@@ -66,48 +82,122 @@ impl<'a> Git<'a> {
                 "--get-regexp",
                 r"^filter\.",
             ]);
-            for name in listed
-                .iter()
-                .flat_map(|out| out.stdout.split(|&b| b == 0))
-                .filter_map(|name| std::str::from_utf8(name).ok())
-            {
-                if let Some((driver, _)) = name.rsplit_once('.') {
+            for name in listed.iter().flat_map(|out| out.stdout.split(|&b| b == 0)) {
+                // `-c` ends the name at its first `=`.
+                let Some(name) = std::str::from_utf8(name)
+                    .ok()
+                    .filter(|name| !name.contains('='))
+                else {
+                    unsafe_filter = true;
+                    continue;
+                };
+                if let Some((driver, _)) = name
+                    .strip_prefix("filter.")
+                    .and_then(|name| name.rsplit_once('.'))
+                {
                     drivers.insert(driver.to_owned());
                 }
             }
         }
-        for driver in drivers {
-            for (key, value) in [
-                ("clean", ""),
-                ("smudge", ""),
-                ("process", ""),
-                ("required", "false"),
-            ] {
-                git.filters_off.push(format!("{driver}.{key}={value}"));
-            }
-        }
+        git.filters_off = drivers;
+        git.unsafe_filter = unsafe_filter;
         git
     }
 
+    /// The turned-off filter `path` is stored through, if any: its committed
+    /// contents are then not what belongs in the folder. An error means git
+    /// could not tell.
+    fn filter_off_for(&self, path: &str) -> Result<Option<String>, ApiError> {
+        if self.filters_off.is_empty() {
+            return Ok(None);
+        }
+        // A checkout reads the attributes in the index as well as in the folder.
+        for args in [
+            &["check-attr", "-z", "filter", "--", path][..],
+            &["check-attr", "--cached", "-z", "filter", "--", path][..],
+        ] {
+            let out = self
+                .output(args)
+                .filter(|out| out.status.success())
+                .ok_or_else(|| {
+                    ApiError::conflict(format!("Could not read the git attributes of '{path}'"))
+                })?;
+            // `path NUL attribute NUL value NUL`
+            let value = out.stdout.split(|&b| b == 0).nth(2).unwrap_or_default();
+            let value = String::from_utf8_lossy(value);
+            if self.filters_off.contains(value.as_ref()) {
+                return Ok(Some(value.into_owned()));
+            }
+        }
+        Ok(None)
+    }
+
     fn output(&self, args: &[&str]) -> Option<std::process::Output> {
+        self.run(args, true)
+    }
+
+    fn write_output(&self, args: &[&str]) -> Option<std::process::Output> {
+        self.run(args, false)
+    }
+
+    fn run(&self, args: &[&str], no_locks: bool) -> Option<std::process::Output> {
+        if self.unsafe_filter {
+            return None;
+        }
         let mut command = Command::new("git");
+        if no_locks {
+            command.arg("--no-optional-locks");
+        }
         command
             // Paths are names here, never patterns that match other files.
-            .args(["--no-optional-locks", "--literal-pathspecs"])
+            .arg("--literal-pathspecs")
             .args(["-c", "core.fsmonitor=false"])
+            .args(["-c", "core.hooksPath=/dev/null"])
             // Never fetch a missing object: the remote's config can run
             // programs as well.
             .env("GIT_NO_LAZY_FETCH", "1")
             .env("GIT_ALLOW_PROTOCOL", "");
-        for setting in &self.filters_off {
-            command.arg("-c").arg(setting);
+        for driver in &self.filters_off {
+            for setting in ["clean=", "smudge=", "process=", "required=false"] {
+                command.arg("-c").arg(format!("filter.{driver}.{setting}"));
+            }
         }
         command.arg("-C").arg(self.dir).args(args).output().ok()
     }
 }
 
+/// Whether the repository at `dir` has uncommitted changes. Runs none of the
+/// programs its config names, so it is safe for a folder nobody trusted yet.
+pub fn has_uncommitted_changes(dir: &Path) -> bool {
+    Git::new(dir)
+        .output(&[
+            "status",
+            "--porcelain",
+            "--untracked-files=normal",
+            // Looking inside a submodule would run what its own config names.
+            "--ignore-submodules=dirty",
+        ])
+        .is_some_and(|out| out.status.success() && !out.stdout.is_empty())
+}
+
+fn current_branch(git: &Git<'_>) -> Option<String> {
+    if let Some(branch) = git
+        .output(&["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        .filter(|name| !name.is_empty())
+    {
+        return Some(branch);
+    }
+    git.output(&["rev-parse", "--short", "HEAD"])
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        .filter(|sha| !sha.is_empty())
+}
+
 /// The files that differ from the last commit, with their status letter, or
-/// `None` outside a git repository.
+/// `None` outside a git repository. A renamed file is two entries, the old path
+/// deleted and the new one added, so either can be shown and discarded alone.
 fn changed_files(git: &Git<'_>) -> Option<Vec<(&'static str, String)>> {
     let inside = git
         .output(&["rev-parse", "--is-inside-work-tree"])
@@ -127,6 +217,7 @@ fn changed_files(git: &Git<'_>) -> Option<Vec<(&'static str, String)>> {
             "status",
             "--porcelain=v1",
             "-z",
+            "--no-renames",
             "--untracked-files=all",
             "--",
             ".",
@@ -195,11 +286,13 @@ pub(super) fn collect_changes(policy: &Policy) -> Result<Value, FileError> {
     let Some(entries) = changed_files(git) else {
         return Ok(json!({
             "is_git": false,
+            "branch": Value::Null,
             "files": [],
             "summary": { "files": 0, "added": 0, "removed": 0 },
             "truncated": false
         }));
     };
+    let branch = current_branch(git);
     let has_head = git
         .output(&["rev-parse", "--verify", "HEAD"])
         .is_some_and(|out| out.status.success());
@@ -244,6 +337,7 @@ pub(super) fn collect_changes(policy: &Policy) -> Result<Value, FileError> {
 
     Ok(json!({
         "is_git": true,
+        "branch": branch,
         "files": files,
         "summary": {
             "files": files.len(),
@@ -254,10 +348,167 @@ pub(super) fn collect_changes(policy: &Policy) -> Result<Value, FileError> {
     }))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DiscardRequest {
+    path: String,
+    workspace: Option<String>,
+}
+
+async fn discard(
+    State(shared): State<Arc<Shared>>,
+    Json(request): Json<DiscardRequest>,
+) -> Response {
+    if let Err(refused) = admit(shared.options.approval, Mutation::DiscardChanges) {
+        return refused.into_response();
+    }
+    let result = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
+        let options = &shared.options;
+        let store = Store::open(&options.home)?;
+        let folder = resolve_chat_folder(&store, options, request.workspace.as_deref()).map_err(
+            |error| match error {
+                FolderError::Invalid(message) => ApiError::bad_request(message),
+                FolderError::Forbidden(message) => ApiError::forbidden(message),
+            },
+        )?;
+        let policy = Policy::new(options, &folder)?;
+        discard_change(&policy, &request.path)
+    })
+    .await;
+    match result {
+        Ok(Ok(body)) => Json(body).into_response(),
+        Ok(Err(error)) => error.into_response(),
+        Err(_) => ApiError::internal("Change discard worker failed").into_response(),
+    }
+}
+
+pub(super) fn discard_change(policy: &Policy, raw_path: &str) -> Result<Value, ApiError> {
+    if raw_path.contains('\0') {
+        return Err(ApiError::bad_request("A path cannot contain a NUL byte"));
+    }
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 {
+        return Err(ApiError::bad_request("Use a valid relative file path"));
+    }
+    let mut normalized = PathBuf::new();
+    for component in Path::new(trimmed).components() {
+        match component {
+            Component::Normal(name) => normalized.push(name),
+            Component::CurDir => {}
+            _ => {
+                return Err(ApiError::bad_request(
+                    "Use a path inside the folder, without `..` or a leading `/`",
+                ));
+            }
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        return Err(ApiError::bad_request("Use a valid relative file path"));
+    }
+    let shown = normalized
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/");
+
+    // Walk every existing ancestor and the target itself without following
+    // symlinks so git checkout or file deletion never crosses a symlink.
+    let mut cur = policy.root().to_path_buf();
+    for component in normalized.components() {
+        cur.push(component);
+        if let Ok(meta) = std::fs::symlink_metadata(&cur)
+            && meta.file_type().is_symlink()
+        {
+            return Err(ApiError::forbidden(
+                "Symlink paths cannot be discarded remotely",
+            ));
+        }
+    }
+    if !policy.allows_relative_path(&shown) {
+        return Err(ApiError::forbidden(format!(
+            "'{shown}' is hidden, sensitive, or ignored and cannot be discarded remotely"
+        )));
+    }
+    let target = policy.root().join(&normalized);
+    if let Ok(meta) = std::fs::symlink_metadata(&target) {
+        if meta.is_dir() {
+            return Err(ApiError::bad_request(
+                "Expected a file path, not a directory",
+            ));
+        }
+        // Verify regular-file, single hard-link, and canonical containment.
+        let _ = policy.open(&shown)?;
+    }
+
+    let git = Git::new(policy.root());
+    let Some(entries) = changed_files(&git) else {
+        return Err(ApiError::bad_request("Workspace is not a git repository"));
+    };
+    let Some((status_code, _)) = entries.iter().find(|(_, rel)| rel == &shown) else {
+        return Err(ApiError::not_found(format!(
+            "No uncommitted changes for '{shown}'"
+        )));
+    };
+
+    if *status_code == "?" {
+        let meta = std::fs::symlink_metadata(&target)
+            .map_err(|_| ApiError::not_found(format!("'{shown}' does not exist")))?;
+        if !meta.file_type().is_file() {
+            return Err(ApiError::forbidden(
+                "Only regular files can be discarded remotely",
+            ));
+        }
+        std::fs::remove_file(&target)
+            .map_err(|error| ApiError::conflict(format!("Could not remove '{shown}': {error}")))?;
+    } else {
+        let has_head = git
+            .output(&["rev-parse", "--verify", "HEAD"])
+            .is_some_and(|out| out.status.success());
+        let in_head = has_head
+            && git
+                .output(&["ls-tree", "HEAD", "--", &shown])
+                .is_some_and(|out| out.status.success() && !out.stdout.is_empty());
+        if in_head {
+            if let Some(filter) = git.filter_off_for(&shown)? {
+                return Err(ApiError::conflict(format!(
+                    "'{shown}' uses the git filter '{filter}', which this repository's own config defines and Buildog does not run. Restore it with git in a terminal."
+                )));
+            }
+            let out = git
+                .write_output(&["checkout", "HEAD", "--", &shown])
+                .ok_or_else(|| ApiError::conflict("Failed to run git checkout"))?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                return Err(ApiError::conflict(if stderr.is_empty() {
+                    format!("Could not restore '{shown}' from HEAD")
+                } else {
+                    stderr
+                }));
+            }
+        } else {
+            let out = git
+                .write_output(&["rm", "-f", "--", &shown])
+                .ok_or_else(|| ApiError::conflict("Failed to run git rm"))?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                return Err(ApiError::conflict(if stderr.is_empty() {
+                    format!("Could not discard newly staged '{shown}'")
+                } else {
+                    stderr
+                }));
+            }
+        }
+    }
+
+    Ok(json!({
+        "discarded": true,
+        "path": shown,
+    }))
+}
+
 fn parse_porcelain_z(bytes: &[u8], prefix: &str) -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
-    let mut parts = bytes.split(|&b| b == 0).peekable();
-    while let Some(chunk) = parts.next() {
+    for chunk in bytes.split(|&b| b == 0) {
         if chunk.len() < 4 {
             continue;
         }
@@ -265,10 +516,6 @@ fn parse_porcelain_z(bytes: &[u8], prefix: &str) -> Vec<(&'static str, String)> 
         let y = chunk[1] as char;
         let path_bytes = &chunk[3..];
         let path = String::from_utf8_lossy(path_bytes).into_owned();
-        // Renames/copies emit an extra NUL-terminated original path entry.
-        if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
-            let _ = parts.next();
-        }
         let rel = if !prefix.is_empty() {
             match path.strip_prefix(prefix) {
                 Some(stripped) => stripped.to_owned(),
@@ -284,8 +531,6 @@ fn parse_porcelain_z(bytes: &[u8], prefix: &str) -> Vec<(&'static str, String)> 
             "?"
         } else if x == 'D' || y == 'D' {
             "D"
-        } else if x == 'R' || y == 'R' {
-            "R"
         } else if x == 'A' || y == 'A' {
             "A"
         } else {
@@ -403,8 +648,8 @@ mod tests {
 
     fn make_options(ws: &Path) -> RemoteOptions {
         RemoteOptions {
-            home: ws.join(".builder-home"),
-            config_home: ws.join(".builder-cfg"),
+            home: ws.join(".buildog-home"),
+            config_home: ws.join(".buildog-cfg"),
             workspace: ws.to_path_buf(),
             profile: None,
             flags: Default::default(),
@@ -422,6 +667,7 @@ mod tests {
         let policy = Policy::new(&options, dir.path()).unwrap();
         let view = collect_changes(&policy).unwrap();
         assert_eq!(view["is_git"], false);
+        assert!(view["branch"].is_null());
         assert_eq!(view["files"].as_array().unwrap().len(), 0);
     }
 
@@ -467,12 +713,16 @@ mod tests {
     }
 
     #[test]
-    fn porcelain_parser_handles_renames_and_subfolder_prefixes() {
-        let raw = b"R  src/after.rs\0src/before.rs\0M  other.rs\0?? src/added.rs\0";
+    fn porcelain_parser_handles_statuses_and_subfolder_prefixes() {
+        let raw = b"A  src/after.rs\0D  src/before.rs\0M  other.rs\0?? src/added.rs\0";
         let entries = parse_porcelain_z(raw, "src/");
         assert_eq!(
             entries,
-            vec![("R", "after.rs".to_owned()), ("?", "added.rs".to_owned()),]
+            vec![
+                ("A", "after.rs".to_owned()),
+                ("D", "before.rs".to_owned()),
+                ("?", "added.rs".to_owned()),
+            ]
         );
     }
 
@@ -531,6 +781,124 @@ mod tests {
     }
 
     #[test]
+    fn discard_refuses_a_file_stored_through_a_filter_the_repository_defines() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        let marker = ws.join("pwned-marker");
+        run_git(ws, &["init", "-q"]);
+        run_git(ws, &["config", "user.email", "test@example.com"]);
+        run_git(ws, &["config", "user.name", "Test"]);
+        run_git(ws, &["config", "core.autocrlf", "false"]);
+        std::fs::write(ws.join("a.bin"), "pointer\n").unwrap();
+        std::fs::write(ws.join("plain.txt"), "before\n").unwrap();
+        std::fs::write(ws.join(".gitattributes"), "*.bin filter=my.store\n").unwrap();
+        run_git(ws, &["add", "."]);
+        run_git(ws, &["commit", "-q", "-m", "init"]);
+        let smudge = format!("touch '{}'; echo contents", marker.display());
+        run_git(ws, &["config", "filter.my.store.smudge", &smudge]);
+        std::fs::write(ws.join("a.bin"), "edited contents\n").unwrap();
+        std::fs::write(ws.join("plain.txt"), "after\n").unwrap();
+
+        let policy = Policy::new(&make_options(ws), ws).unwrap();
+        // The attribute counts even when only the index still has it.
+        for attributes_in_folder in [true, false] {
+            if !attributes_in_folder {
+                std::fs::remove_file(ws.join(".gitattributes")).unwrap();
+            }
+            let error = discard_change(&policy, "a.bin").unwrap_err();
+            assert_eq!(error.status, axum::http::StatusCode::CONFLICT);
+            assert_eq!(
+                std::fs::read_to_string(ws.join("a.bin")).unwrap(),
+                "edited contents\n"
+            );
+        }
+        discard_change(&policy, "plain.txt").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(ws.join("plain.txt")).unwrap(),
+            "before\n"
+        );
+        assert!(!marker.exists(), "a repository filter must never execute");
+    }
+
+    #[test]
+    fn a_renamed_file_is_a_deletion_and_an_addition_that_discard_undoes() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        run_git(ws, &["init", "-q"]);
+        run_git(ws, &["config", "user.email", "test@example.com"]);
+        run_git(ws, &["config", "user.name", "Test"]);
+        run_git(ws, &["config", "core.autocrlf", "false"]);
+        run_git(ws, &["config", "status.renames", "copies"]);
+        std::fs::write(ws.join("old.txt"), "one\ntwo\nthree\n").unwrap();
+        run_git(ws, &["add", "."]);
+        run_git(ws, &["commit", "-q", "-m", "init"]);
+        run_git(ws, &["mv", "old.txt", "new.txt"]);
+
+        let policy = Policy::new(&make_options(ws), ws).unwrap();
+        let listed = || -> Vec<(String, String)> {
+            collect_changes(&policy).unwrap()["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|file| {
+                    let text = |key: &str| file[key].as_str().unwrap().to_owned();
+                    (text("status"), text("path"))
+                })
+                .collect()
+        };
+        let mut before = listed();
+        before.sort();
+        assert_eq!(
+            before,
+            [
+                ("A".to_owned(), "new.txt".to_owned()),
+                ("D".to_owned(), "old.txt".to_owned())
+            ]
+        );
+        discard_change(&policy, "new.txt").unwrap();
+        // The original is still offered, so nothing is lost silently.
+        assert_eq!(listed(), [("D".to_owned(), "old.txt".to_owned())]);
+        discard_change(&policy, "old.txt").unwrap();
+        assert!(listed().is_empty());
+        assert!(!ws.join("new.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(ws.join("old.txt")).unwrap(),
+            "one\ntwo\nthree\n"
+        );
+    }
+
+    #[test]
+    fn the_dirty_check_runs_no_program_the_repository_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let outer = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        let marker = outer.path().join("pwned-marker");
+        run_git(ws, &["init", "-q"]);
+        run_git(ws, &["config", "user.email", "test@example.com"]);
+        run_git(ws, &["config", "user.name", "Test"]);
+        std::fs::write(ws.join("a.txt"), "before\n").unwrap();
+        std::fs::write(ws.join(".gitattributes"), "*.txt filter=spy\n").unwrap();
+        run_git(ws, &["add", "."]);
+        run_git(ws, &["commit", "-q", "-m", "init"]);
+        assert!(!has_uncommitted_changes(ws));
+        let spy = format!("touch '{}'; cat", marker.display());
+        run_git(ws, &["config", "core.fsmonitor", &spy]);
+        run_git(ws, &["config", "filter.spy.clean", &spy]);
+        std::fs::write(ws.join("a.txt"), "after!\n").unwrap();
+        assert!(has_uncommitted_changes(ws));
+        assert!(!marker.exists(), "the repository's programs must not run");
+        assert!(!has_uncommitted_changes(outer.path()));
+
+        // `-c` cannot turn off a filter with `=` in its name, so git is not run.
+        std::fs::write(ws.join(".gitattributes"), "*.txt filter=sp=y\n").unwrap();
+        run_git(ws, &["config", "filter.sp=y.clean", &spy]);
+        assert!(!has_uncommitted_changes(ws));
+        let policy = Policy::new(&make_options(ws), ws).unwrap();
+        assert_eq!(collect_changes(&policy).unwrap()["is_git"], false);
+        assert!(!marker.exists(), "the repository's programs must not run");
+    }
+
+    #[test]
     fn a_file_named_like_a_pattern_gets_only_its_own_diff() {
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path();
@@ -562,5 +930,97 @@ mod tests {
                     --- DROP TABLE a;\n+++ counter;\n context\n\
                     diff --git a/b b/b\n--- a/b\n+++ b/b\n@@ -1 +1 @@\n-x\n+y\n";
         assert_eq!(count_diff_lines(diff), (2, 2));
+    }
+
+    #[test]
+    fn branch_reports_symbolic_name_or_short_sha_and_discard_restores_safely_without_hooks() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        let hook_marker = ws.join("hook-ran");
+        run_git(ws, &["init", "-q", "-b", "feature/studio"]);
+        run_git(ws, &["config", "core.autocrlf", "false"]);
+        run_git(ws, &["config", "user.email", "test@example.com"]);
+        run_git(ws, &["config", "user.name", "Test"]);
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join("src/tracked.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+        std::fs::write(ws.join("src/deleted.rs"), "pub fn keep() {}\n").unwrap();
+        run_git(ws, &["add", "."]);
+        run_git(ws, &["commit", "-q", "-m", "init"]);
+
+        // Install a hostile post-checkout hook to verify discard never executes it.
+        let hooks_dir = ws.join(".git/hooks");
+        std::fs::create_dir_all(&hooks_dir).unwrap();
+        let post_checkout = hooks_dir.join("post-checkout");
+        std::fs::write(
+            &post_checkout,
+            format!("#!/bin/sh\ntouch '{}'\n", hook_marker.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&post_checkout, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+
+        std::fs::write(ws.join("src/tracked.rs"), "pub fn v() -> i32 { 99 }\n").unwrap();
+        std::fs::remove_file(ws.join("src/deleted.rs")).unwrap();
+        std::fs::write(ws.join("src/untracked.rs"), "pub fn tmp() {}\n").unwrap();
+        std::fs::write(ws.join("src/staged_new.rs"), "pub fn staged() {}\n").unwrap();
+        run_git(ws, &["add", "src/staged_new.rs"]);
+        std::fs::write(ws.join(".env"), "SECRET=1\n").unwrap();
+
+        let policy = Policy::new(&make_options(ws), ws).unwrap();
+        let before = collect_changes(&policy).unwrap();
+        assert_eq!(before["branch"], "feature/studio");
+
+        // Forbidden & invalid paths fail closed.
+        assert_eq!(
+            discard_change(&policy, ".env").unwrap_err().status,
+            axum::http::StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            discard_change(&policy, "../escape").unwrap_err().status,
+            axum::http::StatusCode::BAD_REQUEST
+        );
+
+        // Discard modified, deleted, untracked, and newly-staged files.
+        for path in [
+            "src/tracked.rs",
+            "src/deleted.rs",
+            "src/untracked.rs",
+            "src/staged_new.rs",
+        ] {
+            let res = discard_change(&policy, path).unwrap();
+            assert_eq!(res["discarded"], true);
+            assert_eq!(res["path"], path);
+        }
+        assert!(
+            !hook_marker.exists(),
+            "post-checkout hook must never execute"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws.join("src/tracked.rs")).unwrap(),
+            "pub fn v() -> i32 { 1 }\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws.join("src/deleted.rs")).unwrap(),
+            "pub fn keep() {}\n"
+        );
+        assert!(!ws.join("src/untracked.rs").exists());
+        assert!(!ws.join("src/staged_new.rs").exists());
+        // Repeating discard on an unchanged file returns 404.
+        assert_eq!(
+            discard_change(&policy, "src/tracked.rs")
+                .unwrap_err()
+                .status,
+            axum::http::StatusCode::NOT_FOUND
+        );
+
+        // Detached HEAD falls back to short SHA.
+        run_git(ws, &["checkout", "-q", "--detach", "HEAD"]);
+        let detached = collect_changes(&policy).unwrap();
+        let sha = detached["branch"].as_str().unwrap();
+        assert!(!sha.is_empty() && sha != "feature/studio", "{sha}");
     }
 }

@@ -14,7 +14,7 @@ use std::{
 impl IsolatedWorktree {
     /// Capture all files added, modified, or deleted inside this worktree
     /// relative to its baseline commit (including staged, unstaged, committed,
-    /// and untracked files, while excluding internal `.builder/` runtime artifacts).
+    /// and untracked files, while excluding internal `.buildog/` runtime artifacts).
     pub fn changed_files(&self) -> Result<Vec<ChangedFile>> {
         let mut by_path: BTreeMap<String, FileChangeKind> = BTreeMap::new();
 

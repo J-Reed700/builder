@@ -1,21 +1,24 @@
 //! The open projects: a window and a host for each.
 
 use crate::{commands, menu, saved::Saved};
-use anyhow::{Context, Result, ensure};
-use builder::remote::{RemoteControl, RemoteOptions};
+use anyhow::{Context, Result, bail, ensure};
+use builder::remote::{RemoteControl, RemoteOptions, has_uncommitted_changes};
 use builder_app::agent::ApprovalMode;
+use serde::Serialize;
 use std::{
     collections::BTreeMap,
     net::Ipv4Addr,
     path::{Path, PathBuf},
+    process::Command,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU32, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 use tauri::{
-    AppHandle, LogicalPosition, Manager, UserAttentionType, Webview, WebviewUrl, Window,
-    WindowEvent,
+    AppHandle, DragDropEvent, LogicalPosition, Manager, UserAttentionType, Webview, WebviewUrl,
+    Window, WindowEvent,
     async_runtime::JoinHandle,
     utils::config::BackgroundThrottlingPolicy,
     webview::{DownloadEvent, NewWindowResponse, PageLoadEvent, WebviewBuilder},
@@ -26,8 +29,11 @@ use tokio::net::TcpListener;
 use url::Url;
 
 const START: &str = "start";
+const START_SIZE: (f64, f64) = (680.0, 580.0);
+const START_SMALLEST: (f64, f64) = (540.0, 460.0);
 const DEFAULT_SIZE: (f64, f64) = (1280.0, 840.0);
 pub const SMALLEST: (f64, f64) = (560.0, 480.0);
+const GIT_STATUS_TIMEOUT: Duration = Duration::from_millis(350);
 /// The page's own background in each theme, which the title bar and an empty
 /// window share with it.
 const DARK: Color = Color(0x0b, 0x0d, 0x12, 0xff);
@@ -37,6 +43,26 @@ pub fn background(light: bool) -> Color {
     if light { LIGHT } else { DARK }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ListedProject {
+    pub name: String,
+    pub path: String,
+    pub short_path: String,
+    pub pinned: bool,
+    pub last_opened: Option<i64>,
+    pub git_branch: Option<String>,
+    pub git_dirty: bool,
+    pub open: bool,
+}
+
+pub fn set_picking_flag(picking: &AtomicBool, on: bool) {
+    picking.store(on, Ordering::SeqCst);
+}
+
+pub fn consume_pick_flag(picking: &AtomicBool) -> bool {
+    picking.swap(false, Ordering::SeqCst)
+}
+
 pub struct Project {
     pub id: u32,
     pub workspace: PathBuf,
@@ -44,6 +70,8 @@ pub struct Project {
     pub zoom: Mutex<f64>,
     /// The chat's share of the window while the preview is open.
     pub share: Mutex<f64>,
+    /// True while the user has started element picking in the preview.
+    pub picking: AtomicBool,
     /// Requests that wait for the user's approval.
     waiting: AtomicUsize,
     server: JoinHandle<()>,
@@ -51,10 +79,15 @@ pub struct Project {
 
 impl Project {
     pub fn name(&self) -> String {
-        self.workspace.file_name().map_or_else(
-            || self.workspace.display().to_string(),
-            |name| name.to_string_lossy().into_owned(),
-        )
+        folder_name(&self.workspace)
+    }
+
+    pub fn set_picking(&self, on: bool) {
+        set_picking_flag(&self.picking, on);
+    }
+
+    pub fn consume_pick(&self) -> bool {
+        consume_pick_flag(&self.picking)
     }
 
     /// Stop what runs, let it save, and close the port.
@@ -62,6 +95,162 @@ impl Project {
         self.control.shutdown().await;
         self.server.abort();
     }
+}
+
+pub fn folder_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
+fn user_home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Replace `home` at the start of `path` with `~`.
+pub fn shorten_path(path: &Path, home: Option<&Path>) -> String {
+    if let Some(home) = home {
+        if let Ok(relative) = path.strip_prefix(home) {
+            return format_home_relative(relative);
+        }
+        if let Ok(canonical_home) = dunce::canonicalize(home)
+            && let Ok(relative) = path.strip_prefix(&canonical_home)
+        {
+            return format_home_relative(relative);
+        }
+    }
+    path.display().to_string()
+}
+
+fn format_home_relative(relative: &Path) -> String {
+    if relative.as_os_str().is_empty() {
+        "~".to_owned()
+    } else {
+        // Joined again so a path given with `/` reads the same on Windows.
+        relative
+            .components()
+            .fold("~".to_owned(), |mut shown, component| {
+                shown.push(std::path::MAIN_SEPARATOR);
+                shown.push_str(&component.as_os_str().to_string_lossy());
+                shown
+            })
+    }
+}
+
+fn resolve_git_dir(workspace: &Path) -> Option<(PathBuf, PathBuf)> {
+    let repo_root = workspace
+        .ancestors()
+        .find(|ancestor| ancestor.join(".git").exists())?;
+    let dot_git = repo_root.join(".git");
+    if dot_git.is_dir() {
+        return Some((repo_root.to_path_buf(), dot_git));
+    }
+    let contents = std::fs::read_to_string(&dot_git).ok()?;
+    let gitdir = contents.trim().strip_prefix("gitdir:")?.trim();
+    let resolved = repo_root.join(gitdir);
+    resolved
+        .is_dir()
+        .then(|| (repo_root.to_path_buf(), resolved))
+}
+
+pub fn parse_git_head(head_contents: &str) -> Option<String> {
+    let head = head_contents.trim();
+    if head.is_empty() {
+        return None;
+    }
+    if let Some(reference) = head.strip_prefix("ref:") {
+        let reference = reference.trim();
+        let branch = reference
+            .strip_prefix("refs/heads/")
+            .or_else(|| reference.strip_prefix("refs/remotes/"))
+            .or_else(|| reference.strip_prefix("refs/"))
+            .unwrap_or(reference);
+        return (!branch.is_empty()).then(|| branch.to_owned());
+    }
+    if head.len() >= 7 && head.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        return Some(head[..7].to_owned());
+    }
+    None
+}
+
+pub fn git_branch_of(workspace: &Path) -> Option<String> {
+    let (_, git_dir) = resolve_git_dir(workspace)?;
+    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    parse_git_head(&head)
+}
+
+pub fn git_info(workspace: &Path) -> (Option<String>, bool) {
+    let Some((repo_root, git_dir)) = resolve_git_dir(workspace) else {
+        return (None, false);
+    };
+    let branch = std::fs::read_to_string(git_dir.join("HEAD"))
+        .ok()
+        .and_then(|head| parse_git_head(&head));
+    (branch, has_uncommitted_changes(&repo_root))
+}
+
+/// Resolve `requested` relative to `workspace` and verify its canonical path
+/// remains inside `workspace`.
+pub fn resolve_reveal_target(workspace: &Path, requested: Option<&str>) -> Result<PathBuf> {
+    let root = dunce::canonicalize(workspace)
+        .with_context(|| format!("{} does not exist", workspace.display()))?;
+    let Some(raw) = requested.map(str::trim).filter(|path| !path.is_empty()) else {
+        return Ok(root);
+    };
+    let relative = Path::new(raw);
+    if relative.is_absolute() && !relative.starts_with(&root) {
+        bail!("Path is outside the project workspace");
+    }
+    let candidate = if relative.is_absolute() {
+        relative.to_path_buf()
+    } else {
+        root.join(relative)
+    };
+    let canonical = dunce::canonicalize(&candidate)
+        .with_context(|| format!("{} does not exist", candidate.display()))?;
+    ensure!(
+        canonical.starts_with(&root),
+        "Path is outside the project workspace"
+    );
+    Ok(canonical)
+}
+
+/// Reveal `path` in Finder on macOS, Explorer on Windows, or the file manager on Linux.
+pub fn reveal(path: &Path) -> Result<()> {
+    let target =
+        dunce::canonicalize(path).with_context(|| format!("{} does not exist", path.display()))?;
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg("-R")
+            .arg(&target)
+            .spawn()
+            .with_context(|| format!("Could not reveal {}", target.display()))?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("explorer")
+            .arg(format!("/select,{}", target.display()))
+            .spawn()
+            .with_context(|| format!("Could not reveal {}", target.display()))?;
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let folder = if target.is_dir() {
+            target.as_path()
+        } else {
+            target.parent().unwrap_or(target.as_path())
+        };
+        Command::new("xdg-open")
+            .arg(folder)
+            .spawn()
+            .with_context(|| format!("Could not reveal {}", target.display()))?;
+    }
+    Ok(())
 }
 
 pub struct Desktop {
@@ -82,10 +271,15 @@ pub fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn push_closing_handle(handles: &mut Vec<JoinHandle<()>>, handle: JoinHandle<()>) {
+    handles.retain(|existing| !existing.inner().is_finished());
+    handles.push(handle);
+}
+
 impl Desktop {
     /// Find Buildog's folders and tidy them, as the command line does.
     pub fn load() -> Result<Self> {
-        let chosen = std::env::var_os("BUILDER_HOME").map(PathBuf::from);
+        let chosen = std::env::var_os("BUILDOG_HOME").map(PathBuf::from);
         let home = builder_config::home(chosen.clone())?;
         let config_home = builder_config::location::directory(chosen.as_deref())?;
         builder_provider::local_server::set_default_home(home.clone());
@@ -120,6 +314,95 @@ impl Desktop {
         paths.into_iter().filter(|path| path.is_dir()).collect()
     }
 
+    /// Projects with full launcher metadata, pinned entries first.
+    pub async fn listed_projects(&self, include_unsaved_open: bool) -> Vec<ListedProject> {
+        let open_workspaces: Vec<PathBuf> = self
+            .all()
+            .into_iter()
+            .map(|project| project.workspace.clone())
+            .collect();
+        let mut raw_entries: Vec<(PathBuf, bool, Option<i64>)> = locked(&self.saved)
+            .projects
+            .iter()
+            .map(|project| (project.path.clone(), project.pinned, project.last_opened))
+            .collect();
+        raw_entries.retain(|(path, _, _)| path.is_dir());
+
+        if include_unsaved_open {
+            for workspace in &open_workspaces {
+                let known = raw_entries.iter().any(|(path, _, _)| {
+                    path == workspace
+                        || dunce::canonicalize(path)
+                            .ok()
+                            .is_some_and(|canonical| &canonical == workspace)
+                });
+                if !known && workspace.is_dir() {
+                    raw_entries.insert(0, (workspace.clone(), false, None));
+                }
+            }
+        }
+
+        raw_entries.sort_by_key(|(_, pinned, _)| !*pinned);
+
+        let home = user_home();
+        let mut tasks = Vec::with_capacity(raw_entries.len());
+        for (path, pinned, last_opened) in raw_entries {
+            let is_open = open_workspaces.contains(&path)
+                || dunce::canonicalize(&path)
+                    .ok()
+                    .is_some_and(|canonical| open_workspaces.contains(&canonical));
+            let short_path = shorten_path(&path, home.as_deref());
+            let name = folder_name(&path);
+            let probe_path = path.clone();
+            let handle = tauri::async_runtime::spawn_blocking(move || git_info(&probe_path));
+            tasks.push((name, path, short_path, pinned, last_opened, is_open, handle));
+        }
+
+        let mut listed = Vec::with_capacity(tasks.len());
+        for (name, path, short_path, pinned, last_opened, open, handle) in tasks {
+            let (git_branch, git_dirty) =
+                match tokio::time::timeout(GIT_STATUS_TIMEOUT, handle).await {
+                    Ok(Ok(info)) => info,
+                    _ => (git_branch_of(&path), false),
+                };
+            listed.push(ListedProject {
+                name,
+                path: path.to_string_lossy().into_owned(),
+                short_path,
+                pinned,
+                last_opened,
+                git_branch,
+                git_dirty,
+                open,
+            });
+        }
+        listed
+    }
+
+    pub fn set_pinned(&self, path: &Path, pinned: bool) -> bool {
+        let mut saved = locked(&self.saved);
+        let changed = saved.set_pinned(path, pinned)
+            || dunce::canonicalize(path)
+                .ok()
+                .is_some_and(|canonical| saved.set_pinned(&canonical, pinned));
+        if changed {
+            saved.store(&self.home);
+        }
+        changed
+    }
+
+    pub fn remove_project(&self, path: &Path) -> bool {
+        let mut saved = locked(&self.saved);
+        let removed = saved.remove(path)
+            || dunce::canonicalize(path)
+                .ok()
+                .is_some_and(|canonical| saved.remove(&canonical));
+        if removed {
+            saved.store(&self.home);
+        }
+        removed
+    }
+
     pub fn last_preview(&self, workspace: &Path) -> Option<String> {
         locked(&self.saved).project(workspace)?.preview.clone()
     }
@@ -132,6 +415,11 @@ impl Desktop {
         let mut saved = locked(&self.saved);
         change(&mut saved);
         saved.store(&self.home);
+    }
+
+    fn record_closing(&self, stopping: JoinHandle<()>) {
+        let mut handles = locked(&self.closing);
+        push_closing_handle(&mut handles, stopping);
     }
 
     fn host(&self, workspace: PathBuf, origin: String) -> Result<RemoteControl> {
@@ -225,13 +513,15 @@ pub fn show_start(app: &AppHandle) {
 
 async fn start_window(app: &AppHandle) -> Option<Window> {
     if app.get_window(START).is_none() {
-        let built = tauri::WebviewWindowBuilder::new(app, START, WebviewUrl::default())
+        let light = locked(&app.state::<Desktop>().saved).light;
+        let builder = tauri::WebviewWindowBuilder::new(app, START, WebviewUrl::default())
             .title("Buildog")
-            .inner_size(560.0, 520.0)
-            .resizable(false)
-            .center()
-            .build();
-        if let Err(error) = built {
+            .inner_size(START_SIZE.0, START_SIZE.1)
+            .min_inner_size(START_SMALLEST.0, START_SMALLEST.1)
+            .resizable(true)
+            .background_color(background(light.unwrap_or(false)))
+            .center();
+        if let Err(error) = builder.build() {
             eprintln!("Could not open the window: {error}");
         }
     }
@@ -276,6 +566,11 @@ pub fn open(app: &AppHandle, path: PathBuf) {
     });
 }
 
+/// Open or focus `path`, returning any failure to the calling command.
+pub async fn open_checked(app: &AppHandle, path: &Path) -> Result<()> {
+    open_project(app, path).await
+}
+
 async fn open_project(app: &AppHandle, path: &Path) -> Result<()> {
     let desktop = app.state::<Desktop>();
     let _one_at_a_time = desktop.opening.lock().await;
@@ -289,6 +584,13 @@ async fn open_project(app: &AppHandle, path: &Path) -> Result<()> {
     if let Some(open) = desktop.all().iter().find(|p| p.workspace == workspace) {
         if let Some(window) = window_of(app, open.id) {
             focus(&window);
+        }
+        desktop.save(|saved| {
+            saved.opened(&workspace);
+        });
+        menu::refresh(app);
+        if let Some(start) = app.get_window(START) {
+            let _ = start.close();
         }
         return Ok(());
     }
@@ -307,6 +609,7 @@ async fn open_project(app: &AppHandle, path: &Path) -> Result<()> {
         control,
         zoom: Mutex::new(1.0),
         share: Mutex::new(0.5),
+        picking: AtomicBool::new(false),
         waiting: AtomicUsize::new(0),
         server: tauri::async_runtime::spawn(async move {
             if let Err(error) = axum::serve(listener, router).await {
@@ -399,12 +702,12 @@ fn open_window(app: &AppHandle, project: &Project, origin: &Url) -> Result<()> {
     Ok(())
 }
 
-/// What the page knows before it starts. The presence of `builderDesktop` is
+/// What the page knows before it starts. The presence of `buildogDesktop` is
 /// how it knows that it runs in this app.
 fn introduction(project: &Project, light: Option<bool>) -> String {
     let token = serde_json::json!(project.control.token());
     let mut script = format!(
-        "Object.defineProperty(window, 'builderDesktop', {{ value: Object.freeze({{ \
+        "Object.defineProperty(window, 'buildogDesktop', {{ value: Object.freeze({{ \
            token: {token}, \
            invoke: (command, args) => window.__TAURI_INTERNALS__.invoke(command, args) }}) }});"
     );
@@ -415,7 +718,7 @@ fn introduction(project: &Project, light: Option<bool>) -> String {
         script.push_str(&format!(
             "if (!sessionStorage.getItem('themed')) {{ \
                sessionStorage.setItem('themed', '1'); \
-               localStorage.setItem('builder-remote-theme', '{theme}'); }}"
+               localStorage.setItem('buildog-remote-theme', '{theme}'); }}"
         ));
     }
     script
@@ -430,8 +733,36 @@ pub fn open_outside(url: &Url) {
     }
 }
 
+fn forward_start_drag(app: &AppHandle, drag: &DragDropEvent) {
+    let Some(start) = app.get_webview(START) else {
+        return;
+    };
+    let detail = match drag {
+        DragDropEvent::Enter { paths, .. } => {
+            let list: Vec<_> = paths.iter().map(|p| p.to_string_lossy()).collect();
+            serde_json::json!({ "type": "enter", "paths": list })
+        }
+        DragDropEvent::Over { .. } => serde_json::json!({ "type": "over" }),
+        DragDropEvent::Drop { paths, .. } => {
+            let list: Vec<_> = paths.iter().map(|p| p.to_string_lossy()).collect();
+            serde_json::json!({ "type": "drop", "paths": list })
+        }
+        DragDropEvent::Leave => serde_json::json!({ "type": "leave" }),
+        _ => return,
+    };
+    let _ = start.eval(format!(
+        "window.dispatchEvent(new CustomEvent('start-drag', {{ detail: {detail} }}))"
+    ));
+}
+
 pub fn on_window_event(window: &Window, event: &WindowEvent) {
     let (app, label) = (window.app_handle(), window.label());
+    if label == START {
+        if let WindowEvent::DragDrop(drag) = event {
+            forward_start_drag(app, drag);
+        }
+        return;
+    }
     let desktop = app.state::<Desktop>();
     let Some(project) = id_of(label).and_then(|id| desktop.project(id)) else {
         return;
@@ -460,7 +791,7 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
             locked(&desktop.projects).remove(&project.id);
             desktop.save(|_| ());
             let stopping = tauri::async_runtime::spawn(async move { project.stop().await });
-            locked(&desktop.closing).push(stopping);
+            desktop.record_closing(stopping);
         }
         _ => {}
     }
@@ -569,8 +900,181 @@ mod tests {
             assert_ne!(second.local_addr().unwrap().port(), port);
             drop(second);
             drop(first);
-            let again = listen(Some(port)).await.unwrap();
+            // A program another test is starting can hold the closed socket for
+            // a moment, so the port may not be free at once.
+            let mut again = listen(Some(port)).await.unwrap();
+            for _ in 0..100 {
+                if again.local_addr().unwrap().port() == port {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                again = listen(Some(port)).await.unwrap();
+            }
             assert_eq!(again.local_addr().unwrap().port(), port);
+        });
+    }
+
+    #[test]
+    fn home_paths_are_shortened_with_tilde_without_matching_sibling_prefixes() {
+        let home = Path::new("/Users/alice");
+        assert_eq!(
+            shorten_path(Path::new("/Users/alice/Code/buildog"), Some(home)),
+            format!(
+                "~{}Code{}buildog",
+                std::path::MAIN_SEPARATOR,
+                std::path::MAIN_SEPARATOR
+            )
+        );
+        assert_eq!(shorten_path(Path::new("/Users/alice"), Some(home)), "~");
+        assert_eq!(
+            shorten_path(Path::new("/Users/alice2/Code"), Some(home)),
+            "/Users/alice2/Code"
+        );
+        assert_eq!(shorten_path(Path::new("/opt/app"), None), "/opt/app");
+    }
+
+    #[test]
+    fn git_branch_detection_reads_standard_heads_worktrees_and_detached_commits() {
+        let root = tempfile::tempdir().unwrap();
+
+        // Non-git folder
+        assert_eq!(git_branch_of(root.path()), None);
+
+        // Standard .git/HEAD with nested branch name
+        let repo = root.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(
+            repo.join(".git/HEAD"),
+            "ref: refs/heads/swarm/desktop-native\n",
+        )
+        .unwrap();
+        assert_eq!(
+            git_branch_of(&repo),
+            Some("swarm/desktop-native".to_owned())
+        );
+
+        // Subdirectory inside a repo resolves its enclosing .git
+        let nested = repo.join("crates/core");
+        std::fs::create_dir_all(&nested).unwrap();
+        assert_eq!(
+            git_branch_of(&nested),
+            Some("swarm/desktop-native".to_owned())
+        );
+
+        // Detached HEAD commit SHA
+        std::fs::write(
+            repo.join(".git/HEAD"),
+            "70d205c2aabbccddeeff00112233445566778899\n",
+        )
+        .unwrap();
+        assert_eq!(git_branch_of(&repo), Some("70d205c".to_owned()));
+
+        // Worktree .git file pointing to a separate gitdir
+        let gitdir = root.path().join("worktree-gitdir");
+        let worktree = root.path().join("worktree");
+        std::fs::create_dir_all(&gitdir).unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(gitdir.join("HEAD"), "ref: refs/heads/feat/launcher\n").unwrap();
+        std::fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", gitdir.display()),
+        )
+        .unwrap();
+        assert_eq!(git_branch_of(&worktree), Some("feat/launcher".to_owned()));
+    }
+
+    #[test]
+    fn git_info_reports_dirty_state_for_initialized_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let init = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir.path())
+            .status();
+        if !init.is_ok_and(|status| status.success()) {
+            return;
+        }
+        let (branch, dirty_clean) = git_info(dir.path());
+        assert!(branch.is_some());
+        assert!(!dirty_clean);
+
+        std::fs::write(dir.path().join("README.md"), "hello\n").unwrap();
+        let (_, dirty_after) = git_info(dir.path());
+        assert!(dirty_after);
+    }
+
+    #[test]
+    fn reveal_target_must_stay_within_project_workspace() {
+        let outer = tempfile::tempdir().unwrap();
+        let workspace = outer.path().join("project");
+        let outside = outer.path().join("secret.txt");
+        std::fs::create_dir_all(workspace.join("src")).unwrap();
+        std::fs::write(workspace.join("src/lib.rs"), "// ok").unwrap();
+        std::fs::write(&outside, "top secret").unwrap();
+
+        let canonical_ws = dunce::canonicalize(&workspace).unwrap();
+        assert_eq!(
+            resolve_reveal_target(&workspace, None).unwrap(),
+            canonical_ws
+        );
+        assert_eq!(
+            resolve_reveal_target(&workspace, Some("  ")).unwrap(),
+            canonical_ws
+        );
+        assert_eq!(
+            resolve_reveal_target(&workspace, Some("src/lib.rs")).unwrap(),
+            dunce::canonicalize(workspace.join("src/lib.rs")).unwrap()
+        );
+
+        // Parent traversal and outside absolute paths are rejected.
+        assert!(resolve_reveal_target(&workspace, Some("../secret.txt")).is_err());
+        assert!(resolve_reveal_target(&workspace, Some(&outside.to_string_lossy())).is_err());
+        assert!(resolve_reveal_target(&workspace, Some("src/missing.rs")).is_err());
+
+        // Symlink inside workspace pointing outside workspace is rejected.
+        #[cfg(unix)]
+        {
+            let link = workspace.join("src/escape_link.txt");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(resolve_reveal_target(&workspace, Some("src/escape_link.txt")).is_err());
+        }
+    }
+
+    #[test]
+    fn pick_flag_gates_preview_picked_until_explicitly_enabled() {
+        let picking = AtomicBool::new(false);
+        assert!(!consume_pick_flag(&picking));
+
+        set_picking_flag(&picking, true);
+        assert!(consume_pick_flag(&picking));
+        // A second unprompted pick is ignored once consumed.
+        assert!(!consume_pick_flag(&picking));
+
+        // Cancelling or navigating clears the flag so subsequent picks are ignored.
+        set_picking_flag(&picking, true);
+        set_picking_flag(&picking, false);
+        assert!(!consume_pick_flag(&picking));
+    }
+
+    #[test]
+    fn closing_handles_prune_finished_tasks() {
+        tauri::async_runtime::block_on(async {
+            let mut handles = Vec::new();
+            let done = tauri::async_runtime::spawn(async {});
+            while !done.inner().is_finished() {
+                tokio::task::yield_now().await;
+            }
+            handles.push(done);
+
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            let pending = tauri::async_runtime::spawn(async move {
+                let _ = rx.await;
+            });
+            push_closing_handle(&mut handles, pending);
+            assert_eq!(handles.len(), 1);
+            let _ = tx.send(());
+            for handle in handles {
+                let _ = handle.await;
+            }
         });
     }
 }

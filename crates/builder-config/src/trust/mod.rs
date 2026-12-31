@@ -1,7 +1,7 @@
 //! Workspace trust for workspace-local configuration.
 //!
-//! The files in [`gated_files`] make Builder run commands (`.builder/hooks.toml`,
-//! `.builder/mcp.json`) or choose which of the user's profiles a session talks
+//! The files in [`gated_files`] make Builder run commands (`.buildog/hooks.toml`,
+//! `.buildog/mcp.json`) or choose which of the user's profiles a session talks
 //! to ([`crate::PROJECT_FILES`]), so a cloned repository's copies must not take
 //! effect on their own. They are honored only for a workspace the user listed in
 //! `trusted_workspaces` in the user-global `config.toml`; a workspace cannot
@@ -24,10 +24,10 @@
 //! servers and settings are unaffected.
 //!
 //! What the gate does not cover: workspace skills (`.agents/skills`,
-//! `.builder/skills`) are instructions for the model, not commands Builder
+//! `.buildog/skills`) are instructions for the model, not commands Builder
 //! runs, load without trust and are not fingerprinted. A gated file that does
 //! not exist cannot be protected from a sandboxed command creating it; the
-//! sandbox binds the ones that do exist and the directory `.builder`.
+//! sandbox binds the ones that do exist and the directory `.buildog`.
 
 mod paths;
 mod policy;

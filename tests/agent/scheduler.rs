@@ -20,6 +20,7 @@ fn definition(home: &Path) -> Definition {
         prompt: "Read the project and report its status".into(),
         workspace: dunce::canonicalize(home).unwrap(),
         profile: "local".into(),
+        model: None,
         cadence: Cadence::Every { seconds: 60 },
         access: Access::ReadOnly,
         timeout_seconds: 30,
@@ -445,7 +446,7 @@ async fn a_trusted_projects_deny_rule_refuses_a_tool_in_a_scheduled_run() {
         let done = json!({"choices":[{"message":{"role":"assistant","content":"Done"},"finish_reason":"stop"}]});
         let (home, _, server) = fixture(vec![call, done]).await;
         if let Some(project) = project {
-            std::fs::write(home.path().join(".builder.toml"), project).unwrap();
+            std::fs::write(home.path().join(".buildog.toml"), project).unwrap();
             let mut config = Config::load(home.path()).unwrap();
             config
                 .trusted_workspaces
@@ -483,7 +484,7 @@ async fn a_scheduled_run_records_what_it_ignored_in_an_untrusted_workspace() {
     let (home, _, server) = fixture(vec![done]).await;
     // Never trusted, so the project's file is ignored; the run must say so.
     std::fs::write(
-        home.path().join(".builder.toml"),
+        home.path().join(".buildog.toml"),
         "[permissions]\ndeny_shell_prefixes = [\"touch\"]\n",
     )
     .unwrap();
@@ -504,4 +505,26 @@ async fn a_scheduled_run_records_what_it_ignored_in_an_untrusted_workspace() {
         detail.contains("Notice:") && detail.contains("untrusted workspace"),
         "{detail}"
     );
+}
+
+#[tokio::test]
+async fn scheduled_run_applies_definition_model_override() {
+    let (home, requests, server) = fixture(vec![]).await;
+    let mut store = Store::open(home.path()).unwrap();
+    let mut def = definition(home.path());
+    def.model = Some("Qwen/Qwen3-Coder-32B".into());
+    let schedule = store
+        .schedule_create(&def, builder_app::scheduling::now())
+        .unwrap();
+    store
+        .schedule_enqueue(&schedule.id, builder_app::scheduling::now())
+        .unwrap();
+    serve_once(home.path()).await.unwrap();
+    {
+        let seen = requests.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0]["model"], "Qwen/Qwen3-Coder-32B");
+    }
+    assert_scheduler_idle(&store).await;
+    server.abort();
 }

@@ -3,7 +3,7 @@
 //!
 //! One policy decides all three. A path is visible when none of its
 //! components inside the chat's folder is a dotfile or directory (which also
-//! hides `.git` and `.builder`), it is not a sensitive path, it is not ignored
+//! hides `.git` and `.buildog`), it is not a sensitive path, it is not ignored
 //! by the `.gitignore`, `.ignore` or `.git/info/exclude` of its repository or
 //! by the user's global excludes, and, once symlinks are followed, it still
 //! lies inside the chat's folder and passes the same tests. A file is opened
@@ -24,6 +24,10 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
+};
 use builder_config::files::regular_file;
 use builder_core::domain::image::ImageRef;
 use builder_store::Store;
@@ -33,13 +37,15 @@ use serde::Deserialize;
 use serde_json::json;
 use std::{
     collections::HashMap,
-    io::Read,
+    io::{Cursor, Read},
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
-/// What `GET /api/file` returns of a larger file.
+/// What `GET /api/file` returns of a larger file by default.
 const READ_LIMIT: usize = 64 * 1024;
+/// What `GET /api/file?full=true` returns when the user expands a large file.
+const FULL_READ_LIMIT: usize = 512 * 1024;
 /// All attachments of one message together.
 pub(super) const ATTACHMENT_LIMIT: usize = 256 * 1024;
 const ATTACHMENT_COUNT: usize = 16;
@@ -156,6 +162,8 @@ pub(super) struct Contents {
     pub(super) path: String,
     /// Its text, redacted: the last line after the blocklist.
     pub(super) text: String,
+    /// Total file byte length on disk from its metadata.
+    pub(super) size: u64,
     /// The bytes read from the disk, before redaction.
     pub(super) raw_len: usize,
     /// Whether the file was longer than the limit.
@@ -457,7 +465,7 @@ impl Policy {
 
     /// Open the visible regular file `relative`, checked against links
     /// and swaps. The one place a file is opened.
-    fn open(&self, relative: &str) -> Result<(std::fs::File, PathBuf), FileError> {
+    pub(super) fn open(&self, relative: &str) -> Result<(std::fs::File, PathBuf, u64), FileError> {
         let (resolved, inside) = self.resolve(relative)?;
         // Never a pipe, never a link.
         let (file, metadata) = regular_file::open(&resolved)?;
@@ -471,14 +479,14 @@ impl Policy {
         // link. The handle is what gets read, so check it is the file that
         // `resolved` names now and that it still lies inside the folder.
         self.verify(&metadata, &resolved)?;
-        Ok((file, inside))
+        Ok((file, inside, metadata.len()))
     }
 
     /// Open the visible file `relative` and read at most `limit` bytes of it
     /// (never more than `limit + 1` bytes leave the disk).
     pub(super) fn read(&self, relative: &str, limit: usize) -> Result<Contents, FileError> {
-        let (file, inside) = self.open(relative)?;
-        Self::read_open(file, &inside, &[], limit)
+        let (file, inside, size) = self.open(relative)?;
+        Self::read_open(file, &inside, size, &[], limit)
     }
 
     /// [`Self::read`] of a file already open, with the `prefix` already read
@@ -486,6 +494,7 @@ impl Policy {
     fn read_open(
         mut file: std::fs::File,
         inside: &Path,
+        size: u64,
         prefix: &[u8],
         limit: usize,
     ) -> Result<Contents, FileError> {
@@ -519,6 +528,7 @@ impl Policy {
         Ok(Contents {
             path: show(inside),
             text: redact_secrets(&text).into_owned(),
+            size,
             raw_len,
             truncated,
         })
@@ -575,11 +585,11 @@ impl Policy {
             // The file is opened once: its first bytes say whether it is a
             // picture (by content, not name), and a text file goes on from
             // there.
-            let (mut file, inside) = self.open(path)?;
+            let (mut file, inside, size) = self.open(path)?;
             let head = builder_core::domain::image::sniff(&mut file)?;
             if builder_core::domain::image::media_type(&head).is_some() {
                 // A picture goes to the model as a picture, under its own caps.
-                builder_core::domain::image::check_size(&name, file.metadata()?.len())
+                builder_core::domain::image::check_size(&name, size)
                     .map_err(FileError::TooLarge)?;
                 let bytes = builder_core::domain::image::read_image(&name, &head, file)
                     .map_err(FileError::Invalid)?;
@@ -596,7 +606,7 @@ impl Policy {
                 .checked_sub(raw)
                 .filter(|left| *left > 0)
                 .ok_or_else(too_many_bytes)?;
-            let read = Self::read_open(file, &inside, &head, left)?;
+            let read = Self::read_open(file, &inside, size, &head, left)?;
             if read.truncated {
                 return Err(too_many_bytes());
             }
@@ -777,16 +787,81 @@ fn longest_backtick_run(text: &str) -> usize {
     text.split(|c| c != '`').map(str::len).max().unwrap_or(0)
 }
 
-/// Read the files a run request attaches. They belong to the chat's folder:
-/// the saved chat's own, or the requested folder for a new one.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct InlineImage {
+    pub(crate) name: String,
+    pub(crate) data: String,
+}
+
+fn decode_inline_image(image: &InlineImage) -> Result<(String, Vec<u8>), ApiError> {
+    let trimmed_name = image.name.trim();
+    if trimmed_name.len() > 256 {
+        return Err(ApiError::bad_request(
+            "Inline image name may have at most 256 bytes",
+        ));
+    }
+    let name = if trimmed_name.is_empty() {
+        "image.png".to_owned()
+    } else {
+        trimmed_name.to_owned()
+    };
+    let raw = image.data.trim();
+    if raw.is_empty() {
+        return Err(ApiError::bad_request("Inline image data cannot be empty"));
+    }
+    let b64 = match raw.split_once(',') {
+        Some((header, payload))
+            if header
+                .trim_start()
+                .to_ascii_lowercase()
+                .starts_with("data:") =>
+        {
+            if !header.to_ascii_lowercase().contains(";base64") {
+                return Err(ApiError::bad_request(
+                    "Inline image data URL must be base64-encoded",
+                ));
+            }
+            payload.trim()
+        }
+        _ => raw,
+    };
+    let clean: std::borrow::Cow<'_, str> = if b64.bytes().any(|b| b.is_ascii_whitespace()) {
+        std::borrow::Cow::Owned(b64.chars().filter(|c| !c.is_ascii_whitespace()).collect())
+    } else {
+        std::borrow::Cow::Borrowed(b64)
+    };
+    let decoded = STANDARD
+        .decode(clean.as_bytes())
+        .or_else(|_| STANDARD_NO_PAD.decode(clean.as_bytes()))
+        .map_err(|_| ApiError::bad_request(format!("'{name}' is not valid base64 data")))?;
+    let total_len = decoded.len() as u64;
+    let mut cursor = Cursor::new(decoded.as_slice());
+    let head = builder_core::domain::image::sniff(&mut cursor)
+        .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    if builder_core::domain::image::media_type(&head).is_none() {
+        return Err(ApiError::bad_request(format!(
+            "{name} is not a PNG, JPEG, GIF or WebP image (judged by its content)"
+        )));
+    }
+    builder_core::domain::image::check_size(&name, total_len).map_err(ApiError::too_large)?;
+    let bytes = builder_core::domain::image::read_image(&name, &head, cursor)
+        .map_err(ApiError::bad_request)?;
+    Ok((name, bytes))
+}
+
+/// Read the files and inline images a run request attaches. Workspace files
+/// belong to the chat's folder: the saved chat's own, or the requested folder
+/// for a new one.
 pub(super) async fn load_attachments(
     shared: &Arc<Shared>,
     is_message: bool,
     session: Option<&str>,
     workspace: Option<&str>,
     paths: &[String],
+    inline_images: &[InlineImage],
 ) -> Result<Attachments, ApiError> {
-    if paths.is_empty() {
+    if paths.is_empty() && inline_images.is_empty() {
         return Ok(Attachments::default());
     }
     if !is_message {
@@ -794,27 +869,43 @@ pub(super) async fn load_attachments(
             "Only a message can carry attachments",
         ));
     }
-    let (shared, session, workspace, paths) = (
+    let (shared, session, workspace, paths, inline_images) = (
         shared.clone(),
         session.map(str::to_owned),
         workspace.map(str::to_owned),
         paths.to_vec(),
+        inline_images.to_vec(),
     );
     let result = tokio::task::spawn_blocking(move || -> Result<Attachments, ApiError> {
-        let options = &shared.options;
-        let store = Store::open(&options.home)?;
-        let folder = match &session {
-            Some(id) => scoped_session(&store, options, id)?.workspace,
-            None => {
-                resolve_chat_folder(&store, options, workspace.as_deref()).map_err(|error| {
-                    match error {
-                        FolderError::Invalid(message) => ApiError::bad_request(message),
-                        FolderError::Forbidden(message) => ApiError::forbidden(message),
-                    }
-                })?
-            }
+        let mut attachments = if paths.is_empty() {
+            Attachments::default()
+        } else {
+            let options = &shared.options;
+            let store = Store::open(&options.home)?;
+            let folder =
+                match &session {
+                    Some(id) => scoped_session(&store, options, id)?.workspace,
+                    None => resolve_chat_folder(&store, options, workspace.as_deref()).map_err(
+                        |error| match error {
+                            FolderError::Invalid(message) => ApiError::bad_request(message),
+                            FolderError::Forbidden(message) => ApiError::forbidden(message),
+                        },
+                    )?,
+                };
+            Policy::new(options, &folder)?.attach(&paths)?
         };
-        Ok(Policy::new(options, &folder)?.attach(&paths)?)
+        for inline in &inline_images {
+            let (name, bytes) = decode_inline_image(inline)?;
+            // Validate decoding/fitting immediately so corrupt or bomb images
+            // fail before a session is created or locked.
+            ImageRef::attach(&name, &bytes).map_err(ApiError::bad_request)?;
+            attachments.images.push((name, bytes));
+            builder_core::domain::image::check_total(
+                attachments.images.iter().map(|(_, b)| b.len() as u64),
+            )
+            .map_err(ApiError::too_large)?;
+        }
+        Ok(attachments)
     })
     .await;
     result.unwrap_or_else(|_| Err(ApiError::internal("Attachment read failed")))
@@ -833,6 +924,7 @@ struct FilesQuery {
 struct FileQuery {
     workspace: Option<String>,
     path: String,
+    full: Option<bool>,
 }
 
 #[derive(Default, Deserialize)]
@@ -972,15 +1064,23 @@ async fn search(State(shared): State<Arc<Shared>>, Query(query): Query<SearchQue
 
 async fn read(State(shared): State<Arc<Shared>>, Query(query): Query<FileQuery>) -> Response {
     let path = query.path;
+    let limit = if query.full == Some(true) {
+        FULL_READ_LIMIT
+    } else {
+        READ_LIMIT
+    };
     let read = with_policy(shared, query.workspace, move |policy| {
-        policy.read(&path, READ_LIMIT)
+        policy.read(&path, limit)
     })
     .await;
     match read {
-        Ok(read) => {
-            Json(json!({"path": read.path, "content": read.text, "truncated": read.truncated}))
-                .into_response()
-        }
+        Ok(read) => Json(json!({
+            "path": read.path,
+            "content": read.text,
+            "size": read.size,
+            "truncated": read.truncated,
+        }))
+        .into_response(),
         Err(error) => error.into_response(),
     }
 }

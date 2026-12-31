@@ -19,7 +19,7 @@ def synchronized_mark(term):
 
 
 binary = Path(sys.argv[1] if len(sys.argv) > 1 else 'target/debug/buildog').resolve()
-assets = os.environ.get('BUILDER_LOCAL_MODEL_DIR')
+assets = os.environ.get('BUILDOG_LOCAL_MODEL_DIR')
 for plain in (False, True):
     with tempfile.TemporaryDirectory(prefix='builder-memory-menu-') as directory:
         root = Path(directory)

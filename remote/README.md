@@ -31,8 +31,8 @@ cp .env.example .env
 Edit `.env`:
 
 ```dotenv
-BUILDER_GATEWAY_ORIGIN=https://builder.example.com
-BUILDER_GATEWAY_AUTH_HEADER=X-Authenticated-User
+BUILDOG_GATEWAY_ORIGIN=https://buildog.example.com
+BUILDOG_GATEWAY_AUTH_HEADER=X-Authenticated-User
 COMPOSE_FILE=compose.yaml
 ```
 
@@ -43,7 +43,7 @@ docker compose up -d
 ### 2. Set up your proxy
 
 Point it at `http://127.0.0.1:8080`, or join its Docker network with
-`proxy-network.yaml` and `BUILDER_PROXY_NETWORK=NAME`. It must:
+`proxy-network.yaml` and `BUILDOG_PROXY_NETWORK=NAME`. It must:
 
 - forward WebSockets
 - set the header above to the signed-in user, replacing any value the client sent
@@ -58,27 +58,27 @@ Open your gateway's address, sign in and click **Generate connect command**. Run
 command in your project's directory:
 
 ```sh
-buildog remote connect https://builder.example.com --code CODE
+buildog remote connect https://buildog.example.com --code CODE
 ```
 
 The code works for 10 minutes. After that, leave out `--code`.
 
 ## Pangolin
 
-In your Newt stack's `.env`, set `BUILDER_GATEWAY_ORIGIN=https://builder.example.com` and
-`BUILDER_DOMAIN=builder.example.com`. Then run:
+In your Newt stack's `.env`, set `BUILDOG_GATEWAY_ORIGIN=https://buildog.example.com` and
+`BUILDOG_DOMAIN=buildog.example.com`. Then run:
 
 ```sh
 docker compose \
   -f compose.yml \
-  -f /path/to/builder/remote/compose.yaml \
-  -f /path/to/builder/remote/pangolin-labels.yaml \
-  up -d builder-gateway
+  -f /path/to/buildog/remote/compose.yaml \
+  -f /path/to/buildog/remote/pangolin-labels.yaml \
+  up -d buildog-gateway
 ```
 
 This turns on Pangolin's login and exempts `/api/gateway/connect`. If Newt is on another
-network, add `-f /path/to/builder/remote/proxy-network.yaml` and set
-`BUILDER_PROXY_NETWORK`.
+network, add `-f /path/to/buildog/remote/proxy-network.yaml` and set
+`BUILDOG_PROXY_NETWORK`.
 
 ## Stay connected on Linux
 
@@ -86,28 +86,28 @@ This pairs the computer and installs a systemd user service:
 
 ```sh
 remote/install-host-service.sh \
-  --gateway https://builder.example.com \
+  --gateway https://buildog.example.com \
   --code CODE \
   --workspace /path/to/project
 loginctl enable-linger "$USER"    # stay connected after logout
 ```
 
-Put model keys in `~/.config/builder/remote.env`. To check on it:
+Put model keys in `~/.config/buildog/remote.env`. To check on it:
 
 ```sh
-systemctl --user status builder-remote
-journalctl --user -u builder-remote -f
+systemctl --user status buildog-remote
+journalctl --user -u buildog-remote -f
 ```
 
-To remove it, run `systemctl --user disable --now builder-remote`.
+To remove it, run `systemctl --user disable --now buildog-remote`.
 
 ## Update
 
-- Gateway: `docker compose pull builder-gateway && docker compose up -d builder-gateway`
+- Gateway: `docker compose pull buildog-gateway && docker compose up -d buildog-gateway`
 - Computer: `git pull && ./install.sh`
 
 To build the gateway yourself, run
-`docker compose -f compose.yaml -f compose.build.yaml build builder-gateway`.
+`docker compose -f compose.yaml -f compose.build.yaml build buildog-gateway`.
 
 If something doesn't work, see
 [Troubleshooting](../docs/REMOTE_CONTROL.md#troubleshooting).

@@ -58,8 +58,8 @@ async function startHost() {
     // an existing app or another test's data.
     const reservation = createServer(); const port = await listen(reservation); await close(reservation);
     const url = `http://127.0.0.1:${port}`;
-    const binary = process.env.BUILDER_TEST_BINARY || resolve(process.env.CARGO_TARGET_DIR || 'target', 'debug', process.platform === 'win32' ? 'buildog.exe' : 'buildog');
-    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('BUILDER_')));
+    const binary = process.env.BUILDOG_TEST_BINARY || resolve(process.env.CARGO_TARGET_DIR || 'target', 'debug', process.platform === 'win32' ? 'buildog.exe' : 'buildog');
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('BUILDOG_')));
     child = spawn(binary, ['--home', home, '-C', workspace, 'remote', '--listen', `127.0.0.1:${port}`], { env, stdio: ['ignore', 'pipe', 'pipe'] });
     exited = new Promise(resolve => { child.once('exit', resolve); child.once('error', error => { logs += String(error); resolve(); }); });
     child.stdout.on('data', chunk => { logs += chunk; }); child.stderr.on('data', chunk => { logs += chunk; });
@@ -71,7 +71,7 @@ async function startHost() {
     const token = await readFile(join(home, 'remote-token'), 'utf8');
     const api = async (path, body) => {
       const res = await fetch(`${url}/api/${path}`, {
-        method: body ? 'POST' : 'GET', headers: { 'X-Builder-Token': token, Origin: url, 'Content-Type': 'application/json' },
+        method: body ? 'POST' : 'GET', headers: { 'X-Buildog-Token': token, Origin: url, 'Content-Type': 'application/json' },
         body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(10_000),
       });
       const result = await res.json(); if (!res.ok) throw new Error(`${res.status}: ${JSON.stringify(result)}`); return result;

@@ -162,6 +162,7 @@ pub fn handle(
                     workspace: dunce::canonicalize(workspace)
                         .context("Workspace does not exist")?,
                     profile,
+                    model: None,
                     cadence,
                     access: if add.allow_writes {
                         Access::Trust
@@ -458,6 +459,7 @@ mod tests {
                     prompt: "check".into(),
                     workspace: "/tmp".into(),
                     profile: "local".into(),
+                    model: None,
                     cadence: Cadence::Every { seconds: 60 },
                     access: Access::ReadOnly,
                     timeout_seconds: 60,

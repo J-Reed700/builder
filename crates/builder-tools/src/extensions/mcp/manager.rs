@@ -49,7 +49,7 @@ impl McpManager {
     }
 
     /// Discover MCP servers from explicit `user_config_dir` plus the
-    /// workspace's own `.builder/mcp.json` as `workspace_mcp` (what the trust
+    /// workspace's own `.buildog/mcp.json` as `workspace_mcp` (what the trust
     /// gate honored, so nothing for an untrusted workspace). `workspace_root`
     /// is the servers' working directory and advertised root either way.
     pub fn from_paths(

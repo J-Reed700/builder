@@ -97,7 +97,7 @@ pub(super) async fn headers(request: Request, next: Next) -> Response {
         response.headers_mut().insert(
             "content-security-policy",
             HeaderValue::from_static(
-                "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; frame-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+                "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data: blob:; frame-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
             ),
         );
     }
@@ -111,7 +111,7 @@ pub(super) async fn authenticate(
 ) -> Response {
     let supplied = request
         .headers()
-        .get("x-builder-token")
+        .get("x-buildog-token")
         .and_then(|h| h.to_str().ok())
         .unwrap_or("");
     if supplied.len() != shared.token.len()

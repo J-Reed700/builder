@@ -33,11 +33,11 @@ fn skills(workspace: &Path) -> Found {
     )
 }
 
-/// A workspace whose `.builder` holds `files`.
+/// A workspace whose `.buildog` holds `files`.
 fn workspace<C: AsRef<[u8]>>(files: &[(&str, C)]) -> TempDir {
     let workspace = tempfile::tempdir().unwrap();
     for (path, content) in files {
-        let file = workspace.path().join(".builder").join(path);
+        let file = workspace.path().join(".buildog").join(path);
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(file, content).unwrap();
     }
@@ -182,14 +182,14 @@ fn what_is_not_a_definition_is_passed_over_silently() {
 
     // Nothing there, or a file where the directory should be.
     let bare = tempfile::tempdir().unwrap();
-    fs::create_dir(bare.path().join(".builder")).unwrap();
+    fs::create_dir(bare.path().join(".buildog")).unwrap();
     for (read, directory) in [
         (agents as fn(&Path) -> Found, "agents"),
         (commands, "commands"),
         (skills, "skills"),
     ] {
         assert_eq!(read(bare.path()), (vec![], vec![]));
-        fs::write(bare.path().join(".builder").join(directory), "x").unwrap();
+        fs::write(bare.path().join(".buildog").join(directory), "x").unwrap();
         assert_eq!(read(bare.path()), (vec![], vec![]));
     }
 }
@@ -204,17 +204,17 @@ fn a_link_is_refused_at_every_level() {
         ("commands/a.md", definition),
         ("skills/a/SKILL.md", definition),
     ]);
-    let real = real.path().join(".builder");
+    let real = real.path().join(".buildog");
     for (read, directory, entry) in [
         (agents as fn(&Path) -> Found, "agents", "a.md"),
         (commands, "commands", "a.md"),
         (skills, "skills", "a"),
     ] {
         assert_eq!(read(real.parent().unwrap()).0, ["a"]);
-        for link in [".builder", directory, entry] {
+        for link in [".buildog", directory, entry] {
             let other = tempfile::tempdir().unwrap();
-            let container = other.path().join(".builder");
-            if link == ".builder" {
+            let container = other.path().join(".buildog");
+            if link == ".buildog" {
                 symlink(&real, &container).unwrap();
             } else if link == directory {
                 fs::create_dir(&container).unwrap();
@@ -257,8 +257,8 @@ fn an_agent_takes_its_settings_in_any_usual_form() {
     let plain = found.get("plain").unwrap();
     assert_eq!((plain.read_only, plain.tools.is_none()), (true, true));
     assert_eq!(plain.system_prompt, "Just a prompt.");
-    assert_eq!(plain.display_path, ".builder/agents/plain.md");
-    assert_eq!(plain.scope.to_string(), "workspace:.builder");
+    assert_eq!(plain.display_path, ".buildog/agents/plain.md");
+    assert_eq!(plain.scope.to_string(), "workspace:.buildog");
 
     let catalog = found.render_catalog().unwrap();
     for line in [
@@ -300,7 +300,7 @@ fn a_command_takes_its_settings_and_arguments_in_any_usual_form() {
     let fix = found.get("/fix").unwrap();
     assert_eq!(fix.description, "Fix it");
     assert_eq!(fix.argument_hint.as_deref(), Some("<file> <why>"));
-    assert_eq!(fix.scope.to_string(), "workspace:.builder");
+    assert_eq!(fix.scope.to_string(), "workspace:.buildog");
     assert_eq!(found.get("hashes").unwrap().description, "Custom command");
     let mine = found.get("mine").unwrap();
     assert_eq!(mine.scope.to_string(), "user");
@@ -356,7 +356,7 @@ fn a_skill_takes_its_settings_in_any_usual_form() {
     assert!(literal.tags.is_empty());
 
     let shown = found.load_skill("folded").unwrap().render();
-    assert!(shown.contains("(workspace:.builder)"), "{shown}");
+    assert!(shown.contains("(workspace:.buildog)"), "{shown}");
     assert!(shown.contains("\nGlobs: *.toml"), "{shown}");
     assert!(shown.ends_with("## Instructions\nSteps"), "{shown}");
     let long = found.load_skill("long").unwrap();

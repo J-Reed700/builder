@@ -167,10 +167,13 @@ fn keyword_queries_are_literal_and_preferences_are_explicitly_scoped() {
         vec!["rates"]
     );
     assert!(store.memory_keywords("b", "rates").unwrap().is_empty());
+    // `@user` scope accepts only preferences, never repository findings.
+    assert!(store.memory_put("@user", 0, memory.clone()).is_err());
     memory.kind = MemoryKind::Preference;
     memory.origin_session.clear();
     memory.origin_seq = 0;
-    assert!(store.memory_put("a", 1, memory.clone()).is_err());
+    // Both project scope and `@user` scope accept manual preference notes.
+    store.memory_put("a", 1, memory.clone()).unwrap();
     store.memory_put("@user", 0, memory).unwrap();
     assert_eq!(store.memory_list("@user").unwrap().len(), 1);
 }

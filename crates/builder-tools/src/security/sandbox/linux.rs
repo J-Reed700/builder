@@ -34,7 +34,7 @@ impl SandboxBackend for BwrapBackend {
     ) -> Result<tokio::process::Command> {
         let Some(bwrap) = functional_bwrap() else {
             bail!(
-                "The shell sandbox is enabled (BUILDER_SANDBOX), but bubblewrap (`bwrap`) is not installed or cannot create namespaces here, and it is Linux-only. Refusing to run the command unsandboxed; install or fix bwrap, or unset BUILDER_SANDBOX."
+                "The shell sandbox is enabled (BUILDOG_SANDBOX), but bubblewrap (`bwrap`) is not installed or cannot create namespaces here, and it is Linux-only. Refusing to run the command unsandboxed; install or fix bwrap, or unset BUILDOG_SANDBOX."
             );
         };
         let args = bwrap_args_for_spec(workspace_root, policy, spec)?;
