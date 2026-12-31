@@ -25,6 +25,8 @@ use std::fmt;
 pub(crate) enum Mutation {
     /// An undo that restores or deletes workspace files from checkpoints.
     RestoreFiles,
+    /// Discarding uncommitted changes to a single workspace file.
+    DiscardChanges,
     /// Creating, changing or deleting a schedule, which later runs on its own.
     Schedule,
     /// Pinning, unpinning, forgetting or consolidating stored memories, or
@@ -39,6 +41,7 @@ impl fmt::Display for Mutation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::RestoreFiles => "restoring files",
+            Self::DiscardChanges => "discarding workspace changes",
             Self::Schedule => "changing schedules",
             Self::Memory => "changing memories",
             Self::TrustSchedule => "resuming a schedule that runs with every tool authorized",
@@ -112,8 +115,8 @@ mod tests {
     #[test]
     fn the_ceiling_matrix_is_read_only_refuses_ask_confirms_restores_trust_allows() {
         use Admission::{Allowed, NeedsApproval};
-        use Mutation::{Memory, RestoreFiles, Schedule};
-        for mutation in [RestoreFiles, Schedule, Memory] {
+        use Mutation::{DiscardChanges, Memory, RestoreFiles, Schedule};
+        for mutation in [RestoreFiles, DiscardChanges, Schedule, Memory] {
             assert_eq!(
                 admit(ApprovalMode::ReadOnly, mutation),
                 Err(Refused(mutation))
@@ -121,6 +124,7 @@ mod tests {
             assert_eq!(admit(ApprovalMode::Trust, mutation), Ok(Allowed));
         }
         assert_eq!(admit(ApprovalMode::Ask, RestoreFiles), Ok(NeedsApproval));
+        assert_eq!(admit(ApprovalMode::Ask, DiscardChanges), Ok(Allowed));
         assert_eq!(admit(ApprovalMode::Ask, Schedule), Ok(Allowed));
         assert_eq!(admit(ApprovalMode::Ask, Memory), Ok(Allowed));
     }

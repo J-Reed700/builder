@@ -12,9 +12,8 @@ pub const MAX_WIRE_MESSAGE: usize = MAX_RESPONSE_BODY * 2 + 16 * 1024;
 
 /// The web client the host and the gateway both serve, from this one table:
 /// path, content type and bytes.
-/// `js/app.js` is the entry module `index.html` loads; the rest are the modules
-/// it imports, `js/core/` the shared leaves and `js/areas/` one module per area,
-/// each at the path its `import` names.
+/// `js/app.js` is the bundle `index.html` loads, built from `web/src` by
+/// `npm run build:web`.
 pub const WEB_CLIENT: &[(&str, &str, &str)] = &[
     (
         "/",
@@ -30,156 +29,6 @@ pub const WEB_CLIENT: &[(&str, &str, &str)] = &[
         "/js/app.js",
         "text/javascript; charset=utf-8",
         include_str!("../../../remote/web/js/app.js"),
-    ),
-    (
-        "/js/areas/changes.js",
-        "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/js/areas/changes.js"),
-    ),
-    (
-        "/js/areas/chat.js",
-        "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/js/areas/chat.js"),
-    ),
-    (
-        "/js/areas/connection.js",
-        "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/js/areas/connection.js"),
-    ),
-    (
-        "/js/areas/desktop.js",
-        "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/js/areas/desktop.js"),
-    ),
-    (
-        "/js/areas/doctor.js",
-        "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/js/areas/doctor.js"),
-    ),
-    (
-        "/js/areas/files.js",
-        "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/js/areas/files.js"),
-    ),
-    (
-        "/js/areas/manage.js",
-        "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/js/areas/manage.js"),
-    ),
-    (
-        "/js/areas/mcp_apps.js",
-        "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/js/areas/mcp_apps.js"),
-    ),
-    (
-        "/js/areas/memories.js",
-        "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/js/areas/memories.js"),
-    ),
-    (
-        "/js/areas/models.js",
-        "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/js/areas/models.js"),
-    ),
-    (
-        "/js/areas/schedules.js",
-        "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/js/areas/schedules.js"),
-    ),
-    (
-        "/js/areas/sessions.js",
-        "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/js/areas/sessions.js"),
-    ),
-    (
-        "/js/areas/settings.js",
-        "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/js/areas/settings.js"),
-    ),
-    (
-        "/js/areas/shell.js",
-        "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/js/areas/shell.js"),
-    ),
-    (
-        "/js/areas/subagents.js",
-        "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/js/areas/subagents.js"),
-    ),
-    (
-        "/js/areas/timeline.js",
-        "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/js/areas/timeline.js"),
-    ),
-    (
-        "/js/areas/transcript.js",
-        "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/js/areas/transcript.js"),
-    ),
-    (
-        "/js/areas/worktrees.js",
-        "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/js/areas/worktrees.js"),
-    ),
-    (
-        "/js/core/api.js",
-        "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/js/core/api.js"),
-    ),
-    (
-        "/js/core/composer.js",
-        "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/js/core/composer.js"),
-    ),
-    (
-        "/js/core/desktop.js",
-        "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/js/core/desktop.js"),
-    ),
-    (
-        "/js/core/diff.js",
-        "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/js/core/diff.js"),
-    ),
-    (
-        "/js/core/dom.js",
-        "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/js/core/dom.js"),
-    ),
-    (
-        "/js/core/drawer.js",
-        "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/js/core/drawer.js"),
-    ),
-    (
-        "/js/core/highlight.js",
-        "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/js/core/highlight.js"),
-    ),
-    (
-        "/js/core/icons.js",
-        "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/js/core/icons.js"),
-    ),
-    (
-        "/js/core/inspector.js",
-        "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/js/core/inspector.js"),
-    ),
-    (
-        "/js/core/markdown.js",
-        "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/js/core/markdown.js"),
-    ),
-    (
-        "/js/core/messages.js",
-        "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/js/core/messages.js"),
-    ),
-    (
-        "/js/core/state.js",
-        "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/js/core/state.js"),
     ),
 ];
 
@@ -395,26 +244,6 @@ mod tests {
             ])),
             None
         );
-    }
-
-    /// `js/core/` holds the leaves the areas share, so a leaf imports only
-    /// other leaves (ARCHITECTURE.md).
-    #[test]
-    fn a_core_leaf_imports_only_other_leaves() {
-        for (path, _, body) in WEB_CLIENT
-            .iter()
-            .filter(|(path, ..)| path.starts_with("/js/core/"))
-        {
-            let outside: Vec<String> = imports(path, body)
-                .into_iter()
-                .filter(|imported| !imported.starts_with("/js/core/"))
-                .collect();
-            assert_eq!(
-                outside,
-                Vec::<String>::new(),
-                "{path} imports outside js/core/"
-            );
-        }
     }
 
     #[test]

@@ -27,5 +27,6 @@ pub(super) fn router() -> Router<Arc<Shared>> {
         .route("/api/sessions/{id}/routing", get(queries::routing))
         .route("/api/profiles", get(queries::profiles))
         .route("/api/models", get(queries::models))
+        .route("/api/override-schema", get(queries::override_schema))
         .route("/api/folders", get(scoping::folders))
 }

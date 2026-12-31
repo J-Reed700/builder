@@ -2,13 +2,19 @@
 //! for what.
 
 use crate::{
+    menu,
     preview::{self, Element},
-    projects::{self, Desktop, Project, id_of, note_activity, page_of, tell, window_of},
+    projects::{
+        self, Desktop, ListedProject, Project, id_of, note_activity, page_of, tell, window_of,
+    },
     updates::{self, Updates},
 };
 use serde::Serialize;
 use serde_json::json;
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use tauri::{AppHandle, Manager, State, Theme, Webview};
 
 type Answer<T> = Result<T, String>;
@@ -24,35 +30,43 @@ fn asking(webview: &Webview) -> Answer<Arc<Project>> {
         .ok_or_else(|| "The project was closed".into())
 }
 
-#[derive(Serialize)]
-pub struct Recent {
-    name: String,
-    path: PathBuf,
-}
-
 #[tauri::command]
-pub fn start_projects(desktop: State<'_, Desktop>) -> Vec<Recent> {
-    let name = |path: &PathBuf| match path.file_name() {
-        Some(name) => name.to_string_lossy().into_owned(),
-        None => path.display().to_string(),
-    };
-    desktop
-        .recent()
-        .into_iter()
-        .map(|path| Recent {
-            name: name(&path),
-            path,
-        })
-        .collect()
+pub async fn start_projects(desktop: State<'_, Desktop>) -> Answer<Vec<ListedProject>> {
+    Ok(desktop.listed_projects(false).await)
 }
 
 /// Open one of the listed projects, or ask for a folder.
 #[tauri::command]
-pub fn start_open(app: AppHandle, path: Option<PathBuf>) {
+pub async fn start_open(app: AppHandle, path: Option<PathBuf>) -> Answer<()> {
     match path {
-        Some(path) => projects::open(&app, path),
-        None => projects::choose(&app),
+        Some(path) => projects::open_checked(&app, &path).await.map_err(said),
+        None => {
+            projects::choose(&app);
+            Ok(())
+        }
     }
+}
+
+#[tauri::command]
+pub fn start_pin_project(desktop: State<'_, Desktop>, path: String, pinned: bool) -> Answer<()> {
+    desktop.set_pinned(Path::new(&path), pinned);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn start_remove_project(
+    app: AppHandle,
+    desktop: State<'_, Desktop>,
+    path: String,
+) -> Answer<()> {
+    desktop.remove_project(Path::new(&path));
+    menu::refresh(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn start_reveal(path: String) -> Answer<()> {
+    projects::reveal(Path::new(&path)).map_err(said)
 }
 
 #[derive(Serialize)]
@@ -105,6 +119,44 @@ pub fn page_activity(webview: Webview, waiting: usize, finished: bool) -> Answer
     Ok(())
 }
 
+#[derive(Serialize)]
+pub struct PageProjects {
+    pub current: String,
+    pub projects: Vec<ListedProject>,
+}
+
+#[tauri::command]
+pub async fn page_projects(webview: Webview, desktop: State<'_, Desktop>) -> Answer<PageProjects> {
+    let project = asking(&webview)?;
+    Ok(PageProjects {
+        current: project.workspace.to_string_lossy().into_owned(),
+        projects: desktop.listed_projects(true).await,
+    })
+}
+
+#[tauri::command]
+pub async fn page_open_project(webview: Webview, path: Option<String>) -> Answer<()> {
+    let _ = asking(&webview)?;
+    let app = webview.app_handle();
+    match path.map(|p| p.trim().to_owned()).filter(|p| !p.is_empty()) {
+        Some(path) => projects::open_checked(app, Path::new(&path))
+            .await
+            .map_err(said),
+        None => {
+            projects::choose(app);
+            Ok(())
+        }
+    }
+}
+
+#[tauri::command]
+pub fn page_reveal(webview: Webview, path: Option<String>) -> Answer<()> {
+    let project = asking(&webview)?;
+    let target =
+        projects::resolve_reveal_target(&project.workspace, path.as_deref()).map_err(said)?;
+    projects::reveal(&target).map_err(said)
+}
+
 /// Put the number of waiting requests on the app's icon.
 pub fn show_waiting(app: &AppHandle) {
     let waiting = projects::waiting(app);
@@ -130,13 +182,13 @@ pub async fn preview_open(webview: Webview, address: String) -> Answer<String> {
 #[tauri::command]
 pub async fn preview_close(webview: Webview) -> Answer<()> {
     let project = asking(&webview)?;
-    preview::close(webview.app_handle(), project.id).map_err(said)
+    preview::close(webview.app_handle(), &project).map_err(said)
 }
 
 #[tauri::command]
 pub async fn preview_reload(webview: Webview) -> Answer<()> {
     let project = asking(&webview)?;
-    preview::reload(webview.app_handle(), project.id)
+    preview::reload(webview.app_handle(), &project)
         .await
         .map_err(said)
 }
@@ -144,7 +196,7 @@ pub async fn preview_reload(webview: Webview) -> Answer<()> {
 #[tauri::command]
 pub async fn preview_pick(webview: Webview, on: bool) -> Answer<()> {
     let project = asking(&webview)?;
-    preview::pick(webview.app_handle(), project.id, on).map_err(said)
+    preview::pick(webview.app_handle(), &project, on).map_err(said)
 }
 
 /// Move the divider between the chat and the preview.
@@ -154,10 +206,32 @@ pub async fn preview_split(webview: Webview, x: f64) -> Answer<()> {
     preview::split(webview.app_handle(), &project, x).map_err(said)
 }
 
+#[derive(Serialize)]
+pub struct DetectedPorts {
+    pub urls: Vec<String>,
+}
+
+#[tauri::command]
+pub async fn preview_detect_ports(webview: Webview) -> Answer<DetectedPorts> {
+    let _ = asking(&webview)?;
+    Ok(DetectedPorts {
+        urls: preview::detect_ports().await,
+    })
+}
+
+#[tauri::command]
+pub async fn preview_navigate(webview: Webview, direction: String) -> Answer<()> {
+    let project = asking(&webview)?;
+    preview::navigate(webview.app_handle(), &project, &direction).map_err(said)
+}
+
 /// The user clicked an element in the preview.
 #[tauri::command]
 pub async fn preview_picked(webview: Webview, element: Element) -> Answer<()> {
     let project = asking(&webview)?;
+    if !project.consume_pick() {
+        return Ok(());
+    }
     let app = webview.app_handle();
     // The address comes from the web view, not from the page in it.
     let url = webview.url().map_err(|error| error.to_string())?;
@@ -174,6 +248,9 @@ pub async fn preview_picked(webview: Webview, element: Element) -> Answer<()> {
 #[tauri::command]
 pub async fn preview_pick_ended(webview: Webview) -> Answer<()> {
     let project = asking(&webview)?;
+    if !project.consume_pick() {
+        return Ok(());
+    }
     let app = webview.app_handle();
     tell(app, project.id, json!({ "type": "pick-ended" }));
     back_to_chat(app, project.id);

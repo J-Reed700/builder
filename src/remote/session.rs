@@ -368,6 +368,28 @@ fn refuse_role_targets(
     Ok(())
 }
 
+/// The chat profiles a remote client on `stack` may route roles to, with their
+/// effective configuration (including portable/matching host CLI flags).
+pub(super) fn eligible_routing_profiles(
+    options: &RemoteOptions,
+    user: &Config,
+    stack: &Stack,
+) -> Vec<(String, Profile)> {
+    user.profiles
+        .iter()
+        .filter(|(name, profile)| {
+            profile.supports_chat() && (*name == stack.name() || !options.fixes_another_than(name))
+        })
+        .map(|(name, profile)| {
+            let effective = options
+                .flags_for(user, name)
+                .and_then(|flags| flags.apply_to(profile))
+                .unwrap_or_else(|_| profile.clone());
+            (name.clone(), effective)
+        })
+        .collect()
+}
+
 /// The roles of a chat for the web client: each role's target and what it
 /// resolves to, its refusal if any, stall escalation, and the targets the
 /// client may offer (the chat profiles and the models known without asking
@@ -393,13 +415,15 @@ pub(super) fn routing_view(
             })
         })
         .collect();
-    let targets: Vec<Value> = user
-        .profiles
-        .iter()
-        .filter(|(name, profile)| {
-            profile.supports_chat() && (*name == stack.name() || !options.fixes_another_than(name))
+    let targets: Vec<Value> = eligible_routing_profiles(options, user, stack)
+        .into_iter()
+        .map(|(name, profile)| {
+            json!({
+                "profile": name,
+                "source": "config_fallback",
+                "models": profile.known_models(),
+            })
         })
-        .map(|(name, profile)| json!({"profile": name, "models": profile.known_models()}))
         .collect();
     Ok(json!({
         "profile": stack.name(),
@@ -411,16 +435,28 @@ pub(super) fn routing_view(
 }
 
 /// The model `text` names on `profile`. Nothing is asked of the network.
-pub(super) fn model_on(stack: &Stack, profile: &str, text: &str) -> Result<String, ApiError> {
+///
+/// Server-reported model IDs frequently contain `/` (for example
+/// `Qwen/Qwen3-32B`, `anthropic/claude-sonnet-4`, or `local/foo`). Selecting a
+/// `model` on the active profile keeps any non-alias model ID verbatim rather
+/// than interpreting `<prefix>/` as switching to another profile; cross-profile
+/// targets belong exclusively to `switch_profile` and `routing.*`.
+pub(crate) fn model_on(stack: &Stack, profile: &str, text: &str) -> Result<String, ApiError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::bad_request("A model cannot be empty"));
+    }
+    if !stack.config().aliases.contains_key(trimmed) {
+        return Ok(trimmed.to_owned());
+    }
     let choice = stack
-        .resolve_model(profile, &[], text)
+        .resolve_model(profile, &[], trimmed)
         .map(|resolution| resolution.choice)
         .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
     if choice.profile != profile {
         return Err(ApiError::bad_request(format!(
             "'{}' is a model on profile '{}'; this chat is on '{profile}'. Change profile with switch_profile",
-            text.trim(),
-            choice.profile
+            trimmed, choice.profile
         )));
     }
     Ok(choice.model)

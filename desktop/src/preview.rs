@@ -5,7 +5,12 @@ use crate::projects::{Desktop, Project, locked, open_outside, page_of, tell, win
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{path::Path, time::Duration};
+use std::{
+    net::{Ipv4Addr, Ipv6Addr},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
 use tauri::{
     AppHandle, LogicalSize, Manager, PhysicalPosition, PhysicalSize, Rect, Webview, WebviewUrl,
     webview::{NewWindowResponse, PageLoadEvent, WebviewBuilder},
@@ -19,6 +24,11 @@ const SMALLEST: (f64, f64) = (900.0, 480.0);
 const SHARES: std::ops::RangeInclusive<f64> = 0.3..=0.7;
 /// Highlights the element under the pointer and reports the one clicked.
 const PICK: &str = include_str!("pick.js");
+/// Common localhost development server ports probed in parallel.
+pub const DEV_PORTS: &[u16] = &[
+    3000, 3001, 4000, 4173, 4200, 5000, 5173, 5174, 8000, 8080, 8787, 8888,
+];
+const PORT_PROBE_TIMEOUT: Duration = Duration::from_millis(120);
 
 /// The address a person means by `3000`, `localhost:3000/cart` or a full URL.
 /// Only this computer's own servers: this is a preview, not a browser.
@@ -51,6 +61,10 @@ pub fn address(typed: &str) -> Result<Url> {
     Ok(url)
 }
 
+pub fn needs_server_check(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+}
+
 /// A web view shows nothing at all for a server that is not running, so check.
 async fn check(url: &Url) -> Result<()> {
     let host = url.host_str().unwrap_or_default();
@@ -60,6 +74,44 @@ async fn check(url: &Url) -> Result<()> {
         bail!("Nothing is running at {host}:{port}. Start your app's server, then try again.");
     }
     Ok(())
+}
+
+async fn probe_port(port: u16, timeout: Duration) -> bool {
+    tokio::time::timeout(timeout, async move {
+        tokio::select! {
+            Ok(_) = TcpStream::connect((Ipv4Addr::LOCALHOST, port)) => true,
+            Ok(_) = TcpStream::connect((Ipv6Addr::LOCALHOST, port)) => true,
+            else => false,
+        }
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// Concurrently probe `ports` on loopback within `timeout`, returning active URLs.
+pub async fn probe_ports(ports: &[u16], timeout: Duration) -> Vec<String> {
+    let tasks: Vec<_> = ports
+        .iter()
+        .copied()
+        .map(|port| {
+            tauri::async_runtime::spawn(async move {
+                probe_port(port, timeout)
+                    .await
+                    .then(|| format!("http://localhost:{port}"))
+            })
+        })
+        .collect();
+    let mut urls = Vec::new();
+    for task in tasks {
+        if let Ok(Some(url)) = task.await {
+            urls.push(url);
+        }
+    }
+    urls
+}
+
+pub async fn detect_ports() -> Vec<String> {
+    probe_ports(DEV_PORTS, PORT_PROBE_TIMEOUT).await
 }
 
 fn view(app: &AppHandle, id: u32) -> Option<Webview> {
@@ -72,9 +124,10 @@ pub fn showing(app: &AppHandle, id: u32) -> Option<String> {
 }
 
 /// Show `typed` in the project's preview, opening it if needed.
-pub async fn open(app: &AppHandle, project: &Project, typed: &str) -> Result<String> {
+pub async fn open(app: &AppHandle, project: &Arc<Project>, typed: &str) -> Result<String> {
     let url = address(typed)?;
     check(&url).await?;
+    project.set_picking(false);
     app.state::<Desktop>().save(|saved| {
         saved.opened(&project.workspace).preview = Some(url.to_string());
     });
@@ -85,7 +138,7 @@ pub async fn open(app: &AppHandle, project: &Project, typed: &str) -> Result<Str
     Ok(url.into())
 }
 
-fn create(app: &AppHandle, project: &Project, url: Url) -> Result<()> {
+fn create(app: &AppHandle, project: &Arc<Project>, url: Url) -> Result<()> {
     let id = project.id;
     let window = window_of(app, id).context("The project was closed")?;
     let page = page_of(app, id).context("The project was closed")?;
@@ -101,19 +154,28 @@ fn create(app: &AppHandle, project: &Project, url: Url) -> Result<()> {
     let room = page.size()?;
     let chat = chat_width(room.width, *locked(&project.share));
     let handle = app.clone();
+    let navigating = project.clone();
+    let loading = project.clone();
     let preview = WebviewBuilder::new(format!("preview-{id}"), WebviewUrl::External(url))
         .initialization_script(PICK)
         .auto_resize()
         // The user is still in the chat.
         .focused(false)
         .devtools(true)
-        .on_navigation(|to| matches!(to.scheme(), "http" | "https" | "about" | "blob" | "data"))
+        .on_navigation(move |to| {
+            let allowed = matches!(to.scheme(), "http" | "https" | "about" | "blob" | "data");
+            if allowed {
+                navigating.set_picking(false);
+            }
+            allowed
+        })
         .on_new_window(|url, _| {
             open_outside(&url);
             NewWindowResponse::Deny
         })
         .on_download(|_, _| true)
         .on_page_load(move |_, load| {
+            loading.set_picking(false);
             if load.event() == PageLoadEvent::Finished {
                 tell(&handle, id, json!({ "type": "preview", "url": load.url() }));
             }
@@ -124,14 +186,15 @@ fn create(app: &AppHandle, project: &Project, url: Url) -> Result<()> {
 }
 
 /// Close the preview and give its room back to the chat.
-pub fn close(app: &AppHandle, id: u32) -> Result<()> {
-    let Some(view) = view(app, id) else {
+pub fn close(app: &AppHandle, project: &Project) -> Result<()> {
+    project.set_picking(false);
+    let Some(view) = view(app, project.id) else {
         return Ok(());
     };
-    let page = page_of(app, id).context("The project was closed")?;
+    let page = page_of(app, project.id).context("The project was closed")?;
     let (left, right) = (page.size()?, view.size()?);
     view.close()?;
-    if let Some(window) = window_of(app, id) {
+    if let Some(window) = window_of(app, project.id) {
         window.set_min_size(Some(LogicalSize::<f64>::from(crate::projects::SMALLEST)))?;
     }
     place(&page, 0, left.width + right.width, left.height)
@@ -172,20 +235,48 @@ fn place(view: &Webview, x: i32, width: u32, height: u32) -> Result<()> {
 }
 
 /// Start or stop choosing an element.
-pub fn pick(app: &AppHandle, id: u32, on: bool) -> Result<()> {
-    let view = view(app, id).context("The preview is closed")?;
-    view.eval(format!("window.__buildogPick?.({on})"))?;
-    if on {
-        // So that Esc reaches it.
-        view.set_focus()?;
+pub fn pick(app: &AppHandle, project: &Project, on: bool) -> Result<()> {
+    if !on {
+        project.set_picking(false);
+        if let Some(view) = view(app, project.id) {
+            view.eval("window.__buildogPick?.(false)")?;
+        }
+        return Ok(());
     }
+    let view = view(app, project.id).context("The preview is closed")?;
+    project.set_picking(true);
+    if let Err(error) = view.eval("window.__buildogPick?.(true)") {
+        project.set_picking(false);
+        return Err(error.into());
+    }
+    // So that Esc reaches it.
+    view.set_focus()?;
     Ok(())
 }
 
-pub async fn reload(app: &AppHandle, id: u32) -> Result<()> {
-    let view = view(app, id).context("The preview is closed")?;
-    check(&view.url()?).await?;
+pub async fn reload(app: &AppHandle, project: &Project) -> Result<()> {
+    project.set_picking(false);
+    let view = view(app, project.id).context("The preview is closed")?;
+    let url = view.url()?;
+    if needs_server_check(&url) {
+        check(&url).await?;
+    }
     Ok(view.reload()?)
+}
+
+pub fn navigation_script(direction: &str) -> Result<&'static str> {
+    match direction {
+        "back" => Ok("window.history.back()"),
+        "forward" => Ok("window.history.forward()"),
+        _ => bail!("Unknown preview navigation direction: {direction}"),
+    }
+}
+
+pub fn navigate(app: &AppHandle, project: &Project, direction: &str) -> Result<()> {
+    let script = navigation_script(direction)?;
+    project.set_picking(false);
+    let view = view(app, project.id).context("The preview is closed")?;
+    Ok(view.eval(script)?)
 }
 
 /// An element the user picked, as `pick.js` describes it.
@@ -279,9 +370,64 @@ mod tests {
             let port = listener.local_addr().unwrap().port();
             let url = address(&format!("127.0.0.1:{port}")).unwrap();
             check(&url).await.unwrap();
-            drop(listener);
+
+            // Bound but not listening, so no other test can take the port.
+            let idle = tokio::net::TcpSocket::new_v4().unwrap();
+            idle.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let port = idle.local_addr().unwrap().port();
+            let url = address(&format!("127.0.0.1:{port}")).unwrap();
             let error = check(&url).await.unwrap_err().to_string();
             assert!(error.contains(&format!("127.0.0.1:{port}")), "{error}");
+        });
+    }
+
+    #[test]
+    fn only_http_and_https_urls_check_for_a_listening_server_on_reload() {
+        assert!(needs_server_check(
+            &Url::parse("http://localhost:5173").unwrap()
+        ));
+        assert!(needs_server_check(
+            &Url::parse("https://localhost:5173").unwrap()
+        ));
+        assert!(!needs_server_check(&Url::parse("about:blank").unwrap()));
+        assert!(!needs_server_check(
+            &Url::parse("data:text/html,<h1>Hi</h1>").unwrap()
+        ));
+        assert!(!needs_server_check(
+            &Url::parse("blob:http://localhost:5173/1234").unwrap()
+        ));
+    }
+
+    #[test]
+    fn navigation_script_accepts_back_and_forward_only() {
+        assert_eq!(navigation_script("back").unwrap(), "window.history.back()");
+        assert_eq!(
+            navigation_script("forward").unwrap(),
+            "window.history.forward()"
+        );
+        assert!(navigation_script("reload").is_err());
+        assert!(navigation_script("").is_err());
+    }
+
+    #[test]
+    fn port_detection_finds_listening_loopback_servers_in_order() {
+        tauri::async_runtime::block_on(async {
+            let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let second = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let p1 = first.local_addr().unwrap().port();
+            let p2 = second.local_addr().unwrap().port();
+            let closed = dead.local_addr().unwrap().port();
+            drop(dead);
+
+            let detected = probe_ports(&[p1, closed, p2], Duration::from_millis(120)).await;
+            assert_eq!(
+                detected,
+                vec![
+                    format!("http://localhost:{p1}"),
+                    format!("http://localhost:{p2}"),
+                ]
+            );
         });
     }
 
