@@ -1172,7 +1172,7 @@ mod tests {
         let output = McpCallOutput {
             text: "ok".into(),
             is_error: false,
-            spilled_path: Some(".builder/tool-outputs/secret-id.log".into()),
+            spilled_path: Some(".buildog/tool-outputs/secret-id.log".into()),
         };
         let payload = format_tool_result("demo", "ping", &output);
         assert_eq!(payload["status"], "completed");
@@ -1217,7 +1217,7 @@ mod tests {
         let req = Request::builder()
             .method("POST")
             .uri("/api/approval")
-            .header("x-builder-token", control.token())
+            .header("x-buildog-token", control.token())
             .header("origin", &control.shared.options.origin)
             .header("content-type", "application/json")
             .body(Body::from(

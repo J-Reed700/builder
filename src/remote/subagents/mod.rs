@@ -146,7 +146,7 @@ mod tests {
                 let req = Request::builder()
                     .method("POST")
                     .uri(uri)
-                    .header("x-builder-token", token)
+                    .header("x-buildog-token", token)
                     .header("origin", "http://127.0.0.1:7432")
                     .header("content-type", "application/json")
                     .body(Body::from(json!({"message": message}).to_string()))
@@ -251,7 +251,7 @@ mod tests {
         let get_req = Request::builder()
             .method("GET")
             .uri(format!("/api/sessions/{parent}/subagents"))
-            .header("x-builder-token", &token)
+            .header("x-buildog-token", &token)
             .header("origin", "http://127.0.0.1:7432")
             .body(Body::empty())
             .unwrap();
@@ -272,7 +272,7 @@ mod tests {
         let recover_req = Request::builder()
             .method("POST")
             .uri(format!("/api/sessions/{parent}/subagents/recover"))
-            .header("x-builder-token", &token)
+            .header("x-buildog-token", &token)
             .header("origin", "http://127.0.0.1:7432")
             .body(Body::empty())
             .unwrap();
@@ -370,7 +370,7 @@ mod tests {
         let req = Request::builder()
             .method("GET")
             .uri("/api/status")
-            .header("x-builder-token", &token)
+            .header("x-buildog-token", &token)
             .header("origin", "http://127.0.0.1:7432")
             .body(Body::empty())
             .unwrap();

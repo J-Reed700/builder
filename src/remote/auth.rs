@@ -91,7 +91,7 @@ pub(super) async fn authenticate(
 ) -> Response {
     let supplied = request
         .headers()
-        .get("x-builder-token")
+        .get("x-buildog-token")
         .and_then(|h| h.to_str().ok())
         .unwrap_or("");
     if supplied.len() != shared.token.len()

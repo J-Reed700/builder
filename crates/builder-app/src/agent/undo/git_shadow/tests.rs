@@ -424,5 +424,5 @@ fn a_workspace_without_its_own_repository_records_nothing() {
     let nested = dir.path().join("nested");
     std::fs::create_dir(&nested).unwrap();
     assert!(!record_before(&nested, "s1", 1, Vec::new()).unwrap());
-    assert!(!nested.join(".builder").exists());
+    assert!(!nested.join(".buildog").exists());
 }

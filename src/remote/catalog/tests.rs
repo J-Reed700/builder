@@ -356,7 +356,7 @@ async fn folder_error_403_consistency_and_folders_picker_hides_forbidden_dirs() 
     let req = Request::builder()
         .method("GET")
         .uri("/api/folders")
-        .header("x-builder-token", &token)
+        .header("x-buildog-token", &token)
         .body(Body::empty())
         .unwrap();
     let resp = app.clone().oneshot(req).await.unwrap();
@@ -377,7 +377,7 @@ async fn folder_error_403_consistency_and_folders_picker_hides_forbidden_dirs() 
         let req = Request::builder()
             .method("GET")
             .uri(uri)
-            .header("x-builder-token", &token)
+            .header("x-buildog-token", &token)
             .body(Body::empty())
             .unwrap();
         let resp = app.clone().oneshot(req).await.unwrap();
@@ -394,7 +394,7 @@ async fn folder_error_403_consistency_and_folders_picker_hides_forbidden_dirs() 
     let status_req = Request::builder()
         .method("GET")
         .uri("/api/status")
-        .header("x-builder-token", &token)
+        .header("x-buildog-token", &token)
         .body(Body::empty())
         .unwrap();
     let status_resp = app.clone().oneshot(status_req).await.unwrap();

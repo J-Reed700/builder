@@ -19,23 +19,23 @@ computer.
 Any proxy or tunnel that supports WebSockets works. It must:
 
 - handle HTTPS and forward requests and WebSocket upgrades to port `8080`
-- sign users in, and set the header named in `BUILDER_GATEWAY_AUTH_HEADER` to a fixed
+- sign users in, and set the header named in `BUILDOG_GATEWAY_AUTH_HEADER` to a fixed
   user ID, replacing any value the client sent
 - let `/api/gateway/connect` through without a login, since Buildog checks a pairing
   code or saved key there
 
-Set `BUILDER_GATEWAY_ORIGIN` to the address you open in the browser, without a path or
+Set `BUILDOG_GATEWAY_ORIGIN` to the address you open in the browser, without a path or
 trailing slash. Never expose port `8080` to the internet.
 
 If other containers can reach the gateway, they could fake the user header. Set one or
 both of these, and other requests get `403`:
 
-- `BUILDER_GATEWAY_PROXY_SECRET`: at least 16 bytes, sent by your proxy in
-  `X-Builder-Proxy-Secret` (change the name with `BUILDER_GATEWAY_PROXY_SECRET_HEADER`)
-- `BUILDER_GATEWAY_TRUSTED_PROXIES`: IP addresses, ranges or `loopback`, separated by
+- `BUILDOG_GATEWAY_PROXY_SECRET`: at least 16 bytes, sent by your proxy in
+  `X-Buildog-Proxy-Secret` (change the name with `BUILDOG_GATEWAY_PROXY_SECRET_HEADER`)
+- `BUILDOG_GATEWAY_TRUSTED_PROXIES`: IP addresses, ranges or `loopback`, separated by
   commas
 
-`BUILDER_GATEWAY_AUTH_HEADER=none` turns off sign-in. Use it only for tests on your own
+`BUILDOG_GATEWAY_AUTH_HEADER=none` turns off sign-in. Use it only for tests on your own
 machine.
 
 ## Pairing
@@ -145,11 +145,11 @@ Send the request again with `confirm: true`.
 
 | Problem | Fix |
 | --- | --- |
-| Computer shows as offline | Check the output of `buildog remote connect`, or `systemctl --user status builder-remote` |
+| Computer shows as offline | Check the output of `buildog remote connect`, or `systemctl --user status buildog-remote` |
 | Service stopped with status `78` | Create a new code and pair again |
 | Connecting gives `302`, `401` or `403` | Exempt `/api/gateway/connect` from your proxy's login |
 | Browser gets `401` | Your proxy isn't sending the user header |
 | Browser gets `403` | Check the proxy secret or trusted proxies |
 | Gateway belongs to another user | Sign in as that user, or reset it with `docker compose down -v` (this only removes the pairing) |
 | Session already open | Close it in the terminal or the other process |
-| Model key missing in the service | Add it to `~/.config/builder/remote.env` and restart the service |
+| Model key missing in the service | Add it to `~/.config/buildog/remote.env` and restart the service |

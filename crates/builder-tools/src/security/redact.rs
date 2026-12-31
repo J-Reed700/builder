@@ -828,7 +828,7 @@ mod tests {
     fn redacts_secret_env_assignments_without_corrupting_normal_code() {
         let input = "DB_PASSWORD=s3cr3tP@ssword99\n\
                      SERVICE_TOKEN=\"aB3dE6gH9jK2mN5pQ8\"\n\
-                     BUILDER_BASIC_AUTH=admin:supersecretpass\n\
+                     BUILDOG_BASIC_AUTH=admin:supersecretpass\n\
                      SORT_KEY=created_at_timestamp\n\
                      let token = parse_token(input);\n\
                      API_KEY=your_api_key_here\n";
@@ -842,7 +842,7 @@ mod tests {
             "{redacted}"
         );
         assert!(
-            redacted.contains("BUILDER_BASIC_AUTH=[REDACTED:SECRET]"),
+            redacted.contains("BUILDOG_BASIC_AUTH=[REDACTED:SECRET]"),
             "{redacted}"
         );
         // Normal identifiers and placeholders stay intact.

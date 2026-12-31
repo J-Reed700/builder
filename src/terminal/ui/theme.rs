@@ -1,7 +1,7 @@
 //! Adaptive terminal theme supporting TrueColor + 256-color fallback and
 //! Dark/Light palettes.
 //!
-//! Palette selection is detected once per process from `BUILDER_THEME`,
+//! Palette selection is detected once per process from `BUILDOG_THEME`,
 //! `COLORFGBG`, `COLORTERM`, and terminal emulator variables, with a clean
 //! dark fallback. Every painting helper respects `console::colors_enabled()`,
 //! so `NO_COLOR` and non-color pipes receive plain text with zero escapes.
@@ -686,7 +686,7 @@ impl Theme {
 }
 
 fn detect_preset(get: &impl Fn(&str) -> Option<String>) -> ThemePreset {
-    if let Some(explicit) = get("BUILDER_THEME")
+    if let Some(explicit) = get("BUILDOG_THEME")
         && let Some(preset) = ThemePreset::parse(&explicit)
     {
         return preset;
@@ -913,13 +913,13 @@ mod tests {
             Theme::from_env(env(&[("COLORFGBG", "15;8")])).polarity,
             Polarity::Dark
         );
-        // Explicit BUILDER_THEME overrides COLORFGBG.
+        // Explicit BUILDOG_THEME overrides COLORFGBG.
         assert_eq!(
-            Theme::from_env(env(&[("COLORFGBG", "15;0"), ("BUILDER_THEME", "light")])).polarity,
+            Theme::from_env(env(&[("COLORFGBG", "15;0"), ("BUILDOG_THEME", "light")])).polarity,
             Polarity::Light
         );
         assert_eq!(
-            Theme::from_env(env(&[("COLORFGBG", "0;15"), ("BUILDER_THEME", "dark")])).polarity,
+            Theme::from_env(env(&[("COLORFGBG", "0;15"), ("BUILDOG_THEME", "dark")])).polarity,
             Polarity::Dark
         );
     }

@@ -15,7 +15,7 @@ use uuid::Uuid;
 async fn cancelled_proxy_releases_capacity_without_replaying_the_request() {
     let data = tempfile::tempdir().unwrap();
     let gateway = Gateway::new(GatewayOptions {
-        origin: "https://builder.example.com".into(),
+        origin: "https://buildog.example.com".into(),
         identity_header: Some("Remote-User".into()),
         proxy_secret: None,
         proxy_secret_header: None,
@@ -49,7 +49,7 @@ async fn cancelled_proxy_releases_capacity_without_replaying_the_request() {
             .method("POST")
             .uri("/api/chats")
             .header("Remote-User", "user")
-            .header("Origin", "https://builder.example.com")
+            .header("Origin", "https://buildog.example.com")
             .body(Body::from("{}"))
             .unwrap();
         let mut response = Box::pin(proxy::proxy(State(shared.clone()), request));
@@ -401,7 +401,7 @@ fn trusted_proxy_cidr_parsing_and_matching_cover_ipv4_ipv6_and_loopback() {
 fn gateway_warns_only_when_header_auth_has_neither_secret_nor_trusted_proxies() {
     let data = tempfile::tempdir().unwrap();
     let unhardened = Gateway::new(GatewayOptions {
-        origin: "https://builder.example.com".into(),
+        origin: "https://buildog.example.com".into(),
         identity_header: Some("Remote-User".into()),
         proxy_secret: None,
         proxy_secret_header: None,
@@ -412,12 +412,12 @@ fn gateway_warns_only_when_header_auth_has_neither_secret_nor_trusted_proxies() 
     assert!(
         unhardened
             .security_warning()
-            .is_some_and(|w| w.contains("BUILDER_GATEWAY_PROXY_SECRET")),
+            .is_some_and(|w| w.contains("BUILDOG_GATEWAY_PROXY_SECRET")),
         "unhardened header auth must warn on startup"
     );
 
     let with_secret = Gateway::new(GatewayOptions {
-        origin: "https://builder.example.com".into(),
+        origin: "https://buildog.example.com".into(),
         identity_header: Some("Remote-User".into()),
         proxy_secret: Some("super-secret-proxy-token".into()),
         proxy_secret_header: None,
@@ -428,7 +428,7 @@ fn gateway_warns_only_when_header_auth_has_neither_secret_nor_trusted_proxies() 
     assert!(with_secret.security_warning().is_none());
 
     let with_proxies = Gateway::new(GatewayOptions {
-        origin: "https://builder.example.com".into(),
+        origin: "https://buildog.example.com".into(),
         identity_header: Some("Remote-User".into()),
         proxy_secret: None,
         proxy_secret_header: None,
@@ -451,7 +451,7 @@ fn gateway_warns_only_when_header_auth_has_neither_secret_nor_trusted_proxies() 
 
     assert!(
         Gateway::new(GatewayOptions {
-            origin: "https://builder.example.com".into(),
+            origin: "https://buildog.example.com".into(),
             identity_header: Some("Remote-User".into()),
             proxy_secret: Some("   ".into()),
             proxy_secret_header: None,
@@ -462,7 +462,7 @@ fn gateway_warns_only_when_header_auth_has_neither_secret_nor_trusted_proxies() 
     );
     assert!(
         Gateway::new(GatewayOptions {
-            origin: "https://builder.example.com".into(),
+            origin: "https://buildog.example.com".into(),
             identity_header: Some("Remote-User".into()),
             proxy_secret: Some("valid-proxy-secret-value".into()),
             proxy_secret_header: Some("bad header name".into()),
@@ -478,7 +478,7 @@ fn proxy_secret_must_be_long_enough_and_free_of_edge_whitespace() {
     let data = tempfile::tempdir().unwrap();
     let build = |secret: &str| {
         Gateway::new(GatewayOptions {
-            origin: "https://builder.example.com".into(),
+            origin: "https://buildog.example.com".into(),
             identity_header: Some("Remote-User".into()),
             proxy_secret: Some(secret.into()),
             proxy_secret_header: None,
@@ -637,7 +637,7 @@ async fn trusted_proxy_allowlist_enforces_peer_ip_and_fails_closed_without_conne
         client
             .get(format!("{allowed_origin}/api/gateway/status"))
             .header("Remote-User", "owner")
-            .header("X-Builder-Proxy-Secret", "both-required-secret")
+            .header("X-Buildog-Proxy-Secret", "both-required-secret")
             .send()
             .await
             .unwrap()
@@ -649,7 +649,7 @@ async fn trusted_proxy_allowlist_enforces_peer_ip_and_fails_closed_without_conne
     // Direct in-process invocation without ConnectInfo fails closed when trusted_proxies is set.
     let data = tempfile::tempdir().unwrap();
     let gateway = Gateway::new(GatewayOptions {
-        origin: "https://builder.example.com".into(),
+        origin: "https://buildog.example.com".into(),
         identity_header: Some("Remote-User".into()),
         proxy_secret: None,
         proxy_secret_header: None,
@@ -793,7 +793,7 @@ async fn repairing_revokes_prior_device_code_replay_and_mismatched_connection() 
 async fn proxy_rejects_connection_whose_device_id_does_not_match_enrolled_device() {
     let data = tempfile::tempdir().unwrap();
     let gateway = Gateway::new(GatewayOptions {
-        origin: "https://builder.example.com".into(),
+        origin: "https://buildog.example.com".into(),
         identity_header: Some("Remote-User".into()),
         proxy_secret: None,
         proxy_secret_header: None,
@@ -862,7 +862,7 @@ async fn proxy_rejects_connection_whose_device_id_does_not_match_enrolled_device
 async fn install_connection_fails_only_older_generations_and_keeps_active_generation() {
     let data = tempfile::tempdir().unwrap();
     let gateway = Gateway::new(GatewayOptions {
-        origin: "https://builder.example.com".into(),
+        origin: "https://buildog.example.com".into(),
         identity_header: Some("Remote-User".into()),
         proxy_secret: None,
         proxy_secret_header: None,
@@ -1145,8 +1145,8 @@ async fn duplicate_auth_secret_or_origin_headers_are_rejected() {
         client
             .get(format!("{origin}/api/gateway/status"))
             .header("Remote-User", "owner")
-            .header("X-Builder-Proxy-Secret", "shared-proxy-secret-value")
-            .header("X-Builder-Proxy-Secret", "shared-proxy-secret-value")
+            .header("X-Buildog-Proxy-Secret", "shared-proxy-secret-value")
+            .header("X-Buildog-Proxy-Secret", "shared-proxy-secret-value")
             .send()
             .await
             .unwrap()
@@ -1159,7 +1159,7 @@ async fn duplicate_auth_secret_or_origin_headers_are_rejected() {
             .get(format!("{origin}/api/gateway/status"))
             .header("Remote-User", "owner")
             .header("Remote-User", "attacker")
-            .header("X-Builder-Proxy-Secret", "shared-proxy-secret-value")
+            .header("X-Buildog-Proxy-Secret", "shared-proxy-secret-value")
             .send()
             .await
             .unwrap()
@@ -1171,7 +1171,7 @@ async fn duplicate_auth_secret_or_origin_headers_are_rejected() {
         client
             .post(format!("{origin}/api/gateway/invitations"))
             .header("Remote-User", "owner")
-            .header("X-Builder-Proxy-Secret", "shared-proxy-secret-value")
+            .header("X-Buildog-Proxy-Secret", "shared-proxy-secret-value")
             .header("Origin", &origin)
             .header("Origin", "https://attacker.example")
             .json(&json!({}))

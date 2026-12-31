@@ -97,7 +97,7 @@ impl Provider for Ablation {
                         .content
                         .as_deref()
                         .unwrap_or("")
-                        .starts_with("Builder research policy:")
+                        .starts_with("Buildog research policy:")
             })
             .cloned()
             .collect::<Vec<_>>();
@@ -148,13 +148,13 @@ async fn held_out_graders_reject_original_bugs_and_accept_contract_fixes() {
 }
 
 #[tokio::test]
-#[ignore = "Uses the configured model endpoint; run explicitly with BUILDER_RESEARCH_EVAL_HOME"]
+#[ignore = "Uses the configured model endpoint; run explicitly with BUILDOG_RESEARCH_EVAL_HOME"]
 async fn same_model_baseline_memory_and_research_ablation() -> Result<()> {
-    let home = std::env::var("BUILDER_RESEARCH_EVAL_HOME")?;
+    let home = std::env::var("BUILDOG_RESEARCH_EVAL_HOME")?;
     let config = Config::load(Path::new(&home))?;
-    let profile_name = std::env::var("BUILDER_RESEARCH_EVAL_PROFILE").ok();
+    let profile_name = std::env::var("BUILDOG_RESEARCH_EVAL_PROFILE").ok();
     let (_, profile) = config.profile(profile_name.as_deref())?;
-    let repetitions = std::env::var("BUILDER_RESEARCH_EVAL_REPETITIONS")
+    let repetitions = std::env::var("BUILDOG_RESEARCH_EVAL_REPETITIONS")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(1)
@@ -162,11 +162,11 @@ async fn same_model_baseline_memory_and_research_ablation() -> Result<()> {
     let mut reports = Vec::new();
     for repetition in 0..repetitions {
         for mode in ["baseline", "memory", "research"] {
-            if std::env::var("BUILDER_RESEARCH_EVAL_MODE").is_ok_and(|selected| selected != mode) {
+            if std::env::var("BUILDOG_RESEARCH_EVAL_MODE").is_ok_and(|selected| selected != mode) {
                 continue;
             }
             for case in CASES {
-                if std::env::var("BUILDER_RESEARCH_EVAL_CASE")
+                if std::env::var("BUILDOG_RESEARCH_EVAL_CASE")
                     .is_ok_and(|selected| selected != case.name)
                 {
                     continue;
@@ -268,7 +268,7 @@ async fn same_model_baseline_memory_and_research_ablation() -> Result<()> {
                 && r["false_verified"] == false
         });
     let report = json!({"suite":"research-v1","model":profile.model,"cases":reports,"limitations":"Two small held-out Rust contracts, not a general SWE benchmark. Prompt bytes are not token usage. Dollar cost is not reported. No memory shared between cases or ablations."});
-    if let Ok(path) = std::env::var("BUILDER_RESEARCH_EVAL_OUTPUT") {
+    if let Ok(path) = std::env::var("BUILDOG_RESEARCH_EVAL_OUTPUT") {
         std::fs::write(path, serde_json::to_vec_pretty(&report)?)?;
     } else {
         println!("{}", serde_json::to_string_pretty(&report)?);

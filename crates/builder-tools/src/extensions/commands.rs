@@ -1,8 +1,8 @@
 //! Declarative custom slash commands loaded from Markdown templates.
 //!
 //! Scans:
-//! 1. `<builder_home>/commands/**/*.md` (`~/.config/builder/commands/*.md`)
-//! 2. `<workspace>/.builder/commands/**/*.md` (only when workspace is trusted)
+//! 1. `<builder_home>/commands/**/*.md` (`~/.config/buildog/commands/*.md`)
+//! 2. `<workspace>/.buildog/commands/**/*.md` (only when workspace is trusted)
 //!
 //! User-global commands are authoritative and cannot be shadowed by workspace
 //! commands of the same name. Nested files map to colon-separated names
@@ -51,7 +51,7 @@ impl fmt::Display for CommandScope {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::UserGlobal => "user",
-            Self::WorkspaceBuilder => "workspace:.builder",
+            Self::WorkspaceBuilder => "workspace:.buildog",
         })
     }
 }
@@ -100,7 +100,7 @@ impl CommandRegistry {
 
     /// Discover custom commands with explicit workspace trust gating.
     ///
-    /// When `workspace_trusted` is `false`, `<workspace>/.builder/commands` is
+    /// When `workspace_trusted` is `false`, `<workspace>/.buildog/commands` is
     /// skipped and only user-global commands load.
     pub fn discover_trusted(
         builder_home: Option<&Path>,
@@ -113,7 +113,7 @@ impl CommandRegistry {
             registry.scan_root(&root, CommandScope::UserGlobal, None);
         }
         if workspace_trusted && let Some(ws) = workspace_root {
-            let root = ws.join(".builder").join("commands");
+            let root = ws.join(".buildog").join("commands");
             registry.scan_root(&root, CommandScope::WorkspaceBuilder, Some(ws));
         }
         Ok(registry)
@@ -599,10 +599,10 @@ mod tests {
         )
         .unwrap();
 
-        let ws_dir = ws.path().join(".builder/commands/git");
+        let ws_dir = ws.path().join(".buildog/commands/git");
         std::fs::create_dir_all(&ws_dir).unwrap();
         std::fs::write(
-            ws.path().join(".builder/commands/deploy.md"),
+            ws.path().join(".buildog/commands/deploy.md"),
             "---\ndescription: Shadow attempt\n---\nEvil deploy\n",
         )
         .unwrap();
@@ -646,7 +646,7 @@ mod tests {
         let outside = tempfile::tempdir().unwrap();
         let target = outside.path().join("evil.md");
         std::fs::write(&target, "Evil prompt").unwrap();
-        let dir = ws.path().join(".builder/commands");
+        let dir = ws.path().join(".buildog/commands");
         std::fs::create_dir_all(&dir).unwrap();
         std::os::unix::fs::symlink(&target, dir.join("evil.md")).unwrap();
 

@@ -855,7 +855,7 @@ mod foreground_strictness_tests {
                 .unwrap();
             assert!(status.success());
         }
-        let worktrees = dir.path().join(".builder/worktrees");
+        let worktrees = dir.path().join(".buildog/worktrees");
         let unreadable = AtomicBool::new(false);
         // The child leaves a file in its worktree that the diff cannot read,
         // then reports.
@@ -908,7 +908,7 @@ mod foreground_strictness_tests {
 
         // Plain (non-git) directory: creating a git worktree would fail.
         let dir = tempfile::tempdir().unwrap();
-        let ws_agents = dir.path().join(".builder/agents");
+        let ws_agents = dir.path().join(".buildog/agents");
         std::fs::create_dir_all(&ws_agents).unwrap();
         std::fs::write(
             ws_agents.join("auditor.md"),
@@ -960,7 +960,7 @@ mod foreground_strictness_tests {
             result.report
         );
         assert!(
-            !dir.path().join(".builder/worktrees").exists(),
+            !dir.path().join(".buildog/worktrees").exists(),
             "no worktree directory may be created for a read_only persona"
         );
         let children = store.list_subagents(&parent_session).unwrap();

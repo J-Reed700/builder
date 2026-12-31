@@ -399,7 +399,7 @@ impl McpConfig {
     }
 
     /// Load and merge MCP configs from the optional `user_config_dir`
-    /// (`<dir>/mcp.json`) and the workspace's `.builder/mcp.json` as the trust
+    /// (`<dir>/mcp.json`) and the workspace's `.buildog/mcp.json` as the trust
     /// gate read it: `workspace` is [`builder_config::Gate::honored`] for
     /// [`MCP_FILE`], which is nothing for an untrusted workspace. A workspace
     /// file that was refused (a link, too large) is an error.

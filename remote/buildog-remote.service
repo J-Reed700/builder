@@ -1,6 +1,6 @@
 # systemd user unit for the Buildog remote-control host process.
-# Installed by remote/install-host-service.sh, which replaces @BUILDER_BIN@ with
-# the absolute path of the buildog binary and creates ~/.config/builder/remote.env.
+# Installed by remote/install-host-service.sh, which replaces @BUILDOG_BIN@ with
+# the absolute path of the buildog binary and creates ~/.config/buildog/remote.env.
 [Unit]
 Description=Buildog remote control host (workspace + model endpoint + SQLite)
 Documentation=https://github.com/J-Reed700/buildog/blob/main/docs/REMOTE_CONTROL.md
@@ -13,16 +13,16 @@ StartLimitIntervalSec=0
 
 [Service]
 # The connector reports readiness, a one-line STATUS= (visible in
-# `systemctl --user status builder-remote`), and watchdog pings while every
+# `systemctl --user status buildog-remote`), and watchdog pings while every
 # connection phase stays within its own deadline. A hang that escapes those
 # deadlines is killed and restarted within WatchdogSec.
 Type=notify
 NotifyAccess=main
 WatchdogSec=60
-# BUILDER_REMOTE_WORKSPACE, BUILDER_REMOTE_GATEWAY,
-# optional BUILDER_REMOTE_ARGS / BUILDER_HOME / BUILDER_BASIC_AUTH.
+# BUILDOG_REMOTE_WORKSPACE, BUILDOG_REMOTE_GATEWAY,
+# optional BUILDOG_REMOTE_ARGS / BUILDOG_HOME / BUILDOG_BASIC_AUTH.
 EnvironmentFile=@ENV_FILE@
-ExecStart=@BUILDER_BIN@ -C ${BUILDER_REMOTE_WORKSPACE} remote connect ${BUILDER_REMOTE_GATEWAY} $BUILDER_REMOTE_ARGS
+ExecStart=@BUILDOG_BIN@ -C ${BUILDOG_REMOTE_WORKSPACE} remote connect ${BUILDOG_REMOTE_GATEWAY} $BUILDOG_REMOTE_ARGS
 # Buildog shuts down cleanly on SIGINT (same as Ctrl+C in a terminal).
 KillSignal=SIGINT
 TimeoutStopSec=20

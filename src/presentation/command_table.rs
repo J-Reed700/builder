@@ -627,7 +627,7 @@ pub const COMMANDS: &[Command] = &[
             opt("PR", "PR number like 37 or #37 (omit for uncommitted diff)"),
             opt("URL", "GitHub pull request URL"),
             opt("BRANCH", "Branch, tag, or commit vs default branch"),
-            opt("lesson TEXT", "Add a rule to .builder/review.md"),
+            opt("lesson TEXT", "Add a rule to .buildog/review.md"),
         ],
     ),
     row(

@@ -16,9 +16,9 @@ fn every_gated_file_is_an_internal_artifact_a_worktree_never_applies() {
         assert!(is_internal_builder_artifact(file), "{file}");
         assert!(is_internal_builder_artifact(&format!("./{file}")));
     }
-    assert!(!is_internal_builder_artifact("src/.builder.toml"));
+    assert!(!is_internal_builder_artifact("src/.buildog.toml"));
     assert!(
-        validate_safe_relative_path(".builder.toml").is_err(),
+        validate_safe_relative_path(".buildog.toml").is_err(),
         "an apply of the root gated file must be refused"
     );
 }
@@ -68,7 +68,7 @@ fn non_git_directory_returns_structured_not_a_git_repo_error() {
         .downcast_ref::<WorktreeError>()
         .expect("expected typed WorktreeError");
     assert!(matches!(typed, WorktreeError::NotAGitRepository(_)));
-    assert!(!dir.path().join(".builder").exists());
+    assert!(!dir.path().join(".buildog").exists());
 }
 
 #[test]
@@ -86,7 +86,7 @@ fn empty_git_repo_without_commits_returns_empty_repo_error() {
         .downcast_ref::<WorktreeError>()
         .expect("expected typed WorktreeError");
     assert!(matches!(typed, WorktreeError::EmptyRepository(_)));
-    assert!(!dir.path().join(".builder").exists());
+    assert!(!dir.path().join(".buildog").exists());
 }
 
 #[test]
@@ -148,12 +148,12 @@ fn worktree_isolates_edits_captures_diff_and_cleans_up_on_drop() {
         );
 
         // Modify tracked file, add untracked file, delete tracked file,
-        // and create an internal `.builder/backups` file that must be ignored.
+        // and create an internal `.buildog/backups` file that must be ignored.
         fs::write(wt.path().join("hello.txt"), "hello worktree\n").unwrap();
         fs::write(wt.path().join("added.txt"), "brand new\n").unwrap();
         fs::remove_file(wt.path().join("keep.txt")).unwrap();
-        fs::create_dir_all(wt.path().join(".builder/backups")).unwrap();
-        fs::write(wt.path().join(".builder/backups/internal.bak"), "ignore me").unwrap();
+        fs::create_dir_all(wt.path().join(".buildog/backups")).unwrap();
+        fs::write(wt.path().join(".buildog/backups/internal.bak"), "ignore me").unwrap();
 
         // Parent repository remains completely untouched.
         assert_eq!(
@@ -194,7 +194,7 @@ fn worktree_isolates_edits_captures_diff_and_cleans_up_on_drop() {
     assert!(!wt_path.exists());
     let list = git_worktree_list(repo.path());
     assert_eq!(list.matches("worktree ").count(), 1, "{list}");
-    assert!(!list.contains(".builder/worktrees"), "{list}");
+    assert!(!list.contains(".buildog/worktrees"), "{list}");
 }
 
 fn parent_workspace(repo: &Path) -> builder_tools::Workspace {
@@ -343,9 +343,9 @@ async fn a_path_the_workspace_policy_refuses_is_refused_before_anything_is_writt
     let workspace = parent_workspace(repo.path());
     let wt = IsolatedWorktree::create(repo.path()).unwrap();
     fs::write(wt.path().join("a_fine.txt"), "fine\n").unwrap();
-    // Only the workspace itself knows a nested `.builder` is reserved.
-    fs::create_dir_all(wt.path().join("sub/.builder")).unwrap();
-    fs::write(wt.path().join("sub/.builder/x.txt"), "reserved\n").unwrap();
+    // Only the workspace itself knows a nested `.buildog` is reserved.
+    fs::create_dir_all(wt.path().join("sub/.buildog")).unwrap();
+    fs::write(wt.path().join("sub/.buildog/x.txt"), "reserved\n").unwrap();
 
     let (outcome, records) = apply(&wt, &workspace).await;
 
@@ -353,7 +353,7 @@ async fn a_path_the_workspace_policy_refuses_is_refused_before_anything_is_writt
     let [(path, _)] = refusals(&err) else {
         panic!("{err:#}");
     };
-    assert_eq!(path, "sub/.builder/x.txt");
+    assert_eq!(path, "sub/.buildog/x.txt");
     assert!(outcome.applied.is_empty() && records.is_empty());
     assert!(!repo.path().join("a_fine.txt").exists());
 }

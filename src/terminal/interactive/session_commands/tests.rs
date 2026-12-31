@@ -348,7 +348,7 @@ async fn pipeline_settings_that_cannot_be_applied_change_neither_the_session_nor
     state.save_record(&mut store, &agent.session).unwrap();
     // A credential that no longer resolves: the profile cannot be applied.
     let mut broken = state.stack.base().clone();
-    broken.api_key_env = Some("BUILDER_TEST_UNSET_PIPELINE_KEY_55120".into());
+    broken.api_key_env = Some("BUILDOG_TEST_UNSET_PIPELINE_KEY_55120".into());
     state.stack = state.stack.clone().with_base(broken);
     let before = (state.stack.base().clone(), state.overrides().clone());
     let agent_before = agent.profile.clone();
@@ -361,7 +361,7 @@ async fn pipeline_settings_that_cannot_be_applied_change_neither_the_session_nor
         .unwrap_err();
 
     assert!(
-        format!("{error:#}").contains("BUILDER_TEST_UNSET_PIPELINE_KEY_55120"),
+        format!("{error:#}").contains("BUILDOG_TEST_UNSET_PIPELINE_KEY_55120"),
         "{error:#}"
     );
     assert_eq!(
@@ -1090,7 +1090,7 @@ fn project_session_with(
     tweak(&mut config);
     config.save(home.path()).unwrap();
     let files = [builder_config::ProjectFile {
-        path: ".builder.toml".into(),
+        path: ".buildog.toml".into(),
         config: toml::from_str(project).unwrap(),
     }];
     let stack = Stack::open(&config, &files, Some("local")).unwrap();
@@ -1755,7 +1755,7 @@ async fn a_projects_pipeline_and_aliases_survive_profile_switches_from_the_gates
     );
     // The project's text lives only in the stack the gate produced: no
     // such file exists on disk, so nothing below can re-read it.
-    assert!(!_home.path().join(".builder.toml").exists());
+    assert!(!_home.path().join(".buildog.toml").exists());
     assert_eq!(agent.profile.pipeline.tool_calls_per_response, 3);
 
     for target in ["cloud", "local", "cloud", "local"] {

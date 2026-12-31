@@ -20,7 +20,7 @@ beforeEach(() => {
   document.body.innerHTML = '<main><ul><li><button class="add">Add</button></li><li><button class="add">Add</button></li></ul><p id="a.b">Hello</p><div data-testid="total">$3</div></main>';
   document.body.onclick = () => clicks++;
 });
-afterEach(() => window.__builderPick(false));
+afterEach(() => window.__buildogPick(false));
 
 const send = (type, target) => {
   const event = Object.assign(new Event(type, { bubbles: true, cancelable: true }), { clientX: 1, clientY: 1 });
@@ -29,7 +29,7 @@ const send = (type, target) => {
 };
 function pick(element) {
   pointed = element;
-  window.__builderPick(true);
+  window.__buildogPick(true);
   for (const type of ['pointermove', 'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) send(type, element);
   return invoke.mock.calls.at(-1)?.[1]?.element;
 }
@@ -56,7 +56,7 @@ test('the press that picks is kept from the page, and later ones are not', () =>
 
 test('Escape ends picking and removes the outline', () => {
   pointed = document.querySelector('button');
-  window.__builderPick(true);
+  window.__buildogPick(true);
   send('pointermove', pointed);
   const outlines = () => document.documentElement.querySelectorAll(':scope > div').length;
   expect(outlines()).toBe(2);

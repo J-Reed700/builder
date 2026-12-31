@@ -8,6 +8,7 @@ pub mod import;
 pub mod layers;
 mod local_server;
 pub mod location;
+pub mod migrate;
 mod model_settings;
 pub mod overrides;
 mod permissions;
@@ -338,8 +339,29 @@ pub fn home(override_path: Option<PathBuf>) -> Result<PathBuf> {
     if let Some(path) = override_path {
         return Ok(path);
     }
+    let dirs = directories::ProjectDirs::from("dev", "buildog", "buildog")
+        .context("Cannot find data directory; set BUILDOG_HOME")?;
+    Ok(dirs.data_local_dir().to_path_buf())
+}
+
+/// The home `BUILDER_HOME` names. Buildog no longer reads that variable for
+/// itself, but the directory may still hold Builder's config and chats.
+pub fn legacy_home_override() -> Option<PathBuf> {
+    std::env::var_os("BUILDER_HOME")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Legacy pre-rename Builder data directory (`dev.builder.builder` on macOS,
+/// `~/.local/share/builder` on Linux, `%LOCALAPPDATA%\builder\builder\data` on
+/// Windows, or what `BUILDER_HOME` still names), for `buildog migrate` and the
+/// notice that points to it.
+pub fn legacy_home() -> Result<PathBuf> {
+    if let Some(path) = legacy_home_override() {
+        return Ok(path);
+    }
     let dirs = directories::ProjectDirs::from("dev", "builder", "builder")
-        .context("Cannot find data directory; set BUILDER_HOME")?;
+        .context("Cannot find legacy data directory")?;
     Ok(dirs.data_local_dir().to_path_buf())
 }
 

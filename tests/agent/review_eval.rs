@@ -205,17 +205,17 @@ async fn review_case(
 }
 
 #[tokio::test]
-#[ignore = "real endpoint evaluation; requires BUILDER_LIVE_CONFIG_HOME and network access to origin"]
+#[ignore = "real endpoint evaluation; requires BUILDOG_LIVE_CONFIG_HOME and network access to origin"]
 async fn live_review_finds_the_known_problems_and_not_the_known_false_claims() -> Result<()> {
-    let config = Config::load(Path::new(&std::env::var("BUILDER_LIVE_CONFIG_HOME")?))?;
+    let config = Config::load(Path::new(&std::env::var("BUILDOG_LIVE_CONFIG_HOME")?))?;
     let (profile_name, mut profile) =
-        config.profile(std::env::var("BUILDER_EVAL_PROFILE").ok().as_deref())?;
+        config.profile(std::env::var("BUILDOG_EVAL_PROFILE").ok().as_deref())?;
     profile.max_attempts = 1;
     profile.request_timeout_secs =
-        bounded_env("BUILDER_EVAL_REQUEST_TIMEOUT_SECS", 300, 1200)? as u64;
-    let rounds = bounded_env("BUILDER_EVAL_REVIEW_ROUNDS", 80, 300)?;
-    let seconds = bounded_env("BUILDER_EVAL_TIMEOUT_SECS", 3600, 7200)?;
-    let filter = std::env::var("BUILDER_EVAL_CASE").ok();
+        bounded_env("BUILDOG_EVAL_REQUEST_TIMEOUT_SECS", 300, 1200)? as u64;
+    let rounds = bounded_env("BUILDOG_EVAL_REVIEW_ROUNDS", 80, 300)?;
+    let seconds = bounded_env("BUILDOG_EVAL_TIMEOUT_SECS", 3600, 7200)?;
+    let filter = std::env::var("BUILDOG_EVAL_CASE").ok();
     let mut misses = Vec::new();
     for case in CASES {
         if filter

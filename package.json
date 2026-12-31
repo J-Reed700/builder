@@ -1,5 +1,5 @@
 {
-  "name": "builder-tests",
+  "name": "buildog-tests",
   "private": true,
   "type": "module",
   "description": "Browser unit and end-to-end tests for Buildog Remote",
@@ -17,7 +17,9 @@
     "test:rust": "cargo test --workspace --locked",
     "test:all": "python3 scripts/test.py",
     "test:coverage:rust": "python3 scripts/coverage.py",
-    "test:coverage:all": "python3 scripts/coverage.py --extended"
+    "test:coverage:all": "python3 scripts/coverage.py --extended",
+    "tauri:dev": "cd desktop && npx --yes @tauri-apps/cli@2 dev",
+    "tauri:build": "cd desktop && npx --yes @tauri-apps/cli@2 build"
   },
   "devDependencies": {
     "@playwright/test": "1.64.0",

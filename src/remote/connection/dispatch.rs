@@ -67,7 +67,7 @@ pub(super) async fn dispatch(
         let mut builder = Request::builder()
             .method(method.clone())
             .uri(&request.path)
-            .header("x-builder-token", &authority.token);
+            .header("x-buildog-token", &authority.token);
         if method == Method::POST {
             builder = builder
                 .header("origin", &authority.origin)
@@ -153,7 +153,7 @@ mod tests {
     fn authority() -> Authority {
         Authority {
             token: "token".into(),
-            origin: "https://builder.example.com".into(),
+            origin: "https://buildog.example.com".into(),
         }
     }
 
@@ -207,7 +207,7 @@ mod tests {
         let router = axum::Router::new().route(
             "/api/echo",
             get(|headers: axum::http::HeaderMap| async move {
-                headers["x-builder-token"].to_str().unwrap().to_owned()
+                headers["x-buildog-token"].to_str().unwrap().to_owned()
             }),
         );
         let HostMessage::Response { status, body, .. } =

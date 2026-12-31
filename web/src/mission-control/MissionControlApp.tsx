@@ -226,7 +226,7 @@ function extractTodos(raw?: TodoPayload | null): TodoItem[] {
 function isRuntimeNote(entry: TranscriptEntry): boolean {
   if (entry.message.role !== 'user') return false;
   if (typeof entry.is_from_user === 'boolean') return !entry.is_from_user;
-  return Boolean(entry.message.content?.startsWith('[Builder runtime'));
+  return /^\[(Buildog|Builder) runtime/.test(entry.message.content ?? '');
 }
 
 function isActiveUserTurn(entry: TranscriptEntry): boolean {

@@ -212,12 +212,12 @@ impl LocalServerManager {
     }
 
     /// The runtime directory of this process: the one [`set_default_home`]
-    /// named, else `BUILDER_HOME`, else Builder's platform data home.
+    /// named, else `BUILDOG_HOME`, else Builder's platform data home.
     pub fn for_default_home() -> Result<Self> {
         if let Some(dir) = DEFAULT_RUNTIME_DIR.get() {
             return Ok(Self::new(dir.clone()));
         }
-        let override_home = std::env::var_os("BUILDER_HOME")
+        let override_home = std::env::var_os("BUILDOG_HOME")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
         let home = builder_config::home(override_home)?;

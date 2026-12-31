@@ -113,7 +113,7 @@ impl Message {
             && !self
                 .content
                 .as_deref()
-                .is_some_and(|text| text.starts_with(crate::domain::markers::RUNTIME_PREFIX))
+                .is_some_and(crate::domain::markers::is_runtime_note)
     }
     pub fn tool(id: &str, content: String) -> Self {
         Self {

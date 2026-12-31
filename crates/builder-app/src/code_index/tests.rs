@@ -487,9 +487,9 @@ fn expanded_identifiers_stay_within_the_retrieval_term_bound() {
 #[tokio::test]
 #[ignore = "Needs the explicitly installed local model; performs no download or remote request"]
 async fn local_model_indexes_code_and_serves_hybrid_results_offline() {
-    let model = std::env::var_os("BUILDER_LOCAL_MODEL_DIR")
+    let model = std::env::var_os("BUILDOG_LOCAL_MODEL_DIR")
         .map(std::path::PathBuf::from)
-        .expect("Set BUILDER_LOCAL_MODEL_DIR to the installed pinned model");
+        .expect("Set BUILDOG_LOCAL_MODEL_DIR to the installed pinned model");
     let home = tempfile::tempdir().unwrap();
     let root = tempfile::tempdir().unwrap();
     std::fs::write(

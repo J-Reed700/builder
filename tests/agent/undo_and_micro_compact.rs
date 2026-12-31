@@ -218,7 +218,7 @@ async fn agent_turn_linked_checkpoints_support_undo_rewind_and_backup_pruning() 
     // Verify only 2 backups remain (bounded by max_count=2): the unreferenced
     // intermediate Turn 1 multi_edit backup was pruned while the 2 turn-linked
     // checkpoint backups (Turn 1 earliest + Turn 2 earliest) survived!
-    let backup_dir = workspace_dir.path().join(".builder/backups");
+    let backup_dir = workspace_dir.path().join(".buildog/backups");
     let backup_files: Vec<_> = std::fs::read_dir(&backup_dir)
         .unwrap()
         .filter_map(Result::ok)

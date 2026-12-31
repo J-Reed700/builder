@@ -159,11 +159,11 @@ async fn post_tool_use_runs_once_for_every_tool_family() {
     )
     .unwrap();
     fs::write(work.path().join("consumer.rs"), "fn value() -> i32 { 1 }\n").unwrap();
-    fs::create_dir_all(work.path().join(".builder")).unwrap();
+    fs::create_dir_all(work.path().join(".buildog")).unwrap();
     let server = outside.path().join("server.py");
     fs::write(&server, MCP_SERVER).unwrap();
     fs::write(
-        work.path().join(".builder/mcp.json"),
+        work.path().join(".buildog/mcp.json"),
         json!({"mcpServers": {"demo": {
             "command": "python3",
             "args": [server.to_string_lossy()],

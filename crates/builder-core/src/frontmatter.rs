@@ -580,4 +580,81 @@ mod tests {
         };
         assert!(parse_document("---\nnot a key\n---\n", &strict).is_err());
     }
+
+    #[test]
+    fn malformed_values_are_rejected_with_the_reason() {
+        let strict = ParseOptions {
+            required: true,
+            known_keys: &["name", "tools"],
+            list_keys: &["tools"],
+            reject_stray_indented: true,
+            skip_unkeyed_lines: false,
+            reject_empty_list_items: true,
+            label: "test file",
+        };
+        for (front, reason) in [
+            ("  stray: 1", "Unexpected indented line"),
+            ("no colon here", "Invalid YAML frontmatter line"),
+            (": value", "Empty key"),
+            ("name: \"open", "Unclosed double-quoted"),
+            ("name: 'open", "Unclosed single-quoted"),
+            ("name: \"end\\\"", "Trailing backslash"),
+            ("tools: [a", "Unclosed inline YAML list"),
+            ("tools: [a, 'b]", "Unclosed quote"),
+            ("tools: [a, , b]", "Empty item"),
+            ("tools: [a, '']", "Empty item"),
+            ("tools: [,]", "Empty item"),
+            ("tools:\n  -", "Empty list entry"),
+            ("tools:\n  nested: 1", "Expected a `- item` entry"),
+        ] {
+            let error = parse_document(&format!("---\n{front}\n---\nbody"), &strict)
+                .expect_err(front)
+                .to_string();
+            assert!(error.contains(reason), "{front:?}: {error}");
+        }
+        for (raw, reason) in [
+            ("no frontmatter", "must begin with YAML frontmatter"),
+            ("---\nname: x", "Unterminated"),
+        ] {
+            let error = parse_document(raw, &strict).expect_err(raw).to_string();
+            assert!(error.contains(reason), "{raw:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn lenient_parsing_skips_what_strict_parsing_rejects() {
+        let lenient = ParseOptions {
+            required: false,
+            known_keys: &["name", "note", "tools", "paths"],
+            list_keys: &["tools", "paths"],
+            reject_stray_indented: false,
+            skip_unkeyed_lines: true,
+            reject_empty_list_items: false,
+            label: "test file",
+        };
+        let raw = "---\n  stray: 1\nno colon here\nother:\n  - skipped\n\
+                   name: \"a\\tb\\n\\\\\\\"\\q\"\n\
+                   note: |\n  one\n\n    two\n\n\
+                   tools:\n  # comment\n  - a\n  -\n  nested\n  -b\n\
+                   paths: src/*.{rs,ts}, '', \"x\\\"y\",\n---\nbody";
+        let doc = parse_document(raw, &lenient).unwrap();
+        assert_eq!(doc.scalar(&["title", "name"]), Some("a\tb\n\\\"\\q"));
+        assert_eq!(doc.fields["note"].as_scalar(), Some("one\n\n  two"));
+        assert_eq!(doc.fields["tools"].as_scalar(), None);
+        assert_eq!(doc.list(&["tools"]).unwrap(), ["a", "b"]);
+        assert_eq!(doc.list(&["paths"]).unwrap(), ["src/*.{rs,ts}", "x\"y"]);
+        assert_eq!(doc.list(&["name"]).unwrap().len(), 1);
+        assert_eq!(doc.scalar(&["missing"]), None);
+        assert_eq!(doc.list(&["missing"]), None);
+        assert!(
+            FrontmatterValue::Scalar(String::new())
+                .into_list()
+                .is_empty()
+        );
+        assert_eq!(doc.body, "body");
+
+        let plain = parse_document("just text", &lenient).unwrap();
+        assert!(!plain.has_frontmatter);
+        assert_eq!(plain.body, "just text");
+    }
 }

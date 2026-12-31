@@ -13,7 +13,7 @@ use std::net::{IpAddr, SocketAddr};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
-pub(super) const DEFAULT_PROXY_SECRET_HEADER: &str = "x-builder-proxy-secret";
+pub(super) const DEFAULT_PROXY_SECRET_HEADER: &str = "x-buildog-proxy-secret";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum IpNet {
@@ -44,15 +44,15 @@ impl IpNet {
     fn parse_single(token: &str) -> Result<Self> {
         if let Some((addr_str, prefix_str)) = token.split_once('/') {
             let addr: IpAddr = addr_str.trim().parse().with_context(|| {
-                format!("Invalid IP address in BUILDER_GATEWAY_TRUSTED_PROXIES: {token:?}")
+                format!("Invalid IP address in BUILDOG_GATEWAY_TRUSTED_PROXIES: {token:?}")
             })?;
             let prefix: u8 = prefix_str.trim().parse().with_context(|| {
-                format!("Invalid CIDR prefix length in BUILDER_GATEWAY_TRUSTED_PROXIES: {token:?}")
+                format!("Invalid CIDR prefix length in BUILDOG_GATEWAY_TRUSTED_PROXIES: {token:?}")
             })?;
             Self::from_ip_prefix(addr, prefix, token)
         } else {
             let addr: IpAddr = token.parse().with_context(|| {
-                format!("Invalid IP/CIDR entry in BUILDER_GATEWAY_TRUSTED_PROXIES: {token:?}")
+                format!("Invalid IP/CIDR entry in BUILDOG_GATEWAY_TRUSTED_PROXIES: {token:?}")
             })?;
             let prefix = match addr {
                 IpAddr::V4(_) => 32,
@@ -67,7 +67,7 @@ impl IpNet {
             IpAddr::V4(v4) => {
                 ensure!(
                     prefix <= 32,
-                    "IPv4 CIDR prefix exceeds /32 in BUILDER_GATEWAY_TRUSTED_PROXIES: {raw:?}"
+                    "IPv4 CIDR prefix exceeds /32 in BUILDOG_GATEWAY_TRUSTED_PROXIES: {raw:?}"
                 );
                 let mask = if prefix == 0 {
                     0u32
@@ -82,7 +82,7 @@ impl IpNet {
             IpAddr::V6(v6) => {
                 ensure!(
                     prefix <= 128,
-                    "IPv6 CIDR prefix exceeds /128 in BUILDER_GATEWAY_TRUSTED_PROXIES: {raw:?}"
+                    "IPv6 CIDR prefix exceeds /128 in BUILDOG_GATEWAY_TRUSTED_PROXIES: {raw:?}"
                 );
                 let mask = if prefix == 0 {
                     0u128
@@ -130,23 +130,23 @@ const MIN_PROXY_SECRET_BYTES: usize = 16;
 pub(super) fn validate_proxy_secret(secret: &str) -> Result<()> {
     ensure!(
         secret.len() >= MIN_PROXY_SECRET_BYTES,
-        "BUILDER_GATEWAY_PROXY_SECRET must be at least {MIN_PROXY_SECRET_BYTES} bytes"
+        "BUILDOG_GATEWAY_PROXY_SECRET must be at least {MIN_PROXY_SECRET_BYTES} bytes"
     );
     // Proxies and HTTP stacks trim header values, so a secret with edge
     // whitespace could never match what the proxy actually sends.
     ensure!(
         secret.trim() == secret,
-        "BUILDER_GATEWAY_PROXY_SECRET cannot start or end with whitespace"
+        "BUILDOG_GATEWAY_PROXY_SECRET cannot start or end with whitespace"
     );
     HeaderValue::from_str(secret)
-        .context("BUILDER_GATEWAY_PROXY_SECRET must contain valid HTTP header characters")?;
+        .context("BUILDOG_GATEWAY_PROXY_SECRET must contain valid HTTP header characters")?;
     Ok(())
 }
 
 pub(super) fn validate_origin(origin: &str) -> Result<()> {
     builder_remote_protocol::validate_origin(origin)
-        .map_err(|reason| anyhow::anyhow!("BUILDER_GATEWAY_ORIGIN: {reason}"))?;
-    HeaderValue::from_str(origin).context("Invalid BUILDER_GATEWAY_ORIGIN")?;
+        .map_err(|reason| anyhow::anyhow!("BUILDOG_GATEWAY_ORIGIN: {reason}"))?;
+    HeaderValue::from_str(origin).context("Invalid BUILDOG_GATEWAY_ORIGIN")?;
     Ok(())
 }
 

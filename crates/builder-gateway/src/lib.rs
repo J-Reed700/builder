@@ -50,7 +50,7 @@ pub struct GatewayOptions {
     pub origin: String,
     pub identity_header: Option<String>,
     /// Optional shared secret required on every browser API request in
-    /// `proxy_secret_header` (defaults to `X-Builder-Proxy-Secret`).
+    /// `proxy_secret_header` (defaults to `X-Buildog-Proxy-Secret`).
     pub proxy_secret: Option<String>,
     /// Optional HTTP header name carrying `proxy_secret`.
     pub proxy_secret_header: Option<String>,
@@ -122,7 +122,7 @@ impl Gateway {
             .as_deref()
             .map(str::parse)
             .transpose()
-            .context("BUILDER_GATEWAY_AUTH_HEADER is not a valid HTTP header name")?;
+            .context("BUILDOG_GATEWAY_AUTH_HEADER is not a valid HTTP header name")?;
         if let Some(secret) = options.proxy_secret.as_deref() {
             validate_proxy_secret(secret)?;
         }
@@ -132,7 +132,7 @@ impl Gateway {
             .filter(|name| !name.is_empty())
             .unwrap_or(DEFAULT_PROXY_SECRET_HEADER)
             .parse()
-            .context("BUILDER_GATEWAY_PROXY_SECRET_HEADER is not a valid HTTP header name")?;
+            .context("BUILDOG_GATEWAY_PROXY_SECRET_HEADER is not a valid HTTP header name")?;
         let trusted_proxies = IpNet::parse_entries(&options.trusted_proxies)?;
         create_private_directory(&options.data)?;
         let device_path = options.data.join("device.json");
@@ -162,7 +162,7 @@ impl Gateway {
         let header = self.shared.identity_header.as_ref()?;
         if self.shared.proxy_secret.is_none() && self.shared.trusted_proxies.is_empty() {
             Some(format!(
-                "WARNING: header-based authentication ({header}) is enabled without BUILDER_GATEWAY_PROXY_SECRET or BUILDER_GATEWAY_TRUSTED_PROXIES. Any peer that can reach this port (including other containers on a shared Docker proxy network) can spoof {header}. Configure BUILDER_GATEWAY_PROXY_SECRET and/or BUILDER_GATEWAY_TRUSTED_PROXIES."
+                "WARNING: header-based authentication ({header}) is enabled without BUILDOG_GATEWAY_PROXY_SECRET or BUILDOG_GATEWAY_TRUSTED_PROXIES. Any peer that can reach this port (including other containers on a shared Docker proxy network) can spoof {header}. Configure BUILDOG_GATEWAY_PROXY_SECRET and/or BUILDOG_GATEWAY_TRUSTED_PROXIES."
             ))
         } else {
             None

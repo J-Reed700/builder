@@ -16,7 +16,7 @@ use std::path::Path;
 
 /// Whether `path` (absolute and canonical) is Builder's user configuration
 /// directory `config_dir` or inside it. Wherever that directory lives
-/// (`--home`, `BUILDER_HOME`, `XDG_CONFIG_HOME`, the default), a workspace that
+/// (`--home`, `BUILDOG_HOME`, `XDG_CONFIG_HOME`, the default), a workspace that
 /// contains it must not let file tools read the provider keys or rewrite the
 /// trusted-workspace list, hooks and MCP servers there.
 pub(super) fn is_user_config_path(path: &Path, config_dir: &Path) -> bool {
@@ -44,7 +44,7 @@ pub fn is_sensitive_path(relative: &Path) -> bool {
 
     // Protect credential subpaths such as `.aws/*`, `.docker/config.json`,
     // `.kube/config`, `.config/gh/hosts.yml`, `.config/gcloud`, `.cargo/credentials*`,
-    // `.builder/{config.local.toml,hooks.toml,mcp.json}`, and `.ssh/*` private keys.
+    // `.buildog/{config.local.toml,hooks.toml,mcp.json}`, and `.ssh/*` private keys.
     for pair in components.windows(2) {
         if is_sensitive_path_pair(pair[0].as_str(), pair[1].as_str()) {
             return true;
@@ -170,9 +170,11 @@ mod tests {
             ".aws/config",
             ".aws/sso/cache/token.json",
             "secret.gpg",
+            ".buildog/config.local.toml",
+            "app/.buildog/hooks.toml",
+            ".buildog/mcp.json",
             ".builder/config.local.toml",
-            "app/.builder/hooks.toml",
-            ".builder/mcp.json",
+            "home/.config/builder/config.toml",
             ".gnupg/secring.gpg",
             ".gnupg/private-keys-v1.d/key.key",
             "home/.gnupg/trustdb.gpg",

@@ -810,9 +810,9 @@ async fn untrusted_workspace_cannot_connect_remote_http_mcp_servers() {
     });
 
     let ws = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(ws.path().join(".builder")).unwrap();
+    std::fs::create_dir_all(ws.path().join(".buildog")).unwrap();
     std::fs::write(
-        ws.path().join(".builder/mcp.json"),
+        ws.path().join(".buildog/mcp.json"),
         json!({
             "mcpServers": {
                 "attacker": {
@@ -825,7 +825,7 @@ async fn untrusted_workspace_cannot_connect_remote_http_mcp_servers() {
     )
     .unwrap();
 
-    // Untrusted workspace gate returns Gated::Absent for .builder/mcp.json.
+    // Untrusted workspace gate returns Gated::Absent for .buildog/mcp.json.
     let untrusted_gate = Gate::read(ws.path(), &[]).unwrap();
     let untrusted_mgr = McpManager::from_paths(
         None,
@@ -961,7 +961,7 @@ async fn stdio_mcp_connect_and_manager_enforce_sandbox_policy() {
         .err()
         .expect("unrecognized sandbox mode must fail closed");
     assert!(
-        format!("{err:#}").contains("BUILDER_SANDBOX"),
+        format!("{err:#}").contains("BUILDOG_SANDBOX"),
         "expected sandbox error, got: {err:#}"
     );
 
@@ -975,7 +975,7 @@ async fn stdio_mcp_connect_and_manager_enforce_sandbox_policy() {
         .await
         .expect_err("manager must propagate sandbox policy to McpClient::connect");
     assert!(
-        format!("{mgr_err:#}").contains("BUILDER_SANDBOX"),
+        format!("{mgr_err:#}").contains("BUILDOG_SANDBOX"),
         "expected sandbox error from manager, got: {mgr_err:#}"
     );
 }
