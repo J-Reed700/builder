@@ -663,32 +663,61 @@ impl SubagentMonitor {
         self.entries.iter().filter(|e| e.state == state).count()
     }
 
-    /// What the footer says: `3 agents done`, or what is still going on.
+    fn all_research(&self) -> bool {
+        !self.entries.is_empty() && self.entries.iter().all(|e| e.kind == MonitorKind::Research)
+    }
+
+    fn panel_title(&self) -> &'static str {
+        if self.all_research() {
+            "Research"
+        } else {
+            "Agents"
+        }
+    }
+
+    /// What the footer says: `3 agents done`, `1 research failed`, or what is still going on.
     pub fn label(&self) -> String {
-        let of = |count: usize, what: &str| {
-            let agents = if count == 1 { "agent" } else { "agents" };
-            format!("{count} {agents} {what}")
+        let of_entries = |matching: Vec<&MonitorEntry>, what: &str| {
+            let count = matching.len();
+            let noun = if !matching.is_empty()
+                && matching.iter().all(|e| e.kind == MonitorKind::Research)
+            {
+                "research"
+            } else if count == 1 {
+                "agent"
+            } else {
+                "agents"
+            };
+            format!("{count} {noun} {what}")
         };
-        let waiting = self.count(MonitorState::WaitingForSlot);
-        let approval = self.count(MonitorState::WaitingApproval);
-        let failed = self.count(MonitorState::Failed);
-        match self.count(MonitorState::Running) {
+        let by_state = |state: MonitorState| -> Vec<&MonitorEntry> {
+            self.entries.iter().filter(|e| e.state == state).collect()
+        };
+        let running = by_state(MonitorState::Running);
+        let waiting = by_state(MonitorState::WaitingForSlot);
+        let approval = by_state(MonitorState::WaitingApproval);
+        let failed = by_state(MonitorState::Failed);
+        match running.len() {
             0 if self.entries.is_empty() => String::new(),
-            _ if approval > 0 => of(
-                approval,
-                if approval == 1 {
+            _ if !approval.is_empty() => {
+                let what = if approval.len() == 1 {
                     "needs approval"
                 } else {
                     "need approval"
-                },
-            ),
-            0 if waiting > 0 => of(waiting, "waiting"),
-            0 if failed > 0 => of(failed, "failed"),
-            0 => of(self.entries.len(), "done"),
-            working if waiting > 0 => {
-                format!("{}, {waiting} waiting", of(working, "working"))
+                };
+                of_entries(approval, what)
             }
-            working => of(working, "working"),
+            0 if !waiting.is_empty() => of_entries(waiting, "waiting"),
+            0 if !failed.is_empty() => of_entries(failed, "failed"),
+            0 => of_entries(self.entries.iter().collect(), "done"),
+            _ if !waiting.is_empty() => {
+                format!(
+                    "{}, {} waiting",
+                    of_entries(running, "working"),
+                    waiting.len()
+                )
+            }
+            _ => of_entries(running, "working"),
         }
     }
 
@@ -700,7 +729,7 @@ impl SubagentMonitor {
                 selected: false,
                 mark,
                 mark_color: color,
-                title: "Agents",
+                title: self.panel_title(),
                 detail: &self.summary(),
                 time: "^T show",
             };
@@ -775,7 +804,7 @@ impl SubagentMonitor {
             theme,
             styled,
         };
-        let mut out = vec![list.header("Agents", &self.summary(), "^T hide")];
+        let mut out = vec![list.header(self.panel_title(), &self.summary(), "^T hide")];
         let shown = select_visible_entries(&self.entries, MAX_VISIBLE_ROWS, selected_id);
         let hidden = self.entries.len().saturating_sub(shown.len());
         for entry in shown {
@@ -1202,6 +1231,26 @@ mod tests {
         assert_eq!(collapsed.len(), 1);
         assert!(collapsed[0].ends_with("^T show"), "{collapsed:?}");
         assert!(!mon.toggle_collapsed());
+    }
+
+    #[test]
+    fn research_only_monitor_labels_panel_and_footer_as_research() {
+        let mut mon = SubagentMonitor::new();
+        mon.record_tool_started("research", "observe");
+        mon.record_tool_started("research", "status");
+        assert_eq!(mon.label(), "2 research working");
+
+        mon.record_tool_finished("research", "observe", Some("ambiguous anchor"), true, 400);
+        mon.record_tool_finished("research", "status", None, false, 400);
+        assert_eq!(mon.label(), "1 research failed");
+
+        let dark = Theme::dark_truecolor();
+        let collapsed = mon.render_lines(110, dark, false);
+        assert!(collapsed[0].contains("Research  2 done"), "{collapsed:?}");
+
+        mon.toggle_collapsed();
+        let expanded = mon.render_lines(110, dark, false);
+        assert!(expanded[0].contains("Research  2 done"), "{expanded:?}");
     }
 
     #[test]

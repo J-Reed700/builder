@@ -5,7 +5,10 @@ use super::{
     start_idle_work,
 };
 use anyhow::{Result, ensure};
-use builder::terminal::{input::type_ahead, tui, ui};
+use builder::terminal::{
+    input::{close_turn_palette, toggle_turn_palette, type_ahead},
+    tui, ui,
+};
 use builder_app::maintenance::{self, IdleWorker};
 use builder_app::{
     agent::{
@@ -458,6 +461,10 @@ fn poll_tui_turn_events() -> TuiTurnPoll {
             Event::Mouse(mouse) => {
                 if let Some(target) = tui::handle_mouse(*mouse) {
                     match target {
+                        tui::state::ClickTarget::TogglePalette => {
+                            toggle_turn_palette();
+                            out.typeahead_changed = true;
+                        }
                         tui::state::ClickTarget::ToggleTools => {
                             ui::timeline::toggle_session_collapsed();
                             tui::tick_turn();
@@ -477,12 +484,24 @@ fn poll_tui_turn_events() -> TuiTurnPoll {
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                 match key.code {
                     KeyCode::Esc => {
-                        out.interrupt = true;
-                        break;
+                        if close_turn_palette() {
+                            out.typeahead_changed = true;
+                        } else {
+                            out.interrupt = true;
+                            break;
+                        }
                     }
                     KeyCode::Char('c' | 'C') if ctrl => {
-                        out.interrupt = true;
-                        break;
+                        if close_turn_palette() {
+                            out.typeahead_changed = true;
+                        } else {
+                            out.interrupt = true;
+                            break;
+                        }
+                    }
+                    KeyCode::Char('k' | 'K') if ctrl => {
+                        toggle_turn_palette();
+                        out.typeahead_changed = true;
                     }
                     KeyCode::PageUp => {
                         tui::scroll_up(10);

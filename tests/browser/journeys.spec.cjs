@@ -224,8 +224,9 @@ test('canceling a paused turn saves the cancellation without another model reque
   await expect(page.locator('#phase')).toHaveText('Paused · history saved');
   await page.getByRole('button', { name: 'Cancel saved turn', exact: true }).click();
   await page.getByRole('button', { name: 'Cancel turn', exact: true }).click();
-  await expect(page.getByRole('button', { name: 'Retry saved turn', exact: true })).not.toBeVisible();
-  // The buttons go away when the request is sent, before the host has saved it.
+  // By id: an open dialog hides the page from role queries, so a role check
+  // would pass before the host has saved the cancellation.
+  await expect(page.locator('#retry')).toHaveCount(0);
   const { sessions } = await host.api('sessions');
   await expect.poll(async () => (await host.api(`sessions/${sessions[0].id}`)).pending).toBe(false);
   expect(host.requests).toHaveLength(1);
