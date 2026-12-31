@@ -130,17 +130,8 @@ fn working(root: &Path) -> Result<Intake> {
 
 fn pull_request(root: &Path, number: u64) -> Result<Intake> {
     let base_branch = pull_request_base(root, number);
-    git(
-        root,
-        &[
-            "fetch",
-            "--no-tags",
-            "--quiet",
-            "origin",
-            &format!("pull/{number}/head"),
-        ],
-    )
-    .with_context(|| format!("Could not fetch pull request #{number} from origin"))?;
+    fetch(root, &format!("pull/{number}/head"))
+        .with_context(|| format!("Could not fetch pull request #{number} from origin"))?;
     let head = commit(root, "FETCH_HEAD")?;
     // The base as origin has it now, read from FETCH_HEAD: a remote-tracking
     // ref may be stale, or not updated by this fetch at all (a single-branch
@@ -152,8 +143,7 @@ fn pull_request(root: &Path, number: u64) -> Result<Intake> {
             .trim_start_matches("origin/")
             .to_owned(),
     };
-    git(root, &["fetch", "--no-tags", "--quiet", "origin", &branch])
-        .with_context(|| format!("Could not fetch {branch} from origin"))?;
+    fetch(root, &branch).with_context(|| format!("Could not fetch {branch} from origin"))?;
     let base_tip = commit(root, "FETCH_HEAD")?;
     let base = git(root, &["merge-base", &base_tip, &head])?
         .trim()
@@ -161,18 +151,53 @@ fn pull_request(root: &Path, number: u64) -> Result<Intake> {
     checked_out(root, format!("pull request #{number}"), base, head)
 }
 
-/// Narrow auth variables forwarded for `git` remote fetches without exposing
-/// LLM or cloud API keys.
-const GIT_AUTH_ENV_VARS: &[&str] = &["SSH_AUTH_SOCK", "GIT_SSH_COMMAND", "GIT_SSH"];
+// The scrubbed environment keeps API keys from anything a repository can make
+// git run (a hook, a diff driver). What is forwarded besides is the user's own
+// setup, which nothing in a repository can set, and no more of it than a
+// command needs. Variables that make git run something else or act elsewhere
+// (`GIT_EXTERNAL_DIFF`, `GIT_CONFIG_COUNT`, `GIT_DIR`) are never forwarded.
 
-/// Narrow auth variables forwarded for `gh pr view` without exposing LLM or
-/// cloud API keys.
-const GH_AUTH_ENV_VARS: &[&str] = &[
+/// Forwarded to every `git` command: how to reach the remote, which a partial
+/// clone does for a diff too, and which file is the user's git config. That
+/// one adds no reach, since `~/.gitconfig` is read through `HOME` anyway; left
+/// out, git would silently use the wrong file, without its `safe.directory`
+/// and credential helper.
+const GIT_ENV_VARS: &[&str] = &[
+    "SSH_AUTH_SOCK",
+    "GIT_SSH_COMMAND",
+    "GIT_SSH",
+    "GIT_CONFIG_GLOBAL",
+    "ALL_PROXY",
+    "all_proxy",
+];
+
+/// Forwarded to `gh pr view`: its tokens and hosts, and the session bus, over
+/// which it reads a token kept in the Linux keyring.
+const GH_ENV_VARS: &[&str] = &[
     "GH_TOKEN",
     "GITHUB_TOKEN",
     "GH_HOST",
     "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
     "GH_CONFIG_DIR",
+    "GIT_CONFIG_GLOBAL",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "ALL_PROXY",
+    "all_proxy",
+];
+
+/// Forwarded to `git fetch` on top of both lists above, whose credential helper
+/// may be `gh` or the keyring: the programs the user has answer for a password,
+/// and what the one in VS Code's terminal needs to do so. Only [`fetch`] gets
+/// them, and it runs no hooks.
+const FETCH_ENV_VARS: &[&str] = &[
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+    "VSCODE_GIT_ASKPASS_NODE",
+    "VSCODE_GIT_ASKPASS_MAIN",
+    "VSCODE_GIT_ASKPASS_EXTRA_ARGS",
+    "VSCODE_GIT_IPC_HANDLE",
+    "VSCODE_GIT_IPC_AUTH_TOKEN",
 ];
 
 /// Build a scrubbed environment starting from `base` and forwarding only the
@@ -211,7 +236,7 @@ fn pull_request_base(root: &Path, number: u64) -> Option<String> {
     let output = Command::new("gh")
         .current_dir(root)
         .env_clear()
-        .envs(command_env(GH_AUTH_ENV_VARS))
+        .envs(command_env(GH_ENV_VARS))
         .env("GH_PROMPT_DISABLED", "1")
         .args([
             "pr",
@@ -280,11 +305,28 @@ fn short(sha: &str) -> &str {
 /// Runs git in `root` without a terminal prompt; its output, or an error
 /// naming the command and what git said.
 fn git(root: &Path, args: &[&str]) -> Result<String> {
+    run_git(root, &[], GIT_ENV_VARS, args)
+}
+
+/// Fetches `reference` from `origin` with the user's credentials. Without
+/// hooks: `core.hooksPath` often names a directory of the checkout, and a hook
+/// there would see them.
+fn fetch(root: &Path, reference: &str) -> Result<String> {
+    run_git(
+        root,
+        &["-c", "core.hooksPath=/dev/null"],
+        &[GIT_ENV_VARS, GH_ENV_VARS, FETCH_ENV_VARS].concat(),
+        &["fetch", "--no-tags", "--quiet", "origin", reference],
+    )
+}
+
+fn run_git(root: &Path, options: &[&str], env: &[&str], args: &[&str]) -> Result<String> {
     let output = Command::new("git")
         .current_dir(root)
         .env_clear()
-        .envs(command_env(GIT_AUTH_ENV_VARS))
+        .envs(command_env(env))
         .env("GIT_TERMINAL_PROMPT", "0")
+        .args(options)
         .args(args)
         .output()
         .context("Could not run git")?;
@@ -300,100 +342,123 @@ fn git(root: &Path, args: &[&str]) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
+    use std::collections::BTreeSet;
     use std::ffi::OsString;
 
     #[test]
-    fn command_envs_keep_scrubbed_base_and_forward_only_narrow_auth_vars() {
-        let process_env: BTreeMap<&str, &str> = BTreeMap::from([
-            ("PATH", "/usr/bin:/bin"),
-            ("OPENAI_API_KEY", "sk-openai-secret"),
-            ("ANTHROPIC_API_KEY", "sk-ant-secret"),
-            ("SSH_AUTH_SOCK", "/tmp/ssh-agent.sock"),
-            ("GIT_SSH_COMMAND", "ssh -i /tmp/key"),
-            ("GIT_SSH", "/usr/bin/ssh"),
-            ("GH_TOKEN", "ghp_token"),
-            ("GITHUB_TOKEN", "ghs_token"),
-            ("GH_HOST", "github.example.com"),
-            ("GH_ENTERPRISE_TOKEN", "ghe_token"),
-            ("GH_CONFIG_DIR", "/tmp/gh-cfg"),
-        ]);
+    fn each_command_gets_the_users_setup_it_needs_and_no_keys() {
         let base = vec![(OsString::from("PATH"), OsString::from("/usr/bin:/bin"))];
-        let lookup = |k: &str| process_env.get(k).map(OsString::from);
-
-        let git_env: BTreeMap<String, String> =
-            scrubbed_env_with(base.clone(), GIT_AUTH_ENV_VARS, lookup)
+        let names = |allowed: &[&str]| -> BTreeSet<String> {
+            // Every variable is set.
+            scrubbed_env_with(base.clone(), allowed, |key| Some(key.into()))
                 .into_iter()
-                .map(|(k, v)| {
-                    (
-                        k.to_string_lossy().into_owned(),
-                        v.to_string_lossy().into_owned(),
-                    )
-                })
-                .collect();
-        assert_eq!(
-            git_env.get("SSH_AUTH_SOCK").map(String::as_str),
-            Some("/tmp/ssh-agent.sock")
-        );
-        assert_eq!(
-            git_env.get("GIT_SSH_COMMAND").map(String::as_str),
-            Some("ssh -i /tmp/key")
-        );
-        assert_eq!(
-            git_env.get("GIT_SSH").map(String::as_str),
-            Some("/usr/bin/ssh")
-        );
-        for blocked in [
-            "OPENAI_API_KEY",
-            "ANTHROPIC_API_KEY",
-            "GH_TOKEN",
-            "GITHUB_TOKEN",
-        ] {
-            assert!(
-                !git_env.contains_key(blocked),
-                "git env must not contain {blocked}: {git_env:?}"
-            );
-        }
+                .map(|(key, _)| key.to_string_lossy().into_owned())
+                .collect()
+        };
+        let git = names(GIT_ENV_VARS);
+        let gh = names(GH_ENV_VARS);
+        let fetch = names(&[GIT_ENV_VARS, GH_ENV_VARS, FETCH_ENV_VARS].concat());
 
-        let gh_env: BTreeMap<String, String> = scrubbed_env_with(base, GH_AUTH_ENV_VARS, lookup)
-            .into_iter()
-            .map(|(k, v)| {
-                (
-                    k.to_string_lossy().into_owned(),
-                    v.to_string_lossy().into_owned(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            gh_env.get("GH_TOKEN").map(String::as_str),
-            Some("ghp_token")
-        );
-        assert_eq!(
-            gh_env.get("GITHUB_TOKEN").map(String::as_str),
-            Some("ghs_token")
-        );
-        assert_eq!(
-            gh_env.get("GH_HOST").map(String::as_str),
-            Some("github.example.com")
-        );
-        assert_eq!(
-            gh_env.get("GH_ENTERPRISE_TOKEN").map(String::as_str),
-            Some("ghe_token")
-        );
-        assert_eq!(
-            gh_env.get("GH_CONFIG_DIR").map(String::as_str),
-            Some("/tmp/gh-cfg")
-        );
-        for blocked in [
-            "OPENAI_API_KEY",
-            "ANTHROPIC_API_KEY",
-            "SSH_AUTH_SOCK",
-            "GIT_SSH_COMMAND",
+        for (env, wanted) in [
+            (
+                &git,
+                &[
+                    "PATH",
+                    "SSH_AUTH_SOCK",
+                    "GIT_SSH_COMMAND",
+                    "GIT_CONFIG_GLOBAL",
+                    "ALL_PROXY",
+                    "all_proxy",
+                ][..],
+            ),
+            (
+                &gh,
+                &[
+                    "PATH",
+                    "GH_TOKEN",
+                    "GH_HOST",
+                    "GH_ENTERPRISE_TOKEN",
+                    "GITHUB_ENTERPRISE_TOKEN",
+                    "DBUS_SESSION_BUS_ADDRESS",
+                    "ALL_PROXY",
+                ][..],
+            ),
+            (
+                &fetch,
+                &[
+                    "PATH",
+                    "SSH_AUTH_SOCK",
+                    "GH_TOKEN",
+                    "GITHUB_ENTERPRISE_TOKEN",
+                    "DBUS_SESSION_BUS_ADDRESS",
+                    "GIT_ASKPASS",
+                    "all_proxy",
+                ][..],
+            ),
         ] {
-            assert!(
-                !gh_env.contains_key(blocked),
-                "gh env must not contain {blocked}: {gh_env:?}"
-            );
+            for name in wanted {
+                assert!(env.contains(*name), "{name} is missing: {env:?}");
+            }
         }
+        // A diff driver or textconv runs under plain git: no token reaches it.
+        assert!(
+            !git.iter()
+                .any(|name| name.contains("TOKEN") || name.contains("ASKPASS")),
+            "{git:?}"
+        );
+        assert!(!gh.contains("SSH_AUTH_SOCK"), "{gh:?}");
+        for name in [
+            "OPENAI_API_KEY",
+            "GIT_EXTERNAL_DIFF",
+            "GIT_CONFIG_COUNT",
+            "GIT_DIR",
+        ] {
+            assert!(!fetch.contains(name), "{name} is forwarded");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hook_of_the_checkout_never_sees_what_a_fetch_is_given() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (origin, clone) = (dir.path().join("origin"), dir.path().join("clone"));
+        std::fs::create_dir(&origin).unwrap();
+        let setup = |root: &Path, args: &[&str]| {
+            run_git(
+                root,
+                &[
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                ],
+                &[],
+                args,
+            )
+            .unwrap()
+        };
+        setup(&origin, &["init", "-q", "-b", "main"]);
+        setup(&origin, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        setup(dir.path(), &["clone", "-q", "origin", "clone"]);
+        let hooks = clone.join(".husky");
+        std::fs::create_dir(&hooks).unwrap();
+        let hook = hooks.join("reference-transaction");
+        std::fs::write(&hook, "#!/bin/sh\ntouch \"$(dirname \"$0\")/ran\"\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        setup(
+            &clone,
+            &["config", "core.hooksPath", hooks.to_str().unwrap()],
+        );
+        setup(&origin, &["commit", "-q", "--allow-empty", "-m", "more"]);
+
+        fetch(&clone, "main").unwrap();
+        assert!(!hooks.join("ran").exists(), "the fetch ran a hook");
+        assert_eq!(
+            commit(&clone, "FETCH_HEAD").unwrap(),
+            commit(&origin, "main").unwrap()
+        );
     }
 }

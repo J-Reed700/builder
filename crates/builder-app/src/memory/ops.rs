@@ -58,6 +58,7 @@ pub enum MemoryError {
         field: &'static str,
         limit: usize,
     },
+    InvalidKind(String),
     /// The note changed since it was read; read it again.
     Conflict(String),
     Store(anyhow::Error),
@@ -72,6 +73,12 @@ impl fmt::Display for MemoryError {
             Self::Empty(field) => write!(f, "Memory {field} cannot be empty"),
             Self::TooLong { field, limit } => {
                 write!(f, "Memory {field} must be at most {limit} bytes")
+            }
+            Self::InvalidKind(kind) => {
+                write!(
+                    f,
+                    "Memory kind must be 'finding' or 'preference', got '{kind}'"
+                )
             }
             Self::Conflict(message) => f.write_str(message),
             Self::Store(error) => write!(f, "{error:#}"),
@@ -144,6 +151,14 @@ pub fn kind_name(kind: MemoryKind) -> &'static str {
     match kind {
         MemoryKind::Finding => "finding",
         MemoryKind::Preference => "preference",
+    }
+}
+
+pub fn parse_kind(raw: &str) -> Result<MemoryKind, MemoryError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "finding" => Ok(MemoryKind::Finding),
+        "preference" => Ok(MemoryKind::Preference),
+        _ => Err(MemoryError::InvalidKind(raw.trim().to_owned())),
     }
 }
 
@@ -383,6 +398,92 @@ impl<'a> StoreMemories<'a> {
                 scope,
                 key: key.to_owned(),
             })
+    }
+
+    fn check_key_and_text(key: &str, text: &str) -> Result<(), MemoryError> {
+        if key.trim().is_empty() {
+            return Err(MemoryError::Empty("key"));
+        }
+        if key.trim().len() > KEY_LIMIT {
+            return Err(MemoryError::TooLong {
+                field: "key",
+                limit: KEY_LIMIT,
+            });
+        }
+        if text.trim().is_empty() {
+            return Err(MemoryError::Empty("text"));
+        }
+        if text.len() > TEXT_LIMIT {
+            return Err(MemoryError::TooLong {
+                field: "text",
+                limit: TEXT_LIMIT,
+            });
+        }
+        Ok(())
+    }
+
+    /// Save or revise a manual project-scoped note (`Finding` or `Preference`),
+    /// optionally pinned, returning its current [`Entry`].
+    pub fn remember_project(
+        &mut self,
+        key: &str,
+        kind: MemoryKind,
+        text: &str,
+        pinned: bool,
+    ) -> Result<Entry, MemoryError> {
+        Self::check_key_and_text(key, text)?;
+        let key = key.trim();
+        let scope = self.scope_name(Scope::Project);
+        let previous = self.store.memory_get(&scope, key, None)?;
+        let saved = self.store.memory_put(
+            &scope,
+            previous.map_or(0, |memory| memory.revision),
+            Memory {
+                key: key.to_owned(),
+                revision: 0,
+                kind,
+                text: text.to_owned(),
+                evidence: vec![],
+                origin_session: String::new(),
+                origin_seq: 0,
+                created_at: String::new(),
+                pinned,
+                confidence: Some(1.0),
+                last_verified_at: None,
+            },
+        )?;
+        Ok(self.entry(Scope::Project, saved, &mut HashMap::new()))
+    }
+
+    /// Edit an existing project-scoped note's text, kind, or pinned status,
+    /// returning its updated [`Entry`].
+    pub fn edit_project(
+        &mut self,
+        key: &str,
+        text: &str,
+        kind: Option<MemoryKind>,
+        pinned: Option<bool>,
+    ) -> Result<Entry, MemoryError> {
+        let key = key.trim();
+        Self::check_key_and_text(key, text)?;
+        let mut memory = self.current(Scope::Project, key)?;
+        let expected = memory.revision;
+        let next_kind = kind.unwrap_or(memory.kind);
+        let content_changed = memory.text != text || memory.kind != next_kind;
+        memory.text = text.to_owned();
+        memory.kind = next_kind;
+        if let Some(pinned) = pinned {
+            memory.pinned = pinned;
+        }
+        if content_changed {
+            memory.evidence.clear();
+            memory.origin_session.clear();
+            memory.origin_seq = 0;
+            memory.confidence = Some(1.0);
+        }
+        let scope = self.scope_name(Scope::Project);
+        let saved = self.store.memory_put(&scope, expected, memory)?;
+        Ok(self.entry(Scope::Project, saved, &mut HashMap::new()))
     }
 }
 

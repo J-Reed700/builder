@@ -1229,6 +1229,7 @@ fn a_record_from_a_profile_with_more_roles_resumes_as_implementation() {
         escalated: true,
         reviewing: true,
         review_profile: None,
+        role_pending: false,
         stall_handoff: 4,
         workflow: Some(WorkflowRecord {
             stage: WorkflowStage::Reviewing { cycle: 1 },
@@ -1337,6 +1338,7 @@ fn a_workflow_stage_whose_switch_did_not_happen_is_routed_to_again() {
         escalated,
         reviewing: false,
         review_profile: None,
+        role_pending: false,
         stall_handoff: 0,
         workflow: workflow(stage),
     };

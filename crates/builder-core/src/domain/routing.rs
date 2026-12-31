@@ -100,6 +100,11 @@ pub struct RoutingRecord {
     /// reviewer, and in a record saved before it was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_profile: Option<String>,
+    /// The phase was set while no run was there to take up its role's model:
+    /// the next run does, even in a session that chose a model of its own,
+    /// since the phase was asked for over it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub role_pending: bool,
     /// The journal length at which a stall escalation handed the conversation
     /// to the reviewer; the stall count starts from there.
     pub stall_handoff: usize,

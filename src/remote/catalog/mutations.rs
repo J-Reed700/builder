@@ -75,6 +75,13 @@ pub(super) enum ChatChange {
         model: Option<String>,
     },
     Escalate,
+    /// `/plan on` or `/plan off`, saved with the chat at once, so that what
+    /// goes by the saved mode without a run (a widget's tool call) follows the
+    /// person's choice. Refused, like every change, while the chat runs: a
+    /// running turn keeps the mode it began in.
+    PlanMode {
+        on: bool,
+    },
     Undo {
         expected_tip: i64,
         #[serde(default = "one")]
@@ -237,6 +244,7 @@ pub(super) fn apply(
         }
         ChatChange::SwitchProfile { profile, model } => switch(shared, store, id, &profile, model)?,
         ChatChange::Escalate => escalate(shared, store, id)?,
+        ChatChange::PlanMode { on } => plan_mode(shared, store, id, on)?,
         ChatChange::Undo {
             expected_tip,
             turns,
@@ -364,6 +372,32 @@ pub(super) fn escalate(shared: &Shared, store: &mut Store, id: &str) -> Result<V
         }
         Err(NotEscalated::Store(error)) => Err(error.into()),
     }
+}
+
+/// `/plan on` or `/plan off` for a chat ([`Session::plan_mode_stored`]),
+/// routed as every run of the chat is.
+///
+/// [`Session::plan_mode_stored`]: builder_app::session::Session::plan_mode_stored
+fn plan_mode(shared: &Shared, store: &mut Store, id: &str, on: bool) -> Result<Value, ApiError> {
+    let options = &shared.options;
+    let stored = store.session(id)?;
+    let Admitted { config, chat, .. } =
+        Admitted::open(options, Some((&*store, id)), &stored.workspace, |_| {
+            Some(options.chat_profile(&stored).to_owned())
+        })?;
+    let mut state = chat.session(options, &config, store, id)?;
+    match state.plan_mode_stored(store, id, on) {
+        Ok(crossed) => {
+            if crossed {
+                shared.end_grants(id);
+            }
+        }
+        Err(NotSwitched::Refused(error)) => {
+            return Err(ApiError::conflict(format!("{error:#}")));
+        }
+        Err(NotSwitched::Store(error)) => return Err(error.into()),
+    }
+    Ok(session::view(options, &config, store, &store.session(id)?)?)
 }
 
 /// What [`undo`] takes back.

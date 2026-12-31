@@ -2,11 +2,11 @@
 //! `review_panel` and no `routing.reviewer` are configured).
 
 use super::panel::prepare_brief;
-use crate::interactive::{driver::drive_foreground, start_idle_work};
+use crate::interactive::{driver::drive_foreground, mark_turn, start_idle_work};
 use anyhow::{Result, ensure};
 use builder::terminal::ui;
 use builder_app::{
-    agent::{Agent, pending},
+    agent::{Agent, in_journal, pending},
     maintenance::{self, IdleWorker},
     review::{self, intake},
     session,
@@ -47,6 +47,9 @@ pub(super) async fn run_single_review(
         .map(|worktree| worktree.workspace_root());
     let saved = review::enter(agent, brief, checkout.as_deref())?;
     let submitted = agent.submit(store, &prompt);
+    if in_journal(&submitted) {
+        mark_turn(store, &agent.session);
+    }
     state.person_sent(&submitted);
     let result = match submitted {
         Ok(()) => {

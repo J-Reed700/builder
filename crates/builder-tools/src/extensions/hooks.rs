@@ -5,7 +5,9 @@
 //! a trusted workspace only (see [`builder_config::trust`]), `<workspace>/.builder/hooks.toml`.
 //! Absent files are skipped so default execution is a zero-overhead no-op. A
 //! configured file that cannot be read, parsed, or validated fails closed: every
-//! blocking hook check refuses execution until it is fixed.
+//! blocking hook check refuses execution until it is fixed. A field no hook has
+//! fails a hook that can block, since the guard may not do what was meant, and
+//! only warns for one that cannot.
 //!
 //! Supported lifecycle events:
 //! - `SessionStart` (`[[session_start]]`): runs when a session opens.
@@ -39,9 +41,9 @@ use anyhow::{Context, Result, ensure};
 use builder_config::{Gated, trust::HOOKS_FILE};
 use builder_core::text::{ELLIPSIS, clip_marked};
 use globset::{Glob, GlobSet, GlobSetBuilder};
-use serde::Deserialize;
+use serde::{Deserialize, de::IgnoredAny};
 use serde_json::{Value, json};
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{collections::BTreeMap, path::Path, process::Stdio, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const DEFAULT_PRE_TIMEOUT_SECS: u64 = 10;
@@ -136,7 +138,6 @@ pub struct HookConfig {
 /// `[[user_prompt_submit]]`, `[[stop]]`, `[[subagent_stop]]`,
 /// `[[pre_compact]]`, `[[notification]]`).
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct LifecycleHook {
     pub name: String,
     /// Optional case-insensitive filter matched against event-specific subject
@@ -153,7 +154,14 @@ pub struct LifecycleHook {
     /// (applicable to blocking events such as `UserPromptSubmit` and `PreCompact`).
     #[serde(default)]
     pub fail_open: bool,
+    /// Fields no hook has: an error for an event that can block, a warning for
+    /// the others.
+    #[serde(flatten)]
+    unknown: UnknownFields,
 }
+
+/// The fields of a hook entry that are not a hook's, by name.
+type UnknownFields = BTreeMap<String, IgnoredAny>;
 
 /// One `[[pre_tool_use]]` hook entry.
 #[derive(Debug, Clone, Deserialize)]
@@ -180,7 +188,6 @@ pub struct PreToolHook {
 
 /// One `[[post_tool_use]]` hook entry.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PostToolHook {
     pub name: String,
     /// Tool names this hook applies to (e.g. `["write_file", "edit_file", "multi_edit", "apply_patch"]`).
@@ -198,6 +205,13 @@ pub struct PostToolHook {
     /// Run even when the tool itself failed (default false: only on success).
     #[serde(default)]
     pub run_on_error: bool,
+    /// Accepted so that both tool hooks take it. The tool has already run, so
+    /// an error or timeout here never blocks, whatever this says.
+    #[serde(default)]
+    pub fail_open: bool,
+    /// Fields no hook has, which only warn: this hook cannot block.
+    #[serde(flatten)]
+    unknown: UnknownFields,
 }
 
 /// Invocation metadata supplied to `PreToolUse` and `PostToolUse` hooks.
@@ -274,6 +288,8 @@ pub struct HookRunner {
     /// Why a configured hooks file could not be honored. While set, every
     /// `PreToolUse` check blocks: an unreadable guard must not mean no guard.
     load_error: Option<String>,
+    /// What was ignored in hooks that are honored all the same.
+    warnings: Vec<String>,
 }
 
 /// Hook name reported when a broken configuration blocks a call.
@@ -299,6 +315,7 @@ impl HookRunner {
             pre_matchers: matchers.pre,
             post_matchers: matchers.post,
             load_error: None,
+            warnings: matchers.warnings,
         })
     }
 
@@ -325,6 +342,7 @@ impl HookRunner {
         let mut pre_matchers = Vec::new();
         let mut post_matchers = Vec::new();
         let mut errors = Vec::new();
+        let mut warnings = Vec::new();
         let mut absorb = |loaded: Result<Self>, path: &Path| match loaded {
             Ok(runner) => {
                 combined.session_start.extend(runner.config.session_start);
@@ -340,6 +358,12 @@ impl HookRunner {
                 combined.notification.extend(runner.config.notification);
                 pre_matchers.extend(runner.pre_matchers);
                 post_matchers.extend(runner.post_matchers);
+                warnings.extend(
+                    runner
+                        .warnings
+                        .iter()
+                        .map(|warning| format!("{}: {warning}", path.display())),
+                );
             }
             Err(error) => errors.push(format!("{}: {error:#}", path.display())),
         };
@@ -365,7 +389,13 @@ impl HookRunner {
             pre_matchers,
             post_matchers,
             load_error: (!errors.is_empty()).then(|| errors.join("; ")),
+            warnings,
         }
+    }
+
+    /// What was ignored in hooks that are honored all the same, for the user.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
     }
 
     /// Why the configured hooks could not be honored, if they could not.
@@ -866,9 +896,14 @@ fn compile_globs(hook_name: &str, patterns: &[String]) -> Result<Option<GlobSet>
 struct CompiledMatchers {
     pre: Vec<Option<GlobSet>>,
     post: Vec<Option<GlobSet>>,
+    warnings: Vec<String>,
 }
 
-fn validate_lifecycle_hooks(event: HookEvent, hooks: &[LifecycleHook]) -> Result<()> {
+fn validate_lifecycle_hooks(
+    event: HookEvent,
+    hooks: &[LifecycleHook],
+    warnings: &mut Vec<String>,
+) -> Result<()> {
     let label = event.display_name();
     for h in hooks {
         ensure!(
@@ -880,18 +915,32 @@ fn validate_lifecycle_hooks(event: HookEvent, hooks: &[LifecycleHook]) -> Result
             "{label} hook '{}' command cannot be empty",
             h.name
         );
+        check_unknown_fields(event, &h.name, &h.unknown, warnings)?;
     }
     Ok(())
 }
 
 fn validate_and_compile(config: &HookConfig) -> Result<CompiledMatchers> {
-    validate_lifecycle_hooks(HookEvent::SessionStart, &config.session_start)?;
-    validate_lifecycle_hooks(HookEvent::SessionEnd, &config.session_end)?;
-    validate_lifecycle_hooks(HookEvent::UserPromptSubmit, &config.user_prompt_submit)?;
-    validate_lifecycle_hooks(HookEvent::Stop, &config.stop)?;
-    validate_lifecycle_hooks(HookEvent::SubagentStop, &config.subagent_stop)?;
-    validate_lifecycle_hooks(HookEvent::PreCompact, &config.pre_compact)?;
-    validate_lifecycle_hooks(HookEvent::Notification, &config.notification)?;
+    let mut warnings = Vec::new();
+    validate_lifecycle_hooks(
+        HookEvent::SessionStart,
+        &config.session_start,
+        &mut warnings,
+    )?;
+    validate_lifecycle_hooks(HookEvent::SessionEnd, &config.session_end, &mut warnings)?;
+    validate_lifecycle_hooks(
+        HookEvent::UserPromptSubmit,
+        &config.user_prompt_submit,
+        &mut warnings,
+    )?;
+    validate_lifecycle_hooks(HookEvent::Stop, &config.stop, &mut warnings)?;
+    validate_lifecycle_hooks(
+        HookEvent::SubagentStop,
+        &config.subagent_stop,
+        &mut warnings,
+    )?;
+    validate_lifecycle_hooks(HookEvent::PreCompact, &config.pre_compact, &mut warnings)?;
+    validate_lifecycle_hooks(HookEvent::Notification, &config.notification, &mut warnings)?;
     let mut pre = Vec::with_capacity(config.pre_tool_use.len());
     for h in &config.pre_tool_use {
         ensure!(
@@ -916,9 +965,34 @@ fn validate_and_compile(config: &HookConfig) -> Result<CompiledMatchers> {
             "PostToolUse hook '{}' command cannot be empty",
             h.name
         );
+        check_unknown_fields(HookEvent::PostToolUse, &h.name, &h.unknown, &mut warnings)?;
         post.push(compile_globs(&h.name, &h.path_globs)?);
     }
-    Ok(CompiledMatchers { pre, post })
+    Ok(CompiledMatchers {
+        pre,
+        post,
+        warnings,
+    })
+}
+
+/// Refuse the `unknown` fields of a hook that can block: a misspelled filter
+/// would guard something else than was meant. In any other hook they are
+/// ignored with a warning, since refusing the file refuses every tool call.
+fn check_unknown_fields(
+    event: HookEvent,
+    name: &str,
+    unknown: &UnknownFields,
+    warnings: &mut Vec<String>,
+) -> Result<()> {
+    for field in unknown.keys() {
+        let problem = format!(
+            "unknown field `{field}` in {} hook '{name}'",
+            event.display_name()
+        );
+        ensure!(!event.can_block(), "{problem}");
+        warnings.push(format!("ignored {problem}"));
+    }
+    Ok(())
 }
 
 fn matches_lifecycle_matcher(matcher: Option<&str>, target: Option<&str>) -> bool {
@@ -1656,7 +1730,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unknown_hook_config_fields_fail_closed() {
+    async fn unknown_fields_of_hooks_that_can_block_fail_closed() {
         // Typo like `paths` instead of `path_globs` must be rejected rather than silently ignored.
         for (label, toml_src) in [
             (
@@ -1664,12 +1738,12 @@ mod tests {
                 "[[pre_tool_use]]\nname = \"g\"\npaths = [\"secrets/**\"]\ncommand = \"exit 2\"\n",
             ),
             (
-                "post_tool_use unknown field",
-                "[[post_tool_use]]\nname = \"p\"\npaths = [\"*.rs\"]\ncommand = \"true\"\n",
+                "user_prompt_submit unknown field",
+                "[[user_prompt_submit]]\nname = \"u\"\nmatchers = \"*\"\ncommand = \"true\"\n",
             ),
             (
-                "lifecycle unknown field",
-                "[[stop]]\nname = \"s\"\nmatchers = \"*\"\ncommand = \"true\"\n",
+                "pre_compact unknown field",
+                "[[pre_compact]]\nname = \"c\"\nfail_opn = true\ncommand = \"true\"\n",
             ),
             ("top-level unknown field", "unknown_table = []\n"),
         ] {
@@ -1704,6 +1778,35 @@ mod tests {
             matches!(&decision, PreToolDecision::Block { hook, .. } if hook == INVALID_CONFIG_HOOK),
             "{decision:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn unknown_fields_of_hooks_that_cannot_block_only_warn() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("hooks.toml");
+        std::fs::write(
+            &user,
+            "[[post_tool_use]]\nname = \"check\"\nfail_open = true\npaths = [\"*.rs\"]\ncommand = \"exit 1\"\n\
+             [[stop]]\nname = \"done\"\nmatchers = { a = \"b\" }\ncommand = \"true\"\n",
+        )
+        .unwrap();
+        let runner = HookRunner::load_from(Some(&user), &Gated::Absent);
+        assert_eq!(runner.load_error(), None);
+        assert_eq!(runner.lifecycle_hooks(HookEvent::Stop).len(), 1);
+        assert!(runner.post_hooks()[0].fail_open);
+
+        let warnings = runner.warnings();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings.iter().all(|w| w.contains("hooks.toml: ignored")));
+        assert!(warnings[0].contains("`matchers` in Stop hook 'done'"));
+        assert!(warnings[1].contains("`paths` in PostToolUse hook 'check'"));
+
+        let decision = runner.run_pre_tool_use(dir.path(), &shell_ctx()).await;
+        assert_eq!(decision, PreToolDecision::Allow);
+        let feedback = runner
+            .run_post_tool_use(dir.path(), &shell_ctx(), true, "")
+            .await;
+        assert_eq!(feedback[0].exit_code, Some(1));
     }
 
     #[tokio::test]

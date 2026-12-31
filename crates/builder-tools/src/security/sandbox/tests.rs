@@ -1434,14 +1434,15 @@ fn sandbox_binds_normalize_relative_paths_and_dotdot_in_missing_tails() {
     policy.extra_rw_binds.push(dotdot_bind);
 
     let profile = seatbelt_profile(ws.path(), &policy, tmp.path(), None).unwrap();
-    let expected_rel = format!(
-        "(allow file-write* (subpath \"{}\"))",
-        cwd.join("nonexistent-sandbox-bind/sub").display()
-    );
-    let expected_target = format!(
-        "(allow file-write* (subpath \"{}\"))",
-        base.join("target").display()
-    );
+    // The profile quotes a path as a string, so Windows separators are doubled.
+    let allows_writes = |path: &Path| {
+        let quoted = path.display().to_string().replace('\\', "\\\\");
+        format!("(allow file-write* (subpath \"{quoted}\"))")
+    };
+    let expected_rel = allows_writes(&canonical_mount_path(Path::new(
+        "nonexistent-sandbox-bind/sub",
+    )));
+    let expected_target = allows_writes(&base.join("target"));
     assert!(
         profile.contains(&expected_rel),
         "relative bind must be made absolute in Seatbelt profile: {profile}"

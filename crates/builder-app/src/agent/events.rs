@@ -23,7 +23,13 @@ pub enum AgentEvent {
     /// source-backed user memory extraction). Already persisted to the session
     /// usage ledger; kept separate from `AgentEvent::Model(Event::Usage)` so
     /// auxiliary calls never overwrite main-turn context meters or telemetry.
-    AuxiliaryUsage(builder_core::domain::protocol::Usage),
+    AuxiliaryUsage {
+        /// The model that answered, which can be the utility target's.
+        model: String,
+        /// Whether it runs on a local endpoint, which is what prices it.
+        local: bool,
+        usage: builder_core::domain::protocol::Usage,
+    },
     /// Canonical context-window accounting updated (request prepared, trimmed,
     /// calibrated, compacting, compacted, or model/profile/phase switched).
     ContextUpdated(builder_core::domain::context::ContextAccounting),

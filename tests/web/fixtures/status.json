@@ -36,9 +36,9 @@
       "tok_per_sec": null
     },
     "context": {
-      "conversation": 1503,
+      "conversation": 0,
       "images": 0,
-      "overhead": 6839,
+      "overhead": 0,
       "reserved_output": 16384,
       "window": 65536,
       "compact_at_percent": 75,
@@ -79,9 +79,9 @@
         "tok_per_sec": null
       },
       "context": {
-        "conversation": 1503,
+        "conversation": 0,
         "images": 0,
-        "overhead": 6839,
+        "overhead": 0,
         "reserved_output": 16384,
         "window": 65536,
         "compact_at_percent": 75,

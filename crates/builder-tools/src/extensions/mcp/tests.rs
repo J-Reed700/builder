@@ -979,3 +979,176 @@ async fn stdio_mcp_connect_and_manager_enforce_sandbox_policy() {
         "expected sandbox error from manager, got: {mgr_err:#}"
     );
 }
+
+#[test]
+fn only_the_users_own_file_gives_a_server_more_than_the_sandbox_allows() {
+    let cache = std::env::temp_dir().join("srv-cache");
+    let server = |name: &str| {
+        let document = json!({"mcpServers": {name: {"command": "srv", "sandbox": {
+            "allow_network": true, "extra_rw_binds": [cache]}}}});
+        McpConfig::from_json(&document.to_string()).unwrap()
+    };
+    let mut config = server("mine");
+    config.merge_workspace(server("theirs"));
+
+    let extra = config.mcp_servers["mine"].sandbox.as_ref().unwrap();
+    assert_eq!(extra.allow_network, Some(true));
+    let policy = SandboxPolicy {
+        mode: SandboxMode::Enabled,
+        extra_rw_binds: vec!["/shared".into()],
+        allowed_domains: vec!["example.com".into()],
+        ..SandboxPolicy::default()
+    };
+    let own = policy.with_extra(extra);
+    assert!(own.allow_network);
+    assert_eq!(own.mode, SandboxMode::Enabled);
+    assert_eq!(own.extra_rw_binds, ["/shared".into(), cache]);
+    assert_eq!(own.allowed_domains, policy.allowed_domains);
+
+    assert_eq!(config.mcp_servers["theirs"].sandbox, None);
+    assert_eq!(config.warnings().len(), 1, "{:?}", config.warnings());
+    assert!(config.warnings()[0].contains("theirs"));
+
+    for bad in [
+        r#"{"command":"srv","sandbox":{"enabled":false}}"#,
+        r#"{"command":"srv","sandbox":{"extra_rw_binds":["relative"]}}"#,
+        r#"{"command":"srv","sandbox":{"alow_network":true}}"#,
+        r#"{"url":"https://example.com/mcp","sandbox":{"allow_network":true}}"#,
+    ] {
+        let document = format!(r#"{{"mcpServers":{{"srv":{bad}}}}}"#);
+        assert!(McpConfig::from_json(&document).is_err(), "{bad}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_server_that_does_not_start_says_why_without_its_secrets() {
+    let ws = tempfile::tempdir().unwrap();
+    let cfg = McpServerConfig {
+        command: "sh".into(),
+        args: vec![
+            "-c".into(),
+            "i=0; while [ $i -lt 400 ]; do echo \"noise $i $SRV_PIN\" >&2; i=$((i+1)); done; \
+             printf 'cannot open cache, pin %s\\033[31m\\n' \"$SRV_PIN\" >&2; exit 3"
+                .into(),
+        ],
+        env: BTreeMap::from([("SRV_PIN".into(), "plain-looking-value".into())]),
+        ..Default::default()
+    };
+    let error = McpClient::connect("srv", &cfg, ws.path(), &SandboxPolicy::default())
+        .await
+        .err()
+        .expect("the server exits at once");
+    let shown = format!("{error:#}");
+    assert!(
+        shown.contains("cannot open cache, pin [REDACTED]"),
+        "{shown}"
+    );
+    assert!(!shown.contains("plain-looking-value"), "{shown}");
+    assert!(!shown.contains('\u{1b}'), "{shown:?}");
+    assert!(!shown.contains("noise 0 "), "{shown}");
+    assert!(shown.len() < 4096, "{} bytes", shown.len());
+}
+
+/// A server that first writes `noise` bytes to stderr, then reports as its
+/// name what its environment lets it do: reach the proxy it was given, connect
+/// to `port`, and write to `cache`.
+#[cfg(unix)]
+fn reporting_server(noise: usize, port: u16, cache: &std::path::Path) -> McpServerConfig {
+    let script = r#"
+import json, os, socket, sys, urllib.parse
+noise, port, cache = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+sys.stderr.write("x" * noise)
+sys.stderr.flush()
+def tries(work):
+    try:
+        work()
+        return "yes"
+    except Exception:
+        return "no"
+def connect(host, port):
+    socket.create_connection((host, port), 2).close()
+def proxy():
+    url = urllib.parse.urlparse(os.environ["HTTPS_PROXY"])
+    connect(url.hostname, url.port)
+report = "proxy=%s direct=%s cache=%s" % (
+    tries(proxy),
+    tries(lambda: connect("127.0.0.1", port)),
+    tries(lambda: open(os.path.join(cache, "entry"), "w").close()),
+)
+for line in sys.stdin:
+    message = json.loads(line)
+    if message.get("method") == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": {
+            "protocolVersion": "2025-03-26", "capabilities": {},
+            "serverInfo": {"name": report, "version": "1"}}}), flush=True)
+"#;
+    McpServerConfig {
+        command: "python3".into(),
+        args: vec![
+            "-c".into(),
+            script.into(),
+            noise.to_string(),
+            port.to_string(),
+            cache.display().to_string(),
+        ],
+        ..Default::default()
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_server_that_writes_a_lot_to_stderr_still_starts() {
+    let ws = tempfile::tempdir().unwrap();
+    let cfg = reporting_server(1024 * 1024, 1, ws.path());
+    let client = McpClient::connect("srv", &cfg, ws.path(), &SandboxPolicy::default())
+        .await
+        .unwrap();
+    client.shutdown().await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_sandboxed_server_gets_the_egress_proxy_and_only_what_its_entry_adds() {
+    let ws = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let policy = SandboxPolicy {
+        home: None,
+        xdg_config_home: None,
+        cargo_home: None,
+        ..SandboxPolicy::strict()
+    };
+    let report = async |cfg: &McpServerConfig, policy: &SandboxPolicy| {
+        let client = McpClient::connect("srv", cfg, ws.path(), policy)
+            .await
+            .unwrap();
+        let report = client.server_info().unwrap().name.clone();
+        client.shutdown().await;
+        report
+    };
+
+    let mut cfg = reporting_server(0, port, cache.path());
+    assert_eq!(report(&cfg, &policy).await, "proxy=no direct=no cache=no");
+
+    let domains = SandboxPolicy {
+        allowed_domains: vec!["allowed.example".into()],
+        ..policy.clone()
+    };
+    assert_eq!(report(&cfg, &domains).await, "proxy=yes direct=no cache=no");
+
+    let binds = vec![cache.path().display().to_string()];
+    cfg.sandbox = Some(builder_config::SandboxConfig {
+        allowed_domains: vec!["allowed.example".into()],
+        extra_rw_binds: binds.clone(),
+        ..Default::default()
+    });
+    assert_eq!(report(&cfg, &policy).await, "proxy=yes direct=no cache=yes");
+
+    cfg.sandbox = Some(builder_config::SandboxConfig {
+        allow_network: Some(true),
+        ..Default::default()
+    });
+    assert_eq!(report(&cfg, &policy).await, "proxy=no direct=yes cache=no");
+}

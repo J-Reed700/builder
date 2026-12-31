@@ -3,7 +3,7 @@
 //! A proposal is committed only after its transition applied, so a refused
 //! one leaves router, session and store as they were.
 
-use super::{ApplyTransition, Moved, Notice, Session, targets::HostFixesProfile};
+use super::{ApplyTransition, Moved, NotSwitched, Notice, Session, targets::HostFixesProfile};
 use crate::agent::{
     Agent, MacroPhaseRouter, RouteProposal, RouteTransition, changes_trust_boundary,
 };
@@ -147,39 +147,97 @@ impl Session {
             .resulting_profile(&running)
             .validate_effective()
             .map_err(NotEscalated::Refused)?;
-        let crossed = changes_trust_boundary(transition.same_endpoint);
-        if crossed {
-            let derived = self
-                .derive_switch(&transition.to_profile, None, false)
-                .map_err(NotEscalated::Refused)?;
-            derived.check_run().map_err(NotEscalated::Refused)?;
-            derived.save(store, session).map_err(NotEscalated::Store)?;
-            self.router
-                .commit(proposal)
-                .map_err(NotEscalated::Refused)?;
-            if let Some(notice) = derived.dropped_notice() {
-                self.notices.push(notice);
-            }
-            self.adopt(derived);
-        } else {
-            // The record is what the chat runs here: one saved on another
-            // profile than the host fixes moves to it, as its runs move it.
-            self.save_record(store, session)
-                .map_err(NotEscalated::Store)?;
-            self.router
-                .commit(proposal)
-                .map_err(NotEscalated::Refused)?;
-        }
-        // Saved after the record, so the routing never says review while the
-        // chat's record still names the profile it left.
-        self.saved
-            .save_routing(store, session, &self.router)
-            .map_err(NotEscalated::Store)?;
+        let crossed = self.commit_stored(store, session, proposal)?;
+        self.save_stored_routing(store, session)?;
         Ok(Escalated {
             profile: transition.to_profile,
             model: transition.to_model,
             crossed,
         })
+    }
+
+    /// `/plan on` or `/plan off` for a chat kept in the store, which has no
+    /// agent to move, as [`Self::escalate_stored`] is `/escalate` for one: a
+    /// phase whose role is on another endpoint moves the chat's record there,
+    /// and the chat's next run takes the role's model up. Returns whether the
+    /// chat's approvals ended with a move to another endpoint.
+    pub fn plan_mode_stored(
+        &mut self,
+        store: &mut (impl SessionProfileRepository + RoutingRepository),
+        session: &str,
+        on: bool,
+    ) -> Result<bool, NotSwitched> {
+        if self.router.plan_mode() == on {
+            return Ok(false);
+        }
+        let proposal = self
+            .router
+            .propose_plan_mode(on)
+            .map_err(NotSwitched::Refused)?;
+        if let Some(transition) = proposal.transition() {
+            transition
+                .resulting_profile(&self.running())
+                .validate_effective()
+                .map_err(NotSwitched::Refused)?;
+        }
+        let crossed = self.commit_stored(store, session, proposal)?;
+        self.router.leave_role_to_next_run();
+        self.save_stored_routing(store, session)?;
+        Ok(crossed)
+    }
+
+    /// Commit `proposal` on a chat kept in the store, its record moved with
+    /// it. Returns whether it moved to another endpoint. The routing is the
+    /// caller's to save, after the record, so that it never names a phase
+    /// while the chat's record still names the profile it left.
+    fn commit_stored(
+        &mut self,
+        store: &mut impl SessionProfileRepository,
+        session: &str,
+        proposal: RouteProposal,
+    ) -> Result<bool, NotSwitched> {
+        let moved_to = proposal
+            .transition()
+            .filter(|transition| changes_trust_boundary(transition.same_endpoint))
+            .map(|transition| transition.to_profile.clone());
+        let Some(profile) = moved_to else {
+            // The record is what the chat runs here: one saved on another
+            // profile than the host fixes moves to it, as its runs move it.
+            self.save_record(store, session)
+                .map_err(NotSwitched::Store)?;
+            self.router.commit(proposal).map_err(NotSwitched::Refused)?;
+            return Ok(false);
+        };
+        let derived = self
+            .derive_switch(&profile, None, false)
+            .map_err(NotSwitched::Refused)?;
+        derived.check_run().map_err(NotSwitched::Refused)?;
+        derived.save(store, session).map_err(NotSwitched::Store)?;
+        self.router.commit(proposal).map_err(NotSwitched::Refused)?;
+        if let Some(notice) = derived.dropped_notice() {
+            self.notices.push(notice);
+        }
+        self.adopt(derived);
+        Ok(true)
+    }
+
+    fn save_stored_routing(
+        &mut self,
+        store: &mut impl RoutingRepository,
+        session: &str,
+    ) -> Result<(), NotSwitched> {
+        self.saved
+            .save_routing(store, session, &self.router)
+            .map_err(NotSwitched::Store)
+    }
+}
+
+impl From<NotSwitched> for NotEscalated {
+    fn from(refusal: NotSwitched) -> Self {
+        match refusal {
+            NotSwitched::Refused(error) => Self::Refused(error),
+            NotSwitched::Store(error) => Self::Store(error),
+        }
     }
 }
 

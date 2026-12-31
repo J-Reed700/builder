@@ -56,6 +56,7 @@ use builder_app::{
 };
 use builder_config::{self as config, Config, ProfileOverrides, Stack, TypedFlags};
 use builder_core::domain::protocol::{Message, Role};
+use builder_core::domain::session::TurnRepository;
 use builder_provider::Endpoint;
 use builder_store::Store;
 use console::style;
@@ -428,9 +429,19 @@ pub(crate) fn prepare_images<P>(
     }
 }
 
-/// Format the user transcript card for a durably submitted prompt: hides raw
-/// expanded `<attached_file>` bodies behind a compact badge while keeping the
-/// person's prompt text intact.
+/// The turn the session's latest message from a user started, for the
+/// full-screen transcript: what is shown from here on is taken back with it.
+pub(crate) fn mark_turn(store: &Store, session: &str) {
+    if tui::is_active()
+        && let Ok(seq) = store.rewind_cutoff_seq(session, 1)
+    {
+        tui::mark_turn(seq);
+    }
+}
+
+/// The card of a saved message the composer did not show itself, such as a
+/// queued one: hides raw expanded `<attached_file>` bodies behind a compact
+/// badge while keeping the person's prompt text intact.
 fn user_card_text(prepared: &images::Prepared) -> String {
     let typed = prepared
         .text
@@ -467,12 +478,14 @@ fn user_card_text(prepared: &images::Prepared) -> String {
 
 /// Send the message with optional per-turn runtime context (e.g. from
 /// `UserPromptSubmit` hooks), pushing the user card in TUI mode once durably
-/// committed and printing one transcript line per attached picture.
+/// committed and printing one transcript line per attached picture. `shown` is
+/// the card's text when the person saw something shorter than what is sent.
 pub(crate) fn submit_prepared_with_context<P: builder_provider::Provider>(
     agent: &Agent<P>,
     store: &mut Store,
     prepared: images::Prepared,
     context: Option<&str>,
+    shown: Option<&str>,
 ) -> Result<()> {
     let submitted = agent.submit_with_images_and_context(
         store,
@@ -482,7 +495,8 @@ pub(crate) fn submit_prepared_with_context<P: builder_provider::Provider>(
     );
     if builder_app::agent::in_journal(&submitted) {
         if tui::is_active() {
-            tui::push_user_message(user_card_text(&prepared));
+            mark_turn(store, &agent.session);
+            tui::push_user_message(shown.map_or_else(|| user_card_text(&prepared), str::to_owned));
         }
         for image in &prepared.images {
             if tui::is_active() {

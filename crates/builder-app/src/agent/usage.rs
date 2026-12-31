@@ -7,6 +7,7 @@
 //! Every model call goes through these two: a run's rounds, a subagent's
 //! rounds and report, compaction, user-memory handoffs, memory extraction and
 //! research analysis.
+use crate::agent::{Agent, AgentEvent};
 use anyhow::Result;
 use builder_config::Profile;
 use builder_core::domain::protocol::{Message, Usage};
@@ -14,6 +15,18 @@ use builder_core::domain::usage::UsageRepository;
 use builder_provider::{Event, Provider};
 use serde_json::Value;
 use std::cell::RefCell;
+
+impl<P: Provider> Agent<P> {
+    /// The report of a call this agent made beside the conversation, for
+    /// whoever counts what a run spends.
+    pub(super) fn auxiliary_usage(&self, usage: Usage) -> AgentEvent {
+        AgentEvent::AuxiliaryUsage {
+            model: self.profile.model.clone(),
+            local: self.profile.is_local(),
+            usage,
+        }
+    }
+}
 
 /// The usage reports of one model call, to record once the call is over.
 #[derive(Default)]

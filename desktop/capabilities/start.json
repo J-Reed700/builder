@@ -2,5 +2,11 @@
   "identifier": "start",
   "description": "The window that asks which project to open.",
   "webviews": ["start"],
-  "permissions": ["allow-start-projects", "allow-start-open"]
+  "permissions": [
+    "allow-start-projects",
+    "allow-start-open",
+    "allow-start-pin-project",
+    "allow-start-remove-project",
+    "allow-start-reveal"
+  ]
 }

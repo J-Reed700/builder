@@ -43,9 +43,12 @@ use uuid::Uuid;
 const MAX_RESOURCE_BYTES: usize = 128 * 1024;
 const MAX_PENDING_MCP_APPROVALS: usize = 32;
 const APPROVAL_TTL: Duration = Duration::from_secs(120);
-/// The page and the gateway give up on a request after 12 seconds, so a tool
-/// that takes longer has to be reported before that.
+/// The page and the gateway give up on a request after 12 seconds, so whatever
+/// takes longer has to be reported before that. One deadline for the whole
+/// request: the hooks, reaching the server, and the tool.
 const MCP_CALL_TIMEOUT: Duration = Duration::from_secs(9);
+
+const PLAN_MODE_REFUSAL: &str = "MCP app tool calls are disabled in plan mode";
 
 pub(super) struct McpAppApprovalPending {
     pub id: String,
@@ -54,6 +57,8 @@ pub(super) struct McpAppApprovalPending {
     pub tool: String,
     pub description: String,
     pub arguments: Value,
+    /// The mode the call was asked for in, for the check once it is approved.
+    mode: ApprovalMode,
     pub created_at: Instant,
 }
 
@@ -503,6 +508,22 @@ fn evaluate_policy(
     }
 }
 
+/// [`static_decide`] off the async threads.
+async fn static_decision(
+    shared: &Arc<Shared>,
+    session: Option<String>,
+    mode: ApprovalMode,
+    client_plan_mode: bool,
+    action: Action,
+) -> Result<StaticDecision, ApiError> {
+    let shared = Arc::clone(shared);
+    tokio::task::spawn_blocking(move || {
+        static_decide(&shared, session.as_deref(), mode, client_plan_mode, &action)
+    })
+    .await
+    .map_err(|_| ApiError::internal("Policy check failed"))?
+}
+
 /// Full decision pipeline for a widget's MCP tool call: canonical workspace
 /// permission rules, persisted plan mode & lock, `PreToolUse` hooks, and
 /// session/config [`PermissionPolicy`].
@@ -513,28 +534,18 @@ async fn decide(
     client_plan_mode: bool,
     mut action: Action,
 ) -> Result<(PolicyDecision, Action, Option<String>), ApiError> {
-    let shared_for_static = Arc::clone(shared);
-    let session_for_static = session.clone();
-    let action_for_static = action.clone();
-    let static_outcome = tokio::task::spawn_blocking(move || {
-        static_decide(
-            &shared_for_static,
-            session_for_static.as_deref(),
-            mode,
-            client_plan_mode,
-            &action_for_static,
-        )
-    })
-    .await
-    .map_err(|_| ApiError::internal("Policy check failed"))??;
+    let static_outcome = static_decision(
+        shared,
+        session.clone(),
+        mode,
+        client_plan_mode,
+        action.clone(),
+    )
+    .await?;
 
     let (workspace, permissions, mut force_prompt) = match static_outcome {
         StaticDecision::PlanMode => {
-            return Ok((
-                PolicyDecision::Deny,
-                action,
-                Some("MCP app tool calls are disabled in plan mode".into()),
-            ));
+            return Ok((PolicyDecision::Deny, action, Some(PLAN_MODE_REFUSAL.into())));
         }
         StaticDecision::Deny => return Ok((PolicyDecision::Deny, action, None)),
         StaticDecision::Proceed {
@@ -616,11 +627,17 @@ async fn call_tool(
         name: format!("mcp__{}__{tool}", body.server),
         arguments: arguments.clone(),
     };
-    let (decision, effective_action, deny_reason) =
-        match decide(&shared, body.session.clone(), mode, body.plan_mode, action).await {
-            Ok(outcome) => outcome,
-            Err(error) => return error.into_response(),
-        };
+    let deadline = tokio::time::Instant::now() + MCP_CALL_TIMEOUT;
+    let decided = tokio::time::timeout_at(
+        deadline,
+        decide(&shared, body.session.clone(), mode, body.plan_mode, action),
+    )
+    .await;
+    let (decision, effective_action, deny_reason) = match decided {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(error)) => return error.into_response(),
+        Err(_) => return not_run("its hooks").into_response(),
+    };
     let (effective_server, effective_tool, effective_arguments) = match &effective_action {
         Action::McpTool { name, arguments } => match parse_namespaced_tool(name) {
             Some((srv, tl)) => (srv.to_owned(), tl.to_owned(), arguments.clone()),
@@ -658,6 +675,7 @@ async fn call_tool(
                         tool: effective_tool.clone(),
                         description: description.clone(),
                         arguments: effective_arguments,
+                        mode,
                         created_at: now,
                     },
                 );
@@ -681,6 +699,7 @@ async fn call_tool(
                 &effective_server,
                 &effective_tool,
                 effective_arguments,
+                deadline,
             )
             .await
             {
@@ -705,14 +724,77 @@ fn format_tool_result(
     })
 }
 
+/// The time a widget may wait ran out on `what` before the tool was called.
+fn not_run(what: &str) -> ApiError {
+    ApiError::timed_out(format!(
+        "The tool was not run: {what} took longer than the {} seconds a widget may wait.",
+        MCP_CALL_TIMEOUT.as_secs()
+    ))
+}
+
+/// Run a call the person approved, if it is still allowed: the rules, the
+/// chat's lock and its plan mode may have changed while it waited. The hooks
+/// have judged this very call and are not run again.
+async fn run_approved(
+    shared: &Arc<Shared>,
+    pending: McpAppApprovalPending,
+) -> Result<Value, ApiError> {
+    let deadline = tokio::time::Instant::now() + MCP_CALL_TIMEOUT;
+    let action = Action::McpTool {
+        name: format!("mcp__{}__{}", pending.server, pending.tool),
+        arguments: pending.arguments.clone(),
+    };
+    let session = pending.session_id;
+    let check = static_decision(shared, session.clone(), pending.mode, false, action.clone());
+    let allowed = match tokio::time::timeout_at(deadline, check)
+        .await
+        .map_err(|_| not_run("checking the rules"))??
+    {
+        StaticDecision::PlanMode => return Err(ApiError::forbidden(PLAN_MODE_REFUSAL)),
+        StaticDecision::Deny => false,
+        // That the policy would ask is answered: only a refusal counts.
+        StaticDecision::Proceed {
+            workspace,
+            permissions,
+            ..
+        } => {
+            evaluate_policy(
+                shared,
+                session.as_deref(),
+                pending.mode,
+                workspace.root(),
+                &permissions,
+                &action,
+                false,
+            ) != PolicyDecision::Deny
+        }
+    };
+    if !allowed {
+        return Err(ApiError::forbidden(
+            "MCP app tool call was not run: it is no longer allowed since it was asked for",
+        ));
+    }
+    run_tool(
+        shared,
+        &pending.server,
+        &pending.tool,
+        pending.arguments,
+        deadline,
+    )
+    .await
+}
+
 async fn run_tool(
     shared: &Shared,
     server: &str,
     tool: &str,
     arguments: Value,
+    deadline: tokio::time::Instant,
 ) -> Result<Value, ApiError> {
-    let manager = get_mcp_manager(shared).await?;
-    let output = tokio::time::timeout(MCP_CALL_TIMEOUT, manager.call_tool(server, tool, arguments))
+    let manager = tokio::time::timeout_at(deadline, get_mcp_manager(shared))
+        .await
+        .map_err(|_| not_run("the MCP servers"))??;
+    let output = tokio::time::timeout_at(deadline, manager.call_tool(server, tool, arguments))
         .await
         .map_err(|_| {
             ApiError::timed_out(format!(
@@ -763,8 +845,7 @@ pub(super) async fn try_answer_approval(shared: &Arc<Shared>, raw_body: &[u8]) -
         return Some(Json(json!({ "accepted": true, "status": "denied" })).into_response());
     }
 
-    let result = run_tool(shared, &pending.server, &pending.tool, pending.arguments).await;
-    Some(match result {
+    Some(match run_approved(shared, pending).await {
         Ok(result) => Json(json!({ "accepted": true, "status": "completed", "result": result }))
             .into_response(),
         Err(error) => error.into_response(),
@@ -777,7 +858,7 @@ mod tests {
     use crate::remote::{RemoteControl, RemoteOptions};
     use builder_core::domain::{
         routing::{MacroPhase, RoutingRecord, RoutingRepository},
-        session::SessionRepository,
+        session::{SessionApproval, SessionRepository, SessionStateRepository},
     };
     use builder_tools::extensions::mcp::McpCallOutput;
 
@@ -820,6 +901,7 @@ mod tests {
                     escalated: false,
                     reviewing: false,
                     review_profile: None,
+                    role_pending: false,
                     stall_handoff: 0,
                     workflow: None,
                 },
@@ -921,6 +1003,112 @@ mod tests {
             PolicyDecision::Allow,
             "workspace_root must be set on session policy so workspace-relative rules match"
         );
+    }
+
+    fn widget_call(session: Option<&str>, approval: &str) -> Json<CallToolRequest> {
+        Json(CallToolRequest {
+            server: "demo".into(),
+            tool: "ping".into(),
+            arguments: json!({}),
+            session: session.map(str::to_owned),
+            approval: approval.into(),
+            plan_mode: false,
+        })
+    }
+
+    /// The status and JSON body of a response.
+    async fn read(response: Response) -> (StatusCode, Value) {
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    /// Time stands still except where the call waits, so the first of the
+    /// timers to run out is the one the page would have met.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn slow_hooks_end_a_call_before_the_page_gives_up_on_it() {
+        let ws = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let cfg = tempfile::tempdir().unwrap();
+        std::fs::write(
+            cfg.path().join("hooks.toml"),
+            "[[pre_tool_use]]\nname = \"slow\"\ncommand = \"sleep 60\"\ntimeout_secs = 60\n",
+        )
+        .unwrap();
+        let control = test_shared(ws.path(), home.path(), cfg.path());
+        let started = tokio::time::Instant::now();
+        let response = call_tool(State(control.shared.clone()), widget_call(None, "trust")).await;
+        let (status, body) = read(response).await;
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("was not run"),
+            "{body}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(12));
+    }
+
+    #[tokio::test]
+    async fn an_approved_call_is_judged_again_before_it_runs() {
+        type Change = fn(&mut Store, &str, &std::path::Path);
+        let changes: [(&str, Change); 4] = [
+            ("nothing", |_, _, _| {}),
+            ("a deny rule", |_, _, cfg| {
+                let mut config = Config::default();
+                config.permissions.deny_tools = vec!["mcp__demo__ping".into()];
+                config.save(cfg).unwrap();
+            }),
+            ("plan mode", |store, session, _| {
+                let record = RoutingRecord {
+                    home: None,
+                    phase: MacroPhase::Plan,
+                    plan_mode: true,
+                    escalated: false,
+                    reviewing: false,
+                    review_profile: None,
+                    role_pending: false,
+                    stall_handoff: 0,
+                    workflow: None,
+                };
+                store.save_routing(session, &record).unwrap();
+            }),
+            ("a lock", |store, session, _| {
+                let approval = SessionApproval {
+                    mode: ApprovalMode::ReadOnly,
+                    locked: true,
+                };
+                store.save_approval(session, &approval).unwrap();
+            }),
+        ];
+        for (what, change) in changes {
+            let ws = tempfile::tempdir().unwrap();
+            let home = tempfile::tempdir().unwrap();
+            let cfg = tempfile::tempdir().unwrap();
+            let control = test_shared(ws.path(), home.path(), cfg.path());
+            let mut store = Store::open(home.path()).unwrap();
+            let session = store.create("chat", "local", ws.path(), "system").unwrap();
+            let asked = call_tool(
+                State(control.shared.clone()),
+                widget_call(Some(&session), "ask"),
+            );
+            let (status, body) = read(asked.await).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{what}: {body}");
+
+            change(&mut store, &session, cfg.path());
+            let answer = json!({"run_id": "", "approval_id": body["approval_id"], "allow": true})
+                .to_string();
+            let answered = try_answer_approval(&control.shared, answer.as_bytes()).await;
+            let (status, body) = read(answered.unwrap()).await;
+            // The server is not configured, so a call let through is a conflict.
+            let expected = if what == "nothing" {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::FORBIDDEN
+            };
+            assert_eq!(status, expected, "{what}: {body}");
+        }
     }
 
     #[test]

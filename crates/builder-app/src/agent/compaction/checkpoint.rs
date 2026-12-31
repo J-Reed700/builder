@@ -222,16 +222,21 @@ pub(super) fn collect_retained_messages(
     retained
 }
 
+/// The request that summarizes the start of `remaining`, as much of it as fits,
+/// and how many bytes that is. `closing` comes after the fragment: with only
+/// the system prompt to say what the data is for, a model that has just read a
+/// very long transcript can carry on writing it instead.
 pub(super) fn build_fragment_request(
     instructions: &str,
     header: &str,
     remaining: &str,
+    closing: &str,
     reserved: usize,
     context_tokens: usize,
 ) -> Result<(Vec<Message>, usize)> {
     let base = vec![
         Message::text(Role::System, instructions),
-        Message::text(Role::User, header),
+        Message::text(Role::User, format!("{header}{closing}")),
     ];
     let available =
         context_tokens.saturating_sub(reserved + estimate_tokens(&base) + CONTEXT_HEADROOM);
@@ -255,7 +260,10 @@ pub(super) fn build_fragment_request(
         ensure!(end > 0, "Compaction cannot fit a transcript fragment");
         let request = vec![
             base[0].clone(),
-            Message::text(Role::User, format!("{header}{}", &remaining[..end])),
+            Message::text(
+                Role::User,
+                format!("{header}{}{closing}", &remaining[..end]),
+            ),
         ];
         if estimate_tokens(&request) + reserved <= context_tokens {
             return Ok((request, end));
@@ -284,6 +292,52 @@ pub(super) fn validate_handoff_message(message: &Message) -> Option<&'static str
     } else {
         None
     }
+}
+
+/// Stands in for the summary of messages the model could not summarize: the
+/// agent's own latest words from them, newest kept, in the order they were
+/// written, within `limit` bytes. What the tools did is in the inventories
+/// beside the handoff, and what the user asked is kept separately.
+pub(super) fn extract_notes(messages: &[Message], limit: usize) -> String {
+    const HEADER: &str = "[The model did not finish summarizing the history before this point. These are the agent's own latest messages and private notes from the part left out, oldest first and shortened. They are not a complete record: when history_search/history_read are available, use them to read the originals before relying on or repeating earlier work.]";
+    const CUT: &str = "[start left out] ";
+    const MOST: usize = 2000;
+    let mut left = limit.saturating_sub(HEADER.len());
+    let mut kept = Vec::new();
+    for message in messages.iter().rev() {
+        if message.role != Role::Assistant {
+            continue;
+        }
+        // Newest first, so a message's notes, which come before its answer,
+        // are taken after it.
+        for text in [&message.content, &message.reasoning] {
+            let text = text.as_deref().unwrap_or_default().trim();
+            if text.is_empty() {
+                continue;
+            }
+            let room = left.saturating_sub("\n\n- ".len()).min(MOST);
+            let entry = if text.len() <= room {
+                text.to_owned()
+            } else if room > CUT.len() + 32 {
+                let start = text.ceil_char_boundary(text.len() - (room - CUT.len()));
+                format!("{CUT}{}", &text[start..])
+            } else {
+                left = 0;
+                break;
+            };
+            left -= entry.len() + "\n\n- ".len();
+            kept.push(entry);
+        }
+        if left == 0 {
+            break;
+        }
+    }
+    let mut notes = HEADER.to_owned();
+    for entry in kept.iter().rev() {
+        notes.push_str("\n\n- ");
+        notes.push_str(entry);
+    }
+    notes
 }
 
 pub(super) fn format_handoff_message(notes: &str, inventory: &str) -> Message {
