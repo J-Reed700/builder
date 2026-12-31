@@ -10,7 +10,7 @@ use crate::remote::{
     error::ApiError,
     locked,
     session::{self, OverrideEdit},
-    subagents, workspace_display_name,
+    subagents,
 };
 use axum::{
     Json, Router,
@@ -120,7 +120,7 @@ pub(super) fn status_payload(shared: &Shared) -> StatusResponse {
         .collect();
     let mcp_app_approvals = crate::remote::mcp_apps::pending_approvals(shared);
     StatusResponse {
-        workspace: workspace_display_name(&shared.options.workspace),
+        workspace: shared.options.workspace.to_string_lossy().into_owned(),
         approval_mode: shared.options.approval.name().to_owned(),
         approval_ceiling: shared.options.approval.name().to_owned(),
         approval_locked: shared.options.approval == ApprovalMode::ReadOnly,

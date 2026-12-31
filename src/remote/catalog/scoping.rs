@@ -255,6 +255,11 @@ pub(super) async fn folders(
                     !name.starts_with('.')
                         && !matches!(name.as_str(), "node_modules" | "target" | "__pycache__")
                 })
+                .collect();
+            names.sort_unstable_by_key(|name| name.to_lowercase());
+            // Each check reads the disk, so stop at the first folder past the limit.
+            let mut names: Vec<String> = names
+                .into_iter()
                 .filter(|name| {
                     let child = if path.is_empty() {
                         name.clone()
@@ -263,8 +268,8 @@ pub(super) async fn folders(
                     };
                     resolve_chat_folder(store, options, Some(&child)).is_ok()
                 })
+                .take(501)
                 .collect();
-            names.sort_unstable_by_key(|name| name.to_lowercase());
             let limited = names.len() > 500;
             names.truncate(500);
             Ok(json!({"path":path,"parent":parent,"folders":names,"limited":limited}))

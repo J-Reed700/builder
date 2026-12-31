@@ -1,11 +1,15 @@
 {
   "id": "schedule-1",
+  "name": "Run the tests",
   "cadence": "Every 1h",
+  "cadence_text": "every 1h",
   "prompt": "Run the tests",
   "profile": "local",
+  "model": null,
   "workspace": "",
   "access": "read_only",
   "next_due": 1790000000,
   "state": "active",
-  "last_status": null
+  "last_status": null,
+  "recent_runs": []
 }

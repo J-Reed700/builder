@@ -388,7 +388,7 @@ async fn folder_error_403_consistency_and_folders_picker_hides_forbidden_dirs() 
         );
     }
 
-    // Core 200 OK JSON responses must not leak the raw absolute workspace path.
+    // The client joins relative paths to the full workspace path.
     let ws_canon = dunce::canonicalize(ws.path()).unwrap();
     let ws_abs = ws_canon.to_string_lossy().into_owned();
     let status_req = Request::builder()
@@ -406,15 +406,8 @@ async fn folder_error_403_consistency_and_folders_picker_hides_forbidden_dirs() 
             .to_vec(),
     )
     .unwrap();
-    assert!(
-        !status_text.contains(&ws_abs),
-        "/api/status leaked absolute workspace path: {status_text}"
-    );
     let status_json: serde_json::Value = serde_json::from_str(&status_text).unwrap();
-    assert!(
-        status_json.get("root").is_none(),
-        "/api/status must omit root"
-    );
+    assert_eq!(status_json["workspace"], ws_abs.as_str());
     control.shutdown().await;
 }
 

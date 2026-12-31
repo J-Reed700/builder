@@ -9,6 +9,13 @@ use builder_remote_protocol::{HostMessage, MAX_REQUEST_BODY, MAX_RESPONSE_BODY, 
 use tower::ServiceExt;
 use uuid::Uuid;
 
+/// A gateway of the same protocol version that predates `content_type` drops the
+/// whole link on a field it does not know, and nothing in the handshake tells
+/// the host which one it reached. Gateways that know the field already work out
+/// the type of every response the host relays, so it stays unsent until
+/// `PROTOCOL_VERSION` goes up.
+const UNSENT_CONTENT_TYPE: Option<String> = None;
+
 /// What the host adds to every relayed request so the local API accepts it.
 #[derive(Clone)]
 pub(super) struct Authority {
@@ -47,7 +54,6 @@ pub(super) async fn dispatch(
             return Ok::<_, anyhow::Error>((
                 501,
                 json_error("Live event streaming is not supported over gateway relay"),
-                Some("application/json; charset=utf-8".to_owned()),
             ));
         }
         let method: Method = request
@@ -72,32 +78,26 @@ pub(super) async fn dispatch(
             .await
             .context("Remote API failed")?;
         let status = response.status().as_u16();
-        let content_type = response
-            .headers()
-            .get(axum::http::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
         let bytes = to_bytes(response.into_body(), MAX_RESPONSE_BODY)
             .await
             .context("Remote API response exceeded the gateway limit")?;
         let body =
             String::from_utf8(bytes.to_vec()).context("Remote API returned non-UTF-8 data")?;
-        Ok::<_, anyhow::Error>((status, body, content_type))
+        Ok::<_, anyhow::Error>((status, body))
     }
     .await;
-    let (status, body, content_type) = match response {
+    let (status, body) = match response {
         Ok(response) => response,
         Err(error) => (
             502,
             json_error(&format!("Host rejected the gateway request: {error:#}")),
-            Some("application/json; charset=utf-8".to_owned()),
         ),
     };
     HostMessage::Response {
         request_id: request.request_id,
         status,
         body,
-        content_type,
+        content_type: UNSENT_CONTENT_TYPE,
     }
 }
 
@@ -107,7 +107,7 @@ pub(super) fn refusal(request_id: String, status: u16, message: &str) -> HostMes
         request_id,
         status,
         body: json_error(message),
-        content_type: Some("application/json; charset=utf-8".to_owned()),
+        content_type: UNSENT_CONTENT_TYPE,
     }
 }
 
@@ -168,6 +168,37 @@ mod tests {
                 unreachable!()
             };
             assert_eq!(status, 502, "{path}");
+        }
+    }
+
+    /// What a gateway released before `content_type` accepts from a host.
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+    enum EarlierHostMessage {
+        Response {
+            request_id: String,
+            status: u16,
+            body: String,
+        },
+    }
+
+    #[tokio::test]
+    async fn an_earlier_gateway_reads_every_response() {
+        let router = axum::Router::new()
+            .route("/api/json", get(|| async { axum::Json(1) }))
+            .route("/api/text", get(|| async { "1" }));
+        let mut sent = vec![refusal("refused".into(), 503, "busy")];
+        for path in ["/api/json", "/api/text", "/api/events", "/healthz"] {
+            sent.push(dispatch(router.clone(), &authority(), relayed(path)).await);
+        }
+        for message in sent {
+            let text = encode(&message);
+            let EarlierHostMessage::Response {
+                request_id,
+                status,
+                body,
+            } = serde_json::from_str(&text).unwrap_or_else(|error| panic!("{error}: {text}"));
+            assert!(!request_id.is_empty() && status >= 200 && !body.is_empty());
         }
     }
 

@@ -351,17 +351,6 @@ struct Shared {
     mcp_app_approvals: Mutex<mcp_apps::McpApprovalStore>,
 }
 
-/// Safe workspace display basename exposed to remote browsers (never leaks raw
-/// absolute host filesystem paths).
-pub(crate) fn workspace_display_name(workspace: &FilePath) -> String {
-    workspace
-        .file_name()
-        .and_then(|name| name.to_str())
-        .filter(|name| !name.is_empty())
-        .unwrap_or("workspace")
-        .to_owned()
-}
-
 impl Shared {
     /// Wake any connected `/api/events` SSE listeners with fresh state.
     pub(crate) fn notify_event(&self) {

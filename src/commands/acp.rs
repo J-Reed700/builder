@@ -729,16 +729,21 @@ async fn handle_session_prompt<F: ProviderFactory>(
     let (done_tx, mut done_rx) = oneshot::channel();
     let worker_session_id = session_id.clone();
 
+    // The turn's tasks run on the server's own runtime: what a turn starts, such
+    // as an MCP connection, is used by the turns after it.
+    let runtime = tokio::runtime::Handle::current();
+    // Handed over once the thread runs, so a failed start keeps the session.
+    let (start_tx, start_rx) = std::sync::mpsc::sync_channel::<Box<ActiveSession<F::Provider>>>(1);
     let spawn = std::thread::Builder::new()
         .name("builder-acp-turn".into())
         .stack_size(TURN_WORKER_STACK_BYTES)
         .spawn(move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .context("Could not start the ACP turn runtime")?;
-                let (run_result, cancelled) = runtime.block_on(async {
+            let Ok(mut owned) = start_rx.recv() else {
+                return;
+            };
+            let active = &mut *owned;
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                runtime.block_on(async {
                     let approval_mode = active.agent.approval;
                     let mut tool_seq: u64 = 0;
                     let active_tools = RefCell::new(VecDeque::new());
@@ -824,15 +829,15 @@ async fn handle_session_prompt<F: ProviderFactory>(
                         res = &mut task => res,
                     };
                     (run_result, cancelled.get())
-                });
-                runtime.shutdown_background();
-                Ok::<_, anyhow::Error>((active, run_result, cancelled))
+                })
             }));
-            let _ = done_tx.send(result);
+            let _ = done_tx.send((owned, ran.ok()));
         });
     if let Err(err) = spawn {
+        sessions.insert(session_id, *active);
         return Err(err).context("Could not spawn ACP turn worker");
     }
+    let _ = start_tx.send(active);
 
     let mut left = false;
     let mut turn_err: Option<anyhow::Error> = None;
@@ -874,15 +879,13 @@ async fn handle_session_prompt<F: ProviderFactory>(
         }
     };
 
-    let (mut active, run_result, worker_cancelled) = match outcome {
-        Ok(Ok(Ok(tuple))) => tuple,
-        Ok(Ok(Err(err))) => return Err(err),
-        Ok(Err(_)) => bail!("ACP turn worker panicked"),
-        Err(_) => bail!("ACP turn worker stopped unexpectedly"),
-    };
-    let cancelled = worker_cancelled || *cancel_tx.borrow();
+    let (mut active, ran) = outcome.context("ACP turn worker stopped unexpectedly")?;
+    let panicked = ran.is_none();
+    let (run_result, worker_cancelled) =
+        ran.unwrap_or_else(|| (Err(anyhow!("The turn stopped on an internal error")), false));
+    let cancelled = worker_cancelled || (!panicked && *cancel_tx.borrow());
 
-    if cancelled {
+    if cancelled || panicked {
         let _ = active.store.interrupt_attempts(&session_id);
         let _ = active.store.interrupt_turn(&session_id, None);
     }
@@ -1169,6 +1172,8 @@ mod tests {
             delay_ms: u64,
             answer: String,
         },
+        /// Starts a task and panics; the next call needs that task's answer.
+        PanicThenAskTask(Arc<std::sync::Mutex<Option<UnboundedSender<oneshot::Sender<()>>>>>),
     }
 
     struct ScriptedProvider {
@@ -1212,6 +1217,23 @@ mod tests {
                         emit(Event::Delta(answer.clone()));
                         Ok(Message::text(Role::Assistant, answer.clone()))
                     }
+                }
+                ScriptedStep::PanicThenAskTask(task) => {
+                    if n == 0 {
+                        let (asks, mut asked) = unbounded_channel::<oneshot::Sender<()>>();
+                        tokio::spawn(async move {
+                            while let Some(reply) = asked.recv().await {
+                                let _ = reply.send(());
+                            }
+                        });
+                        *task.lock().unwrap() = Some(asks);
+                        panic!("the first turn panics");
+                    }
+                    let (reply, answered) = oneshot::channel();
+                    let asks = task.lock().unwrap().clone().unwrap();
+                    asks.send(reply).ok().context("The task ended")?;
+                    answered.await?;
+                    Ok(Message::text(Role::Assistant, "answered"))
                 }
                 ScriptedStep::SlowAnswer { delay_ms, answer } => {
                     emit(Event::Delta("working...".into()));
@@ -1707,6 +1729,27 @@ mod tests {
         let ended = client.reply().await;
         assert_eq!(ended["id"], 2, "nothing is asked for: {ended}");
         assert!(!ws.path().join("made.txt").exists());
+        client.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_panics_keeps_its_session_and_what_it_started() {
+        let home = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let cfg = test_acp_config(home.path(), ws.path());
+        let step = ScriptedStep::PanicThenAskTask(Arc::default());
+        let mut client = TestClient::connect(cfg, step);
+        let session = client.new_session().await;
+
+        client.prompt(1, &session).await;
+        let ended = client.reply().await;
+        assert_eq!(ended["id"], 1, "{ended}");
+        assert_eq!(ended["error"]["code"], ERR_INTERNAL, "{ended}");
+
+        client.prompt(2, &session).await;
+        let ended = client.reply().await;
+        assert_eq!(ended["id"], 2, "{ended}");
+        assert_eq!(ended["result"]["stopReason"], "end_turn", "{ended}");
         client.close().await;
     }
 

@@ -1360,6 +1360,31 @@ async fn gateway_ignores_additive_host_frames_and_matches_host_security_headers(
     assert_eq!(resp.headers()["content-type"], "text/plain; charset=utf-8");
     assert_eq!(resp.text().await.unwrap(), "plain payload");
 
+    // A response the gateway cannot read fails its request at once.
+    let browser = tokio::spawn(async move {
+        client
+            .get(format!("{origin}/api/status"))
+            .header("Remote-User", "owner")
+            .send()
+            .await
+            .unwrap()
+    });
+    let asked = host.next().await.unwrap().unwrap().into_text().unwrap();
+    let GatewayMessage::Request { request_id, .. } = serde_json::from_str(&asked).unwrap() else {
+        panic!("expected a relayed request");
+    };
+    let unread = serde_json::json!({
+        "type": "response", "request_id": request_id, "status": 200, "body": "{}", "later": 1,
+    });
+    host.send(ClientMessage::Text(unread.to_string().into()))
+        .await
+        .unwrap();
+    let resp = tokio::time::timeout(std::time::Duration::from_secs(5), browser)
+        .await
+        .expect("an unreadable response must not leave its request waiting")
+        .unwrap();
+    assert!(resp.status().is_server_error(), "{}", resp.status());
+
     drop(host);
     server.abort();
 }

@@ -8,7 +8,8 @@ use std::collections::BTreeMap;
 /// Never carries raw absolute host filesystem paths.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct StatusResponse {
-    /// Display basename of the exposed workspace (never an absolute host path).
+    /// The exposed folder by its full path: the signed-in browser shows it and
+    /// joins relative paths to it, for the terminal and for opening an editor.
     pub workspace: String,
     pub approval_mode: String,
     pub approval_ceiling: String,

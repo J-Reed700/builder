@@ -39,20 +39,23 @@
   "targets": [
     {
       "profile": "broken",
+      "source": "server",
       "models": [
-        "qwen3:8b"
+        "elsewhere"
       ]
     },
     {
       "profile": "cloud",
+      "source": "server",
       "models": [
-        "qwen3:8b"
+        "elsewhere"
       ]
     },
     {
       "profile": "local",
+      "source": "server",
       "models": [
-        "qwen3:8b"
+        "qwen3"
       ]
     }
   ]

@@ -191,7 +191,15 @@ const ACCEPTED_IMAGE_TYPES = new Set([
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const MAX_INLINE_IMAGES = 4;
 const NO_IMAGES: InlineImageDraft[] = [];
-const TOOL_FAIL_RX = /^(NOT RUN:|Error:|Blocked|Failed|exit [1-9])/i;
+// For a host that does not say how a call ended.
+const TOOL_FAIL_RX =
+  /^(DENIED:|UNCERTAIN:|NOT RUN:|Error:|Blocked|Failed|CANCELLED:|exit [1-9])/i;
+
+function toolFailed(entry: TranscriptEntry | null | undefined): boolean {
+  if (!entry) return false;
+  if (entry.tool_outcome) return entry.tool_outcome !== 'ok';
+  return TOOL_FAIL_RX.test((entry.message.content ?? '').trim());
+}
 
 function normalizeOverridesMap(
   raw: SessionInfoResponse['overrides'],
@@ -216,10 +224,9 @@ function extractTodos(raw?: TodoPayload | null): TodoItem[] {
 }
 
 function isRuntimeNote(entry: TranscriptEntry): boolean {
-  return (
-    entry.message.role === 'user' &&
-    Boolean(entry.message.content?.startsWith('[Builder runtime'))
-  );
+  if (entry.message.role !== 'user') return false;
+  if (typeof entry.is_from_user === 'boolean') return !entry.is_from_user;
+  return Boolean(entry.message.content?.startsWith('[Builder runtime'));
 }
 
 function isActiveUserTurn(entry: TranscriptEntry): boolean {
@@ -3603,9 +3610,7 @@ export function MissionControlApp() {
                                 const paired = pairedResults[idx];
                                 const resultText =
                                   paired?.message.content ?? null;
-                                const failed =
-                                  resultText !== null &&
-                                  TOOL_FAIL_RX.test(resultText.trim());
+                                const failed = toolFailed(paired);
 
                                 return (
                                   <details

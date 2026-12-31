@@ -202,14 +202,7 @@ async fn host_socket(shared: Arc<Shared>, mut socket: WebSocket, mut slot: Preau
                                 body,
                                 content_type,
                             }) if body.len() <= MAX_RESPONSE_BODY => {
-                                let pending = {
-                                    let mut pending = locked(&shared.pending);
-                                    if pending.get(&request_id).is_some_and(|request| request.generation == generation) {
-                                        pending.remove(&request_id)
-                                    } else {
-                                        None
-                                    }
-                                };
+                                let pending = take_pending(&shared, &generation, &request_id);
                                 if let Some(pending) = pending {
                                     let _ = pending.reply.send(DeviceResponse {
                                         status,
@@ -220,8 +213,13 @@ async fn host_socket(shared: Arc<Shared>, mut socket: WebSocket, mut slot: Preau
                             }
                             Ok(HostMessage::Response { .. } | HostMessage::Hello { .. }) => break,
                             // Ignore additive wire frames introduced by newer hosts while still
-                            // rejecting malformed or non-JSON frames.
-                            Err(error) if error.is_data() => {}
+                            // rejecting malformed or non-JSON frames. A response this gateway
+                            // cannot read ends its request now rather than at the timeout.
+                            Err(error) if error.is_data() => {
+                                if let Some(request_id) = unread_response(&text) {
+                                    drop(take_pending(&shared, &generation, &request_id));
+                                }
+                            }
                             Err(_) => break,
                         }
                     }
@@ -235,6 +233,26 @@ async fn host_socket(shared: Arc<Shared>, mut socket: WebSocket, mut slot: Preau
         }
     }
     remove_connection(&shared, &generation);
+}
+
+/// The waiting request `request_id` names, if it was sent on this connection.
+fn take_pending(
+    shared: &Shared,
+    generation: &str,
+    request_id: &str,
+) -> Option<crate::PendingRequest> {
+    let mut pending = locked(&shared.pending);
+    pending
+        .get(request_id)
+        .is_some_and(|request| request.generation == generation)
+        .then(|| pending.remove(request_id))
+        .flatten()
+}
+
+/// The request a `response` frame of an unknown shape answers.
+fn unread_response(text: &str) -> Option<String> {
+    let frame: serde_json::Value = serde_json::from_str(text).ok()?;
+    (frame["type"] == "response").then(|| frame["request_id"].as_str().map(str::to_owned))?
 }
 
 async fn send_error(socket: &mut WebSocket, message: &str) {
