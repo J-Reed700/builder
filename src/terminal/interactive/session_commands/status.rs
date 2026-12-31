@@ -113,7 +113,7 @@ fn context_section(
     vec![
         ui::panel::section("Context"),
         ui::panel::field("Messages", ui::panel::count(messages.len())),
-        ui::panel::meter_field(
+        ui::panel::meter_field_with_level(
             "Budget",
             format!(
                 "{} of {} tokens",
@@ -121,6 +121,7 @@ fn context_section(
                 ui::panel::count(accounting.window),
             ),
             percent,
+            accounting.level(),
             12,
             format!("{percent}%"),
         ),

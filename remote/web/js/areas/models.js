@@ -49,8 +49,12 @@ export async function syncComposerModels() {
 $('model').onchange = guard(async () => {
   const chosen = $('model').value;
   if (!app.selected) { app.newModel = chosen; return; }
-  await api(`sessions/${app.selected}`, { action: 'set_overrides', model: chosen });
-  if (app.info) app.info.model = chosen;
+  const result = await api(`sessions/${app.selected}`, { action: 'set_overrides', model: chosen });
+  if (result?.id) app.info = result;
+  else if (app.info) {
+    app.info.model = chosen;
+    if (result?.context !== undefined) app.info.context = result.context;
+  }
   if (app.inspectorOpen) renderInspector();
   notice(`Model switched to ${chosen}.`);
 });

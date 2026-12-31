@@ -42,18 +42,16 @@ pub(crate) async fn run_once(
 ) -> Result<()> {
     let started = Instant::now();
     let mut said = String::new();
+    let mut costs = Costs::for_profile(&agent.profile).with_config(&options.config);
     let result = run_once_inner(
-        agent, store, prompt, images, options, &sdk, started, &mut said,
+        agent, store, prompt, images, options, &sdk, started, &mut said, &mut costs,
     )
     .await;
     let Err(error) = result else { return Ok(()) };
     let usage = store.session_usage(&agent.session).unwrap_or_default();
-    let costs = Costs {
-        local: agent.profile.is_local(),
-    };
     Failure {
         error: &error,
-        session: Some((&agent.session, &agent.profile.model, &usage, costs)),
+        session: Some((&agent.session, &agent.profile.model, &usage, &costs)),
         text: &said,
         duration_ms: started.elapsed().as_millis() as u64,
     }
@@ -76,10 +74,8 @@ async fn run_once_inner(
     sdk: &RunSdkOptions,
     started: Instant,
     said: &mut String,
+    costs: &mut Costs,
 ) -> Result<()> {
-    let costs = Costs {
-        local: agent.profile.is_local(),
-    };
     if let Some(budget) = sdk.max_budget_usd {
         ensure!(
             budget.is_finite() && budget > 0.0,
@@ -181,6 +177,7 @@ async fn run_once_inner(
                     agent,
                     store,
                     &mut state,
+                    costs,
                     emitter.as_mut(),
                     sdk.max_budget_usd,
                     interrupt.as_mut(),
@@ -254,13 +251,13 @@ async fn drive_headless_turn(
     agent: &mut Agent<Endpoint>,
     store: &mut Store,
     state: &mut session::Session,
+    costs: &mut Costs,
     mut emitter: Option<&mut NdjsonEmitter>,
     max_budget_usd: Option<f64>,
     mut interrupt: Pin<&mut impl Future<Output = std::io::Result<()>>>,
 ) -> Result<()> {
-    let mut costs = Costs {
-        local: agent.profile.is_local(),
-    };
+    costs.record_local_profile(&agent.profile);
+    costs.local = agent.profile.is_local();
     let switches_before = state.router.profile_switches();
     let baseline_cost = match max_budget_usd {
         Some(_) => costs.total(&store.session_usage(&agent.session)?)?,
@@ -287,11 +284,14 @@ async fn drive_headless_turn(
             } = event
             {
                 active_model.clone_from(model);
-                if !same_endpoint && let Some(target) = profiles.get(profile) {
-                    costs = Costs {
-                        local: target.is_local(),
-                    };
-                }
+                let next_local = if same_endpoint {
+                    costs.local
+                } else {
+                    profiles
+                        .get(profile)
+                        .map_or(costs.local, builder_config::Profile::is_local)
+                };
+                costs.note_route(model, next_local);
             }
             if let AgentEvent::Model(Event::Usage(ref u)) = event {
                 let eff = u.effective();

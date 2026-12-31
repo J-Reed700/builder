@@ -15,6 +15,7 @@ pub(crate) struct Progress {
     pub(crate) rounds: usize,
     pub(crate) context_used: usize,
     pub(crate) total_tokens: u64,
+    seen_context_updated: bool,
     compacting: Option<f64>,
     last: Option<(Discriminant<SubagentActivity>, Instant)>,
 }
@@ -32,6 +33,7 @@ impl Progress {
             rounds: 0,
             context_used: 0,
             total_tokens: 0,
+            seen_context_updated: false,
             compacting: None,
             last: None,
         }
@@ -39,8 +41,15 @@ impl Progress {
 
     pub(crate) fn observe(&mut self, event: AgentEvent, now: Instant) -> Option<SubagentActivity> {
         let activity = match event {
+            AgentEvent::ContextUpdated(accounting) => {
+                self.seen_context_updated = true;
+                self.context_used = accounting.budget_used();
+                return None;
+            }
             AgentEvent::PromptSize { tokens } => {
-                self.context_used = tokens;
+                if !self.seen_context_updated {
+                    self.context_used = tokens;
+                }
                 return None;
             }
             AgentEvent::ToolFinished { name, detail, .. } => {

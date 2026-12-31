@@ -640,4 +640,86 @@ describe('date-grouped sessions, hover quick actions, and sidebar persistence', 
     expect(app.get('context-label').textContent).toBe('82.0k / 100.0k (82%)');
     expect(app.get('context-fill').getAttribute('data-level')).toBe('crit');
   });
+
+  test('switching model after a completed run updates inspector from app.info.context instead of stale run context', async () => {
+    app = await boot({
+      chats: [chat('ctx2', 'Switched chat')],
+      models: [
+        { id: 'small-model', context_window: 32000 },
+        { id: 'large-model', context_window: 200000 },
+      ],
+    });
+    app.details.set('ctx2', {
+      id: 'ctx2',
+      title: 'Switched chat',
+      profile: 'local',
+      model: 'small-model',
+      overrides: [],
+      override_warnings: [],
+      archived: false,
+      tip: 1,
+      context: {
+        conversation: 24000,
+        images: 0,
+        overhead: 4000,
+        reserved_output: 8000,
+        window: 32000,
+        compact_at_percent: 80,
+        calibrated: true,
+      },
+    });
+    await app.login();
+    await app.open('ctx2');
+    await app.click('inspector-toggle');
+
+    // Completed run carries stale 32k context (>100% label must stay unclamped while bar fill clamps to 100%).
+    app.state.states = [{
+      session: 'ctx2',
+      run_id: 'r1',
+      phase: 'complete',
+      notices: [],
+      transcript_version: 1,
+      context: {
+        conversation: 24000,
+        images: 0,
+        overhead: 4000,
+        reserved_output: 8000,
+        window: 32000,
+        compact_at_percent: 80,
+        calibrated: true,
+      },
+    }];
+    await app.poll();
+    expect(app.get('context-label').textContent).toBe('36.0k / 32.0k (112%)');
+    expect(app.get('context-fill').style.width).toBe('100%');
+    expect(app.get('context-fill').getAttribute('data-level')).toBe('crit');
+
+    // Switch model via composer select; server returns updated session info with 200k window.
+    route('/api/sessions/ctx2', {
+      id: 'ctx2',
+      title: 'Switched chat',
+      profile: 'local',
+      model: 'large-model',
+      overrides: [{ key: 'model', value: 'large-model' }],
+      override_warnings: [],
+      archived: false,
+      tip: 1,
+      context: {
+        conversation: 24000,
+        images: 0,
+        overhead: 4000,
+        reserved_output: 8000,
+        window: 200000,
+        compact_at_percent: 80,
+        calibrated: true,
+      },
+    }, 200, 'POST');
+    app.get('model').value = 'large-model';
+    app.get('model').dispatchEvent(new Event('change'));
+    await app.flush();
+
+    expect(app.get('context-label').textContent).toBe('36.0k / 200.0k (18%)');
+    expect(app.get('context-fill').style.width).toBe('18%');
+    expect(app.get('context-fill').getAttribute('data-level')).toBe('ok');
+  });
 });

@@ -101,6 +101,26 @@ impl Calibration {
         self.0.is_some()
     }
 
+    #[cfg(test)]
+    pub(super) fn from_sample_for_test(sample: UsageSample) -> Self {
+        Self(Some(sample))
+    }
+
+    /// What the server counted for the non-conversation overhead (tool
+    /// definitions, runtime packets, notices) of the last calibrated request,
+    /// or `0` before calibration.
+    pub(super) fn overhead(&self) -> usize {
+        let Some(sample) = self.0 else {
+            return 0;
+        };
+        self.count(RequestSize {
+            conversation: 0,
+            overhead: sample.overhead,
+            images: 0,
+        })
+        .overhead
+    }
+
     /// What the server would count for each part of a request estimated at
     /// `raw`. Before any report this is `raw` itself.
     ///
@@ -260,10 +280,15 @@ pub fn session_context_accounting(
     let calibration = Calibration::stored(store, session, &source(profile));
     let conversation = calibration.conversation(estimate_history_text_tokens(visible, profile));
     let images = estimate_image_tokens(visible, profile.api);
+    let overhead = if profile.tools {
+        calibration.overhead()
+    } else {
+        0
+    };
     ContextAccounting {
         conversation,
         images,
-        overhead: 0,
+        overhead,
         reserved_output: reserve_output(window, profile.max_output_tokens),
         window,
         compact_at_percent: profile.compact_at_percent,
@@ -344,10 +369,15 @@ impl<P: Provider> Agent<P> {
         let conversation =
             calibration.conversation(estimate_history_text_tokens(visible, &self.profile));
         let images = estimate_image_tokens(visible, self.profile.api);
+        let overhead = if self.profile.tools {
+            calibration.overhead()
+        } else {
+            0
+        };
         ContextAccounting {
             conversation,
             images,
-            overhead: 0,
+            overhead,
             reserved_output: self.reserved_output(window),
             window,
             compact_at_percent: self.profile.compact_at_percent,
@@ -366,11 +396,10 @@ impl<P: Provider> Agent<P> {
         self.calibrated_history(&calibration, messages)
     }
 
-    /// How much of the window the saved conversation takes as the next request
-    /// would carry it, for the status line and `/status`: tool output already
-    /// folded counts as folded when `auto_compact` is on, and the server's own
-    /// count replaces the byte estimate, which is about twice the real size,
-    /// once there is one.
+    /// Test-only helper for checking calibrated history tokens directly.
+    /// Production code must use [`Self::context_accounting`] so every surface
+    /// reports the same canonical occupancy scale.
+    #[cfg(test)]
     pub fn context_used(&self, store: &dyn UsageRepository, messages: &[Message]) -> usize {
         let window = self.profile.context_window(None);
         self.context_accounting(store, messages, window).history()
@@ -1045,5 +1074,57 @@ mod tests {
         let across_kink = cal.raw_reduction_for(120_000, 30_000);
         assert_eq!(across_kink, 40_000);
         assert_eq!(cal.conversation(120_000 - across_kink), 40_000);
+    }
+
+    #[test]
+    fn idle_context_accounting_preserves_calibrated_overhead_when_tools_enabled() {
+        use super::session_context_accounting;
+        use builder_core::domain::session::JournalRepository;
+
+        let home = tempfile::tempdir().unwrap();
+        let mut store = Store::open(home.path()).unwrap();
+        let session = store
+            .create("idle", "local", home.path(), "system")
+            .unwrap();
+        store
+            .append(&session, &Message::text(Role::User, "hello world"))
+            .unwrap();
+        let messages = store.messages(&session).unwrap();
+
+        let tools_on = Profile {
+            tools: true,
+            context_tokens: Some(100_000),
+            max_output_tokens: 8_000,
+            ..Profile::default()
+        };
+        let agent = agent_for(&tools_on, home.path(), &session);
+        // Record a calibrated sample with 10_000 raw overhead at 0.5x density -> 5_000 calibrated overhead.
+        agent
+            .record_usage(&mut store, size(90_000, 10_000), 50_000)
+            .unwrap();
+
+        let idle_agent = agent.context_accounting(&store, &messages, 100_000);
+        let idle_session =
+            session_context_accounting(&store, &session, &tools_on, &messages, 100_000);
+        assert_eq!(idle_agent, idle_session);
+        assert_eq!(idle_agent.overhead, 5_000);
+        assert!(idle_agent.calibrated);
+
+        // With `tools = false`, stale tool-schema overhead is NOT charged.
+        let tools_off = Profile {
+            tools: false,
+            ..tools_on
+        };
+        let no_tools_agent = agent_for(&tools_off, home.path(), &session);
+        assert_eq!(
+            no_tools_agent
+                .context_accounting(&store, &messages, 100_000)
+                .overhead,
+            0
+        );
+        assert_eq!(
+            session_context_accounting(&store, &session, &tools_off, &messages, 100_000).overhead,
+            0
+        );
     }
 }

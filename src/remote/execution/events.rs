@@ -118,13 +118,23 @@ pub(super) fn event_update(run: &Run, event: AgentEvent) {
                     threshold,
                     context_tokens,
                 } => {
-                    let total = conversation
-                        .saturating_add(images)
-                        .saturating_add(overhead)
-                        .saturating_add(reserved);
-                    let denom = context_tokens.max(1);
-                    let percent = total.saturating_mul(100) / denom;
-                    let threshold_pct = (threshold.saturating_mul(100) + denom / 2) / denom;
+                    let threshold_pct = threshold
+                        .saturating_mul(100)
+                        .saturating_add(context_tokens / 2)
+                        .checked_div(context_tokens)
+                        .unwrap_or(0);
+                    let accounting = builder_core::domain::context::ContextAccounting {
+                        conversation,
+                        images,
+                        overhead,
+                        reserved_output: reserved,
+                        window: context_tokens,
+                        compact_at_percent: u8::try_from(threshold_pct.min(100)).unwrap_or(100),
+                        calibrated: state.context.is_some_and(|c| c.calibrated),
+                    };
+                    state.context = Some(accounting);
+                    let total = accounting.budget_used();
+                    let percent = accounting.budget_percent();
                     format!(
                         "Context at {percent}% ({} / {}, auto-compact at {threshold_pct}%) · compacting older turns…",
                         compact_tokens(total),
@@ -142,28 +152,15 @@ pub(super) fn event_update(run: &Run, event: AgentEvent) {
                     superseded_reads,
                     folded_outputs,
                 ),
-                AgentEvent::Compacting {
-                    before,
-                    context_tokens,
-                } => format!(
-                    "Summarizing older context ({} of {}); originals remain saved",
+                AgentEvent::Compacting { before, .. } => format!(
+                    "Summarizing older context ({} tokens); originals remain saved",
                     compact_tokens(before),
-                    compact_tokens(context_tokens),
                 ),
-                AgentEvent::Compacted {
-                    before,
-                    after,
-                    context_tokens,
-                } => {
-                    let denom = context_tokens.max(1);
-                    let before_pct = before.saturating_mul(100) / denom;
-                    let after_pct = after.saturating_mul(100) / denom;
-                    format!(
-                        "Compacted context · {} → {} ({before_pct}% → {after_pct}%)",
-                        compact_tokens(before),
-                        compact_tokens(after),
-                    )
-                }
+                AgentEvent::Compacted { before, after, .. } => format!(
+                    "Compacted · {} → {} tokens",
+                    compact_tokens(before),
+                    compact_tokens(after),
+                ),
                 AgentEvent::OutputRecovery { budget, compacting } => {
                     if compacting {
                         format!(

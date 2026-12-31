@@ -833,8 +833,11 @@ impl TuiState {
                 threshold,
                 context_tokens,
             } => {
-                let denom = context_tokens.max(1);
-                let threshold_pct = (threshold.saturating_mul(100) + denom / 2) / denom;
+                let threshold_pct = threshold
+                    .saturating_mul(100)
+                    .saturating_add(context_tokens / 2)
+                    .checked_div(context_tokens)
+                    .unwrap_or(0);
                 let accounting = ContextAccounting {
                     conversation,
                     images,
@@ -879,12 +882,19 @@ impl TuiState {
                 if let Some(turn) = self.active_turn.as_mut() {
                     turn.compacting = true;
                 }
-                let pct = match self.meta.context.filter(|c| c.window == context_tokens) {
+                let pct = match self
+                    .meta
+                    .context
+                    .filter(|c| c.window > 0 && c.window == context_tokens)
+                {
                     Some(ctx) => ctx.budget_percent(),
                     None => {
                         self.meta.context_used = before;
-                        self.meta.context_limit = Some(context_tokens);
-                        before.saturating_mul(100) / context_tokens.max(1)
+                        self.meta.context_limit = (context_tokens > 0).then_some(context_tokens);
+                        before
+                            .saturating_mul(100)
+                            .checked_div(context_tokens)
+                            .unwrap_or(0)
                     }
                 };
                 let mut banner = WorkingBanner::new("Summarizing context", false);
@@ -899,19 +909,17 @@ impl TuiState {
             } => {
                 if self.meta.context.is_none() {
                     self.meta.context_used = after;
-                    self.meta.context_limit = Some(context_tokens);
+                    self.meta.context_limit = (context_tokens > 0).then_some(context_tokens);
                 }
                 if let Some(turn) = self.active_turn.as_mut() {
                     turn.compacting = false;
                 }
-                let before_pct = before.saturating_mul(100) / context_tokens.max(1);
-                let after_pct = after.saturating_mul(100) / context_tokens.max(1);
                 self.working = None;
                 self.push_assistant_notice(
                     "✓",
                     SystemTone::Success,
                     format!(
-                        "Compacted · {} → {} tokens ({before_pct}% → {after_pct}%)",
+                        "Compacted · {} → {} tokens",
                         compact_count(before as u64),
                         compact_count(after as u64)
                     ),

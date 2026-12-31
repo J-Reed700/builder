@@ -1,6 +1,6 @@
 // The tabbed developer drawer: Activity (with context-window meter), Files, Changes, and Subagents.
 import { $, el, empty, fmtTokens, folderLabel } from './dom.js';
-import { app, folderOf, phaseLabel, state } from './state.js';
+import { active, app, folderOf, phaseLabel, state } from './state.js';
 
 const TABS = ['activity', 'files', 'changes', 'subagents'];
 const tabCallbacks = new Map();
@@ -66,8 +66,8 @@ function renderContextMeter(ctx, usage) {
   if (ctx && ctx.window > 0) {
     win = ctx.window;
     used = (ctx.conversation || 0) + (ctx.images || 0) + (ctx.overhead || 0) + (ctx.reserved_output || 0);
-    pct = Math.min(100, Math.floor((used * 100) / win));
-    const compactAt = ctx.compact_at_percent || 80;
+    pct = Math.floor((used * 100) / win);
+    const compactAt = ctx.compact_at_percent ?? 80;
     const threshold = Math.floor((win * compactAt) / 100);
     level = (threshold > 0 && used >= threshold) ? 'crit'
       : pct >= Math.max(0, compactAt - 15) ? 'warn' : 'ok';
@@ -79,13 +79,13 @@ function renderContextMeter(ctx, usage) {
       meter.hidden = true;
       return;
     }
-    pct = Math.min(100, Math.round((used / win) * 100));
+    pct = Math.round((used / win) * 100);
     level = pct >= 90 ? 'crit' : pct >= 70 ? 'warn' : 'ok';
   }
   meter.hidden = false;
   $('context-label').textContent = `${fmtTokens(used)} / ${fmtTokens(win)} (${pct}%)`;
   const fill = $('context-fill');
-  if (fill.style) fill.style.width = `${pct}%`;
+  if (fill.style) fill.style.width = `${Math.min(100, pct)}%`;
   fill.setAttribute('data-level', level);
 }
 
@@ -106,8 +106,10 @@ export function renderInspector() {
     if (u.tok_per_sec > 0) rows.push(['Speed', `${Number(u.tok_per_sec).toFixed(1)} tok/s`]);
   }
   const activeModel = app.info?.model || $('model').value;
+  const liveRun = active(s) || s.phase === 'maintaining';
+  const liveCtx = liveRun ? (s.context || app.info?.context) : (app.info?.context || s.context);
   const legacyLive = !s.context && u?.prompt_tokens != null && (app.modelContextWindows.get(activeModel) || 0) > 0;
-  renderContextMeter(s.context || (legacyLive ? null : app.info?.context), u);
+  renderContextMeter(legacyLive ? null : liveCtx, u);
   const list = s.todos || app.info?.todos || [], recent = feed.slice(-40).reverse();
   const panel = $('inspector'), key = JSON.stringify([feed.length, rows, list, recent]);
   if (inspectorCache.get(panel) === key) return;

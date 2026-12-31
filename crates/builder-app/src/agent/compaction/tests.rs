@@ -154,14 +154,50 @@ fn the_expected_handoff_tracks_the_fragment_and_then_what_the_model_wrote() {
 #[test]
 fn working_source_fills_the_room_compaction_frees() {
     // A manual compaction well below the threshold halves the prompt.
-    assert_eq!(working_budget(74_400, 6_000, 163_840, 75, 8_192), 31_200);
+    assert_eq!(working_budget(74_400, 6_000, 0, 163_840, 75, 8_192), 31_200);
     // At the threshold it lands at half of it.
-    assert_eq!(working_budget(130_000, 6_000, 163_840, 75, 8_192), 55_440);
-    assert_eq!(working_budget(25_000, 6_000, 32_768, 75, 4_096), 6_288);
+    assert_eq!(
+        working_budget(130_000, 6_000, 0, 163_840, 75, 8_192),
+        55_440
+    );
+    assert_eq!(working_budget(25_000, 6_000, 0, 32_768, 75, 4_096), 6_288);
     // Retained instructions and the handoff come first.
-    assert_eq!(working_budget(25_000, 14_000, 32_768, 75, 4_096), 0);
+    assert_eq!(working_budget(25_000, 14_000, 0, 32_768, 75, 4_096), 0);
     // Never past the room a response needs.
-    assert_eq!(working_budget(60_000, 2_000, 64_000, 90, 40_000), 20_976);
+    assert_eq!(working_budget(60_000, 2_000, 0, 64_000, 90, 40_000), 20_976);
+    // Request overhead reduces both the half-threshold target and window room
+    // so working reads/edits never push post-compaction context back near threshold.
+    assert_eq!(
+        working_budget(130_000, 6_000, 8_000, 163_840, 75, 8_192),
+        47_440
+    );
+    assert_eq!(
+        working_budget(60_000, 2_000, 10_000, 64_000, 90, 40_000),
+        10_976
+    );
+}
+
+#[test]
+fn working_set_meter_accounts_for_piecewise_linear_calibration_past_anchor() {
+    use super::working_set::WorkingSetMeter;
+    use crate::agent::calibration::Calibration;
+    use builder_core::domain::usage::UsageSample;
+
+    // Anchor at 10_000 raw -> 5_000 accepted (0.5 density up to 10_000, 1.0 raw above).
+    let cal = Calibration::from_sample_for_test(UsageSample {
+        conversation: 10_000,
+        overhead: 0,
+        accepted: 5_000,
+    });
+    // Baseline is already at the anchor (10_000 raw = 5_000 calibrated).
+    // Any added pair past the anchor counts at 1.0x raw, NOT 0.5x!
+    let mut meter = WorkingSetMeter::new(&cal, 10_000);
+    // Budget is 2_500 calibrated tokens. Adding a 2_000-raw pair costs 2_000
+    // (fits), and adding another 1_000-raw pair would cost 3_000 > 2_500 (rejected),
+    // even though `cal.conversation(2_000) + cal.conversation(1_000)` would only be 1_500!
+    assert!(meter.try_add(2_000, 2_500));
+    assert!(!meter.try_add(1_000, 2_500));
+    assert!(meter.try_add(500, 2_500));
 }
 
 #[test]

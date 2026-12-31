@@ -109,6 +109,46 @@ mod progress_tests {
     }
 
     #[test]
+    fn progress_tracks_context_updated_budget_used_without_prompt_size_overwrite() {
+        use builder_core::domain::context::ContextAccounting;
+
+        let mut progress = Progress::default();
+        let now = Instant::now();
+
+        // Fallback before any ContextUpdated event.
+        assert!(
+            progress
+                .observe(AgentEvent::PromptSize { tokens: 12_000 }, now)
+                .is_none()
+        );
+        assert_eq!(progress.context_used, 12_000);
+
+        let accounting = ContextAccounting {
+            conversation: 30_000,
+            images: 2_000,
+            overhead: 6_000,
+            reserved_output: 8_000,
+            window: 100_000,
+            compact_at_percent: 80,
+            calibrated: true,
+        };
+        assert!(
+            progress
+                .observe(AgentEvent::ContextUpdated(accounting), now)
+                .is_none()
+        );
+        assert_eq!(progress.context_used, accounting.budget_used());
+
+        // Subsequent PromptSize must not clobber the authoritative budget_used.
+        assert!(
+            progress
+                .observe(AgentEvent::PromptSize { tokens: 38_000 }, now)
+                .is_none()
+        );
+        assert_eq!(progress.context_used, 46_000);
+    }
+
+    #[test]
     fn compaction_requests_are_not_rounds_and_retries_are_not_new_rounds() {
         let mut progress = Progress::default();
         let mut now = Instant::now();

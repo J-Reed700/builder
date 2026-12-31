@@ -133,6 +133,7 @@ impl<'a> Chat<'a> {
                 effort: effort.as_deref(),
                 context_used: Some(accounting.budget_used()),
                 context_limit: Some(accounting.window),
+                context_level: Some(accounting.level()),
             };
             ui::banner_with_meta(
                 &state.profile_name,
