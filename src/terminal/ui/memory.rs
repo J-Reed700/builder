@@ -464,6 +464,7 @@ mod tests {
             pruned_stale: 2,
             pruned_capacity: 0,
             preserved_pins: 1,
+            ..Default::default()
         };
         let done = plain(&consolidated(&report, 80));
         assert!(

@@ -74,6 +74,16 @@ pub struct ConsolidationReport {
     pub pruned_stale: usize,
     pub pruned_capacity: usize,
     pub preserved_pins: usize,
+    /// Notes left in place although a listing marks them stale, by the reason
+    /// they stayed. First: a source changed under `stale_file_ttl_days` ago.
+    pub kept_stale_changed: usize,
+    /// They cannot be checked, and have not yet aged out under `stale_ttl_days`.
+    pub kept_stale_unverifiable: usize,
+    /// They are protected (see [`Memory::is_protected`]), so they never expire.
+    pub kept_stale_protected: usize,
+    /// The policy's waiting periods, so a client can explain the counts above.
+    pub stale_file_ttl_days: i64,
+    pub stale_ttl_days: i64,
 }
 
 impl ConsolidationReport {
@@ -260,6 +270,8 @@ pub fn consolidate_memories_at(
     let memories = store.memory_list(&scope)?;
     let mut report = ConsolidationReport {
         scanned: memories.len(),
+        stale_file_ttl_days: policy.stale_file_ttl_days,
+        stale_ttl_days: policy.stale_ttl_days,
         ..Default::default()
     };
     if memories.is_empty() {
@@ -274,6 +286,7 @@ pub fn consolidate_memories_at(
     report.pruned_stale = pruned_stale;
     report.preserved_pins = preserved_pins;
     report.pruned_capacity = evict_over_capacity(store, &scope, &mut records, policy)?;
+    count_kept_stale(&records, &mut report);
 
     Ok(report)
 }
@@ -519,6 +532,19 @@ fn evict_over_capacity(
         to_evict -= 1;
     }
     Ok(pruned_capacity)
+}
+
+/// Count the surviving notes that do not verify, by why each one stayed.
+fn count_kept_stale(records: &[ScoredRecord], report: &mut ConsolidationReport) {
+    for record in records.iter().filter(|record| !record.removed) {
+        let kept = match record.status {
+            EvidenceStatus::Verified => continue,
+            _ if record.protected => &mut report.kept_stale_protected,
+            EvidenceStatus::Stale => &mut report.kept_stale_changed,
+            EvidenceStatus::Unverifiable => &mut report.kept_stale_unverifiable,
+        };
+        *kept += 1;
+    }
 }
 
 pub(super) struct ScoredRecord {

@@ -27,7 +27,8 @@ pub(crate) enum Mutation {
     RestoreFiles,
     /// Creating, changing or deleting a schedule, which later runs on its own.
     Schedule,
-    /// Pinning, unpinning, forgetting or consolidating stored memories.
+    /// Pinning, unpinning, forgetting or consolidating stored memories, or
+    /// removing stale ones.
     Memory,
     /// Resuming a schedule whose own access is `trust`: it would run unattended
     /// with every tool authorized, which only a `trust` host may allow.

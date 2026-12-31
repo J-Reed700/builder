@@ -6,7 +6,10 @@
 //! The agent's own memory tools write findings with evidence and are not part
 //! of it; everything here is a person's action.
 
-use super::{ConsolidationPolicy, ConsolidationReport, MemoryRuntime, consolidation};
+use super::{
+    ConsolidationPolicy, ConsolidationReport, MemoryRuntime, consolidation,
+    stale::{Standing, standing},
+};
 use builder_core::domain::memory::{
     EvidenceKind, Memory, MemoryKind, MemoryRepository, RevisionConflict,
 };
@@ -223,6 +226,18 @@ pub trait Memories {
     fn consolidate(&mut self) -> Result<ConsolidationReport, MemoryError>;
 }
 
+/// What [`StoreMemories::remove_stale`] did, and the stale notes it kept.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct StaleRemoval {
+    pub removed: usize,
+    /// Pinned notes and the user's corrections.
+    pub kept_protected: usize,
+    /// Notes whose source could not be read, which may be temporary.
+    pub kept_unreadable: usize,
+    /// Notes that changed, or were pinned, while this ran.
+    pub kept_changed: usize,
+}
+
 /// [`Memories`] over any memory repository, for one workspace.
 pub struct StoreMemories<'a> {
     store: &'a mut dyn MemoryRepository,
@@ -272,6 +287,72 @@ impl<'a> StoreMemories<'a> {
             })
             .map(|entry| entry.memory.key.clone())
             .collect()
+    }
+
+    /// How many of `entries` [`Self::remove_stale`] would remove now.
+    pub fn removable_stale(&self, entries: &[Entry]) -> usize {
+        let mut hashes = HashMap::new();
+        entries
+            .iter()
+            .filter(|entry| {
+                standing(self.store, self.workspace, &entry.memory, &mut hashes)
+                    == Standing::Removable
+            })
+            .count()
+    }
+
+    /// Forget the project notes that are stale now, without the waiting
+    /// periods consolidation has. Protected notes stay, and so do notes whose
+    /// check failed for a reason that may pass. `confirmed` is the number the
+    /// person agreed to: if more are stale by now, nothing is removed.
+    pub fn remove_stale(&mut self, confirmed: usize) -> Result<StaleRemoval, MemoryError> {
+        let mut report = StaleRemoval::default();
+        let mut removable = Vec::new();
+        let mut hashes = HashMap::new();
+        for memory in self.store.memory_list(&self.scope_name(Scope::Project))? {
+            match standing(self.store, self.workspace, &memory, &mut hashes) {
+                Standing::Verified => {}
+                Standing::Protected => report.kept_protected += 1,
+                Standing::Unreadable => report.kept_unreadable += 1,
+                Standing::Removable => removable.push(memory),
+            }
+        }
+        if removable.len() > confirmed {
+            return Err(MemoryError::Conflict(format!(
+                "{} notes are stale now, not {confirmed}, so nothing was removed. Check the notes and try again",
+                removable.len()
+            )));
+        }
+        self.forget_unchanged(&removable, &mut report)?;
+        Ok(report)
+    }
+
+    /// Forget each of `memories` that is still at the revision given.
+    fn forget_unchanged(
+        &mut self,
+        memories: &[Memory],
+        report: &mut StaleRemoval,
+    ) -> Result<(), MemoryError> {
+        for memory in memories {
+            match self.forget_revision(Scope::Project, memory) {
+                Ok(()) => report.removed += 1,
+                Err(MemoryError::Conflict(_)) => {
+                    // Changed since it was checked, unless already forgotten.
+                    if self.current(Scope::Project, &memory.key).is_ok() {
+                        report.kept_changed += 1;
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    fn forget_revision(&mut self, scope: Scope, memory: &Memory) -> Result<(), MemoryError> {
+        let scope = self.scope_name(scope);
+        Ok(self
+            .store
+            .memory_forget(&scope, &memory.key, memory.revision)?)
     }
 
     fn entry(
@@ -380,8 +461,7 @@ impl Memories for StoreMemories<'_> {
 
     fn forget(&mut self, scope: Scope, key: &str) -> Result<Memory, MemoryError> {
         let memory = self.current(scope, key)?;
-        self.store
-            .memory_forget(&self.scope_name(scope), key, memory.revision)?;
+        self.forget_revision(scope, &memory)?;
         Ok(memory)
     }
 
@@ -620,6 +700,147 @@ mod tests {
         assert!(matches!(&result.notes[0], Found::Fresh(m) if m.key == "a"));
         assert!(matches!(&result.notes[1], Found::Stale { key, paths, .. }
             if key == "old" && paths == &["src/a.rs"]));
+    }
+
+    impl Fixture {
+        fn write(&self, path: &str, text: &str) {
+            let path = self.workspace.root().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+
+        /// A finding that cites `path`, which is written first.
+        fn citing(&mut self, key: &str, path: &str, extra: &[EvidenceKind]) -> Memory {
+            self.write(path, "before\n");
+            let mut memory = self.finding(key, &format!("{key} cites a file"), extra);
+            memory.evidence.push(Evidence {
+                session: self.session.clone(),
+                seq: self.seq,
+                call_id: format!("read-{key}"),
+                path: path.into(),
+                hash: self.workspace.source_hash(path).unwrap(),
+                kind: EvidenceKind::FileRead,
+            });
+            let scope = MemoryRuntime::scope(&self.workspace);
+            self.store.memory_put(&scope, 1, memory).unwrap()
+        }
+
+        fn keys(&mut self) -> Vec<String> {
+            let mut keys: Vec<_> = self
+                .ops()
+                .list(Scope::Project)
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.memory.key)
+                .collect();
+            keys.sort();
+            keys
+        }
+
+        fn removable(&mut self) -> usize {
+            let ops = self.ops();
+            ops.removable_stale(&ops.list(Scope::Project).unwrap())
+        }
+    }
+
+    #[test]
+    fn removing_stale_notes_skips_the_wait_and_keeps_protected_and_unreadable_ones() {
+        let mut fx = Fixture::new();
+        fx.write("src/other.rs", "still here\n");
+        fx.citing("current", "src/current.rs", &[]);
+        fx.citing("changed", "src/changed.rs", &[]);
+        fx.citing("deleted", "src/deleted.rs", &[]);
+        fx.finding("no_source", "an evidence-free guess", &[]);
+        fx.citing("pinned", "src/pinned.rs", &[]);
+        fx.ops().set_pinned(Scope::Project, "pinned", true).unwrap();
+        fx.finding("pinned_no_source", "a pinned guess", &[]);
+        fx.ops()
+            .set_pinned(Scope::Project, "pinned_no_source", true)
+            .unwrap();
+        fx.citing(
+            "correction",
+            "src/correction.rs",
+            &[EvidenceKind::UserCorrection],
+        );
+        fx.ops().remember("indent", "four spaces").unwrap();
+        // Not a readable file any more, but something is there.
+        fx.citing("unreadable", "src/unreadable.rs", &[]);
+        // Its folder is empty, as one is where a drive is not mounted.
+        fx.citing("unmounted", "drive/unmounted.rs", &[]);
+        for file in ["changed", "pinned", "correction"] {
+            fx.write(&format!("src/{file}.rs"), "after\n");
+        }
+        let root = fx.workspace.root().to_owned();
+        std::fs::remove_file(root.join("src/deleted.rs")).unwrap();
+        std::fs::remove_file(root.join("drive/unmounted.rs")).unwrap();
+        std::fs::remove_file(root.join("src/unreadable.rs")).unwrap();
+        std::fs::create_dir(root.join("src/unreadable.rs")).unwrap();
+
+        // Consolidation still waits for all of them.
+        assert_eq!(fx.ops().consolidate().unwrap().total_removed(), 0);
+        assert_eq!(fx.removable(), 3);
+        assert_eq!(
+            fx.ops().remove_stale(3).unwrap(),
+            StaleRemoval {
+                removed: 3,
+                kept_protected: 3,
+                kept_unreadable: 2,
+                kept_changed: 0,
+            }
+        );
+        assert_eq!(
+            fx.keys(),
+            [
+                "correction",
+                "current",
+                "pinned",
+                "pinned_no_source",
+                "unmounted",
+                "unreadable"
+            ]
+        );
+        assert_eq!(fx.ops().list(Scope::User).unwrap().len(), 1);
+        assert_eq!(fx.removable(), 0);
+        assert_eq!(fx.ops().remove_stale(0).unwrap().removed, 0);
+    }
+
+    #[test]
+    fn a_missing_folder_does_not_prove_its_notes_wrong() {
+        let mut fx = Fixture::new();
+        fx.citing("away", "drive/folder/away.rs", &[]);
+        std::fs::remove_dir_all(fx.workspace.root().join("drive")).unwrap();
+        assert_eq!(fx.ops().remove_stale(1).unwrap().kept_unreadable, 1);
+        assert_eq!(fx.keys(), ["away"]);
+    }
+
+    #[test]
+    fn nothing_is_removed_when_more_notes_are_stale_than_were_confirmed() {
+        let mut fx = Fixture::new();
+        fx.finding("first", "an evidence-free guess", &[]);
+        fx.finding("second", "another thing entirely", &[]);
+        let error = fx.ops().remove_stale(1).unwrap_err();
+        assert!(matches!(&error, MemoryError::Conflict(_)), "{error:?}");
+        assert!(error.to_string().contains("2 notes are stale now, not 1"));
+        assert_eq!(fx.keys(), ["first", "second"]);
+        assert_eq!(fx.ops().remove_stale(2).unwrap().removed, 2);
+    }
+
+    #[test]
+    fn a_note_pinned_while_stale_ones_are_removed_is_kept() {
+        let mut fx = Fixture::new();
+        let listed = [
+            fx.finding("pinned_since", "an evidence-free guess", &[]),
+            fx.finding("forgotten_since", "another thing entirely", &[]),
+            fx.finding("same", "unrelated words here", &[]),
+        ];
+        fx.ops()
+            .set_pinned(Scope::Project, "pinned_since", true)
+            .unwrap();
+        fx.ops().forget(Scope::Project, "forgotten_since").unwrap();
+        let mut report = StaleRemoval::default();
+        fx.ops().forget_unchanged(&listed, &mut report).unwrap();
+        assert_eq!((report.removed, report.kept_changed), (1, 1));
+        assert_eq!(fx.keys(), ["pinned_since"]);
     }
 
     #[test]

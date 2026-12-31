@@ -144,10 +144,12 @@ async fn list(State(shared): State<Arc<Shared>>, Query(query): Query<ListQuery>)
         // Held until the blocking work ends, even if the request is dropped.
         let _search = search;
         let mut entries = notes.list(Scope::Project)?;
+        // Counted over every note, whatever the search shows of them.
+        let removable = notes.removable_stale(&entries);
         let Some(query) = query.filter(|query| !query.trim().is_empty()) else {
             // A plain listing marks stale notes with the check a search uses.
             let stale = notes.stale_keys(&entries);
-            return Ok((entries, stale));
+            return Ok((entries, stale, removable));
         };
         let config = Config::load(&options.config_home)?;
         let memory = MemoryRuntime::from_config(&config)?.unwrap_or_else(MemoryRuntime::lexical);
@@ -171,16 +173,16 @@ async fn list(State(shared): State<Arc<Shared>>, Query(query): Query<ListQuery>)
             .collect();
         entries.retain(|entry| ranked.contains(&entry.memory.key.as_str()));
         entries.sort_by_key(|entry| ranked.iter().position(|key| *key == entry.memory.key));
-        Ok((entries, stale))
+        Ok((entries, stale, removable))
     })
     .await;
     match listed {
-        Ok((entries, stale)) => {
+        Ok((entries, stale, removable)) => {
             let notes: Vec<Value> = entries
                 .iter()
                 .map(|entry| describe(entry, stale.contains(&entry.memory.key)))
                 .collect();
-            Json(json!({ "memories": notes })).into_response()
+            Json(json!({ "memories": notes, "removable_stale": removable })).into_response()
         }
         Err(response) => *response,
     }
@@ -204,6 +206,11 @@ enum Change {
     Consolidate {
         workspace: Option<String>,
     },
+    /// `confirmed` is how many notes the person agreed to lose.
+    RemoveStale {
+        confirmed: usize,
+        workspace: Option<String>,
+    },
 }
 
 async fn change(State(shared): State<Arc<Shared>>, Json(change): Json<Change>) -> Response {
@@ -214,7 +221,8 @@ async fn change(State(shared): State<Arc<Shared>>, Json(change): Json<Change>) -
         Change::Pin { workspace, .. }
         | Change::Unpin { workspace, .. }
         | Change::Forget { workspace, .. }
-        | Change::Consolidate { workspace } => workspace.clone(),
+        | Change::Consolidate { workspace }
+        | Change::RemoveStale { workspace, .. } => workspace.clone(),
     };
     let done = with_notes(shared, workspace, move |mut notes, _workspace, _options| {
         Ok(match change {
@@ -231,6 +239,9 @@ async fn change(State(shared): State<Arc<Shared>>, Json(change): Json<Change>) -
                 json!({"key": key, "done": true})
             }
             Change::Consolidate { .. } => json!({"report": notes.consolidate()?}),
+            Change::RemoveStale { confirmed, .. } => {
+                json!({"report": notes.remove_stale(confirmed)?})
+            }
         })
     })
     .await;
