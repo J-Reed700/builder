@@ -1182,3 +1182,23 @@ fn connecting_a_preset_adds_it_by_id_or_alias_and_never_replaces_a_profile() {
     assert!(error.to_string().contains("openai"), "{error}");
     assert!(config.connect_preset("openai", Some("a/b"), false).is_err());
 }
+
+#[test]
+fn a_key_saved_before_loopback_names_were_unified_still_names_the_server() {
+    let config: Config = toml::from_str(
+        "default_profile = \"local\"\n[profiles.local]\nbase_url = \"http://127.0.0.1:1234/v1\"\nmodel = \"m\"\n",
+    )
+    .unwrap();
+    let profile = &config.profiles["local"];
+    assert_eq!(profile.endpoint_key(), "openai http://localhost:1234/v1");
+    assert!(profile.is_saved_endpoint(&profile.endpoint_key()));
+    assert!(profile.is_saved_endpoint("openai http://127.0.0.1:1234/v1"));
+    for other in [
+        "anthropic http://127.0.0.1:1234/v1",
+        "openai http://127.0.0.1:9999/v1",
+        "openai https://example.com/v1",
+        "",
+    ] {
+        assert!(!profile.is_saved_endpoint(other), "{other}");
+    }
+}

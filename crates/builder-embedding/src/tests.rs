@@ -280,7 +280,7 @@ async fn a_missing_model_file_is_reported_through_the_port_and_nothing_is_loaded
 
 #[cfg(unix)]
 #[tokio::test]
-async fn symlinks_and_non_regular_assets_are_rejected_by_check_and_install() {
+async fn symlinked_assets_are_refused_until_setup_replaces_them() {
     use std::os::unix::fs::symlink;
 
     let server = Server::start(&[("a.json", A), ("b.onnx", B)]);
@@ -295,15 +295,13 @@ async fn symlinks_and_non_regular_assets_are_rejected_by_check_and_install() {
         err.to_string().contains("cannot be a symlink"),
         "unexpected error: {err:#}"
     );
-    let install_err = install_from(dir.path(), &server.base, &assets())
+    install_from(dir.path(), &server.base, &assets())
         .await
-        .unwrap_err();
-    assert!(
-        install_err.to_string().contains("cannot be a symlink"),
-        "unexpected install error: {install_err:#}"
-    );
-    // Network was never contacted because the invalid local entry aborted install.
-    assert!(server.asked().is_empty());
+        .unwrap();
+    assert_eq!(checked_asset(&assets(), dir.path(), "a.json").unwrap(), A);
+    assert!(!dir.path().join("a.json").is_symlink());
+    // The link was replaced, not written through.
+    assert_eq!(std::fs::read(&target).unwrap(), A);
 
     // A directory at the asset path is also rejected rather than silently overwritten.
     let dir2 = tempfile::tempdir().unwrap();

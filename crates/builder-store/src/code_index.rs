@@ -928,19 +928,26 @@ impl CodeIndexRepository for Store {
             }
         }
         let placeholders = sql_placeholders(3, unique_symbols.len());
+        // The caller lists the most telling symbols first, so a common one
+        // later in the list never crowds them out of the limit.
+        let position = (0..unique_symbols.len())
+            .map(|at| format!("WHEN ?{} THEN {at}", at + 3))
+            .collect::<Vec<_>>()
+            .join(" ");
         let sql = format!(
             "SELECT c.body, s.symbol, s.role FROM (
                 SELECT s.chunk_id, s.symbol, s.role, s.path,
+                       CASE s.normalized {position} END AS position,
                        ROW_NUMBER() OVER (
                            PARTITION BY s.chunk_id, s.role
-                           ORDER BY s.symbol
+                           ORDER BY CASE s.normalized {position} END, s.symbol
                        ) AS rn
                 FROM code_index_symbols s
                 WHERE s.scope=?1 AND s.normalized IN ({placeholders})
              ) s
              JOIN code_index_chunks c ON c.scope=?1 AND c.id=s.chunk_id
              WHERE s.rn=1
-             ORDER BY s.role='declaration' DESC, s.path, c.id, s.role
+             ORDER BY s.position, s.role='declaration' DESC, s.path, c.id, s.role
              LIMIT ?2"
         );
         let index = self.index(scope)?;

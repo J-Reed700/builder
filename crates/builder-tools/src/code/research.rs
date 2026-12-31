@@ -282,6 +282,30 @@ enum Entry {
     },
 }
 
+/// Open a source file without following symlinks: `None` when it is gone or no
+/// longer a regular file. Any other failure is an error, so a file that cannot
+/// be read is never silently left out of a candidate's copy.
+fn open_source(source: &std::path::Path) -> Result<Option<(std::fs::File, std::fs::Metadata)>> {
+    let mut attempts = 0;
+    loop {
+        let error = match safe_io::open_regular_file_no_follow(source, None, "File too large") {
+            Ok(opened) => return Ok(Some(opened)),
+            Err(error) => error,
+        };
+        match std::fs::symlink_metadata(source) {
+            Err(gone) if gone.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(unreadable) => return Err(unreadable.into()),
+            Ok(meta) if !meta.is_file() => return Ok(None),
+            Ok(_) => {}
+        }
+        // An editor saving by rename can swap the file while it is opened.
+        attempts += 1;
+        if attempts == 3 {
+            return Err(error);
+        }
+    }
+}
+
 impl Snapshot {
     pub fn capture(workspace: &Workspace) -> Result<Self> {
         let mut entries = BTreeMap::new();
@@ -323,15 +347,12 @@ impl Snapshot {
                 continue;
             }
             let source = workspace.resolve(&path)?;
-            let (file, metadata) = match safe_io::open_regular_file_no_follow(
-                &source,
-                None,
-                "Snapshot file too large",
-            ) {
-                Ok(opened) => opened,
-                // Deleted or replaced with a non-regular entry since the walk
-                // listed it: skip cleanly rather than following symlinks.
-                Err(_) => continue,
+            // Deleted or replaced with a non-regular entry since the walk
+            // listed it: skip cleanly rather than following symlinks.
+            let Some((file, metadata)) = open_source(&source)
+                .with_context(|| format!("Cannot read {path} for the snapshot"))?
+            else {
+                continue;
             };
             let permissions = metadata.permissions();
             let digest = digest_reader(file)?;
@@ -387,16 +408,11 @@ impl Snapshot {
                     digest,
                     permissions,
                 } => {
-                    let (mut input, _) = safe_io::open_regular_file_no_follow(
-                        source,
-                        None,
-                        "Candidate file too large",
-                    )
-                    .map_err(|_| {
-                        anyhow::anyhow!(
-                            "{path} is no longer a regular file; run the candidate again"
-                        )
-                    })?;
+                    let (mut input, _) = open_source(source)
+                        .with_context(|| format!("Cannot copy {path} for the candidate"))?
+                        .with_context(|| {
+                            format!("{path} is no longer a regular file; run the candidate again")
+                        })?;
                     let mut output = std::fs::File::create(&dest)?;
                     let copied_digest = copy_and_digest(&mut input, &mut output)?;
                     ensure!(
@@ -945,5 +961,24 @@ mod tests {
         let snapshot = Snapshot::capture(&workspace).unwrap();
         assert!(snapshot.entries.contains_key("lib.rs"));
         assert!(!snapshot.entries.contains_key(".builder.toml"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_read_fails_the_snapshot_and_a_missing_one_does_not() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let locked = dir.path().join("lib.rs");
+        std::fs::write(&locked, "pub fn ok() {}\n").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&locked).is_ok() {
+            return; // Root reads everything.
+        }
+        let workspace = Workspace::unenforced(dir.path()).unwrap();
+        let Err(error) = Snapshot::capture(&workspace) else {
+            panic!("an incomplete snapshot was taken");
+        };
+        assert!(format!("{error:#}").contains("lib.rs"), "{error:#}");
+        assert!(open_source(&dir.path().join("gone.rs")).unwrap().is_none());
     }
 }

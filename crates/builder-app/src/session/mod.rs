@@ -284,8 +284,11 @@ impl Session {
     /// error and leaves the config, the stack and the router as they were.
     ///
     /// The session's own base profile is kept (it is what `/set save` checks
-    /// the file against, and `/profile` reloads it); the stack, router, and
-    /// permission policy all follow the reloaded file.
+    /// the file against, and `/profile` reloads it); the stack and router follow
+    /// the reloaded file. `[permissions]` does not: the workspace enforces the
+    /// deny and ask rules it was opened with, and new allow rules without the
+    /// new exceptions to them would run what the file says to ask about. Both
+    /// halves apply from the next start.
     pub fn reload_config(&mut self) -> Result<()> {
         let latest = Config::load(&self.config_home)?;
         let stack = self
@@ -302,7 +305,6 @@ impl Session {
             targets::admission(&stack, &latest, self.inputs.clone(), self.fixed.as_deref());
         self.router.refresh_profiles(latest.profiles.clone());
         self.router.set_admission(admission);
-        self.permissions.reload_config(&stack.config().permissions);
         self.config = latest;
         self.stack = stack;
         Ok(())

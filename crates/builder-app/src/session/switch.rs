@@ -154,8 +154,6 @@ impl Session {
     fn install(&mut self, derived: Switch) {
         self.profile_name = derived.name;
         self.router.set_admission(self.admission_on(&derived.stack));
-        self.permissions
-            .reload_config(&derived.stack.config().permissions);
         self.stack = derived.stack;
         self.flags = derived.flags;
         *self.overrides_mut() = derived.overrides;

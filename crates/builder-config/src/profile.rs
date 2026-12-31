@@ -265,8 +265,23 @@ impl Profile {
         self.endpoint_identity().endpoint_key()
     }
 
+    /// Whether `saved`, an endpoint key a chat was stored with, names this
+    /// profile's server. Keys saved before loopback spellings were unified
+    /// hold `127.0.0.1` where [`Self::endpoint_key`] now says `localhost`.
+    #[must_use]
+    pub fn is_saved_endpoint(&self, saved: &str) -> bool {
+        let current = self.endpoint_key();
+        if saved == current {
+            return true;
+        }
+        self.local_server.is_none()
+            && saved.split_once(' ').is_some_and(|(api, server)| {
+                format!("{api} {}", EndpointIdentity::normalize_url(server)) == current
+            })
+    }
+
     /// Canonical host/server identity (independent of wire protocol when
-    /// comparing raw servers, or `local-server <canonical-path>` for managed
+    /// comparing raw servers, or `local-server <model-path>` for managed
     /// daemons). Two profiles with the same `server_key` share the same
     /// backend server (e.g. for KV-cache / slot-sharing checks).
     #[must_use]
@@ -446,8 +461,7 @@ impl Profile {
 /// Canonical identity of a profile's target server and wire protocol.
 ///
 /// Normalizes scheme/host case, loopback spellings (`localhost`, `127.0.0.1`,
-/// `::1`), default HTTP/HTTPS ports, trailing slashes, and (for managed local
-/// servers) canonicalized model paths so every subsystem shares one identity
+/// `::1`), default HTTP/HTTPS ports and trailing slashes so every subsystem shares one identity
 /// model:
 /// - [`Self::server_key`]: host/server identity (for KV-cache / slot sharing).
 /// - [`Self::endpoint_key`]: trust boundary identity (API protocol + server).
@@ -512,14 +526,14 @@ impl EndpointIdentity {
     }
 
     /// Host/server identity (independent of wire protocol for HTTP URLs, or
-    /// `local-server <canonical-path>` for managed daemons).
+    /// `local-server <model-path>` for managed daemons).
     #[must_use]
     pub fn server_key(&self) -> &str {
         &self.server
     }
 
     /// Trust-boundary identity: wire protocol + server (or
-    /// `local-server <canonical-path>` for managed daemons).
+    /// `local-server <model-path>` for managed daemons).
     #[must_use]
     pub fn endpoint_key(&self) -> String {
         if self.is_local_server {

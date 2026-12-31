@@ -533,6 +533,7 @@ fn parse_skill_document(raw: &str) -> Result<ParsedSkillDoc> {
             known_keys: &["name", "description", "globs", "tags"],
             list_keys: &["globs", "tags"],
             reject_stray_indented: false,
+            skip_unkeyed_lines: false,
             reject_empty_list_items: false,
             label: "SKILL.md",
         },

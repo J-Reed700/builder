@@ -184,26 +184,17 @@ impl Drop for SpawnGuard<'_> {
         let Some(mut child) = self.child.take() else {
             return;
         };
-        let pid = self.pid;
-        remove_state(self.runtime_dir, pid);
         if matches!(child.try_wait(), Ok(None)) {
-            kill_now(pid);
+            kill_now(self.pid);
             let _ = child.start_kill();
-            // Reap asynchronously off the Tokio worker thread so dropping a
-            // cancelled startup future never blocks the executor for 2 seconds.
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-                });
-            } else {
-                std::thread::spawn(move || {
-                    let deadline = Instant::now() + Duration::from_secs(2);
-                    while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
-                        std::thread::sleep(Duration::from_millis(20));
-                    }
-                });
+            // Collected here, so the port and the memory are free once the caller
+            // moves on, even when that is this process ending.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
             }
         }
+        remove_state(self.runtime_dir, self.pid);
     }
 }
 
@@ -983,12 +974,6 @@ server.serve_forever()
             DaemonStatus::Starting { .. }
         ));
         drop(start);
-        // The SpawnGuard kills immediately and reaps asynchronously off the
-        // worker thread; wait briefly for the reaper task to collect the child.
-        let reap_deadline = Instant::now() + Duration::from_secs(2);
-        while process_alive(pid) && Instant::now() < reap_deadline {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
         assert!(!process_alive(pid));
         assert_eq!(manager.status().await.unwrap(), DaemonStatus::Stopped);
         assert!(!lease::in_use(&runtime, pid));

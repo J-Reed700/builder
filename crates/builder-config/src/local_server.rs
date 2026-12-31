@@ -48,17 +48,12 @@ const RESERVED_LONG_FLAGS: &[&str] = &[
     "--public-path",
     "--ssl-key-file",
     "--ssl-cert-file",
-    "--ctx-size",
-    "--parallel",
-    "--n-gpu-layers",
 ];
 
 /// Short forms of the flags above, sorted longest-first so longer flags
-/// (`-mmu`, `-hfr`, `-hff`, `-ngl`, `-mu`, `-mm`, `-hf`, `-np`) are matched
-/// before shorter prefixes (`-m`, `-a`, `-c`).
-const RESERVED_SHORT_FLAGS: &[&str] = &[
-    "-mmu", "-hfr", "-hff", "-ngl", "-mu", "-mm", "-hf", "-np", "-m", "-a", "-c",
-];
+/// (`-mmu`, `-hfr`, `-hff`, `-mu`, `-mm`, `-hf`) are matched before shorter
+/// prefixes (`-m`, `-a`). llama.cpp's short flags are case-sensitive.
+const RESERVED_SHORT_FLAGS: &[&str] = &["-mmu", "-hfr", "-hff", "-mu", "-mm", "-hf", "-m", "-a"];
 
 fn default_true() -> bool {
     true
@@ -167,13 +162,16 @@ impl LocalServerConfig {
     }
 
     /// Stable endpoint identity across restarts, independent of the port picked.
+    /// It is saved with each chat, so it is the configured path as written:
+    /// one that depended on the disk would change when a model moves behind a
+    /// symlink or its volume is not mounted, and end the chat's overrides.
     #[must_use]
     pub fn endpoint_identity(&self) -> String {
         let model = self.model_path.to_string_lossy();
-        let canonical = canonicalize_local_model_path(model.trim());
+        let trimmed = model.trim();
         match self.port {
-            Some(port) => format!("127.0.0.1:{port}:{canonical}"),
-            None => canonical,
+            Some(port) => format!("127.0.0.1:{port}:{trimmed}"),
+            None => trimmed.to_owned(),
         }
     }
 
@@ -251,16 +249,11 @@ fn validate_extra_arg(arg: &str) -> Result<()> {
         }
     }
     for flag in RESERVED_SHORT_FLAGS {
-        if let Some(rest) = lowered.strip_prefix(flag) {
+        if let Some(rest) = trimmed.strip_prefix(flag) {
             let conflict = if rest.is_empty() || rest.starts_with('=') {
                 true
             } else {
                 match *flag {
-                    // Numeric flags: reject glued numeric values (`-c4096`, `-np4`,
-                    // `-ngl99`, `-ngl-1`) while allowing unrelated flags like `-ctk`/`-ctv`.
-                    "-c" | "-np" | "-ngl" => rest.starts_with(|ch: char| {
-                        ch.is_ascii_digit() || (*flag == "-ngl" && ch == '-')
-                    }),
                     // Model path flag: reject path-like glued values (`-m/other.gguf`,
                     // `-m./other.gguf`, `-m~/other.gguf`, `-mC:\...`) while allowing
                     // unrelated `-m*` flags such as `-mg` (`--main-gpu`).
@@ -281,7 +274,7 @@ fn validate_extra_arg(arg: &str) -> Result<()> {
             };
             if conflict {
                 bail!(
-                    "local_server.extra_args cannot pass '{flag}': Buildog manages the model path, context size, slots, and GPU offload directly"
+                    "local_server.extra_args cannot pass '{flag}': Buildog manages the model path directly"
                 );
             }
             // Stop at the longest matching reserved prefix.
@@ -289,36 +282,6 @@ fn validate_extra_arg(arg: &str) -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn canonicalize_local_model_path(trimmed: &str) -> String {
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    if let Ok(canon) = dunce::canonicalize(trimmed) {
-        return canon.to_string_lossy().into_owned();
-    }
-    if let Some(rest) = trimmed
-        .strip_prefix("~/")
-        .or_else(|| trimmed.strip_prefix("~\\"))
-        && let Some(dirs) = directories::BaseDirs::new()
-        && let Ok(canon) = dunce::canonicalize(dirs.home_dir().join(rest))
-    {
-        return canon.to_string_lossy().into_owned();
-    }
-    // Lexical cleanup when the path does not exist on disk yet.
-    let mut normalized = PathBuf::new();
-    for component in std::path::Path::new(trimmed).components() {
-        if !matches!(component, std::path::Component::CurDir) {
-            normalized.push(component.as_os_str());
-        }
-    }
-    let out = normalized.to_string_lossy();
-    if out.is_empty() {
-        trimmed.to_owned()
-    } else {
-        out.into_owned()
-    }
 }
 
 #[cfg(test)]
@@ -401,17 +364,6 @@ mod tests {
             "-hf",
             "--hf-repo=someone/model",
             "--model-url",
-            "--ctx-size",
-            "--ctx-size=8192",
-            "-c",
-            "-c=8192",
-            "-c4096",
-            "-c8192",
-            "-np",
-            "-np4",
-            "-ngl",
-            "-ngl99",
-            "-ngl-1",
         ] {
             let mut cfg = sample_local();
             cfg.extra_args = vec![forbidden.to_owned()];
@@ -427,6 +379,17 @@ mod tests {
             "--threads".to_owned(),
             "8".to_owned(),
             "--cache-prompt".to_owned(),
+            // Tuning flags override what Buildog passes, and `-C` is a CPU
+            // mask, not a context size.
+            "-c".to_owned(),
+            "8192".to_owned(),
+            "--ctx-size=8192".to_owned(),
+            "-np".to_owned(),
+            "2".to_owned(),
+            "-ngl".to_owned(),
+            "20".to_owned(),
+            "-C".to_owned(),
+            "0xff".to_owned(),
             "-ctk".to_owned(),
             "q8_0".to_owned(),
             "-mg".to_owned(),
