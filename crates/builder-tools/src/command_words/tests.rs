@@ -504,3 +504,21 @@ fn an_unfinished_line_is_opaque() {
         assert!(is_opaque(line), "{line}");
     }
 }
+
+#[test]
+fn malformed_substitutions_fail_closed_in_control_operator_check() {
+    for line in [
+        "echo $(evil",
+        "echo `evil",
+        "echo ${unterminated",
+        "echo \"unterminated",
+    ] {
+        assert!(
+            super::has_unquoted_control_operator(line),
+            "expected malformed command to fail closed: {line}"
+        );
+    }
+    assert!(!super::has_unquoted_control_operator(
+        "echo 'safe $(literal)'"
+    ));
+}

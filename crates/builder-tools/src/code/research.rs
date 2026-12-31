@@ -1,5 +1,5 @@
 //! Current-source observations and isolated, bounded experiments.
-use crate::{Action, Workspace, code::EXCLUDED_BUILD_DIRS, safe_io};
+use crate::{Action, Workspace, code::EXCLUDED_SNAPSHOT_DIRS, safe_io};
 use anyhow::{Context, Result, ensure};
 use builder_config::PipelineSettings;
 use builder_core::{
@@ -293,7 +293,7 @@ impl Snapshot {
                 !entry
                     .file_name()
                     .to_str()
-                    .is_some_and(|name| EXCLUDED_BUILD_DIRS.contains(&name))
+                    .is_some_and(|name| EXCLUDED_SNAPSHOT_DIRS.contains(&name))
             })
             .build();
         for entry in walker {

@@ -449,21 +449,7 @@ fn parse_agent_document(raw: &str) -> Result<ParsedAgentDoc> {
         }
     }
     if let Some(raw_tools) = parsed.list(&["tools"]) {
-        // Support comma-separated scalar (`tools: read_file, "search"`) as well as lists.
-        let mut expanded = Vec::new();
-        for item in raw_tools {
-            for part in item.split(',') {
-                let trimmed = part.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let unquoted = builder_core::frontmatter::parse_yaml_scalar(trimmed)?;
-                if !unquoted.is_empty() {
-                    expanded.push(unquoted);
-                }
-            }
-        }
-        fm.tools = Some(expanded);
+        fm.tools = Some(raw_tools);
     }
     Ok(ParsedAgentDoc {
         frontmatter: fm,

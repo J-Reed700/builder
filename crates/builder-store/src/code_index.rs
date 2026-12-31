@@ -537,16 +537,18 @@ impl CodeIndexRepository for Store {
             return Ok(Vec::new());
         }
         let index = self.index(scope)?;
+        let scan_cap = scan_limit.min(100_000);
+        let heap_cap = top_k.min(scan_cap).min(1024).saturating_add(1);
         // Phase 1: stream only `(id, path, vector)` and retain the top-K
         // winners in a bounded min-heap without loading chunk JSON bodies.
-        let mut heap: BinaryHeap<DenseCandidate> = BinaryHeap::with_capacity(top_k + 1);
+        let mut heap: BinaryHeap<DenseCandidate> = BinaryHeap::with_capacity(heap_cap);
         {
             let mut stmt = index.prepare(
                 "SELECT c.id,c.path,v.vector FROM code_index_chunks c JOIN code_index_vectors v
                  ON v.content_hash=c.content_hash WHERE c.scope=?1 AND v.fingerprint=?2
                  ORDER BY c.path,c.id LIMIT ?3",
             )?;
-            let mut rows = stmt.query(params![scope, fingerprint, scan_limit.min(100_000)])?;
+            let mut rows = stmt.query(params![scope, fingerprint, scan_cap])?;
             let mut vector_buf = Vec::new();
             while let Some(row) = rows.next()? {
                 let bytes = row.get_ref(2)?.as_blob()?;

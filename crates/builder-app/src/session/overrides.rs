@@ -326,8 +326,7 @@ impl Session {
             let _ = agent.route_utility_to(previous);
             return Err(error);
         }
-        self.router
-            .sync_external_endpoint(&agent.profile.base_url, agent.profile.api);
+        self.router.sync_external_endpoint(&agent.profile);
         // The router keeps the roles of the session's own profile. After a
         // move routing made to another profile (an escalation to the
         // reviewer), the agent is rebuilt on that profile, whose roles are

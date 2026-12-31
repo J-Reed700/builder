@@ -145,11 +145,13 @@ pub struct SimpleWord {
 
 /// Returns `true` if `line` contains any unquoted shell control/chaining
 /// operator (`;`, `&&`, `||`, `|`, `&`, `(`, `)`, newline, carriage return),
-/// redirection/heredoc (`<`, `>`, `<<`), or command/process substitution
-/// (`$(...)`, `` `...` ``, `<(...)`, `>(...)`), using the shared POSIX lexer.
+/// redirection/heredoc (`<`, `>`, `<<`), command/process substitution
+/// (`$(...)`, `` `...` ``, `<(...)`, `>(...)`), or malformed quoting/substitution,
+/// using the shared POSIX lexer.
 pub fn has_unquoted_control_operator(line: &str) -> bool {
     let lexed = lexer::lex(line);
-    !lexed.nested.is_empty()
+    lexed.malformed
+        || !lexed.nested.is_empty()
         || lexed.has_heredoc
         || lexed.has_unquoted_cr
         || lexed

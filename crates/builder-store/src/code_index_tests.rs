@@ -594,4 +594,10 @@ fn dense_top_k_ranks_and_filters_in_two_phases() {
         .unwrap();
     assert_eq!(top1.len(), 1);
     assert_eq!(top1[0].0.content, "alpha");
+
+    // Extreme `top_k` values must not overflow BinaryHeap capacity calculation.
+    let unbounded = store
+        .code_index_dense_top_k("repo", "fp-1", &[1.0, 0.0], 0.5, usize::MAX, usize::MAX)
+        .unwrap();
+    assert_eq!(unbounded.len(), 2);
 }

@@ -53,10 +53,11 @@ const RESERVED_LONG_FLAGS: &[&str] = &[
     "--n-gpu-layers",
 ];
 
-/// Short forms of the flags above. Checked for exact, `=value`, and glued
-/// value forms (`-m/other.gguf`, `-c8192`, `-np4`, `-ngl99`).
+/// Short forms of the flags above, sorted longest-first so longer flags
+/// (`-mmu`, `-hfr`, `-hff`, `-ngl`, `-mu`, `-mm`, `-hf`, `-np`) are matched
+/// before shorter prefixes (`-m`, `-a`, `-c`).
 const RESERVED_SHORT_FLAGS: &[&str] = &[
-    "-m", "-mu", "-a", "-mm", "-mmu", "-hf", "-hfr", "-hff", "-c", "-np", "-ngl",
+    "-mmu", "-hfr", "-hff", "-ngl", "-mu", "-mm", "-hf", "-np", "-m", "-a", "-c",
 ];
 
 fn default_true() -> bool {
@@ -251,20 +252,40 @@ fn validate_extra_arg(arg: &str) -> Result<()> {
     }
     for flag in RESERVED_SHORT_FLAGS {
         if let Some(rest) = lowered.strip_prefix(flag) {
-            let glued_conflict = if *flag == "-c" {
-                // Allow unrelated single-dash llama-server flags like `-ctk`/`-ctv`,
-                // while rejecting `-c`, `-c=8192`, and `-c8192`.
-                rest.is_empty()
-                    || rest.starts_with('=')
-                    || rest.starts_with(|ch: char| ch.is_ascii_digit())
-            } else {
+            let conflict = if rest.is_empty() || rest.starts_with('=') {
                 true
+            } else {
+                match *flag {
+                    // Numeric flags: reject glued numeric values (`-c4096`, `-np4`,
+                    // `-ngl99`, `-ngl-1`) while allowing unrelated flags like `-ctk`/`-ctv`.
+                    "-c" | "-np" | "-ngl" => rest.starts_with(|ch: char| {
+                        ch.is_ascii_digit() || (*flag == "-ngl" && ch == '-')
+                    }),
+                    // Model path flag: reject path-like glued values (`-m/other.gguf`,
+                    // `-m./other.gguf`, `-m~/other.gguf`, `-mC:\...`) while allowing
+                    // unrelated `-m*` flags such as `-mg` (`--main-gpu`).
+                    "-m" | "-mm" => {
+                        rest.starts_with('/')
+                            || rest.starts_with('.')
+                            || rest.starts_with('~')
+                            || rest.starts_with('\\')
+                            || (rest.len() >= 2
+                                && rest.as_bytes()[0].is_ascii_alphabetic()
+                                && rest.as_bytes()[1] == b':')
+                    }
+                    // Other short flags (`-a`, `-mu`, `-mmu`, `-hf`, `-hfr`, `-hff`):
+                    // match exact or `=value` (already handled above) without colliding
+                    // with unrelated short flags sharing a letter prefix.
+                    _ => false,
+                }
             };
-            if glued_conflict {
+            if conflict {
                 bail!(
                     "local_server.extra_args cannot pass '{flag}': Buildog manages the model path, context size, slots, and GPU offload directly"
                 );
             }
+            // Stop at the longest matching reserved prefix.
+            break;
         }
     }
     Ok(())
@@ -365,14 +386,18 @@ mod tests {
             "--api-key-file",
             "-m",
             "-m/other.gguf",
+            "-m./other.gguf",
+            "-m~/other.gguf",
             "-m=/other.gguf",
             "--model",
             "--mmproj=/tmp/mm.gguf",
             "--webui",
             "--alias=foo",
             "-a",
-            "-afoo",
+            "-a=foo",
             "-mm",
+            "-mm=/tmp/mm.gguf",
+            "-mm/tmp/mm.gguf",
             "-hf",
             "--hf-repo=someone/model",
             "--model-url",
@@ -380,11 +405,13 @@ mod tests {
             "--ctx-size=8192",
             "-c",
             "-c=8192",
+            "-c4096",
             "-c8192",
             "-np",
             "-np4",
             "-ngl",
             "-ngl99",
+            "-ngl-1",
         ] {
             let mut cfg = sample_local();
             cfg.extra_args = vec![forbidden.to_owned()];
@@ -402,6 +429,9 @@ mod tests {
             "--cache-prompt".to_owned(),
             "-ctk".to_owned(),
             "q8_0".to_owned(),
+            "-mg".to_owned(),
+            "0".to_owned(),
+            "-mg=0".to_owned(),
         ];
         safe.validate().unwrap();
     }

@@ -6,7 +6,7 @@
 use super::propose::phase_target;
 use super::{MacroPhase, MacroPhaseRouter, Standing};
 use crate::agent::AutomatedPlanWorkflow;
-use builder_config::{Api, EndpointIdentity, Profile, ROUTING_ROLES, RoleRouting, RoleTarget};
+use builder_config::{Profile, ROUTING_ROLES, RoleRouting, RoleTarget};
 use std::collections::BTreeMap;
 
 impl MacroPhaseRouter {
@@ -18,8 +18,8 @@ impl MacroPhaseRouter {
     /// rebuilt the agent from its own overrides (`/set base_url=`, `/set api=`).
     /// The router's transitions compare targets with this endpoint, so a copy
     /// that lags would see the session as having left it.
-    pub fn sync_external_endpoint(&mut self, base_url: &str, api: Api) {
-        let next_key = EndpointIdentity::from_api_and_url(api, base_url).endpoint_key();
+    pub fn sync_external_endpoint(&mut self, profile: &Profile) {
+        let next_key = profile.endpoint_key();
         if self.active_endpoint_key != next_key {
             self.generation += 1;
             self.active_endpoint_key = next_key;

@@ -209,15 +209,7 @@ fn parse_frontmatter_lines(
             } else if val.starts_with('[') {
                 parse_inline_list(val, opts.reject_empty_list_items)?
             } else {
-                let single = parse_yaml_scalar(val)?;
-                if opts.reject_empty_list_items {
-                    ensure!(!single.is_empty(), "Empty list entry for '{key}'");
-                }
-                if single.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![single]
-                }
+                parse_comma_separated_items(val, opts.reject_empty_list_items, true)?
             };
             fields.insert(key.to_owned(), FrontmatterValue::List(items));
         } else if is_block_scalar_indicator(val) {
@@ -340,10 +332,21 @@ pub fn parse_inline_list(raw: &str, reject_empty: bool) -> Result<Vec<String>> {
     if inner.is_empty() {
         return Ok(Vec::new());
     }
+    parse_comma_separated_items(inner, reject_empty, false)
+}
+
+/// Split a comma-separated list of YAML scalars while respecting single/double
+/// quotes (and, when `respect_braces` is true, `{a,b}` glob brace expansions).
+pub fn parse_comma_separated_items(
+    inner: &str,
+    reject_empty: bool,
+    respect_braces: bool,
+) -> Result<Vec<String>> {
     let mut items = Vec::new();
     let mut current = String::new();
     let mut quote: Option<char> = None;
     let mut escape = false;
+    let mut brace_depth = 0usize;
 
     for ch in inner.chars() {
         if let Some(q) = quote {
@@ -366,7 +369,15 @@ pub fn parse_inline_list(raw: &str, reject_empty: bool) -> Result<Vec<String>> {
                 quote = Some(ch);
                 current.push(ch);
             }
-            ',' => {
+            '{' if respect_braces => {
+                brace_depth += 1;
+                current.push(ch);
+            }
+            '}' if respect_braces => {
+                brace_depth = brace_depth.saturating_sub(1);
+                current.push(ch);
+            }
+            ',' if brace_depth == 0 => {
                 let parsed = parse_yaml_scalar(current.trim())?;
                 if parsed.is_empty() {
                     if reject_empty {
@@ -390,6 +401,8 @@ pub fn parse_inline_list(raw: &str, reject_empty: bool) -> Result<Vec<String>> {
         } else {
             items.push(parsed);
         }
+    } else if reject_empty && items.is_empty() {
+        bail!("Empty item in inline YAML list");
     }
     Ok(items)
 }
@@ -489,5 +502,33 @@ mod tests {
         assert!(parse_document("---\nname: x\n", &opts).is_err());
         assert!(parse_document("---\nglobs: [\"a\"\n---\n", &opts).is_err());
         assert!(parse_document("---\nname: \"unclosed\n---\n", &opts).is_err());
+    }
+
+    #[test]
+    fn parses_comma_separated_quoted_list_scalars_and_preserves_glob_braces() {
+        let opts = ParseOptions {
+            required: false,
+            known_keys: &["tools", "globs"],
+            list_keys: &["tools", "globs"],
+            reject_stray_indented: false,
+            reject_empty_list_items: false,
+            label: "doc",
+        };
+        let both_quoted =
+            parse_document("---\ntools: \"read_file\", \"search\"\n---\nBody", &opts).unwrap();
+        assert_eq!(
+            both_quoted.list(&["tools"]).unwrap(),
+            vec!["read_file", "search"]
+        );
+
+        let mixed = parse_document("---\ntools: \"read_file\", search\n---\nBody", &opts).unwrap();
+        assert_eq!(mixed.list(&["tools"]).unwrap(), vec!["read_file", "search"]);
+
+        let braced =
+            parse_document("---\nglobs: src/{a,b}.rs, Cargo.toml\n---\nBody", &opts).unwrap();
+        assert_eq!(
+            braced.list(&["globs"]).unwrap(),
+            vec!["src/{a,b}.rs", "Cargo.toml"]
+        );
     }
 }
