@@ -243,8 +243,9 @@ async function connect(value, remember) {
     const [result, profiles] = await Promise.all([api('status'), api('profiles')]); app.states = result.states;
     if (!app.gatewayMode) rememberToken(remember ? app.token : '');
     $('approval-mode').value = result.approval_locked ? 'read-only' : desktop ? 'ask' : result.approval_mode || 'ask'; applyApprovalCeiling(result);
-    const options = () => profiles.profiles.map(p => { const option = el('option', '', `${p.name} · ${p.model}`); option.value = p.name; option.dataset.model = p.model; return option; });
-    $('profile').replaceChildren(...options()); $('profile').value = profiles.default_profile;
+    const options = (label = p => `${p.name} · ${p.model}`) => profiles.profiles.map(p => { const option = el('option', '', label(p)); option.value = p.name; option.dataset.model = p.model; return option; });
+    // The composer's model picker is beside this one.
+    $('profile').replaceChildren(...options(p => p.name)); $('profile').value = profiles.default_profile;
     $('settings-profile').replaceChildren(...options()); $('settings-profile').value = profiles.default_profile;
     const schedulable = options(); schedulable.unshift($('sched-profile').firstElementChild); $('sched-profile').replaceChildren(...schedulable);
     stopGatewayPoll();

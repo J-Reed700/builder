@@ -34,7 +34,10 @@ export async function syncComposerModels() {
     if (version !== composerVersion) return;
     recordContextWindows(data.models);
     const ids = data.models.map(m => m.id);
-    const preferred = app.selected ? app.info?.model : (app.newModel || (ids.includes(fallback) ? fallback : ''));
+    // A new chat starts on its profile's model, so show that one even when the endpoint does not list it.
+    // A profile that names no model runs the one shown, so choose it.
+    if (!app.selected && !fallback) app.newModel = ids.find(Boolean) || '';
+    const preferred = app.selected ? app.info?.model : fallback;
     renderComposerOptions(ids, preferred || ids[0] || fallback);
     if (app.inspectorOpen) renderInspector();
   } catch {
