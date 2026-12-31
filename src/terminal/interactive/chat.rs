@@ -1027,6 +1027,18 @@ fn build_session_meta(
             Some((short.to_owned(), val))
         })
         .collect();
+    let review_panel = state
+        .config
+        .review_panel
+        .iter()
+        .map(|entry| {
+            entry
+                .split_once('/')
+                .and_then(|(profile, model)| (profile == state.profile_name).then_some(model))
+                .unwrap_or(entry.as_str())
+                .to_owned()
+        })
+        .collect();
     tui::state::SessionMeta {
         profile: state.profile_name.clone(),
         model: agent.profile.model.clone(),
@@ -1042,6 +1054,7 @@ fn build_session_meta(
         context_used,
         context_limit,
         routing_summary,
+        review_panel,
     }
 }
 

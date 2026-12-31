@@ -631,6 +631,11 @@ mod tests {
                 ("Plan".into(), "muse-glimmer-30b".into()),
                 ("Impl".into(), "qwen4-35b".into()),
             ],
+            review_panel: vec![
+                "muse-glimmer-30b".into(),
+                "nemotron-70b".into(),
+                "qwen3.8-27b".into(),
+            ],
         }
     }
 
@@ -656,7 +661,17 @@ mod tests {
         let mut buf = Buffer::empty(Rect::new(0, 0, 140, 40));
         let out = render_workspace(&state, &mut buf, true);
         let text = buffer_plain_text(&buf);
-        for shown in ["Buildog", "/plan", "Context", "Routing", "Session 04a938db"] {
+        for shown in [
+            "Buildog",
+            "/plan",
+            "Context",
+            "Routing",
+            "Review",
+            "1. muse-glimmer-30b",
+            "2. nemotron-70b",
+            "3. qwen3.8-27b",
+            "Session 04a938db",
+        ] {
             assert!(text.contains(shown), "{shown}\n{text}");
         }
         assert!(text.contains("Ask Buildog"));

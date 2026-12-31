@@ -9,8 +9,8 @@ use super::{
     report::final_answer,
     spec::{
         CONCLUDE, Delegated, ToolAllowlist, WorktreeSubagentRequest, WorktreeSubagentResult,
-        isolation_spec_with_custom, prepare_child_profile, validate_requested_model,
-        validate_subagent_inputs,
+        effective_isolation, isolation_spec_with_custom, prepare_child_profile,
+        validate_requested_model, validate_subagent_inputs,
     },
 };
 use crate::agent::{
@@ -20,7 +20,7 @@ use crate::agent::{
 use anyhow::{Context, Result};
 use builder_config::{Profile, SessionRuntimeConfig};
 use builder_core::domain::{
-    execution::{AttemptOutcome, ExecutionRepository},
+    execution::{AttemptOutcome, ExecutionRepository, ToolOutcome},
     protocol::{Message, Role, ToolCall},
     session::{JournalRepository, TurnRepository},
     subagent::{
@@ -368,6 +368,9 @@ impl<P: Provider> Agent<P> {
     /// apply still returns the child's report and diff. Dropping the
     /// [`IsolatedWorktree`] guarantees zero leaked worktrees on any error,
     /// timeout, cancellation, or panic.
+    ///
+    /// A read-only persona can change nothing, so it gets no worktree: it runs
+    /// through [`Self::delegate`] on the parent's tree, as a managed one does.
     pub(crate) async fn delegate_worktree(
         &self,
         store: &impl Repositories,
@@ -381,6 +384,15 @@ impl<P: Provider> Agent<P> {
             .extensions
             .as_ref()
             .and_then(|ext| ext.resolve_custom_agent(req.description, req.prompt));
+        if effective_isolation(SubagentIsolation::Worktree, custom) == SubagentIsolation::ReadOnly {
+            let report = self
+                .delegate(store, call, req.description, req.prompt, req.model, emit)
+                .await?;
+            return Ok(WorktreeSubagentResult {
+                report,
+                outcome: ToolOutcome::Succeeded,
+            });
+        }
         let effective_model = req
             .model
             .or_else(|| custom.and_then(|c| c.model.as_deref()));
