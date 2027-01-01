@@ -6,6 +6,7 @@ fn main() {
         "start_pin_project",
         "start_remove_project",
         "start_reveal",
+        "start_theme",
         "page_ready",
         "page_theme",
         "page_activity",

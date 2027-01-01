@@ -59,12 +59,26 @@ its component and source file when the page's development build names them.
 | Windows | [Buildog-Windows.exe](https://github.com/J-Reed700/buildog/releases/latest/download/Buildog-Windows.exe) |
 | Linux, Ubuntu 24.04 or as new | [Buildog-Linux.AppImage](https://github.com/J-Reed700/buildog/releases/latest/download/Buildog-Linux.AppImage) or [Buildog-Linux.deb](https://github.com/J-Reed700/buildog/releases/latest/download/Buildog-Linux.deb) |
 
-It downloads new versions by itself and installs them when you restart it. On
-Windows, choose **More info**, then **Run anyway** the first time.
+It downloads new versions by itself and installs them when you restart it.
+Unsigned builds trigger OS security prompts the first time you open them:
+
+- **macOS:** If Gatekeeper says the app cannot be verified or is damaged, open
+  **System Settings → Privacy & Security** and click **Open Anyway**, or run
+  `xattr -dr com.apple.quarantine /Applications/Buildog.app` in Terminal.
+- **Windows:** Choose **More info**, then **Run anyway**.
 
 ### Terminal
 
-You need Git and [Rust 1.95+](https://rustup.rs). On Linux, also install a C/C++
+**Prebuilt archives** (with `.sha256` checksums) are published on the
+[GitHub Releases](https://github.com/J-Reed700/buildog/releases/latest) page:
+
+| System | Download |
+| --- | --- |
+| macOS, Apple silicon | [buildog-aarch64-apple-darwin.tar.gz](https://github.com/J-Reed700/buildog/releases/latest/download/buildog-aarch64-apple-darwin.tar.gz) |
+| Linux, x86_64 (Ubuntu 24.04+) | [buildog-x86_64-unknown-linux-gnu.tar.gz](https://github.com/J-Reed700/buildog/releases/latest/download/buildog-x86_64-unknown-linux-gnu.tar.gz) |
+| Windows, x86_64 | [buildog-x86_64-pc-windows-msvc.zip](https://github.com/J-Reed700/buildog/releases/latest/download/buildog-x86_64-pc-windows-msvc.zip) |
+
+**From source:** You need Git and [Rust 1.95+](https://rustup.rs). On Linux, also install a C/C++
 toolchain and `pkg-config` (`build-essential pkg-config` on Debian and Ubuntu).
 
 ```sh

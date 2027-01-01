@@ -3,13 +3,16 @@ const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const script = readFileSync(join(__dirname, '../../desktop/src/pick.js'), 'utf8');
 
-let invoke, clicks, pointed;
+let invoke, clicks, pointed, sheetCss;
 beforeAll(() => {
   invoke = jest.fn();
   window.__TAURI_INTERNALS__ = { invoke: (...args) => invoke(...args) };
   // Absent from jsdom.
   document.adoptedStyleSheets = [];
-  window.CSSStyleSheet.prototype.replaceSync = () => {};
+  window.CSSStyleSheet.prototype.replaceSync = function (css) {
+    this._cssText = css;
+    sheetCss = css;
+  };
   window.CSS ??= {};
   window.CSS.escape ??= text => text.replace(/[^\w-]/g, '\\$&');
   document.elementFromPoint = () => pointed;
@@ -76,4 +79,64 @@ test('frameworks say which component and file an element comes from', () => {
   expect(pick(second)).toMatchObject({ component: '', source: '' });
   document.querySelector('main').__vueParentComponent = { type: { __name: 'Shop', __file: 'src/Shop.vue' } };
   expect(pick(document.querySelector('p'))).toMatchObject({ component: 'Shop', source: 'src/Shop.vue' });
+});
+
+test('iframes are shielded while picking and clicking a shield picks the iframe', () => {
+  const iframe = document.createElement('iframe');
+  iframe.id = 'embedded';
+  iframe.getBoundingClientRect = () => ({ left: 10, top: 20, width: 300, height: 150 });
+  document.body.appendChild(iframe);
+
+  window.__buildogPick(true);
+  expect(sheetCss).toContain('iframe { pointer-events: none !important; }');
+
+  // Shield div is mounted alongside outline and label.
+  const overlays = [...document.documentElement.querySelectorAll(':scope > div')];
+  expect(overlays).toHaveLength(3);
+  const shield = overlays[2];
+  expect(shield.style.left).toBe('10px');
+  expect(shield.style.width).toBe('300px');
+
+  pointed = shield;
+  for (const type of ['pointermove', 'pointerdown', 'pointerup', 'click']) send(type, shield);
+  expect(invoke).toHaveBeenCalledWith(
+    'preview_picked',
+    expect.objectContaining({
+      element: expect.objectContaining({
+        selector: '#embedded',
+        tag: '<iframe id="embedded">',
+        size: '300×150',
+      }),
+    }),
+  );
+  // Picking ends cleanly and removes all overlays including shields.
+  expect(document.documentElement.querySelectorAll(':scope > div')).toHaveLength(0);
+});
+
+test('picking pierces open shadow roots and builds shadow-aware selectors', () => {
+  const host = document.createElement('div');
+  host.id = 'card-host';
+  document.body.appendChild(host);
+  const shadow = host.attachShadow({ mode: 'open' });
+  shadow.innerHTML = '<section><button>First</button><button class="save">Save</button></section>';
+  const nestedHost = document.createElement('span');
+  shadow.appendChild(nestedHost);
+  const nestedShadow = nestedHost.attachShadow({ mode: 'open' });
+  nestedShadow.innerHTML = '<em data-testid="badge">New</em>';
+
+  const saveBtn = shadow.querySelector('button.save');
+  shadow.elementFromPoint = () => saveBtn;
+  expect(pick(host)).toMatchObject({
+    selector: '#card-host >>> button:nth-of-type(2)',
+    tag: '<button class="save">',
+  });
+
+  // Nested open shadow root traversal.
+  const badge = nestedShadow.querySelector('em');
+  shadow.elementFromPoint = () => nestedHost;
+  nestedShadow.elementFromPoint = () => badge;
+  expect(pick(host)).toMatchObject({
+    selector: '#card-host >>> span >>> [data-testid="badge"]',
+    tag: '<em data-testid="badge">',
+  });
 });
