@@ -115,19 +115,38 @@ fn open_index(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
+fn wrap_open_error(path: &Path, error: anyhow::Error) -> anyhow::Error {
+    if error.downcast_ref::<rusqlite::Error>().is_some() {
+        error.context(format!(
+            "Could not open Buildog database at {} — the file may be corrupted or unreadable. Back up and move or remove {} (and any -wal/-shm files) to start fresh.",
+            path.display(),
+            path.display()
+        ))
+    } else {
+        error.context(format!(
+            "Could not open Buildog database at {}",
+            path.display()
+        ))
+    }
+}
+
 impl Store {
     pub fn open(home: &Path) -> Result<Self> {
         builder_config::ensure_home(home)?;
         let path = home.join("buildog.sqlite3");
         ensure_private_file(&path)?;
-        let mut conn = Connection::open(&path)?;
-        conn.busy_timeout(JOURNAL_BUSY_TIMEOUT)?;
+        let mut conn =
+            Connection::open(&path).map_err(|error| wrap_open_error(&path, error.into()))?;
+        conn.busy_timeout(JOURNAL_BUSY_TIMEOUT)
+            .map_err(|error| wrap_open_error(&path, error.into()))?;
         conn.execute_batch(
             "PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;",
-        )?;
-        super::migrations::migrate(&mut conn)?;
-        let journal_mode: String =
-            conn.query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))?;
+        )
+        .map_err(|error| wrap_open_error(&path, error.into()))?;
+        super::migrations::migrate(&mut conn).map_err(|error| wrap_open_error(&path, error))?;
+        let journal_mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))
+            .map_err(|error| wrap_open_error(&path, error.into()))?;
         ensure!(
             journal_mode.eq_ignore_ascii_case("wal"),
             "Authoritative journal is not in WAL mode"
@@ -343,5 +362,16 @@ mod tests {
         reader.execute_batch("COMMIT;").unwrap();
         // Once the reader finishes, scrub_wal truncates and reports `Ok(true)`.
         assert!(store.scrub_wal().unwrap());
+    }
+
+    #[test]
+    fn corrupt_database_reports_path_and_recovery_tip() {
+        let home = tempfile::tempdir().unwrap();
+        let db_path = home.path().join("buildog.sqlite3");
+        std::fs::write(&db_path, b"not a valid sqlite database").unwrap();
+        let err = Store::open(home.path()).err().unwrap();
+        let msg = format!("{err:#}");
+        assert!(msg.contains(&db_path.display().to_string()), "{msg}");
+        assert!(msg.contains("Back up"), "{msg}");
     }
 }

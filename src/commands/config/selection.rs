@@ -202,6 +202,7 @@ pub(crate) fn validate_transient_override_scope(cli: &Cli) -> Result<()> {
                     crate::cli::Command::Chat { .. }
                         | crate::cli::Command::Run { .. }
                         | crate::cli::Command::Resume { .. }
+                        | crate::cli::Command::Acp
                         | crate::cli::Command::Remote { .. }
                         | crate::cli::Command::Doctor
                         | crate::cli::Command::Models { .. }
@@ -211,7 +212,7 @@ pub(crate) fn validate_transient_override_scope(cli: &Cli) -> Result<()> {
                         }
                 )
             ),
-            "Transient --model, --base-url, --effort, and --set overrides only apply to chat/run/resume, remote, doctor/models, or config show --effective and validate."
+            "Transient --model, --base-url, --effort, and --set overrides only apply to chat/run/resume, acp, remote, doctor/models, or config show --effective and validate."
         );
     }
     if cli.pipeline.is_empty() {
@@ -224,19 +225,22 @@ pub(crate) fn validate_transient_override_scope(cli: &Cli) -> Result<()> {
                 crate::cli::Command::Chat { .. }
                     | crate::cli::Command::Run { .. }
                     | crate::cli::Command::Resume { .. }
+                    | crate::cli::Command::Acp
                     | crate::cli::Command::Remote { .. }
                     | crate::cli::Command::Doctor
                     | crate::cli::Command::Models { .. }
                     | crate::cli::Command::Config {
-                        command: ConfigCommand::Pipeline {
-                            command: PipelineCommand::Show
-                                | PipelineCommand::Set { .. }
-                                | PipelineCommand::Reset
-                        }
+                        command: ConfigCommand::Show { effective: true }
+                            | ConfigCommand::Validate
+                            | ConfigCommand::Pipeline {
+                                command: PipelineCommand::Show
+                                    | PipelineCommand::Set { .. }
+                                    | PipelineCommand::Reset
+                            }
                     }
             )
         ),
-        "Transient --pipeline overrides apply to chat/run/resume, doctor/models, or config pipeline show. Use config pipeline set to save changes."
+        "Transient --pipeline overrides apply to chat/run/resume, acp, remote, doctor/models, config show --effective, config validate, or config pipeline show. Use config pipeline set to save changes."
     );
     Ok(())
 }

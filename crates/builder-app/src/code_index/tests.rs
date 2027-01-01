@@ -13,18 +13,34 @@ use serde_json::{Value, json};
 #[tokio::test]
 async fn watcher_coalesces_a_source_change_and_ignores_build_output() {
     let root = tempfile::tempdir().unwrap();
-    std::fs::create_dir(root.path().join("target")).unwrap();
-    let mut watch = CodeIndexWatch::new(root.path()).unwrap();
-    std::fs::write(root.path().join("arena.rs"), "fn changed() {}\n").unwrap();
+    // Place the workspace under an ancestor named `build` so canonicalization
+    // in `CodeIndexWatch::new` is also exercised on macOS `/private/...` paths.
+    let workspace = root.path().join("build").join("project");
+    std::fs::create_dir_all(workspace.join("target/debug")).unwrap();
+    let mut watch = CodeIndexWatch::new(&workspace).unwrap();
+
+    // Build output inside `target/` must not trigger a refresh.
+    std::fs::write(workspace.join("target/debug/builder"), "bin").unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(350), watch.wait(60, 50))
+            .await
+            .is_err(),
+        "build output under target/ must be ignored"
+    );
+
+    // A source change must coalesce and wake the watcher promptly.
+    std::fs::write(workspace.join("arena.rs"), "fn changed() {}\n").unwrap();
     assert!(
         tokio::time::timeout(std::time::Duration::from_secs(5), watch.wait(60, 50))
             .await
             .unwrap()
     );
+    let canonical = dunce::canonicalize(&workspace).unwrap();
     assert!(!should_refresh(
-        root.path(),
-        &root.path().join("target/debug/builder")
+        &canonical,
+        &canonical.join("target/debug/builder")
     ));
+    assert!(should_refresh(&canonical, &canonical.join("arena.rs")));
 }
 
 #[tokio::test]

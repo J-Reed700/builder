@@ -96,13 +96,24 @@ pub fn help(width: usize) -> String {
         panel::section("Editing"),
         panel::field("enter", "Send message"),
         panel::field("alt+enter", "New line (or ctrl+j)"),
+        panel::field("ctrl+g", "Open draft in $EDITOR"),
         panel::field("ctrl+v", "Paste from clipboard (macOS)"),
         panel::field("ctrl+z ctrl+y", "Undo / redo"),
         panel::field("ctrl+w ctrl+u", "Delete word / clear draft"),
+        panel::field("@file", "Attach a workspace file via picker"),
         panel::section("Navigation"),
         panel::field("up down", "Move lines, or browse history when empty"),
         panel::field("ctrl+p ctrl+n", "Browse history"),
+        panel::field("ctrl+r", "Reverse history search"),
+        panel::field("pgup pgdn", "Scroll transcript up / down"),
         panel::field("/", "Command menu (tab/enter picks, esc closes)"),
+        panel::field("ctrl+k", "Command palette"),
+        panel::field(
+            "ctrl+b",
+            "Toggle sidebar (or send active subagent to background)",
+        ),
+        panel::field("ctrl+t", "Toggle subagent dock"),
+        panel::field("ctrl+o", "Toggle tool log"),
         panel::field("ctrl+c", "Pause response (send a follow-up to redirect)"),
         panel::section("Notes"),
         panel::note("Edits and commands ask for approval unless --auto is set."),
@@ -342,5 +353,17 @@ mod tests {
             .collect();
         assert_eq!(listed, table, "/help lists a command the table lacks");
         assert!(panel.contains("buildog "), "{panel}");
+        for binding in [
+            "ctrl+k",
+            "ctrl+b",
+            "ctrl+t",
+            "ctrl+o",
+            "ctrl+r",
+            "ctrl+g",
+            "@file",
+            "pgup pgdn",
+        ] {
+            assert!(panel.contains(binding), "/help omits {binding}:\n{panel}");
+        }
     }
 }

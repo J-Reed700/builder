@@ -2358,6 +2358,8 @@ async fn cli_auto_approves_mutations_while_default_denies_without_a_terminal() {
         .unwrap();
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_buildog"));
         command
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
             .arg("--home")
             .arg(home.path())
             .arg("-C")
@@ -2366,7 +2368,10 @@ async fn cli_auto_approves_mutations_while_default_denies_without_a_terminal() {
         if auto {
             command.arg("--auto");
         }
-        let output = command.output().await.unwrap();
+        let output = tokio::time::timeout(std::time::Duration::from_secs(30), command.output())
+            .await
+            .expect("buildog run timed out waiting for approval")
+            .unwrap();
         assert_eq!(
             output.status.success(),
             auto,

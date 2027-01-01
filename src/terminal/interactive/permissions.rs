@@ -77,7 +77,7 @@ fn prompt_terminal(
     plain: bool,
     refusal: &mut Refusal,
 ) -> ApprovalChoice {
-    if !io::stdin().is_terminal() {
+    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
         return ApprovalChoice::No;
     }
     let action = approval.action;
@@ -183,7 +183,7 @@ pub(crate) fn prompt_subagent_approval(
     plain: bool,
     refusal: &mut Refusal,
 ) -> bool {
-    if !io::stdin().is_terminal() {
+    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
         return false;
     }
     if !plain && tui::is_active() {

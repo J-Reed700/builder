@@ -1,6 +1,9 @@
 use crate::cli::{Cli, MemoryCommand};
 use anyhow::{Context, Result};
-use builder::terminal::ui::{self, memory as memory_ui, panel};
+use builder::terminal::{
+    tui,
+    ui::{self, memory as memory_ui, panel},
+};
 use builder_app::memory::{
     MemoryRuntime,
     ops::{Memories, MemoryError, Scope, StoreMemories},
@@ -28,7 +31,9 @@ impl Output {
 
     pub(crate) fn print(&self, json: bool) -> Result<()> {
         if json {
-            println!("{}", ui::safe(&serde_json::to_string_pretty(&self.json)?));
+            tui::out::println(ui::safe(&serde_json::to_string_pretty(&self.json)?));
+        } else if tui::is_active() {
+            tui::out::card("Memory", tui::state::SystemTone::Accent, &self.panel);
         } else {
             print!("\n{}", self.panel);
         }
@@ -45,7 +50,11 @@ pub(crate) async fn execute(
     store: &mut Store,
     plain: bool,
 ) -> Result<Option<Output>> {
-    let width = panel::width();
+    let width = if tui::is_active() {
+        tui::panel_width()
+    } else {
+        panel::width()
+    };
     let mut notes = StoreMemories::new(store, workspace);
     let output = match command {
         MemoryCommand::Status => {
@@ -167,7 +176,11 @@ pub(crate) async fn run(
         Some(crate::cli::Command::Memory { json: true, .. })
     );
     let json = asked || !std::io::stdout().is_terminal();
-    let width = panel::width();
+    let width = if tui::is_active() {
+        tui::panel_width()
+    } else {
+        panel::width()
+    };
     let output = match command {
         MemoryCommand::Enable {
             local: _,
@@ -296,7 +309,7 @@ fn extraction_profile(
 
 pub(crate) async fn setup_local_memory(config: &mut Config, home: &Path) -> Result<()> {
     let directory = home.join("models").join("all-MiniLM-L6-v2");
-    eprintln!("Preparing local embeddings (~91 MB download on first setup)…");
+    tui::out::eprintln("Preparing local embeddings (~91 MB download on first setup)…");
     tokio::time::timeout(
         std::time::Duration::from_secs(300),
         builder_embedding::install(&directory),

@@ -653,9 +653,32 @@ def resizing(start):
     app.shows(JUMP)
 
 
+def slash_commands(start):
+    """Slash commands route through TUI output and persist across redraws."""
+    app = start().ready()
+    checks = [
+        ("/schedule", "Schedules"),
+        ("/memory status", "Memory"),
+        ("/connect", "/connect <preset> [name]"),
+        ("/routing reset", "No routing overrides to reset."),
+        ("/review lesson check edge cases", "Added to"),
+    ]
+    for command, expected in checks:
+        app.ask(command)
+        app.shows(expected, 8)
+        # Trigger a redraw via composer typing + sidebar toggle and verify output persists.
+        app.press("redraw-check")
+        app.until("composer drew", lambda: app.box() == "redraw-check")
+        app.press(CTRL_U)
+        app.press(CTRL_B)
+        app.watch(0.15)
+        app.press(CTRL_B)
+        app.shows(expected, 4)
+
+
 SCENARIOS = {f.__name__: f for f in (
     scroll, streaming, queueing, pausing, broken_mouse, panels, tools, approving, long_approval,
-    dialogs, questions, compacting, resuming, resizing,
+    dialogs, questions, compacting, resuming, resizing, slash_commands,
 )}
 
 

@@ -29,6 +29,7 @@ pub async fn capture(
         workspace.root(),
         &[
             "log",
+            "--encoding=UTF-8",
             "--no-renames",
             "--format=format:%x1e%H%x1f%ct%x1f%s",
             "--name-only",
@@ -115,7 +116,7 @@ async fn git_output(root: &Path, args: &[&str], timeout_secs: u64) -> Result<Str
         bytes.len() <= MAX_OUTPUT_BYTES,
         "Local Git history exceeds output bound"
     );
-    String::from_utf8(bytes).context("Local Git history is not UTF-8")
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn parse(output: &str) -> Result<Vec<CodeHistoryEntry>> {
@@ -195,5 +196,42 @@ mod tests {
         assert!(!entries[0].subject.contains("dXNlcjpzZWNyZXQ="));
         assert!(entries[0].subject.contains("[REDACTED:ANTHROPIC_KEY]"));
         assert!(entries[0].subject.contains("[REDACTED:BASIC_AUTH]"));
+    }
+
+    #[tokio::test]
+    async fn capture_handles_non_utf8_commit_messages_lossily() {
+        let dir = tempfile::tempdir().unwrap();
+        let run_git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .current_dir(dir.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                status.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&status.stderr)
+            );
+        };
+        run_git(&["init"]);
+        run_git(&["config", "user.email", "test@example.invalid"]);
+        run_git(&["config", "user.name", "Test User"]);
+        // Disable UTF-8 commit-encoding validation so we can write raw Latin-1 bytes.
+        run_git(&["config", "i18n.commitEncoding", "ISO-8859-1"]);
+        std::fs::write(dir.path().join("legacy.txt"), "hello\n").unwrap();
+        run_git(&["add", "legacy.txt"]);
+        let msg_file = dir.path().join(".git/legacy-msg.txt");
+        std::fs::write(&msg_file, b"Fix caf\xe9 parsing\n").unwrap();
+        run_git(&["commit", "-F", msg_file.to_str().unwrap()]);
+
+        let workspace = Workspace::unenforced(dir.path()).unwrap();
+        let snapshot = capture(&workspace, 10, 10).await.unwrap().unwrap();
+        assert_eq!(snapshot.entries.len(), 1);
+        assert!(
+            snapshot.entries[0].subject.contains("Fix caf"),
+            "{}",
+            snapshot.entries[0].subject
+        );
+        assert_eq!(snapshot.entries[0].paths, ["legacy.txt"]);
     }
 }

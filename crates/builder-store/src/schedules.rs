@@ -2,7 +2,8 @@
 use super::{Store, lock_contended, private_lock_options};
 use anyhow::{Context, Result, bail, ensure};
 use builder_core::domain::schedule::{
-    Definition, RequestedSchedule, Run, RunStatus, Schedule, ScheduleRepository, ScheduleState,
+    Cadence, Definition, RequestedSchedule, Run, RunStatus, Schedule, ScheduleRepository,
+    ScheduleState,
 };
 use fs2::FileExt;
 use rusqlite::{OptionalExtension, params};
@@ -271,16 +272,43 @@ impl ScheduleRepository for Store {
 
     fn schedule_update(&mut self, id: &str, definition: &Definition, now: i64) -> Result<Schedule> {
         definition.validate()?;
-        let next_due = definition.cadence.first(now)?;
         let tx = self.journal_transaction()?;
+        let existing = tx
+            .query_row(
+                &format!(
+                    "SELECT {SCHEDULE_COLUMNS} FROM schedules WHERE id=?1 AND state!='deleted'"
+                ),
+                [id],
+                schedule_row,
+            )
+            .optional()?
+            .context("Schedule not found or deleted")?;
+        let unchanged_past_at = existing.definition.cadence == definition.cadence
+            && matches!(
+                existing.state,
+                ScheduleState::Completed | ScheduleState::Paused
+            )
+            && matches!(definition.cadence, Cadence::At { timestamp } if timestamp <= now);
+        let (next_due, reactivate_completed) = if unchanged_past_at {
+            (existing.next_due, false)
+        } else {
+            (definition.cadence.first(now)?, true)
+        };
+        let next_state = match existing.state {
+            ScheduleState::Completed if reactivate_completed => "active",
+            ScheduleState::Active => "active",
+            ScheduleState::Paused => "paused",
+            ScheduleState::Completed => "completed",
+            ScheduleState::Deleted => "deleted",
+        };
         ensure!(
             tx.execute(
                 "UPDATE schedules
                  SET definition=?2,
                      next_due=?3,
-                     state=CASE WHEN state='completed' THEN 'active' ELSE state END
+                     state=?4
                  WHERE id=?1 AND state!='deleted'",
-                params![id, serde_json::to_string(definition)?, next_due],
+                params![id, serde_json::to_string(definition)?, next_due, next_state],
             )? == 1,
             "Schedule not found or deleted"
         );

@@ -4,7 +4,7 @@
 use super::Endpoint;
 use crate::endpoint::failure::{
     Failure, TimedOut, Unusable, describe_transport_error, extract_http_error_detail,
-    parse_retry_after, retry_after_delay_ms,
+    is_local_connection_refused, parse_retry_after, retry_after_delay_ms,
 };
 use crate::endpoint::transport::Deadlines;
 use crate::protocol::Options;
@@ -207,17 +207,20 @@ impl Endpoint {
             .await
             .map_err(|e| {
                 let timed_out = TimedOut::of(&e);
-                let reason = describe_transport_error(
-                    e,
-                    &self.effective_base_url_str(),
-                    self.is_managed_local(),
-                );
-                if self.is_managed_local() {
+                let base_url = self.effective_base_url_str();
+                let managed_local = self.is_managed_local();
+                let fail_fast = !managed_local && is_local_connection_refused(&e, &base_url);
+                let reason = describe_transport_error(e, &base_url, managed_local);
+                if managed_local {
                     self.invalidate_local_live();
                 }
-                Failure {
-                    timed_out,
-                    ..Failure::transient(reason)
+                if fail_fast {
+                    Failure::permanent(reason)
+                } else {
+                    Failure {
+                        timed_out,
+                        ..Failure::transient(reason)
+                    }
                 }
             })?;
         let status = response.status();
@@ -547,5 +550,44 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(attempts, 1, "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn unmanaged_local_connection_refused_fails_fast_without_retrying() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let endpoint = Endpoint::new(Profile {
+            base_url: format!("http://{addr}/v1"),
+            ..Profile::default()
+        })
+        .unwrap();
+        let mut runtime = endpoint.runtime();
+        runtime.max_attempts = 5;
+        let mut attempts = 0u32;
+        let err = endpoint
+            .complete_reply(
+                &runtime,
+                &[Message::text(Role::User, "hi")],
+                &[],
+                64,
+                &mut |event| {
+                    if let Event::Attempt { .. } = event {
+                        attempts += 1;
+                    }
+                },
+            )
+            .await
+            .unwrap_err();
+        let text = format!("{err:#}");
+        assert_eq!(
+            attempts, 1,
+            "should not retry unmanaged local refusal: {text}"
+        );
+        assert!(text.contains("buildog local setup"), "{text}");
+        assert!(
+            text.contains("buildog config connect <preset> --default"),
+            "{text}"
+        );
     }
 }

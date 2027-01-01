@@ -65,19 +65,19 @@ pub(in crate::interactive) async fn handle_routing_command(
         }
         ["reset"] => {
             if !reset(agent, store, state).await? {
-                println!("No routing overrides to reset.");
+                tui_println!("No routing overrides to reset.");
                 return Ok(());
             }
-            println!("Reset the routing overrides to config.toml.");
+            tui_println!("Reset the routing overrides to config.toml.");
             print_table(state);
             Ok(())
         }
         ["save"] => {
             match save(agent, store, state).await? {
-                Saved::Nothing => println!("No routing overrides to save."),
+                Saved::Nothing => tui_println!("No routing overrides to save."),
                 Saved::Written(warning) => {
                     crate::commands::config::report_unflushed(warning);
-                    println!(
+                    tui_println!(
                         "Saved the routing for '{}' to config.toml and cleared it from the session.",
                         ui::safe(&state.profile_name)
                     );
@@ -105,7 +105,7 @@ pub(in crate::interactive) async fn handle_routing_command(
         ["panel" | "reviewers", "unset" | "clear"] => {
             let warning = state.save_review_panel(Vec::new())?;
             crate::commands::config::report_unflushed(warning);
-            println!("Cleared review_panel in config.toml.");
+            tui_println!("Cleared review_panel in config.toml.");
             print_table(state);
             Ok(())
         }
@@ -124,7 +124,7 @@ pub(in crate::interactive) async fn handle_routing_command(
             let keys: Vec<String> = members.iter().map(PanelMember::key).collect();
             let warning = state.save_review_panel(keys)?;
             crate::commands::config::report_unflushed(warning);
-            println!(
+            tui_println!(
                 "Saved review_panel ({}) to config.toml.",
                 ui::safe(&state.config.review_panel.join(" → "))
             );

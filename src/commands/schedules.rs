@@ -1,6 +1,9 @@
 //! Shared command surface for shell and interactive clients.
 use anyhow::{Context, Result, ensure};
-use builder::terminal::ui::{self, panel};
+use builder::terminal::{
+    tui,
+    ui::{self, panel},
+};
 use builder_config::Config;
 use builder_core::domain::schedule::{
     Access, CadenceInput, Definition, Run, Schedule, ScheduleRepository, ScheduleState,
@@ -20,7 +23,7 @@ pub struct ScheduleArgs {
 }
 #[derive(Debug, Subcommand)]
 pub enum ScheduleCommand {
-    /// Create a scheduled task (runs via `builder daemon`).
+    /// Create a scheduled task (runs via `buildog daemon`).
     Add(Add),
     /// List saved schedules and daemon status.
     List,
@@ -234,7 +237,10 @@ pub fn handle(
         }
     };
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&value)?);
+        tui::out::println(serde_json::to_string_pretty(&value)?);
+    } else if tui::is_active() {
+        let rendered = render_with_width(&value, tui::panel_width());
+        tui::out::card("Schedules", tui::state::SystemTone::Accent, &rendered);
     } else {
         println!("{}", render(&value));
     }
@@ -284,6 +290,9 @@ fn schedule_rows(schedule: &Schedule, detail: bool) -> Vec<panel::Row> {
     rows
 }
 fn render(report: &Report) -> String {
+    render_with_width(report, panel::width())
+}
+fn render_with_width(report: &Report, width: usize) -> String {
     let mut rows = vec![];
     if let Some(running) = report.runner_connected {
         rows.push(panel::field(
@@ -333,7 +342,7 @@ fn render(report: &Report) -> String {
     if let Some(note) = report.note {
         rows.push(panel::field("Note", note));
     }
-    panel::render("Schedules", "Local automations", &rows, panel::width())
+    panel::render("Schedules", "Local automations", &rows, width)
 }
 
 #[cfg(test)]

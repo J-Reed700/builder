@@ -6,7 +6,7 @@ use std::path::PathBuf;
 #[command(
     name = "buildog",
     version,
-    about = "A terminal coding agent for OpenAI-compatible model servers."
+    about = "Buildog — a terminal coding agent for local models and hosted APIs."
 )]
 pub struct Cli {
     #[arg(
