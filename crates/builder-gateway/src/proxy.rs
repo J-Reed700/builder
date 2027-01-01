@@ -1,6 +1,8 @@
 //! Bounded request relay. Ambiguous mutations are never replayed.
-use super::security::{constant_time_equal, identity, peer_ip, problem, require_origin};
-use super::{MAX_PENDING_REQUESTS, PendingRequest, REQUEST_TIMEOUT, Shared};
+use super::security::{
+    check_optional_origin, constant_time_equal, identity, peer_ip, problem, require_origin,
+};
+use super::{MAX_PENDING_REQUESTS, PendingRequest, REQUEST_TIMEOUT, RUN_REQUEST_TIMEOUT, Shared};
 use crate::locked;
 use axum::{
     body::{Body, to_bytes},
@@ -8,7 +10,7 @@ use axum::{
     http::{HeaderValue, Method, StatusCode, header::CONTENT_TYPE},
     response::{IntoResponse, Response},
 };
-use builder_remote_protocol::{GatewayMessage, MAX_REQUEST_BODY};
+use builder_remote_protocol::{GatewayMessage, MAX_WIRE_MESSAGE, request_body_limit};
 use std::sync::Arc;
 use tokio::sync::oneshot;
 use uuid::Uuid;
@@ -39,23 +41,29 @@ pub(super) async fn proxy(State(shared): State<Arc<Shared>>, request: Request) -
             "Unsupported remote API method",
         );
     }
-    if method == Method::POST
-        && let Err(response) = require_origin(request.headers(), &shared)
-    {
+    let origin_check = if method == Method::POST {
+        require_origin(request.headers(), &shared)
+    } else {
+        check_optional_origin(request.headers(), &shared)
+    };
+    if let Err(response) = origin_check {
         return *response;
     }
+    let route_path = request.uri().path().to_owned();
     let is_mcp_frame =
-        method == Method::GET && request.uri().path() == builder_remote_protocol::MCP_FRAME_PATH;
+        method == Method::GET && route_path == builder_remote_protocol::MCP_FRAME_PATH;
+    let is_run_post = method == Method::POST && route_path == "/api/run";
+    let body_limit = request_body_limit(method.as_str(), &route_path);
     let path = request
         .uri()
         .path_and_query()
         .map(|value| value.as_str())
-        .unwrap_or(request.uri().path())
+        .unwrap_or(&route_path)
         .to_owned();
     if path.len() > 2048 {
         return problem(StatusCode::URI_TOO_LONG, "Remote API path is too long");
     }
-    let body = match to_bytes(request.into_body(), MAX_REQUEST_BODY).await {
+    let body = match to_bytes(request.into_body(), body_limit).await {
         Ok(body) => match String::from_utf8(body.to_vec()) {
             Ok(body) => body,
             Err(_) => return problem(StatusCode::BAD_REQUEST, "Remote API body must be UTF-8"),
@@ -88,6 +96,27 @@ pub(super) async fn proxy(State(shared): State<Arc<Shared>>, request: Request) -
         return problem(StatusCode::SERVICE_UNAVAILABLE, "Buildog host is offline");
     };
     let request_id = Uuid::new_v4().to_string();
+    let message = GatewayMessage::Request {
+        request_id: request_id.clone(),
+        method: method.to_string(),
+        path,
+        body,
+    };
+    // Guard against adversarial JSON escaping (e.g., control chars expanding 6x)
+    // exceeding the host WebSocket frame limit and dropping the live link.
+    if let GatewayMessage::Request { ref body, .. } = message
+        && body.len() > MAX_WIRE_MESSAGE / 6
+    {
+        let wire_len = serde_json::to_string(&message)
+            .map(|encoded| encoded.len())
+            .unwrap_or(usize::MAX);
+        if wire_len > MAX_WIRE_MESSAGE {
+            return problem(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Remote API body is too large",
+            );
+        }
+    }
     let (reply, response) = oneshot::channel();
     {
         let mut pending = locked(&shared.pending);
@@ -109,19 +138,18 @@ pub(super) async fn proxy(State(shared): State<Arc<Shared>>, request: Request) -
         shared: &shared,
         request_id: &request_id,
     };
-    let message = GatewayMessage::Request {
-        request_id: request_id.clone(),
-        method: method.to_string(),
-        path,
-        body,
-    };
     if connection.outgoing.try_send(message).is_err() {
         return problem(
             StatusCode::SERVICE_UNAVAILABLE,
             "Buildog host connection is busy",
         );
     }
-    match tokio::time::timeout(REQUEST_TIMEOUT, response).await {
+    let timeout = if is_run_post {
+        RUN_REQUEST_TIMEOUT
+    } else {
+        REQUEST_TIMEOUT
+    };
+    match tokio::time::timeout(timeout, response).await {
         Ok(Ok(device_response)) => {
             let status =
                 StatusCode::from_u16(device_response.status).unwrap_or(StatusCode::BAD_GATEWAY);

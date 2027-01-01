@@ -84,6 +84,12 @@ pub(super) async fn headers(request: Request, next: Next) -> Response {
     response
 }
 
+/// Default wall-clock limit for authenticated API requests (below the gateway's 12s limit).
+pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Wall-clock limit for `POST /api/run` (above `execution::http`'s 15s startup
+/// deadline and below the gateway's 20s `/api/run` limit).
+pub(super) const RUN_REQUEST_TIMEOUT: Duration = Duration::from_secs(18);
+
 pub(super) async fn authenticate(
     State(shared): State<Arc<Shared>>,
     request: Request,
@@ -102,15 +108,15 @@ pub(super) async fn authenticate(
             "Enter the host's remote-control token",
         );
     }
-    // No cookie auth or CORS. Browser writes must come from the configured exact origin.
-    let origin = request
-        .headers()
-        .get("origin")
-        .and_then(|h| h.to_str().ok());
-    if origin.is_some_and(|origin| origin != shared.options.origin)
-        || (request.method() != axum::http::Method::GET
-            && origin != Some(shared.options.origin.as_str()))
-    {
+    // No cookie auth or CORS. Browser writes must come from the configured exact origin,
+    // and duplicate or non-ASCII Origin headers are never accepted on any method.
+    let mut origins = request.headers().get_all("origin").iter();
+    let origin_ok = match (origins.next(), origins.next()) {
+        (None, _) => request.method() == axum::http::Method::GET,
+        (Some(value), None) => value.to_str().ok() == Some(shared.options.origin.as_str()),
+        (Some(_), Some(_)) => false,
+    };
+    if !origin_ok {
         return problem(
             StatusCode::FORBIDDEN,
             "Browser origin differs from buildog remote --origin",
@@ -119,7 +125,13 @@ pub(super) async fn authenticate(
     let Ok(_permit) = shared.readers.clone().try_acquire_owned() else {
         return problem(StatusCode::TOO_MANY_REQUESTS, "Too many requests");
     };
-    match tokio::time::timeout(Duration::from_secs(10), next.run(request)).await {
+    let timeout =
+        if request.method() == axum::http::Method::POST && request.uri().path() == "/api/run" {
+            RUN_REQUEST_TIMEOUT
+        } else {
+            REQUEST_TIMEOUT
+        };
+    match tokio::time::timeout(timeout, next.run(request)).await {
         Ok(response) => response,
         Err(_) => problem(
             StatusCode::REQUEST_TIMEOUT,

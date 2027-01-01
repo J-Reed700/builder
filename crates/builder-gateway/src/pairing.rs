@@ -1,6 +1,7 @@
 //! Invitation lifecycle and authenticated device enrollment.
 use super::security::{
-    constant_time_equal, hash, identity, is_hex_secret, peer_ip, problem, require_origin, secret,
+    check_optional_origin, constant_time_equal, hash, identity, is_hex_secret, peer_ip, problem,
+    require_origin, secret,
 };
 use super::storage::{DeviceRecord, save_device};
 use super::{CompletedEnrollment, INVITATION_LIFETIME, Invitation, MAX_INVITATIONS, Shared};
@@ -25,6 +26,9 @@ pub(super) async fn gateway_status(
         Ok(owner) => owner,
         Err(response) => return *response,
     };
+    if let Err(response) = check_optional_origin(&headers, &shared) {
+        return *response;
+    }
     let device = locked(&shared.device).clone();
     if device.as_ref().is_some_and(|device| device.owner != owner) {
         return problem(
@@ -60,6 +64,9 @@ pub(super) async fn create_invitation(
         Ok(owner) => owner,
         Err(response) => return *response,
     };
+    if let Err(response) = check_optional_origin(&headers, &shared) {
+        return *response;
+    }
     if let Err(response) = require_origin(&headers, &shared) {
         return *response;
     }

@@ -16,7 +16,7 @@ use builder_core::domain::{
 };
 use builder_provider::Endpoint;
 use builder_store::Store;
-use builder_tools::{Action, Workspace};
+use builder_tools::{Action, Workspace, security::redact::redact_secrets};
 use std::{
     sync::{Arc, Mutex, atomic::Ordering},
     time::Duration,
@@ -47,6 +47,7 @@ pub(super) fn spawn_worker(
             let _permit = permit;
             let wake = Arc::clone(&shared.subagent_wake);
             let events_tx = shared.events_tx.clone();
+            let paths_shared = Arc::clone(&shared);
             let result =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
                     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -72,7 +73,11 @@ pub(super) fn spawn_worker(
             }) {
                 let mut state = locked(&run.snapshot);
                 state.phase = Phase::Failed;
-                state.error = Some(format!("{error:#}"));
+                state.error = Some(
+                    paths_shared
+                        .paths
+                        .scrub(&redact_secrets(&format!("{error:#}"))),
+                );
                 state.approval = None;
                 state.reply = None;
             }
@@ -140,6 +145,11 @@ async fn drive_run(
                 return Err(error);
             }
         }
+    }
+    if *cancel.borrow() {
+        let error = anyhow::anyhow!("Run startup timed out");
+        let _ = started.send(Err(format!("{error:#}")));
+        return Err(error);
     }
     let policy = shared.policy(&session, &config.permissions);
     let opened = Workspace::open(
@@ -209,7 +219,9 @@ async fn drive_run(
     {
         let mut state = locked(&run.snapshot);
         state.phase = ending.phase;
-        state.error = ending.error;
+        state.error = ending
+            .error
+            .map(|msg| shared.paths.scrub(&redact_secrets(&msg)));
     }
     shared.notify_event();
     Ok(())
@@ -246,7 +258,17 @@ async fn drive_opened(
         approval,
         session,
     } = ctx;
-    let begun = begin(run, state, agent, store, policy, request, attachments).await;
+    let begun = begin(
+        run,
+        state,
+        agent,
+        store,
+        policy,
+        request,
+        attachments,
+        cancel,
+    )
+    .await;
     let waiting = match begun {
         Ok(waiting) => waiting,
         Err(error) => {
@@ -255,10 +277,19 @@ async fn drive_opened(
         }
     };
     // The caller receives 202 only after the submitted user message is durable.
-    let _ = started.send(Ok(()));
+    let caller_still_waiting = started.send(Ok(())).is_ok();
     if let Some(error) = waiting {
         state.save_state(store, agent)?;
         return Err(error);
+    }
+    // If the HTTP caller timed out right as `begin` completed, do not silently
+    // start model inference after the client received a timeout response.
+    if !caller_still_waiting || *cancel.borrow() {
+        state.save_state(store, agent)?;
+        let ending = Ending::of(None, None);
+        ending.show(run, None, false);
+        shared.notify_event();
+        return Ok(ending);
     }
     if let Ok(messages) = store.messages(session) {
         let window = agent.effective_context().await;
@@ -367,6 +398,7 @@ async fn drive_opened(
 /// request has them, and its message saved. `Err` refuses the request;
 /// `Ok(Some)` is a message saved while its turn waits for an inspection, the
 /// reason the run ends at once.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn begin(
     run: &Run,
     state: &mut builder_app::session::Session,
@@ -375,6 +407,7 @@ pub(super) async fn begin(
     policy: &Mutex<builder_app::agent::permissions::PermissionPolicy>,
     request: &RunRequest,
     attachments: &Attachments,
+    cancel: &mut watch::Receiver<bool>,
 ) -> Result<Option<anyhow::Error>> {
     // Validate message preconditions before mutating profile, router, or grants
     // so a rejected submission never leaves side effects behind.
@@ -392,10 +425,15 @@ pub(super) async fn begin(
     // subagent reports are not one. A hook that blocks it refuses the request.
     let hook_context = match &prepared_message {
         Some((prompt, _)) if request.reports.is_empty() => {
-            agent.run_user_prompt_hooks(prompt).await?
+            tokio::select! {
+                biased;
+                _ = cancelled(cancel) => anyhow::bail!("Run startup timed out"),
+                res = agent.run_user_prompt_hooks(prompt) => res?,
+            }
         }
         _ => None,
     };
+    anyhow::ensure!(!*cancel.borrow(), "Run startup timed out");
     // The chat's routing as its last run or escalation left it, and the file
     // contents its model has seen; this run's workspace is new.
     state.resume_state(store, agent)?;
@@ -406,9 +444,17 @@ pub(super) async fn begin(
     let by_person = request.reports.is_empty() && !matches!(request.operation, RunAction::Compact);
     if by_person {
         let carried = if request.auto_execute {
-            Some(state.execute_for_run(agent, store).await)
+            tokio::select! {
+                biased;
+                _ = cancelled(cancel) => anyhow::bail!("Run startup timed out"),
+                res = state.execute_for_run(agent, store) => Some(res),
+            }
         } else if let Some(on) = request.plan_mode {
-            Some(state.plan_mode_for_run(agent, store, on).await)
+            tokio::select! {
+                biased;
+                _ = cancelled(cancel) => anyhow::bail!("Run startup timed out"),
+                res = state.plan_mode_for_run(agent, store, on) => Some(res),
+            }
         } else {
             None
         };
@@ -421,6 +467,7 @@ pub(super) async fn begin(
             }
         }
     }
+    anyhow::ensure!(!*cancel.borrow(), "Run startup timed out");
     // The workflow is the router's and saved with the chat's routing:
     // `auto_execute` starts one, a retry goes on with a paused one, and a new
     // message from the person ends it. Subagent reports are not one.

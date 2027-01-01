@@ -21,8 +21,10 @@ NotifyAccess=main
 WatchdogSec=60
 # BUILDOG_REMOTE_WORKSPACE, BUILDOG_REMOTE_GATEWAY,
 # optional BUILDOG_REMOTE_ARGS / BUILDOG_HOME / BUILDOG_BASIC_AUTH.
+# EnvironmentFile takes a single unquoted path (systemd allows literal spaces
+# and rejects surrounding quotes); ExecStart quotes @BUILDOG_BIN@ for spaces.
 EnvironmentFile=@ENV_FILE@
-ExecStart=@BUILDOG_BIN@ -C ${BUILDOG_REMOTE_WORKSPACE} remote connect ${BUILDOG_REMOTE_GATEWAY} $BUILDOG_REMOTE_ARGS
+ExecStart="@BUILDOG_BIN@" -C ${BUILDOG_REMOTE_WORKSPACE} remote connect ${BUILDOG_REMOTE_GATEWAY} $BUILDOG_REMOTE_ARGS
 # Buildog shuts down cleanly on SIGINT (same as Ctrl+C in a terminal).
 KillSignal=SIGINT
 TimeoutStopSec=20

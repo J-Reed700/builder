@@ -5,7 +5,9 @@ use axum::{
     body::{Body, to_bytes},
     http::{Method, Request},
 };
-use builder_remote_protocol::{HostMessage, MAX_REQUEST_BODY, MAX_RESPONSE_BODY, MAX_WIRE_MESSAGE};
+use builder_remote_protocol::{
+    HostMessage, MAX_RESPONSE_BODY, MAX_WIRE_MESSAGE, request_body_limit,
+};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -41,7 +43,7 @@ pub(super) async fn dispatch(
             "Invalid gateway request ID"
         );
         ensure!(
-            request.body.len() <= MAX_REQUEST_BODY,
+            request.body.len() <= request_body_limit(&request.method, &request.path),
             "Gateway request body is too large"
         );
         ensure!(
@@ -228,6 +230,58 @@ mod tests {
         };
         assert_eq!(status, 501);
         assert!(body.contains("Live event streaming"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn large_post_run_body_is_relayed_while_other_routes_stay_capped() {
+        use axum::{extract::DefaultBodyLimit, routing::post};
+        use builder_remote_protocol::{MAX_REQUEST_BODY, MAX_RUN_REQUEST_BODY};
+
+        let router = axum::Router::new()
+            .route(
+                "/api/run",
+                post(|body: String| async move { body.len().to_string() })
+                    .layer(DefaultBodyLimit::max(MAX_RUN_REQUEST_BODY)),
+            )
+            .route(
+                "/api/pause",
+                post(|body: String| async move { body.len().to_string() }),
+            );
+        let large_body = "x".repeat(MAX_REQUEST_BODY + 32 * 1024);
+
+        let HostMessage::Response { status, body, .. } = dispatch(
+            router.clone(),
+            &authority(),
+            Relayed {
+                request_id: Uuid::new_v4().to_string(),
+                method: "POST".into(),
+                path: "/api/run".into(),
+                body: large_body.clone(),
+            },
+        )
+        .await
+        else {
+            unreachable!()
+        };
+        assert_eq!(status, 200);
+        assert_eq!(body, large_body.len().to_string());
+
+        let HostMessage::Response { status, body, .. } = dispatch(
+            router,
+            &authority(),
+            Relayed {
+                request_id: Uuid::new_v4().to_string(),
+                method: "POST".into(),
+                path: "/api/pause".into(),
+                body: large_body,
+            },
+        )
+        .await
+        else {
+            unreachable!()
+        };
+        assert_eq!(status, 502);
+        assert!(body.contains("too large"), "{body}");
     }
 
     #[test]
