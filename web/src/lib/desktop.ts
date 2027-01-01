@@ -85,6 +85,14 @@ export async function startReveal(path: string): Promise<void> {
   await invokeDesktop<void>('start_reveal', { path });
 }
 
+export async function startTheme(
+  light: boolean,
+  remember: boolean,
+): Promise<void> {
+  if (!isTauriWindow()) return;
+  await invokeDesktop<void>('start_theme', { light, remember });
+}
+
 // ----------------------------------------------------------------------------
 // Main Project Window Commands (`page_*` & `update_install`)
 // ----------------------------------------------------------------------------

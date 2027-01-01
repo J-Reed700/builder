@@ -121,6 +121,11 @@ import {
 import { approvalResult } from '../lib/mcpApps';
 import { PlanModeSaver } from '../lib/planMode';
 import {
+  detectClientPlatform,
+  formatShortcut,
+  revealInFileManagerLabel,
+} from '../lib/platform';
+import {
   MarkdownProse,
   UnifiedDiffView,
   describeToolCall,
@@ -191,6 +196,7 @@ const ACCEPTED_IMAGE_TYPES = new Set([
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const MAX_INLINE_IMAGES = 4;
 const NO_IMAGES: InlineImageDraft[] = [];
+const NO_ATTACHMENTS: string[] = [];
 // For a host that does not say how a call ended.
 const TOOL_FAIL_RX =
   /^(DENIED:|UNCERTAIN:|NOT RUN:|Error:|Blocked|Failed|CANCELLED:|exit [1-9])/i;
@@ -252,6 +258,14 @@ export function MissionControlApp() {
   const { theme, toggleTheme } = useStudioTheme();
   const { pushToast } = useToast();
   const desktop = isDesktopPage();
+  const platform = useMemo(() => detectClientPlatform(), []);
+  const revealLabel = useMemo(
+    () => revealInFileManagerLabel(platform),
+    [platform],
+  );
+  const shortcutB = useMemo(() => formatShortcut('B', platform), [platform]);
+  const shortcutK = useMemo(() => formatShortcut('K', platform), [platform]);
+  const shortcutV = useMemo(() => formatShortcut('V', platform), [platform]);
 
   // --------------------------------------------------------------------------
   // Auth, Gateway & Banner Error State
@@ -282,6 +296,9 @@ export function MissionControlApp() {
   const [newChatProfile, setNewChatProfile] = useState('local');
   const [newFolder, setNewFolder] = useState('');
   const [newModel, setNewModel] = useState('');
+  const [newChatOverrides, setNewChatOverrides] = useState<
+    Record<string, string>
+  >({});
   const [models, setModels] = useState<ModelCatalogEntry[]>([]);
   const [modelSource, setModelSource] = useState<ModelSource>('server');
 
@@ -325,7 +342,9 @@ export function MissionControlApp() {
   const [imagesByKey, setImagesByKey] = useState<
     Record<string, InlineImageDraft[]>
   >({});
-  const [attachments, setAttachments] = useState<string[]>([]);
+  const [attachmentsByKey, setAttachmentsByKey] = useState<
+    Record<string, string[]>
+  >({});
   const [composerDragOver, setComposerDragOver] = useState(false);
   const [inlineSuggestions, setInlineSuggestions] = useState<
     InlineSuggestionItem[]
@@ -404,6 +423,7 @@ export function MissionControlApp() {
 
   // Refs for async event handlers & focus ergonomics
   const promptRef = useRef<HTMLTextAreaElement | null>(null);
+  const previewAddressRef = useRef<HTMLInputElement | null>(null);
   const searchChatsRef = useRef<HTMLInputElement | null>(null);
   const menuButtonRef = useRef<HTMLButtonElement | null>(null);
   const drawerRef = useRef<HTMLDivElement | null>(null);
@@ -460,6 +480,23 @@ export function MissionControlApp() {
   const isPostingCurrent = Boolean(postingKeys[currentDraftKey]);
   const currentComments = commentsByKey[currentDraftKey] ?? [];
   const inlineImages = imagesByKey[currentDraftKey] ?? NO_IMAGES;
+  const attachments = attachmentsByKey[currentDraftKey] ?? NO_ATTACHMENTS;
+
+  const updateAttachmentsForKey = useCallback(
+    (key: string, updater: (prev: string[]) => string[]) => {
+      setAttachmentsByKey((prev) => {
+        const nextList = updater(prev[key] ?? []);
+        if (nextList.length === 0) {
+          if (!(key in prev)) return prev;
+          const copy = { ...prev };
+          delete copy[key];
+          return copy;
+        }
+        return { ...prev, [key]: nextList };
+      });
+    },
+    [],
+  );
 
   const activeProfile = selectedSessionId
     ? sessionInfo?.profile || newChatProfile
@@ -722,7 +759,6 @@ export function MissionControlApp() {
       }
       historySyncKeyRef.current = '';
       metaSyncKeyRef.current = '';
-      setAttachments([]);
       setInlineSuggestions([]);
 
       if (!sessionId) {
@@ -958,8 +994,9 @@ export function MissionControlApp() {
     mcpApprovalFramesRef.current.clear();
     runStatesRef.current = [];
     setCommentsByKey({});
-    setAttachments([]);
+    setAttachmentsByKey({});
     setImagesByKey({});
+    setNewChatOverrides({});
     workingRunsRef.current = new Set();
     toldWaitingRef.current = null;
     setInspectorOpen(false);
@@ -1207,7 +1244,11 @@ export function MissionControlApp() {
   const executeRun = useCallback(
     async (
       operation: RunOperation,
-      opts?: { autoExecute?: boolean; overridePrompt?: string },
+      opts?: {
+        autoExecute?: boolean;
+        overridePrompt?: string;
+        expectedDraft?: string;
+      },
     ) => {
       const sid = selectedSessionRef.current;
       const key = sid || 'new';
@@ -1276,7 +1317,7 @@ export function MissionControlApp() {
           updateDraftForKey(key, '');
           setCommentsByKey((prev) => ({ ...prev, [key]: [] }));
           setImagesByKey((prev) => ({ ...prev, [key]: [] }));
-          setAttachments([]);
+          updateAttachmentsForKey(key, () => []);
         }
         return;
       }
@@ -1295,6 +1336,9 @@ export function MissionControlApp() {
         await planSaver.flush();
         if (epoch !== getConnectionEpoch()) return;
         if (sid) planSaver.sent(sid);
+        const pendingOverrideList = !sid
+          ? Object.entries(newChatOverrides).map(([k, v]) => `${k}=${v}`)
+          : [];
         const res = await startRun({
           request_id: requestId,
           session: sid,
@@ -1303,6 +1347,9 @@ export function MissionControlApp() {
           approval: effectiveApprovalMode,
           operation: effectiveOperation,
           ...(!sid && newModel ? { model: newModel } : {}),
+          ...(pendingOverrideList.length > 0
+            ? { overrides: pendingOverrideList }
+            : {}),
           // Carrying a plan out leaves plan mode, which this render still has.
           plan_mode: planMode && !opts?.autoExecute,
           ...(opts?.autoExecute ? { auto_execute: true } : {}),
@@ -1321,9 +1368,13 @@ export function MissionControlApp() {
 
         // Clear draft ONLY if the user hasn't edited it to something else while saving
         if (sendsMessage) {
+          const matchAgainst =
+            opts?.expectedDraft !== undefined
+              ? opts.expectedDraft
+              : rawSubmitted;
           setDraftsByKey((prev) => {
             // The composer sends its text trimmed.
-            if ((prev[key] ?? '').trim() !== rawSubmitted.trim()) return prev;
+            if ((prev[key] ?? '').trim() !== matchAgainst.trim()) return prev;
             const copy = { ...prev };
             delete copy[key];
             return copy;
@@ -1334,7 +1385,7 @@ export function MissionControlApp() {
             return copy;
           });
           setImagesByKey((prev) => ({ ...prev, [key]: [] }));
-          setAttachments([]);
+          updateAttachmentsForKey(key, () => []);
         }
         if (wasQueuedSend) {
           setQueuedByKey((prev) => {
@@ -1347,6 +1398,7 @@ export function MissionControlApp() {
         }
 
         if (!sid && res.session) {
+          setNewChatOverrides({});
           setPlanForSession(res.session);
         }
         if (selectedSessionRef.current === sid && res.session) {
@@ -1399,9 +1451,11 @@ export function MissionControlApp() {
       newFolder,
       effectiveApprovalMode,
       newModel,
+      newChatOverrides,
       planMode,
       attachments,
       inlineImages,
+      updateAttachmentsForKey,
       openSession,
       refreshSessionsList,
       refreshStatus,
@@ -1558,11 +1612,28 @@ export function MissionControlApp() {
           void togglePreview();
           break;
         case 'preview-reload':
-          void previewReload();
+          void previewReload().catch((err) => {
+            const msg =
+              err instanceof Error ? err.message : 'Preview reload failed';
+            setBannerError(msg);
+            pushToast({
+              tone: 'error',
+              title: 'Preview reload failed',
+              description: msg,
+            });
+          });
           break;
         case 'preview':
           setPickingElement(false);
           setPreviewUrl(detail.url);
+          if (
+            detail.url &&
+            document.activeElement !== previewAddressRef.current
+          ) {
+            setPreviewAddressInput(
+              detail.url.replace(/^http:\/\//, '').replace(/\/$/, ''),
+            );
+          }
           break;
         case 'picked': {
           setPickingElement(false);
@@ -1946,7 +2017,7 @@ export function MissionControlApp() {
               pick: () => {
                 const updated = `${promptValue.slice(0, matchStart)}@${f.path} `;
                 updateDraftForKey(currentDraftKey, updated);
-                setAttachments((prev) =>
+                updateAttachmentsForKey(currentDraftKey, (prev) =>
                   prev.includes(f.path) ? prev : [...prev, f.path],
                 );
                 setInlineSuggestions([]);
@@ -1974,6 +2045,7 @@ export function MissionControlApp() {
     activeFolder,
     currentDraftKey,
     updateDraftForKey,
+    updateAttachmentsForKey,
     runSlashCommand,
   ]);
 
@@ -2011,6 +2083,11 @@ export function MissionControlApp() {
       if (mod && event.key.toLowerCase() === 'i') {
         event.preventDefault();
         setInspectorOpen((v) => !v);
+        return;
+      }
+      if (mod && event.key === ',') {
+        event.preventDefault();
+        setSettingsOpen(true);
         return;
       }
 
@@ -2307,12 +2384,32 @@ export function MissionControlApp() {
   };
 
   const sessionOverrides = useMemo(
-    () => normalizeOverridesMap(sessionInfo?.overrides),
-    [sessionInfo?.overrides],
+    () =>
+      selectedSessionId && !demoMode
+        ? normalizeOverridesMap(sessionInfo?.overrides)
+        : newChatOverrides,
+    [selectedSessionId, demoMode, sessionInfo?.overrides, newChatOverrides],
   );
 
-  const handleApplyOverride = async (key: string, value: string | null) => {
-    if (!selectedSessionId || demoMode) return;
+  const handleApplyOverride = async (
+    key: string,
+    value: string | null,
+  ): Promise<boolean> => {
+    if (!selectedSessionId || demoMode) {
+      setNewChatOverrides((prev) => {
+        const next = { ...prev };
+        const short = key.replace(/^completion\./, '');
+        if (value === null) {
+          delete next[key];
+          delete next[short];
+        } else {
+          delete next[short];
+          next[key] = value;
+        }
+        return next;
+      });
+      return true;
+    }
     try {
       await manageSession(selectedSessionId, {
         action: 'set_overrides',
@@ -2321,13 +2418,24 @@ export function MissionControlApp() {
       });
       const updated = await getSessionInfo(selectedSessionId);
       setSessionInfo(updated);
+      return true;
     } catch (err) {
-      setBannerError(err instanceof Error ? err.message : 'Override refused');
+      const msg = err instanceof Error ? err.message : 'Override refused';
+      setBannerError(msg);
+      pushToast({
+        tone: 'error',
+        title: 'Override refused',
+        description: msg,
+      });
+      return false;
     }
   };
 
-  const handleResetAllOverrides = async () => {
-    if (!selectedSessionId || demoMode) return;
+  const handleResetAllOverrides = async (): Promise<boolean> => {
+    if (!selectedSessionId || demoMode) {
+      setNewChatOverrides({});
+      return true;
+    }
     try {
       await manageSession(selectedSessionId, {
         action: 'set_overrides',
@@ -2335,10 +2443,17 @@ export function MissionControlApp() {
       });
       const updated = await getSessionInfo(selectedSessionId);
       setSessionInfo(updated);
+      return true;
     } catch (err) {
-      setBannerError(
-        err instanceof Error ? err.message : 'Could not reset overrides',
-      );
+      const msg =
+        err instanceof Error ? err.message : 'Could not reset overrides';
+      setBannerError(msg);
+      pushToast({
+        tone: 'error',
+        title: 'Could not reset overrides',
+        description: msg,
+      });
+      return false;
     }
   };
 
@@ -2928,7 +3043,7 @@ export function MissionControlApp() {
           {/* TOP STUDIO HEADER BAR */}
           <header className="topbar flex min-h-12 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line bg-surface/90 px-3 py-1.5 md:h-12 md:flex-nowrap md:py-0">
             <div className="flex min-w-0 items-center gap-2">
-              <Tooltip content="Toggle sidebar" kbd="⌘B">
+              <Tooltip content="Toggle sidebar" kbd={shortcutB}>
                 <Button
                   id="sidebar-toggle"
                   variant="ghost"
@@ -2956,7 +3071,31 @@ export function MissionControlApp() {
                     <SearchableCombobox
                       size="xs"
                       value={workspacePath}
-                      onValueChange={(path) => void pageOpenProject(path)}
+                      onOpenChange={(nextOpen) => {
+                        if (nextOpen && desktop) {
+                          void pageProjects()
+                            .then((res) =>
+                              setDesktopProjects(res.projects ?? []),
+                            )
+                            .catch(() => {});
+                        }
+                      }}
+                      onValueChange={async (path) => {
+                        try {
+                          await pageOpenProject(path);
+                        } catch (err) {
+                          const msg =
+                            err instanceof Error
+                              ? err.message
+                              : 'Could not open project';
+                          setBannerError(msg);
+                          pushToast({
+                            tone: 'error',
+                            title: 'Could not open project',
+                            description: msg,
+                          });
+                        }
+                      }}
                       options={projectSwitcherOptions}
                       placeholder={shortenHomePath(workspacePath)}
                       searchPlaceholder="Switch project window…"
@@ -2967,7 +3106,22 @@ export function MissionControlApp() {
                             variant="ghost"
                             size="xs"
                             leftIcon={<FolderPlus className="h-3 w-3" />}
-                            onClick={() => void pageOpenProject(null)}
+                            onClick={async () => {
+                              try {
+                                await pageOpenProject(null);
+                              } catch (err) {
+                                const msg =
+                                  err instanceof Error
+                                    ? err.message
+                                    : 'Could not open folder';
+                                setBannerError(msg);
+                                pushToast({
+                                  tone: 'error',
+                                  title: 'Could not open folder',
+                                  description: msg,
+                                });
+                              }
+                            }}
                           >
                             Open Folder…
                           </Button>
@@ -2975,9 +3129,24 @@ export function MissionControlApp() {
                             variant="ghost"
                             size="xs"
                             leftIcon={<FolderOpen className="h-3 w-3" />}
-                            onClick={() => void pageReveal(null)}
+                            onClick={async () => {
+                              try {
+                                await pageReveal(null);
+                              } catch (err) {
+                                const msg =
+                                  err instanceof Error
+                                    ? err.message
+                                    : 'Could not reveal workspace';
+                                setBannerError(msg);
+                                pushToast({
+                                  tone: 'error',
+                                  title: 'Could not reveal workspace',
+                                  description: msg,
+                                });
+                              }
+                            }}
                           >
-                            Reveal in Finder
+                            {revealLabel}
                           </Button>
                         </div>
                       }
@@ -3269,7 +3438,7 @@ export function MissionControlApp() {
                 variant="secondary"
                 size="xs"
                 leftIcon={<CommandIcon className="h-3.5 w-3.5" />}
-                kbd={!inspectorOpen ? '⌘K' : undefined}
+                kbd={!inspectorOpen ? shortcutK : undefined}
                 onClick={() => {
                   setPaletteView('palette');
                   setPaletteOpen(true);
@@ -3737,7 +3906,7 @@ export function MissionControlApp() {
                               {m.images.map((img, at) => (
                                 <li key={at}>
                                   <Badge variant="cyan" size="xs">
-                                    {entry.image_markers?.[at] ??
+                                    {entry.image_markers?.[String(at)] ??
                                       `${img.name}${img.bytes ? ` · ${formatBytes(img.bytes)}` : ''}`}
                                   </Badge>
                                 </li>
@@ -4124,7 +4293,9 @@ export function MissionControlApp() {
                       id="auto-execute-plan"
                       variant="secondary"
                       size="xs"
+                      disabled={isBusy || isPostingCurrent}
                       onClick={() => {
+                        if (isBusy || isPostingCurrent) return;
                         setPlanMode(false);
                         const extra = promptValue.trim();
                         const execPrompt = extra
@@ -4132,7 +4303,7 @@ export function MissionControlApp() {
                           : 'Execute the approved plan cleanly and verify your changes.';
                         void executeRun(
                           { action: 'message', prompt: execPrompt },
-                          { autoExecute: true },
+                          { autoExecute: true, expectedDraft: extra },
                         );
                       }}
                     >
@@ -4161,10 +4332,18 @@ export function MissionControlApp() {
                     try {
                       const opened = await previewOpen(previewAddressInput);
                       setPreviewUrl(opened);
-                    } catch (err) {
-                      setBannerError(
-                        err instanceof Error ? err.message : 'Preview failed',
+                      setPreviewAddressInput(
+                        opened.replace(/^http:\/\//, '').replace(/\/$/, ''),
                       );
+                    } catch (err) {
+                      const msg =
+                        err instanceof Error ? err.message : 'Preview failed';
+                      setBannerError(msg);
+                      pushToast({
+                        tone: 'error',
+                        title: 'Preview failed',
+                        description: msg,
+                      });
                     }
                   }}
                 >
@@ -4172,7 +4351,22 @@ export function MissionControlApp() {
                     variant="ghost"
                     size="icon-sm"
                     disabled={!previewUrl}
-                    onClick={() => void previewNavigate('back')}
+                    onClick={async () => {
+                      try {
+                        await previewNavigate('back');
+                      } catch (err) {
+                        const msg =
+                          err instanceof Error
+                            ? err.message
+                            : 'Preview navigation failed';
+                        setBannerError(msg);
+                        pushToast({
+                          tone: 'error',
+                          title: 'Preview navigation failed',
+                          description: msg,
+                        });
+                      }
+                    }}
                     aria-label="Preview Back"
                   >
                     <ArrowLeft className="h-3.5 w-3.5" />
@@ -4181,13 +4375,29 @@ export function MissionControlApp() {
                     variant="ghost"
                     size="icon-sm"
                     disabled={!previewUrl}
-                    onClick={() => void previewNavigate('forward')}
+                    onClick={async () => {
+                      try {
+                        await previewNavigate('forward');
+                      } catch (err) {
+                        const msg =
+                          err instanceof Error
+                            ? err.message
+                            : 'Preview navigation failed';
+                        setBannerError(msg);
+                        pushToast({
+                          tone: 'error',
+                          title: 'Preview navigation failed',
+                          description: msg,
+                        });
+                      }
+                    }}
                     aria-label="Preview Forward"
                   >
                     <ArrowRight className="h-3.5 w-3.5" />
                   </Button>
                   <input
                     id="app-preview-address"
+                    ref={previewAddressRef}
                     type="text"
                     value={previewAddressInput}
                     onChange={(e) => setPreviewAddressInput(e.target.value)}
@@ -4201,6 +4411,20 @@ export function MissionControlApp() {
                     </Button>
                   ) : (
                     <>
+                      {previewAddressInput.trim() &&
+                        previewAddressInput.trim() !==
+                          previewUrl
+                            .replace(/^http:\/\//, '')
+                            .replace(/\/$/, '') && (
+                          <Button
+                            id="app-preview-go"
+                            type="submit"
+                            variant="secondary"
+                            size="xs"
+                          >
+                            Go
+                          </Button>
+                        )}
                       <Button
                         id="app-preview-pick"
                         variant={pickingElement ? 'primary' : 'secondary'}
@@ -4209,8 +4433,21 @@ export function MissionControlApp() {
                         leftIcon={<MousePointerClick className="h-3 w-3" />}
                         onClick={async () => {
                           const next = !pickingElement;
-                          await previewPick(next);
-                          setPickingElement(next);
+                          try {
+                            await previewPick(next);
+                            setPickingElement(next);
+                          } catch (err) {
+                            const msg =
+                              err instanceof Error
+                                ? err.message
+                                : 'Element picker failed';
+                            setBannerError(msg);
+                            pushToast({
+                              tone: 'error',
+                              title: 'Element picker failed',
+                              description: msg,
+                            });
+                          }
                         }}
                       >
                         {pickingElement ? 'Click an element…' : 'Pick element'}
@@ -4219,7 +4456,22 @@ export function MissionControlApp() {
                         id="app-preview-reload"
                         variant="ghost"
                         size="xs"
-                        onClick={() => void previewReload()}
+                        onClick={async () => {
+                          try {
+                            await previewReload();
+                          } catch (err) {
+                            const msg =
+                              err instanceof Error
+                                ? err.message
+                                : 'Preview reload failed';
+                            setBannerError(msg);
+                            pushToast({
+                              tone: 'error',
+                              title: 'Preview reload failed',
+                              description: msg,
+                            });
+                          }
+                        }}
                       >
                         Reload
                       </Button>
@@ -4233,8 +4485,21 @@ export function MissionControlApp() {
                         type="button"
                         onClick={async () => {
                           setPreviewAddressInput(shortLabel);
-                          const opened = await previewOpen(url);
-                          setPreviewUrl(opened);
+                          try {
+                            const opened = await previewOpen(url);
+                            setPreviewUrl(opened);
+                          } catch (err) {
+                            const msg =
+                              err instanceof Error
+                                ? err.message
+                                : 'Could not open preview URL';
+                            setBannerError(msg);
+                            pushToast({
+                              tone: 'error',
+                              title: 'Could not open preview URL',
+                              description: msg,
+                            });
+                          }
                         }}
                         className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-green-line bg-green-soft px-2 py-0.5 font-mono text-[10.5px] text-green"
                       >
@@ -4437,7 +4702,7 @@ export function MissionControlApp() {
                           <button
                             type="button"
                             onClick={() =>
-                              setAttachments((prev) =>
+                              updateAttachmentsForKey(currentDraftKey, (prev) =>
                                 prev.filter((p) => p !== filePath),
                               )
                             }
@@ -4642,8 +4907,8 @@ export function MissionControlApp() {
 
               <div className="flex items-center justify-between px-1 text-[11px] text-faint">
                 <span>
-                  <Kbd>↵</Kbd> Send · <Kbd>⇧↵</Kbd> Newline · <Kbd>⌘V</Kbd> Paste
-                  image · <Kbd>Esc</Kbd> Pause
+                  <Kbd>↵</Kbd> Send · <Kbd>⇧↵</Kbd> Newline ·{' '}
+                  <Kbd>{shortcutV}</Kbd> Paste image · <Kbd>Esc</Kbd> Pause
                 </span>
                 <span>Runs continue safely on your host</span>
               </div>
@@ -4704,7 +4969,7 @@ export function MissionControlApp() {
             promptRef.current?.focus();
           }}
           onAttachFile={(filePath) => {
-            setAttachments((prev) =>
+            updateAttachmentsForKey(currentDraftKey, (prev) =>
               prev.includes(filePath) ? prev : [...prev, filePath],
             );
             pushToast({
@@ -4749,6 +5014,11 @@ export function MissionControlApp() {
           onSelectModel={handleSelectModel}
           onApplyOverride={handleApplyOverride}
           onResetAllOverrides={handleResetAllOverrides}
+          onEscalated={async () => {
+            if (selectedSessionId) {
+              await openSession(selectedSessionId);
+            }
+          }}
         />
 
         <MemoryStudioModal
@@ -4782,7 +5052,26 @@ export function MissionControlApp() {
           onOpenSettings={() => setSettingsOpen(true)}
           onOpenMemories={() => setMemoriesOpen(true)}
           onOpenDoctor={() => setDoctorOpen(true)}
-          onRevealWorkspace={desktop ? () => void pageReveal(null) : undefined}
+          onRevealWorkspace={
+            desktop
+              ? async () => {
+                  try {
+                    await pageReveal(null);
+                  } catch (err) {
+                    const msg =
+                      err instanceof Error
+                        ? err.message
+                        : 'Could not reveal workspace';
+                    setBannerError(msg);
+                    pushToast({
+                      tone: 'error',
+                      title: 'Could not reveal workspace',
+                      description: msg,
+                    });
+                  }
+                }
+              : undefined
+          }
           onRunSlashCommand={runSlashCommand}
         />
 
@@ -4821,7 +5110,7 @@ export function MissionControlApp() {
           workspace={activeFolder || null}
           attachments={attachments}
           onToggleAttachment={(filePath) =>
-            setAttachments((prev) =>
+            updateAttachmentsForKey(currentDraftKey, (prev) =>
               prev.includes(filePath)
                 ? prev.filter((p) => p !== filePath)
                 : [...prev, filePath],

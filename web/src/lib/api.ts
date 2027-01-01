@@ -561,29 +561,34 @@ export function previewScheduleCadence(
 
 export function createSchedule(
   request: CreateScheduleRequest,
-): Promise<ScheduleItem> {
-  return apiRequest<ScheduleItem>('schedules', request);
+): Promise<ScheduleItem & { scheduler_running?: boolean }> {
+  return apiRequest<ScheduleItem & { scheduler_running?: boolean }>(
+    'schedules',
+    request,
+  );
 }
 
 export function manageSchedule(
   id: string,
   request: ManageScheduleRequest,
-): Promise<ScheduleItem & { deleted?: boolean }> {
-  return apiRequest<ScheduleItem & { deleted?: boolean }>(
-    `schedules/${encodeURIComponent(id)}`,
-    request,
-  );
+): Promise<ScheduleItem & { deleted?: boolean; scheduler_running?: boolean }> {
+  return apiRequest<
+    ScheduleItem & { deleted?: boolean; scheduler_running?: boolean }
+  >(`schedules/${encodeURIComponent(id)}`, request);
 }
 
 export function getMemories(params?: {
   workspace?: string | null;
   query?: string;
+  signal?: AbortSignal;
 }): Promise<MemoriesListResponse> {
   const query = buildQuery({
     workspace: params?.workspace,
     query: params?.query,
   });
-  return apiRequest<MemoriesListResponse>(`memories${query}`);
+  return apiRequest<MemoriesListResponse>(`memories${query}`, undefined, {
+    signal: params?.signal,
+  });
 }
 
 export function mutateMemory(request: MemoryMutationRequest): Promise<{

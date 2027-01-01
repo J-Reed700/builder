@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Brain,
@@ -195,9 +195,12 @@ export function MemoryStudioModal({
     text: string;
   } | null>(null);
   const [confirmForgetKey, setConfirmForgetKey] = useState<string | null>(null);
+  const searchSeqRef = useRef(0);
+  const activeAbortRef = useRef<AbortController | null>(null);
 
   const loadMemories = useCallback(
-    async (queryText?: string) => {
+    async (queryText?: string, signal?: AbortSignal) => {
+      const seq = ++searchSeqRef.current;
       if (demoMode) {
         setMemories((prev) => {
           const next = prev.length > 0 ? prev : DEMO_MEMORIES;
@@ -215,7 +218,9 @@ export function MemoryStudioModal({
         const res = await getMemories({
           workspace,
           query: queryText?.trim() || undefined,
+          signal,
         });
+        if (searchSeqRef.current !== seq || signal?.aborted) return;
         const nextMemories = res.memories ?? [];
         const nextRemovable =
           typeof res.removable_stale === 'number' ? res.removable_stale : 0;
@@ -225,6 +230,13 @@ export function MemoryStudioModal({
           asked !== null && asked !== nextRemovable ? null : asked,
         );
       } catch (err) {
+        if (
+          searchSeqRef.current !== seq ||
+          signal?.aborted ||
+          (err instanceof DOMException && err.name === 'AbortError')
+        ) {
+          return;
+        }
         setRemovableStale(0);
         setConfirmRemoveStaleCount(null);
         pushToast({
@@ -233,14 +245,24 @@ export function MemoryStudioModal({
           description: err instanceof Error ? err.message : 'Request failed',
         });
       } finally {
-        setLoading(false);
+        if (searchSeqRef.current === seq) {
+          setLoading(false);
+        }
       }
     },
     [demoMode, workspace, pushToast],
   );
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      activeAbortRef.current?.abort();
+      activeAbortRef.current = null;
+      setFormOpen(false);
+      setEditingKey(null);
+      setConfirmForgetKey(null);
+      setConfirmRemoveStaleCount(null);
+      return;
+    }
     setStatusBanner(null);
     setConfirmRemoveStaleCount(null);
     setConfirmForgetKey(null);
@@ -248,13 +270,19 @@ export function MemoryStudioModal({
 
   useEffect(() => {
     if (!open) return;
+    const controller = new AbortController();
+    activeAbortRef.current?.abort();
+    activeAbortRef.current = controller;
     const timer = setTimeout(
       () => {
-        void loadMemories(searchQuery);
+        void loadMemories(searchQuery, controller.signal);
       },
       searchQuery ? 160 : 0,
     );
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
   }, [open, searchQuery, loadMemories]);
 
   const counts = useMemo(
@@ -818,13 +846,22 @@ export function MemoryStudioModal({
                           Edit
                         </Button>
                         {confirming ? (
-                          <Button
-                            variant="danger"
-                            size="xs"
-                            onClick={() => void handleForget(item.key)}
-                          >
-                            Confirm forget
-                          </Button>
+                          <div className="flex items-center gap-1">
+                            <Button
+                              variant="danger"
+                              size="xs"
+                              onClick={() => void handleForget(item.key)}
+                            >
+                              Confirm forget
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              onClick={() => setConfirmForgetKey(null)}
+                            >
+                              Cancel
+                            </Button>
+                          </div>
                         ) : (
                           <Button
                             variant="ghost"

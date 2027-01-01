@@ -125,6 +125,34 @@ describe('Schedule Cadence Builder & Client Validator (web/src/lib/cadence.ts)',
       expect(ok.next_runs).toHaveLength(3);
     }
 
+    // Relative delay `in <delay>` matching Rust parse_cadence_text (P1-4)
+    const nowSec = Math.floor(now / 1000);
+    expect(cadence.validateCadenceClientSide('in 30s', now)).toEqual({
+      valid: true,
+      formatted: 'in 30s',
+      next_runs: [nowSec + 30],
+    });
+    expect(cadence.validateCadenceClientSide('in 20m', now)).toEqual({
+      valid: true,
+      formatted: 'in 20m',
+      next_runs: [nowSec + 20 * 60],
+    });
+    expect(cadence.validateCadenceClientSide('in 2h', now)).toEqual({
+      valid: true,
+      formatted: 'in 2h',
+      next_runs: [nowSec + 2 * 3600],
+    });
+    expect(cadence.validateCadenceClientSide('in 1d', now)).toEqual({
+      valid: true,
+      formatted: 'in 1d',
+      next_runs: [nowSec + 86400],
+    });
+    expect(cadence.validateCadenceClientSide('in 0m', now)).toEqual({
+      valid: false,
+      error: 'Delay must be positive (e.g. in 20m).',
+    });
+    expect(cadence.validateCadenceClientSide('in 20w', now).valid).toBe(false);
+
     expect(cadence.validateCadenceClientSide('at bad-date', now).valid).toBe(false);
     expect(
       cadence.validateCadenceClientSide('at 2027-01-10T11:00:00Z', now),

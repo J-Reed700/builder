@@ -37,6 +37,11 @@ import {
   startRemoveProject,
   startReveal,
 } from '../lib/desktop';
+import {
+  detectClientPlatform,
+  formatShortcut,
+  revealInFileManagerLabel,
+} from '../lib/platform';
 import { useStudioTheme } from '../lib/theme';
 import type { LauncherProject } from '../lib/types';
 
@@ -46,41 +51,52 @@ interface StartDragDetail {
   path?: string;
 }
 
-const DEMO_PROJECTS: LauncherProject[] = [
-  {
-    name: 'buildog',
-    path: '/Users/joshreed/Code/builder',
-    short_path: '~/Code/builder',
-    pinned: true,
-    last_opened: Math.floor(Date.now() / 1000) - 120,
-    git_branch: 'feat/desktop-studio-overhaul',
-    git_dirty: true,
-    open: true,
-  },
-  {
-    name: 'linear-design-tokens',
-    path: '/Users/joshreed/Code/linear-design-tokens',
-    short_path: '~/Code/linear-design-tokens',
-    pinned: true,
-    last_opened: Math.floor(Date.now() / 1000) - 7200,
-    git_branch: 'main',
-    git_dirty: false,
-    open: false,
-  },
-  {
-    name: 'raycast-rust-extensions',
-    path: '/Users/joshreed/Code/raycast-rust-extensions',
-    short_path: '~/Code/raycast-rust-extensions',
-    pinned: false,
-    last_opened: Math.floor(Date.now() / 1000) - 86400,
-    git_branch: 'chore/tauri-v2',
-    git_dirty: false,
-    open: false,
-  },
-];
+const IS_DEV =
+  typeof import.meta.env !== 'undefined' && Boolean(import.meta.env.DEV);
+
+const DEMO_PROJECTS: LauncherProject[] = IS_DEV
+  ? [
+      {
+        name: 'buildog',
+        path: '/workspace/buildog',
+        short_path: '~/workspace/buildog',
+        pinned: true,
+        last_opened: Math.floor(Date.now() / 1000) - 120,
+        git_branch: 'main',
+        git_dirty: true,
+        open: true,
+      },
+      {
+        name: 'design-tokens',
+        path: '/workspace/design-tokens',
+        short_path: '~/workspace/design-tokens',
+        pinned: true,
+        last_opened: Math.floor(Date.now() / 1000) - 7200,
+        git_branch: 'main',
+        git_dirty: false,
+        open: false,
+      },
+      {
+        name: 'rust-extensions',
+        path: '/workspace/rust-extensions',
+        short_path: '~/workspace/rust-extensions',
+        pinned: false,
+        last_opened: Math.floor(Date.now() / 1000) - 86400,
+        git_branch: 'main',
+        git_dirty: false,
+        open: false,
+      },
+    ]
+  : [];
 
 export function LauncherApp() {
   const { theme, toggleTheme } = useStudioTheme();
+  const platform = useMemo(() => detectClientPlatform(), []);
+  const revealLabel = useMemo(
+    () => revealInFileManagerLabel(platform),
+    [platform],
+  );
+  const openShortcut = useMemo(() => formatShortcut('O', platform), [platform]);
   const [projects, setProjects] = useState<LauncherProject[]>([]);
   const [loading, setLoading] = useState(true);
   const [openingPath, setOpeningPath] = useState<string | null>(null);
@@ -105,12 +121,15 @@ export function LauncherApp() {
         if (focusSearch && normalized.length > 0) {
           queueMicrotask(() => searchInputRef.current?.focus());
         }
-      } else {
+      } else if (IS_DEV) {
         setProjects(DEMO_PROJECTS);
         setDemoMode(true);
         if (focusSearch) {
           queueMicrotask(() => searchInputRef.current?.focus());
         }
+      } else {
+        setProjects([]);
+        setDemoMode(false);
       }
     } catch (err) {
       setErrorMessage(
@@ -509,8 +528,8 @@ export function LauncherApp() {
             <button
               type="button"
               onClick={() => void handleReveal(project)}
-              title="Reveal in Finder"
-              aria-label="Reveal in Finder"
+              title={revealLabel}
+              aria-label={revealLabel}
               className="action-reveal inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg border border-line bg-surface text-muted transition-colors hover:border-line-strong hover:bg-hover hover:text-ink"
             >
               <FolderOpen className="h-3.5 w-3.5" />
@@ -615,7 +634,7 @@ export function LauncherApp() {
               size="md"
               loading={openingPath === '__choose__'}
               leftIcon={<FolderPlus className="h-4 w-4" />}
-              kbd="⌘O"
+              kbd={openShortcut}
               onClick={() => void handleOpenProject(null)}
             >
               Open Folder…
@@ -729,7 +748,7 @@ export function LauncherApp() {
                 No projects match &ldquo;{query}&rdquo;
               </div>
               <div className="text-xs text-muted">
-                Press <Kbd>Esc</Kbd> to clear filter or <Kbd>⌘O</Kbd> to browse
+                Press <Kbd>Esc</Kbd> to clear filter or <Kbd>{openShortcut}</Kbd> to browse
                 for another folder.
               </div>
             </div>

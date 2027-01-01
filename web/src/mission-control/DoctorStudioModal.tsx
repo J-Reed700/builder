@@ -129,7 +129,18 @@ export function DoctorStudioModal({
               variant="ghost"
               size="xs"
               leftIcon={<FolderOpen className="h-3.5 w-3.5" />}
-              onClick={() => void pageReveal(null)}
+              onClick={async () => {
+                try {
+                  await pageReveal(null);
+                } catch (err) {
+                  pushToast({
+                    tone: 'error',
+                    title: 'Could not reveal workspace',
+                    description:
+                      err instanceof Error ? err.message : 'Request failed',
+                  });
+                }
+              }}
             >
               Reveal workspace
             </Button>

@@ -146,7 +146,7 @@ export interface GatewayStatusResponse {
 
 export interface GatewayInvitationResponse {
   command: string;
-  expires_at?: number;
+  expires_in_seconds?: number;
 }
 
 // ----------------------------------------------------------------------------
@@ -305,7 +305,7 @@ export interface WireMessage {
 export interface TranscriptEntry {
   seq: number;
   active: boolean;
-  image_markers?: string[];
+  image_markers?: Record<string, string>;
   message: WireMessage;
   /** False for a note the host wrote in the user's place. */
   is_from_user?: boolean;
@@ -423,6 +423,7 @@ export interface RunRequest {
   approval: ApprovalMode;
   operation: RunOperation;
   model?: string;
+  overrides?: string[];
   plan_mode?: boolean;
   auto_execute?: boolean;
   attachments?: string[];
@@ -487,6 +488,7 @@ export interface ScheduleItem {
 
 export interface SchedulesListResponse {
   schedules: ScheduleItem[];
+  scheduler_running?: boolean;
 }
 
 export type SchedulePreviewResponse =

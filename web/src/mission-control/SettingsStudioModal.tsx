@@ -79,6 +79,25 @@ const DEFAULT_ROLES: Array<{ key: string; title: string; description: string }> 
   },
 ];
 
+const TOKEN_BUDGET_KEYS = new Set([
+  'max_output_tokens',
+  'context_tokens',
+  'reasoning_budget_tokens',
+]);
+
+function getTokenPresets(field: OverrideFieldSchema): string[] {
+  if (Array.isArray(field.options) && field.options.length > 0) {
+    return field.options;
+  }
+  if (field.key === 'context_tokens') {
+    return ['auto', '32768', '65536', '131072', '262144', '1048576'];
+  }
+  if (field.key === 'max_output_tokens') {
+    return ['4096', '8192', '16384', '32768', '65536'];
+  }
+  return ['4096', '8192', '16384', '32768'];
+}
+
 export interface SettingsStudioModalProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -92,8 +111,12 @@ export interface SettingsStudioModalProps {
   demoMode?: boolean;
   onSwitchProfile: (profile: string) => Promise<void> | void;
   onSelectModel: (modelId: string) => Promise<void> | void;
-  onApplyOverride: (key: string, value: string | null) => Promise<void> | void;
-  onResetAllOverrides: () => Promise<void> | void;
+  onApplyOverride: (
+    key: string,
+    value: string | null,
+  ) => Promise<boolean | void> | boolean | void;
+  onResetAllOverrides: () => Promise<boolean | void> | boolean | void;
+  onEscalated?: () => Promise<void> | void;
 }
 
 export function SettingsStudioModal({
@@ -111,6 +134,7 @@ export function SettingsStudioModal({
   onSelectModel,
   onApplyOverride,
   onResetAllOverrides,
+  onEscalated,
 }: SettingsStudioModalProps) {
   const { pushToast } = useToast();
   const [activeTab, setActiveTab] = useState('models');
@@ -127,6 +151,31 @@ export function SettingsStudioModal({
   const [customAssignment, setCustomAssignment] = useState('');
   const [escalating, setEscalating] = useState(false);
   const [sliderDrafts, setSliderDrafts] = useState<Record<string, number>>({});
+  const [numberDrafts, setNumberDrafts] = useState<Record<string, string>>({});
+  const hasSession = Boolean(sessionId) || demoMode;
+
+  const refreshRouting = useCallback(async () => {
+    if (!sessionId || demoMode) return;
+    try {
+      const routing = await getSessionRouting(sessionId);
+      setRoutingRoles(routing.roles ?? []);
+      setRoutingTargets(routing.targets ?? []);
+      if (typeof routing.escalate_on_stall === 'boolean') {
+        setEscalateOnStall(routing.escalate_on_stall);
+      }
+      if (typeof routing.max_review_cycles === 'number') {
+        setMaxReviewCycles(routing.max_review_cycles);
+      }
+    } catch {
+      // Routing unavailable without saved session
+    }
+  }, [sessionId, demoMode]);
+
+  // Clear local slider and numeric input drafts on session switch or close
+  useEffect(() => {
+    setSliderDrafts({});
+    setNumberDrafts({});
+  }, [sessionId, open]);
 
   useEffect(() => {
     if (!open) return;
@@ -154,6 +203,9 @@ export function SettingsStudioModal({
           // Routing unavailable without saved session
         }
       } else if (!cancelled) {
+        setRoutingRoles([]);
+        setEscalateOnStall(false);
+        setMaxReviewCycles(3);
         setRoutingTargets([
           {
             profile: activeProfile || 'local',
@@ -224,8 +276,26 @@ export function SettingsStudioModal({
     [sessionOverrides],
   );
 
+  const applyOverrideSafe = useCallback(
+    async (key: string, value: string | null): Promise<boolean> => {
+      try {
+        const result = await onApplyOverride(key, value);
+        return result !== false;
+      } catch {
+        return false;
+      }
+    },
+    [onApplyOverride],
+  );
+
+  const handleResetAll = async () => {
+    setSliderDrafts({});
+    setNumberDrafts({});
+    await onResetAllOverrides();
+  };
+
   const handleEscalate = async () => {
-    if (!sessionId && !demoMode) {
+    if (!hasSession) {
       pushToast({
         tone: 'info',
         title: 'Start a conversation first',
@@ -237,6 +307,10 @@ export function SettingsStudioModal({
     try {
       if (!demoMode && sessionId) {
         await manageSession(sessionId, { action: 'escalate' });
+        await onEscalated?.();
+        await refreshRouting();
+      } else {
+        await onEscalated?.();
       }
       pushToast({
         tone: 'success',
@@ -266,8 +340,10 @@ export function SettingsStudioModal({
     }
     const key = raw.slice(0, eq).trim();
     const val = raw.slice(eq + 1).trim();
-    await onApplyOverride(key, val);
-    setCustomAssignment('');
+    const ok = await applyOverrideSafe(key, val);
+    if (ok) {
+      setCustomAssignment('');
+    }
   };
 
   const overrideCount = Object.keys(sessionOverrides).length;
@@ -330,15 +406,28 @@ export function SettingsStudioModal({
               </div>
             </div>
 
-            <Button
-              variant="secondary"
-              size="sm"
-              loading={escalating}
-              leftIcon={<ArrowUpCircle className="h-3.5 w-3.5 text-accent" />}
-              onClick={() => void handleEscalate()}
-            >
-              Escalate to Reviewer
-            </Button>
+            <div className="flex flex-col items-end gap-1">
+              <Button
+                variant="secondary"
+                size="sm"
+                loading={escalating}
+                disabled={!hasSession}
+                title={
+                  !hasSession
+                    ? 'Start a conversation first to escalate to Reviewer'
+                    : undefined
+                }
+                leftIcon={<ArrowUpCircle className="h-3.5 w-3.5 text-accent" />}
+                onClick={() => void handleEscalate()}
+              >
+                Escalate to Reviewer
+              </Button>
+              {!hasSession && (
+                <span className="text-[11px] text-faint">
+                  Start a conversation first to escalate.
+                </span>
+              )}
+            </div>
           </div>
 
           <div
@@ -429,17 +518,27 @@ export function SettingsStudioModal({
 
         {/* TAB 2: GENERATION CONTROLS */}
         <TabsContent value="generation" className="flex flex-col gap-4">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs text-muted">
-              Fine-tune sampling, reasoning effort, and host behavior for this
-              session without editing <code className="font-mono">config.toml</code>.
+              {hasSession ? (
+                <>
+                  Fine-tune sampling, reasoning effort, and host behavior for
+                  this session without editing{' '}
+                  <code className="font-mono">config.toml</code>.
+                </>
+              ) : (
+                <>
+                  Configure overrides for your next conversation — they will be
+                  applied automatically on your first message.
+                </>
+              )}
             </span>
             {overrideCount > 0 && (
               <Button
                 variant="ghost"
                 size="xs"
                 leftIcon={<RotateCcw className="h-3 w-3" />}
-                onClick={() => void onResetAllOverrides()}
+                onClick={() => void handleResetAll()}
               >
                 Reset all overrides
               </Button>
@@ -506,7 +605,15 @@ export function SettingsStudioModal({
                         const formatted = Number.isInteger(step)
                           ? String(Math.round(val))
                           : String(Number(val.toFixed(2)));
-                        void onApplyOverride(field.key, formatted);
+                        void applyOverrideSafe(field.key, formatted).then(
+                          () => {
+                            setSliderDrafts((prev) => {
+                              const next = { ...prev };
+                              delete next[field.key];
+                              return next;
+                            });
+                          },
+                        );
                       }}
                       onReset={() => {
                         setSliderDrafts((prev) => {
@@ -514,7 +621,7 @@ export function SettingsStudioModal({
                           delete next[field.key];
                           return next;
                         });
-                        void onApplyOverride(field.key, null);
+                        void applyOverrideSafe(field.key, null);
                       }}
                     />
                   </div>
@@ -522,24 +629,82 @@ export function SettingsStudioModal({
               }
 
               if (field.kind === 'boolean') {
-                const checked = rawOverride ? rawOverride === 'true' : true;
+                const boolState: '__default__' | 'true' | 'false' =
+                  rawOverride === 'true'
+                    ? 'true'
+                    : rawOverride === 'false'
+                      ? 'false'
+                      : '__default__';
                 return (
-                  <Switch
+                  <div
                     key={field.key}
-                    label={field.label}
-                    description={field.description}
-                    checked={checked}
-                    overridden={isOverridden}
-                    onCheckedChange={(next) =>
-                      void onApplyOverride(field.key, next ? 'true' : 'false')
-                    }
-                    onReset={() => void onApplyOverride(field.key, null)}
-                  />
+                    className="flex flex-col gap-2 rounded-xl border border-line bg-bg-subtle/50 p-3.5"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className="text-[13px] font-medium text-ink">
+                          {field.label}
+                        </span>
+                        {isOverridden ? (
+                          <Badge variant="accent" size="xs">
+                            Overridden
+                          </Badge>
+                        ) : (
+                          <Badge variant="neutral" size="xs">
+                            Default
+                          </Badge>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        {isOverridden && (
+                          <button
+                            type="button"
+                            onClick={() => void applyOverrideSafe(field.key, null)}
+                            className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-line bg-raised px-1.5 py-0.5 text-[10.5px] font-medium text-muted hover:text-ink"
+                          >
+                            <RotateCcw className="h-2.5 w-2.5" />
+                            Reset
+                          </button>
+                        )}
+                        <SegmentedControl<'__default__' | 'true' | 'false'>
+                          size="xs"
+                          ariaLabel={field.label}
+                          value={boolState}
+                          onValueChange={(next) =>
+                            void applyOverrideSafe(
+                              field.key,
+                              next === '__default__' ? null : next,
+                            )
+                          }
+                          options={[
+                            { value: '__default__', label: 'Default' },
+                            { value: 'true', label: 'On' },
+                            { value: 'false', label: 'Off' },
+                          ]}
+                        />
+                      </div>
+                    </div>
+                    <p className="m-0 text-xs text-muted">{field.description}</p>
+                  </div>
                 );
               }
 
               if (field.kind === 'enum' && Array.isArray(field.options)) {
-                const currentEnum = rawOverride ?? field.options[0] ?? 'unset';
+                const hasExplicitUnset = field.options.includes('unset');
+                const defaultToken = hasExplicitUnset ? 'unset' : '__default__';
+                const currentEnum = rawOverride ?? defaultToken;
+                const enumOptions = hasExplicitUnset
+                  ? field.options.map((opt) => ({
+                      value: opt,
+                      label: opt === 'unset' ? 'Default' : opt,
+                    }))
+                  : [
+                      { value: '__default__', label: 'Default' },
+                      ...field.options.map((opt) => ({
+                        value: opt,
+                        label: opt,
+                      })),
+                    ];
                 return (
                   <div
                     key={field.key}
@@ -550,16 +715,20 @@ export function SettingsStudioModal({
                         <span className="text-[13px] font-medium text-ink">
                           {field.label}
                         </span>
-                        {isOverridden && (
+                        {isOverridden ? (
                           <Badge variant="accent" size="xs">
                             Overridden
+                          </Badge>
+                        ) : (
+                          <Badge variant="neutral" size="xs">
+                            Default
                           </Badge>
                         )}
                       </div>
                       {isOverridden && (
                         <button
                           type="button"
-                          onClick={() => void onApplyOverride(field.key, null)}
+                          onClick={() => void applyOverrideSafe(field.key, null)}
                           className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-line bg-raised px-1.5 py-0.5 text-[10.5px] font-medium text-muted hover:text-ink"
                         >
                           <RotateCcw className="h-2.5 w-2.5" />
@@ -568,83 +737,280 @@ export function SettingsStudioModal({
                       )}
                     </div>
                     <SegmentedControl
+                      ariaLabel={field.label}
                       value={currentEnum}
                       onValueChange={(next) =>
-                        void onApplyOverride(
+                        void applyOverrideSafe(
                           field.key,
-                          next === 'unset' ? null : next,
+                          next === defaultToken ? null : next,
                         )
                       }
-                      options={field.options.map((opt) => ({
-                        value: opt,
-                        label: opt === 'unset' ? 'Auto' : opt,
-                      }))}
+                      options={enumOptions}
                     />
                     <p className="m-0 text-xs text-muted">{field.description}</p>
                   </div>
                 );
               }
 
-              const presets =
-                field.options ?? ['4096', '8192', '16384', '32768'];
+              const hasExplicitOptions =
+                Array.isArray(field.options) && field.options.length > 0;
+              const isTokenField =
+                hasExplicitOptions || TOKEN_BUDGET_KEYS.has(field.key);
+
+              if (isTokenField) {
+                const presets = getTokenPresets(field);
+                return (
+                  <div
+                    key={field.key}
+                    className="flex flex-col gap-2 rounded-xl border border-line bg-bg-subtle/50 p-3.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className="text-[13px] font-medium text-ink">
+                          {field.label}
+                        </span>
+                        {isOverridden ? (
+                          <Badge variant="accent" size="xs">
+                            {rawOverride}
+                          </Badge>
+                        ) : (
+                          <Badge variant="neutral" size="xs">
+                            Default
+                          </Badge>
+                        )}
+                      </div>
+                      {isOverridden && (
+                        <button
+                          type="button"
+                          onClick={() => void applyOverrideSafe(field.key, null)}
+                          className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-line bg-raised px-1.5 py-0.5 text-[10.5px] font-medium text-muted hover:text-ink"
+                        >
+                          <RotateCcw className="h-2.5 w-2.5" />
+                          Reset
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {presets.map((preset) => {
+                        const selected =
+                          rawOverride === preset ||
+                          (!rawOverride && preset === 'auto');
+                        return (
+                          <button
+                            key={preset}
+                            type="button"
+                            onClick={() =>
+                              void applyOverrideSafe(
+                                field.key,
+                                preset === 'auto' ? null : preset,
+                              )
+                            }
+                            className={cn(
+                              'cursor-pointer rounded-lg border px-2.5 py-1 font-mono text-xs tabular-nums transition-colors',
+                              selected
+                                ? 'border-accent bg-accent-soft font-semibold text-accent'
+                                : 'border-line bg-surface text-muted hover:border-line-strong hover:text-ink',
+                            )}
+                          >
+                            {preset === 'auto'
+                              ? 'Auto'
+                              : Number(preset) >= 1024
+                                ? `${Math.round(Number(preset) / 1024)}k`
+                                : preset}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <p className="m-0 text-xs text-muted">{field.description}</p>
+                  </div>
+                );
+              }
+
+              // Numeric override field without token presets: real numeric input + bounded slider for small ranges
+              const min = typeof field.min === 'number' ? field.min : undefined;
+              const max = typeof field.max === 'number' ? field.max : undefined;
+              const step = typeof field.step === 'number' ? field.step : 1;
+              const isSmallBoundedRange =
+                min !== undefined && max !== undefined && max - min <= 100;
+              const draftText = numberDrafts[field.key] ?? rawOverride ?? '';
+
+              const commitNumericText = async (rawText: string) => {
+                const trimmed = rawText.trim();
+                if (!trimmed) {
+                  setNumberDrafts((prev) => {
+                    const next = { ...prev };
+                    delete next[field.key];
+                    return next;
+                  });
+                  if (isOverridden) {
+                    await applyOverrideSafe(field.key, null);
+                  }
+                  return;
+                }
+                const parsed = Number(trimmed);
+                if (
+                  !Number.isFinite(parsed) ||
+                  (min !== undefined && parsed < min) ||
+                  (max !== undefined && parsed > max)
+                ) {
+                  const rangeHint =
+                    min !== undefined && max !== undefined
+                      ? `between ${min} and ${max}`
+                      : 'a valid number';
+                  pushToast({
+                    tone: 'warning',
+                    title: `Invalid ${field.label}`,
+                    description: `Enter a value ${rangeHint}.`,
+                  });
+                  setNumberDrafts((prev) => {
+                    const next = { ...prev };
+                    delete next[field.key];
+                    return next;
+                  });
+                  return;
+                }
+                const formatted = Number.isInteger(step)
+                  ? String(Math.round(parsed))
+                  : String(parsed);
+                await applyOverrideSafe(field.key, formatted);
+                setNumberDrafts((prev) => {
+                  const next = { ...prev };
+                  delete next[field.key];
+                  return next;
+                });
+              };
+
+              const numericSliderVal =
+                sliderDrafts[field.key] ??
+                (rawOverride !== undefined &&
+                !Number.isNaN(Number(rawOverride))
+                  ? Number(rawOverride)
+                  : min ?? 0);
+              const numericSliderUnset =
+                !isOverridden && sliderDrafts[field.key] === undefined;
+
               return (
                 <div
                   key={field.key}
                   className="flex flex-col gap-2 rounded-xl border border-line bg-bg-subtle/50 p-3.5"
                 >
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
-                      <span className="text-[13px] font-medium text-ink">
+                      <label
+                        htmlFor={`override-num-${field.key}`}
+                        className="text-[13px] font-medium text-ink"
+                      >
                         {field.label}
-                      </span>
-                      {isOverridden && (
+                      </label>
+                      {isOverridden ? (
                         <Badge variant="accent" size="xs">
-                          {rawOverride}
+                          {field.key.includes('percent')
+                            ? `${rawOverride}%`
+                            : rawOverride}
+                        </Badge>
+                      ) : (
+                        <Badge variant="neutral" size="xs">
+                          Default
                         </Badge>
                       )}
                     </div>
-                    {isOverridden && (
-                      <button
-                        type="button"
-                        onClick={() => void onApplyOverride(field.key, null)}
-                        className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-line bg-raised px-1.5 py-0.5 text-[10.5px] font-medium text-muted hover:text-ink"
-                      >
-                        <RotateCcw className="h-2.5 w-2.5" />
-                        Reset
-                      </button>
-                    )}
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {presets.map((preset) => {
-                      const selected =
-                        rawOverride === preset ||
-                        (!rawOverride && preset === 'auto');
-                      return (
+                    <div className="flex items-center gap-1.5">
+                      {isOverridden && (
                         <button
-                          key={preset}
                           type="button"
-                          onClick={() =>
-                            void onApplyOverride(
-                              field.key,
-                              preset === 'auto' ? null : preset,
-                            )
-                          }
-                          className={cn(
-                            'cursor-pointer rounded-lg border px-2.5 py-1 font-mono text-xs tabular-nums transition-colors',
-                            selected
-                              ? 'border-accent bg-accent-soft font-semibold text-accent'
-                              : 'border-line bg-surface text-muted hover:border-line-strong hover:text-ink',
-                          )}
+                          onClick={() => {
+                            setSliderDrafts((prev) => {
+                              const next = { ...prev };
+                              delete next[field.key];
+                              return next;
+                            });
+                            setNumberDrafts((prev) => {
+                              const next = { ...prev };
+                              delete next[field.key];
+                              return next;
+                            });
+                            void applyOverrideSafe(field.key, null);
+                          }}
+                          className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-line bg-raised px-1.5 py-0.5 text-[10.5px] font-medium text-muted hover:text-ink"
                         >
-                          {preset === 'auto'
-                            ? 'Auto'
-                            : Number(preset) >= 1024
-                              ? `${Math.round(Number(preset) / 1024)}k`
-                              : preset}
+                          <RotateCcw className="h-2.5 w-2.5" />
+                          Reset
                         </button>
-                      );
-                    })}
+                      )}
+                      <input
+                        id={`override-num-${field.key}`}
+                        type="number"
+                        aria-label={field.label}
+                        min={min}
+                        max={max}
+                        step={step}
+                        value={draftText}
+                        placeholder={
+                          min !== undefined && max !== undefined
+                            ? `${min}–${max}`
+                            : 'Default'
+                        }
+                        onChange={(e) =>
+                          setNumberDrafts((prev) => ({
+                            ...prev,
+                            [field.key]: e.target.value,
+                          }))
+                        }
+                        onBlur={(e) => {
+                          if (field.key in numberDrafts) {
+                            void commitNumericText(e.target.value);
+                          }
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            void commitNumericText(e.currentTarget.value);
+                          }
+                        }}
+                        className="h-7 w-24 rounded-lg border border-line-strong bg-surface px-2.5 font-mono text-xs text-ink tabular-nums placeholder:text-faint"
+                      />
+                    </div>
                   </div>
+                  {isSmallBoundedRange &&
+                    min !== undefined &&
+                    max !== undefined && (
+                      <Slider
+                        ariaLabel={`${field.label} slider`}
+                        value={numericSliderVal}
+                        min={min}
+                        max={max}
+                        step={step}
+                        showValue={false}
+                        unset={numericSliderUnset}
+                        onValueChange={(val) => {
+                          setSliderDrafts((prev) => ({
+                            ...prev,
+                            [field.key]: val,
+                          }));
+                          setNumberDrafts((prev) => ({
+                            ...prev,
+                            [field.key]: String(Math.round(val)),
+                          }));
+                        }}
+                        onValueCommit={(val) => {
+                          const formatted = String(Math.round(val));
+                          void applyOverrideSafe(field.key, formatted).then(
+                            () => {
+                              setSliderDrafts((prev) => {
+                                const next = { ...prev };
+                                delete next[field.key];
+                                return next;
+                              });
+                              setNumberDrafts((prev) => {
+                                const next = { ...prev };
+                                delete next[field.key];
+                                return next;
+                              });
+                            },
+                          );
+                        }}
+                      />
+                    )}
                   <p className="m-0 text-xs text-muted">{field.description}</p>
                 </div>
               );
@@ -683,6 +1049,16 @@ export function SettingsStudioModal({
 
         {/* TAB 3: ROLE ROUTING */}
         <TabsContent value="routing" className="flex flex-col gap-3.5">
+          {!hasSession && (
+            <div
+              id="routing-session-hint"
+              className="rounded-xl border border-amber-line bg-amber-soft/60 px-3.5 py-2.5 text-xs text-amber"
+            >
+              Start a conversation first to configure per-session Role Routing
+              and review escalation controls.
+            </div>
+          )}
+
           <div className="flex items-center justify-between gap-2 rounded-xl border border-line bg-bg-subtle/50 px-3.5 py-2.5 text-xs text-muted">
             <div className="flex items-center gap-2">
               <Sparkles className="h-3.5 w-3.5 text-accent" />
@@ -727,12 +1103,14 @@ export function SettingsStudioModal({
 
                   <SearchableCombobox
                     value={currentTarget}
-                    onValueChange={(next) =>
-                      void onApplyOverride(
+                    disabled={!hasSession}
+                    onValueChange={(next) => {
+                      if (!hasSession) return;
+                      void applyOverrideSafe(
                         overrideKey,
                         next === '__inherit__' ? null : next,
-                      )
-                    }
+                      );
+                    }}
                     options={routingTargetOptions}
                     allowCustomValue
                     searchPlaceholder="Search profile/model targets…"
@@ -748,12 +1126,15 @@ export function SettingsStudioModal({
             label="Escalate to Reviewer on repeated stalls"
             description="Automatically hand off to the Reviewer role if the implementer stalls repeatedly."
             checked={escalateOnStall}
+            disabled={!hasSession}
             onCheckedChange={(next) => {
-              setEscalateOnStall(next);
-              void onApplyOverride(
+              if (!hasSession) return;
+              void applyOverrideSafe(
                 'routing.escalate_on_stall',
                 next ? 'true' : 'false',
-              );
+              ).then((ok) => {
+                if (ok) setEscalateOnStall(next);
+              });
             }}
           />
 
@@ -761,17 +1142,33 @@ export function SettingsStudioModal({
             <Slider
               label="Max automated review cycles"
               description="Upper bound on implement/review loops during /plan execute --auto (1–10)."
-              value={maxReviewCycles}
+              value={sliderDrafts['routing.max_review_cycles'] ?? maxReviewCycles}
               min={1}
               max={10}
               step={1}
-              onValueChange={setMaxReviewCycles}
-              onValueCommit={(val) =>
-                void onApplyOverride(
+              disabled={!hasSession}
+              onValueChange={(val) => {
+                if (!hasSession) return;
+                setSliderDrafts((prev) => ({
+                  ...prev,
+                  'routing.max_review_cycles': val,
+                }));
+              }}
+              onValueCommit={(val) => {
+                if (!hasSession) return;
+                const rounded = Math.round(val);
+                void applyOverrideSafe(
                   'routing.max_review_cycles',
-                  String(Math.round(val)),
-                )
-              }
+                  String(rounded),
+                ).then((ok) => {
+                  if (ok) setMaxReviewCycles(rounded);
+                  setSliderDrafts((prev) => {
+                    const next = { ...prev };
+                    delete next['routing.max_review_cycles'];
+                    return next;
+                  });
+                });
+              }}
             />
           </div>
         </TabsContent>

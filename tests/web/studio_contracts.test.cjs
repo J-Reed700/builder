@@ -355,4 +355,421 @@ describe('React 19 Studio Dialogs & Rust Wire-Contract Fixtures', () => {
     );
     expect(removeStaleBtn.disabled).toBe(true);
   });
+
+  test('SettingsStudioModal renders real numeric inputs for small-range overrides, not 4k/8k/16k/32k chips (P0-2 & P2-3)', async () => {
+    const schemaFields = [
+      {
+        key: 'reasoning_effort',
+        label: 'Reasoning effort',
+        group: 'reasoning',
+        kind: 'enum',
+        min: null,
+        max: null,
+        step: null,
+        options: ['none', 'low', 'medium', 'high'],
+        description: 'Hidden reasoning effort level',
+      },
+      {
+        key: 'max_output_tokens',
+        label: 'Max output tokens',
+        group: 'context',
+        kind: 'number',
+        min: 256,
+        max: 131072,
+        step: 256,
+        options: null,
+        description: 'Maximum tokens reserved for each model reply',
+      },
+      {
+        key: 'compact_at_percent',
+        label: 'Compact threshold (%)',
+        group: 'context',
+        kind: 'number',
+        min: 50,
+        max: 90,
+        step: 5,
+        options: null,
+        description: 'Context fullness percentage (50–90)',
+      },
+      {
+        key: 'max_attempts',
+        label: 'Max retry attempts',
+        group: 'runtime',
+        kind: 'number',
+        min: 1,
+        max: 20,
+        step: 1,
+        options: null,
+        description: 'Maximum retry attempts (1–20)',
+      },
+      {
+        key: 'pipeline.subagent_parallel',
+        label: 'Parallel subagents',
+        group: 'runtime',
+        kind: 'number',
+        min: 0,
+        max: 8,
+        step: 1,
+        options: null,
+        description: 'Maximum parallel subagents (0–8)',
+      },
+      {
+        key: 'pipeline.parallel_tools',
+        label: 'Parallel tool calls',
+        group: 'runtime',
+        kind: 'number',
+        min: 1,
+        max: 32,
+        step: 1,
+        options: null,
+        description: 'Maximum parallel tool calls (1–32)',
+      },
+      {
+        key: 'stream',
+        label: 'Stream responses',
+        group: 'runtime',
+        kind: 'boolean',
+        min: null,
+        max: null,
+        step: null,
+        options: null,
+        description: 'Stream tokens live',
+      },
+    ];
+
+    globalThis.fetch = jest.fn(async (url) => {
+      if (url.startsWith('/api/override-schema')) {
+        return { ok: true, status: 200, json: async () => ({ fields: schemaFields }) };
+      }
+      if (url.includes('/routing')) {
+        return { ok: true, status: 200, json: async () => ({ roles: [], targets: [] }) };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    });
+
+    const applied = [];
+    await act(async () => {
+      root = createRoot(container);
+      root.render(
+        React.createElement(
+          ToastProvider,
+          null,
+          React.createElement(SettingsStudioModal, {
+            open: true,
+            onOpenChange: () => {},
+            sessionId: 'sess-1',
+            profiles: [{ name: 'local', model: 'qwen' }],
+            activeProfile: 'local',
+            activeModel: 'qwen',
+            models: [{ id: 'qwen', context_window: 32768 }],
+            modelSource: 'server',
+            sessionOverrides: {},
+            onSwitchProfile: async () => {},
+            onSelectModel: async () => {},
+            onApplyOverride: async (k, v) => {
+              applied.push([k, v]);
+              return true;
+            },
+            onResetAllOverrides: async () => true,
+          }),
+        ),
+      );
+    });
+    await flush();
+
+    const dialog = document.getElementById('settings-dialog');
+    const genTab = [...dialog.querySelectorAll('[role="tab"]')].find((t) =>
+      t.textContent.includes('Generation Controls'),
+    );
+    await act(async () => {
+      genTab.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+      genTab.click();
+    });
+    await flush();
+
+    // All 4 non-token numeric fields must render real <input type="number"> with proper min/max/step
+    for (const [key, min, max, step] of [
+      ['compact_at_percent', '50', '90', '5'],
+      ['max_attempts', '1', '20', '1'],
+      ['pipeline.subagent_parallel', '0', '8', '1'],
+      ['pipeline.parallel_tools', '1', '32', '1'],
+    ]) {
+      const input = document.getElementById(`override-num-${key}`);
+      expect(input).not.toBeNull();
+      expect(input.type).toBe('number');
+      expect(input.min).toBe(min);
+      expect(input.max).toBe(max);
+      expect(input.step).toBe(step);
+      // Must NOT have 4k/8k/16k/32k preset buttons inside its card
+      const card = input.closest('.rounded-xl');
+      expect(card.textContent).not.toContain('4k');
+      expect(card.textContent).not.toContain('8k');
+    }
+
+    // Token field max_output_tokens DOES render 4k/8k/16k/32k preset chips
+    const tokenCard = [...dialog.querySelectorAll('.rounded-xl')].find((el) =>
+      el.textContent.includes('Max output tokens'),
+    );
+    expect(tokenCard.textContent).toContain('4k');
+    expect(tokenCard.textContent).toContain('32k');
+
+    // Valid numeric entry commits cleanly; out-of-range value (4096) is rejected client-side
+    const compactInput = document.getElementById('override-num-compact_at_percent');
+    await act(async () => {
+      setInputValue(compactInput, '4096');
+      compactInput.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }),
+      );
+    });
+    expect(applied).toEqual([]);
+
+    await act(async () => {
+      setInputValue(compactInput, '75');
+      compactInput.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }),
+      );
+    });
+    expect(applied).toEqual([['compact_at_percent', '75']]);
+
+    // Unset enum & boolean display Default clearly
+    const effortCard = [...dialog.querySelectorAll('.rounded-xl')].find((el) =>
+      el.textContent.includes('Reasoning effort'),
+    );
+    const defaultEffortBtn = [...effortCard.querySelectorAll('button')].find(
+      (b) => b.textContent.trim() === 'Default',
+    );
+    expect(defaultEffortBtn.getAttribute('data-state')).toBe('active');
+
+    const streamCard = [...dialog.querySelectorAll('.rounded-xl')].find((el) =>
+      el.textContent.includes('Stream responses'),
+    );
+    const defaultStreamBtn = [...streamCard.querySelectorAll('button')].find(
+      (b) => b.textContent.trim() === 'Default',
+    );
+    expect(defaultStreamBtn.getAttribute('data-state')).toBe('active');
+  });
+
+  test('SettingsStudioModal disables session-only routing/escalate on New Conversation and invokes onEscalated (P0-3 & P1-1)', async () => {
+    const calls = [];
+    globalThis.fetch = jest.fn(async (url, init) => {
+      calls.push([url, init?.method || 'GET', init?.body ? JSON.parse(init.body) : null]);
+      if (url.startsWith('/api/override-schema')) {
+        return { ok: true, status: 200, json: async () => ({ fields: [] }) };
+      }
+      if (url.includes('/routing')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            roles: [],
+            targets: [],
+            escalate_on_stall: false,
+            max_review_cycles: 3,
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    });
+
+    // 1. New conversation (sessionId === null): Escalate & Role Routing are disabled with hints
+    await act(async () => {
+      root = createRoot(container);
+      root.render(
+        React.createElement(
+          ToastProvider,
+          null,
+          React.createElement(SettingsStudioModal, {
+            open: true,
+            onOpenChange: () => {},
+            sessionId: null,
+            profiles: [{ name: 'local', model: 'qwen' }],
+            activeProfile: 'local',
+            activeModel: 'qwen',
+            models: [{ id: 'qwen', context_window: 32768 }],
+            modelSource: 'server',
+            sessionOverrides: {},
+            onSwitchProfile: async () => {},
+            onSelectModel: async () => {},
+            onApplyOverride: async () => true,
+            onResetAllOverrides: async () => true,
+          }),
+        ),
+      );
+    });
+    await flush();
+
+    const dialog = document.getElementById('settings-dialog');
+    const escalateBtn = [...dialog.querySelectorAll('button')].find((b) =>
+      b.textContent.includes('Escalate to Reviewer'),
+    );
+    expect(escalateBtn.disabled).toBe(true);
+    expect(dialog.textContent).toContain('Start a conversation first');
+
+    const routingTab = [...dialog.querySelectorAll('[role="tab"]')].find((t) =>
+      t.textContent.includes('Role Routing'),
+    );
+    await act(async () => {
+      routingTab.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+      routingTab.click();
+    });
+    await flush();
+    expect(document.getElementById('routing-session-hint')).not.toBeNull();
+    const stallSwitch = dialog.querySelector('[role="switch"]');
+    expect(stallSwitch.disabled).toBe(true);
+
+    // 2. Existing session: clicking Escalate invokes onEscalated and refreshes routing; failed override does NOT mutate switch
+    let escalatedCount = 0;
+    await act(async () => {
+      root.render(
+        React.createElement(
+          ToastProvider,
+          null,
+          React.createElement(SettingsStudioModal, {
+            open: true,
+            onOpenChange: () => {},
+            sessionId: 'sess-42',
+            profiles: [{ name: 'local', model: 'qwen' }],
+            activeProfile: 'local',
+            activeModel: 'qwen',
+            models: [{ id: 'qwen', context_window: 32768 }],
+            modelSource: 'server',
+            sessionOverrides: {},
+            onSwitchProfile: async () => {},
+            onSelectModel: async () => {},
+            onApplyOverride: async () => false,
+            onResetAllOverrides: async () => true,
+            onEscalated: async () => {
+              escalatedCount += 1;
+            },
+          }),
+        ),
+      );
+    });
+    await flush();
+
+    const liveSwitch = dialog.querySelector('[role="switch"]');
+    expect(liveSwitch.disabled).toBe(false);
+    expect(liveSwitch.getAttribute('data-state')).toBe('unchecked');
+    await act(async () => {
+      liveSwitch.click();
+    });
+    await flush();
+    // Persistence returned false -> switch MUST remain unchecked
+    expect(liveSwitch.getAttribute('data-state')).toBe('unchecked');
+
+    const modelsTab = [...dialog.querySelectorAll('[role="tab"]')].find((t) =>
+      t.textContent.includes('Models & Profile'),
+    );
+    await act(async () => {
+      modelsTab.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+      modelsTab.click();
+    });
+    await flush();
+    const liveEscalateBtn = [...dialog.querySelectorAll('button')].find((b) =>
+      b.textContent.includes('Escalate to Reviewer'),
+    );
+    expect(liveEscalateBtn.disabled).toBe(false);
+    await act(async () => {
+      liveEscalateBtn.click();
+    });
+    await flush();
+    expect(escalatedCount).toBe(1);
+    expect(calls).toContainEqual([
+      '/api/sessions/sess-42',
+      'POST',
+      { action: 'escalate' },
+    ]);
+  });
+
+  test('ScheduleStudioModal warns when scheduler_running is false (P1-17) and disables card buttons on read-only host (P1-5)', async () => {
+    const schedulesFixture = {
+      ...fixture('schedules'),
+      scheduler_running: false,
+    };
+    const modelsFixture = fixture('models');
+
+    globalThis.fetch = jest.fn(async (url, init) => {
+      if (url.startsWith('/api/schedules/') && init?.method === 'POST') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ...schedulesFixture.schedules[0],
+            scheduler_running: false,
+          }),
+        };
+      }
+      if (url.startsWith('/api/schedules')) {
+        return { ok: true, status: 200, json: async () => schedulesFixture };
+      }
+      if (url.startsWith('/api/models')) {
+        return { ok: true, status: 200, json: async () => modelsFixture };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    });
+
+    await act(async () => {
+      root = createRoot(container);
+      root.render(
+        React.createElement(
+          ToastProvider,
+          null,
+          React.createElement(ScheduleStudioModal, {
+            open: true,
+            onOpenChange: () => {},
+            profiles: [{ name: 'local', model: 'local-m' }],
+            defaultProfile: 'local',
+            approvalCeiling: 'ask',
+            workspace: '',
+          }),
+        ),
+      );
+    });
+    await flush();
+
+    // P1-17 warning banner shown when scheduler_running === false
+    const warning = document.getElementById('schedules-daemon-warning');
+    expect(warning).not.toBeNull();
+    expect(warning.textContent).toContain('No scheduler daemon is running');
+
+    // Run now shows warning toast rather than claiming immediate execution
+    const dialog = document.getElementById('schedules-dialog');
+    const runNowBtn = [...dialog.querySelectorAll('button')].find(
+      (b) => b.textContent.trim() === 'Run now',
+    );
+    await act(async () => {
+      runNowBtn.click();
+    });
+    await flush();
+    expect(document.body.textContent).toContain(
+      'Run queued — scheduler daemon is not running',
+    );
+
+    // P1-5 read-only host disables Run now, Edit, Pause/Resume, and Delete
+    await act(async () => {
+      root.render(
+        React.createElement(
+          ToastProvider,
+          null,
+          React.createElement(ScheduleStudioModal, {
+            open: true,
+            onOpenChange: () => {},
+            profiles: [{ name: 'local', model: 'local-m' }],
+            defaultProfile: 'local',
+            approvalCeiling: 'read-only',
+            workspace: '',
+          }),
+        ),
+      );
+    });
+    await flush();
+
+    for (const label of ['Run now', 'Edit', 'Pause', 'Delete']) {
+      const btn = [...dialog.querySelectorAll('button')].find(
+        (b) => b.textContent.trim() === label,
+      );
+      expect(btn).toBeDefined();
+      expect(btn.disabled).toBe(true);
+    }
+  });
 });
