@@ -50,7 +50,7 @@ class Endpoint(http.server.BaseHTTPRequestHandler):
 
 
 class Terminal:
-    def __init__(self, binary, home, workspace, color=False, args=()):
+    def __init__(self, binary, home, workspace, color=False, args=(), stderr=None):
         self.output = bytearray()
         self.pid, self.fd = os.forkpty()
         if self.pid == 0:
@@ -58,6 +58,8 @@ class Terminal:
             if color:
                 os.environ.pop("NO_COLOR", None)
                 os.environ["CLICOLOR_FORCE"] = "1"
+            if stderr:
+                os.dup2(os.open(stderr, os.O_WRONLY | os.O_CREAT, 0o600), 2)
             os.execv(str(binary), [str(binary), "--home", str(home), "-C", str(workspace), *args])
         self.resize(100, 32)
         os.set_blocking(self.fd, False)

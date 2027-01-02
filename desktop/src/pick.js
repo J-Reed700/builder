@@ -7,81 +7,34 @@
   // The clicks that belong to the press that picked are kept from the page too.
   const SAME_PRESS_MS = 400;
   let picking = false, quietUntil = 0, target = null, outline = null, label = null, cursor = null;
-  let shields = [];
-  let shieldToIframe = new WeakMap();
+  // While picking, frames let the pointer through, or the page inside one would
+  // get its events. Lifted for a moment to ask what is under the pointer, so
+  // that a frame is found where it is really on top, and nowhere else.
+  let framesOff = null, framesOffIn = [];
 
-  function collectIframes(root, out = []) {
-    for (const iframe of root.querySelectorAll('iframe')) out.push(iframe);
-    for (const el of root.querySelectorAll('*')) {
-      if (el.shadowRoot) collectIframes(el.shadowRoot, out);
-    }
+  function rootsOf(root, out = []) {
+    out.push(root);
+    for (const el of root.querySelectorAll('*')) if (el.shadowRoot) rootsOf(el.shadowRoot, out);
     return out;
   }
 
-  function positionShield(shield, iframe) {
-    const place = iframe.getBoundingClientRect();
-    const visible = place.width > 0 && place.height > 0;
-    Object.assign(shield.style, {
-      display: visible ? 'block' : 'none',
-      left: `${place.left}px`,
-      top: `${place.top}px`,
-      width: `${place.width}px`,
-      height: `${place.height}px`,
-    });
-  }
-
-  function clearShields() {
-    for (const { shield } of shields) shield.remove();
-    shields = [];
-    shieldToIframe = new WeakMap();
-  }
-
-  function mountIframeShields() {
-    clearShields();
-    for (const iframe of collectIframes(document)) {
-      const place = iframe.getBoundingClientRect();
-      if (place.width <= 0 || place.height <= 0) continue;
-      const shield = document.createElement('div');
-      shield.style.all = 'initial';
-      Object.assign(shield.style, {
-        position: 'fixed',
-        zIndex: 2147483646,
-        pointerEvents: 'auto',
-        background: 'transparent',
-        cursor: 'crosshair',
-      });
-      positionShield(shield, iframe);
-      document.documentElement.append(shield);
-      shieldToIframe.set(shield, iframe);
-      shields.push({ shield, iframe });
-    }
-  }
-
-  function updateIframeShields() {
-    for (const { shield, iframe } of shields) {
-      if (!iframe.isConnected) {
-        shield.style.display = 'none';
-      } else {
-        positionShield(shield, iframe);
-      }
-    }
-  }
-
   function deepElementFromPoint(x, y) {
-    let current = document.elementFromPoint(x, y);
-    const seen = new Set();
-    while (current && !seen.has(current)) {
-      seen.add(current);
-      if (shieldToIframe.has(current)) {
-        return shieldToIframe.get(current);
+    framesOff.disabled = true;
+    try {
+      let current = document.elementFromPoint(x, y);
+      const seen = new Set();
+      while (current && !seen.has(current)) {
+        seen.add(current);
+        const shadow = current.shadowRoot;
+        if (!shadow || typeof shadow.elementFromPoint !== 'function') break;
+        const inner = shadow.elementFromPoint(x, y);
+        if (!inner || inner === current) break;
+        current = inner;
       }
-      const shadow = current.shadowRoot;
-      if (!shadow || typeof shadow.elementFromPoint !== 'function') break;
-      const inner = shadow.elementFromPoint(x, y);
-      if (!inner || inner === current) break;
-      current = inner;
+      return current;
+    } finally {
+      framesOff.disabled = false;
     }
-    return current;
   }
 
   function show() {
@@ -109,19 +62,24 @@
     Object.assign(label.style, above, { padding: '3px 7px', borderRadius: '4px', background: '#6c8cff', color: '#080b14', font: '600 11px ui-sans-serif, system-ui, sans-serif', whiteSpace: 'nowrap' });
     document.documentElement.append(outline, label);
     cursor = new CSSStyleSheet();
-    cursor.replaceSync('* { cursor: crosshair !important; } iframe { pointer-events: none !important; }');
+    cursor.replaceSync('* { cursor: crosshair !important; }');
     document.adoptedStyleSheets = [...document.adoptedStyleSheets, cursor];
-    mountIframeShields();
+    framesOff = new CSSStyleSheet();
+    framesOff.replaceSync('iframe { pointer-events: none !important; }');
+    // A style sheet of the document does not reach into shadow roots.
+    framesOffIn = rootsOf(document);
+    for (const root of framesOffIn) root.adoptedStyleSheets = [...root.adoptedStyleSheets, framesOff];
   }
 
   function stop() {
     if (!picking) return;
     picking = false;
     target = null;
-    clearShields();
     outline.remove();
     label.remove();
     document.adoptedStyleSheets = document.adoptedStyleSheets.filter(sheet => sheet !== cursor);
+    for (const root of framesOffIn) root.adoptedStyleSheets = root.adoptedStyleSheets.filter(sheet => sheet !== framesOff);
+    framesOffIn = [];
   }
 
   function selectorWithinRoot(element, root) {
@@ -226,9 +184,7 @@
   });
   for (const type of ['scroll', 'resize']) {
     listen(type, () => {
-      if (!picking) return;
-      updateIframeShields();
-      if (target) show();
+      if (picking && target) show();
     });
   }
   for (const type of ['pointerdown', 'mousedown', 'mouseup', 'pointerup', 'click', 'auxclick', 'dblclick', 'contextmenu', 'touchstart', 'touchend']) {

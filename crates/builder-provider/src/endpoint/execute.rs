@@ -209,20 +209,20 @@ impl Endpoint {
                 let timed_out = TimedOut::of(&e);
                 let base_url = self.effective_base_url_str();
                 let managed_local = self.is_managed_local();
-                let fail_fast = !managed_local && is_local_connection_refused(&e, &base_url);
+                let not_running = !managed_local
+                    && !self.answered.load(Ordering::Relaxed)
+                    && is_local_connection_refused(&e, &base_url);
                 let reason = describe_transport_error(e, &base_url, managed_local);
                 if managed_local {
                     self.invalidate_local_live();
                 }
-                if fail_fast {
-                    Failure::permanent(reason)
-                } else {
-                    Failure {
-                        timed_out,
-                        ..Failure::transient(reason)
-                    }
+                Failure {
+                    timed_out,
+                    not_running,
+                    ..Failure::transient(reason)
                 }
             })?;
+        self.answered.store(true, Ordering::Relaxed);
         let status = response.status();
         if !status.is_success() {
             let retry_after = response
@@ -553,7 +553,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unmanaged_local_connection_refused_fails_fast_without_retrying() {
+    async fn a_local_server_that_never_answered_is_asked_once_and_may_be_replaced() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         drop(listener);
@@ -565,20 +565,17 @@ mod tests {
         let mut runtime = endpoint.runtime();
         runtime.max_attempts = 5;
         let mut attempts = 0u32;
+        let messages = [Message::text(Role::User, "hi")];
+        let mut count = |event| {
+            if let Event::Attempt { .. } = event {
+                attempts += 1;
+            }
+        };
         let err = endpoint
-            .complete_reply(
-                &runtime,
-                &[Message::text(Role::User, "hi")],
-                &[],
-                64,
-                &mut |event| {
-                    if let Event::Attempt { .. } = event {
-                        attempts += 1;
-                    }
-                },
-            )
+            .complete_reply(&runtime, &messages, &[], 64, &mut count)
             .await
             .unwrap_err();
+        assert!(err.is::<TransientFailure>(), "a fallback may run: {err:#}");
         let text = format!("{err:#}");
         assert_eq!(
             attempts, 1,
@@ -589,5 +586,19 @@ mod tests {
             text.contains("buildog config connect <preset> --default"),
             "{text}"
         );
+
+        // One that has answered is restarting, and is waited for.
+        endpoint.answered.store(true, Ordering::Relaxed);
+        runtime.max_attempts = 2;
+        let mut attempts = 0u32;
+        endpoint
+            .complete_reply(&runtime, &messages, &[], 64, &mut |event| {
+                if let Event::Attempt { .. } = event {
+                    attempts += 1;
+                }
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(attempts, 2);
     }
 }

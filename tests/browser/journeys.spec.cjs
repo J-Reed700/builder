@@ -344,6 +344,22 @@ test('the memory dialog opens, searches and closes', async ({ page, host }) => {
   await dialog.getByRole('button', { name: 'Close' }).click(); await expect(dialog).not.toBeVisible();
 });
 
+test('a one-time schedule keeps its date when the model list arrives late', async ({ page, host }) => {
+  await needsRoute(test, host, 'schedules');
+  let arrive; const held = new Promise(resolve => { arrive = resolve; });
+  await page.route('**/api/models*', async route => { await held; await route.continue(); });
+  await login(page, host); await tool(page, 'Schedules');
+  const dialog = page.getByRole('dialog', { name: 'Schedules' });
+  await dialog.getByText('One-time', { exact: true }).click();
+  const when = dialog.getByLabel('One-time run timestamp');
+  await when.fill('2031-05-09T14:00');
+  const models = page.waitForResponse('**/api/models*');
+  // The form asks for the schedules again once it has the new models.
+  const reloaded = page.waitForResponse('**/api/schedules*');
+  arrive(); await models; await reloaded;
+  await expect(when).toHaveValue('2031-05-09T14:00');
+});
+
 test('the schedules dialog creates, pauses and deletes a schedule', async ({ page, host }) => {
   await needsRoute(test, host, 'schedules');
   await login(page, host); await tool(page, 'Schedules');

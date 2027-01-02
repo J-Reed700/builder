@@ -48,11 +48,11 @@ const RUN_BODY_LIMIT: usize =
 /// Minimum coalescing window between rapid SSE status pushes so token bursts
 /// stay smooth without flooding the browser.
 const SSE_COALESCE: Duration = Duration::from_millis(30);
-/// Upper bound for `POST /api/run` startup (`load_attachments` +
-/// `stop_maintenance` + `prepare` + `open_agent` + `UserPromptSubmit` hooks).
-/// Kept cleanly below the host's 18s `RUN_REQUEST_TIMEOUT` and the gateway's
-/// 20s `RUN_REQUEST_TIMEOUT` so slow startup cancels cleanly with `504`
-/// instead of returning `408` while a detached worker still starts.
+/// How long `POST /api/run` waits for the message to be saved, before it
+/// answers `504`. Kept below the host's 18s `RUN_REQUEST_TIMEOUT` and the
+/// gateway's 20s `RUN_REQUEST_TIMEOUT`, so that the answer can say what
+/// happened. A run whose worker has started goes on: prompt hooks may take
+/// longer than this.
 const RUN_START_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(crate) fn router() -> Router<Arc<Shared>> {
@@ -320,6 +320,13 @@ fn startup_timed_out() -> Response {
     ApiError::timed_out("Run startup timed out; inspect status before retrying").into_response()
 }
 
+/// The answer for a run that goes on starting. Not `202`, which says that the
+/// message is saved: a prompt hook may still refuse it.
+fn still_starting() -> Response {
+    ApiError::timed_out("This message is taking long to start, and will run once it is ready")
+        .into_response()
+}
+
 /// Accept a run: check the request, prepare its chat and start the worker
 /// that drives it. `Err` is the response that refuses it.
 async fn start_run(shared: Arc<Shared>, request: RunRequest) -> Result<Response, Response> {
@@ -405,7 +412,6 @@ async fn start_run_within(
     };
     let run_id = input.request.request_id.clone();
     let (cancel, receiver) = watch::channel(false);
-    let cancel_for_timeout = cancel.clone();
     if shared.closing.load(Ordering::Acquire) {
         return Err(stopping());
     }
@@ -444,10 +450,7 @@ async fn start_run_within(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Host failed to start; inspect status before resubmitting",
         )),
-        Err(_) => {
-            let _ = cancel_for_timeout.send(true);
-            Err(startup_timed_out())
-        }
+        Err(_) => Err(still_starting()),
     }
 }
 
@@ -621,7 +624,7 @@ pub(super) fn find_run(shared: &Shared, id: &str) -> Option<Arc<Run>> {
         .cloned()
 }
 
-// Its one test needs a hook that sleeps.
+// These need a hook that sleeps.
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -629,76 +632,134 @@ mod tests {
     use builder_core::domain::session::JournalRepository;
     use builder_store::Store;
 
-    #[tokio::test]
-    async fn slow_prompt_hook_times_out_startup_and_cancels_worker_before_submitting() {
-        let ws = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
-        let cfg = tempfile::tempdir().unwrap();
-        std::fs::write(
-            cfg.path().join("hooks.toml"),
-            "[[user_prompt_submit]]\nname = \"slow\"\ncommand = \"sleep 60\"\ntimeout_secs = 60\n",
-        )
-        .unwrap();
-        let control = RemoteControl::new(RemoteOptions {
-            home: home.path().to_path_buf(),
-            config_home: cfg.path().to_path_buf(),
-            workspace: ws.path().to_path_buf(),
-            profile: None,
-            flags: Default::default(),
-            approval: ApprovalMode::Ask,
-            max_rounds: None,
-            origin: "http://127.0.0.1:0".into(),
-        })
-        .unwrap();
+    /// A host whose prompt hook takes a second. Its model server refuses
+    /// connections, so a run that is not stopped fails at the model.
+    struct SlowStart {
+        control: RemoteControl,
+        home: tempfile::TempDir,
+        _workspace: tempfile::TempDir,
+        _config: tempfile::TempDir,
+    }
 
-        let request = RunRequest {
-            request_id: Uuid::new_v4().to_string(),
-            session: None,
-            operation: RunAction::Message {
-                prompt: "hello".into(),
-            },
-            profile: None,
-            workspace: None,
-            approval: None,
-            attachments: Vec::new(),
-            inline_images: Vec::new(),
-            model: None,
-            overrides: None,
-            plan_mode: None,
-            auto_execute: false,
-            reports: Vec::new(),
-        };
-        let started = std::time::Instant::now();
-        let response =
-            start_run_within(control.shared.clone(), request, Duration::from_millis(500))
-                .await
-                .expect_err("slow startup must time out");
-        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
-        assert!(started.elapsed() < Duration::from_secs(3));
-
-        // Wait briefly for the cancelled worker to release its session lock and mark done.
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while control.is_working() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
+    impl SlowStart {
+        fn new() -> Self {
+            let workspace = tempfile::tempdir().unwrap();
+            let home = tempfile::tempdir().unwrap();
+            let config = tempfile::tempdir().unwrap();
+            std::fs::write(
+                config.path().join("hooks.toml"),
+                "[[user_prompt_submit]]\nname = \"slow\"\ncommand = \"sleep 1\"\n",
+            )
+            .unwrap();
+            let mut settings = builder_config::Config::default();
+            for profile in settings.profiles.values_mut() {
+                profile.base_url = "http://127.0.0.1:1/v1".into();
+                profile.local_server = None;
             }
-        })
-        .await
-        .expect("cancelled worker must exit promptly");
+            settings.save(config.path()).unwrap();
+            let control = RemoteControl::new(RemoteOptions {
+                home: home.path().to_path_buf(),
+                config_home: config.path().to_path_buf(),
+                workspace: workspace.path().to_path_buf(),
+                profile: None,
+                flags: Default::default(),
+                approval: ApprovalMode::Ask,
+                max_rounds: None,
+                origin: "http://127.0.0.1:0".into(),
+            })
+            .unwrap();
+            Self {
+                control,
+                home,
+                _workspace: workspace,
+                _config: config,
+            }
+        }
 
-        // No user message was submitted into the session journal after timeout.
-        let store = Store::open(home.path()).unwrap();
-        let run = locked(&control.shared.registry)
-            .runs
-            .values()
-            .next()
-            .cloned()
-            .expect("registered run");
-        let session_id = locked(&run.snapshot).session.clone().unwrap();
-        let messages = store.messages(&session_id).unwrap();
-        assert!(
-            messages.iter().all(|m| !m.is_from_user()),
-            "cancelled startup must not commit a user message: {messages:?}"
+        async fn start(&self, limit: Duration) -> StatusCode {
+            let request = serde_json::from_value(json!({
+                "request_id": Uuid::new_v4().to_string(),
+                "operation": {"action": "message", "prompt": "hello"},
+            }))
+            .unwrap();
+            start_run_within(self.control.shared.clone(), request, limit)
+                .await
+                .unwrap_or_else(|refused| refused)
+                .status()
+        }
+
+        fn run(&self) -> Option<Arc<Run>> {
+            locked(&self.control.shared.registry)
+                .runs
+                .values()
+                .next()
+                .cloned()
+        }
+
+        /// The run's phase once it is over, having checked that its message
+        /// was saved.
+        async fn ending(self) -> Phase {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while self.control.is_working() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the run must end");
+            let run = self.run().expect("registered run");
+            let (session, phase) = {
+                let state = locked(&run.snapshot);
+                (state.session.clone().unwrap(), state.phase)
+            };
+            let messages = Store::open(self.home.path())
+                .unwrap()
+                .messages(&session)
+                .unwrap();
+            assert!(messages.iter().any(|m| m.is_from_user()), "{messages:?}");
+            self.control.shutdown().await;
+            phase
+        }
+    }
+
+    #[tokio::test]
+    async fn a_run_goes_on_when_its_start_outlasts_the_request() {
+        let host = SlowStart::new();
+        assert_eq!(
+            host.start(Duration::from_millis(500)).await,
+            StatusCode::GATEWAY_TIMEOUT
         );
-        control.shutdown().await;
+        assert_eq!(host.ending().await, Phase::Failed, "the model was asked");
+    }
+
+    #[tokio::test]
+    async fn a_run_goes_on_when_its_caller_leaves_during_the_start() {
+        let host = SlowStart::new();
+        // Dropped, as axum drops the handler of a page that was reloaded.
+        tokio::select! {
+            status = host.start(RUN_START_TIMEOUT) => panic!("answered {status}"),
+            _ = async {
+                while host.run().is_none() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            } => {}
+        }
+        assert_eq!(host.ending().await, Phase::Failed, "the model was asked");
+    }
+
+    #[tokio::test]
+    async fn a_pause_during_the_start_keeps_the_message() {
+        let host = SlowStart::new();
+        let (status, ()) = tokio::join!(host.start(RUN_START_TIMEOUT), async {
+            let run = loop {
+                if let Some(run) = host.run() {
+                    break run;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            };
+            let cancel = locked(&run.snapshot).cancel.clone().unwrap();
+            cancel.send(true).unwrap();
+        });
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(host.ending().await, Phase::Paused);
     }
 }

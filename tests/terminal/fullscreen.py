@@ -136,8 +136,9 @@ def row(n):
 class App:
     """The running app, with a person's hands and eyes."""
 
-    def __init__(self, binary, root, port, args=("--auto",), size=(140, 40)):
-        self.terminal = Terminal(binary, root / "home", root / "work", color=True, args=args)
+    def __init__(self, binary, root, port, args=("--auto",), size=(140, 40), stderr=None):
+        self.terminal = Terminal(binary, root / "home", root / "work", color=True, args=args,
+                                 stderr=stderr)
         self.terminal.resize(*size)
         self.screen = Screen(*size)
         self.seen = 0
@@ -496,6 +497,24 @@ def approving(start, work):
     app.until("typing after an approval", lambda: app.box() == "after")
 
 
+def approving_logged(start, work):
+    """Approvals are still asked for with stderr going to a file."""
+    app = start(args=(), stderr=work.parent / "debug.log").ready()
+    app.ask("edit 20")
+    app.shows("Type a letter, then Enter", 8)
+    app.press("y\r")
+    app.until("the edit", lambda: "20" in (work / "limit.rs").read_text(), 8)
+
+
+def approving_once(start, work):
+    """A single `buildog run` at a terminal asks before it edits."""
+    app = start(args=("run", "edit 20"))
+    app.shows("Type a letter, then Enter", 20)
+    assert (work / "limit.rs").read_text() == SOURCE, "edited before it was allowed"
+    app.press("y\r")
+    app.until("the edit", lambda: "20" in (work / "limit.rs").read_text(), 8)
+
+
 def long_approval(start, work):
     """A script longer than the screen can be read to its end before it is allowed."""
     app = start(args=()).ready()
@@ -677,7 +696,8 @@ def slash_commands(start):
 
 
 SCENARIOS = {f.__name__: f for f in (
-    scroll, streaming, queueing, pausing, broken_mouse, panels, tools, approving, long_approval,
+    scroll, streaming, queueing, pausing, broken_mouse, panels, tools, approving,
+    approving_logged, approving_once, long_approval,
     dialogs, questions, compacting, resuming, resizing, slash_commands,
 )}
 
