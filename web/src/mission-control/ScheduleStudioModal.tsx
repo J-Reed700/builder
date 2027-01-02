@@ -300,13 +300,18 @@ export function ScheduleStudioModal({
   useEffect(() => {
     if (open) {
       setOnceLocal(defaultOnceDatetimeLocal());
-      void refreshSchedules();
     } else {
       resetForm();
       setConfirmDeleteId(null);
       setExpandedRunsId(null);
     }
-  }, [open, refreshSchedules, resetForm]);
+  }, [open, resetForm]);
+
+  // Apart from the form: this runs again when the models or the folder change,
+  // which must not undo what is being typed.
+  useEffect(() => {
+    if (open) void refreshSchedules();
+  }, [open, refreshSchedules]);
 
   const populateForEdit = (item: ScheduleItem) => {
     if (isReadOnlyHost) return;

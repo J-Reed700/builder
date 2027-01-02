@@ -3,15 +3,15 @@ const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const script = readFileSync(join(__dirname, '../../desktop/src/pick.js'), 'utf8');
 
-let invoke, clicks, pointed, sheetCss;
+let invoke, clicks, pointed;
 beforeAll(() => {
   invoke = jest.fn();
   window.__TAURI_INTERNALS__ = { invoke: (...args) => invoke(...args) };
   // Absent from jsdom.
   document.adoptedStyleSheets = [];
+  window.ShadowRoot.prototype.adoptedStyleSheets = [];
   window.CSSStyleSheet.prototype.replaceSync = function (css) {
     this._cssText = css;
-    sheetCss = css;
   };
   window.CSS ??= {};
   window.CSS.escape ??= text => text.replace(/[^\w-]/g, '\\$&');
@@ -81,36 +81,24 @@ test('frameworks say which component and file an element comes from', () => {
   expect(pick(document.querySelector('p'))).toMatchObject({ component: 'Shop', source: 'src/Shop.vue' });
 });
 
-test('iframes are shielded while picking and clicking a shield picks the iframe', () => {
+test('a frame gets no events while picking, and is found where it is on top', () => {
   const iframe = document.createElement('iframe');
   iframe.id = 'embedded';
-  iframe.getBoundingClientRect = () => ({ left: 10, top: 20, width: 300, height: 150 });
   document.body.appendChild(iframe);
+  const button = document.querySelector('button');
+  const frames = () => document.adoptedStyleSheets.find(sheet => sheet._cssText.includes('iframe { pointer-events: none'));
+  const realPoint = document.elementFromPoint;
+  // As a browser would: the frame is there only while the rule is lifted.
+  document.elementFromPoint = () => (frames().disabled ? iframe : button);
 
   window.__buildogPick(true);
-  expect(sheetCss).toContain('iframe { pointer-events: none !important; }');
-
-  // Shield div is mounted alongside outline and label.
-  const overlays = [...document.documentElement.querySelectorAll(':scope > div')];
-  expect(overlays).toHaveLength(3);
-  const shield = overlays[2];
-  expect(shield.style.left).toBe('10px');
-  expect(shield.style.width).toBe('300px');
-
-  pointed = shield;
-  for (const type of ['pointermove', 'pointerdown', 'pointerup', 'click']) send(type, shield);
-  expect(invoke).toHaveBeenCalledWith(
-    'preview_picked',
-    expect.objectContaining({
-      element: expect.objectContaining({
-        selector: '#embedded',
-        tag: '<iframe id="embedded">',
-        size: '300×150',
-      }),
-    }),
-  );
-  // Picking ends cleanly and removes all overlays including shields.
-  expect(document.documentElement.querySelectorAll(':scope > div')).toHaveLength(0);
+  expect(frames().disabled).toBeFalsy();
+  send('pointermove', button);
+  expect(frames().disabled).toBe(false);
+  send('pointerup', button);
+  document.elementFromPoint = realPoint;
+  expect(invoke.mock.calls.at(-1)).toMatchObject(['preview_picked', { element: { selector: '#embedded', tag: '<iframe id="embedded">' } }]);
+  expect(document.adoptedStyleSheets).toEqual([]);
 });
 
 test('picking pierces open shadow roots and builds shadow-aware selectors', () => {

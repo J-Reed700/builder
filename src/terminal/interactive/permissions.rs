@@ -80,7 +80,7 @@ fn prompt_terminal(
     plain: bool,
     refusal: &mut Refusal,
 ) -> ApprovalChoice {
-    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+    if !io::stdin().is_terminal() {
         return ApprovalChoice::No;
     }
     let action = approval.action;
@@ -106,6 +106,10 @@ fn prompt_terminal(
         return settle_tui(answer, grant, refusal);
     }
 
+    // The card is drawn on stderr; the full-screen window above is not.
+    if !io::stderr().is_terminal() {
+        return ApprovalChoice::No;
+    }
     let card = render_approval_card(
         action,
         grant,
@@ -186,7 +190,7 @@ pub(crate) fn prompt_subagent_approval(
     plain: bool,
     refusal: &mut Refusal,
 ) -> bool {
-    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+    if !io::stdin().is_terminal() {
         return false;
     }
     if !plain && tui::is_active() {
@@ -206,6 +210,10 @@ pub(crate) fn prompt_subagent_approval(
             None,
         );
         return settle_tui(answer, None, refusal) == ApprovalChoice::Yes;
+    }
+    // As in `prompt_terminal`: this card is drawn on stderr.
+    if !io::stderr().is_terminal() {
+        return false;
     }
     let card = render_subagent_card(
         req,

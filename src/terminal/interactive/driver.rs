@@ -173,9 +173,6 @@ async fn drive_with_options(
                 approval_mode,
                 approval,
                 |permissions, approval, reason| {
-                    if !interactive {
-                        return false;
-                    }
                     if let Some(reason) = reason {
                         // The prompt that follows shows the call; this says why it
                         // is being asked about.

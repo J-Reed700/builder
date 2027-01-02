@@ -69,6 +69,9 @@ pub struct Endpoint {
     /// signature or encrypted reasoning item), so requests stop sending it.
     /// Reset with `tool_choice_declined`.
     state_declined: AtomicBool,
+    /// The server has answered a request, so a refused connection means that it
+    /// is restarting, not that it was never started. Reset for another server.
+    answered: AtomicBool,
 }
 
 impl Endpoint {
@@ -98,6 +101,7 @@ impl Endpoint {
             tool_choice_declined: AtomicBool::new(false),
             host: StdMutex::new(HostModel::Unmoved),
             state_declined: AtomicBool::new(false),
+            answered: AtomicBool::new(false),
         })
     }
 
@@ -177,6 +181,7 @@ impl Endpoint {
         };
         if !reused {
             self.invalidate_props().await;
+            *self.answered.get_mut() = false;
             *self.tool_choice_declined.get_mut() = false;
             *self.state_declined.get_mut() = false;
         } else if !prev_model.eq_ignore_ascii_case(&profile.model) {

@@ -21,6 +21,9 @@ pub(crate) struct Failure {
     /// Set when a deadline ran out. The same deadline tends to run out again,
     /// so the next attempt gets a longer one.
     pub(crate) timed_out: Option<TimedOut>,
+    /// Set when no server is listening at a local address. Asking it again is
+    /// no use, but the failure stays one a fallback can take over from.
+    pub(crate) not_running: bool,
 }
 /// A whole reply that neither answers nor acts.
 #[derive(Debug)]
@@ -196,6 +199,7 @@ impl Failure {
             status: Some(status.as_u16()),
             unusable: None,
             timed_out: None,
+            not_running: false,
         }
     }
     /// A definitive rejection of the request itself (400 Bad Request, 422
@@ -245,7 +249,7 @@ impl Failure {
     /// carry images. A refusal of images is definitive whatever the status: a
     /// 500 from llama.cpp is not retried with backoff, the images are dropped.
     pub(crate) fn retries(&self, request_has_images: bool) -> bool {
-        self.retry && !(request_has_images && self.rejects_images())
+        self.retry && !self.not_running && !(request_has_images && self.rejects_images())
     }
     pub(crate) fn transient(reason: impl Into<String>) -> Self {
         Self {
@@ -256,6 +260,7 @@ impl Failure {
             status: None,
             unusable: None,
             timed_out: None,
+            not_running: false,
         }
     }
     pub(crate) fn permanent(reason: impl Into<String>) -> Self {
@@ -267,6 +272,7 @@ impl Failure {
             status: None,
             unusable: None,
             timed_out: None,
+            not_running: false,
         }
     }
 }

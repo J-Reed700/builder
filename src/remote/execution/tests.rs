@@ -469,7 +469,6 @@ async fn begin_validates_submission_preconditions_before_mutating_profile_or_gra
         "operation": {"action": "message", "prompt": "   "}
     }))
     .unwrap();
-    let (_cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
     let err = begin(
         &run,
         &mut state,
@@ -478,7 +477,6 @@ async fn begin_validates_submission_preconditions_before_mutating_profile_or_gra
         &policy,
         &bad_request,
         &Default::default(),
-        &mut cancel_rx,
     )
     .await
     .unwrap_err();
