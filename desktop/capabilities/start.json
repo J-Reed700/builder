@@ -3,6 +3,10 @@
   "description": "The window that asks which project to open.",
   "webviews": ["start"],
   "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "core:window:allow-start-dragging",
+    "core:window:allow-internal-toggle-maximize",
     "allow-start-projects",
     "allow-start-open",
     "allow-start-pin-project",

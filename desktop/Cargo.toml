@@ -10,6 +10,7 @@ rust-version = "1.95"
 # A workspace of its own: Tauri needs system packages on Linux and hundreds of
 # crates, which nobody building only the command line should have to install.
 [workspace]
+members = [".", "platform"]
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -17,22 +18,26 @@ unsafe_code = "forbid"
 [dependencies]
 anyhow = "1"
 axum = "0.8"
+base64 = "0.22"
 builder = { path = ".." }
 builder-app = { path = "../crates/builder-app" }
 builder-config = { path = "../crates/builder-config" }
 builder-provider = { path = "../crates/builder-provider" }
 builder-store = { path = "../crates/builder-store" }
+buildog-desktop-platform = { path = "platform" }
 dunce = "1"
+getrandom = "0.3"
 open = "5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # `unstable` is what puts two web views, the chat and the preview, in one window,
-# and `devtools` the web inspector in the preview of a release build.
-tauri = { version = "2.13", features = ["devtools", "unstable"] }
+# `devtools` enables the web inspector in the preview of a release build, and
+# `tray-icon` provides the native menu-bar / system tray quick switcher.
+tauri = { version = "2.13", features = ["devtools", "tray-icon", "unstable"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-single-instance = "2"
 tauri-plugin-updater = "2"
-tokio = { version = "1", features = ["net", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "net", "sync", "time"] }
 url = "2"
 
 [build-dependencies]

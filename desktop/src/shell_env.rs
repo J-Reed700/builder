@@ -1,22 +1,33 @@
 //! The environment of the user's shell. An app opened from the Dock or a
 //! launcher gets a bare one, without the `PATH` and API keys the shell sets up,
 //! so the agent would not find `cargo` or a key that work in a terminal.
+//!
+//! Resolved environments are cached on disk (`shell-env-cache.json`, mode 0600)
+//! keyed by `$SHELL` and shell rc/profile mtimes so warm startups avoid spawning
+//! an interactive shell altogether, and cold/stale startups never block UI boot
+//! for up to 20 seconds.
 
+use serde::{Deserialize, Serialize};
 use std::{
     ffi::{OsStr, OsString},
+    fs::OpenOptions,
     io::{IsTerminal, Read, Write},
     os::unix::{
         ffi::{OsStrExt, OsStringExt},
+        fs::OpenOptionsExt,
         process::CommandExt,
     },
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::mpsc,
-    time::Duration,
+    time::{Duration, UNIX_EPOCH},
 };
 
 /// Set in the copy of this program that has the shell's environment.
 const ADOPTED: &str = "BUILDOG_DESKTOP_SHELL_ENV";
+/// Set when adopting a stale cached env so the running app refreshes the cache
+/// asynchronously without delaying first paint.
+const REFRESH_NEEDED: &str = "BUILDOG_DESKTOP_SHELL_ENV_REFRESH";
 /// Set in the shell that is asked, so a profile can skip slow parts.
 const RESOLVING: &str = "BUILDOG_RESOLVING_ENVIRONMENT";
 /// Set when this program invokes itself from the user's shell only to print
@@ -25,10 +36,174 @@ const DUMP_ENV: &str = "BUILDOG_DUMP_ENV";
 /// Path to this executable passed through the environment so shell quoting
 /// rules cannot break paths with spaces or special characters.
 const DUMP_EXE: &str = "BUILDOG_DUMP_EXE";
-/// A profile that waits for something must not keep the app from opening.
-const TIMEOUT: Duration = Duration::from_secs(10);
+/// Fast startup budget on a completely cold cache before deferring to background.
+const COLD_START_BUDGET: Duration = Duration::from_millis(1200);
+/// Full background resolution budget for slow profiles.
+const BACKGROUND_TIMEOUT: Duration = Duration::from_secs(10);
 /// Shell profiles print things; what the helper prints is between two of these.
 const MARK: &str = "__buildog_env__";
+const CACHE_FILENAME: &str = "shell-env-cache.json";
+const CACHE_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct RcStamp {
+    path: String,
+    modified_secs: Option<u64>,
+    modified_nanos: Option<u32>,
+    len: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct EnvFingerprint {
+    version: u32,
+    shell: String,
+    home: Option<String>,
+    rc_files: Vec<RcStamp>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct CachedEnv {
+    fingerprint: EnvFingerprint,
+    vars: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl EnvFingerprint {
+    fn capture(shell: &OsStr, home: Option<&Path>) -> Self {
+        let rc_paths = rc_paths_for(shell, home);
+        let rc_files = rc_paths.into_iter().map(|path| stamp_file(&path)).collect();
+        Self {
+            version: CACHE_VERSION,
+            shell: shell.to_string_lossy().into_owned(),
+            home: home.map(|p| p.to_string_lossy().into_owned()),
+            rc_files,
+        }
+    }
+}
+
+fn stamp_file(path: &Path) -> RcStamp {
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            let (modified_secs, modified_nanos) = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or((None, None), |d| {
+                    (Some(d.as_secs()), Some(d.subsec_nanos()))
+                });
+            RcStamp {
+                path: path.to_string_lossy().into_owned(),
+                modified_secs,
+                modified_nanos,
+                len: Some(meta.len()),
+            }
+        }
+        Err(_) => RcStamp {
+            path: path.to_string_lossy().into_owned(),
+            modified_secs: None,
+            modified_nanos: None,
+            len: None,
+        },
+    }
+}
+
+fn rc_paths_for(shell: &OsStr, home: Option<&Path>) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let Some(home) = home else {
+        return paths;
+    };
+    match shell_name(shell).as_deref() {
+        Some("zsh") => {
+            let zdotdir = std::env::var_os("ZDOTDIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.to_path_buf());
+            paths.push(zdotdir.join(".zshenv"));
+            paths.push(zdotdir.join(".zprofile"));
+            paths.push(zdotdir.join(".zshrc"));
+            paths.push(zdotdir.join(".zlogin"));
+            paths.push(PathBuf::from("/etc/zprofile"));
+            paths.push(PathBuf::from("/etc/zshrc"));
+        }
+        Some("bash") => {
+            paths.push(home.join(".bash_profile"));
+            paths.push(home.join(".bash_login"));
+            paths.push(home.join(".profile"));
+            paths.push(home.join(".bashrc"));
+            paths.push(PathBuf::from("/etc/profile"));
+        }
+        Some("fish") => {
+            paths.push(home.join(".config/fish/config.fish"));
+        }
+        Some("nu") => {
+            paths.push(home.join(".config/nushell/env.nu"));
+            paths.push(home.join(".config/nushell/config.nu"));
+        }
+        Some("tcsh" | "csh") => {
+            paths.push(home.join(".tcshrc"));
+            paths.push(home.join(".cshrc"));
+            paths.push(home.join(".login"));
+        }
+        _ => {
+            paths.push(home.join(".profile"));
+            paths.push(PathBuf::from("/etc/profile"));
+        }
+    }
+    paths
+}
+
+fn cache_file_path() -> Option<PathBuf> {
+    let chosen = std::env::var_os("BUILDOG_HOME").map(PathBuf::from);
+    let home = builder_config::home(chosen).ok()?;
+    Some(home.join(CACHE_FILENAME))
+}
+
+fn load_cache(path: &Path) -> Option<CachedEnv> {
+    let bytes = std::fs::read(path).ok()?;
+    let cached: CachedEnv = serde_json::from_slice(&bytes).ok()?;
+    (cached.fingerprint.version == CACHE_VERSION && !cached.vars.is_empty()).then_some(cached)
+}
+
+fn save_cache_atomic(path: &Path, fingerprint: &EnvFingerprint, vars: &[(OsString, OsString)]) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let payload = CachedEnv {
+        fingerprint: fingerprint.clone(),
+        vars: vars
+            .iter()
+            .map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec()))
+            .collect(),
+    };
+    let Ok(bytes) = serde_json::to_vec(&payload) else {
+        return;
+    };
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    let written = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .and_then(|mut file| {
+            file.write_all(&bytes)?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+fn vars_from_cache(cached: CachedEnv) -> Vec<(OsString, OsString)> {
+    cached
+        .vars
+        .into_iter()
+        .map(|(k, v)| (OsString::from_vec(k), OsString::from_vec(v)))
+        .collect()
+}
 
 /// When invoked by [`adopt`] from the user's shell, write the inherited
 /// environment NUL-delimited between two marks to standard output and exit.
@@ -63,27 +238,97 @@ fn is_terminal_env(term: Option<&OsStr>, stdin_is_terminal: bool) -> bool {
     term.is_some_and(|value| !value.is_empty() && value != OsStr::new("dumb"))
 }
 
-/// Start this program again with the environment of the user's shell, unless it
-/// already has one. Returns when there is nothing to do or the shell fails.
-pub fn adopt() {
+fn launched_from_terminal() -> bool {
     let term = std::env::var_os("TERM");
-    let from_terminal = is_terminal_env(term.as_deref(), std::io::stdin().is_terminal());
-    if from_terminal || std::env::var_os(ADOPTED).is_some() {
+    is_terminal_env(term.as_deref(), std::io::stdin().is_terminal())
+}
+
+fn current_shell() -> OsString {
+    std::env::var_os("SHELL")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "/bin/sh".into())
+}
+
+fn current_home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Start this program again with the environment of the user's shell, unless it
+/// already has one. Uses a disk cache keyed by shell + rc file mtimes for
+/// near-instant warm startups and caps cold startup probing so UI boot never
+/// stalls for 10–20 seconds.
+pub fn adopt() {
+    if launched_from_terminal() || std::env::var_os(ADOPTED).is_some() {
         return;
     }
     let Ok(program) = std::env::current_exe() else {
         return;
     };
-    let Some(environment) = from_shell(&program) else {
+    let shell = current_shell();
+    let home = current_home();
+    let fingerprint = EnvFingerprint::capture(&shell, home.as_deref());
+    let cache_path = cache_file_path();
+
+    if let Some(cached) = cache_path.as_deref().and_then(load_cache) {
+        let stale = cached.fingerprint != fingerprint;
+        let vars = vars_from_cache(cached);
+        exec_with_env(&program, vars, stale);
+        return;
+    }
+
+    // Cold cache: give the user's shell a brief budget so fast profiles still
+    // hydrate before first paint, without ever freezing boot on slow profiles.
+    if let Some(vars) = run_shell(&shell, shell_args(&shell), &program, COLD_START_BUDGET) {
+        if let Some(path) = cache_path.as_deref() {
+            save_cache_atomic(path, &fingerprint, &vars);
+        }
+        exec_with_env(&program, vars, false);
+    }
+    // Slow cold profile: proceed immediately to open the UI; `refresh_in_background`
+    // will finish hydrating the cache asynchronously for subsequent launches.
+}
+
+fn exec_with_env(program: &Path, environment: Vec<(OsString, OsString)>, schedule_refresh: bool) {
+    let mut cmd = Command::new(program);
+    cmd.args(std::env::args_os().skip(1))
+        .envs(environment)
+        .env(ADOPTED, "1");
+    if schedule_refresh {
+        cmd.env(REFRESH_NEEDED, "1");
+    } else {
+        cmd.env_remove(REFRESH_NEEDED);
+    }
+    // `exec` keeps the process, so the Dock and the launcher follow the app.
+    let error = cmd.exec();
+    eprintln!("Could not use the shell's environment: {error}");
+}
+
+/// Refresh the on-disk shell environment cache in a background thread after the
+/// window has started, when launched from Finder/Dock with a cold or stale cache.
+pub fn refresh_in_background() {
+    if launched_from_terminal() {
+        return;
+    }
+    let force = std::env::var_os(REFRESH_NEEDED).is_some();
+    let shell = current_shell();
+    let home = current_home();
+    let fingerprint = EnvFingerprint::capture(&shell, home.as_deref());
+    let Some(cache_path) = cache_file_path() else {
         return;
     };
-    // `exec` keeps the process, so the Dock and the launcher follow the app.
-    let error = Command::new(program)
-        .args(std::env::args_os().skip(1))
-        .envs(environment)
-        .env(ADOPTED, "1")
-        .exec();
-    eprintln!("Could not use the shell's environment: {error}");
+    if !force && load_cache(&cache_path).is_some_and(|cached| cached.fingerprint == fingerprint) {
+        return;
+    }
+    let Ok(program) = std::env::current_exe() else {
+        return;
+    };
+    std::thread::spawn(move || {
+        if let Some(vars) = from_shell(&shell, &program, BACKGROUND_TIMEOUT) {
+            save_cache_atomic(&cache_path, &fingerprint, &vars);
+        }
+    });
 }
 
 fn shell_name(shell: &OsStr) -> Option<String> {
@@ -108,9 +353,12 @@ fn shell_args(shell: &OsStr) -> &'static [&'static str] {
     }
 }
 
-fn from_shell(program: &Path) -> Option<Vec<(OsString, OsString)>> {
-    let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
-    if let Some(variables) = run_shell(&shell, shell_args(&shell), program, TIMEOUT) {
+fn from_shell(
+    shell: &OsStr,
+    program: &Path,
+    timeout: Duration,
+) -> Option<Vec<(OsString, OsString)>> {
+    if let Some(variables) = run_shell(shell, shell_args(shell), program, timeout) {
         return Some(variables);
     }
     // Fallback to a plain POSIX login shell if `$SHELL` is missing, non-POSIX,
@@ -119,7 +367,7 @@ fn from_shell(program: &Path) -> Option<Vec<(OsString, OsString)>> {
         OsStr::new("/bin/sh"),
         &["-lc", r#"exec "$BUILDOG_DUMP_EXE""#],
         program,
-        TIMEOUT,
+        timeout,
     )
 }
 
@@ -202,7 +450,7 @@ fn parse(bytes: &[u8]) -> Option<Vec<(OsString, OsString)>> {
         }
         search = at + 1;
     };
-    let own: [&[u8]; 7] = [
+    let own: [&[u8]; 8] = [
         b"_",
         b"PWD",
         b"OLDPWD",
@@ -210,6 +458,7 @@ fn parse(bytes: &[u8]) -> Option<Vec<(OsString, OsString)>> {
         RESOLVING.as_bytes(),
         DUMP_ENV.as_bytes(),
         DUMP_EXE.as_bytes(),
+        REFRESH_NEEDED.as_bytes(),
     ];
     let variables: Vec<_> = bytes[start..end]
         .split(|byte| *byte == 0)
@@ -336,6 +585,35 @@ mod tests {
             shell_args(OsStr::new("/opt/homebrew/bin/fish")),
             &["-i", "-l", "-c", r#"exec "$BUILDOG_DUMP_EXE""#]
         );
+    }
+
+    #[test]
+    fn cache_round_trips_atomically_with_owner_only_permissions_and_detects_rc_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let bashrc = home.join(".bashrc");
+        std::fs::write(&bashrc, "export FOO=1\n").unwrap();
+
+        let fp1 = EnvFingerprint::capture(OsStr::new("/bin/bash"), Some(&home));
+        let cache_path = dir.path().join(CACHE_FILENAME);
+        let vars = vec![
+            (OsString::from("PATH"), OsString::from("/usr/local/bin")),
+            (OsString::from("SECRET"), OsString::from("value")),
+        ];
+        save_cache_atomic(&cache_path, &fp1, &vars);
+
+        let mode = std::fs::metadata(&cache_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let loaded = load_cache(&cache_path).expect("cache should load");
+        assert_eq!(loaded.fingerprint, fp1);
+        assert_eq!(vars_from_cache(loaded), vars);
+
+        // Editing the rc file changes its size/mtime so the fingerprint goes stale.
+        std::fs::write(&bashrc, "export FOO=222222\n").unwrap();
+        let fp2 = EnvFingerprint::capture(OsStr::new("/bin/bash"), Some(&home));
+        assert_ne!(fp1, fp2);
     }
 
     #[test]

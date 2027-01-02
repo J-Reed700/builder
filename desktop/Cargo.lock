@@ -739,12 +739,15 @@ version = "0.1.1"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "builder",
  "builder-app",
  "builder-config",
  "builder-provider",
  "builder-store",
+ "buildog-desktop-platform",
  "dunce",
+ "getrandom 0.3.4",
  "open",
  "serde",
  "serde_json",
@@ -756,6 +759,23 @@ dependencies = [
  "tempfile",
  "tokio",
  "url",
+]
+
+[[package]]
+name = "buildog-desktop-platform"
+version = "0.1.1"
+dependencies = [
+ "block2",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
+ "objc2-quartz-core",
+ "objc2-web-kit",
+ "raw-window-handle",
+ "tauri",
+ "tokio",
+ "webview2-com",
+ "windows",
 ]
 
 [[package]]

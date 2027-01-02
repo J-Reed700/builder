@@ -5,19 +5,28 @@
   "local": false,
   "remote": { "urls": ["http://127.0.0.1:*"] },
   "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "core:window:allow-start-dragging",
+    "core:window:allow-internal-toggle-maximize",
     "allow-page-ready",
     "allow-page-theme",
     "allow-page-activity",
+    "allow-page-haptic",
     "allow-page-projects",
     "allow-page-open-project",
     "allow-page-reveal",
     "allow-update-install",
+    "allow-update-skip",
     "allow-preview-open",
     "allow-preview-close",
     "allow-preview-reload",
     "allow-preview-pick",
     "allow-preview-split",
     "allow-preview-detect-ports",
-    "allow-preview-navigate"
+    "allow-preview-navigate",
+    "allow-preview-open-devtools",
+    "allow-preview-set-viewport",
+    "allow-preview-snapshot"
   ]
 }

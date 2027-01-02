@@ -1,0 +1,54 @@
+[package]
+name = "buildog-desktop-platform"
+version = "0.1.1"
+edition = "2024"
+description = "Isolated native platform FFI wrappers for Buildog Desktop."
+license = "MIT"
+rust-version = "1.95"
+
+[dependencies]
+tauri = { version = "2.13", default-features = false, features = ["wry", "unstable"] }
+tokio = { version = "1", features = ["sync", "time"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "NSBitmapImageRep",
+    "NSHapticFeedback",
+    "NSImage",
+    "NSImageRep",
+    "NSResponder",
+    "NSView",
+    "NSWindow",
+] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "NSData",
+    "NSDictionary",
+    "NSError",
+    "NSString",
+    "NSThread",
+] }
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "CATransaction",
+] }
+objc2-web-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "WKSnapshotConfiguration",
+    "WKWebView",
+] }
+raw-window-handle = "0.6"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+webview2-com = "0.39"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
