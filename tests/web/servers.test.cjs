@@ -111,6 +111,28 @@ test('a saved sign-in and headers stay behind when the address changes servers',
       at('192.168.1.5:8080/v2', { base_url: 'http://192.168.1.5:8080/v1' }),
     ),
   ).toBe(false);
+  expect(
+    servers.movedElsewhere(
+      at('[::1]:8080/v2', { base_url: 'http://[::1]:8080/v1' }),
+    ),
+  ).toBe(false);
+  expect(
+    servers.movedElsewhere(
+      at('[::ffff:10.0.0.1]:8080/v2', {
+        base_url: 'http://[::ffff:10.0.0.1]:8080/v1',
+      }),
+    ),
+  ).toBe(false);
+  expect(
+    servers.movedElsewhere(
+      at('[fd12::1]:8080/v2', { base_url: 'http://[fd12::1]:8080/v1' }),
+    ),
+  ).toBe(false);
+  expect(
+    servers.movedElsewhere(
+      at('[2001:db8::1]:8080/v2', { base_url: 'http://[2001:db8::1]:8080/v1' }),
+    ),
+  ).toBe(true);
 });
 
 test('a name is suggested from the preset or the host, and is free', () => {
