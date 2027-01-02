@@ -19,6 +19,12 @@ async fn watcher_coalesces_a_source_change_and_ignores_build_output() {
     std::fs::create_dir_all(workspace.join("target/debug")).unwrap();
     let mut watch = CodeIndexWatch::new(&workspace).unwrap();
 
+    // macOS can report the folders created above after the watch has started.
+    while tokio::time::timeout(std::time::Duration::from_millis(500), watch.wait(60, 50))
+        .await
+        .is_ok()
+    {}
+
     // Build output inside `target/` must not trigger a refresh.
     std::fs::write(workspace.join("target/debug/builder"), "bin").unwrap();
     assert!(
