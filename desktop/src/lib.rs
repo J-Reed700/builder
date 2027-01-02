@@ -39,6 +39,7 @@ pub fn run() -> Result<()> {
             commands::start_pin_project,
             commands::start_remove_project,
             commands::start_reveal,
+            commands::start_theme,
             commands::page_ready,
             commands::page_theme,
             commands::page_activity,

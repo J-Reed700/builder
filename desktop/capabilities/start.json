@@ -7,6 +7,7 @@
     "allow-start-open",
     "allow-start-pin-project",
     "allow-start-remove-project",
-    "allow-start-reveal"
+    "allow-start-reveal",
+    "allow-start-theme"
   ]
 }

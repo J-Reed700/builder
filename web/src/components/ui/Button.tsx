@@ -1,7 +1,6 @@
 import { forwardRef, type ButtonHTMLAttributes, type ReactNode } from 'react';
 import { Loader2 } from 'lucide-react';
 import { cn } from './cn';
-import { shortcutLabel } from '../../lib/shortcut';
 
 export type ButtonVariant = 'primary' | 'secondary' | 'ghost' | 'danger' | 'outline';
 export type ButtonSize = 'xs' | 'sm' | 'md' | 'lg' | 'icon' | 'icon-sm';
@@ -51,7 +50,7 @@ export function Kbd({
         className,
       )}
     >
-      {typeof children === 'string' ? shortcutLabel(children) : children}
+      {children}
     </kbd>
   );
 }

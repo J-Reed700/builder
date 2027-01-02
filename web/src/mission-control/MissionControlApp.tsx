@@ -129,6 +129,11 @@ import { approvalResult } from '../lib/mcpApps';
 import { parseSlash, rankCommands } from '../lib/slash';
 import { PlanModeSaver } from '../lib/planMode';
 import {
+  detectClientPlatform,
+  formatShortcut,
+  revealInFileManagerLabel,
+} from '../lib/platform';
+import {
   MarkdownProse,
   UnifiedDiffView,
   describeToolCall,
@@ -199,6 +204,7 @@ const ACCEPTED_IMAGE_TYPES = new Set([
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const MAX_INLINE_IMAGES = 4;
 const NO_IMAGES: InlineImageDraft[] = [];
+const NO_ATTACHMENTS: string[] = [];
 // For a host that does not say how a call ended.
 const TOOL_FAIL_RX =
   /^(DENIED:|UNCERTAIN:|NOT RUN:|Error:|Blocked|Failed|CANCELLED:|exit [1-9])/i;
@@ -279,6 +285,14 @@ export function MissionControlApp() {
   const { theme, toggleTheme } = useStudioTheme();
   const { pushToast } = useToast();
   const desktop = isDesktopPage();
+  const platform = useMemo(() => detectClientPlatform(), []);
+  const revealLabel = useMemo(
+    () => revealInFileManagerLabel(platform),
+    [platform],
+  );
+  const shortcutB = useMemo(() => formatShortcut('B', platform), [platform]);
+  const shortcutK = useMemo(() => formatShortcut('K', platform), [platform]);
+  const shortcutV = useMemo(() => formatShortcut('V', platform), [platform]);
 
   // --------------------------------------------------------------------------
   // Auth, Gateway & Banner Error State
@@ -361,7 +375,9 @@ export function MissionControlApp() {
   const [imagesByKey, setImagesByKey] = useState<
     Record<string, InlineImageDraft[]>
   >({});
-  const [attachments, setAttachments] = useState<string[]>([]);
+  const [attachmentsByKey, setAttachmentsByKey] = useState<
+    Record<string, string[]>
+  >({});
   const [composerDragOver, setComposerDragOver] = useState(false);
   const [inlineSuggestions, setInlineSuggestions] = useState<
     InlineSuggestionItem[]
@@ -440,6 +456,7 @@ export function MissionControlApp() {
 
   // Refs for async event handlers & focus ergonomics
   const promptRef = useRef<HTMLTextAreaElement | null>(null);
+  const previewAddressRef = useRef<HTMLInputElement | null>(null);
   const searchChatsRef = useRef<HTMLInputElement | null>(null);
   const menuButtonRef = useRef<HTMLButtonElement | null>(null);
   const drawerRef = useRef<HTMLDivElement | null>(null);
@@ -510,6 +527,23 @@ export function MissionControlApp() {
   const isPostingCurrent = Boolean(postingKeys[currentDraftKey]);
   const currentComments = commentsByKey[currentDraftKey] ?? [];
   const inlineImages = imagesByKey[currentDraftKey] ?? NO_IMAGES;
+  const attachments = attachmentsByKey[currentDraftKey] ?? NO_ATTACHMENTS;
+
+  const updateAttachmentsForKey = useCallback(
+    (key: string, updater: (prev: string[]) => string[]) => {
+      setAttachmentsByKey((prev) => {
+        const nextList = updater(prev[key] ?? []);
+        if (nextList.length === 0) {
+          if (!(key in prev)) return prev;
+          const copy = { ...prev };
+          delete copy[key];
+          return copy;
+        }
+        return { ...prev, [key]: nextList };
+      });
+    },
+    [],
+  );
 
   const activeProfile = selectedSessionId
     ? sessionInfo?.profile || newChatProfile
@@ -816,7 +850,6 @@ export function MissionControlApp() {
       }
       historySyncKeyRef.current = '';
       metaSyncKeyRef.current = '';
-      setAttachments([]);
       setInlineSuggestions([]);
 
       if (!sessionId) {
@@ -1052,7 +1085,7 @@ export function MissionControlApp() {
     mcpApprovalFramesRef.current.clear();
     runStatesRef.current = [];
     setCommentsByKey({});
-    setAttachments([]);
+    setAttachmentsByKey({});
     setImagesByKey({});
     setNewOverrides({});
     setLocalMcpApprovals([]);
@@ -1454,7 +1487,7 @@ export function MissionControlApp() {
           updateDraftForKey(key, '');
           setCommentsByKey((prev) => ({ ...prev, [key]: [] }));
           setImagesByKey((prev) => ({ ...prev, [key]: [] }));
-          setAttachments([]);
+          updateAttachmentsForKey(key, () => []);
         }
         return;
       }
@@ -1524,7 +1557,7 @@ export function MissionControlApp() {
             return copy;
           });
           setImagesByKey((prev) => ({ ...prev, [key]: [] }));
-          setAttachments([]);
+          updateAttachmentsForKey(key, () => []);
         }
         if (wasQueuedSend) {
           setQueuedByKey((prev) => {
@@ -1604,6 +1637,7 @@ export function MissionControlApp() {
       planMode,
       attachments,
       inlineImages,
+      updateAttachmentsForKey,
       openSession,
       refreshSessionsList,
       refreshStatus,
@@ -1768,6 +1802,14 @@ export function MissionControlApp() {
         case 'preview':
           setPickingElement(false);
           setPreviewUrl(detail.url);
+          if (
+            detail.url &&
+            document.activeElement !== previewAddressRef.current
+          ) {
+            setPreviewAddressInput(
+              detail.url.replace(/^http:\/\//, '').replace(/\/$/, ''),
+            );
+          }
           break;
         case 'picked': {
           setPickingElement(false);
@@ -2073,7 +2115,7 @@ export function MissionControlApp() {
           break;
         case '/attach':
           if (args) {
-            setAttachments((prev) =>
+            updateAttachmentsForKey(selectedSessionRef.current || 'new', (prev) =>
               prev.includes(args) ? prev : [...prev, args],
             );
           } else {
@@ -2203,7 +2245,7 @@ export function MissionControlApp() {
               pick: () => {
                 const updated = `${promptValue.slice(0, matchStart)}@${f.path} `;
                 updateDraftForKey(currentDraftKey, updated);
-                setAttachments((prev) =>
+                updateAttachmentsForKey(currentDraftKey, (prev) =>
                   prev.includes(f.path) ? prev : [...prev, f.path],
                 );
                 setInlineSuggestions([]);
@@ -2231,6 +2273,7 @@ export function MissionControlApp() {
     activeFolder,
     currentDraftKey,
     updateDraftForKey,
+    updateAttachmentsForKey,
     runSlashCommand,
   ]);
 
@@ -2626,10 +2669,10 @@ export function MissionControlApp() {
 
   const sessionOverrides = useMemo(
     () =>
-      selectedSessionId
+      selectedSessionId && !demoMode
         ? normalizeOverridesMap(sessionInfo?.overrides)
         : newOverrides,
-    [selectedSessionId, sessionInfo?.overrides, newOverrides],
+    [selectedSessionId, demoMode, sessionInfo?.overrides, newOverrides],
   );
 
   /** Whether the change was accepted. */
@@ -2637,16 +2680,17 @@ export function MissionControlApp() {
     key: string,
     value: string | null,
   ): Promise<boolean> => {
-    if (demoMode) return true;
-    if (!selectedSessionId) {
+    if (!selectedSessionId || demoMode) {
       if (key === 'model') {
         setNewModel(value ?? '');
         return true;
       }
       setNewOverrides((prev) => {
         const next = { ...prev };
-        if (value === null) delete next[key];
-        else next[key] = value;
+        // The same setting may have been given under its other name.
+        delete next[key];
+        delete next[key.replace(/^completion\./, '')];
+        if (value !== null) next[key] = value;
         return next;
       });
       return true;
@@ -2666,11 +2710,10 @@ export function MissionControlApp() {
     }
   };
 
-  const handleResetAllOverrides = async () => {
-    if (demoMode) return;
-    if (!selectedSessionId) {
+  const handleResetAllOverrides = async (): Promise<boolean> => {
+    if (!selectedSessionId || demoMode) {
       setNewOverrides({});
-      return;
+      return true;
     }
     try {
       await manageSession(selectedSessionId, {
@@ -2679,8 +2722,10 @@ export function MissionControlApp() {
       });
       const updated = await getSessionInfo(selectedSessionId);
       setSessionInfo(updated);
+      return true;
     } catch (err) {
       reportSettingError(err, 'Could not reset the settings');
+      return false;
     }
   };
 
@@ -3319,7 +3364,7 @@ export function MissionControlApp() {
           {/* TOP STUDIO HEADER BAR */}
           <header className="topbar flex min-h-12 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line bg-surface/90 px-3 py-1.5 md:h-12 md:flex-nowrap md:py-0">
             <div className="flex min-w-0 items-center gap-2">
-              <Tooltip content="Toggle sidebar" kbd="⌘B">
+              <Tooltip content="Toggle sidebar" kbd={shortcutB}>
                 <Button
                   id="sidebar-toggle"
                   variant="ghost"
@@ -3347,6 +3392,15 @@ export function MissionControlApp() {
                     <SearchableCombobox
                       size="xs"
                       value={workspacePath}
+                      onOpenChange={(nextOpen) => {
+                        if (nextOpen && desktop) {
+                          void pageProjects()
+                            .then((res) =>
+                              setDesktopProjects(res.projects ?? []),
+                            )
+                            .catch(() => {});
+                        }
+                      }}
                       onValueChange={(path) =>
                         desktopAction(
                           pageOpenProject(path),
@@ -3383,7 +3437,7 @@ export function MissionControlApp() {
                               )
                             }
                           >
-                            Reveal in Finder
+                            {revealLabel}
                           </Button>
                         </div>
                       }
@@ -3680,7 +3734,7 @@ export function MissionControlApp() {
                 variant="secondary"
                 size="xs"
                 leftIcon={<CommandIcon className="h-3.5 w-3.5" />}
-                kbd={!inspectorOpen ? '⌘K' : undefined}
+                kbd={!inspectorOpen ? shortcutK : undefined}
                 onClick={() => {
                   setPaletteView('palette');
                   setPaletteOpen(true);
@@ -4161,7 +4215,7 @@ export function MissionControlApp() {
                               {m.images.map((img, at) => (
                                 <li key={at}>
                                   <Badge variant="cyan" size="xs">
-                                    {entry.image_markers?.[at] ??
+                                    {entry.image_markers?.[String(at)] ??
                                       `${img.name}${img.bytes ? ` · ${formatBytes(img.bytes)}` : ''}`}
                                   </Badge>
                                 </li>
@@ -4547,6 +4601,7 @@ export function MissionControlApp() {
                       id="auto-execute-plan"
                       variant="secondary"
                       size="xs"
+                      disabled={isBusy || isPostingCurrent}
                       onClick={() => executePlan(true, promptValue, promptValue)}
                     >
                       Auto-execute plan
@@ -4574,10 +4629,18 @@ export function MissionControlApp() {
                     try {
                       const opened = await previewOpen(previewAddressInput);
                       setPreviewUrl(opened);
-                    } catch (err) {
-                      setBannerError(
-                        err instanceof Error ? err.message : 'Preview failed',
+                      setPreviewAddressInput(
+                        opened.replace(/^http:\/\//, '').replace(/\/$/, ''),
                       );
+                    } catch (err) {
+                      const msg =
+                        err instanceof Error ? err.message : 'Preview failed';
+                      setBannerError(msg);
+                      pushToast({
+                        tone: 'error',
+                        title: 'Preview failed',
+                        description: msg,
+                      });
                     }
                   }}
                 >
@@ -4601,6 +4664,7 @@ export function MissionControlApp() {
                   </Button>
                   <input
                     id="app-preview-address"
+                    ref={previewAddressRef}
                     type="text"
                     value={previewAddressInput}
                     onChange={(e) => setPreviewAddressInput(e.target.value)}
@@ -4614,6 +4678,20 @@ export function MissionControlApp() {
                     </Button>
                   ) : (
                     <>
+                      {previewAddressInput.trim() &&
+                        previewAddressInput.trim() !==
+                          previewUrl
+                            .replace(/^http:\/\//, '')
+                            .replace(/\/$/, '') && (
+                          <Button
+                            id="app-preview-go"
+                            type="submit"
+                            variant="secondary"
+                            size="xs"
+                          >
+                            Go
+                          </Button>
+                        )}
                       <Button
                         id="app-preview-pick"
                         variant={pickingElement ? 'primary' : 'secondary'}
@@ -4864,7 +4942,7 @@ export function MissionControlApp() {
                           <button
                             type="button"
                             onClick={() =>
-                              setAttachments((prev) =>
+                              updateAttachmentsForKey(currentDraftKey, (prev) =>
                                 prev.filter((p) => p !== filePath),
                               )
                             }
@@ -5061,8 +5139,8 @@ export function MissionControlApp() {
 
               <div className="flex items-center justify-between px-1 text-[11px] text-faint">
                 <span>
-                  <Kbd>↵</Kbd> Send · <Kbd>⇧↵</Kbd> Newline · <Kbd>⌘V</Kbd> Paste
-                  image · <Kbd>Esc</Kbd> Pause
+                  <Kbd>↵</Kbd> Send · <Kbd>⇧↵</Kbd> Newline ·{' '}
+                  <Kbd>{shortcutV}</Kbd> Paste image · <Kbd>Esc</Kbd> Pause
                 </span>
                 <span>Runs continue safely on your host</span>
               </div>
@@ -5123,7 +5201,7 @@ export function MissionControlApp() {
             promptRef.current?.focus();
           }}
           onAttachFile={(filePath) => {
-            setAttachments((prev) =>
+            updateAttachmentsForKey(currentDraftKey, (prev) =>
               prev.includes(filePath) ? prev : [...prev, filePath],
             );
             pushToast({
@@ -5168,6 +5246,11 @@ export function MissionControlApp() {
           onSelectModel={handleSelectModel}
           onApplyOverride={handleApplyOverride}
           onResetAllOverrides={handleResetAllOverrides}
+          onEscalated={async () => {
+            if (selectedSessionId) {
+              await openSession(selectedSessionId);
+            }
+          }}
         />
 
         <MemoryStudioModal
@@ -5245,7 +5328,7 @@ export function MissionControlApp() {
           workspace={activeFolder || null}
           attachments={attachments}
           onToggleAttachment={(filePath) =>
-            setAttachments((prev) =>
+            updateAttachmentsForKey(currentDraftKey, (prev) =>
               prev.includes(filePath)
                 ? prev.filter((p) => p !== filePath)
                 : [...prev, filePath],

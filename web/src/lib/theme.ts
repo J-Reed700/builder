@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { isDesktopPage, pageTheme } from './desktop';
+import { isDesktopPage, isTauriWindow, pageTheme, startTheme } from './desktop';
 
 export type StudioTheme = 'dark' | 'light';
 
@@ -39,6 +39,8 @@ export function useStudioTheme() {
     applyThemeToDocument(theme);
     if (isDesktopPage()) {
       void pageTheme(theme === 'light', false).catch(() => {});
+    } else if (isTauriWindow()) {
+      void startTheme(theme === 'light', false).catch(() => {});
     }
   }, [theme]);
 
@@ -52,6 +54,8 @@ export function useStudioTheme() {
     }
     if (isDesktopPage()) {
       void pageTheme(next === 'light', true).catch(() => {});
+    } else if (isTauriWindow()) {
+      void startTheme(next === 'light', true).catch(() => {});
     }
   }, []);
 

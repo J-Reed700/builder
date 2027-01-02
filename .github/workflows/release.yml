@@ -22,6 +22,12 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      - name: Web unit tests
+        run: npm test
+      - name: Compiled web bundles match source
+        run: npm run build:web && git diff --exit-code remote/web desktop/ui
+      - name: Release script tests
+        run: python3 tests/ci/test_release.py
       - name: Browser draft recovery regression
         run: node tests/web/remote_web.cjs
       - run: cargo fmt --all --check
@@ -96,6 +102,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop
@@ -107,6 +115,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes libwebkit2gtk-4.1-dev librsvg2-dev libxdo-dev xdg-utils
+      - name: Desktop clippy
+        working-directory: desktop
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Desktop tests
+        working-directory: desktop
+        run: cargo test --locked
       # Tauri takes an empty certificate for a broken one, so only what is set is passed on.
       - name: Apple certificate
         if: runner.os == 'macOS' && env.APPLE_CERTIFICATE != ''

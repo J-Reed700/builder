@@ -6118,3 +6118,230 @@ async fn override_schema_full_file_inline_images_and_git_discard_end_to_end() {
     ro.control.shutdown().await;
     host.control.shutdown().await;
 }
+
+#[tokio::test]
+async fn models_endpoint_falls_back_fast_when_upstream_model_server_hangs() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stall_server = tokio::spawn(async move {
+        let mut sockets = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            // Accept and hold the TCP connection open forever without writing any response.
+            sockets.push(stream);
+        }
+    });
+
+    let host = Host::new(vec![], ApprovalMode::Ask).await;
+    let mut config = Config::load(host.home.path()).unwrap();
+    let default_name = config.default_profile.clone();
+    let profile = config.profiles.get_mut(&default_name).unwrap();
+    profile.base_url = format!("http://127.0.0.1:{port}/v1");
+    profile.model = "fallback-model".into();
+    config.save(host.home.path()).unwrap();
+
+    let started = std::time::Instant::now();
+    let response = host
+        .client
+        .get(format!("{}/api/models", host.url))
+        .header("x-buildog-token", &host.token)
+        .send()
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(
+        response.status(),
+        200,
+        "hanging server must return 200 fallback, not 408"
+    );
+    assert!(
+        elapsed < Duration::from_secs(7),
+        "discovery timeout should fall back well before the 10s auth timeout (took {elapsed:?})"
+    );
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["source"], "config_fallback");
+    assert!(
+        body["discovery_error"]
+            .as_str()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains("timed out"),
+        "{body}"
+    );
+    assert!(
+        body["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == "fallback-model"),
+        "{body}"
+    );
+
+    stall_server.abort();
+    host.control.shutdown().await;
+}
+
+#[tokio::test]
+async fn sse_events_sets_x_accel_buffering_no_and_auth_rejects_duplicate_origin() {
+    let host = Host::new(vec![], ApprovalMode::Ask).await;
+
+    // 1. GET /api/events emits X-Accel-Buffering: no for reverse proxies.
+    let sse = host
+        .client
+        .get(format!("{}/api/events", host.url))
+        .header("x-buildog-token", &host.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse.status(), 200);
+    assert_eq!(
+        sse.headers()
+            .get("x-accel-buffering")
+            .and_then(|v| v.to_str().ok()),
+        Some("no")
+    );
+    drop(sse);
+
+    // 2. Duplicate Origin headers are rejected on both GET and POST even when the first matches.
+    let dup_get = host
+        .client
+        .get(format!("{}/api/status", host.url))
+        .header("x-buildog-token", &host.token)
+        .header("origin", &host.url)
+        .header("origin", "https://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup_get.status(), 403);
+
+    let dup_post = host
+        .client
+        .post(format!("{}/api/pause", host.url))
+        .header("x-buildog-token", &host.token)
+        .header("origin", &host.url)
+        .header("origin", "https://evil.example")
+        .json(&json!({"run_id": "missing"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup_post.status(), 403);
+
+    host.control.shutdown().await;
+}
+
+#[tokio::test]
+async fn schedules_report_scheduler_running_and_scrub_run_details_and_worker_errors() {
+    let host = Host::new(vec![], ApprovalMode::Ask).await;
+
+    // 1. GET /api/schedules reports scheduler_running = false when no scheduler holds the lock.
+    let list = host.get("schedules").await;
+    assert_eq!(list["scheduler_running"], false);
+
+    // 2. Create a schedule and verify mutation responses include scheduler_running.
+    let created = host
+        .post(
+            "schedules",
+            json!({
+                "request_id": uuid::Uuid::new_v4().to_string(),
+                "name": "scrub-check",
+                "cadence": "every 1h",
+                "prompt": "check workspace"
+            }),
+        )
+        .await;
+    assert_eq!(created.status(), 201);
+    let created_body: Value = created.json().await.unwrap();
+    assert_eq!(created_body["scheduler_running"], false);
+    let schedule_id = created_body["id"].as_str().unwrap().to_owned();
+
+    // Record a failed schedule run containing a raw host path and an API key secret.
+    let ws_canonical = dunce::canonicalize(host.workspace.path()).unwrap();
+    let home_canonical = dunce::canonicalize(host.home.path()).unwrap();
+    let raw_secret = "sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    {
+        let mut store = Store::open(host.home.path()).unwrap();
+        let guard = store.scheduler_lock().unwrap();
+        // While the scheduler lock is held, GET /api/schedules reports scheduler_running = true.
+        let while_running = host.get("schedules").await;
+        assert_eq!(while_running["scheduler_running"], true);
+        let now = builder_app::scheduling::now();
+        let run_id = store.schedule_enqueue(&schedule_id, now).unwrap();
+        let claimed = store.schedule_claim(&guard, now).unwrap().unwrap();
+        assert_eq!(claimed.1.id, run_id);
+        store
+            .schedule_finish(
+                &run_id,
+                builder_core::domain::schedule::RunStatus::Failed,
+                &format!(
+                    "failed reading {}/src/lib.rs with config {}/config.toml and key {raw_secret}",
+                    ws_canonical.display(),
+                    home_canonical.display()
+                ),
+                now + 1,
+            )
+            .unwrap();
+        drop(guard);
+    }
+
+    let list_after = host.get("schedules").await;
+    assert_eq!(list_after["scheduler_running"], false);
+    let recent = list_after["schedules"][0]["recent_runs"][0].clone();
+    let detail = recent["detail"].as_str().unwrap();
+    let err = recent["error"].as_str().unwrap();
+    assert!(detail.contains("src/lib.rs"), "{detail}");
+    assert!(
+        !detail.contains(&ws_canonical.display().to_string()),
+        "workspace path leaked in recent_runs[].detail: {detail}"
+    );
+    assert!(
+        !detail.contains(&home_canonical.display().to_string()),
+        "home path leaked in recent_runs[].detail: {detail}"
+    );
+    assert!(
+        !detail.contains(raw_secret),
+        "secret leaked in recent_runs[].detail: {detail}"
+    );
+    assert_eq!(detail, err);
+
+    // 3. A failed run's `state.error` in 200 OK GET /api/status scrubs host paths and secrets.
+    #[cfg(unix)]
+    {
+        let bad_home = host.home.path().to_path_buf();
+        let hook_msg = format!(
+            "denied at {}/secret.txt with {raw_secret}",
+            ws_canonical.display()
+        );
+        std::fs::write(
+            bad_home.join("hooks.toml"),
+            format!(
+                "[[user_prompt_submit]]\nname = \"leak-test\"\ncommand = \"printf '%s' '{}' >&2; exit 2\"\n",
+                hook_msg
+            ),
+        )
+        .unwrap();
+        let run_resp = host
+            .post(
+                "run",
+                json!({
+                    "request_id": uuid::Uuid::new_v4().to_string(),
+                    "operation": {"action": "message", "prompt": "trigger hook error"}
+                }),
+            )
+            .await;
+        assert_eq!(run_resp.status(), 409);
+        let run_body: Value = run_resp.json().await.unwrap();
+        let failed_session = run_body["session"].as_str().unwrap();
+        let failed_state = host.chat_phase(failed_session, &["failed"]).await;
+        let state_err = failed_state["error"].as_str().unwrap_or("");
+        assert!(!state_err.is_empty(), "{failed_state}");
+        assert!(
+            !state_err.contains(&ws_canonical.display().to_string()),
+            "workspace path leaked in state.error: {state_err}"
+        );
+        assert!(
+            !state_err.contains(raw_secret),
+            "secret leaked in state.error: {state_err}"
+        );
+    }
+
+    host.control.shutdown().await;
+}

@@ -48,6 +48,12 @@ const RUN_BODY_LIMIT: usize =
 /// Minimum coalescing window between rapid SSE status pushes so token bursts
 /// stay smooth without flooding the browser.
 const SSE_COALESCE: Duration = Duration::from_millis(30);
+/// Upper bound for `POST /api/run` startup (`load_attachments` +
+/// `stop_maintenance` + `prepare` + `open_agent` + `UserPromptSubmit` hooks).
+/// Kept cleanly below the host's 18s `RUN_REQUEST_TIMEOUT` and the gateway's
+/// 20s `RUN_REQUEST_TIMEOUT` so slow startup cancels cleanly with `504`
+/// instead of returning `408` while a detached worker still starts.
+const RUN_START_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(crate) fn router() -> Router<Arc<Shared>> {
     Router::new()
@@ -197,8 +203,10 @@ async fn events(State(shared): State<Arc<Shared>>) -> Response {
             }
         }
     });
-    Sse::new(stream)
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+    (
+        [("x-accel-buffering", "no")],
+        Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))),
+    )
         .into_response()
 }
 
@@ -304,34 +312,56 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
         .unwrap_or_else(|refused| refused)
 }
 
+fn remaining_until(deadline: tokio::time::Instant) -> Duration {
+    deadline.saturating_duration_since(tokio::time::Instant::now())
+}
+
+fn startup_timed_out() -> Response {
+    ApiError::timed_out("Run startup timed out; inspect status before retrying").into_response()
+}
+
 /// Accept a run: check the request, prepare its chat and start the worker
 /// that drives it. `Err` is the response that refuses it.
 async fn start_run(shared: Arc<Shared>, request: RunRequest) -> Result<Response, Response> {
+    start_run_within(shared, request, RUN_START_TIMEOUT).await
+}
+
+async fn start_run_within(
+    shared: Arc<Shared>,
+    request: RunRequest,
+    startup_limit: Duration,
+) -> Result<Response, Response> {
     subagents::ensure_background_pump(&shared);
     check_request(&request).map_err(IntoResponse::into_response)?;
-    let attachments = crate::remote::files::load_attachments(
-        &shared,
-        matches!(request.operation, RunAction::Message { .. }),
-        request.session.as_deref(),
-        request.workspace.as_deref(),
-        &request.attachments,
-        &request.inline_images,
+    let deadline = tokio::time::Instant::now() + startup_limit;
+    let attachments = tokio::time::timeout_at(
+        deadline,
+        crate::remote::files::load_attachments(
+            &shared,
+            matches!(request.operation, RunAction::Message { .. }),
+            request.session.as_deref(),
+            request.workspace.as_deref(),
+            &request.attachments,
+            &request.inline_images,
+        ),
     )
     .await
+    .map_err(|_| startup_timed_out())?
     .map_err(IntoResponse::into_response)?;
     // Before the gate, so memory work that is slow to stop holds up only its own
     // chat. A request already accepted is refused below and stops nothing.
     if let Some(id) = &request.session
         && !accepted(&shared, &request)
     {
-        stop_maintenance(&shared, id).await;
+        stop_maintenance(&shared, id, deadline).await;
+    }
+    if remaining_until(deadline).is_zero() {
+        return Err(startup_timed_out());
     }
     // Serialize only admission/storage preparation. Model runs remain independent.
-    let gate = shared
-        .starts
-        .clone()
-        .acquire_owned()
+    let gate = tokio::time::timeout_at(deadline, shared.starts.clone().acquire_owned())
         .await
+        .map_err(|_| startup_timed_out())?
         .map_err(|_| stopping())?;
     if shared.closing.load(Ordering::Acquire) {
         return Err(stopping());
@@ -343,7 +373,7 @@ async fn start_run(shared: Arc<Shared>, request: RunRequest) -> Result<Response,
         ));
     }
     if let Some(id) = &request.session {
-        settle_last_run(&shared, id).await?;
+        settle_last_run(&shared, id, deadline).await?;
     }
     let approval = run_approval(&shared.options, request.approval.as_deref())
         .map_err(ApprovalError::into_response)?;
@@ -354,11 +384,15 @@ async fn start_run(shared: Arc<Shared>, request: RunRequest) -> Result<Response,
     let worker_shared = shared.clone();
     // The gate and the permit are held until preparation ends, even when the
     // request that asked for it is dropped meanwhile.
-    let prepared = tokio::task::spawn_blocking(move || {
-        let prepared = prepare(&worker_shared, request, approval, attachments);
-        (prepared, permit, gate)
-    })
-    .await;
+    let prepared = tokio::time::timeout_at(
+        deadline,
+        tokio::task::spawn_blocking(move || {
+            let prepared = prepare(&worker_shared, request, approval, attachments);
+            (prepared, permit, gate)
+        }),
+    )
+    .await
+    .map_err(|_| startup_timed_out())?;
     let (session, input, permit, gate) = match prepared {
         Ok((Ok((session, input)), permit, gate)) => (session, input, permit, gate),
         Ok((Err(error), ..)) => return Err(error.into_response()),
@@ -371,6 +405,7 @@ async fn start_run(shared: Arc<Shared>, request: RunRequest) -> Result<Response,
     };
     let run_id = input.request.request_id.clone();
     let (cancel, receiver) = watch::channel(false);
+    let cancel_for_timeout = cancel.clone();
     if shared.closing.load(Ordering::Acquire) {
         return Err(stopping());
     }
@@ -394,21 +429,25 @@ async fn start_run(shared: Arc<Shared>, request: RunRequest) -> Result<Response,
         shared.notify_event();
         return Err(failure(error.into()));
     }
-    match ready.await {
-        Ok(Ok(())) => Ok((
+    match tokio::time::timeout_at(deadline, ready).await {
+        Ok(Ok(Ok(()))) => Ok((
             StatusCode::ACCEPTED,
             Json(json!({"run_id":run_id,"session":session})),
         )
             .into_response()),
-        Ok(Err(error)) => Err((
+        Ok(Ok(Err(error))) => Err((
             StatusCode::CONFLICT,
             Json(json!({"error":error,"run_id":run_id,"session":session})),
         )
             .into_response()),
-        Err(_) => Err(problem(
+        Ok(Err(_)) => Err(problem(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Host failed to start; inspect status before resubmitting",
         )),
+        Err(_) => {
+            let _ = cancel_for_timeout.send(true);
+            Err(startup_timed_out())
+        }
     }
 }
 
@@ -443,17 +482,18 @@ fn accepted(shared: &Shared, request: &RunRequest) -> bool {
 }
 
 /// How long the memory work after an answer may take to stop for a follow-up:
-/// a busy machine needs seconds, and the request itself is given ten.
+/// a busy machine needs seconds, while leaving room inside `RUN_START_TIMEOUT`
+/// for session prep and hooks.
 const MAINTENANCE_STOP: Duration = Duration::from_secs(5);
 
 /// Cancel the memory work that follows the chat's last answer, if any is
-/// going, and wait for it to stop.
-async fn stop_maintenance(shared: &Shared, id: &str) {
+/// going, and wait for it to stop within the remaining startup deadline.
+async fn stop_maintenance(shared: &Shared, id: &str, deadline: tokio::time::Instant) {
     let Some(run) = locked(&shared.registry).runs.get(id).cloned() else {
         return;
     };
     if cancel_maintenance(&run) {
-        finished(&run, MAINTENANCE_STOP).await;
+        finished(&run, MAINTENANCE_STOP.min(remaining_until(deadline))).await;
     }
 }
 
@@ -481,7 +521,11 @@ async fn finished(run: &Run, within: Duration) {
 
 /// Let the chat's last run end before another starts: a run that is over is
 /// given a moment to release the chat; one still going refuses the new one.
-async fn settle_last_run(shared: &Shared, id: &str) -> Result<(), Response> {
+async fn settle_last_run(
+    shared: &Shared,
+    id: &str,
+    deadline: tokio::time::Instant,
+) -> Result<(), Response> {
     let Some(run) = locked(&shared.registry).runs.get(id).cloned() else {
         return Ok(());
     };
@@ -491,7 +535,11 @@ async fn settle_last_run(shared: &Shared, id: &str) -> Result<(), Response> {
         Phase::Running | Phase::AwaitingApproval
     );
     if !going {
-        finished(&run, Duration::from_millis(500)).await;
+        finished(
+            &run,
+            Duration::from_millis(500).min(remaining_until(deadline)),
+        )
+        .await;
     }
     if !run.done.load(Ordering::Acquire) {
         return Err(ApiError::transient(
@@ -571,4 +619,86 @@ pub(super) fn find_run(shared: &Shared, id: &str) -> Option<Arc<Run>> {
         .values()
         .find(|run| locked(&run.snapshot).run_id.as_deref() == Some(id))
         .cloned()
+}
+
+// Its one test needs a hook that sleeps.
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::remote::{RemoteControl, RemoteOptions};
+    use builder_core::domain::session::JournalRepository;
+    use builder_store::Store;
+
+    #[tokio::test]
+    async fn slow_prompt_hook_times_out_startup_and_cancels_worker_before_submitting() {
+        let ws = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let cfg = tempfile::tempdir().unwrap();
+        std::fs::write(
+            cfg.path().join("hooks.toml"),
+            "[[user_prompt_submit]]\nname = \"slow\"\ncommand = \"sleep 60\"\ntimeout_secs = 60\n",
+        )
+        .unwrap();
+        let control = RemoteControl::new(RemoteOptions {
+            home: home.path().to_path_buf(),
+            config_home: cfg.path().to_path_buf(),
+            workspace: ws.path().to_path_buf(),
+            profile: None,
+            flags: Default::default(),
+            approval: ApprovalMode::Ask,
+            max_rounds: None,
+            origin: "http://127.0.0.1:0".into(),
+        })
+        .unwrap();
+
+        let request = RunRequest {
+            request_id: Uuid::new_v4().to_string(),
+            session: None,
+            operation: RunAction::Message {
+                prompt: "hello".into(),
+            },
+            profile: None,
+            workspace: None,
+            approval: None,
+            attachments: Vec::new(),
+            inline_images: Vec::new(),
+            model: None,
+            overrides: None,
+            plan_mode: None,
+            auto_execute: false,
+            reports: Vec::new(),
+        };
+        let started = std::time::Instant::now();
+        let response =
+            start_run_within(control.shared.clone(), request, Duration::from_millis(500))
+                .await
+                .expect_err("slow startup must time out");
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert!(started.elapsed() < Duration::from_secs(3));
+
+        // Wait briefly for the cancelled worker to release its session lock and mark done.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while control.is_working() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("cancelled worker must exit promptly");
+
+        // No user message was submitted into the session journal after timeout.
+        let store = Store::open(home.path()).unwrap();
+        let run = locked(&control.shared.registry)
+            .runs
+            .values()
+            .next()
+            .cloned()
+            .expect("registered run");
+        let session_id = locked(&run.snapshot).session.clone().unwrap();
+        let messages = store.messages(&session_id).unwrap();
+        assert!(
+            messages.iter().all(|m| !m.is_from_user()),
+            "cancelled startup must not commit a user message: {messages:?}"
+        );
+        control.shutdown().await;
+    }
 }

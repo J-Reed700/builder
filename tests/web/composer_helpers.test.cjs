@@ -127,19 +127,3 @@ describe('copying text', () => {
     await expect(copyText('hello')).resolves.toBe(false);
   });
 });
-
-test('shortcuts name the key this keyboard has', async () => {
-  const { shortcutLabel } = await import('../../web/src/lib/shortcut.ts');
-  const before = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
-  const on = platform => {
-    Object.defineProperty(globalThis, 'navigator', { value: { platform }, configurable: true });
-    return shortcutLabel('↵ / ⌘↵');
-  };
-  try {
-    expect(on('MacIntel')).toBe('↵ / ⌘↵');
-    expect(on('Win32')).toBe('↵ / Ctrl+↵');
-  } finally {
-    if (before) Object.defineProperty(globalThis, 'navigator', before);
-    else delete globalThis.navigator;
-  }
-});

@@ -41,6 +41,7 @@ export interface SearchableComboboxProps {
   triggerClassName?: string;
   disabled?: boolean;
   ariaLabel?: string;
+  onOpenChange?: (open: boolean) => void;
 }
 
 const TRIGGER_SIZES = {
@@ -68,6 +69,7 @@ export function SearchableCombobox({
   triggerClassName,
   disabled = false,
   ariaLabel,
+  onOpenChange,
 }: SearchableComboboxProps) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
@@ -113,6 +115,7 @@ export function SearchableCombobox({
       open={open}
       onOpenChange={(next) => {
         setOpen(next);
+        onOpenChange?.(next);
         if (!next) setQuery('');
       }}
     >

@@ -1,7 +1,7 @@
 //! Shared command surface for shell and interactive clients.
 use anyhow::{Context, Result, ensure};
 use builder::terminal::{
-    tui::out,
+    tui,
     ui::{self, panel},
 };
 use builder_config::Config;
@@ -237,9 +237,12 @@ pub fn handle(
         }
     };
     if args.json {
-        out::println(serde_json::to_string_pretty(&value)?);
+        tui::out::println(serde_json::to_string_pretty(&value)?);
+    } else if tui::is_active() {
+        let rendered = render_with_width(&value, tui::panel_width());
+        tui::out::card("Schedules", tui::state::SystemTone::Accent, &rendered);
     } else {
-        out::println(render(&value));
+        tui::out::println(render(&value));
     }
     Ok(())
 }
@@ -287,6 +290,9 @@ fn schedule_rows(schedule: &Schedule, detail: bool) -> Vec<panel::Row> {
     rows
 }
 fn render(report: &Report) -> String {
+    render_with_width(report, panel::width())
+}
+fn render_with_width(report: &Report, width: usize) -> String {
     let mut rows = vec![];
     if let Some(running) = report.runner_connected {
         rows.push(panel::field(
@@ -336,7 +342,7 @@ fn render(report: &Report) -> String {
     if let Some(note) = report.note {
         rows.push(panel::field("Note", note));
     }
-    panel::render("Schedules", "Local automations", &rows, panel::width())
+    panel::render("Schedules", "Local automations", &rows, width)
 }
 
 #[cfg(test)]

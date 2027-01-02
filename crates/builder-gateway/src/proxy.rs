@@ -1,6 +1,8 @@
 //! Bounded request relay. Ambiguous mutations are never replayed.
-use super::security::{constant_time_equal, identity, peer_ip, problem, require_origin};
-use super::{MAX_PENDING_REQUESTS, PendingRequest, REQUEST_TIMEOUT, Shared};
+use super::security::{
+    check_optional_origin, constant_time_equal, identity, peer_ip, problem, require_origin,
+};
+use super::{MAX_PENDING_REQUESTS, PendingRequest, REQUEST_TIMEOUT, RUN_REQUEST_TIMEOUT, Shared};
 use crate::locked;
 use axum::{
     body::{Body, to_bytes},
@@ -8,7 +10,7 @@ use axum::{
     http::{HeaderValue, Method, StatusCode, header::CONTENT_TYPE},
     response::{IntoResponse, Response},
 };
-use builder_remote_protocol::{GatewayMessage, MAX_WIRE_MESSAGE, RUN_PATH, max_request_body};
+use builder_remote_protocol::{GatewayMessage, MAX_WIRE_MESSAGE, RUN_PATH, request_body_limit};
 use std::sync::Arc;
 use tokio::sync::oneshot;
 use uuid::Uuid;
@@ -27,10 +29,6 @@ impl Drop for PendingResponse<'_> {
     }
 }
 
-/// Room in a wire message for what surrounds a request's body: its id, method
-/// and path (at most 2048 bytes, escaped).
-const WIRE_ENVELOPE: usize = 15 * 1024;
-
 pub(super) async fn proxy(State(shared): State<Arc<Shared>>, request: Request) -> Response {
     let owner = match identity(request.headers(), peer_ip(request.extensions()), &shared) {
         Ok(owner) => owner,
@@ -43,28 +41,34 @@ pub(super) async fn proxy(State(shared): State<Arc<Shared>>, request: Request) -
             "Unsupported remote API method",
         );
     }
-    if method == Method::POST
-        && let Err(response) = require_origin(request.headers(), &shared)
-    {
+    let origin_check = if method == Method::POST {
+        require_origin(request.headers(), &shared)
+    } else {
+        check_optional_origin(request.headers(), &shared)
+    };
+    if let Err(response) = origin_check {
         return *response;
     }
+    let route_path = request.uri().path().to_owned();
     let is_mcp_frame =
-        method == Method::GET && request.uri().path() == builder_remote_protocol::MCP_FRAME_PATH;
+        method == Method::GET && route_path == builder_remote_protocol::MCP_FRAME_PATH;
+    let is_run_post = method == Method::POST && route_path == RUN_PATH;
+    let body_limit = request_body_limit(method.as_str(), &route_path);
     let path = request
         .uri()
         .path_and_query()
         .map(|value| value.as_str())
-        .unwrap_or(request.uri().path())
+        .unwrap_or(&route_path)
         .to_owned();
     if path.len() > 2048 {
         return problem(StatusCode::URI_TOO_LONG, "Remote API path is too long");
     }
-    let too_large = if request.uri().path() == RUN_PATH {
+    let too_large = if is_run_post {
         "This message is too large for the gateway. Attach fewer or smaller images."
     } else {
         "Remote API body is too large"
     };
-    let body = match to_bytes(request.into_body(), max_request_body(&path)).await {
+    let body = match to_bytes(request.into_body(), body_limit).await {
         Ok(body) => match String::from_utf8(body.to_vec()) {
             Ok(body) => body,
             Err(_) => return problem(StatusCode::BAD_REQUEST, "Remote API body must be UTF-8"),
@@ -73,14 +77,6 @@ pub(super) async fn proxy(State(shared): State<Arc<Shared>>, request: Request) -
             return problem(StatusCode::PAYLOAD_TOO_LARGE, too_large);
         }
     };
-    // Escaped in the frame that carries it, text can take several times its
-    // size. A frame over the limit would end the host's connection.
-    let on_wire = |body: &str| serde_json::to_string(body).map_or(usize::MAX, |text| text.len());
-    if body.len() * 6 > MAX_WIRE_MESSAGE - WIRE_ENVELOPE
-        && on_wire(&body) > MAX_WIRE_MESSAGE - WIRE_ENVELOPE
-    {
-        return problem(StatusCode::PAYLOAD_TOO_LARGE, too_large);
-    }
     // Under the device's lock, so a host unpaired or paired anew meanwhile is
     // never sent a request on the connection it had before.
     let connection = {
@@ -102,6 +98,24 @@ pub(super) async fn proxy(State(shared): State<Arc<Shared>>, request: Request) -
         return problem(StatusCode::SERVICE_UNAVAILABLE, "Buildog host is offline");
     };
     let request_id = Uuid::new_v4().to_string();
+    let message = GatewayMessage::Request {
+        request_id: request_id.clone(),
+        method: method.to_string(),
+        path,
+        body,
+    };
+    // Guard against adversarial JSON escaping (e.g., control chars expanding 6x)
+    // exceeding the host WebSocket frame limit and dropping the live link.
+    if let GatewayMessage::Request { ref body, .. } = message
+        && body.len() > MAX_WIRE_MESSAGE / 6
+    {
+        let wire_len = serde_json::to_string(&message)
+            .map(|encoded| encoded.len())
+            .unwrap_or(usize::MAX);
+        if wire_len > MAX_WIRE_MESSAGE {
+            return problem(StatusCode::PAYLOAD_TOO_LARGE, too_large);
+        }
+    }
     let (reply, response) = oneshot::channel();
     {
         let mut pending = locked(&shared.pending);
@@ -123,19 +137,18 @@ pub(super) async fn proxy(State(shared): State<Arc<Shared>>, request: Request) -
         shared: &shared,
         request_id: &request_id,
     };
-    let message = GatewayMessage::Request {
-        request_id: request_id.clone(),
-        method: method.to_string(),
-        path,
-        body,
-    };
     if connection.outgoing.try_send(message).is_err() {
         return problem(
             StatusCode::SERVICE_UNAVAILABLE,
             "Buildog host connection is busy",
         );
     }
-    match tokio::time::timeout(REQUEST_TIMEOUT, response).await {
+    let timeout = if is_run_post {
+        RUN_REQUEST_TIMEOUT
+    } else {
+        REQUEST_TIMEOUT
+    };
+    match tokio::time::timeout(timeout, response).await {
         Ok(Ok(device_response)) => {
             let status =
                 StatusCode::from_u16(device_response.status).unwrap_or(StatusCode::BAD_GATEWAY);

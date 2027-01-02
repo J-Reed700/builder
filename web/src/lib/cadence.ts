@@ -216,6 +216,24 @@ export function validateCadenceClientSide(
     };
   }
 
+  const inMatch = text.match(/^in\s+(\d+)(s|m|h|d)$/);
+  if (inMatch) {
+    const count = Number(inMatch[1]);
+    const unit = inMatch[2];
+    if (!Number.isFinite(count) || count <= 0) {
+      return { valid: false, error: 'Delay must be positive (e.g. in 20m).' };
+    }
+    const factor =
+      unit === 's' ? 1 : unit === 'm' ? 60 : unit === 'h' ? 3600 : 86400;
+    const delaySec = count * factor;
+    const targetSec = Math.floor(nowMs / 1000) + delaySec;
+    return {
+      valid: true,
+      formatted: text,
+      next_runs: [targetSec],
+    };
+  }
+
   if (/^at\s+/i.test(text)) {
     const rawTs = text.replace(/^at\s+/i, '').trim();
     const parsedMs = Date.parse(rawTs);
@@ -281,6 +299,6 @@ export function validateCadenceClientSide(
 
   return {
     valid: false,
-    error: `Invalid cadence "${text}". Use "every 15m", "cron 0 9 * * * UTC", or "at <ISO-8601>".`,
+    error: `Invalid cadence "${text}". Use "every 15m", "in 20m", "cron 0 9 * * * UTC", or "at <ISO-8601>".`,
   };
 }

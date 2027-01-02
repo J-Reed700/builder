@@ -13,7 +13,7 @@ use axum::{
     middleware,
     routing::{any, get, post},
 };
-use builder_remote_protocol::{GatewayMessage, MAX_REQUEST_BODY, WEB_CLIENT};
+use builder_remote_protocol::{GatewayMessage, MAX_REQUEST_BODY, MAX_RUN_REQUEST_BODY, WEB_CLIENT};
 use connection::{HOST_LIMITS, HostLimits, connect_host};
 use pairing::{create_invitation, gateway_status};
 use proxy::proxy;
@@ -42,6 +42,10 @@ fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 const INVITATION_LIFETIME: Duration = Duration::from_secs(10 * 60);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
+/// `POST /api/run` prepares a chat, stops any idle maintenance, and runs
+/// `UserPromptSubmit` hooks before answering `202`. Keep the gateway timeout
+/// above the host's 18s limit and below the web client's 25s limit.
+const RUN_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_INVITATIONS: usize = 32;
 const MAX_PENDING_REQUESTS: usize = 32;
 const MAX_PREAUTH_CONNECTIONS: usize = 32;
@@ -175,6 +179,10 @@ impl Gateway {
             .route("/api/gateway/status", get(gateway_status))
             .route("/api/gateway/invitations", post(create_invitation))
             .route("/api/gateway/connect", get(connect_host))
+            .route(
+                "/api/run",
+                any(proxy).layer(DefaultBodyLimit::max(MAX_RUN_REQUEST_BODY)),
+            )
             .route("/api/{*path}", any(proxy))
             .merge(web_client())
             .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY))

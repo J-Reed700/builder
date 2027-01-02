@@ -17,8 +17,8 @@ use std::{
     time::Duration,
 };
 use tauri::{
-    AppHandle, DragDropEvent, LogicalPosition, Manager, UserAttentionType, Webview, WebviewUrl,
-    Window, WindowEvent,
+    AppHandle, DragDropEvent, LogicalPosition, Manager, Theme, UserAttentionType, Webview,
+    WebviewUrl, Window, WindowEvent,
     async_runtime::JoinHandle,
     utils::config::BackgroundThrottlingPolicy,
     webview::{DownloadEvent, NewWindowResponse, PageLoadEvent, WebviewBuilder},
@@ -34,6 +34,7 @@ const START_SMALLEST: (f64, f64) = (540.0, 460.0);
 const DEFAULT_SIZE: (f64, f64) = (1280.0, 840.0);
 pub const SMALLEST: (f64, f64) = (560.0, 480.0);
 const GIT_STATUS_TIMEOUT: Duration = Duration::from_millis(350);
+const SHOW_FALLBACK_TIMEOUT: Duration = Duration::from_secs(2);
 /// The page's own background in each theme, which the title bar and an empty
 /// window share with it.
 const DARK: Color = Color(0x0b, 0x0d, 0x12, 0xff);
@@ -258,6 +259,9 @@ pub struct Desktop {
     config_home: PathBuf,
     saved: Mutex<Saved>,
     projects: Mutex<BTreeMap<u32, Arc<Project>>>,
+    /// The project window focused most recently, or `None` when the launcher
+    /// was focused last or that project closed.
+    last_focused: Mutex<Option<u32>>,
     /// The closed ones, which may still be saving.
     closing: Mutex<Vec<JoinHandle<()>>>,
     next: AtomicU32,
@@ -290,6 +294,7 @@ impl Desktop {
             home,
             config_home,
             projects: Mutex::default(),
+            last_focused: Mutex::default(),
             closing: Mutex::default(),
             next: AtomicU32::new(1),
             opening: tokio::sync::Mutex::default(),
@@ -302,6 +307,21 @@ impl Desktop {
 
     fn all(&self) -> Vec<Arc<Project>> {
         locked(&self.projects).values().cloned().collect()
+    }
+
+    pub fn last_focused(&self) -> Option<u32> {
+        *locked(&self.last_focused)
+    }
+
+    pub fn set_last_focused(&self, id: Option<u32>) {
+        *locked(&self.last_focused) = id;
+    }
+
+    pub fn clear_last_focused_if(&self, id: u32) {
+        let mut last = locked(&self.last_focused);
+        if *last == Some(id) {
+            *last = None;
+        }
     }
 
     /// The folders opened before that still exist, the latest first.
@@ -476,18 +496,53 @@ pub fn tell_all(app: &AppHandle, message: serde_json::Value) {
     }
 }
 
-/// The project in front, for a menu command. An open menu can hold the focus
-/// itself, so a single project always counts as in front.
-pub fn in_front(app: &AppHandle) -> Option<Arc<Project>> {
-    let mut all = app.state::<Desktop>().all();
-    let focused = all.iter().position(|project| {
-        window_of(app, project.id).is_some_and(|window| window.is_focused().unwrap_or(false))
-    });
-    match focused {
-        Some(at) => Some(all.swap_remove(at)),
-        None if all.len() == 1 => all.pop(),
-        None => None,
+/// Decide which project owns menu commands given the launcher's state, live
+/// focus, last recorded focus, and open project IDs.
+pub fn resolve_front_project(
+    start_open: bool,
+    start_focused: bool,
+    live_focused: Option<u32>,
+    last_focused: Option<u32>,
+    open_ids: &[u32],
+) -> Option<u32> {
+    if start_focused {
+        return None;
     }
+    if let Some(id) = live_focused.filter(|id| open_ids.contains(id)) {
+        return Some(id);
+    }
+    if let Some(id) = last_focused.filter(|id| open_ids.contains(id)) {
+        return Some(id);
+    }
+    if !start_open && open_ids.len() == 1 {
+        return Some(open_ids[0]);
+    }
+    None
+}
+
+/// The project in front, for a menu command. Returns `None` while the launcher
+/// is focused so launcher shortcuts never bleed into background project windows,
+/// and falls back to the last focused project when an open menu steals focus.
+pub fn in_front(app: &AppHandle) -> Option<Arc<Project>> {
+    let desktop = app.state::<Desktop>();
+    let all = desktop.all();
+    let start = app.get_window(START);
+    let start_open = start.is_some();
+    let start_focused = start.is_some_and(|window| window.is_focused().unwrap_or(false));
+    let live_focused = all.iter().find_map(|project| {
+        window_of(app, project.id)
+            .is_some_and(|window| window.is_focused().unwrap_or(false))
+            .then_some(project.id)
+    });
+    let open_ids: Vec<u32> = all.iter().map(|project| project.id).collect();
+    let chosen = resolve_front_project(
+        start_open,
+        start_focused,
+        live_focused,
+        desktop.last_focused(),
+        &open_ids,
+    )?;
+    all.into_iter().find(|project| project.id == chosen)
 }
 
 fn focus(window: &Window) {
@@ -511,21 +566,46 @@ pub fn show_start(app: &AppHandle) {
     tauri::async_runtime::spawn(async move { start_window(&app).await });
 }
 
+fn start_theme_script(light: Option<bool>) -> Option<String> {
+    let light = light?;
+    let theme = if light { "light" } else { "dark" };
+    Some(format!(
+        "if (!sessionStorage.getItem('themed')) {{ \
+           sessionStorage.setItem('themed', '1'); \
+           try {{ localStorage.setItem('buildog-remote-theme', '{theme}'); }} catch {{}} \
+           if (document.documentElement) {{ \
+             document.documentElement.setAttribute('data-theme', '{theme}'); \
+           }} else {{ \
+             document.addEventListener('DOMContentLoaded', () => {{ \
+               document.documentElement?.setAttribute('data-theme', '{theme}'); \
+             }}, {{ once: true }}); \
+           }} \
+         }}"
+    ))
+}
+
 async fn start_window(app: &AppHandle) -> Option<Window> {
     if app.get_window(START).is_none() {
         let light = locked(&app.state::<Desktop>().saved).light;
-        let builder = tauri::WebviewWindowBuilder::new(app, START, WebviewUrl::default())
+        let mut builder = tauri::WebviewWindowBuilder::new(app, START, WebviewUrl::default())
             .title("Buildog")
             .inner_size(START_SIZE.0, START_SIZE.1)
             .min_inner_size(START_SMALLEST.0, START_SMALLEST.1)
             .resizable(true)
             .background_color(background(light.unwrap_or(false)))
             .center();
+        if let Some(light) = light {
+            builder = builder.theme(Some(if light { Theme::Light } else { Theme::Dark }));
+        }
+        if let Some(script) = start_theme_script(light) {
+            builder = builder.initialization_script(script);
+        }
         if let Err(error) = builder.build() {
             eprintln!("Could not open the window: {error}");
         }
     }
     let window = app.get_window(START)?;
+    app.state::<Desktop>().set_last_focused(None);
     focus(&window);
     Some(window)
 }
@@ -583,6 +663,7 @@ async fn open_project(app: &AppHandle, path: &Path) -> Result<()> {
     );
     if let Some(open) = desktop.all().iter().find(|p| p.workspace == workspace) {
         if let Some(window) = window_of(app, open.id) {
+            desktop.set_last_focused(Some(open.id));
             focus(&window);
         }
         desktop.save(|saved| {
@@ -603,8 +684,11 @@ async fn open_project(app: &AppHandle, path: &Path) -> Result<()> {
     let origin = Url::parse(&format!("http://{}:{port}/", Ipv4Addr::LOCALHOST))?;
     let control = desktop.host(workspace.clone(), origin.origin().ascii_serialization())?;
     let router = control.router();
+    let id = desktop.next.fetch_add(1, Ordering::Relaxed);
+    let server_app = app.clone();
+    let server_workspace = workspace.clone();
     let project = Arc::new(Project {
-        id: desktop.next.fetch_add(1, Ordering::Relaxed),
+        id,
         workspace: workspace.clone(),
         control,
         zoom: Mutex::new(1.0),
@@ -612,8 +696,32 @@ async fn open_project(app: &AppHandle, path: &Path) -> Result<()> {
         picking: AtomicBool::new(false),
         waiting: AtomicUsize::new(0),
         server: tauri::async_runtime::spawn(async move {
-            if let Err(error) = axum::serve(listener, router).await {
-                eprintln!("The project's server stopped: {error}");
+            let outcome = axum::serve(listener, router).await;
+            if server_app.state::<Desktop>().project(id).is_none() {
+                return;
+            }
+            let detail = match outcome {
+                Ok(()) => "The project's local server exited unexpectedly.".to_owned(),
+                Err(error) => format!("The project's local server stopped: {error}"),
+            };
+            eprintln!("Project {id} ({}): {detail}", server_workspace.display());
+            tell(
+                &server_app,
+                id,
+                serde_json::json!({ "type": "notice", "text": detail }),
+            );
+            if let Some(window) = window_of(&server_app, id) {
+                let _ = window.show();
+                server_app
+                    .dialog()
+                    .message(detail)
+                    .title(format!(
+                        "{} lost its local server",
+                        folder_name(&server_workspace)
+                    ))
+                    .kind(MessageDialogKind::Error)
+                    .parent(&window)
+                    .show(|_| {});
             }
         }),
     });
@@ -650,18 +758,23 @@ fn open_window(app: &AppHandle, project: &Project, origin: &Url) -> Result<()> {
         let saved = locked(&desktop.saved);
         (saved.window.unwrap_or(DEFAULT_SIZE), saved.light)
     };
-    let builder = WindowBuilder::new(app, format!("project-{id}"))
+    let mut builder = WindowBuilder::new(app, format!("project-{id}"))
         .title(project.name())
         .inner_size(size.0, size.1)
         .min_inner_size(SMALLEST.0, SMALLEST.1)
         .background_color(background(light.unwrap_or(false)))
         // Shown once the page is there, so that no blank window flashes.
         .visible(false);
+    if let Some(light) = light {
+        builder = builder.theme(Some(if light { Theme::Light } else { Theme::Dark }));
+    }
     #[cfg(target_os = "macos")]
     let builder = builder.title_bar_style(tauri::TitleBarStyle::Transparent);
     let window = builder.build()?;
 
     let (own, downloads, shown) = (origin.clone(), app.clone(), window.clone());
+    let revealed = Arc::new(AtomicBool::new(false));
+    let revealed_on_load = revealed.clone();
     let page = WebviewBuilder::new(format!("page-{id}"), WebviewUrl::External(origin.clone()))
         .initialization_script(introduction(project, light))
         .background_color(background(light.unwrap_or(false)))
@@ -670,6 +783,8 @@ fn open_window(app: &AppHandle, project: &Project, origin: &Url) -> Result<()> {
         // images for the next message. A file dropped elsewhere would replace
         // the page, and `on_navigation` refuses that.
         .disable_drag_drop_handler()
+        // Allow `navigator.clipboard.writeText` on Linux (WebKitGTK) and Windows (WebView2).
+        .enable_clipboard_access()
         .devtools(cfg!(debug_assertions))
         // Runs report themselves while the window is behind another one.
         .background_throttling(BackgroundThrottlingPolicy::Disabled)
@@ -694,7 +809,9 @@ fn open_window(app: &AppHandle, project: &Project, origin: &Url) -> Result<()> {
             true
         })
         .on_page_load(move |_, load| {
-            if load.event() == PageLoadEvent::Finished {
+            if load.event() == PageLoadEvent::Finished
+                && !revealed_on_load.swap(true, Ordering::AcqRel)
+            {
                 let _ = shown.show();
             }
         });
@@ -703,6 +820,13 @@ fn open_window(app: &AppHandle, project: &Project, origin: &Url) -> Result<()> {
         let _ = window.destroy();
         return Err(error.into());
     }
+    let fallback_window = window.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(SHOW_FALLBACK_TIMEOUT).await;
+        if !revealed.swap(true, Ordering::AcqRel) {
+            let _ = fallback_window.show();
+        }
+    });
     Ok(())
 }
 
@@ -762,8 +886,10 @@ fn forward_start_drag(app: &AppHandle, drag: &DragDropEvent) {
 pub fn on_window_event(window: &Window, event: &WindowEvent) {
     let (app, label) = (window.app_handle(), window.label());
     if label == START {
-        if let WindowEvent::DragDrop(drag) = event {
-            forward_start_drag(app, drag);
+        match event {
+            WindowEvent::DragDrop(drag) => forward_start_drag(app, drag),
+            WindowEvent::Focused(true) => app.state::<Desktop>().set_last_focused(None),
+            _ => {}
         }
         return;
     }
@@ -772,6 +898,9 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
         return;
     };
     match event {
+        WindowEvent::Focused(true) => {
+            desktop.set_last_focused(Some(project.id));
+        }
         WindowEvent::Resized(_) => {
             if let (Ok(size), Ok(scale)) = (window.inner_size(), window.scale_factor())
                 && !window.is_fullscreen().unwrap_or(false)
@@ -793,6 +922,7 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
         }
         WindowEvent::Destroyed => {
             locked(&desktop.projects).remove(&project.id);
+            desktop.clear_last_focused_if(project.id);
             desktop.save(|_| ());
             let stopping = tauri::async_runtime::spawn(async move { project.stop().await });
             desktop.record_closing(stopping);
@@ -1080,5 +1210,50 @@ mod tests {
                 let _ = handle.await;
             }
         });
+    }
+
+    #[test]
+    fn front_project_tracks_multi_window_focus_and_blocks_launcher_bleed() {
+        // Launcher focused blocks shortcuts even with one background project.
+        assert_eq!(resolve_front_project(true, true, None, None, &[1]), None);
+        assert_eq!(
+            resolve_front_project(true, true, Some(1), Some(1), &[1]),
+            None
+        );
+
+        // Launcher open and focused last: menu steals focus -> still None.
+        assert_eq!(resolve_front_project(true, false, None, None, &[1]), None);
+
+        // Two projects open, menu bar steals live focus -> falls back to last_focused.
+        assert_eq!(
+            resolve_front_project(false, false, None, Some(2), &[1, 2]),
+            Some(2)
+        );
+        // Live focus overrides stale last_focused.
+        assert_eq!(
+            resolve_front_project(false, false, Some(1), Some(2), &[1, 2]),
+            Some(1)
+        );
+        // Destroyed last_focused is ignored.
+        assert_eq!(
+            resolve_front_project(false, false, None, Some(99), &[1, 2]),
+            None
+        );
+        // Single project without launcher still resolves before first focus event.
+        assert_eq!(
+            resolve_front_project(false, false, None, None, &[7]),
+            Some(7)
+        );
+    }
+
+    #[test]
+    fn start_theme_script_seeds_storage_and_document_attribute() {
+        assert_eq!(start_theme_script(None), None);
+        let light = start_theme_script(Some(true)).unwrap();
+        assert!(light.contains("buildog-remote-theme', 'light'"));
+        assert!(light.contains("setAttribute('data-theme', 'light')"));
+        let dark = start_theme_script(Some(false)).unwrap();
+        assert!(dark.contains("buildog-remote-theme', 'dark'"));
+        assert!(dark.contains("setAttribute('data-theme', 'dark')"));
     }
 }

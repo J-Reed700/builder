@@ -74,8 +74,8 @@ A connection with no traffic for 50 seconds counts as lost.
 - An approval request expires after two minutes.
 - A message is never sent twice automatically. If the browser says a result is
   uncertain, look at the chat before sending again.
-- Requests are limited to 128 KiB, a message with its images to 15 MiB, and responses
-  to 8 MiB.
+- Requests are limited to 128 KiB and responses to 8 MiB. A message with its images may
+  be 15 MiB through the gateway, and about 27 MiB directly on the host.
 
 The browser can't open hidden files, ignored files, credentials, or links that lead
 outside the folder.
@@ -83,8 +83,10 @@ outside the folder.
 ## HTTP API
 
 Every `/api/*` route needs sign-in: the proxy's user header through the gateway, or the
-token printed by `buildog remote` locally. Requests that change something also need the
-exact `Origin`. Errors are returned as `{"error": "..."}`.
+token printed by `buildog remote` locally (except `GET /api/mcp/apps/frame`, which
+serves a static, token-free sandbox shell). Requests that change something require the
+exact `Origin` header, and `GET` requests with a mismatched or duplicate `Origin` header
+are also rejected with `403`. Errors are returned as `{"error": "..."}`.
 
 ### Gateway
 
@@ -101,21 +103,25 @@ All other `/api/*` requests go to the connected computer.
 
 | Route | Purpose |
 | --- | --- |
-| `GET /api/status` | Running chats, waiting approvals and token use |
-| `GET /api/events` | The same as a live stream (local only; the gateway doesn't pass it on) |
-| `GET /api/commands`, `/api/profiles`, `/api/models`, `/api/folders`, `/api/override-schema` | What the browser can offer |
-| `POST /api/run` | Send a message: `request_id`, `session`, `operation`, `profile`, `workspace`, `approval`, `model`, `overrides`, `plan_mode`, `auto_execute`, `attachments` |
-| `POST /api/pause` | Pause a run |
-| `POST /api/approval` | Answer an approval: `run_id`, `approval_id`, `allow`, `scope` (`once` or `grant`) |
-| `GET /api/sessions/{id}` | A chat's settings and state |
-| `GET /api/sessions/{id}/messages` | Its messages, in pages |
-| `GET /api/sessions/{id}/timeline` | Its turns, to fork from or go back to |
-| `POST /api/sessions/{id}/fork` | Continue in a copy |
+| `GET /api/status` | Running chats, waiting approvals (runs, subagents, MCP apps) and token use |
+| `GET /api/events` | The same as a live SSE stream (`X-Accel-Buffering: no`; local only, gateway returns `501`) |
+| `GET /api/commands`, `/api/profiles`, `/api/models`, `/api/override-schema`, `/api/folders` | What the browser can offer (including live model discovery with fast config fallback) |
+| `POST /api/run` | Send a message: `request_id`, `session`, `operation`, `profile`, `workspace`, `approval`, `model`, `overrides`, `plan_mode`, `auto_execute`, `attachments`, `inline_images` |
+| `POST /api/pause` | Pause a run (`run_id`) |
+| `POST /api/approval` | Answer a run, subagent, or MCP app approval: `run_id`, `approval_id`, `allow`, `scope` (`once` or `grant`) |
+| `GET /api/sessions` | List chats (`offset`, `archived`, `search`) |
+| `GET /api/sessions/{id}` | A chat's settings, pending state and saved draft |
+| `GET /api/sessions/{id}/messages` | Its messages, in pages (`before`, `include_archived`) |
 | `GET /api/sessions/{id}/routing` | Its roles and the models they can use |
+| `GET /api/sessions/{id}/timeline` | Turn timeline for rewind and forking |
+| `POST /api/sessions/{id}/fork` | Fork a chat from a turn (`up_to_seq`, `title`) |
 | `POST /api/sessions/{id}` | Change it (see below) |
 | `GET /api/sessions/{id}/subagents` | Its subagents |
+| `POST /api/sessions/{id}/subagents/recover` | Recover orphaned subagents for a chat |
 | `POST /api/sessions/{id}/subagents/{sid}/stop` | Stop a subagent |
 | `POST /api/sessions/{id}/subagents/{sid}/message` | Send a subagent a message |
+| `GET /api/worktrees` | Active subagent worktrees and change counts (`session`) |
+| `GET /api/worktrees/{session}/diff` | Uncommitted diff for an active subagent worktree |
 
 `POST /api/sessions/{id}` takes an `action`. It returns `409` while the chat is running.
 
@@ -133,18 +139,22 @@ All other `/api/*` requests go to the connected computer.
 With `restore_files`, a host in `ask` mode first answers `409` with the list of files.
 Send the request again with `confirm: true`.
 
-### Files, schedules and memory
+### Files, schedules, memory and MCP apps
 
 | Route | Purpose |
 | --- | --- |
 | `GET /api/files`, `/api/files/search`, `/api/file` | List, search and read files (64 KiB at most) |
-| `GET /api/changes`, `POST /api/changes/discard` | Show or discard uncommitted Git changes |
-| `GET /api/worktrees`, `/api/worktrees/{session}/diff` | Subagents' worktrees and their changes |
-| `GET /api/schedules`, `POST /api/schedules` | List or add tasks (read-only tasks; 50 per folder, 200 in all). `runner_active` says whether a daemon is there to run them |
-| `GET /api/schedules/preview` | When a cadence would run |
-| `POST /api/schedules/{id}` | `pause`, `resume`, `delete`, `update` or `run_now` |
-| `GET /api/memories`, `POST /api/memories` | Show project notes, or `remember`, `edit`, `pin`, `unpin`, `forget`, `consolidate`, `remove_stale` |
-| `GET /api/mcp/apps`, `/api/mcp/apps/resource`, `POST /api/mcp/apps/call` | Interactive views from MCP servers |
+| `GET /api/changes` | Uncommitted Git changes (`workspace`) |
+| `POST /api/changes/discard` | Discard uncommitted changes for one file (`path`, `workspace`) |
+| `GET /api/schedules` | List schedules and whether the background scheduler is running (`scheduler_running`, optional `workspace`) |
+| `GET /api/schedules/preview` | Validate a cadence expression and preview its next runs (`cadence`) |
+| `POST /api/schedules` | Create a schedule idempotently (`request_id`, `workspace`, `name`, `cadence`, `prompt`, `profile`, `model`, `access`; 50 per folder, 200 in all) |
+| `POST /api/schedules/{id}` | Manage a schedule: `pause`, `resume`, `delete`, `update`, or `run_now` |
+| `GET /api/memories`, `POST /api/memories` | Show/search project notes, or `remember`, `edit`, `pin`, `unpin`, `forget`, `consolidate`, `remove_stale` |
+| `GET /api/mcp/apps` | Discover enabled MCP UI apps and their linked tools |
+| `GET /api/mcp/apps/resource` | Read a `ui://` MCP app resource (`server`, `uri`; 128 KiB at most) |
+| `GET /api/mcp/apps/frame` | Static, unauthenticated sandboxed HTML shell for MCP app iframes |
+| `POST /api/mcp/apps/call` | Approval-gated MCP tool call from an app widget (`server`, `tool`, `arguments`, `session`, `approval`, `plan_mode`) |
 | `GET /api/diagnostics` | The checks from `buildog doctor` that don't contact a model |
 
 ## Troubleshooting

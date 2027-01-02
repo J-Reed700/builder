@@ -14,7 +14,7 @@ pub(crate) use selection::{
 
 use crate::cli::{Cli, ConfigCommand};
 use anyhow::{Context, Result};
-use builder::terminal::{tui::out, ui};
+use builder::terminal::{tui, ui};
 use builder_config::{self as config, Config, ConfigBaseline, Profile};
 use std::path::Path;
 
@@ -84,7 +84,7 @@ pub(crate) fn run(
             handlers::model(model, cli, config, baseline, config_home)
         }
         ConfigCommand::Presets => {
-            print_presets("buildog config connect <preset> [--name NAME]");
+            print_presets("buildog config connect <preset> [--name <name>] [--default]");
             Ok(())
         }
         ConfigCommand::Connect {
@@ -137,7 +137,7 @@ pub(crate) fn run(
 /// `usage` is the whole command line, because the two front ends name the
 /// profile differently: `/connect` positionally, the CLI with `--name`.
 pub(crate) fn print_presets(usage: &str) {
-    let mut lines = vec![String::new()];
+    let mut lines = Vec::new();
     for preset in config::all_presets() {
         lines.push(format!(
             "  {:<16} {} · {} · {}",
@@ -148,15 +148,21 @@ pub(crate) fn print_presets(usage: &str) {
         ));
         lines.push(format!("  {:<16} {}", "", ui::safe(preset.description)));
     }
-    lines.push(format!("\n  Usage: {usage}\n"));
-    out::println(lines.join("\n"));
+    lines.push(String::new());
+    lines.push(format!("  Usage: {usage}"));
+    let body = lines.join("\n");
+    if tui::is_active() {
+        tui::out::card("Provider presets", tui::state::SystemTone::Accent, &body);
+    } else {
+        tui::out::println(format!("\n{body}\n"));
+    }
 }
 
 /// Tell the user that a config save went through but its directory could not
 /// be flushed to disk, the warning [`Config::update`] returns.
 pub(crate) fn report_unflushed(warning: Option<String>) {
     if let Some(warning) = warning {
-        out::eprintln(ui::safe(&warning));
+        tui::out::eprintln(ui::safe(&warning));
     }
 }
 

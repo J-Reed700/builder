@@ -18,8 +18,12 @@ import {
   Sun,
 } from 'lucide-react';
 import { Badge, Kbd } from '../components/ui';
+import {
+  detectClientPlatform,
+  formatShortcut,
+  revealWorkspaceLabel,
+} from '../lib/platform';
 import type { RemoteCommandSpec, SessionSummaryItem } from '../lib/types';
-import { shortcutLabel } from '../lib/shortcut';
 
 export interface PaletteAction {
   id: string;
@@ -32,30 +36,38 @@ export interface PaletteAction {
   onSelect: () => void;
 }
 
-const KEYBOARD_SHORTCUTS: Array<{
+function getKeyboardShortcuts(isDesktop: boolean): Array<{
   section: string;
   items: Array<{ label: string; keys: string }>;
-}> = [
-  {
-    section: 'Global Studio',
-    items: [
-      { label: 'Open Command Palette', keys: '⌘K' },
-      { label: 'Keyboard Shortcuts Cheatsheet', keys: '⌘/' },
-      { label: 'Toggle Sessions Sidebar', keys: '⌘B' },
-      { label: 'Toggle Inspector Drawer', keys: '⌘I' },
-      { label: 'Open Studio Settings', keys: '⌘,' },
-    ],
-  },
-  {
-    section: 'Multimodal Composer',
-    items: [
-      { label: 'Send Prompt', keys: '↵ / ⌘↵' },
-      { label: 'Insert Newline', keys: '⇧↵' },
-      { label: 'Paste Clipboard Screenshot / Image', keys: '⌘V' },
-      { label: 'Stop Active Run', keys: 'Esc' },
-    ],
-  },
-];
+}> {
+  const platform = detectClientPlatform();
+  const mod = (k: string) => formatShortcut(k, platform);
+  return [
+    {
+      section: 'Global Studio',
+      items: [
+        { label: 'Open Command Palette', keys: mod('K') },
+        { label: 'Keyboard Shortcuts Cheatsheet', keys: mod('/') },
+        // A browser keeps the new-window shortcut for itself.
+        ...(isDesktop
+          ? [{ label: 'Start New Conversation', keys: mod('N') }]
+          : []),
+        { label: 'Toggle Sessions Sidebar', keys: mod('B') },
+        { label: 'Toggle Inspector Drawer', keys: mod('I') },
+        { label: 'Open Studio Settings', keys: mod(',') },
+      ],
+    },
+    {
+      section: 'Multimodal Composer',
+      items: [
+        { label: 'Send Prompt', keys: `↵ / ${mod('↵')}` },
+        { label: 'Insert Newline', keys: '⇧↵' },
+        { label: 'Paste Clipboard Screenshot / Image', keys: mod('V') },
+        { label: 'Stop Active Run', keys: 'Esc' },
+      ],
+    },
+  ];
+}
 
 export interface CommandPaletteModalProps {
   open: boolean;
@@ -100,6 +112,11 @@ export function CommandPaletteModal({
 }: CommandPaletteModalProps) {
   const [view, setView] = useState<'palette' | 'shortcuts'>(initialView);
   const [search, setSearch] = useState('');
+  const platform = useMemo(() => detectClientPlatform(), []);
+  const keyboardShortcuts = useMemo(
+    () => getKeyboardShortcuts(isDesktop),
+    [isDesktop],
+  );
 
   useEffect(() => {
     if (open) {
@@ -114,21 +131,6 @@ export function CommandPaletteModal({
     fn();
   };
 
-  // A browser keeps the new-window shortcut for itself.
-  const shortcuts = isDesktop
-    ? KEYBOARD_SHORTCUTS.map((group, at) =>
-        at === 0
-          ? {
-              ...group,
-              items: [
-                ...group.items,
-                { label: 'Start New Conversation', keys: '⌘N' },
-              ],
-            }
-          : group,
-      )
-    : KEYBOARD_SHORTCUTS;
-
   const studioActions: PaletteAction[] = useMemo(() => {
     const items: PaletteAction[] = [
       {
@@ -136,7 +138,7 @@ export function CommandPaletteModal({
         label: 'New Conversation',
         subtitle: 'Start a fresh chat in the current workspace',
         group: 'Studio',
-        kbd: isDesktop ? '⌘N' : undefined,
+        kbd: isDesktop ? formatShortcut('N', platform) : undefined,
         icon: <MessageSquarePlus className="h-4 w-4 text-accent" />,
         keywords: ['create', 'start'],
         onSelect: () => closeAndRun(onNewChat),
@@ -146,7 +148,7 @@ export function CommandPaletteModal({
         label: 'Studio Settings & Models',
         subtitle: 'Server-first models, sampling sliders, and role routing',
         group: 'Studio',
-        kbd: '⌘,',
+        kbd: formatShortcut(',', platform),
         icon: <Sliders className="h-4 w-4 text-cyan" />,
         keywords: ['temperature', 'model', 'profile', 'routing', 'overrides'],
         onSelect: () => closeAndRun(onOpenSettings),
@@ -182,7 +184,7 @@ export function CommandPaletteModal({
         id: 'toggle-sidebar',
         label: 'Toggle Conversations Sidebar',
         group: 'Workspace',
-        kbd: '⌘B',
+        kbd: formatShortcut('B', platform),
         icon: <PanelLeft className="h-4 w-4 text-muted" />,
         onSelect: () => closeAndRun(onToggleSidebar),
       },
@@ -191,7 +193,7 @@ export function CommandPaletteModal({
         label: 'Toggle Developer Inspector Drawer',
         subtitle: 'Activity, workspace file viewer, git changes, and subagents',
         group: 'Workspace',
-        kbd: '⌘I',
+        kbd: formatShortcut('I', platform),
         icon: <PanelRight className="h-4 w-4 text-muted" />,
         keywords: ['files', 'diff', 'git', 'changes', 'subagents'],
         onSelect: () => closeAndRun(onToggleInspector),
@@ -217,7 +219,7 @@ export function CommandPaletteModal({
         label: 'Keyboard Shortcuts',
         subtitle: 'View all Studio keyboard shortcuts',
         group: 'Workspace',
-        kbd: '⌘/',
+        kbd: formatShortcut('/', platform),
         icon: <Keyboard className="h-4 w-4 text-muted" />,
         onSelect: () => setView('shortcuts'),
       },
@@ -226,7 +228,7 @@ export function CommandPaletteModal({
     if (isDesktop && onRevealWorkspace) {
       items.push({
         id: 'reveal-workspace',
-        label: 'Reveal Workspace in Finder',
+        label: revealWorkspaceLabel(platform),
         group: 'Workspace',
         icon: <FolderOpen className="h-4 w-4 text-muted" />,
         onSelect: () => closeAndRun(onRevealWorkspace),
@@ -235,6 +237,7 @@ export function CommandPaletteModal({
 
     return items;
   }, [
+    platform,
     theme,
     isDesktop,
     onNewChat,
@@ -291,7 +294,7 @@ export function CommandPaletteModal({
               </div>
 
               <div className="grid max-h-[60vh] grid-cols-1 gap-4 overflow-y-auto p-4 sm:grid-cols-2">
-                {shortcuts.map((group) => (
+                {keyboardShortcuts.map((group) => (
                   <div
                     key={group.section}
                     className="rounded-xl border border-line bg-bg-subtle/50 p-3.5"
@@ -491,7 +494,7 @@ export function CommandPaletteModal({
                   onClick={() => setView('shortcuts')}
                   className="cursor-pointer text-xs font-medium text-accent hover:underline"
                 >
-                  Shortcuts ({shortcutLabel('⌘/')})
+                  Shortcuts ({formatShortcut('/', platform)})
                 </button>
               </div>
             </Command>
