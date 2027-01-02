@@ -104,6 +104,10 @@ fn bwrap_mount_args(workspace_root: &Path, policy: &SandboxPolicy) -> Result<Vec
         "/proc",
         "--tmpfs",
         "/tmp",
+        // The caller's own may name a folder that is not in the sandbox.
+        "--setenv",
+        "TMPDIR",
+        "/tmp",
     ]
     .into_iter()
     .map(OsString::from)

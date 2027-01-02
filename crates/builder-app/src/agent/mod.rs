@@ -837,6 +837,13 @@ impl<P> Agent<P> {
     }
 }
 
+/// Trailing runtime instruction of a read-only run, which is not offered the
+/// tools it would refuse.
+pub const READ_ONLY_NOTICE: &str = "This run is read-only: nothing can be changed, and no shell command, web_fetch, language server or MCP tool can run. Do the task with the tools you have, and say in your answer what you could not find out or do because of it.";
+/// What a call that a read-only run refuses is told. Judging the run reads the
+/// refusal back by these words.
+pub const READ_ONLY_REFUSAL: &str = "DENIED: This run is read-only, and this tool is not. Do not repeat it: go on with what reading shows, and say in your answer what was not possible.";
+
 impl Agent<Endpoint> {
     /// Equip a new agent the way every frontend starts one: memory as
     /// `config` sets it up, utility calls on `small` (the profile

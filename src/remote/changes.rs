@@ -238,6 +238,28 @@ pub(super) struct ChangeCounts {
     pub(super) removed: usize,
 }
 
+fn accumulate_numstat(
+    policy: &Policy,
+    output: Option<std::process::Output>,
+    counts: &mut ChangeCounts,
+) {
+    let tracked = output
+        .filter(|out| out.status.success())
+        .map(|out| out.stdout)
+        .unwrap_or_default();
+    for line in String::from_utf8_lossy(&tracked).split('\0') {
+        // `added<TAB>removed<TAB>path`, with `-` for the lines of a binary file.
+        let mut fields = line.splitn(3, '\t');
+        if let (Some(added), Some(removed), Some(path)) =
+            (fields.next(), fields.next(), fields.next())
+            && policy.allows_relative_path(path)
+        {
+            counts.added += added.parse().unwrap_or(0);
+            counts.removed += removed.parse().unwrap_or(0);
+        }
+    }
+}
+
 /// The size of the changes [`collect_changes`] would show, without making a
 /// diff of each file.
 pub(super) fn count_changes(policy: &Policy) -> ChangeCounts {
@@ -254,29 +276,58 @@ pub(super) fn count_changes(policy: &Policy) -> ChangeCounts {
             counts.added += contents.text.lines().count();
         }
     }
-    let tracked = git.output(&[
-        "diff",
-        "--numstat",
-        "-z",
-        "--no-renames",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--relative",
-        "HEAD",
-        "--",
-        ".",
-    ]);
-    let tracked = tracked.map(|out| out.stdout).unwrap_or_default();
-    for line in String::from_utf8_lossy(&tracked).split('\0') {
-        // `added<TAB>removed<TAB>path`, with `-` for the lines of a binary file.
-        let mut fields = line.splitn(3, '\t');
-        if let (Some(added), Some(removed), Some(path)) =
-            (fields.next(), fields.next(), fields.next())
-            && policy.allows_relative_path(path)
-        {
-            counts.added += added.parse().unwrap_or(0);
-            counts.removed += removed.parse().unwrap_or(0);
-        }
+    let has_head = git
+        .output(&["rev-parse", "--verify", "HEAD"])
+        .is_some_and(|out| out.status.success());
+    if has_head {
+        accumulate_numstat(
+            policy,
+            git.output(&[
+                "diff",
+                "--numstat",
+                "-z",
+                "--no-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--relative",
+                "HEAD",
+                "--",
+                ".",
+            ]),
+            &mut counts,
+        );
+    } else {
+        accumulate_numstat(
+            policy,
+            git.output(&[
+                "diff",
+                "--numstat",
+                "-z",
+                "--no-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--relative",
+                "--cached",
+                "--",
+                ".",
+            ]),
+            &mut counts,
+        );
+        accumulate_numstat(
+            policy,
+            git.output(&[
+                "diff",
+                "--numstat",
+                "-z",
+                "--no-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--relative",
+                "--",
+                ".",
+            ]),
+            &mut counts,
+        );
     }
     counts
 }
@@ -1022,5 +1073,22 @@ mod tests {
         let detached = collect_changes(&policy).unwrap();
         let sha = detached["branch"].as_str().unwrap();
         assert!(!sha.is_empty() && sha != "feature/studio", "{sha}");
+    }
+
+    #[test]
+    fn count_changes_handles_unborn_head_with_staged_and_untracked_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        run_git(ws, &["init", "-q"]);
+        run_git(ws, &["config", "core.autocrlf", "false"]);
+        std::fs::write(ws.join("staged.rs"), "line1\nline2\nline3\n").unwrap();
+        run_git(ws, &["add", "staged.rs"]);
+        std::fs::write(ws.join("untracked.rs"), "a\nb\n").unwrap();
+
+        let policy = Policy::new(&make_options(ws), ws).unwrap();
+        let counts = count_changes(&policy);
+        assert_eq!(counts.files, 2);
+        assert_eq!(counts.added, 5);
+        assert_eq!(counts.removed, 0);
     }
 }

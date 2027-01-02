@@ -1716,7 +1716,7 @@ async fn transient_model_alias_and_set_overrides_never_mutate_config_toml() {
         .await,
     );
     assert!(
-        config_err.contains("only apply to chat/run/resume, remote, doctor/models, or config show --effective and validate"),
+        config_err.contains("only apply to chat/run/resume, acp, remote, doctor/models, or config show --effective and validate"),
         "{config_err}"
     );
     let pick_models_err =
@@ -2354,4 +2354,101 @@ async fn migrate_command_copies_and_moves_legacy_builder_files_to_buildog() {
     let sessions = builder(new_home.path(), workspace.path(), &["sessions"]).await;
     let sessions_text = ok(&sessions);
     assert!(sessions_text.contains("local"), "{sessions_text}");
+}
+
+#[tokio::test]
+async fn acp_and_config_cli_accept_overrides_and_print_accurate_onboarding_hints() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+
+    // P1-20: `buildog --model ... --pipeline ... acp` is accepted and exits cleanly on EOF stdin.
+    let acp = tokio::process::Command::new(env!("CARGO_BIN_EXE_buildog"))
+        .stdin(std::process::Stdio::null())
+        .arg("--home")
+        .arg(home.path())
+        .arg("-C")
+        .arg(workspace.path())
+        .args([
+            "--model",
+            "override-model",
+            "--pipeline",
+            "subagents=false",
+            "acp",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        acp.status.success(),
+        "buildog --model ... acp failed: {}",
+        String::from_utf8_lossy(&acp.stderr)
+    );
+
+    // P2-16: `--pipeline` works on `config show --effective` and `config validate`.
+    let effective = ok(&builder(
+        home.path(),
+        workspace.path(),
+        &[
+            "--pipeline",
+            "subagents=false",
+            "config",
+            "show",
+            "--effective",
+        ],
+    )
+    .await);
+    assert!(effective.contains("subagents = false"), "{effective}");
+    let validated = ok(&builder(
+        home.path(),
+        workspace.path(),
+        &["--pipeline", "subagents=false", "config", "validate"],
+    )
+    .await);
+    assert!(validated.contains("configuration valid"), "{validated}");
+
+    // P1-21: `config presets` prints valid CLI flags, and `config connect` without
+    // `--default` tells the user how to activate the newly added profile.
+    let presets = ok(&builder(home.path(), workspace.path(), &["config", "presets"]).await);
+    assert!(
+        presets.contains("Usage: buildog config connect <preset> [--name <name>] [--default]"),
+        "{presets}"
+    );
+    let connected = ok(&builder(
+        home.path(),
+        workspace.path(),
+        &["config", "connect", "anthropic"],
+    )
+    .await);
+    assert!(
+        connected.contains(
+            "Activate it with `buildog config use anthropic` (or re-run with `--default`)"
+        ),
+        "{connected}"
+    );
+    let connected_default = ok(&builder(
+        home.path(),
+        workspace.path(),
+        &[
+            "config",
+            "connect",
+            "openai",
+            "--name",
+            "my-openai",
+            "--default",
+        ],
+    )
+    .await);
+    assert!(
+        !connected_default.contains("Activate it with"),
+        "{connected_default}"
+    );
+
+    // P2-16: CLI branding and schedule help text match `buildog`.
+    let help = ok(&builder(home.path(), workspace.path(), &["--help"]).await);
+    assert!(
+        help.contains("Buildog — a terminal coding agent for local models and hosted APIs."),
+        "{help}"
+    );
+    let sched_help = ok(&builder(home.path(), workspace.path(), &["schedule", "--help"]).await);
+    assert!(sched_help.contains("`buildog daemon`"), "{sched_help}");
 }

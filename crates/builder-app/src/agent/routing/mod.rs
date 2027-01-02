@@ -73,6 +73,9 @@ pub enum TransitionReason {
     Failover,
     /// The first round of a resumed session takes up the phase it was in.
     Resumed,
+    /// An automated workflow ended on the reviewer: the next request is the
+    /// implementer's again.
+    WorkflowEnded,
 }
 
 impl TransitionReason {
@@ -88,6 +91,7 @@ impl TransitionReason {
             Self::ManualEscalation => "manual /escalate",
             Self::Failover => "provider kept failing (failover)",
             Self::Resumed => "resumed where the session left off",
+            Self::WorkflowEnded => "the automated review is over",
         }
     }
 
@@ -317,6 +321,10 @@ pub struct MacroPhaseRouter {
     /// The phase's role waits for a run to take it up
     /// ([`Self::leave_role_to_next_run`]).
     role_pending: bool,
+    /// The model the user last chose, and that choice once a phase has taken
+    /// its role's model over it ([`RoutingRecord::superseded_model`]).
+    chosen_model: Option<String>,
+    superseded_model: Option<String>,
 }
 
 impl MacroPhaseRouter {
@@ -352,6 +360,8 @@ impl MacroPhaseRouter {
             resumed: false,
             review_profile: None,
             role_pending: false,
+            chosen_model: None,
+            superseded_model: None,
         }
     }
 
@@ -377,7 +387,19 @@ impl MacroPhaseRouter {
                 .workflow
                 .as_ref()
                 .and_then(AutomatedPlanWorkflow::record),
+            unavailable: self.unavailable.iter().cloned().collect(),
+            home_model: self.changed_home_model(),
+            superseded_model: self.superseded_model.clone(),
         }
+    }
+
+    /// The home profile's model when the session is away from it and that is
+    /// not the model the configuration gives it.
+    fn changed_home_model(&self) -> Option<String> {
+        let model = &self.home_profile.model;
+        let configured = self.available_profiles.get(&self.home_profile_name)?;
+        (self.active_profile_name != self.home_profile_name && configured.model != *model)
+            .then(|| model.clone())
     }
 
     /// Stand where `saved` says a session stood when it was last saved: its
@@ -401,14 +423,25 @@ impl MacroPhaseRouter {
     /// profile no longer names resumes as
     /// implementation, and a workflow without a reviewer to review with goes
     /// on implementing: the record is from when the profile said otherwise.
+    ///
+    /// A phase that had taken its role's model over an earlier choice takes it
+    /// again, unless the session's choice has changed since. What kept failing
+    /// is still not returned to.
     pub fn restore(&mut self, saved: &RoutingRecord) {
         if let Some(home) = &saved.home
             && *home != self.home_profile_name
             && let Some(profile) = self.available_profiles.get(home)
         {
-            self.home_profile = profile.clone();
+            self.home_profile = match &saved.home_model {
+                Some(model) => profile.effective_for_model(model),
+                None => profile.clone(),
+            };
             self.home_profile_name.clone_from(home);
         }
+        self.unavailable.extend(saved.unavailable.iter().cloned());
+        self.superseded_model.clone_from(&saved.superseded_model);
+        let superseded =
+            saved.superseded_model.is_some() && saved.superseded_model == self.chosen_model;
         let routing = &self.home_profile.routing;
         let has_reviewer = routing.reviewer.is_some();
         let review_profile = saved.review_profile.clone().filter(|name| {
@@ -433,7 +466,7 @@ impl MacroPhaseRouter {
             plan_mode: saved.plan_mode,
             escalated: saved.escalated && reviewing,
             reviewing: saved.reviewing && reviewing,
-            entered: self.standing.entered && !reviewing && !saved.role_pending,
+            entered: self.standing.entered && !reviewing && !saved.role_pending && !superseded,
             refusal_told: false,
         };
         self.role_pending = saved.role_pending;
@@ -455,15 +488,8 @@ impl MacroPhaseRouter {
     /// takes up implementation ([`TransitionReason::Resumed`]).
     pub fn restore_implementing(&mut self) {
         self.restore(&RoutingRecord {
-            home: None,
             phase: MacroPhase::Implement,
-            plan_mode: false,
-            escalated: false,
-            reviewing: false,
-            review_profile: None,
-            role_pending: false,
-            stall_handoff: 0,
-            workflow: None,
+            ..RoutingRecord::default()
         });
     }
 
@@ -656,6 +682,13 @@ impl MacroPhaseRouter {
             "The routing state changed while its switch was being applied; the stale decision was dropped"
         );
         self.generation += 1;
+        // A phase that begins takes its role's model over the user's choice
+        // in the one before.
+        if proposal.next.entered
+            && (proposal.next.phase != self.standing.phase || !self.standing.entered)
+        {
+            self.superseded_model.clone_from(&self.chosen_model);
+        }
         self.standing = proposal.next;
         self.role_pending = false;
         self.review_profile = proposal.review_profile;

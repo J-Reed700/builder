@@ -252,10 +252,7 @@ impl TurnReadIndex {
         outcomes: &HashMap<String, ToolOutcome>,
         folded: &HashSet<String>,
     ) -> Self {
-        let current_turn_start = messages
-            .iter()
-            .rposition(Message::is_from_user)
-            .unwrap_or(0);
+        let current_turn_start = messages.iter().rposition(Message::starts_work).unwrap_or(0);
         let mut index = Self::default();
 
         // 1. Index compaction-restored working reads placed before the latest
@@ -367,6 +364,10 @@ impl TurnReadIndex {
             self.pointed_reads.entry(path).or_default().push(range);
             return;
         }
+        // Cut to fit the window: the model never saw the middle.
+        if content.contains(super::compaction::UNFIT_RESULT) {
+            return;
+        }
         let read = IndexedRead::from_output(call_id, content);
         if let Some(pointed) = self.pointed_reads.get_mut(&path) {
             let served = read.returned_range.unwrap_or((0, usize::MAX));
@@ -389,7 +390,9 @@ impl TurnReadIndex {
             return;
         }
         self.pointed_queries.remove(&key);
-        if content.len() < QUERY_DEDUP_MIN_BYTES {
+        if content.len() < QUERY_DEDUP_MIN_BYTES
+            || content.contains(super::compaction::UNFIT_RESULT)
+        {
             return;
         }
         self.exact_queries

@@ -831,6 +831,23 @@ impl TuiState {
             self.working = None;
             return;
         };
+        if interrupted {
+            for (name, detail) in &turn.running_tools {
+                let id = self.alloc_id();
+                if let Some(block) = active_assistant_mut(&mut self.transcript) {
+                    let text = builder_core::text::one_line(&format!("{name} {detail}"), 200);
+                    block.segments.push(SegmentItem {
+                        id,
+                        revision: 0,
+                        segment: AssistantSegment::Notice {
+                            icon: "·".to_owned(),
+                            tone: SystemTone::Warning,
+                            text: format!("Interrupted: {}", text.trim_end()),
+                        },
+                    });
+                }
+            }
+        }
         let elapsed_secs = turn.started_at.elapsed().as_secs_f64();
         let telemetry = TurnTelemetry {
             elapsed_secs,

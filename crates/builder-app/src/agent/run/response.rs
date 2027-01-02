@@ -16,7 +16,7 @@ use builder_core::domain::{
 };
 use builder_provider::Provider;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// How many responses in a row may write a tool call as text before the run
 /// stops and says the server is not parsing them.
@@ -51,11 +51,12 @@ struct GateRejection<'a> {
 pub(super) fn handle_model_response<P: Provider>(
     agent: &Agent<P>,
     store: &mut (impl JournalRepository + ExecutionRepository + ResearchRepository),
-    response: Response<'_>,
+    mut response: Response<'_>,
     state: &mut LoopState,
     emit: &mut dyn FnMut(AgentEvent),
 ) -> Result<ResponseOutcome> {
     validate_response_tool_calls(agent, store, response.attempt, &response.message.tool_calls)?;
+    rename_reused_calls(&mut response.message, &store.used_call_ids(&agent.session)?);
     // A call to a tool not offered in this phase is answered with a crisp
     // redirection once the response is saved; it does not end the run and
     // keeps tool schemas 100% static for KV prefix caching.
@@ -64,6 +65,13 @@ pub(super) fn handle_model_response<P: Provider>(
         .tool_calls
         .iter()
         .filter_map(|call| {
+            // A read-only run is not offered the tools it always refuses. A
+            // call to one goes on to that refusal, which says why and counts
+            // as denied, not as a mistake.
+            let name = call.function.name.as_str();
+            if agent.approval == ApprovalMode::ReadOnly && !builder_tools::offered_read_only(name) {
+                return None;
+            }
             disallowed_tool_reason(call, response.definitions).map(|reason| (call.clone(), reason))
         })
         .collect();
@@ -140,18 +148,42 @@ fn validate_response_tool_calls<P: Provider>(
             "Model used an empty or duplicate tool call ID {id:?} within one response. The entire batch was rejected before persistence or execution. Session remains pending; send a follow-up or /retry."
         );
     }
-    let old_ids = store.used_call_ids(&agent.session)?;
-    if tool_calls.iter().any(|call| old_ids.contains(&call.id)) {
-        store.finish_attempt(
-            attempt,
-            AttemptOutcome::Failed,
-            "Model reused a previous tool call ID",
-        )?;
-        bail!(
-            "Model reused a previous tool call ID; refusing ambiguous execution. Session remains pending; send a follow-up or /retry."
-        );
-    }
     Ok(())
+}
+
+/// Give every call whose id is in `used`, the ids of the session's earlier
+/// calls, an id of its own. Some servers number the calls of each response
+/// from zero; the journal finds a call's result by its id, so none may repeat.
+/// The request a server gets back only has to pair each call with its result.
+fn rename_reused_calls(message: &mut Message, used: &HashSet<String>) {
+    for call in &mut message.tool_calls {
+        if !used.contains(&call.id) {
+            continue;
+        }
+        let fresh = format!("call_{}", uuid::Uuid::new_v4().simple());
+        if let Some(state) = &mut message.provider_state {
+            rename_in(&mut state.data, &call.id, &fresh);
+        }
+        call.id = fresh;
+    }
+}
+
+/// Replace `old` by `new` wherever it is a whole string or key of `value`: the
+/// state a provider wants back names the calls it belongs to.
+fn rename_in(value: &mut Value, old: &str, new: &str) {
+    match value {
+        Value::String(text) if text == old => new.clone_into(text),
+        Value::Array(items) => items.iter_mut().for_each(|item| rename_in(item, old, new)),
+        Value::Object(fields) => {
+            if let Some(field) = fields.remove(old) {
+                fields.insert(new.to_owned(), field);
+            }
+            fields
+                .iter_mut()
+                .for_each(|(_, field)| rename_in(field, old, new));
+        }
+        _ => {}
+    }
 }
 
 fn reject_markup_response(
@@ -382,4 +414,32 @@ fn outside_code(content: &str) -> String {
         out.push_str(rest);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_call_id_used_before_is_renamed_in_the_call_and_the_provider_state() {
+        let mut message: Message = serde_json::from_value(json!({
+            "role": "assistant",
+            "tool_calls": [
+                {"id": "call_0", "type": "function", "function": {"name": "a", "arguments": "{}"}},
+                {"id": "call_1", "type": "function", "function": {"name": "b", "arguments": "{}"}}
+            ]
+        }))
+        .unwrap();
+        rename_reused_calls(&mut message, &HashSet::from(["call_0".to_owned()]));
+        assert_ne!(message.tool_calls[0].id, "call_0");
+        assert_eq!(message.tool_calls[1].id, "call_1");
+
+        let mut state = json!({"items": [{"id": "call_0", "text": "call_0 ran"}], "call_0": 1});
+        rename_in(&mut state, "call_0", "fresh");
+        assert_eq!(
+            state,
+            json!({"items": [{"id": "fresh", "text": "call_0 ran"}], "fresh": 1})
+        );
+    }
 }

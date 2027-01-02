@@ -159,7 +159,14 @@ pub(super) fn connect(
         latest.connect_preset(preset, name, default)
     })?;
     report_unflushed(warning);
-    println!("{}", connect_report(preset, &name));
+    let mut report = connect_report(preset, &name);
+    if !default {
+        report.push_str(&format!(
+            "\n  Activate it with `buildog config use {}` (or re-run with `--default`).",
+            ui::safe(&name)
+        ));
+    }
+    println!("{report}");
     Ok(())
 }
 

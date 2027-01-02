@@ -192,6 +192,37 @@ fn candidate(ranked: &mut Candidates, chunk: CodeChunk) -> &mut Ranked {
         .or_insert_with(|| Ranked::new(chunk))
 }
 
+/// How long a search waits for the first index of a checkout that someone else
+/// is building.
+const FIRST_BUILD_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The writer lock, or `None` when another holder has it and there is a
+/// published generation to search meanwhile. Before the first one there is
+/// nothing to search, which would read as "no such code", so the search waits
+/// for it.
+async fn writer_or_published<S: CodeIndexRepository>(
+    store: &S,
+    scope: &str,
+) -> Result<Option<S::Writer>> {
+    let started = std::time::Instant::now();
+    loop {
+        if let Some(writer) = store.try_code_index_lock(scope)? {
+            return Ok(Some(writer));
+        }
+        if store
+            .code_index_status(scope)?
+            .is_some_and(|status| !status.snapshot_hash.is_empty())
+        {
+            return Ok(None);
+        }
+        ensure!(
+            started.elapsed() < FIRST_BUILD_WAIT,
+            "The code index of this checkout is still being built, so nothing was searched. Use `search` for now."
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
 /// Publish a current lexical generation before ranking when no other holder
 /// is writing this checkout; background refresh makes this normally a
 /// content-hash no-op. The writer lock is released before ranking so
@@ -212,7 +243,7 @@ async fn refresh<S: CodeIndexRepository + Reopen>(
     settings: &PipelineSettings,
 ) -> Result<(Option<Result<bool>>, Option<String>)> {
     let mut refresh_error = None;
-    let history_available = match store.try_code_index_lock(scope)? {
+    let history_available = match writer_or_published(&*store, scope).await? {
         Some(writer) => {
             let mut own_store = store.reopen()?;
             let (own_workspace, own_settings) = (workspace.clone(), settings.clone());

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   ArrowLeft,
@@ -44,13 +44,15 @@ import {
   type ContextLevel,
 } from '../lib/context';
 import { isDesktopPage, pageReveal } from '../lib/desktop';
+import { formatShortcut } from '../lib/platform';
 import {
   SplitDiffView,
   UnifiedDiffView,
   describeToolCall,
   type DiffClickPayload,
 } from '../lib/markdown';
-import type { DiffCommentAttachment } from '../lib/recovery';
+import { copyText } from '../lib/clipboard';
+import { isRunActive, type DiffCommentAttachment } from '../lib/recovery';
 import type {
   ChangesResponse,
   ContextAccounting,
@@ -64,7 +66,7 @@ import type {
   TodoPayload,
   TranscriptEntry,
 } from '../lib/types';
-import { isSubagentLive } from './WorkspaceDialogs';
+import { isSubagentLive, stopFailed } from './WorkspaceDialogs';
 
 const DEMO_CHANGES: ChangesResponse = {
   is_git: true,
@@ -192,7 +194,12 @@ export function InspectorDrawer({
   const [fileSearchQuery, setFileSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState<FileSearchMatch[]>([]);
   const [viewedFile, setViewedFile] = useState<FileReadResponse | null>(null);
+  const [viewedFileFull, setViewedFileFull] = useState(false);
   const [loadingFullFile, setLoadingFullFile] = useState(false);
+  const fileReqSeqRef = useRef(0);
+  const prevWorkspaceKeyRef = useRef<string>(
+    `${sessionId ?? ''}\0${workspace ?? ''}`,
+  );
 
   const loadChanges = useCallback(async () => {
     if (demoMode) {
@@ -218,6 +225,7 @@ export function InspectorDrawer({
 
   const loadDirectory = useCallback(
     async (dirPath: string) => {
+      const reqId = ++fileReqSeqRef.current;
       if (demoMode) {
         setCurrentDir(dirPath);
         setDirEntries([
@@ -230,9 +238,11 @@ export function InspectorDrawer({
       }
       try {
         const res = await listFiles({ path: dirPath, workspace });
+        if (fileReqSeqRef.current !== reqId) return;
         setCurrentDir(res.path || '');
         setDirEntries(res.entries ?? []);
       } catch (err) {
+        if (fileReqSeqRef.current !== reqId) return;
         pushToast({
           tone: 'error',
           title: 'Could not list folder',
@@ -245,6 +255,7 @@ export function InspectorDrawer({
 
   const openFileViewer = useCallback(
     async (filePath: string, full = false) => {
+      const reqId = ++fileReqSeqRef.current;
       if (demoMode) {
         setViewedFile({
           path: filePath,
@@ -252,37 +263,74 @@ export function InspectorDrawer({
           truncated: false,
           size: 62,
         });
+        setViewedFileFull(full);
         return;
       }
       if (full) setLoadingFullFile(true);
       try {
         const res = await readFile({ path: filePath, full, workspace });
+        if (fileReqSeqRef.current !== reqId) return;
         setViewedFile(res);
+        setViewedFileFull(full);
       } catch (err) {
+        if (fileReqSeqRef.current !== reqId) return;
         pushToast({
           tone: 'error',
           title: 'Could not read file',
           description: err instanceof Error ? err.message : 'Request failed',
         });
       } finally {
-        setLoadingFullFile(false);
+        if (fileReqSeqRef.current === reqId) {
+          setLoadingFullFile(false);
+        }
       }
     },
     [demoMode, workspace, pushToast],
   );
 
   useEffect(() => {
+    const wsKey = `${sessionId ?? ''}\0${workspace ?? ''}`;
+    const wsChanged = prevWorkspaceKeyRef.current !== wsKey;
+    if (wsChanged) {
+      prevWorkspaceKeyRef.current = wsKey;
+      fileReqSeqRef.current += 1;
+      setViewedFile(null);
+      setViewedFileFull(false);
+      setCurrentDir('');
+      setDirEntries([]);
+      setFileSearchQuery('');
+      setSearchResults([]);
+    }
     if (!open) return;
+    if (activeTab === 'changes') {
+      void loadChanges();
+    } else if (activeTab === 'files') {
+      if (wsChanged) {
+        void loadDirectory('');
+      } else if (!viewedFile) {
+        void loadDirectory(currentDir);
+      }
+    }
+  }, [
+    open,
+    activeTab,
+    sessionId,
+    workspace,
+    selectedWorktreeId,
+    loadChanges,
+    loadDirectory,
+  ]);
+
+  // A run that ended may have changed files.
+  const working = isRunActive(runState);
+  const wasWorkingRef = useRef(working);
+  useEffect(() => {
+    const ended = wasWorkingRef.current && !working;
+    wasWorkingRef.current = working;
+    if (!ended || !open) return;
     if (activeTab === 'changes') void loadChanges();
     if (activeTab === 'files' && !viewedFile) void loadDirectory(currentDir);
-  }, [open, activeTab, selectedWorktreeId, loadChanges]);
-
-  // Reset file browser when workspace folder / chat changes
-  useEffect(() => {
-    setViewedFile(null);
-    setCurrentDir('');
-    setFileSearchQuery('');
-  }, [sessionId, workspace]);
+  }, [working, open, activeTab, loadChanges]);
 
   useEffect(() => {
     if (!open || activeTab !== 'files') return;
@@ -395,7 +443,7 @@ export function InspectorDrawer({
     <aside
       id="inspector"
       aria-label="Developer drawer"
-      className="flex h-full w-[25rem] shrink-0 flex-col border-l border-line bg-surface/95 xl:w-[28rem]"
+      className="fixed inset-0 z-40 flex h-full w-full flex-col border-l border-line bg-surface md:static md:z-auto md:w-[25rem] md:shrink-0 md:bg-surface/95 xl:w-[28rem]"
     >
       <Tabs
         value={activeTab}
@@ -658,9 +706,15 @@ export function InspectorDrawer({
               <button
                 id="drawer-file-refresh"
                 type="button"
-                onClick={() => void loadDirectory(currentDir)}
+                onClick={() => {
+                  if (viewedFile) {
+                    void openFileViewer(viewedFile.path, viewedFileFull);
+                  } else {
+                    void loadDirectory(currentDir);
+                  }
+                }}
                 className="cursor-pointer rounded p-1 text-muted hover:bg-hover hover:text-ink"
-                title="Refresh files"
+                title={viewedFile ? 'Refresh file' : 'Refresh files'}
               >
                 <RefreshCw className="h-3 w-3" />
               </button>
@@ -740,14 +794,20 @@ export function InspectorDrawer({
                       size="xs"
                       leftIcon={<Copy className="h-3 w-3" />}
                       onClick={() => {
-                        void navigator.clipboard
-                          .writeText(fileContent)
-                          .then(() =>
-                            pushToast({
-                              tone: 'success',
-                              title: 'Copied file contents',
-                            }),
-                          );
+                        void copyText(fileContent).then((ok) =>
+                          pushToast(
+                            ok
+                              ? {
+                                  tone: 'success',
+                                  title: 'Copied file contents',
+                                }
+                              : {
+                                  tone: 'warning',
+                                  title:
+                                    'This browser does not allow copying here',
+                                },
+                          ),
+                        );
                       }}
                     >
                       Copy
@@ -757,7 +817,16 @@ export function InspectorDrawer({
                         variant="ghost"
                         size="xs"
                         leftIcon={<FolderOpen className="h-3 w-3" />}
-                        onClick={() => void pageReveal(viewedFile.path)}
+                        onClick={() =>
+                          void pageReveal(viewedFile.path).catch((err) =>
+                            pushToast({
+                              tone: 'error',
+                              title: 'Could not show the file',
+                              description:
+                                err instanceof Error ? err.message : undefined,
+                            }),
+                          )
+                        }
                       >
                         Reveal
                       </Button>
@@ -968,15 +1037,24 @@ export function InspectorDrawer({
                           {!readOnlyHost &&
                             !selectedWorktreeId &&
                             (confirming ? (
-                              <Button
-                                variant="danger"
-                                size="xs"
-                                onClick={() =>
-                                  void handleDiscardFile(file.path)
-                                }
-                              >
-                                Confirm discard
-                              </Button>
+                              <div className="flex items-center gap-1">
+                                <Button
+                                  variant="danger"
+                                  size="xs"
+                                  onClick={() =>
+                                    void handleDiscardFile(file.path)
+                                  }
+                                >
+                                  Confirm discard
+                                </Button>
+                                <Button
+                                  variant="ghost"
+                                  size="xs"
+                                  onClick={() => setConfirmDiscardPath(null)}
+                                >
+                                  Cancel
+                                </Button>
+                              </div>
                             ) : (
                               <Button
                                 variant="ghost"
@@ -1145,7 +1223,7 @@ export function InspectorDrawer({
                               void stopSubagent(
                                 sessionId,
                                 sa.call_id ?? sa.id ?? sa.session_id,
-                              )
+                              ).catch((err) => pushToast(stopFailed(err)))
                             }
                           >
                             Stop
@@ -1169,7 +1247,7 @@ export function InspectorDrawer({
         <span className="inline-flex items-center gap-1">
           <FileDiff className="h-3 w-3" />
           <Bot className="h-3 w-3" />
-          ⌘I
+          {formatShortcut('I')}
         </span>
       </div>
     </aside>

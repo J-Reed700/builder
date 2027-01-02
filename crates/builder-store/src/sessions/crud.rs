@@ -4,7 +4,10 @@ use anyhow::{Context, Result, bail, ensure};
 use builder_config::{Profile, ProfileOverrides, SessionProfileRepository};
 use builder_core::domain::{
     protocol::{Message, Role},
-    session::{ChatListRepository, ChatSession, Reopen, Session, SessionLocks, SessionRepository},
+    session::{
+        ChatListRepository, ChatSession, Reopen, Session, SessionLocks, SessionRepository,
+        UNTITLED, title_from,
+    },
     subagent::SubagentStatus,
 };
 use fs2::FileExt;
@@ -19,15 +22,13 @@ fn insert_session(
     system: &str,
 ) -> Result<String> {
     let id = uuid::Uuid::new_v4().to_string();
+    let title = match title_from(title) {
+        title if title.is_empty() => UNTITLED.to_owned(),
+        title => title,
+    };
     tx.execute(
         "INSERT INTO sessions(id, title, profile, workspace, updated_at) VALUES (?1,?2,?3,?4,?5)",
-        params![
-            id,
-            title.chars().take(80).collect::<String>(),
-            profile,
-            workspace.to_string_lossy(),
-            now()
-        ],
+        params![id, title, profile, workspace.to_string_lossy(), now()],
     )?;
     tx.execute(
         "INSERT INTO messages(session_id,body) VALUES (?1,?2)",

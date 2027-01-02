@@ -1538,3 +1538,178 @@ async fn gateway_relay_enforces_content_type_allowlist_and_legacy_frame_fallback
     drop(host);
     server.abort();
 }
+
+#[tokio::test]
+async fn post_api_run_accepts_bodies_over_128k_while_other_routes_enforce_128k() {
+    let (_data, origin, server) = start().await;
+    let client = Client::new();
+    let code = invitation(&client, &origin).await;
+    let socket_url = origin.replace("http://", "ws://") + "/api/gateway/connect";
+    let (mut host, _) = connect_async(&socket_url).await.unwrap();
+    host.send(ClientMessage::Text(
+        serde_json::to_string(&HostMessage::Hello {
+            protocol: PROTOCOL_VERSION,
+            device_id: Uuid::new_v4().to_string(),
+            device_name: "image host".into(),
+            credential: Credential::Enroll { code },
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let _ = host.next().await.unwrap().unwrap();
+
+    // 1. POST /api/run with a >128 KiB payload (simulating an inline base64 image) succeeds.
+    let large_payload = json!({
+        "request_id": Uuid::new_v4().to_string(),
+        "operation": {"action": "message", "prompt": "Describe this image"},
+        "inline_images": [{"name": "shot.png", "data": "A".repeat(256 * 1024)}]
+    })
+    .to_string();
+    assert!(large_payload.len() > MAX_REQUEST_BODY);
+
+    let req_client = client.clone();
+    let req_origin = origin.clone();
+    let run_body = large_payload.clone();
+    let run_req = tokio::spawn(async move {
+        req_client
+            .post(format!("{req_origin}/api/run"))
+            .header("Remote-User", "owner")
+            .header("Origin", &req_origin)
+            .header("Content-Type", "application/json")
+            .body(run_body)
+            .send()
+            .await
+            .unwrap()
+    });
+    let GatewayMessage::Request {
+        request_id,
+        method,
+        path,
+        body,
+    } = serde_json::from_str(
+        host.next()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap()
+            .as_str(),
+    )
+    .unwrap()
+    else {
+        panic!("expected relayed POST /api/run request");
+    };
+    assert_eq!(method, "POST");
+    assert_eq!(path, "/api/run");
+    assert_eq!(body.len(), large_payload.len());
+    host.send(ClientMessage::Text(
+        serde_json::to_string(&HostMessage::Response {
+            request_id,
+            status: 202,
+            body: r#"{"run_id":"r1","session":"s1"}"#.into(),
+            content_type: Some("application/json; charset=utf-8".into()),
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let run_resp = run_req.await.unwrap();
+    assert_eq!(run_resp.status(), StatusCode::ACCEPTED);
+
+    // 2. Other routes (e.g. POST /api/pause) still enforce the 128 KiB limit with 413.
+    let pause_resp = client
+        .post(format!("{origin}/api/pause"))
+        .header("Remote-User", "owner")
+        .header("Origin", &origin)
+        .header("Content-Type", "application/json")
+        .body(large_payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pause_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // 3. Adversarial control-character body on POST /api/run whose JSON wire encoding
+    //    exceeds MAX_WIRE_MESSAGE is rejected with 413 without dropping the host link.
+    let escaping_bomb = "\u{0001}".repeat(3 * 1024 * 1024);
+    let bomb_resp = client
+        .post(format!("{origin}/api/run"))
+        .header("Remote-User", "owner")
+        .header("Origin", &origin)
+        .header("Content-Type", "application/json")
+        .body(escaping_bomb)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bomb_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // Confirm the host WebSocket is still alive after rejecting the wire-limit bomb.
+    let status = client
+        .get(format!("{origin}/api/gateway/status"))
+        .header("Remote-User", "owner")
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert_eq!(status["connected"], true);
+
+    drop(host);
+    server.abort();
+}
+
+#[tokio::test]
+async fn gateway_get_requests_reject_foreign_and_duplicate_origin_headers() {
+    let (_data, origin, server) = start().await;
+    let client = Client::new();
+
+    for path in ["/api/gateway/status", "/api/status"] {
+        // Matching Origin on GET is allowed (gateway/status returns 200; /api/status returns 503 offline).
+        let ok = client
+            .get(format!("{origin}{path}"))
+            .header("Remote-User", "owner")
+            .header("Origin", &origin)
+            .send()
+            .await
+            .unwrap();
+        assert_ne!(
+            ok.status(),
+            StatusCode::FORBIDDEN,
+            "matching origin on GET {path} must not be forbidden"
+        );
+
+        // Foreign Origin on GET is rejected with 403.
+        let foreign = client
+            .get(format!("{origin}{path}"))
+            .header("Remote-User", "owner")
+            .header("Origin", "https://evil.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            foreign.status(),
+            StatusCode::FORBIDDEN,
+            "foreign origin on GET {path} must be 403"
+        );
+
+        // Duplicate Origin headers on GET are rejected with 403 even if the first matches.
+        let dup = client
+            .get(format!("{origin}{path}"))
+            .header("Remote-User", "owner")
+            .header("Origin", &origin)
+            .header("Origin", "https://evil.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            dup.status(),
+            StatusCode::FORBIDDEN,
+            "duplicate origin on GET {path} must be 403"
+        );
+    }
+
+    server.abort();
+}

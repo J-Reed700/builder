@@ -26,6 +26,7 @@ use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 const ROUTING_DISCOVERY_TIMEOUT: Duration = Duration::from_millis(2500);
+const MODELS_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -462,7 +463,15 @@ pub(super) async fn models(
         Err(error) => return error.into_response(),
     };
     let catalog = match Endpoint::new(profile) {
-        Ok(endpoint) => endpoint.discover_models().await,
+        Ok(endpoint) => {
+            match tokio::time::timeout(MODELS_DISCOVERY_TIMEOUT, endpoint.discover_models()).await {
+                Ok(result) => result,
+                Err(_) => Err(anyhow::anyhow!(
+                    "Model discovery timed out after {}s",
+                    MODELS_DISCOVERY_TIMEOUT.as_secs()
+                )),
+            }
+        }
         Err(error) => Err(error),
     };
     match catalog {
@@ -500,7 +509,9 @@ pub(super) async fn models(
             .into_response()
         }
         Err(error) => {
-            let scrubbed = shared.paths.scrub(&format!("{error:#}"));
+            let raw = format!("{error:#}");
+            let redacted = builder_tools::security::redact::redact_secrets(&raw);
+            let scrubbed = shared.paths.scrub(&redacted);
             Json(json!({
                 "profile": name,
                 "source": "config_fallback",

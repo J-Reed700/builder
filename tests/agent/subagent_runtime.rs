@@ -434,7 +434,7 @@ async fn a_subagent_cannot_change_the_workspace_even_when_it_asks() {
     assert!(report.contains("I could only read."), "{report}");
     let child_context = serde_json::to_string(&agent.provider.child_requests()[1].0).unwrap();
     for tool in ["write_file", "shell"] {
-        let refusal = format!("NOT RUN: {tool} is not available here");
+        let refusal = format!("DENIED: tool '{tool}' is not available in this run");
         assert!(child_context.contains(&refusal), "{child_context}");
     }
 }
@@ -474,6 +474,21 @@ async fn a_subagent_has_no_round_budget() {
     let children = agent.provider.child_requests();
     assert_eq!(children.len(), reads + 1);
     assert!(children.iter().all(|(_, tools)| !tools.is_empty()));
+}
+
+#[tokio::test]
+async fn a_run_that_only_repeats_itself_stops() {
+    let mut f = Fixture::new();
+    std::fs::write(f.root.path().join("a.txt"), "one\n").unwrap();
+    let script = (0..150)
+        .map(|n| calls(&[(&format!("r{n}"), "read_file", json!({ "path": "a.txt" }))]))
+        .collect();
+    let mut agent = f.agent(Profile::default(), Router::new(script, vec![]));
+    agent.max_rounds = None;
+    let error = f.run(&agent).await.0.unwrap_err().to_string();
+    assert!(error.contains("only repeated earlier calls"), "{error}");
+    // The first read was news; a hundred repeats of it were enough.
+    assert_eq!(f.store.tool_outcomes(&f.session).unwrap().len(), 101);
 }
 
 /// A 24k-token context that two 10 KiB reads fill past `compact_at_percent`

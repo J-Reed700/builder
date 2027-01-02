@@ -20,6 +20,25 @@ pub fn definitions_with_pipeline(settings: &PipelineSettings) -> Vec<Value> {
     definitions_with_pipeline_and_phase(settings, None)
 }
 
+/// Whether a read-only run offers the tool: the built-in ones that only read,
+/// or may (`research` and `subagent`, by what they are asked). Every other
+/// one is refused there whatever its arguments.
+pub fn offered_read_only(name: &str) -> bool {
+    !crate::extensions::mcp::is_mcp_tool_name(name)
+        && !matches!(
+            name,
+            "write_file"
+                | "edit_file"
+                | "multi_edit"
+                | "apply_patch"
+                | "shell"
+                | "shell_bg"
+                | "shell_stop"
+                | "web_fetch"
+                | "lsp"
+        )
+}
+
 pub fn definitions_with_pipeline_and_phase(
     settings: &PipelineSettings,
     phase: Option<&builder_core::domain::research::Phase>,
@@ -87,7 +106,7 @@ pub fn definitions_with_pipeline_and_phase(
         ),
         schema(
             "shell",
-            "Execute a shell command in the workspace with scrubbed environment variables and secret redaction. Requires approval. It runs until it exits, however long a build or test suite takes; set timeout_secs only for a command that may never exit. Large outputs (>12 KiB) spill to .buildog/tool-outputs/ so you can inspect specific lines with read_file.",
+            "Execute a shell command in the workspace with scrubbed environment variables and secret redaction. Requires approval. It runs until it exits, however long a build or test suite takes; set timeout_secs only for a command that may never exit. Anything it leaves running in the background (`&`) is stopped when it returns: use shell_bg for that. Large outputs (>12 KiB) spill to .buildog/tool-outputs/ so you can inspect specific lines with read_file.",
             json!({"command":{"type":"string"},"timeout_secs":{"type":"integer","minimum":1}}),
             &["command"],
         ),

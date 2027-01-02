@@ -288,3 +288,24 @@ pub(super) fn require_origin(headers: &HeaderMap, shared: &Shared) -> Result<(),
     }
     Ok(())
 }
+
+/// For `GET` requests, an `Origin` header is optional, but if one or more are
+/// present they must resolve to a single exact match for `shared.origin`.
+pub(super) fn check_optional_origin(
+    headers: &HeaderMap,
+    shared: &Shared,
+) -> Result<(), Box<Response>> {
+    let origin_header = HeaderName::from_static("origin");
+    let allowed = match single_header(headers, &origin_header) {
+        SingleHeader::Missing => true,
+        SingleHeader::Value(value) => value == shared.origin,
+        SingleHeader::DuplicateOrInvalid => false,
+    };
+    if !allowed {
+        return Err(Box::new(problem(
+            StatusCode::FORBIDDEN,
+            "Browser origin does not match the gateway",
+        )));
+    }
+    Ok(())
+}

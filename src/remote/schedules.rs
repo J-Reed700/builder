@@ -19,10 +19,11 @@ use axum::{
     routing::get,
 };
 use builder_core::domain::schedule::{
-    Access, Definition, RunStatus, Schedule, ScheduleRepository, ScheduleState, cadence_text,
-    format_cadence, parse_cadence_text,
+    Access, Cadence, Definition, RunStatus, Schedule, ScheduleRepository, ScheduleState,
+    cadence_text, format_cadence, parse_cadence_text,
 };
 use builder_store::{RequestedSchedule, Store};
+use builder_tools::security::redact::redact_secrets;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -109,11 +110,8 @@ fn json_state(state: &ScheduleState) -> Value {
 /// The wire form of a schedule. Its workspace is a folder name relative to the
 /// host root, as `GET /api/folders` returns it. `access` is what the schedule
 /// runs with, which a resume is checked against.
-fn schedule_body(
-    store: &Store,
-    options: &RemoteOptions,
-    schedule: &Schedule,
-) -> anyhow::Result<Value> {
+fn schedule_body(shared: &Shared, store: &Store, schedule: &Schedule) -> anyhow::Result<Value> {
+    let options = &shared.options;
     let definition = &schedule.definition;
     let runs = store.schedule_runs(&schedule.id, 5)?;
     let last_status = runs
@@ -122,6 +120,9 @@ fn schedule_body(
     let recent_runs: Vec<Value> = runs
         .into_iter()
         .map(|run| {
+            let detail = run
+                .detail
+                .map(|text| shared.paths.scrub(&redact_secrets(&text)));
             let error = matches!(
                 run.status,
                 RunStatus::Failed
@@ -129,7 +130,7 @@ fn schedule_body(
                     | RunStatus::Blocked
                     | RunStatus::Cancelled
             )
-            .then(|| run.detail.clone())
+            .then(|| detail.clone())
             .flatten();
             json!({
                 "id": run.id,
@@ -139,7 +140,7 @@ fn schedule_body(
                 "finished_at": run.finished_at,
                 "status": run.status,
                 "session_id": run.session_id,
-                "detail": run.detail,
+                "detail": detail,
                 "error": error,
             })
         })
@@ -161,6 +162,62 @@ fn schedule_body(
     }))
 }
 
+fn schedule_mutation_body(
+    shared: &Shared,
+    store: &Store,
+    schedule: &Schedule,
+) -> anyhow::Result<Value> {
+    let mut body = schedule_body(shared, store, schedule)?;
+    if let Value::Object(map) = &mut body {
+        map.insert(
+            "scheduler_running".into(),
+            Value::Bool(store.scheduler_running()?),
+        );
+    }
+    Ok(body)
+}
+
+fn same_cadence(left: &Cadence, right: &Cadence) -> bool {
+    match (left, right) {
+        (Cadence::Every { seconds: a }, Cadence::Every { seconds: b }) => a == b,
+        (Cadence::At { timestamp: a }, Cadence::At { timestamp: b }) => a == b,
+        (
+            Cadence::Cron {
+                expression: expr_a,
+                timezone: tz_a,
+            },
+            Cadence::Cron {
+                expression: expr_b,
+                timezone: tz_b,
+            },
+        ) => expr_a == expr_b && tz_a == tz_b,
+        _ => false,
+    }
+}
+
+/// Resolve the cadence for a `ManageRequest::Update`. Unchanged cadences
+/// (omitted or parsed equal to `existing`) skip `first(now)` so editing a
+/// paused or completed one-shot `At` schedule does not fail on its past date.
+fn resolve_updated_cadence(
+    existing: &Cadence,
+    requested: Option<&str>,
+    now: i64,
+) -> Result<Cadence, ApiError> {
+    match requested {
+        Some(text) => {
+            let parsed =
+                parse_cadence_text(text, now).map_err(|error| bad(&format!("{error:#}")))?;
+            if !same_cadence(&parsed, existing) {
+                parsed
+                    .first(now)
+                    .map_err(|error| bad(&format!("{error:#}")))?;
+            }
+            Ok(parsed)
+        }
+        None => Ok(existing.clone()),
+    }
+}
+
 /// Whether `schedule` is one this host exposes: it works inside the host root.
 fn exposed(options: &RemoteOptions, schedule: &Schedule) -> bool {
     lies_within(&schedule.definition.workspace, &options.workspace)
@@ -169,10 +226,10 @@ fn exposed(options: &RemoteOptions, schedule: &Schedule) -> bool {
 /// Run `work` against the store off the async threads.
 async fn blocking(
     shared: Arc<Shared>,
-    work: impl FnOnce(&mut Store, &RemoteOptions) -> Result<Response, ApiError> + Send + 'static,
+    work: impl FnOnce(&Shared, &mut Store) -> Result<Response, ApiError> + Send + 'static,
 ) -> Response {
     match shared
-        .with_store_mut(move |shared, store| work(store, &shared.options))
+        .with_store_mut(move |shared, store| work(shared, store))
         .await
     {
         Ok(response) => response,
@@ -181,7 +238,8 @@ async fn blocking(
 }
 
 async fn list(State(shared): State<Arc<Shared>>, Query(query): Query<ListQuery>) -> Response {
-    blocking(shared, move |store, options| {
+    blocking(shared, move |shared, store| {
+        let options = &shared.options;
         let folder = match &query.workspace {
             Some(_) => chat_folder(store, options, query.workspace.as_deref())?,
             None => options.workspace.clone(),
@@ -189,10 +247,16 @@ async fn list(State(shared): State<Arc<Shared>>, Query(query): Query<ListQuery>)
         let mut schedules = Vec::new();
         for schedule in store.schedules()? {
             if lies_within(&schedule.definition.workspace, &folder) {
-                schedules.push(schedule_body(store, options, &schedule)?);
+                schedules.push(schedule_body(shared, store, &schedule)?);
             }
         }
-        Ok(Json(json!({"schedules": schedules})).into_response())
+        // Nothing starts a schedule unless a scheduler runs somewhere; the
+        // client says so, since the desktop app runs none of its own.
+        Ok(Json(json!({
+            "schedules": schedules,
+            "scheduler_running": store.scheduler_running()?,
+        }))
+        .into_response())
     })
     .await
 }
@@ -249,7 +313,8 @@ async fn create(State(shared): State<Arc<Shared>>, Json(request): Json<CreateReq
     if request.prompt.trim().is_empty() || request.prompt.len() > 64 * 1024 {
         return bad("Prompt must contain 1–65536 bytes").into_response();
     }
-    blocking(shared, move |store, options| {
+    blocking(shared, move |shared, store| {
+        let options = &shared.options;
         let workspace = chat_folder(store, options, request.workspace.as_deref())?;
         let (profile, model) = profile_and_model_for(
             options,
@@ -319,7 +384,7 @@ async fn create(State(shared): State<Arc<Shared>>, Json(request): Json<CreateReq
                 )));
             }
         };
-        let body = schedule_body(store, options, &schedule)?;
+        let body = schedule_mutation_body(shared, store, &schedule)?;
         Ok((status, Json(body)).into_response())
     })
     .await
@@ -391,7 +456,8 @@ async fn manage(
     if let Err(refused) = admit(shared.options.approval, Mutation::Schedule) {
         return refused.into_response();
     }
-    blocking(shared, move |store, options| {
+    blocking(shared, move |shared, store| {
+        let options = &shared.options;
         let schedule = store
             .schedules()?
             .into_iter()
@@ -405,7 +471,7 @@ async fn manage(
             ManageRequest::Pause => {
                 store.schedule_pause(&schedule.id, false, now)?;
                 let updated = store.schedule_get(&schedule.id)?;
-                Ok(Json(schedule_body(store, options, &updated)?).into_response())
+                Ok(Json(schedule_mutation_body(shared, store, &updated)?).into_response())
             }
             ManageRequest::Delete => {
                 store.schedule_pause(&schedule.id, true, now)?;
@@ -415,7 +481,7 @@ async fn manage(
                 admit_schedule(options.approval, schedule.definition.access)?;
                 store.schedule_resume(&schedule.id, now)?;
                 let updated = store.schedule_get(&schedule.id)?;
-                Ok(Json(schedule_body(store, options, &updated)?).into_response())
+                Ok(Json(schedule_mutation_body(shared, store, &updated)?).into_response())
             }
             ManageRequest::RunNow => {
                 admit_schedule(options.approval, schedule.definition.access)?;
@@ -428,7 +494,7 @@ async fn manage(
                 }
                 store.schedule_enqueue(&schedule.id, now)?;
                 let updated = store.schedule_get(&schedule.id)?;
-                Ok(Json(schedule_body(store, options, &updated)?).into_response())
+                Ok(Json(schedule_mutation_body(shared, store, &updated)?).into_response())
             }
             ManageRequest::Update {
                 name,
@@ -458,17 +524,8 @@ async fn manage(
                     Some(_) => default_schedule_name(&next_prompt),
                     None => schedule.definition.name.clone(),
                 };
-                let next_cadence = match cadence {
-                    Some(text) => {
-                        let parsed = parse_cadence_text(&text, now)
-                            .map_err(|error| bad(&format!("{error:#}")))?;
-                        parsed
-                            .first(now)
-                            .map_err(|error| bad(&format!("{error:#}")))?;
-                        parsed
-                    }
-                    None => schedule.definition.cadence.clone(),
-                };
+                let next_cadence =
+                    resolve_updated_cadence(&schedule.definition.cadence, cadence.as_deref(), now)?;
                 let requested_profile = match &profile {
                     Some(Some(raw)) if !raw.trim().is_empty() => Some(raw.trim()),
                     Some(_) => None,
@@ -498,14 +555,49 @@ async fn manage(
                 definition
                     .validate()
                     .map_err(|error| bad(&format!("{error:#}")))?;
-                definition
-                    .cadence
-                    .first(now)
-                    .map_err(|error| bad(&format!("{error:#}")))?;
                 let updated = store.schedule_update(&schedule.id, &definition, now)?;
-                Ok(Json(schedule_body(store, options, &updated)?).into_response())
+                Ok(Json(schedule_mutation_body(shared, store, &updated)?).into_response())
             }
         }
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unchanged_past_at_cadence_is_preserved_while_new_past_at_is_rejected() {
+        let now = 1_800_000_000;
+        let past = Cadence::At {
+            timestamp: now - 3600,
+        };
+        assert!(
+            same_cadence(&resolve_updated_cadence(&past, None, now).unwrap(), &past),
+            "omitted cadence preserves existing past At timestamp"
+        );
+        let same_text = cadence_text(&past);
+        assert!(
+            same_cadence(
+                &resolve_updated_cadence(&past, Some(&same_text), now).unwrap(),
+                &past
+            ),
+            "re-submitting the unchanged At timestamp preserves it"
+        );
+        let different_past = cadence_text(&Cadence::At {
+            timestamp: now - 7200,
+        });
+        let err = resolve_updated_cadence(&past, Some(&different_past), now).unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+
+        let future = Cadence::At {
+            timestamp: now + 3600,
+        };
+        let future_text = cadence_text(&future);
+        assert!(same_cadence(
+            &resolve_updated_cadence(&past, Some(&future_text), now).unwrap(),
+            &future
+        ));
+    }
 }

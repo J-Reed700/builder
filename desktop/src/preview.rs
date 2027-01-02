@@ -224,20 +224,35 @@ pub async fn open(app: &AppHandle, project: &Arc<Project>, typed: &str) -> Resul
     Ok(url.into())
 }
 
+fn target_room(
+    current: PhysicalSize<u32>,
+    smallest_logical: LogicalSize<f64>,
+    scale: f64,
+) -> PhysicalSize<u32> {
+    let min_width = (smallest_logical.width * scale).round() as u32;
+    let min_height = (smallest_logical.height * scale).round() as u32;
+    PhysicalSize::new(current.width.max(min_width), current.height.max(min_height))
+}
+
 fn create(app: &AppHandle, project: &Arc<Project>, url: Url) -> Result<()> {
     let id = project.id;
     let window = window_of(app, id).context("The project was closed")?;
     let page = page_of(app, id).context("The project was closed")?;
     let smallest = LogicalSize::<f64>::from(SMALLEST);
-    let size = window
-        .inner_size()?
-        .to_logical::<f64>(window.scale_factor()?);
+    let scale = window.scale_factor()?;
+    let current = window.inner_size()?;
+    let size = current.to_logical::<f64>(scale);
     window.set_min_size(Some(smallest))?;
-    if size.width < smallest.width {
-        window.set_size(LogicalSize::new(smallest.width, size.height))?;
+    if size.width < smallest.width || size.height < smallest.height {
+        window.set_size(LogicalSize::new(
+            size.width.max(smallest.width),
+            size.height.max(smallest.height),
+        ))?;
     }
 
-    let room = page.size()?;
+    // Compute the target physical room directly instead of reading `page.size()`
+    // right after `window.set_size()`, which can lag before child auto-resize runs.
+    let room = target_room(window.inner_size().unwrap_or(current), smallest, scale);
     let chat = chat_width(room.width, *locked(&project.share));
     let (handle, asked) = (app.clone(), app.clone());
     let visit = Mutex::new(Visit {
@@ -249,6 +264,8 @@ fn create(app: &AppHandle, project: &Arc<Project>, url: Url) -> Result<()> {
         .initialization_script(PICK)
         .initialization_script_for_all_frames(LINKS)
         .auto_resize()
+        // The user's app may take dropped files itself.
+        .disable_drag_drop_handler()
         // The user is still in the chat.
         .focused(false)
         .devtools(true)
@@ -299,12 +316,22 @@ pub fn close(app: &AppHandle, project: &Project) -> Result<()> {
         return Ok(());
     };
     let page = page_of(app, project.id).context("The project was closed")?;
-    let (left, right) = (page.size()?, view.size()?);
+    let fallback = {
+        let (left, right) = (page.size()?, view.size()?);
+        PhysicalSize::new(left.width + right.width, left.height)
+    };
     view.close()?;
-    if let Some(window) = window_of(app, project.id) {
+    let room = if let Some(window) = window_of(app, project.id) {
         window.set_min_size(Some(LogicalSize::<f64>::from(crate::projects::SMALLEST)))?;
-    }
-    place(&page, 0, left.width + right.width, left.height)
+        window
+            .inner_size()
+            .ok()
+            .filter(|size| size.width > 0 && size.height > 0)
+            .unwrap_or(fallback)
+    } else {
+        fallback
+    };
+    place(&page, 0, room.width, room.height)
 }
 
 /// Move the divider to `x`, in the chat page's own pixels.
@@ -312,7 +339,10 @@ pub fn split(app: &AppHandle, project: &Project, x: f64) -> Result<()> {
     let preview = view(app, project.id).context("The preview is closed")?;
     let page = page_of(app, project.id).context("The project was closed")?;
     let (left, right) = (page.size()?, preview.size()?);
-    let room = PhysicalSize::new(left.width + right.width, left.height);
+    let room = window_of(app, project.id)
+        .and_then(|window| window.inner_size().ok())
+        .filter(|size| size.width > 0 && size.height > 0)
+        .unwrap_or_else(|| PhysicalSize::new(left.width + right.width, left.height));
     let scale = page.window().scale_factor()? * *locked(&project.zoom);
     let share = (x * scale / f64::from(room.width)).clamp(*SHARES.start(), *SHARES.end());
     *locked(&project.share) = share;
@@ -549,6 +579,18 @@ mod tests {
         assert_eq!(chat_width(1000, 0.99), 700);
         let (position, size) = right_of(PhysicalSize::new(1001, 700), 500);
         assert_eq!((position.x, size.width, size.height), (500, 501, 700));
+    }
+
+    #[test]
+    fn narrow_window_target_room_expands_to_scaled_minimum() {
+        let smallest = LogicalSize::<f64>::from(SMALLEST);
+        // Narrow 600x700 logical window at 2x Retina (1200x1400 physical) must
+        // expand to 1800x1400 before computing the split pane widths.
+        let room = target_room(PhysicalSize::new(1200, 1400), smallest, 2.0);
+        assert_eq!(room, PhysicalSize::new(1800, 1400));
+        // Wide window keeps its actual physical width and height.
+        let wide = target_room(PhysicalSize::new(2560, 1600), smallest, 2.0);
+        assert_eq!(wide, PhysicalSize::new(2560, 1600));
     }
 
     #[test]

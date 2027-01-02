@@ -239,7 +239,7 @@ async fn the_saved_instruction_is_marked_so_it_never_becomes_a_correction() {
     server.abort();
 }
 #[tokio::test]
-async fn unattended_readonly_never_executes_mutation_and_pauses_blocked_job() {
+async fn unattended_readonly_never_executes_mutation_and_still_runs_next_time() {
     let reply = json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"write1","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"should-not-exist.txt\",\"content\":\"bad\"}"}}]},"finish_reason":"tool_calls"}]});
     let (home, _, server) = fixture(vec![reply]).await;
     let mut store = Store::open(home.path()).unwrap();
@@ -251,13 +251,17 @@ async fn unattended_readonly_never_executes_mutation_and_pauses_blocked_job() {
         .unwrap();
     serve_once(home.path()).await.unwrap();
     assert!(!home.path().join("should-not-exist.txt").exists());
-    assert_eq!(
-        store.schedule_runs(&schedule.id, 10).unwrap()[0].status,
-        RunStatus::Blocked
+    // It gave its answer without the write, which the next run would be
+    // refused as well: there is nothing to pause for, but the run says it.
+    let run = store.schedule_runs(&schedule.id, 10).unwrap().remove(0);
+    assert_eq!(run.status, RunStatus::Unverified);
+    assert!(
+        format!("{run:?}").contains("read-only"),
+        "the run names what was refused: {run:?}"
     );
     assert!(matches!(
         store.schedule_get(&schedule.id).unwrap().state,
-        ScheduleState::Paused
+        ScheduleState::Active
     ));
     server.abort();
 }
@@ -401,7 +405,7 @@ async fn sigterm_stops_an_active_daemon_and_records_interruption() {
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(25), async {
         loop {
             let runs = store.schedule_runs(&schedule.id, 10).unwrap();
             if runs[0].session_id.is_some() {

@@ -24,6 +24,9 @@ use std::{collections::BTreeMap, fmt, path::Path};
 #[derive(Debug, Clone, Serialize)]
 pub struct ExtensionStatus {
     pub mcp_servers: Vec<McpServerStatus>,
+    /// Configuration warnings about no server listed here, such as one that
+    /// was skipped.
+    pub mcp_warnings: Vec<String>,
     pub skills: Vec<SkillMetadata>,
     pub skill_warnings: Vec<SkillWarning>,
     pub commands: Vec<CustomCommand>,
@@ -36,6 +39,7 @@ impl ExtensionStatus {
     /// Returns true when no extensions or warnings are present.
     pub fn is_empty(&self) -> bool {
         self.mcp_servers.is_empty()
+            && self.mcp_warnings.is_empty()
             && self.skills.is_empty()
             && self.skill_warnings.is_empty()
             && self.commands.is_empty()
@@ -77,6 +81,10 @@ impl ExtensionStatus {
                     lines.push(format!("      warning: {warning}"));
                 }
             }
+        }
+
+        for warning in &self.mcp_warnings {
+            lines.push(format!("  ! {warning}"));
         }
 
         lines.push(format!("Skills ({}):", self.skills.len()));
@@ -219,6 +227,11 @@ impl ExtensionRuntime {
         self
     }
 
+    /// The underlying [`McpManager`], to add servers before it is used.
+    pub fn mcp_mut(&mut self) -> &mut McpManager {
+        &mut self.mcp
+    }
+
     /// Access the underlying [`McpManager`].
     pub fn mcp(&self) -> &McpManager {
         &self.mcp
@@ -345,8 +358,21 @@ impl ExtensionRuntime {
     /// Snapshot status of all configured MCP servers and discovered skills for
     /// diagnostics, `doctor`, or CLI inspection.
     pub async fn list_status(&self) -> ExtensionStatus {
+        let mcp_servers = self.mcp.server_statuses().await;
+        let mcp_warnings = self
+            .mcp
+            .config_warnings()
+            .iter()
+            .filter(|warning| {
+                !mcp_servers
+                    .iter()
+                    .any(|server| server.warnings.contains(warning))
+            })
+            .cloned()
+            .collect();
         ExtensionStatus {
-            mcp_servers: self.mcp.server_statuses().await,
+            mcp_servers,
+            mcp_warnings,
             skills: self.skills.list().into_iter().cloned().collect(),
             skill_warnings: self.skills.warnings().to_vec(),
             commands: self.commands.list().into_iter().cloned().collect(),

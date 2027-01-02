@@ -328,7 +328,13 @@ fn plan_records(
         };
         match workspace.validate_restore_target(&path) {
             Ok(target) => {
-                let present = std::fs::symlink_metadata(&target).is_ok().then_some(target);
+                // A folder standing where the command removed a file counts as
+                // nothing there: it goes if it is empty by the time the file
+                // comes back, and the undo says so if it is not.
+                let replaced = matches!((&before, &after), (Entry::File { .. }, Entry::Absent));
+                let present = std::fs::symlink_metadata(&target)
+                    .is_ok_and(|meta| !(replaced && meta.is_dir()))
+                    .then_some(target);
                 found.push((path, before, after, present));
             }
             Err(error) => plan
@@ -411,7 +417,11 @@ pub(super) fn apply(workspace: &Workspace, plan: ShellPlan, report: &mut FileRes
         return;
     };
     let save_all = plan.restores.iter().filter(|r| r.saves_current).count() <= MAX_SAVED_COPIES;
-    for restore in plan.restores {
+    // What the commands created goes first: it may sit in a folder where a file
+    // has to come back, or be a file where a folder has to.
+    let mut restores = plan.restores;
+    restores.sort_by_key(|restore| !matches!(restore.before, Entry::Absent));
+    for restore in restores {
         let path = restore.path.clone();
         if let Err(error) = apply_one(workspace, &repo, restore, save_all, report) {
             report

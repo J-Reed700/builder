@@ -265,6 +265,14 @@ async fn run_loop<P: Provider, S: Repositories>(
         window,
         emit,
     );
+    if allow_subagents && let Some(extensions) = &access.agent().extensions {
+        for (key, problem) in extensions.mcp().problems().await {
+            let key = ("mcp".to_owned(), key);
+            if access.agent().notes_shown.first_time(&key, "problem") {
+                emit(AgentEvent::MemoryNotice(problem));
+            }
+        }
+    }
     Box::pin(
         Turn {
             access,

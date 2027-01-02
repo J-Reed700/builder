@@ -5,10 +5,18 @@
 /// asked for: the per-round context packet, continuation nudges and notes.
 pub const RUNTIME_PREFIX: &str = "[Buildog runtime";
 
-/// Every prefix a saved runtime note may start with: [`RUNTIME_PREFIX`], and
-/// the one written before Builder was renamed, which migrated chats still hold.
+/// Start of the notes an automated workflow (`/plan execute --auto`) writes:
+/// the handoff that opens each stage, and the reminder to hand off.
+pub const WORKFLOW_PREFIX: &str = "[Automated workflow";
+
+/// Start of the note that opens a stage of an automated workflow.
+pub const WORKFLOW_HANDOFF_PREFIX: &str = "[Automated workflow handoff";
+
+/// Every prefix a saved runtime note may start with: [`RUNTIME_PREFIX`], the
+/// one written before Builder was renamed, which migrated chats still hold,
+/// and an automated workflow's.
 /// Code that recognises a note uses this or [`is_runtime_note`].
-pub const RUNTIME_PREFIXES: [&str; 2] = [RUNTIME_PREFIX, "[Builder runtime"];
+pub const RUNTIME_PREFIXES: [&str; 3] = [RUNTIME_PREFIX, "[Builder runtime", WORKFLOW_PREFIX];
 
 /// Whether the runtime, not the user, wrote this user-role message.
 pub fn is_runtime_note(content: &str) -> bool {
@@ -54,6 +62,7 @@ mod tests {
         for marker in [
             RUNTIME_PREFIXES[0],
             RUNTIME_PREFIXES[1],
+            RUNTIME_PREFIXES[2],
             MEMORY_SNAPSHOT_HEADER,
             ATTACHMENT_HEADER,
             SCHEDULED_PROMPT_HEADER,

@@ -289,11 +289,16 @@ pub(crate) fn describe_transport_error(
     };
     if is_refused && !managed_local && builder_config::host::is_local_url(base_url) {
         format!(
-            "{base} — no local model server is listening; start one or run `buildog local setup`"
+            "{base} — no local model server is listening; start one, run `buildog local setup`, or connect a hosted API with `buildog config connect <preset> --default`"
         )
     } else {
         base
     }
+}
+
+/// Whether `error` is a connection refusal to a local endpoint URL.
+pub(crate) fn is_local_connection_refused(error: &reqwest::Error, base_url: &str) -> bool {
+    connection_refused(error) && builder_config::host::is_local_url(base_url)
 }
 
 /// Asks for the kind of error, since its text differs between systems.
@@ -341,6 +346,10 @@ mod transport_error_tests {
         // Every system words the refusal its own way, and gives its number.
         assert!(described.contains("(os error "), "{described}");
         assert!(described.contains("buildog local setup"), "{described}");
+        assert!(
+            described.contains("buildog config connect <preset> --default"),
+            "{described}"
+        );
         assert!(!described.contains(&port.to_string()), "{described}");
         assert!(!described.contains("never"), "{described}");
     }

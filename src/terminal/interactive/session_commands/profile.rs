@@ -125,7 +125,7 @@ pub(in crate::interactive) fn handle_connect_command(
     let args = split_args(arg_str)?;
     ensure!(args.len() <= 2, "Usage: /connect [preset [name]]");
     let Some(preset) = args.first() else {
-        commands::config::print_presets("/connect");
+        commands::config::print_presets("/connect <preset> [name]");
         return Ok(());
     };
     let ((preset, name), warning) = state.config.update(&state.config_home, None, |latest| {

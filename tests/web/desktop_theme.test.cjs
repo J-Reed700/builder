@@ -6,10 +6,12 @@ const { createRoot } = require('react-dom/client');
 describe('Tauri 2 Native Desktop Bridge & Studio Theme', () => {
   let desktop;
   let themeMod;
+  let platformMod;
 
   beforeAll(async () => {
     desktop = await import('../../web/src/lib/desktop.ts');
     themeMod = await import('../../web/src/lib/theme.ts');
+    platformMod = await import('../../web/src/lib/platform.ts');
   });
 
   afterEach(() => {
@@ -26,6 +28,7 @@ describe('Tauri 2 Native Desktop Bridge & Studio Theme', () => {
 
     // No-op guards when not inside desktop page
     await desktop.pageTheme(true, true);
+    await desktop.startTheme(true, true);
     await desktop.pageActivity(1, false);
     expect(await desktop.previewDetectPorts()).toEqual({ urls: [] });
     await expect(desktop.startProjects()).rejects.toThrow(
@@ -49,6 +52,11 @@ describe('Tauri 2 Native Desktop Bridge & Studio Theme', () => {
     await desktop.startPinProject('/repo', true);
     await desktop.startRemoveProject('/repo');
     await desktop.startReveal('/repo');
+    await desktop.startTheme(true, true);
+    expect(tauriCalls).toContainEqual([
+      'start_theme',
+      { light: true, remember: true },
+    ]);
     await expect(desktop.invokeDesktop('fail_str')).rejects.toThrow(
       'raw tauri error',
     );
@@ -225,5 +233,108 @@ describe('Tauri 2 Native Desktop Bridge & Studio Theme', () => {
     setSpy.mockRestore();
     window.matchMedia = origMatch;
     document.body.innerHTML = '';
+  });
+
+  test('useStudioTheme syncs start_theme when running in Tauri Launcher window without buildogDesktop (P1-10)', async () => {
+    let rejectStartTheme = false;
+    const invoke = jest.fn(async (cmd) => {
+      if (cmd === 'start_theme' && rejectStartTheme) {
+        throw new Error('launcher closing');
+      }
+      return null;
+    });
+    window.__TAURI_INTERNALS__ = { invoke };
+
+    let current = null;
+    function Probe() {
+      current = themeMod.useStudioTheme();
+      return React.createElement('span', null, current.theme);
+    }
+
+    document.documentElement.setAttribute('data-theme', 'dark');
+    const div = document.createElement('div');
+    document.body.appendChild(div);
+    let root;
+    await act(async () => {
+      root = createRoot(div);
+      root.render(React.createElement(Probe));
+    });
+    expect(invoke).toHaveBeenCalledWith('start_theme', {
+      light: false,
+      remember: false,
+    });
+
+    await act(async () => {
+      current.toggleTheme();
+    });
+    expect(current.theme).toBe('light');
+    expect(invoke).toHaveBeenCalledWith('start_theme', {
+      light: true,
+      remember: true,
+    });
+
+    rejectStartTheme = true;
+    await act(async () => {
+      current.toggleTheme();
+    });
+    expect(current.theme).toBe('dark');
+
+    await act(async () => {
+      root.unmount();
+    });
+    document.body.innerHTML = '';
+
+    // Default fallback to dark when no stored theme, no data-theme attribute, and matchMedia is false
+    localStorage.clear();
+    document.documentElement.removeAttribute('data-theme');
+    delete window.__TAURI_INTERNALS__;
+    const origMatch = window.matchMedia;
+    window.matchMedia = () => ({ matches: false });
+    const div2 = document.createElement('div');
+    document.body.appendChild(div2);
+    await act(async () => {
+      root = createRoot(div2);
+      root.render(React.createElement(Probe));
+    });
+    expect(current.theme).toBe('dark');
+    await act(async () => {
+      root.unmount();
+    });
+    window.matchMedia = origMatch;
+    document.body.innerHTML = '';
+  });
+
+  test('platform helpers format OS-aware reveal labels and modifier shortcuts (P2-5)', () => {
+    expect(platformMod.detectClientPlatform('MacIntel', '')).toBe('mac');
+    expect(platformMod.detectClientPlatform('', 'Darwin/24.0')).toBe('mac');
+    expect(platformMod.detectClientPlatform('Win32', '')).toBe('windows');
+    expect(platformMod.detectClientPlatform('Linux x86_64', '')).toBe('linux');
+    expect(platformMod.isMacPlatform('MacIntel', '')).toBe(true);
+    expect(platformMod.isMacPlatform('Linux', '')).toBe(false);
+
+    expect(platformMod.revealInFileManagerLabel('mac')).toBe('Reveal in Finder');
+    expect(platformMod.revealInFileManagerLabel('windows')).toBe(
+      'Reveal in Explorer',
+    );
+    expect(platformMod.revealInFileManagerLabel('linux')).toBe(
+      'Show in File Manager',
+    );
+    expect(typeof platformMod.revealInFileManagerLabel()).toBe('string');
+
+    expect(platformMod.revealWorkspaceLabel('mac')).toBe(
+      'Reveal Workspace in Finder',
+    );
+    expect(platformMod.revealWorkspaceLabel('windows')).toBe(
+      'Reveal Workspace in Explorer',
+    );
+    expect(platformMod.revealWorkspaceLabel('linux')).toBe(
+      'Show Workspace in File Manager',
+    );
+    expect(typeof platformMod.revealWorkspaceLabel()).toBe('string');
+
+    expect(platformMod.formatShortcut('K', 'mac')).toBe('⌘K');
+    expect(platformMod.formatShortcut('K', 'windows')).toBe('Ctrl+K');
+    expect(platformMod.formatShortcut('K', 'linux')).toBe('Ctrl+K');
+    expect(typeof platformMod.formatShortcut('K')).toBe('string');
   });
 });

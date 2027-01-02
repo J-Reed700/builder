@@ -326,23 +326,60 @@ async fn get_mcp_manager(shared: &Shared) -> Result<Arc<McpManager>, ApiError> {
 }
 
 async fn list_apps(State(shared): State<Arc<Shared>>) -> Response {
-    let manager = match get_mcp_manager(&shared).await {
-        Ok(manager) => manager,
-        Err(error) => return error.into_response(),
+    let deadline = tokio::time::Instant::now() + MCP_CALL_TIMEOUT;
+    let manager = match tokio::time::timeout_at(deadline, get_mcp_manager(&shared)).await {
+        Ok(Ok(manager)) => manager,
+        Ok(Err(error)) => return error.into_response(),
+        Err(_) => {
+            return ApiError::timed_out(format!(
+                "MCP servers did not respond within {} seconds",
+                MCP_CALL_TIMEOUT.as_secs()
+            ))
+            .into_response();
+        }
     };
     if !manager.has_enabled_servers() {
         return Json(json!({ "apps": [], "errors": [] })).into_response();
     }
 
-    let (resources, mut errors) = manager.discover_ui_apps().await;
+    let (resources, mut errors) =
+        match tokio::time::timeout_at(deadline, manager.discover_ui_apps()).await {
+            Ok(result) => result,
+            Err(_) => {
+                return ApiError::timed_out(format!(
+                    "MCP app discovery timed out after {} seconds",
+                    MCP_CALL_TIMEOUT.as_secs()
+                ))
+                .into_response();
+            }
+        };
     // The links between tools and apps come with each server's list of tools.
-    let servers: BTreeSet<&str> = resources.iter().map(|app| app.server.as_str()).collect();
-    for server in servers {
-        if let Err(error) = manager.list_tools(server).await {
-            errors.push((server.to_owned(), format!("{error:#}")));
+    // Query each server concurrently within the remaining request budget.
+    let servers: BTreeSet<String> = resources.iter().map(|app| app.server.clone()).collect();
+    let tool_results = futures_util::future::join_all(servers.into_iter().map(|server| {
+        let manager = Arc::clone(&manager);
+        async move {
+            let outcome = tokio::time::timeout_at(deadline, manager.list_tools(&server)).await;
+            (server, outcome)
+        }
+    }))
+    .await;
+    for (server, outcome) in tool_results {
+        match outcome {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => errors.push((server, format!("{error:#}"))),
+            Err(_) => errors.push((
+                server,
+                format!(
+                    "Timed out listing tools after {} seconds",
+                    MCP_CALL_TIMEOUT.as_secs()
+                ),
+            )),
         }
     }
-    let tool_links = manager.ui_tool_links().await;
+    let tool_links = tokio::time::timeout_at(deadline, manager.ui_tool_links())
+        .await
+        .unwrap_or_default();
     let mut tools_by_app: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
     for ((server, tool), uri) in tool_links {
         tools_by_app.entry((server, uri)).or_default().push(tool);
@@ -368,7 +405,10 @@ async fn list_apps(State(shared): State<Arc<Shared>>) -> Response {
 
     let safe_errors: Vec<Value> = errors
         .into_iter()
-        .map(|(server, msg)| json!({ "server": server, "error": redact_secrets(&msg) }))
+        .map(|(server, msg)| {
+            let safe = shared.paths.scrub(&redact_secrets(&msg));
+            json!({ "server": server, "error": safe })
+        })
         .collect();
 
     Json(json!({ "apps": apps, "errors": safe_errors })).into_response()
@@ -395,17 +435,33 @@ async fn read_resource(
             "MCP App resource URI must start with ui://",
         );
     }
-    let manager = match get_mcp_manager(&shared).await {
-        Ok(manager) => manager,
-        Err(error) => return error.into_response(),
-    };
-    let contents = match manager.read_resource(&query.server, uri).await {
-        Ok(contents) => contents,
-        Err(error) => {
-            return ApiError::conflict(redact_secrets(&format!("{error:#}")).into_owned())
-                .into_response();
+    let deadline = tokio::time::Instant::now() + MCP_CALL_TIMEOUT;
+    let manager = match tokio::time::timeout_at(deadline, get_mcp_manager(&shared)).await {
+        Ok(Ok(manager)) => manager,
+        Ok(Err(error)) => return error.into_response(),
+        Err(_) => {
+            return ApiError::timed_out(format!(
+                "MCP servers did not respond within {} seconds",
+                MCP_CALL_TIMEOUT.as_secs()
+            ))
+            .into_response();
         }
     };
+    let contents =
+        match tokio::time::timeout_at(deadline, manager.read_resource(&query.server, uri)).await {
+            Ok(Ok(contents)) => contents,
+            Ok(Err(error)) => {
+                return ApiError::conflict(redact_secrets(&format!("{error:#}")).into_owned())
+                    .into_response();
+            }
+            Err(_) => {
+                return ApiError::timed_out(format!(
+                    "Reading MCP app resource timed out after {} seconds",
+                    MCP_CALL_TIMEOUT.as_secs()
+                ))
+                .into_response();
+            }
+        };
 
     let mut truncated = false;
     let mut items = Vec::with_capacity(contents.len());
@@ -961,6 +1017,7 @@ mod tests {
                     role_pending: false,
                     stall_handoff: 0,
                     workflow: None,
+                    ..RoutingRecord::default()
                 },
             )
             .unwrap();
@@ -1086,6 +1143,57 @@ mod tests {
     /// timers to run out is the one the page would have met.
     #[cfg(unix)]
     #[tokio::test(start_paused = true)]
+    async fn stalled_mcp_server_times_out_list_apps_and_read_resource_before_auth_limit() {
+        let ws = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let cfg = tempfile::tempdir().unwrap();
+        std::fs::write(
+            cfg.path().join("mcp.json"),
+            r#"{"mcpServers":{"hang":{"command":"sleep","args":["60"]}}}"#,
+        )
+        .unwrap();
+        let control = test_shared(ws.path(), home.path(), cfg.path());
+
+        let started = tokio::time::Instant::now();
+        let list_resp = list_apps(State(control.shared.clone())).await;
+        let (list_status, list_body) = read(list_resp).await;
+        assert_eq!(list_status, StatusCode::GATEWAY_TIMEOUT, "{list_body}");
+        assert!(
+            list_body["error"]
+                .as_str()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .contains("timed out"),
+            "{list_body}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+
+        let started = tokio::time::Instant::now();
+        let res_resp = read_resource(
+            State(control.shared.clone()),
+            Query(ResourceQuery {
+                server: "hang".into(),
+                uri: "ui://hang/main".into(),
+            }),
+        )
+        .await;
+        let (res_status, res_body) = read(res_resp).await;
+        assert_eq!(res_status, StatusCode::GATEWAY_TIMEOUT, "{res_body}");
+        assert!(
+            res_body["error"]
+                .as_str()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .contains("timed out"),
+            "{res_body}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+
+        control.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
     async fn slow_hooks_end_a_call_before_the_page_gives_up_on_it() {
         let ws = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
@@ -1128,6 +1236,7 @@ mod tests {
                     role_pending: false,
                     stall_handoff: 0,
                     workflow: None,
+                    ..RoutingRecord::default()
                 };
                 store.save_routing(session, &record).unwrap();
             }),

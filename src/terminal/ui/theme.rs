@@ -803,6 +803,18 @@ pub fn set_preset(preset: ThemePreset) {
     OVERRIDE_PRESET.store(preset as u8, Ordering::Relaxed);
 }
 
+/// Start with the theme saved by an earlier `/theme`, unless `BUILDOG_THEME`
+/// names one for this process.
+pub fn start_with_saved(saved: Option<&str>) {
+    let chosen =
+        std::env::var("BUILDOG_THEME").is_ok_and(|name| ThemePreset::parse(&name).is_some());
+    if let Some(preset) = saved.and_then(ThemePreset::parse)
+        && !chosen
+    {
+        set_preset(preset);
+    }
+}
+
 /// Active preset name for display in `/theme` and the sidebar.
 pub fn current_preset() -> ThemePreset {
     current().preset

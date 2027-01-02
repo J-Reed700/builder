@@ -51,6 +51,9 @@ pub struct StaticChecks<'a> {
     pub profile_name: &'a str,
     pub workspace: &'a Workspace,
     pub config_home: &'a Path,
+    /// Start the MCP servers to see whether they work. Without it the report
+    /// only lists them.
+    pub connect_mcp: bool,
 }
 
 /// The program an MCP server is started with, without its path or arguments.
@@ -100,16 +103,25 @@ pub async fn static_checks(input: StaticChecks<'_>) -> StaticReport {
             format!("configuration error: {error:#}"),
         )),
         Result::Ok(extensions) => {
+            if input.connect_mcp {
+                extensions.mcp_tool_definitions().await;
+            }
             let status = extensions.list_status().await;
+            extensions.shutdown().await;
             if status.is_empty() {
                 return StaticReport {
                     checks,
                     extensions: None,
                 };
             }
+            let trouble = !status.mcp_warnings.is_empty()
+                || status
+                    .mcp_servers
+                    .iter()
+                    .any(|server| server.last_error.is_some() || !server.warnings.is_empty());
             checks.push(Check::new(
                 "extensions",
-                Ok,
+                if trouble { Warn } else { Ok },
                 format!(
                     "{} MCP servers, {} skills",
                     status.mcp_servers.len(),
@@ -124,7 +136,7 @@ pub async fn static_checks(input: StaticChecks<'_>) -> StaticReport {
                 } else if server.connected {
                     ("connected", Ok)
                 } else {
-                    ("idle", Ok)
+                    ("starts with the first message", Ok)
                 };
                 checks.push(Check::new(
                     &format!("mcp server {}", server.name),

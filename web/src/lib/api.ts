@@ -154,6 +154,20 @@ function createTimeoutSignal(ms: number, upstream?: AbortSignal): AbortSignal | 
   return upstream ?? timeout;
 }
 
+/**
+ * The body of a reply. One that is cut off, as when the page reloads or the
+ * connection drops, is an error even after a 200: the caller would otherwise
+ * read a reply with nothing in it as the host's answer.
+ */
+async function replyBody(response: Response): Promise<Record<string, unknown>> {
+  try {
+    return (await response.json()) as Record<string, unknown>;
+  } catch {
+    if (response.ok) throw new Error("The host's reply was cut off");
+    return { error: `Host returned HTTP ${response.status}` };
+  }
+}
+
 export async function apiRequest<T>(
   path: string,
   body?: unknown,
@@ -176,12 +190,7 @@ export async function apiRequest<T>(
     cache: 'no-store',
   });
 
-  const payload = (await response
-    .json()
-    .catch(() => ({ error: `Host returned HTTP ${response.status}` }))) as Record<
-    string,
-    unknown
-  >;
+  const payload = await replyBody(response);
 
   if (epoch !== connectionEpoch) {
     throw new ApiError('Connection changed', 499, payload);
@@ -230,10 +239,9 @@ export async function createGatewayInvitation(): Promise<GatewayInvitationRespon
     signal: createTimeoutSignal(REQUEST_TIMEOUT_MS),
     cache: 'no-store',
   });
-  const payload = (await response.json().catch(() => ({}))) as Record<
-    string,
-    unknown
-  >;
+  const payload = response.ok
+    ? await replyBody(response)
+    : ((await response.json().catch(() => ({}))) as Record<string, unknown>);
   if (!response.ok) {
     throw new ApiError(
       (typeof payload.error === 'string' && payload.error) ||
@@ -561,29 +569,34 @@ export function previewScheduleCadence(
 
 export function createSchedule(
   request: CreateScheduleRequest,
-): Promise<ScheduleItem> {
-  return apiRequest<ScheduleItem>('schedules', request);
+): Promise<ScheduleItem & { scheduler_running?: boolean }> {
+  return apiRequest<ScheduleItem & { scheduler_running?: boolean }>(
+    'schedules',
+    request,
+  );
 }
 
 export function manageSchedule(
   id: string,
   request: ManageScheduleRequest,
-): Promise<ScheduleItem & { deleted?: boolean }> {
-  return apiRequest<ScheduleItem & { deleted?: boolean }>(
-    `schedules/${encodeURIComponent(id)}`,
-    request,
-  );
+): Promise<ScheduleItem & { deleted?: boolean; scheduler_running?: boolean }> {
+  return apiRequest<
+    ScheduleItem & { deleted?: boolean; scheduler_running?: boolean }
+  >(`schedules/${encodeURIComponent(id)}`, request);
 }
 
 export function getMemories(params?: {
   workspace?: string | null;
   query?: string;
+  signal?: AbortSignal;
 }): Promise<MemoriesListResponse> {
   const query = buildQuery({
     workspace: params?.workspace,
     query: params?.query,
   });
-  return apiRequest<MemoriesListResponse>(`memories${query}`);
+  return apiRequest<MemoriesListResponse>(`memories${query}`, undefined, {
+    signal: params?.signal,
+  });
 }
 
 export function mutateMemory(request: MemoryMutationRequest): Promise<{

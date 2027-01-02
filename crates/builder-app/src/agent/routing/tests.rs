@@ -1236,6 +1236,7 @@ fn a_record_from_a_profile_with_more_roles_resumes_as_implementation() {
             max_review_cycles: 3,
             has_reviewer: true,
         }),
+        ..RoutingRecord::default()
     };
     router.restore(&saved);
     let record = router.record();
@@ -1341,6 +1342,7 @@ fn a_workflow_stage_whose_switch_did_not_happen_is_routed_to_again() {
         role_pending: false,
         stall_handoff: 0,
         workflow: workflow(stage),
+        ..RoutingRecord::default()
     };
     let rework = WorkflowStage::Implementing { cycle: 2 };
     let review = WorkflowStage::Reviewing { cycle: 1 };

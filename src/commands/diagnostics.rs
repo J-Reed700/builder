@@ -131,8 +131,13 @@ fn terminal_line(
         ("endpoint", _) => format!("  endpoint: {}", ui::safe(endpoint)),
         ("workspace notice", _) => format!("! {detail}"),
         ("extensions", CheckStatus::Fail) => format!("! extensions {detail}"),
-        ("extensions", _) => format!(
-            "✓ extensions:\n{}",
+        ("extensions", status) => format!(
+            "{} extensions:\n{}",
+            if status == CheckStatus::Ok {
+                "✓"
+            } else {
+                "!"
+            },
             ui::safe(&extensions.map(ExtensionStatus::render).unwrap_or_default())
         ),
         _ => return None,
@@ -252,6 +257,7 @@ pub(crate) async fn run(
                 profile_name,
                 workspace: &workspace,
                 config_home,
+                connect_mcp: true,
             },
         )
         .await;

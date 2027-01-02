@@ -426,3 +426,22 @@ fn a_workspace_without_its_own_repository_records_nothing() {
     assert!(!record_before(&nested, "s1", 1, Vec::new()).unwrap());
     assert!(!nested.join(".buildog").exists());
 }
+
+#[test]
+fn undo_puts_a_file_back_where_a_command_made_a_folder() {
+    let mut fx = Fixture::new(&[("a.txt", "original"), ("b.txt", "other")]);
+    let turn = fx.prompt();
+    fx.shell(turn, |dir| {
+        for name in ["a.txt", "b.txt"] {
+            std::fs::remove_file(dir.join(name)).unwrap();
+            std::fs::create_dir_all(dir.join(name).join("deep")).unwrap();
+            std::fs::write(dir.join(name).join("deep/in"), "new").unwrap();
+        }
+    });
+    fx.write("b.txt/mine", "the user's own");
+    let outcome = fx.undo(1);
+    assert_eq!(fx.read("a.txt"), "original");
+    // A folder someone has used since stays, and the undo says so.
+    assert_eq!(fx.read("b.txt/mine"), "the user's own");
+    assert!(warned(&outcome, &["b.txt", "folder"]), "{outcome:?}");
+}

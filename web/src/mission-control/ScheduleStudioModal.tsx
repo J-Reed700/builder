@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   CalendarClock,
   CheckCircle2,
   ChevronDown,
@@ -117,11 +118,18 @@ export function ScheduleStudioModal({
   const [modelSource, setModelSource] = useState<ModelSource>('server');
 
   const [schedules, setSchedules] = useState<ScheduleItem[]>([]);
+  // Whether a scheduler is running to start these (the desktop app runs none).
+  const [schedulerRunning, setSchedulerRunning] = useState<boolean | null>(
+    null,
+  );
   const [loadingSchedules, setLoadingSchedules] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [expandedRunsId, setExpandedRunsId] = useState<string | null>(null);
   const [preview, setPreview] = useState<SchedulePreviewResponse | null>(null);
+  const selectedModelRef = useRef(selectedModel);
+  selectedModelRef.current = selectedModel;
+  const isReadOnlyHost = approvalCeiling === 'read-only';
 
   const effectiveProfileName =
     selectedProfile === '__default__' ? defaultProfile : selectedProfile;
@@ -202,7 +210,7 @@ export function ScheduleStudioModal({
         const resolved = resolveServerFirstModels({
           response: res,
           configuredFallback: profileObj?.model,
-          currentSelection: selectedModel || null,
+          currentSelection: selectedModelRef.current || null,
         });
         setModels(resolved.models);
         setModelSource(resolved.source);
@@ -211,7 +219,7 @@ export function ScheduleStudioModal({
         const resolved = resolveServerFirstModels({
           response: null,
           configuredFallback: profileObj?.model,
-          currentSelection: selectedModel || null,
+          currentSelection: selectedModelRef.current || null,
           error: err instanceof Error ? err.message : 'Model discovery failed',
         });
         setModels(resolved.models);
@@ -222,14 +230,7 @@ export function ScheduleStudioModal({
     return () => {
       cancelled = true;
     };
-  }, [
-    open,
-    effectiveProfileName,
-    profiles,
-    demoMode,
-    fallbackModels,
-    selectedModel,
-  ]);
+  }, [open, effectiveProfileName, profiles, demoMode, fallbackModels]);
 
   const refreshSchedules = useCallback(async () => {
     if (demoMode) {
@@ -267,6 +268,11 @@ export function ScheduleStudioModal({
     try {
       const res = await getSchedules(workspace);
       setSchedules(res.schedules ?? []);
+      setSchedulerRunning(
+        typeof res.scheduler_running === 'boolean'
+          ? res.scheduler_running
+          : null,
+      );
     } catch (err) {
       pushToast({
         tone: 'error',
@@ -278,12 +284,6 @@ export function ScheduleStudioModal({
     }
   }, [demoMode, workspace, pushToast, timezone, defaultProfile, fallbackModels]);
 
-  useEffect(() => {
-    if (open) {
-      void refreshSchedules();
-    }
-  }, [open, refreshSchedules]);
-
   const resetForm = useCallback(() => {
     setEditingId(null);
     setName('');
@@ -294,9 +294,22 @@ export function ScheduleStudioModal({
     setMode('weekly');
     setTimeOfDay('09:00');
     setWeekdays([1, 2, 3, 4, 5]);
+    setOnceLocal(defaultOnceDatetimeLocal());
   }, []);
 
+  useEffect(() => {
+    if (open) {
+      setOnceLocal(defaultOnceDatetimeLocal());
+      void refreshSchedules();
+    } else {
+      resetForm();
+      setConfirmDeleteId(null);
+      setExpandedRunsId(null);
+    }
+  }, [open, refreshSchedules, resetForm]);
+
   const populateForEdit = (item: ScheduleItem) => {
+    if (isReadOnlyHost) return;
     setEditingId(item.id);
     setName(item.name ?? '');
     setPrompt(item.prompt);
@@ -438,6 +451,7 @@ export function ScheduleStudioModal({
     item: ScheduleItem,
     action: 'pause' | 'resume' | 'delete' | 'run_now',
   ) => {
+    if (isReadOnlyHost) return;
     if (demoMode) {
       if (action === 'delete') {
         setSchedules((prev) => prev.filter((s) => s.id !== item.id));
@@ -455,13 +469,29 @@ export function ScheduleStudioModal({
     }
 
     try {
-      await manageSchedule(item.id, { action });
+      const res = await manageSchedule(item.id, { action });
+      const effectiveRunning =
+        typeof res?.scheduler_running === 'boolean'
+          ? res.scheduler_running
+          : schedulerRunning;
+      if (typeof res?.scheduler_running === 'boolean') {
+        setSchedulerRunning(res.scheduler_running);
+      }
       if (action === 'run_now') {
-        pushToast({
-          tone: 'success',
-          title: 'Schedule queued to run now',
-          description: item.name || item.cadence,
-        });
+        if (effectiveRunning === false) {
+          pushToast({
+            tone: 'warning',
+            title: 'Run queued — scheduler daemon is not running',
+            description:
+              'Start `buildog daemon` so queued runs execute.',
+          });
+        } else {
+          pushToast({
+            tone: 'success',
+            title: 'Schedule queued to run now',
+            description: item.name || item.cadence,
+          });
+        }
       }
       setConfirmDeleteId(null);
       await refreshSchedules();
@@ -491,6 +521,21 @@ export function ScheduleStudioModal({
       }
     >
       <div className="flex flex-col gap-5">
+        {schedulerRunning === false && (
+          <div
+            id="schedules-daemon-warning"
+            role="status"
+            className="flex items-start gap-2.5 rounded-xl border border-amber-line bg-amber-soft/75 px-3.5 py-2.5 text-xs text-amber"
+          >
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+            <span className="leading-relaxed">
+              No scheduler daemon is running — start{' '}
+              <code className="font-mono font-semibold">buildog daemon</code>{' '}
+              so scheduled runs execute.
+            </span>
+          </div>
+        )}
+
         <section className="rounded-xl border border-line-strong bg-bg-subtle/65 p-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
@@ -546,6 +591,9 @@ export function ScheduleStudioModal({
               onValueChange={(nextMode) => {
                 if (nextMode === 'cron' && mode !== 'cron') {
                   setCronText(builtCadence);
+                }
+                if (nextMode === 'once' && mode !== 'once') {
+                  setOnceLocal(defaultOnceDatetimeLocal());
                 }
                 setMode(nextMode);
               }}
@@ -950,6 +998,12 @@ export function ScheduleStudioModal({
                       <Button
                         variant="secondary"
                         size="xs"
+                        disabled={isReadOnlyHost}
+                        title={
+                          isReadOnlyHost
+                            ? 'Host is locked to read-only mode'
+                            : undefined
+                        }
                         leftIcon={<Zap className="h-3 w-3 text-accent" />}
                         onClick={() => void handleAction(sched, 'run_now')}
                       >
@@ -958,6 +1012,12 @@ export function ScheduleStudioModal({
                       <Button
                         variant="ghost"
                         size="xs"
+                        disabled={isReadOnlyHost}
+                        title={
+                          isReadOnlyHost
+                            ? 'Host is locked to read-only mode'
+                            : undefined
+                        }
                         leftIcon={<Edit3 className="h-3 w-3" />}
                         onClick={() => populateForEdit(sched)}
                       >
@@ -966,6 +1026,12 @@ export function ScheduleStudioModal({
                       <Button
                         variant="ghost"
                         size="xs"
+                        disabled={isReadOnlyHost}
+                        title={
+                          isReadOnlyHost
+                            ? 'Host is locked to read-only mode'
+                            : undefined
+                        }
                         leftIcon={
                           isPaused ? (
                             <Play className="h-3 w-3" />
@@ -979,18 +1045,33 @@ export function ScheduleStudioModal({
                       >
                         {isPaused ? 'Resume' : 'Pause'}
                       </Button>
-                      {isConfirmingDelete ? (
-                        <Button
-                          variant="danger"
-                          size="xs"
-                          onClick={() => void handleAction(sched, 'delete')}
-                        >
-                          Confirm delete
-                        </Button>
+                      {isConfirmingDelete && !isReadOnlyHost ? (
+                        <div className="flex items-center gap-1">
+                          <Button
+                            variant="danger"
+                            size="xs"
+                            onClick={() => void handleAction(sched, 'delete')}
+                          >
+                            Confirm delete
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            onClick={() => setConfirmDeleteId(null)}
+                          >
+                            Cancel
+                          </Button>
+                        </div>
                       ) : (
                         <Button
                           variant="ghost"
                           size="xs"
+                          disabled={isReadOnlyHost}
+                          title={
+                            isReadOnlyHost
+                              ? 'Host is locked to read-only mode'
+                              : undefined
+                          }
                           leftIcon={<Trash2 className="h-3 w-3 text-rose" />}
                           onClick={() => setConfirmDeleteId(sched.id)}
                         >

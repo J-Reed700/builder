@@ -36,6 +36,12 @@ pub(super) fn authorize(profile: &Profile, headers: &mut HeaderMap) -> Result<()
             &format!("Bearer {}", key.trim()),
             "API key",
         )?;
+    } else if let Some(var) = builder_config::default_api_key_envs_for_profile(profile).first() {
+        // A vendor's own host always wants a key; any other may not.
+        anyhow::bail!(
+            "No API key for {}. Set {var}, or configure api_key / api_key_env on the profile",
+            profile.base_url
+        );
     }
     Ok(())
 }
@@ -251,11 +257,11 @@ fn effective_reasoning_on(
 /// snapshots, and attachment headers) do not begin a new user turn; scheduled
 /// task prompts do.
 fn is_ephemeral_runtime_user_message(message: &Message) -> bool {
+    use builder_core::domain::markers::{WORKFLOW_HANDOFF_PREFIX, is_non_turn_user_marker};
     message.role == Role::User
-        && message
-            .content
-            .as_deref()
-            .is_some_and(builder_core::domain::markers::is_non_turn_user_marker)
+        && message.content.as_deref().is_some_and(|text| {
+            is_non_turn_user_marker(text) && !text.starts_with(WORKFLOW_HANDOFF_PREFIX)
+        })
 }
 
 /// The llama.cpp chat-template switch for thinking.

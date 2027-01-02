@@ -1514,3 +1514,34 @@ async fn manual_compact_ignores_stale_mask_watermark_when_auto_compact_disabled(
         "disabling auto_compact must not bake stale masks into manual /compact: {summary_prompts}"
     );
 }
+
+#[test]
+fn unread_results_are_found_and_cut_only_as_far_as_they_must_be() {
+    let ask = tool_call_msg("c1", "read_file", serde_json::json!({"path": "a"}));
+    let mut result = Message::text(Role::Tool, "x".repeat(20_000));
+    result.tool_call_id = Some("c1".into());
+    let mut history = vec![Message::text(Role::User, "go"), ask, result];
+    assert_eq!(super::checkpoint::unread_batch(&history), Some(1));
+
+    let batch = &history[1..];
+    let size = |messages: &[Message]| -> usize {
+        messages
+            .iter()
+            .filter_map(|m| m.content.as_deref().map(str::len))
+            .sum()
+    };
+    let whole = super::checkpoint::fit_results(batch, |_| true);
+    assert_eq!(size(&whole), size(batch));
+    let cut = super::checkpoint::fit_results(batch, |tail| size(tail) < 10_000);
+    assert!((6_000..10_000).contains(&size(&cut)), "{}", size(&cut));
+    assert!(
+        cut[1]
+            .content
+            .as_deref()
+            .unwrap()
+            .contains(super::UNFIT_RESULT)
+    );
+
+    history.push(Message::text(Role::Assistant, "read it"));
+    assert_eq!(super::checkpoint::unread_batch(&history), None);
+}

@@ -3,6 +3,7 @@
 
 mod checkpoint;
 mod progress;
+pub(in crate::agent) use checkpoint::UNFIT_RESULT;
 pub(super) mod working_set;
 
 #[cfg(test)]
@@ -29,7 +30,8 @@ use builder_provider::{Event, OutputLimit, Provider};
 use checkpoint::{
     CheckpointParts, build_fragment_request, collect_preserved_systems, collect_retained_messages,
     collect_tail_users, ensure_no_pending_tool_batch, extract_notes, find_tail_boundary,
-    format_handoff_message, summarizer_view, unreported_reasoning, validate_handoff_message,
+    fit_results, format_handoff_message, summarizer_view, unread_batch, unreported_reasoning,
+    validate_handoff_message,
 };
 use progress::{SummaryProgress, expected_handoff, next_stage};
 use working_set::{
@@ -60,6 +62,9 @@ pub(super) struct CheckpointRoom<'a> {
     /// summary then no longer fails the checkpoint, which keeps what it did
     /// summarize and the agent's own latest notes from the rest.
     pub(super) must_free: bool,
+    /// The user asked for it (`/compact`), so there is no better moment to
+    /// wait for.
+    pub(super) asked: bool,
 }
 
 /// The sizes a summary is held to.
@@ -130,6 +135,7 @@ impl<P: Provider> Agent<P> {
                     calibration: &calibration,
                     overhead: 0,
                     must_free: false,
+                    asked: true,
                 },
             )
             .await?;
@@ -158,10 +164,11 @@ impl<P: Provider> Agent<P> {
             calibration,
             overhead,
             must_free,
+            asked,
         } = room;
         let original = store.messages(&self.session)?;
         ensure_no_pending_tool_batch(&original)?;
-        let Some(latest_user) = original.iter().rposition(Message::is_from_user) else {
+        let Some(latest_user) = original.iter().rposition(Message::starts_work) else {
             return Ok(false);
         };
         // The history as the model has been reading it, with superseded reads
@@ -196,15 +203,36 @@ impl<P: Provider> Agent<P> {
             calibrated: calibration.is_calibrated(),
         };
         let before = sent(&visible);
-        let boundary = find_tail_boundary(&visible, context_tokens, before, &sent);
+        let mut boundary = find_tail_boundary(&visible, context_tokens, before, &sent);
 
         // Do not shrink a single new user prompt or silently shorten instructions.
-        let (older_at, older): (Vec<_>, Vec<_>) = visible[..boundary]
-            .iter()
-            .enumerate()
-            .filter(|(i, m)| m.role != Role::System && *i != latest_user)
-            .map(|(i, m)| (i, m.clone()))
-            .unzip();
+        let before_tail = |boundary: usize| -> (Vec<usize>, Vec<Message>) {
+            visible[..boundary]
+                .iter()
+                .enumerate()
+                .filter(|(i, m)| m.role != Role::System && *i != latest_user)
+                .map(|(i, m)| (i, m.clone()))
+                .unzip()
+        };
+        let (mut older_at, mut older) = before_tail(boundary);
+        // Results the model has not read yet stay in the tail, however long
+        // the tail then is: in the handoff they would be lost before it ever
+        // saw them, and it would only ask for them again. Where nothing else
+        // could be summarized, they are if the run cannot go on without, or if
+        // the user asked.
+        let mut unread = None;
+        if let Some(start) = unread_batch(&visible).filter(|start| *start < boundary) {
+            let (at, rest) = before_tail(start);
+            let little = sent(&rest) < before / 4;
+            if little && !must_free && !asked {
+                return Ok(false);
+            }
+            if !rest.is_empty() && !(little && asked) {
+                boundary = start;
+                (older_at, older) = (at, rest);
+                unread = Some(visible[start..].to_vec());
+            }
+        }
         if older.is_empty() {
             return Ok(false);
         }
@@ -274,15 +302,31 @@ impl<P: Provider> Agent<P> {
         // doubling: more would split the history into more fragments, each a
         // long request. Later retries take what the fragment leaves free.
         let reserved = initial_budget.saturating_mul(2).min(summary_window / 2);
-        let retained =
-            collect_retained_messages(&systems, &protected_users, &visible, latest_user, boundary);
+        let kept = collect_retained_messages(
+            &systems,
+            &protected_users,
+            &visible[..boundary],
+            latest_user,
+            boundary,
+        );
+        let retaining = |tail: &[Message]| -> Vec<Message> {
+            let tail = tail.iter().filter(|m| m.role != Role::System);
+            kept.iter().chain(tail).cloned().collect()
+        };
+        let leaves = |kept: &[Message], room: usize| {
+            sent(kept) + reserved_output + room + CONTEXT_HEADROOM < context_tokens
+        };
+        let summary_cost = calibration.conversation(summary_limit) + inventory_cost;
+        // Unread results are cut to what the window holds, once the handoff
+        // is written and its size is known. Here, only to see that they can be.
+        let mut retained = match &unread {
+            Some(batch) => retaining(&fit_results(batch, |tail| {
+                leaves(&retaining(tail), summary_cost)
+            })),
+            None => retaining(&visible[boundary..]),
+        };
         ensure!(
-            sent(&retained)
-                + reserved_output
-                + calibration.conversation(summary_limit)
-                + inventory_cost
-                + CONTEXT_HEADROOM
-                < context_tokens,
+            leaves(&retained, summary_cost),
             "Context budget: system and active user instructions leave no room for a summary. Original history is intact."
         );
 
@@ -330,6 +374,14 @@ impl<P: Provider> Agent<P> {
             .await?;
 
         let handoff = format_handoff_message(&notes, &inventory);
+        if let Some(batch) = &unread {
+            let handoff_cost = sent(std::slice::from_ref(&handoff));
+            let tail = fit_results(batch, |tail| {
+                leaves(&retaining(tail), handoff_cost + overhead)
+            });
+            retained = retaining(&tail);
+            visible.splice(boundary.., tail);
+        }
         let baseline_text_raw =
             estimate_history_text_tokens(&retained, &self.profile).saturating_add(
                 estimate_history_text_tokens(std::slice::from_ref(&handoff), &self.profile),

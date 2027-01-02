@@ -107,6 +107,10 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trusted_workspaces: Vec<TrustedWorkspace>,
     pub default_profile: String,
+    /// The terminal's color theme, as `/theme` last set it. `BUILDOG_THEME`
+    /// goes before it; without either the terminal's background decides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
     /// Days an attached picture may go unused before the session database
     /// drops it (and gives its space back). A picture counts as used when it
     /// is attached and when a request carries it. 0 keeps every picture
@@ -140,6 +144,7 @@ impl Default for Config {
             sandbox: SandboxConfig::default(),
             trusted_workspaces: Vec::new(),
             default_profile: "local".into(),
+            theme: None,
             image_retention_days: default_image_retention_days(),
             profiles: BTreeMap::from([("local".into(), Profile::default())]),
             aliases: BTreeMap::new(),
@@ -148,6 +153,14 @@ impl Default for Config {
         }
     }
 }
+/// Where byte `at` of `source` is, for an error that must not quote it.
+fn line_and_column(source: &str, at: usize) -> String {
+    let before = &source[..source.floor_char_boundary(at)];
+    let line = before.matches('\n').count() + 1;
+    let column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+    format!(", line {line}, column {column}")
+}
+
 /// The exact bytes of `config.toml` a [`Config`] was parsed from, as a digest
 /// (`None` when there was no file). [`Config::update`] refuses to write over a
 /// file whose bytes differ, whatever the difference: a comment edit counts.
@@ -186,7 +199,16 @@ impl Config {
         };
         let config = match &source {
             // Parser diagnostics can quote credential-bearing source lines.
-            Some(source) => toml::from_str(source).map_err(|_| anyhow::anyhow!("Invalid config: {} (TOML syntax or unsupported field/type; source hidden to protect credentials)", path.display()))?,
+            Some(source) => toml::from_str(source).map_err(|error| {
+                anyhow::anyhow!(
+                    "Invalid config: {}{} (TOML syntax or unsupported field/type; source hidden to protect credentials)",
+                    path.display(),
+                    error
+                        .span()
+                        .map(|span| line_and_column(source, span.start))
+                        .unwrap_or_default()
+                )
+            })?,
             None => Self::default(),
         };
         Ok((config, ConfigBaseline::of(source.as_deref())))

@@ -81,7 +81,7 @@ pub(super) async fn handle_review_command(
     match invocation {
         ReviewInvocation::Lesson(lesson) => {
             let path = checklist::append_lesson(agent.workspace.root(), &lesson)?;
-            println!(
+            tui_println!(
                 "{} Added to {}; every /review checks it from now on.",
                 style("✓").green(),
                 ui::safe(&path.display().to_string())
@@ -125,7 +125,7 @@ pub(super) async fn handle_review_command(
             state.refresh_config_from_disk();
             let members = select_panel_members(plain, agent, state).await?;
             let Some(members) = members else {
-                println!("Cancelled /review panel.");
+                tui_println!("Cancelled /review panel.");
                 return Ok(());
             };
             let background = Background {

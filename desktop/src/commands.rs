@@ -15,7 +15,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use tauri::{AppHandle, Manager, State, Theme, Webview};
+use tauri::{AppHandle, Manager, State, Theme, Webview, WebviewWindow};
 
 type Answer<T> = Result<T, String>;
 
@@ -67,6 +67,24 @@ pub fn start_remove_project(
 #[tauri::command]
 pub fn start_reveal(path: String) -> Answer<()> {
     projects::reveal(Path::new(&path)).map_err(said)
+}
+
+/// Match the launcher window's title bar and background to its theme, and
+/// remember the choice for other desktop windows when the user changed it.
+#[tauri::command]
+pub fn start_theme(
+    app: AppHandle,
+    window: WebviewWindow,
+    light: bool,
+    remember: bool,
+) -> Answer<()> {
+    if remember {
+        app.state::<Desktop>()
+            .save(|saved| saved.light = Some(light));
+    }
+    let _ = window.set_theme(Some(if light { Theme::Light } else { Theme::Dark }));
+    let _ = window.set_background_color(Some(projects::background(light)));
+    Ok(())
 }
 
 #[derive(Serialize)]

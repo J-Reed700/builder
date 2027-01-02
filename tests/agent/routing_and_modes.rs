@@ -2128,6 +2128,12 @@ async fn automated_plan_workflow_hands_off_implement_review_rework_and_blocks_re
                 "claude-sonnet-4-5".to_owned(),
                 TransitionReason::AutoReviewStarted,
             ),
+            // The review over, the chat goes on with the model that implements.
+            (
+                MacroPhase::Implement,
+                "qwen4-35b-a3b".to_owned(),
+                TransitionReason::WorkflowEnded,
+            ),
         ]
     );
 

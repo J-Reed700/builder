@@ -57,6 +57,9 @@ pub(super) struct PreparedRequest {
 const REASONING_PER_NOTE_BYTES: usize = 8_000;
 /// Text, in bytes, that makes a message a note and not a line of narration.
 const NOTE_BYTES: usize = 200;
+/// With less room than this for the conversation, in tokens, a session spends
+/// its time compacting; the user is told.
+const SMALL_CONVERSATION: usize = 8192;
 
 /// The reasoning, in bytes, a model lost since its last note.
 fn reasoning_since_note(messages: &[Message]) -> usize {
@@ -351,8 +354,14 @@ impl<P: Provider> Agent<P> {
                 ),
             )
         });
-        let plan_notice =
-            plan_mode.then(|| Message::text(Role::System, super::PLAN_MODE_NOTICE.to_owned()));
+        let read_only = self.profile.tools && self.approval == super::ApprovalMode::ReadOnly;
+        let mode_notices = [
+            plan_mode.then_some(super::PLAN_MODE_NOTICE),
+            read_only.then_some(super::READ_ONLY_NOTICE),
+        ];
+        let mode_notices = mode_notices.into_iter().flatten().collect::<Vec<_>>();
+        let plan_notice = (!mode_notices.is_empty())
+            .then(|| Message::text(Role::System, mode_notices.join("\n\n")));
         // Provider state carries the reasoning back on the APIs that have it.
         // Check the latest assistant message in the active window (not the
         // archived journal) so switching to a non-reasoning model or compacting
@@ -559,6 +568,15 @@ impl<P: Provider> Agent<P> {
         }
 
         emit(AgentEvent::ContextUpdated(accounting));
+        // A window this small works by compacting again and again: say so
+        // once, since the cure is a setting of the server or the profile.
+        let left = effective_context_tokens.saturating_sub(size.overhead + reserved);
+        let key = (self.profile.endpoint_key(), self.profile.model.clone());
+        if left < SMALL_CONVERSATION && self.notes_shown.first_time(&key, "small window") {
+            emit(AgentEvent::MemoryNotice(format!(
+                "This model's {effective_context_tokens}-token window leaves only about {left} tokens for the conversation once the tools and the answer have their room, so it is compacted often and long results are cut. A window of 32768 tokens or more works better (the server's context size, and `context_tokens` in the profile)."
+            )));
+        }
         emit(AgentEvent::AutoCompact {
             conversation: size.conversation,
             images: size.images,
@@ -577,6 +595,7 @@ impl<P: Provider> Agent<P> {
                     calibration: &meter.calibration,
                     overhead: size.overhead,
                     must_free: !fits,
+                    asked: false,
                 },
             )
             .await

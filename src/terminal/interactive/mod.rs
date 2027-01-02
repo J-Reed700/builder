@@ -44,7 +44,7 @@ mod tasks;
 pub(crate) use model_menu::pick as pick_model;
 pub(crate) use once::run_once;
 pub(crate) use overrides::{prewarm_gate_if_needed, served_ids};
-pub(crate) use sdk::{Failure, Reported, RunSdkOptions};
+pub(crate) use sdk::{Failure, Reported, RunSdkOptions, parse_stream_json_prompts};
 
 use crate::commands;
 use anyhow::{Context, Result, ensure};

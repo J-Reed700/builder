@@ -316,7 +316,10 @@ async function planModeAndMcpApprovals() {
     if (options.method === 'POST') {
       const body = JSON.parse(options.body);
       posts.push({ path, body });
-      if (path === '/api/sessions/chat') return reply({ ...chat, plan_mode: body.on });
+      if (path === '/api/sessions/chat') {
+        chat.plan_mode = body.on;
+        return reply(chat);
+      }
       if (path === '/api/run') return reply({ session: 'chat' }, 202);
       if (path === '/api/mcp/apps/call') {
         return reply({ status: 'awaiting_approval', approval_id: `a${posts.length}`, server: 'tests', tool: 'run_suite' }, 202);

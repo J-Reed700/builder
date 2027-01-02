@@ -138,9 +138,20 @@ fn now() -> String {
 
 /// Append `message` to the journal and return its sequence number.
 /// The bytes of any pictures the message still carries are stored in the same
-/// transaction, so the two commit or neither does.
+/// transaction, so the two commit or neither does. The first message from the
+/// person names a session that was created before there was one.
 fn insert_message(tx: &Transaction<'_>, id: &str, message: &Message) -> Result<i64> {
+    use builder_core::domain::session::{UNTITLED, UNTITLED_ACP, title_from};
     images::store_blobs(tx, message)?;
+    if message.is_from_user() {
+        let title = title_from(message.content.as_deref().unwrap_or_default());
+        if !title.is_empty() {
+            tx.execute(
+                "UPDATE sessions SET title=?2 WHERE id=?1 AND title IN (?3,?4)",
+                params![id, title, UNTITLED, UNTITLED_ACP],
+            )?;
+        }
+    }
     tx.execute(
         "INSERT INTO messages(session_id,body) VALUES (?1,?2)",
         params![id, serde_json::to_string(message)?],

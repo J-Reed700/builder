@@ -115,6 +115,17 @@ impl Message {
                 .as_deref()
                 .is_some_and(crate::domain::markers::is_runtime_note)
     }
+    /// Whether this message starts a new piece of work for the model: the user
+    /// wrote it, or an automated workflow handed the work to its next stage.
+    /// What the agent tracks within a piece of work (failures, repeated calls,
+    /// the reads it may refer back to) starts over here.
+    pub fn starts_work(&self) -> bool {
+        self.is_from_user()
+            || self.role == Role::User
+                && self.content.as_deref().is_some_and(|text| {
+                    text.starts_with(crate::domain::markers::WORKFLOW_HANDOFF_PREFIX)
+                })
+    }
     pub fn tool(id: &str, content: String) -> Self {
         Self {
             tool_call_id: Some(id.into()),

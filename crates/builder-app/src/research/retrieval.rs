@@ -1,7 +1,8 @@
 //! Current workflow projections, reference packets, and procedure recall.
 use super::{
     evidence::{
-        current_procedures, identifier, latest_run, lookup, procedure_fresh, verification_fresh,
+        current_procedures, identifier, latest_run, lookup_check, procedure_fresh,
+        verification_fresh,
     },
     scope,
 };
@@ -181,7 +182,7 @@ pub(super) fn status_from_records(
             .filter(|c| criteria.iter().any(|criterion| c["criterion"] == criterion.as_str()))
             .all(|c| {
                 verification_ids.iter().any(|id| {
-                    lookup(records, &r.session, id)
+                    lookup_check(records, &r.session, id)
                         .is_ok_and(|proof| c["id"] == identifier(proof))
                 })
             }))

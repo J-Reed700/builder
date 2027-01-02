@@ -56,7 +56,7 @@ pub fn format_activity(activity: &SubagentActivity) -> String {
         }
         SubagentActivity::Tool { name, detail } if detail.is_empty() => name.clone(),
         SubagentActivity::Tool { name, detail } => format!("{name} {detail}"),
-        SubagentActivity::Waiting => "waiting".to_owned(),
+        SubagentActivity::Waiting => "waiting for model".to_owned(),
         SubagentActivity::Reading { processed, total } if *total > 0 => {
             format!("reading prompt ({processed}/{total})")
         }

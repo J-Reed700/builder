@@ -112,6 +112,16 @@ describe('Typed Host API & Server-First Model Discovery (web/src/lib/api.ts)', (
     }));
     await expect(api.getStatus()).rejects.toThrow('Host returned HTTP 502');
 
+    // A reply cut off after its 200 is not an answer
+    globalThis.fetch = jest.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => {
+        throw new Error('cut off');
+      },
+    }));
+    await expect(api.getStatus()).rejects.toThrow("The host's reply was cut off");
+
     // Empty JSON error body fallback
     globalThis.fetch = jest.fn(async () => ({
       ok: false,

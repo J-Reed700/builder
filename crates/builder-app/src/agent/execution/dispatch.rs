@@ -429,6 +429,9 @@ impl<P: Provider> Agent<P> {
             // caller with nobody to ask answers no.
             (_, ApprovalMode::Trust) => ask_reason.is_none() || approve(&approval),
         };
+        if !allowed && self.approval == ApprovalMode::ReadOnly {
+            return Err(crate::agent::READ_ONLY_REFUSAL.to_owned());
+        }
         if !allowed {
             let why = ask_reason
                 .map(|reason| format!(" ({reason})"))

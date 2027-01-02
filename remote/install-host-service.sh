@@ -29,9 +29,9 @@ case "$gateway" in
     http://*|https://*) ;;
     *) echo '--gateway must be a complete http:// or https:// origin.' >&2; exit 2 ;;
 esac
-case "$gateway$workspace$buildog_home" in
+case "$gateway$workspace$buildog_home$buildog_bin$env_file" in
     *'
-'*) echo 'Settings cannot contain newlines.' >&2; exit 2 ;;
+'*) echo 'Settings and paths cannot contain newlines.' >&2; exit 2 ;;
 esac
 
 if [ -n "$code" ]; then
@@ -70,8 +70,20 @@ mv "$temporary" "$env_file"
 trap - EXIT HUP INT TERM
 chmod 600 "$env_file"
 
-buildog_bin_sed=$(printf '%s' "$buildog_bin" | sed 's/[&|\\]/\\&/g')
-env_file_sed=$(printf '%s' "$env_file" | sed 's/[&|\\]/\\&/g')
+# Escape for systemd unit files: ExecStart wraps @BUILDOG_BIN@ in double quotes
+# (requiring \, ", and % escaping) so paths containing spaces stay one argument;
+# EnvironmentFile takes a single unquoted path where only % specifiers expand.
+systemd_exec_arg() {
+    printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g; s/%/%%/g'
+}
+systemd_unit_path() {
+    printf '%s' "$1" | sed 's/%/%%/g'
+}
+sed_escape() {
+    printf '%s' "$1" | sed 's/[&|\\]/\\&/g'
+}
+buildog_bin_sed=$(sed_escape "$(systemd_exec_arg "$buildog_bin")")
+env_file_sed=$(sed_escape "$(systemd_unit_path "$env_file")")
 sed -e "s|@BUILDOG_BIN@|$buildog_bin_sed|" -e "s|@ENV_FILE@|$env_file_sed|" "$here/buildog-remote.service" > "$unit_dir/buildog-remote.service"
 systemctl --user daemon-reload
 systemctl --user enable --now buildog-remote

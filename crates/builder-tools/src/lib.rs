@@ -32,7 +32,8 @@ pub use registry::memory::{
 pub(crate) use registry::schema;
 pub use registry::{
     ask_user_definition, definitions, definitions_with_pipeline,
-    definitions_with_pipeline_and_phase, phase_handoff_definition, review_definition,
+    definitions_with_pipeline_and_phase, offered_read_only, phase_handoff_definition,
+    review_definition,
 };
 pub use security::sandbox::SandboxPolicy;
 pub use text::nearest;

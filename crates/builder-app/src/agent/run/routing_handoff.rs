@@ -6,7 +6,7 @@ use crate::agent::{
     AgentEvent, Repositories,
     allowance::OutputAllowance,
     execution::WorkflowHandoffSignal,
-    routing::RouteProposal,
+    routing::{MacroPhase, RouteProposal, TransitionReason},
     workflow::{AutomatedPlanWorkflow, WorkflowDecision},
 };
 use anyhow::Result;
@@ -154,11 +154,33 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
                     &Message::text(Role::Assistant, final_message),
                 )?;
                 self.access.finish_turn(self.store)?;
+                self.return_to_implementer().await;
                 return Ok(Next::Done);
             }
             Err(reason) => (self.emit)(AgentEvent::MemoryNotice(reason)),
         }
         Ok(Next::Round)
+    }
+
+    /// After an automated workflow that ended on the reviewer, move the
+    /// session back to the implementer: the workflow brought the reviewer in,
+    /// not the user, whose next request is ordinary work. The workflow is
+    /// over either way, so a switch that fails is only reported.
+    async fn return_to_implementer(&mut self) {
+        let proposal = match &self.access {
+            Access::Routed { router, .. } if router.phase() == MacroPhase::Review => router
+                .propose_workflow_phase(MacroPhase::Implement, TransitionReason::WorkflowEnded),
+            _ => return,
+        };
+        let moved = match proposal {
+            Ok(proposal) => Box::pin(self.route(proposal)).await.map(drop),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = moved {
+            (self.emit)(AgentEvent::MemoryNotice(format!(
+                "Could not move back to the implementer's model: {error:#}. The session stays on the reviewer; change it with /model or /profile."
+            )));
+        }
     }
 
     /// The model answered and the turn is over, unless the workflow sends a

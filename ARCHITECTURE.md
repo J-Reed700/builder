@@ -161,7 +161,8 @@ all checked before any are applied.
 
 The host in `src/remote/` uses the same sessions and locks as the terminal. Up to
 four chats run at once, and `--approval` on the host limits what a browser can
-allow. The web client is plain JavaScript modules with no build step.
+allow. The web client is a React app in `web/`, built with Vite into `remote/web/`;
+the built files are committed.
 
 The gateway never sees the workspace. The host opens the connection to it, and the
 gateway forwards requests. See [Remote control](docs/REMOTE_CONTROL.md).

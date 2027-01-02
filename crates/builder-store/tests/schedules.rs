@@ -448,3 +448,65 @@ fn schedule_update_and_manual_run_preserve_backward_compatible_definitions() {
     assert!(matches!(after.state, ScheduleState::Paused));
     assert_eq!(after.next_due, 1300);
 }
+
+#[test]
+fn schedule_update_allows_metadata_edits_on_past_at_schedules_without_reactivating() {
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let mut def = definition(home.path());
+    def.cadence = Cadence::At { timestamp: 2000 };
+
+    // 1. Completed past one-shot `At` schedule: metadata edit succeeds & stays completed.
+    let completed = store.schedule_create(&def, 1000).unwrap();
+    let owner = store.scheduler_lock().unwrap();
+    let (_, run) = store.schedule_claim(&owner, 2000).unwrap().unwrap();
+    store
+        .schedule_finish(&run.id, RunStatus::Succeeded, "done", 2005)
+        .unwrap();
+    assert!(matches!(
+        store.schedule_get(&completed.id).unwrap().state,
+        ScheduleState::Completed
+    ));
+
+    let mut meta_edit = completed.definition.clone();
+    meta_edit.name = "Renamed completed one-shot".into();
+    meta_edit.prompt = "Updated prompt".into();
+    let updated = store
+        .schedule_update(&completed.id, &meta_edit, 3000)
+        .unwrap();
+    assert_eq!(updated.definition.name, "Renamed completed one-shot");
+    assert_eq!(updated.definition.prompt, "Updated prompt");
+    assert!(matches!(updated.state, ScheduleState::Completed));
+    assert_eq!(updated.next_due, 2000);
+
+    // Changing to a different past `At` timestamp is still rejected.
+    let mut new_past = meta_edit.clone();
+    new_past.cadence = Cadence::At { timestamp: 2500 };
+    assert!(
+        store
+            .schedule_update(&completed.id, &new_past, 3000)
+            .is_err()
+    );
+
+    // Re-activating an expired `At` schedule via resume is still rejected.
+    assert!(store.schedule_resume(&completed.id, 3000).is_err());
+
+    // Rescheduling to a future `At` timestamp re-activates the completed schedule.
+    let mut future = meta_edit.clone();
+    future.cadence = Cadence::At { timestamp: 5000 };
+    let reactivated = store.schedule_update(&completed.id, &future, 3000).unwrap();
+    assert!(matches!(reactivated.state, ScheduleState::Active));
+    assert_eq!(reactivated.next_due, 5000);
+
+    // 2. Paused past one-shot `At` schedule: metadata edit succeeds & stays paused.
+    let paused = store.schedule_create(&def, 1000).unwrap();
+    store.schedule_pause(&paused.id, false, 1500).unwrap();
+    let mut paused_edit = paused.definition.clone();
+    paused_edit.name = "Renamed paused one-shot".into();
+    let updated_paused = store
+        .schedule_update(&paused.id, &paused_edit, 3000)
+        .unwrap();
+    assert_eq!(updated_paused.definition.name, "Renamed paused one-shot");
+    assert!(matches!(updated_paused.state, ScheduleState::Paused));
+    assert_eq!(updated_paused.next_due, 2000);
+}

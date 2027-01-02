@@ -29,8 +29,9 @@ pub(super) struct RunSetup {
     /// invalidate Strata/llama.cpp and Anthropic KV prefix caches; all
     /// constraints are enforced via trailing runtime context and runtime call
     /// guards. Only a change of profile, which changes the model and so the
-    /// cache, rebuilds them. A read-only run starts without the tools that
-    /// write memory, and stays read-only to its end.
+    /// cache, rebuilds them. A read-only run starts without the tools it would
+    /// always refuse ([`builder_tools::offered_read_only`]), and stays
+    /// read-only to its end.
     pub(super) definitions: Vec<Value>,
     pub(super) parallel_notice: Option<Message>,
 }
@@ -48,10 +49,11 @@ impl RunSetup {
         } else {
             None
         };
+        let read_only = agent.approval == ApprovalMode::ReadOnly;
         let mut definitions = build_static_tool_definitions(
             &agent.profile,
             agent.memory.is_some(),
-            agent.approval == ApprovalMode::ReadOnly,
+            read_only,
             allow_subagents,
         );
         if agent.question_handler.is_none() {
@@ -68,7 +70,13 @@ impl RunSetup {
         if agent.profile.tools
             && let Some(extensions) = &agent.extensions
         {
-            definitions.extend(extensions.all_extension_tool_definitions().await);
+            // Every MCP tool is refused in a read-only run, so no server is
+            // started for one.
+            if read_only {
+                definitions.extend(extensions.skill_tool_definition());
+            } else {
+                definitions.extend(extensions.all_extension_tool_definitions().await);
+            }
         }
         if let Some(filter) = &agent.tool_filter {
             definitions.retain(|def| {
@@ -156,6 +164,13 @@ pub(super) fn build_static_tool_definitions(
         tool_pipeline.subagents = false;
     }
     let mut tools = builder_tools::definitions_with_pipeline_and_phase(&tool_pipeline, None);
+    if read_only {
+        tools.retain(|tool| {
+            tool["function"]["name"]
+                .as_str()
+                .is_some_and(builder_tools::offered_read_only)
+        });
+    }
     if has_memory {
         tools.extend(if read_only {
             builder_tools::memory_read_definitions()
@@ -214,7 +229,7 @@ mod tests {
                 .any(|t| t["function"]["name"] == ASK_USER_TOOL),
             "headless/subagent setup must not expose ask_user"
         );
-        for expected in ["web_fetch", "web_search", "lsp"] {
+        for expected in ["read_file", "web_search"] {
             assert!(
                 without
                     .definitions

@@ -3,7 +3,10 @@
 //! itself lives in [`builder_app::agent::permissions`].
 
 use builder::terminal::{
-    input::layout,
+    input::{
+        layout,
+        plain::{PlainLine, read_line},
+    },
     tui::{self, events, state::ApprovalModalState},
     ui::{self, diff, theme},
 };
@@ -77,7 +80,7 @@ fn prompt_terminal(
     plain: bool,
     refusal: &mut Refusal,
 ) -> ApprovalChoice {
-    if !io::stdin().is_terminal() {
+    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
         return ApprovalChoice::No;
     }
     let action = approval.action;
@@ -183,7 +186,7 @@ pub(crate) fn prompt_subagent_approval(
     plain: bool,
     refusal: &mut Refusal,
 ) -> bool {
-    if !io::stdin().is_terminal() {
+    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
         return false;
     }
     if !plain && tui::is_active() {
@@ -555,10 +558,13 @@ pub(super) enum Line {
 fn read_line_cooked(prompt: &str) -> Line {
     eprint!("  {} ", theme::muted(prompt));
     let _ = io::stderr().flush();
-    let mut text = String::new();
-    match io::stdin().read_line(&mut text) {
-        Ok(read) if read > 0 => Line::Text(text),
-        _ => Line::Cancelled,
+    match read_line() {
+        Ok(PlainLine::Text(text)) => Line::Text(text),
+        Ok(PlainLine::Interrupted) => {
+            eprintln!();
+            Line::Interrupted
+        }
+        Ok(PlainLine::End) | Err(_) => Line::Cancelled,
     }
 }
 

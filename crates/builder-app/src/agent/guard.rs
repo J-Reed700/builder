@@ -13,7 +13,7 @@ pub(super) fn failed_tool_streak(
     let mut failures = 0;
     for message in history {
         match message.role {
-            Role::User if message.is_from_user() => failures = 0,
+            Role::User if message.starts_work() => failures = 0,
             Role::Tool => {
                 match message
                     .tool_call_id
@@ -91,6 +91,52 @@ pub(super) fn no_progress_streak(
     count
 }
 
+/// Rounds in a row that only repeat calls already made, with the results they
+/// already had, at which a run stops. Checking on a slow job every half
+/// minute stays under it for most of an hour.
+pub(super) const MAX_REPEATED_ROUNDS: usize = 100;
+
+/// The model rounds at the end of `history` in which every call was one made
+/// before and got the result it got before. A file change or a message from
+/// the user starts over: the same call can then mean something new.
+pub(super) fn repeated_rounds(
+    history: &[Message],
+    outcomes: &std::collections::HashMap<String, ToolOutcome>,
+) -> usize {
+    let mut calls = std::collections::HashMap::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut count = 0;
+    for message in history {
+        if message.role == Role::User {
+            count = 0;
+            seen.clear();
+        }
+        if !message.tool_calls.is_empty() {
+            count += 1;
+            for call in &message.tool_calls {
+                calls.insert(call.id.as_str(), &call.function);
+            }
+        }
+        let Some((id, function)) = message
+            .tool_call_id
+            .as_deref()
+            .and_then(|id| Some((id, calls.remove(id)?)))
+        else {
+            continue;
+        };
+        let result = message.content.as_deref().unwrap_or_default();
+        if outcomes.get(id) == Some(&ToolOutcome::Changed) {
+            count = 0;
+            seen.clear();
+        } else if !result.starts_with(super::read_dedup::POINTER_PREFIX)
+            && seen.insert((&function.name, &function.arguments, result))
+        {
+            count = 0;
+        }
+    }
+    count
+}
+
 type InspectionEvidence = (String, String);
 
 fn fresh_inspection_evidence(
@@ -126,7 +172,7 @@ pub(super) fn tool_phase(
 ) -> builder_core::domain::research::Phase {
     let start = history
         .iter()
-        .rposition(Message::is_from_user)
+        .rposition(Message::starts_work)
         .map_or(0, |position| position + 1);
     phase_of(&history[start..], outcomes)
 }
@@ -360,7 +406,7 @@ pub(super) fn tool_guard_state(
     let mut pending = std::collections::HashMap::new();
     let mut state = ToolGuardState::default();
     for message in history {
-        if message.is_from_user() {
+        if message.starts_work() {
             pending.clear();
             state = ToolGuardState::default();
         }
@@ -479,5 +525,41 @@ mod tests {
         let read_state = tool_guard_state(&read_history, &read_outcomes);
         let next_read = make_call("r5", "read_file", read_args);
         assert!(tool_guard_violation([&next_read], &read_state, 3).is_none());
+    }
+
+    #[test]
+    fn only_rounds_that_repeat_a_call_and_its_result_count_as_repeated() {
+        let mut history = vec![Message::text(Role::User, "look")];
+        let mut outcomes = std::collections::HashMap::new();
+        let mut round = |history: &mut Vec<Message>, path: &str, result: &str, outcome| {
+            let id = format!("c{}", history.len());
+            let mut call = Message::text(Role::Assistant, "");
+            call.tool_calls.push(ToolCall {
+                id: id.clone(),
+                kind: "function".into(),
+                function: Function {
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({ "path": path }).to_string(),
+                },
+            });
+            history.push(call);
+            history.push(Message::tool(&id, result.into()));
+            outcomes.insert(id, outcome);
+            repeated_rounds(history, &outcomes)
+        };
+        let ok = ToolOutcome::Succeeded;
+        assert_eq!(round(&mut history, "a", "one", ok), 0);
+        assert_eq!(round(&mut history, "b", "two", ok), 0);
+        // Going back and forth between known answers is a repeat.
+        assert_eq!(round(&mut history, "a", "one", ok), 1);
+        assert_eq!(round(&mut history, "b", "two", ok), 2);
+        // A new result of an old call is news, and so is any file change.
+        assert_eq!(round(&mut history, "a", "three", ok), 0);
+        assert_eq!(round(&mut history, "a", "three", ok), 1);
+        assert_eq!(round(&mut history, "x", "", ToolOutcome::Changed), 0);
+        assert_eq!(round(&mut history, "a", "three", ok), 0);
+        assert_eq!(round(&mut history, "a", "three", ok), 1);
+        history.push(Message::text(Role::User, "again"));
+        assert_eq!(round(&mut history, "a", "three", ok), 0);
     }
 }

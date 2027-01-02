@@ -121,7 +121,7 @@ pub(super) fn mcp_rows(
     source: &str,
     user_servers: &BTreeSet<String>,
 ) -> Result<Vec<Vec<String>>, &'static str> {
-    let Ok(config) = McpConfig::from_json(source) else {
+    let Ok(config) = McpConfig::from_json_valid_servers(source) else {
         return Err("is not valid");
     };
     Ok(config

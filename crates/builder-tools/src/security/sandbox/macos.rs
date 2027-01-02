@@ -316,6 +316,8 @@ pub fn seatbelt_profile(
     sbpl.push_str("(allow process-info* (target same-sandbox))\n");
     sbpl.push_str("(allow sysctl-read)\n");
     sbpl.push_str("(allow pseudo-tty)\n");
+    // Named semaphores hold no data, and Python's `multiprocessing` needs them.
+    sbpl.push_str("(allow ipc-posix-sem)\n");
 
     // Minimal system Mach services required by dyld, libc, and POSIX tools.
     sbpl.push_str(

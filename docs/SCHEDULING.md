@@ -62,7 +62,9 @@ If your profile reads an API key from the environment, set it for the service to
 
 Tasks can only read, unless you add them with `--allow-writes`. Use a separate
 checkout for those, so they don't collide with your own edits. MCP servers and skills
-are not loaded, `allow` rules don't apply, and anything that would ask is refused.
+are not loaded, `allow` rules don't apply, and anything that would ask is refused. A
+task that can only read isn't offered the tools it couldn't use, and its answer says
+what it couldn't do.
 
 A task stops after 30 minutes, or `--timeout SECONDS`.
 

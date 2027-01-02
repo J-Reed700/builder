@@ -4,7 +4,7 @@
 //! session itself, then its agent.
 
 use super::{config, diagnostics, local, sessions, trust};
-use crate::cli::{Cli, Command};
+use crate::cli::{Cli, Command, InputFormat};
 use crate::interactive;
 use anyhow::{Context, Result, bail, ensure};
 use builder::{
@@ -553,6 +553,19 @@ fn initial_input(cli: &Cli) -> Result<(Option<String>, Vec<String>)> {
         }),
         _ => None,
     };
+    // Checked before a session is made for it.
+    if let Some(prompt) = &prompt {
+        ensure!(!prompt.trim().is_empty(), "Prompt is empty");
+        if matches!(
+            cli.command,
+            Some(Command::Run {
+                input_format: InputFormat::StreamJson,
+                ..
+            })
+        ) {
+            interactive::parse_stream_json_prompts(prompt)?;
+        }
+    }
     Ok((prompt, images))
 }
 
@@ -579,7 +592,7 @@ fn create(
         system.push_str(extra);
     }
     store.create(
-        prompt.unwrap_or("Interactive session"),
+        prompt.unwrap_or(builder_core::domain::session::UNTITLED),
         selection.name(),
         workspace.root(),
         &system,

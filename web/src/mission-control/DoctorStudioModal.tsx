@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { copyText } from '../lib/clipboard';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -98,18 +99,15 @@ export function DoctorStudioModal({
         (c) => `- **${c.name}** [${c.status.toUpperCase()}]: ${c.detail}`,
       ),
     ];
-    try {
-      await navigator.clipboard.writeText(lines.join('\n'));
-      pushToast({
-        tone: 'success',
-        title: 'Copied diagnostics report to clipboard',
-      });
-    } catch {
-      pushToast({
-        tone: 'warning',
-        title: 'Clipboard unavailable in this browser context',
-      });
-    }
+    const copied = await copyText(lines.join('\n'));
+    pushToast(
+      copied
+        ? { tone: 'success', title: 'Copied diagnostics report to clipboard' }
+        : {
+            tone: 'warning',
+            title: 'Clipboard unavailable in this browser context',
+          },
+    );
   };
 
   return (
@@ -129,7 +127,15 @@ export function DoctorStudioModal({
               variant="ghost"
               size="xs"
               leftIcon={<FolderOpen className="h-3.5 w-3.5" />}
-              onClick={() => void pageReveal(null)}
+              onClick={() =>
+                void pageReveal(null).catch((err) =>
+                  pushToast({
+                    tone: 'error',
+                    title: 'Could not show the folder',
+                    description: err instanceof Error ? err.message : undefined,
+                  }),
+                )
+              }
             >
               Reveal workspace
             </Button>

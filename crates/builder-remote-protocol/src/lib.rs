@@ -13,6 +13,27 @@ pub const MAX_RESPONSE_BODY: usize = 8 * 1024 * 1024;
 // A JSON response is carried as a JSON string, which can double quotes and
 // backslashes on the wire while the decoded response remains capped at 8 MiB.
 pub const MAX_WIRE_MESSAGE: usize = MAX_RESPONSE_BODY * 2 + 16 * 1024;
+/// The route that starts a run, the one request that may carry pictures.
+pub const RUN_PATH: &str = "/api/run";
+/// The most a run request may hold. Pictures travel in it as base64, which the
+/// wire's JSON string leaves as it is, so this fits [`MAX_WIRE_MESSAGE`] with
+/// room for the text around them.
+pub const MAX_RUN_REQUEST_BODY: usize = 15 * 1024 * 1024;
+
+/// Maximum HTTP request body accepted for `method` and `path` (ignoring any
+/// query string). Only `POST /api/run` receives [`MAX_RUN_REQUEST_BODY`]; all
+/// other routes stay capped at [`MAX_REQUEST_BODY`].
+pub fn request_body_limit(method: &str, path: &str) -> usize {
+    let route = match path.split_once('?') {
+        Some((route, _)) => route,
+        None => path,
+    };
+    if method == "POST" && route == RUN_PATH {
+        MAX_RUN_REQUEST_BODY
+    } else {
+        MAX_REQUEST_BODY
+    }
+}
 
 /// Route path serving the sandboxed MCP App iframe shell.
 pub const MCP_FRAME_PATH: &str = "/api/mcp/apps/frame";
@@ -176,6 +197,20 @@ mod tests {
         })
         .unwrap();
         assert!(encoded.contains("\"content_type\":\"text/html; charset=utf-8\""));
+    }
+
+    #[test]
+    fn request_body_limit_raises_only_post_api_run() {
+        assert_eq!(request_body_limit("POST", "/api/run"), MAX_RUN_REQUEST_BODY);
+        assert_eq!(
+            request_body_limit("POST", "/api/run?debug=1"),
+            MAX_RUN_REQUEST_BODY
+        );
+        assert_eq!(request_body_limit("GET", "/api/run"), MAX_REQUEST_BODY);
+        assert_eq!(request_body_limit("POST", "/api/pause"), MAX_REQUEST_BODY);
+        assert_eq!(request_body_limit("POST", "/api/runs"), MAX_REQUEST_BODY);
+        // Pictures are base64 text, which a wire message carries unescaped.
+        const { assert!(MAX_RUN_REQUEST_BODY + MAX_REQUEST_BODY < MAX_WIRE_MESSAGE) };
     }
 
     #[test]

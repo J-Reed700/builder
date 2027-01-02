@@ -1154,7 +1154,7 @@ async fn a_query_the_lsp_tool_cannot_ask_starts_no_server() {
                 path: Some("gone.rs".into()),
                 ..hover()
             },
-            "Not a regular file",
+            "File not found",
         ),
         (&open, symbol(None), "requires a non-empty `query`"),
         (

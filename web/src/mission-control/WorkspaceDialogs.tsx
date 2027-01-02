@@ -29,6 +29,7 @@ import {
   searchFiles,
   stopSubagent,
 } from '../lib/api';
+import { copyText } from '../lib/clipboard';
 import { MarkdownProse } from '../lib/markdown';
 import type {
   FileEntry,
@@ -269,14 +270,16 @@ export function ExportTranscriptModal({
                 variant="secondary"
                 size="xs"
                 onClick={() => {
-                  void navigator.clipboard
-                    .writeText(jsonText)
-                    .then(() =>
-                      pushToast({
-                        tone: 'success',
-                        title: 'Copied transcript JSON',
-                      }),
-                    );
+                  void copyText(jsonText).then((ok) =>
+                    pushToast(
+                      ok
+                        ? { tone: 'success', title: 'Copied transcript JSON' }
+                        : {
+                            tone: 'warning',
+                            title: 'This browser does not allow copying here',
+                          },
+                    ),
+                  );
                 }}
               >
                 Copy transcript
@@ -659,6 +662,15 @@ export function AttachFilesModal({
 // 5. Subagent Tasks & Live Auto-Updating Child Transcript Modals
 // ----------------------------------------------------------------------------
 
+/** The notice for a subagent that could not be stopped. */
+export function stopFailed(err: unknown) {
+  return {
+    tone: 'error' as const,
+    title: 'Could not stop the subagent',
+    description: err instanceof Error ? err.message : 'Request failed',
+  };
+}
+
 export function isSubagentLive(status: string): boolean {
   return (
     status === 'running' ||
@@ -679,6 +691,7 @@ export function SubagentTasksModal({
   sessionId: string | null;
   onInspectSubagent: (item: SubagentSnapshot) => void;
 }) {
+  const { pushToast } = useToast();
   const [items, setItems] = useState<SubagentSnapshot[]>([]);
   const [loading, setLoading] = useState(false);
 
@@ -772,10 +785,14 @@ export function SubagentTasksModal({
                       variant="danger"
                       size="xs"
                       onClick={async () => {
-                        await stopSubagent(
-                          sessionId,
-                          item.call_id ?? item.id ?? item.session_id,
-                        );
+                        try {
+                          await stopSubagent(
+                            sessionId,
+                            item.call_id ?? item.id ?? item.session_id,
+                          );
+                        } catch (err) {
+                          pushToast(stopFailed(err));
+                        }
                         await load();
                       }}
                     >
@@ -864,7 +881,7 @@ export function SubagentTranscriptModal({
                 void stopSubagent(
                   parentSessionId,
                   subagent.call_id ?? subagent.id ?? subagent.session_id,
-                )
+                ).catch((err) => pushToast(stopFailed(err)))
               }
             >
               Stop
