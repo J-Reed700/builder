@@ -19,6 +19,12 @@ import {
 } from 'lucide-react';
 import { Badge, Kbd } from '../components/ui';
 import {
+  buildHighlightSegments,
+  fuzzyFilterItems,
+  recordFrecency,
+} from '../engine/fuzzySearch';
+import { handleSpotlightPointerMove } from '../engine/spotlight';
+import {
   detectClientPlatform,
   formatShortcut,
   revealWorkspaceLabel,
@@ -48,7 +54,6 @@ function getKeyboardShortcuts(isDesktop: boolean): Array<{
       items: [
         { label: 'Open Command Palette', keys: mod('K') },
         { label: 'Keyboard Shortcuts Cheatsheet', keys: mod('/') },
-        // A browser keeps the new-window shortcut for itself.
         ...(isDesktop
           ? [{ label: 'Start New Conversation', keys: mod('N') }]
           : []),
@@ -58,15 +63,34 @@ function getKeyboardShortcuts(isDesktop: boolean): Array<{
       ],
     },
     {
-      section: 'Multimodal Composer',
+      section: 'Flight-Deck Composer',
       items: [
         { label: 'Send Prompt', keys: `↵ / ${mod('↵')}` },
         { label: 'Insert Newline', keys: '⇧↵' },
-        { label: 'Paste Clipboard Screenshot / Image', keys: mod('V') },
+        { label: 'Cycle Permission / Plan Mode', keys: '⇧Tab' },
+        { label: 'Recall Previous Prompt', keys: '↑' },
+        { label: 'Paste Clipboard Screenshot', keys: mod('V') },
         { label: 'Stop Active Run', keys: 'Esc' },
       ],
     },
   ];
+}
+
+function FuzzyHighlight({ text, query }: { text: string; query: string }) {
+  const segs = buildHighlightSegments(text, query);
+  return (
+    <>
+      {segs.map((s, idx) =>
+        s.match ? (
+          <mark key={idx} className="fuzzy-mark">
+            {s.text}
+          </mark>
+        ) : (
+          <span key={idx}>{s.text}</span>
+        ),
+      )}
+    </>
+  );
 }
 
 export interface CommandPaletteModalProps {
@@ -119,12 +143,11 @@ export function CommandPaletteModal({
   );
 
   useEffect(() => {
-    if (open) {
-      setView(initialView);
-    }
+    if (open) setView(initialView);
   }, [open, initialView]);
 
-  const closeAndRun = (fn: () => void) => {
+  const closeAndRun = (frecencyId: string, fn: () => void) => {
+    recordFrecency(frecencyId);
     onOpenChange(false);
     setSearch('');
     setView('palette');
@@ -141,17 +164,17 @@ export function CommandPaletteModal({
         kbd: isDesktop ? formatShortcut('N', platform) : undefined,
         icon: <MessageSquarePlus className="h-4 w-4 text-accent" />,
         keywords: ['create', 'start'],
-        onSelect: () => closeAndRun(onNewChat),
+        onSelect: () => closeAndRun('act:new-chat', onNewChat),
       },
       {
         id: 'open-settings',
         label: 'Studio Settings & Models',
-        subtitle: 'Server-first models, sampling sliders, and role routing',
+        subtitle: 'Server-first models, sampling sliders, role routing & feel',
         group: 'Studio',
         kbd: formatShortcut(',', platform),
         icon: <Sliders className="h-4 w-4 text-cyan" />,
-        keywords: ['temperature', 'model', 'profile', 'routing', 'overrides'],
-        onSelect: () => closeAndRun(onOpenSettings),
+        keywords: ['temperature', 'model', 'profile', 'routing', 'overrides', 'accent', 'sound'],
+        onSelect: () => closeAndRun('act:settings', onOpenSettings),
       },
       {
         id: 'open-schedules',
@@ -160,7 +183,7 @@ export function CommandPaletteModal({
         group: 'Studio',
         icon: <CalendarClock className="h-4 w-4 text-violet" />,
         keywords: ['cron', 'automation', 'timer', 'interval'],
-        onSelect: () => closeAndRun(onOpenSchedules),
+        onSelect: () => closeAndRun('act:schedules', onOpenSchedules),
       },
       {
         id: 'open-memories',
@@ -169,7 +192,7 @@ export function CommandPaletteModal({
         group: 'Studio',
         icon: <Brain className="h-4 w-4 text-green" />,
         keywords: ['notes', 'findings', 'preferences', 'remember'],
-        onSelect: () => closeAndRun(onOpenMemories),
+        onSelect: () => closeAndRun('act:memories', onOpenMemories),
       },
       {
         id: 'open-doctor',
@@ -178,7 +201,7 @@ export function CommandPaletteModal({
         group: 'Studio',
         icon: <Stethoscope className="h-4 w-4 text-amber" />,
         keywords: ['health', 'checks', 'mcp', 'status'],
-        onSelect: () => closeAndRun(onOpenDoctor),
+        onSelect: () => closeAndRun('act:doctor', onOpenDoctor),
       },
       {
         id: 'toggle-sidebar',
@@ -186,7 +209,7 @@ export function CommandPaletteModal({
         group: 'Workspace',
         kbd: formatShortcut('B', platform),
         icon: <PanelLeft className="h-4 w-4 text-muted" />,
-        onSelect: () => closeAndRun(onToggleSidebar),
+        onSelect: () => closeAndRun('act:sidebar', onToggleSidebar),
       },
       {
         id: 'toggle-inspector',
@@ -196,7 +219,7 @@ export function CommandPaletteModal({
         kbd: formatShortcut('I', platform),
         icon: <PanelRight className="h-4 w-4 text-muted" />,
         keywords: ['files', 'diff', 'git', 'changes', 'subagents'],
-        onSelect: () => closeAndRun(onToggleInspector),
+        onSelect: () => closeAndRun('act:inspector', onToggleInspector),
       },
       {
         id: 'toggle-theme',
@@ -212,7 +235,7 @@ export function CommandPaletteModal({
             <Moon className="h-4 w-4 text-accent" />
           ),
         keywords: ['dark', 'light', 'appearance', 'mode'],
-        onSelect: () => closeAndRun(onToggleTheme),
+        onSelect: () => closeAndRun('act:theme', onToggleTheme),
       },
       {
         id: 'keyboard-shortcuts',
@@ -231,7 +254,7 @@ export function CommandPaletteModal({
         label: revealWorkspaceLabel(platform),
         group: 'Workspace',
         icon: <FolderOpen className="h-4 w-4 text-muted" />,
-        onSelect: () => closeAndRun(onRevealWorkspace),
+        onSelect: () => closeAndRun('act:reveal', onRevealWorkspace),
       });
     }
 
@@ -251,6 +274,63 @@ export function CommandPaletteModal({
     onRevealWorkspace,
   ]);
 
+  // uFuzzy + frecency ranking across ALL actions, slash commands, and ALL sessions (zero 10-cap, zero `/` bug!)
+  const filteredStudio = useMemo(
+    () =>
+      fuzzyFilterItems(
+        studioActions.filter((a) => a.group === 'Studio'),
+        search,
+        (a) => [a.label, a.subtitle ?? '', ...(a.keywords ?? [])].join(' '),
+        (a) => `act:${a.id}`,
+      ).map((r) => r.item),
+    [studioActions, search],
+  );
+
+  const filteredCommands = useMemo(
+    () =>
+      fuzzyFilterItems(
+        remoteCommands,
+        search,
+        (c) => `${c.usage} ${c.name} ${c.summary}`,
+        (c) => `cmd:${c.name}`,
+      ).map((r) => r.item),
+    [remoteCommands, search],
+  );
+
+  const filteredWorkspace = useMemo(
+    () =>
+      fuzzyFilterItems(
+        studioActions.filter((a) => a.group === 'Workspace'),
+        search,
+        (a) => [a.label, a.subtitle ?? '', ...(a.keywords ?? [])].join(' '),
+        (a) => `act:${a.id}`,
+      ).map((r) => r.item),
+    [studioActions, search],
+  );
+
+  const filteredSessions = useMemo(
+    () =>
+      fuzzyFilterItems(
+        sessions,
+        search,
+        (entry) =>
+          [
+            entry.title || entry.session?.title || 'Untitled conversation',
+            entry.folder ?? '',
+            entry.profile || entry.session?.profile || 'local',
+          ].join(' '),
+        (entry) => `sess:${entry.id || entry.session?.id || ''}`,
+      ).map((r) => r.item),
+    [sessions, search],
+  );
+
+  const hasAnyMatches =
+    filteredStudio.length +
+      filteredCommands.length +
+      filteredWorkspace.length +
+      filteredSessions.length >
+    0;
+
   return (
     <DialogPrimitive.Root
       open={open}
@@ -263,7 +343,7 @@ export function CommandPaletteModal({
       }}
     >
       <DialogPrimitive.Portal>
-        <DialogPrimitive.Overlay className="studio-overlay fixed inset-0 z-50 bg-backdrop backdrop-blur-[5px]" />
+        <DialogPrimitive.Overlay className="studio-overlay fixed inset-0 z-50 bg-backdrop backdrop-blur-[6px]" />
         <DialogPrimitive.Content
           id="palette-dialog"
           aria-label="Commands and chats"
@@ -321,19 +401,7 @@ export function CommandPaletteModal({
             <Command
               label="Filter commands and chats"
               loop
-              filter={(val, query, keywords) => {
-                const needle = query.trim().toLowerCase();
-                if (!needle) return 1;
-                const hay = [val, ...(keywords ?? [])].join(' ').toLowerCase();
-                if (hay.startsWith(needle)) return 1;
-                if (hay.includes(needle)) return 0.85;
-                if (needle.startsWith('/')) return 0;
-                let qi = 0;
-                for (let i = 0; i < hay.length && qi < needle.length; i += 1) {
-                  if (hay[i] === needle[qi]) qi += 1;
-                }
-                return qi === needle.length ? 0.55 : 0;
-              }}
+              shouldFilter={false}
               className="flex flex-col"
             >
               <div className="flex items-center gap-2.5 border-b border-line px-4 py-3">
@@ -343,91 +411,62 @@ export function CommandPaletteModal({
                   aria-label="Filter commands and chats"
                   value={search}
                   onValueChange={setSearch}
-                  placeholder="Type a command, jump to a conversation, or search tools…"
+                  placeholder="Type a /command, jump to any chat, or search tools…"
                   className="w-full bg-transparent text-[13.5px] text-ink placeholder:text-faint focus:outline-none"
                 />
                 <Kbd>Esc</Kbd>
               </div>
 
-              <Command.List className="max-h-[55vh] overflow-y-auto p-1.5">
-                <Command.Empty className="py-10 text-center text-xs text-muted">
-                  No matching commands or chats.
-                </Command.Empty>
+              <Command.List className="studio-scroll-fade max-h-[55vh] overflow-y-auto p-1.5">
+                {!hasAnyMatches && (
+                  <div className="py-10 text-center text-xs text-muted">
+                    No matching commands or chats.
+                  </div>
+                )}
 
-                <Command.Group heading="Studio Commands">
-                  {studioActions
-                    .filter((a) => a.group === 'Studio')
-                    .map((action) => (
-                      <Command.Item
-                        key={action.id}
-                        value={action.label}
-                        keywords={[
-                          action.subtitle ?? '',
-                          ...(action.keywords ?? []),
-                        ]}
-                        onSelect={action.onSelect}
-                        className="flex items-center justify-between gap-3 rounded-xl px-3 py-2 text-xs"
-                      >
-                        <div className="flex min-w-0 items-center gap-2.5">
-                          {action.icon}
-                          <div className="min-w-0">
-                            <div className="truncate font-medium text-ink">
-                              {action.label}
-                            </div>
-                            {action.subtitle && (
-                              <div className="truncate text-[11px] text-muted">
-                                {action.subtitle}
-                              </div>
-                            )}
-                          </div>
-                        </div>
-                        {action.kbd && <Kbd>{action.kbd}</Kbd>}
-                      </Command.Item>
-                    ))}
-                </Command.Group>
-
-                {remoteCommands.length > 0 && (
+                {filteredCommands.length > 0 && (
                   <Command.Group heading="Slash Commands">
-                    {remoteCommands.map((cmd) => (
+                    {filteredCommands.map((cmd) => (
                       <Command.Item
                         key={cmd.name}
                         value={cmd.usage}
-                        keywords={[cmd.name, cmd.summary]}
+                        onPointerMove={handleSpotlightPointerMove}
                         onSelect={() =>
-                          closeAndRun(() => onRunSlashCommand(cmd))
+                          closeAndRun(`cmd:${cmd.name}`, () =>
+                            onRunSlashCommand(cmd),
+                          )
                         }
-                        className="flex flex-col items-start gap-0.5 rounded-xl px-3 py-2 text-xs"
+                        className="studio-spotlight flex flex-col items-start gap-0.5 rounded-xl px-3 py-2 text-xs"
                       >
                         <span className="w-full break-words font-mono text-[12px] font-semibold text-ink">
-                          {cmd.usage}
+                          <FuzzyHighlight text={cmd.usage} query={search} />
                         </span>
                         <span className="w-full truncate text-[11.5px] text-muted">
-                          {cmd.summary}
+                          <FuzzyHighlight text={cmd.summary} query={search} />
                         </span>
                       </Command.Item>
                     ))}
                   </Command.Group>
                 )}
 
-                <Command.Group heading="Workspace">
-                  {studioActions
-                    .filter((a) => a.group === 'Workspace')
-                    .map((action) => (
+                {filteredStudio.length > 0 && (
+                  <Command.Group heading="Studio Commands">
+                    {filteredStudio.map((action) => (
                       <Command.Item
                         key={action.id}
                         value={action.label}
-                        keywords={[
-                          action.subtitle ?? '',
-                          ...(action.keywords ?? []),
-                        ]}
+                        onPointerMove={handleSpotlightPointerMove}
                         onSelect={action.onSelect}
-                        className="flex items-center justify-between gap-3 rounded-xl px-3 py-2 text-xs"
+                        className="studio-spotlight flex items-center justify-between gap-3 rounded-xl px-3 py-2 text-xs"
                       >
                         <div className="flex min-w-0 items-center gap-2.5">
                           {action.icon}
                           <div className="min-w-0">
                             <div className="truncate font-medium text-ink">
-                              {action.label}
+                              <FuzzyHighlight
+                                text={action.label}
+                                query={search}
+                              />
                             </div>
                             {action.subtitle && (
                               <div className="truncate text-[11px] text-muted">
@@ -439,11 +478,46 @@ export function CommandPaletteModal({
                         {action.kbd && <Kbd>{action.kbd}</Kbd>}
                       </Command.Item>
                     ))}
-                </Command.Group>
+                  </Command.Group>
+                )}
 
-                {sessions.length > 0 && (
-                  <Command.Group heading="Recent Conversations">
-                    {sessions.slice(0, 10).map((entry) => {
+                {filteredWorkspace.length > 0 && (
+                  <Command.Group heading="Workspace">
+                    {filteredWorkspace.map((action) => (
+                      <Command.Item
+                        key={action.id}
+                        value={action.label}
+                        onPointerMove={handleSpotlightPointerMove}
+                        onSelect={action.onSelect}
+                        className="studio-spotlight flex items-center justify-between gap-3 rounded-xl px-3 py-2 text-xs"
+                      >
+                        <div className="flex min-w-0 items-center gap-2.5">
+                          {action.icon}
+                          <div className="min-w-0">
+                            <div className="truncate font-medium text-ink">
+                              <FuzzyHighlight
+                                text={action.label}
+                                query={search}
+                              />
+                            </div>
+                            {action.subtitle && (
+                              <div className="truncate text-[11px] text-muted">
+                                {action.subtitle}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                        {action.kbd && <Kbd>{action.kbd}</Kbd>}
+                      </Command.Item>
+                    ))}
+                  </Command.Group>
+                )}
+
+                {filteredSessions.length > 0 && (
+                  <Command.Group
+                    heading={`Conversations (${filteredSessions.length})`}
+                  >
+                    {filteredSessions.map((entry) => {
                       const sid = entry.id || entry.session?.id || '';
                       const title =
                         entry.title ||
@@ -454,17 +528,17 @@ export function CommandPaletteModal({
                       return (
                         <Command.Item
                           key={sid}
-                          value={`chat ${title}`}
-                          keywords={[title, entry.folder ?? '', prof]}
+                          value={`chat:${sid}:${title}`}
+                          onPointerMove={handleSpotlightPointerMove}
                           onSelect={() =>
-                            closeAndRun(() => onOpenSession(sid))
+                            closeAndRun(`sess:${sid}`, () => onOpenSession(sid))
                           }
-                          className="flex items-center justify-between gap-3 rounded-xl px-3 py-2 text-xs"
+                          className="studio-spotlight flex items-center justify-between gap-3 rounded-xl px-3 py-2 text-xs"
                         >
                           <div className="flex min-w-0 items-center gap-2.5">
                             <MessageSquare className="h-3.5 w-3.5 shrink-0 text-muted" />
                             <span className="truncate font-medium text-ink">
-                              {title}
+                              <FuzzyHighlight text={title} query={search} />
                             </span>
                           </div>
                           <Badge variant="mono" size="xs">

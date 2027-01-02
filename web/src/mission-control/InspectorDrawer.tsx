@@ -1,11 +1,20 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+} from 'react';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   Activity,
+  AlertTriangle,
   ArrowLeft,
   ArrowUp,
   Bot,
+  CheckCircle2,
   ChevronRight,
-  Copy,
   FileCode2,
   FileDiff,
   Folder,
@@ -15,12 +24,15 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
-  Square,
+  ShieldCheck,
+  WrapText,
   X,
 } from 'lucide-react';
 import {
   Badge,
   Button,
+  CopyButton,
+  NumberTicker,
   Tabs,
   TabsContent,
   TabsList,
@@ -30,6 +42,15 @@ import {
   useToast,
 } from '../components/ui';
 import {
+  extractConsensusFindings,
+  splitFilePath,
+} from '../engine/diffEngine';
+import {
+  langFromPath,
+  useHighlightedLines,
+  type HighlightToken,
+} from '../engine/shikiEngine';
+import {
   discardChange,
   getChanges,
   getWorktreeDiff,
@@ -38,39 +59,39 @@ import {
   searchFiles,
   stopSubagent,
 } from '../lib/api';
-import {
-  contextMeter,
-  formatTokens,
-  type ContextLevel,
-} from '../lib/context';
+import { contextXRay } from '../lib/context';
 import { isDesktopPage, pageReveal } from '../lib/desktop';
-import { formatShortcut } from '../lib/platform';
 import {
   SplitDiffView,
   UnifiedDiffView,
   describeToolCall,
   type DiffClickPayload,
 } from '../lib/markdown';
-import { copyText } from '../lib/clipboard';
+import { formatShortcut } from '../lib/platform';
 import { isRunActive, type DiffCommentAttachment } from '../lib/recovery';
 import type {
   ChangesResponse,
+  ConsensusFinding,
   ContextAccounting,
   FileEntry,
   FileReadResponse,
   FileSearchMatch,
   ModelCatalogEntry,
   RunSnapshot,
+  SubagentSlotSummary,
   SubagentSnapshot,
   TodoItem,
   TodoPayload,
   TranscriptEntry,
 } from '../lib/types';
-import { isSubagentLive, stopFailed } from './WorkspaceDialogs';
+import { useUiStore } from '../stores/uiStore';
+import { stopFailed } from './WorkspaceDialogs';
+import { ContextXRayBar } from './components/ContextXRayBar';
+import { SubagentDagHud } from './components/SubagentDagHud';
 
 const DEMO_CHANGES: ChangesResponse = {
   is_git: true,
-  branch: 'swarm/ui-platform',
+  branch: 'feat/studio-v2',
   truncated: false,
   summary: { files: 2, added: 48, removed: 6 },
   files: [
@@ -111,11 +132,377 @@ function extractTodoItems(raw?: TodoPayload | null): TodoItem[] {
   return raw.items ?? raw.todos ?? [];
 }
 
-const CONTEXT_BAR: Record<ContextLevel, string> = {
-  ok: 'fill-accent',
-  warn: 'fill-amber',
-  crit: 'fill-rose',
-};
+function renderLineTokens(tokens: HighlightToken[] | undefined, raw: string) {
+  if (!tokens) return raw;
+  return tokens.map((t, idx) => (
+    <span
+      key={idx}
+      style={
+        t.color || t.italic || t.bold
+          ? {
+              color: t.color,
+              fontStyle: t.italic ? 'italic' : undefined,
+              fontWeight: t.bold ? 600 : undefined,
+            }
+          : undefined
+      }
+    >
+      {t.content}
+    </span>
+  ));
+}
+
+function ConsensusBadge({ findings }: { findings: ConsensusFinding[] }) {
+  if (findings.length === 0) return null;
+  const worst =
+    findings.find((f) => f.severity === 'critical') ??
+    findings.find((f) => f.severity === 'warn') ??
+    findings[0];
+  if (worst.severity === 'critical') {
+    return (
+      <Badge
+        variant="danger"
+        size="xs"
+        icon={<AlertTriangle className="h-2.5 w-2.5" />}
+        title={worst.summary}
+      >
+        {worst.agreeCount}/{worst.totalModels} Flagged
+      </Badge>
+    );
+  }
+  if (worst.severity === 'warn') {
+    return (
+      <Badge
+        variant="warning"
+        size="xs"
+        icon={<AlertTriangle className="h-2.5 w-2.5" />}
+        title={worst.summary}
+      >
+        {worst.agreeCount}/{worst.totalModels} Review
+      </Badge>
+    );
+  }
+  return (
+    <Badge
+      variant="live"
+      size="xs"
+      icon={<ShieldCheck className="h-2.5 w-2.5" />}
+      title={worst.summary}
+    >
+      {worst.agreeCount}/{worst.totalModels} Safe
+    </Badge>
+  );
+}
+
+/**
+ * Virtualized Shiki-highlighted file viewer with Cmd+F find-in-file,
+ * word-wrap toggle, and click / Shift+Click line-range `Attach @path:L10-L42`.
+ */
+function VirtualCodeFileViewer({
+  file,
+  content,
+  loadingFull,
+  onBack,
+  onLoadFull,
+  onAttachFile,
+  onReveal,
+}: {
+  file: FileReadResponse;
+  content: string;
+  loadingFull: boolean;
+  onBack: () => void;
+  onLoadFull: () => void;
+  onAttachFile?: (spec: string) => void;
+  onReveal?: () => void;
+}) {
+  const lines = useMemo(() => content.split('\n'), [content]);
+  const lang = langFromPath(file.path);
+  const highlighted = useHighlightedLines(
+    content,
+    lang,
+    Boolean(lang && lines.length <= 2000),
+  );
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const findInputRef = useRef<HTMLInputElement | null>(null);
+  const [wordWrap, setWordWrap] = useState(false);
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState('');
+  const [activeMatchIdx, setActiveMatchIdx] = useState(0);
+  const [selRange, setSelRange] = useState<[number, number] | null>(null);
+
+  const matchLines = useMemo(() => {
+    const q = findQuery.trim().toLowerCase();
+    if (!q) return [];
+    const hits: number[] = [];
+    for (let i = 0; i < lines.length; i += 1) {
+      if (lines[i].toLowerCase().includes(q)) hits.push(i);
+    }
+    return hits;
+  }, [lines, findQuery]);
+
+  const useVirtual = lines.length > 180;
+  const virtualizer = useVirtualizer({
+    count: useVirtual ? lines.length : 0,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => 20,
+    overscan: 20,
+  });
+
+  useEffect(() => {
+    if (matchLines.length === 0) return;
+    const clamped = activeMatchIdx % matchLines.length;
+    const targetLine = matchLines[clamped];
+    if (useVirtual) {
+      virtualizer.scrollToIndex(targetLine, { align: 'center' });
+    }
+  }, [activeMatchIdx, matchLines, useVirtual, virtualizer]);
+
+  const handleLineClick = (lineNo: number, shiftKey: boolean) => {
+    if (shiftKey && selRange) {
+      const start = Math.min(selRange[0], lineNo);
+      const end = Math.max(selRange[0], lineNo);
+      setSelRange([start, end]);
+    } else if (selRange && selRange[0] === lineNo && selRange[1] === lineNo) {
+      setSelRange(null);
+    } else {
+      setSelRange([lineNo, lineNo]);
+    }
+  };
+
+  const attachTarget = selRange
+    ? selRange[0] === selRange[1]
+      ? `${file.path}:L${selRange[0]}`
+      : `${file.path}:L${selRange[0]}-L${selRange[1]}`
+    : file.path;
+
+  const { filename, dir } = splitFilePath(file.path);
+
+  const renderLineRow = (i: number) => {
+    const lineNo = i + 1;
+    const isSelected = Boolean(
+      selRange && lineNo >= selRange[0] && lineNo <= selRange[1],
+    );
+    const isMatch =
+      findQuery.trim().length > 0 &&
+      lines[i].toLowerCase().includes(findQuery.trim().toLowerCase());
+
+    return (
+      <div
+        key={i}
+        className={cn(
+          'flex px-1 hover:bg-hover/40',
+          isSelected && 'bg-accent-soft/75',
+          isMatch && 'bg-amber-soft/60',
+        )}
+      >
+        <button
+          type="button"
+          onClick={(e) => handleLineClick(lineNo, e.shiftKey)}
+          title="Click or Shift+Click to select line range for @attach"
+          className="w-10 shrink-0 cursor-pointer pr-3 text-right text-[10.5px] text-faint tabular-nums select-none hover:text-accent"
+        >
+          {lineNo}
+        </button>
+        <span
+          className={cn(
+            'text-ink-soft',
+            wordWrap ? 'whitespace-pre-wrap break-all' : 'whitespace-pre',
+          )}
+        >
+          {renderLineTokens(highlighted?.[i], lines[i])}
+        </span>
+      </div>
+    );
+  };
+
+  return (
+    <div
+      id="drawer-file-viewer"
+      onKeyDown={(e) => {
+        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
+          e.preventDefault();
+          setFindOpen(true);
+          queueMicrotask(() => findInputRef.current?.focus());
+        }
+      }}
+      className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-line bg-code-bg"
+    >
+      <div className="file-viewer-head flex flex-wrap items-center justify-between gap-2 border-b border-line bg-bg-subtle/80 px-2.5 py-2 text-xs">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <Button
+            id="drawer-file-back"
+            variant="ghost"
+            size="xs"
+            leftIcon={<ArrowLeft className="h-3 w-3" />}
+            onClick={onBack}
+          >
+            Back
+          </Button>
+          <span
+            id="drawer-file-name"
+            title={file.path}
+            className="truncate font-mono text-xs font-semibold text-ink"
+          >
+            {filename}
+            {dir && (
+              <span className="ml-1.5 font-normal text-faint">{dir}</span>
+            )}
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1">
+          {typeof file.size === 'number' && (
+            <Badge variant="mono" size="xs">
+              {formatBytes(file.size)}
+            </Badge>
+          )}
+          <button
+            type="button"
+            aria-label="Find in file"
+            aria-pressed={findOpen}
+            title={`Find in file (${formatShortcut('F')})`}
+            onClick={() => {
+              setFindOpen((v) => !v);
+              queueMicrotask(() => findInputRef.current?.focus());
+            }}
+            className={cn(
+              'inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md border border-transparent text-muted hover:bg-hover hover:text-ink',
+              findOpen && 'border-line-strong bg-raised text-accent',
+            )}
+          >
+            <Search className="h-3 w-3" />
+          </button>
+          <button
+            type="button"
+            aria-label="Toggle word wrap"
+            aria-pressed={wordWrap}
+            title="Toggle word wrap"
+            onClick={() => setWordWrap((w) => !w)}
+            className={cn(
+              'inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md border border-transparent text-muted hover:bg-hover hover:text-ink',
+              wordWrap && 'border-line-strong bg-raised text-accent',
+            )}
+          >
+            <WrapText className="h-3 w-3" />
+          </button>
+          {onAttachFile && (
+            <Button
+              id="drawer-file-attach"
+              variant={selRange ? 'primary' : 'secondary'}
+              size="xs"
+              leftIcon={<Paperclip className="h-3 w-3" />}
+              onClick={() => onAttachFile(attachTarget)}
+            >
+              {selRange
+                ? `Attach L${selRange[0]}${selRange[1] !== selRange[0] ? `-${selRange[1]}` : ''}`
+                : 'Attach'}
+            </Button>
+          )}
+          <CopyButton
+            text={content}
+            className="h-6 rounded-md px-1.5"
+          />
+          {isDesktopPage() && onReveal && (
+            <Button
+              variant="ghost"
+              size="xs"
+              leftIcon={<FolderOpen className="h-3 w-3" />}
+              onClick={onReveal}
+            >
+              Reveal
+            </Button>
+          )}
+        </div>
+      </div>
+
+      {findOpen && (
+        <div className="flex items-center gap-2 border-b border-line bg-surface px-2.5 py-1.5 text-xs">
+          <Search className="h-3 w-3 shrink-0 text-muted" />
+          <input
+            ref={findInputRef}
+            type="text"
+            value={findQuery}
+            onChange={(e) => {
+              setFindQuery(e.target.value);
+              setActiveMatchIdx(0);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && matchLines.length > 0) {
+                e.preventDefault();
+                setActiveMatchIdx((idx) => (idx + 1) % matchLines.length);
+              } else if (e.key === 'Escape') {
+                setFindOpen(false);
+                setFindQuery('');
+              }
+            }}
+            placeholder="Find in file…"
+            className="flex-1 bg-transparent font-mono text-xs text-ink placeholder:text-faint focus:outline-none"
+          />
+          {findQuery.trim() && (
+            <span className="font-mono text-[10.5px] text-muted tabular-nums">
+              {matchLines.length > 0
+                ? `${(activeMatchIdx % matchLines.length) + 1}/${matchLines.length}`
+                : '0 matches'}
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              setFindOpen(false);
+              setFindQuery('');
+            }}
+            className="cursor-pointer text-muted hover:text-ink"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      {file.truncated && (
+        <div
+          id="drawer-file-truncated"
+          className="flex items-center justify-between gap-2 border-b border-amber-line bg-amber-soft px-3 py-1.5 text-xs text-amber"
+        >
+          <span>Showing first 64 KiB preview.</span>
+          <Button
+            variant="secondary"
+            size="xs"
+            loading={loadingFull}
+            onClick={onLoadFull}
+          >
+            Load full file
+          </Button>
+        </div>
+      )}
+
+      <div
+        ref={scrollRef}
+        className="min-h-0 flex-1 overflow-auto p-2 font-mono text-[11.5px] leading-relaxed"
+      >
+        <pre id="drawer-file-code" className="m-0 font-mono text-[11.5px] leading-relaxed">
+          {useVirtual ? (
+            <div
+              className="relative w-full"
+              style={{ height: `${virtualizer.getTotalSize()}px` }}
+            >
+              {virtualizer.getVirtualItems().map((vRow) => (
+                <div
+                  key={vRow.index}
+                  className="absolute top-0 left-0 w-full"
+                  style={{ transform: `translateY(${vRow.start}px)` }}
+                >
+                  {renderLineRow(vRow.index)}
+                </div>
+              ))}
+            </div>
+          ) : (
+            lines.map((_, i) => renderLineRow(i))
+          )}
+        </pre>
+      </div>
+    </div>
+  );
+}
 
 export type InspectorTabName = 'activity' | 'files' | 'changes' | 'subagents';
 
@@ -141,7 +528,9 @@ export interface InspectorDrawerProps {
   readOnlyHost?: boolean;
   demoMode?: boolean;
   subagents: SubagentSnapshot[];
+  subagentSlots?: SubagentSlotSummary[];
   onInspectSubagent: (item: SubagentSnapshot) => void;
+  onOpenMemories?: () => void;
   onAddDiffComment: (comment: Omit<DiffCommentAttachment, 'id'>) => void;
   onAttachFile?: (filePath: string) => void;
   onJumpToSeq?: (seq: number) => void;
@@ -169,14 +558,17 @@ export function InspectorDrawer({
   readOnlyHost = false,
   demoMode = false,
   subagents,
+  subagentSlots,
   onInspectSubagent,
+  onOpenMemories,
   onAddDiffComment,
   onAttachFile,
   onJumpToSeq,
 }: InspectorDrawerProps) {
   const { pushToast } = useToast();
+  const inspectorWidth = useUiStore((s) => s.inspectorWidth);
+  const setInspectorWidth = useUiStore((s) => s.setInspectorWidth);
 
-  // Changes state (defaults to 'split' so Split diff commenting works immediately)
   const [diffMode, setDiffMode] = useState<'split' | 'unified'>('split');
   const [changes, setChanges] = useState<ChangesResponse | null>(null);
   const [loadingChanges, setLoadingChanges] = useState(false);
@@ -187,6 +579,9 @@ export function InspectorDrawer({
     null,
   );
   const [commentDraft, setCommentDraft] = useState('');
+  const [openDiffFiles, setOpenDiffFiles] = useState<Record<string, boolean>>(
+    {},
+  );
 
   // Files state
   const [currentDir, setCurrentDir] = useState('');
@@ -203,7 +598,15 @@ export function InspectorDrawer({
 
   const loadChanges = useCallback(async () => {
     if (demoMode) {
-      setChanges((prev) => prev ?? DEMO_CHANGES);
+      setChanges((prev) => {
+        const next = prev ?? DEMO_CHANGES;
+        if (next.files[0]) {
+          setOpenDiffFiles((o) =>
+            Object.keys(o).length > 0 ? o : { [next.files[0].path]: true },
+          );
+        }
+        return next;
+      });
       return;
     }
     setLoadingChanges(true);
@@ -212,6 +615,11 @@ export function InspectorDrawer({
         ? await getWorktreeDiff(selectedWorktreeId)
         : await getChanges(workspace);
       setChanges(res);
+      if (res.files[0]) {
+        setOpenDiffFiles((o) =>
+          Object.keys(o).length > 0 ? o : { [res.files[0].path]: true },
+        );
+      }
     } catch (err) {
       pushToast({
         tone: 'error',
@@ -259,9 +667,10 @@ export function InspectorDrawer({
       if (demoMode) {
         setViewedFile({
           path: filePath,
-          content: '// Buildog Studio File Preview\nexport const studio = true;\n',
+          content:
+            '// Buildog Studio File Preview\nexport const studio = {\n  engine: "120fps-zustand-raf",\n  highlighter: "shiki-js-regex",\n};\n',
           truncated: false,
-          size: 62,
+          size: 124,
         });
         setViewedFileFull(full);
         return;
@@ -305,11 +714,8 @@ export function InspectorDrawer({
     if (activeTab === 'changes') {
       void loadChanges();
     } else if (activeTab === 'files') {
-      if (wsChanged) {
-        void loadDirectory('');
-      } else if (!viewedFile) {
-        void loadDirectory(currentDir);
-      }
+      if (wsChanged) void loadDirectory('');
+      else if (!viewedFile) void loadDirectory(currentDir);
     }
   }, [
     open,
@@ -321,7 +727,6 @@ export function InspectorDrawer({
     loadDirectory,
   ]);
 
-  // A run that ended may have changed files.
   const working = isRunActive(runState);
   const wasWorkingRef = useRef(working);
   useEffect(() => {
@@ -404,17 +809,26 @@ export function InspectorDrawer({
     return out;
   }, [entries]);
 
+  const consensusByFile = useMemo(
+    () => extractConsensusFindings(entries),
+    [entries],
+  );
+
   const todoList = useMemo(
     () => extractTodoItems(runState?.todos ?? todos),
     [runState?.todos, todos],
   );
 
-  const meter = contextMeter({
-    saved: savedContext,
-    run: runState,
-    model: activeModel,
-    models,
-  });
+  const xray = useMemo(
+    () =>
+      contextXRay({
+        saved: savedContext,
+        run: runState,
+        model: activeModel,
+        models,
+      }),
+    [savedContext, runState, activeModel, models],
+  );
 
   const breadcrumbs = useMemo(() => {
     const target = viewedFile?.path ?? currentDir;
@@ -429,22 +843,127 @@ export function InspectorDrawer({
   const worktreeName = useMemo(
     () =>
       selectedWorktreeId
-        ? subagents.find((s) => s.session_id === selectedWorktreeId)
-            ?.description ?? null
+        ? (subagents.find((s) => s.session_id === selectedWorktreeId)
+            ?.description ?? null)
         : null,
     [selectedWorktreeId, subagents],
   );
+
+  // Pointer-resizable inspector edge handle
+  const handleResizeMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
+    setInspectorWidth(window.innerWidth - e.clientX);
+  };
 
   if (!open) return null;
 
   const fileContent = viewedFile?.content ?? viewedFile?.text ?? '';
 
+  const renderInlineCommentBox = (filePath: string) => {
+    if (!commentTarget || commentTarget.path !== filePath) return null;
+    const submitComment = () => {
+      if (!commentDraft.trim()) return;
+      onAddDiffComment({
+        path: filePath,
+        line: commentTarget.line,
+        removed: commentTarget.side === 'old',
+        text: commentTarget.text,
+        worktree: worktreeName,
+        comment: commentDraft.trim(),
+      });
+      setCommentTarget(null);
+      setCommentDraft('');
+    };
+
+    return (
+      <div className="inline-comment-box flex flex-col gap-2 border-y border-accent/50 bg-surface px-3 py-2.5 shadow-studio-sm">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5">
+            <Badge variant="accent" size="xs">
+              {commentTarget.side === 'old'
+                ? `L${commentTarget.line} (removed)`
+                : `L${commentTarget.line}`}
+            </Badge>
+            <span className="truncate font-mono text-[10.5px] text-muted">
+              {commentTarget.text.trim().slice(0, 60)}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setCommentTarget(null)}
+            aria-label="Cancel inline comment"
+            className="cursor-pointer text-muted hover:text-ink"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+
+        <textarea
+          autoFocus
+          rows={2}
+          value={commentDraft}
+          onChange={(e) => setCommentDraft(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.shiftKey && commentDraft.trim()) {
+              e.preventDefault();
+              submitComment();
+            } else if (e.key === 'Escape') {
+              setCommentTarget(null);
+            }
+          }}
+          placeholder="Leave inline review feedback for Buildog… (Enter to attach, Shift+Enter for newline)"
+          className="inline-comment-input w-full resize-y rounded-lg border border-line-strong bg-bg-subtle px-2.5 py-1.5 font-sans text-xs leading-relaxed text-ink placeholder:text-faint focus:border-accent focus:outline-none"
+        />
+
+        <div className="flex items-center justify-end gap-1.5">
+          <Button
+            variant="ghost"
+            size="xs"
+            onClick={() => setCommentTarget(null)}
+          >
+            Cancel
+          </Button>
+          <Button
+            variant="primary"
+            size="xs"
+            disabled={!commentDraft.trim()}
+            className="inline-comment-attach"
+            onClick={submitComment}
+          >
+            Attach comment
+          </Button>
+        </div>
+      </div>
+    );
+  };
+
   return (
     <aside
       id="inspector"
       aria-label="Developer drawer"
-      className="fixed inset-0 z-40 flex h-full w-full flex-col border-l border-line bg-surface md:static md:z-auto md:w-[25rem] md:shrink-0 md:bg-surface/95 xl:w-[28rem]"
+      style={{ '--inspector-w': `${inspectorWidth}px` } as React.CSSProperties}
+      className="fixed inset-0 z-40 flex h-full w-full flex-col border-l border-line bg-surface md:relative md:static md:z-auto md:w-[var(--inspector-w)] md:shrink-0 md:bg-surface/96"
     >
+      {/* Pointer-Resizable Left Edge Handle (Desktop) */}
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize developer inspector"
+        title="Drag to resize · Double-click to reset"
+        onDoubleClick={() => setInspectorWidth(440)}
+        onPointerDown={(e) => {
+          e.preventDefault();
+          e.currentTarget.setPointerCapture(e.pointerId);
+        }}
+        onPointerMove={handleResizeMove}
+        onPointerUp={(e) => {
+          if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+            e.currentTarget.releasePointerCapture(e.pointerId);
+          }
+        }}
+        className="absolute top-0 bottom-0 -left-1.5 z-20 hidden w-3 cursor-col-resize hover:bg-accent/25 md:block"
+      />
+
       <Tabs
         value={activeTab}
         onValueChange={(v) => onTabChange(v as InspectorTabName)}
@@ -487,7 +1006,7 @@ export function InspectorDrawer({
           </Button>
         </div>
 
-        {/* TAB 1: ACTIVITY & TELEMETRY */}
+        {/* TAB 1: ACTIVITY & CONTEXT X-RAY */}
         <TabsContent
           id="panel-activity"
           value="activity"
@@ -528,40 +1047,8 @@ export function InspectorDrawer({
             </div>
           </dl>
 
-          {meter && (
-            <div
-              id="context-meter"
-              className="mt-3 rounded-xl border border-line bg-bg-subtle/50 p-3"
-            >
-              <div className="mb-1.5 flex items-center justify-between text-[11px]">
-                <span className="font-semibold tracking-wider text-faint uppercase">
-                  Context
-                </span>
-                <span
-                  id="context-label"
-                  className="font-mono text-ink-soft tabular-nums"
-                >
-                  {formatTokens(meter.used)} / {formatTokens(meter.window)} (
-                  {meter.percent}%)
-                </span>
-              </div>
-              <svg
-                role="img"
-                aria-label={`Context ${meter.percent}% full`}
-                viewBox="0 0 100 4"
-                preserveAspectRatio="none"
-                className="block h-1.5 w-full overflow-hidden rounded-full"
-              >
-                <rect width="100" height="4" className="fill-line" />
-                <rect
-                  id="context-fill"
-                  data-level={meter.level}
-                  width={Math.min(100, meter.percent)}
-                  height="4"
-                  className={CONTEXT_BAR[meter.level]}
-                />
-              </svg>
-            </div>
+          {xray && (
+            <ContextXRayBar xray={xray} onOpenMemories={onOpenMemories} />
           )}
 
           {todoList.length > 0 && (
@@ -583,7 +1070,7 @@ export function InspectorDrawer({
             <div className="mb-2 flex items-center justify-between text-[11px] font-semibold tracking-wider text-faint uppercase">
               <span>Tool Calls</span>
               <span className="font-mono tabular-nums">
-                {activityFeed.length} calls
+                <NumberTicker value={activityFeed.length} /> calls
               </span>
             </div>
             <div id="inspector-activity" className="flex flex-col gap-1">
@@ -615,14 +1102,14 @@ export function InspectorDrawer({
           </div>
         </TabsContent>
 
-        {/* TAB 2: FILES SEARCH, BREADCRUMBS, LINE NUMBERS & FULL FILE VIEWER */}
+        {/* TAB 2: FILES SEARCH, BREADCRUMBS & VIRTUALIZED SHIKI VIEWER */}
         <TabsContent
           id="panel-files"
           value="files"
           className="mt-0 flex min-h-0 flex-1 flex-col overflow-hidden"
         >
           <div className="border-b border-line p-2.5">
-            <div className="flex items-center gap-2 rounded-lg border border-line-strong bg-bg-subtle px-2.5 py-1.5">
+            <div className="flex items-center gap-2 rounded-lg border border-line-strong bg-raised px-2.5 py-1.5 shadow-studio-sm">
               <Search className="h-3.5 w-3.5 shrink-0 text-muted" />
               <input
                 id="drawer-file-search"
@@ -651,11 +1138,8 @@ export function InspectorDrawer({
                   type="button"
                   disabled={!currentDir && !viewedFile}
                   onClick={() => {
-                    if (viewedFile) {
-                      setViewedFile(null);
-                    } else {
-                      void loadDirectory(parentDir);
-                    }
+                    if (viewedFile) setViewedFile(null);
+                    else void loadDirectory(parentDir);
                   }}
                   className="inline-flex cursor-pointer items-center gap-0.5 rounded px-1 py-0.5 hover:bg-hover hover:text-ink disabled:opacity-40"
                 >
@@ -721,27 +1205,35 @@ export function InspectorDrawer({
             </div>
           </div>
 
-          <div className="min-h-0 flex-1 overflow-y-auto p-2.5">
+          <div className="flex min-h-0 flex-1 flex-col overflow-y-auto p-2.5">
             {fileSearchQuery.trim() ? (
               <div className="flex flex-col gap-0.5">
-                {searchResults.map((match) => (
-                  <button
-                    key={match.path}
-                    type="button"
-                    onClick={() => {
-                      setFileSearchQuery('');
-                      void openFileViewer(match.path, false);
-                    }}
-                    className="flex cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs hover:bg-hover"
-                  >
-                    <span className="truncate font-mono text-ink">
-                      {match.path}
-                    </span>
-                    <span className="shrink-0 font-mono text-[10.5px] text-faint tabular-nums">
-                      {formatBytes(match.size)}
-                    </span>
-                  </button>
-                ))}
+                {searchResults.map((match) => {
+                  const { filename, dir } = splitFilePath(match.path);
+                  return (
+                    <button
+                      key={match.path}
+                      type="button"
+                      onClick={() => {
+                        setFileSearchQuery('');
+                        void openFileViewer(match.path, false);
+                      }}
+                      className="flex cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs hover:bg-hover"
+                    >
+                      <span className="min-w-0 truncate font-mono text-ink">
+                        <strong className="font-semibold">{filename}</strong>
+                        {dir && (
+                          <span className="ml-1.5 text-[11px] text-faint">
+                            {dir}
+                          </span>
+                        )}
+                      </span>
+                      <span className="shrink-0 font-mono text-[10.5px] text-faint tabular-nums">
+                        {formatBytes(match.size)}
+                      </span>
+                    </button>
+                  );
+                })}
                 {searchResults.length === 0 && (
                   <div className="py-8 text-center text-xs text-muted">
                     No matching files.
@@ -749,124 +1241,24 @@ export function InspectorDrawer({
                 )}
               </div>
             ) : viewedFile ? (
-              <div
-                id="drawer-file-viewer"
-                className="overflow-hidden rounded-xl border border-line bg-code-bg"
-              >
-                <div className="file-viewer-head flex flex-wrap items-center justify-between gap-2 border-b border-line bg-raised/70 px-3 py-2 text-xs">
-                  <div className="flex min-w-0 items-center gap-1.5">
-                    <Button
-                      id="drawer-file-back"
-                      variant="ghost"
-                      size="xs"
-                      leftIcon={<ArrowLeft className="h-3 w-3" />}
-                      onClick={() => setViewedFile(null)}
-                    >
-                      Back
-                    </Button>
-                    <span
-                      id="drawer-file-name"
-                      className="truncate font-mono font-medium text-ink"
-                    >
-                      {viewedFile.path}
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-1">
-                    {typeof viewedFile.size === 'number' && (
-                      <Badge variant="mono" size="xs">
-                        {formatBytes(viewedFile.size)}
-                      </Badge>
-                    )}
-                    {onAttachFile && (
-                      <Button
-                        id="drawer-file-attach"
-                        variant="secondary"
-                        size="xs"
-                        leftIcon={<Paperclip className="h-3 w-3" />}
-                        onClick={() => onAttachFile(viewedFile.path)}
-                      >
-                        Attach
-                      </Button>
-                    )}
-                    <Button
-                      id="drawer-file-copy"
-                      variant="ghost"
-                      size="xs"
-                      leftIcon={<Copy className="h-3 w-3" />}
-                      onClick={() => {
-                        void copyText(fileContent).then((ok) =>
-                          pushToast(
-                            ok
-                              ? {
-                                  tone: 'success',
-                                  title: 'Copied file contents',
-                                }
-                              : {
-                                  tone: 'warning',
-                                  title:
-                                    'This browser does not allow copying here',
-                                },
-                          ),
-                        );
-                      }}
-                    >
-                      Copy
-                    </Button>
-                    {isDesktopPage() && (
-                      <Button
-                        variant="ghost"
-                        size="xs"
-                        leftIcon={<FolderOpen className="h-3 w-3" />}
-                        onClick={() =>
-                          void pageReveal(viewedFile.path).catch((err) =>
-                            pushToast({
-                              tone: 'error',
-                              title: 'Could not show the file',
-                              description:
-                                err instanceof Error ? err.message : undefined,
-                            }),
-                          )
-                        }
-                      >
-                        Reveal
-                      </Button>
-                    )}
-                  </div>
-                </div>
-
-                {viewedFile.truncated && (
-                  <div
-                    id="drawer-file-truncated"
-                    className="flex items-center justify-between gap-2 border-b border-amber-line bg-amber-soft px-3 py-1.5 text-xs text-amber"
-                  >
-                    <span>Showing first 64 KiB preview.</span>
-                    <Button
-                      variant="secondary"
-                      size="xs"
-                      loading={loadingFullFile}
-                      onClick={() => void openFileViewer(viewedFile.path, true)}
-                    >
-                      Load full file
-                    </Button>
-                  </div>
-                )}
-
-                <pre
-                  id="drawer-file-code"
-                  className="m-0 overflow-x-auto p-2 font-mono text-[11.5px] leading-relaxed"
-                >
-                  {fileContent.split('\n').map((line, i) => (
-                    <div key={i} className="flex">
-                      <span className="w-9 shrink-0 pr-3 text-right text-[10.5px] text-faint tabular-nums select-none">
-                        {i + 1}
-                      </span>
-                      <span className="whitespace-pre text-ink-soft">
-                        {line}
-                      </span>
-                    </div>
-                  ))}
-                </pre>
-              </div>
+              <VirtualCodeFileViewer
+                file={viewedFile}
+                content={fileContent}
+                loadingFull={loadingFullFile}
+                onBack={() => setViewedFile(null)}
+                onLoadFull={() => void openFileViewer(viewedFile.path, true)}
+                onAttachFile={onAttachFile}
+                onReveal={() =>
+                  void pageReveal(viewedFile.path).catch((err) =>
+                    pushToast({
+                      tone: 'error',
+                      title: 'Could not show the file',
+                      description:
+                        err instanceof Error ? err.message : undefined,
+                    }),
+                  )
+                }
+              />
             ) : (
               <nav
                 id="drawer-file-list"
@@ -916,7 +1308,7 @@ export function InspectorDrawer({
           </div>
         </TabsContent>
 
-        {/* TAB 3: GIT CHANGES (SPLIT & UNIFIED INLINE COMMENTS, BRANCH & DISCARD) */}
+        {/* TAB 3: GIT CHANGES (LAZY-MOUNTED SHIKI DIFFS + INTRA-LINE + CONSENSUS HEATMAP) */}
         <TabsContent
           id="panel-changes"
           value="changes"
@@ -937,21 +1329,34 @@ export function InspectorDrawer({
               {changes?.branch && (
                 <Badge
                   id="changes-branch"
-                  variant="violet"
+                  variant="neutral"
                   size="xs"
-                  icon={<GitBranch className="h-3 w-3" />}
+                  icon={<GitBranch className="h-3 w-3 text-accent" />}
                 >
                   {changes.branch}
                 </Badge>
               )}
               <span id="changes-summary" className="truncate text-muted">
-                {!changes
-                  ? 'Workspace diff'
-                  : !changes.is_git
-                    ? 'Not a git repository'
-                    : changes.files.length === 0
-                      ? 'Working tree clean'
-                      : `${changes.files.length} ${changes.files.length === 1 ? 'file' : 'files'} · +${changes.summary.added} -${changes.summary.removed}`}
+                {!changes ? (
+                  'Workspace diff'
+                ) : !changes.is_git ? (
+                  'Not a git repository'
+                ) : changes.files.length === 0 ? (
+                  'Working tree clean'
+                ) : (
+                  <span className="inline-flex items-center gap-1 font-mono text-[11px] tabular-nums">
+                    <span>
+                      {changes.files.length}{' '}
+                      {changes.files.length === 1 ? 'file' : 'files'} ·
+                    </span>
+                    <span className="text-green">
+                      +<NumberTicker value={changes.summary.added} />
+                    </span>
+                    <span className="text-rose">
+                      -<NumberTicker value={changes.summary.removed} />
+                    </span>
+                  </span>
+                )}
               </span>
             </div>
 
@@ -1004,31 +1409,63 @@ export function InspectorDrawer({
               <div className="flex flex-col gap-3">
                 {changes.files.map((file, idx) => {
                   const confirming = confirmDiscardPath === file.path;
-                  const isCommentingFile = commentTarget?.path === file.path;
+                  const isOpen =
+                    openDiffFiles[file.path] !== undefined
+                      ? openDiffFiles[file.path]
+                      : idx === 0;
+                  const { filename, dir } = splitFilePath(file.path);
+                  const findings = consensusByFile.get(file.path) ?? [];
 
                   return (
                     <details
                       key={file.path}
-                      open={idx === 0}
-                      className="change-card overflow-hidden rounded-xl border border-line bg-bg-subtle/60"
+                      open={isOpen}
+                      onToggle={(e) => {
+                        const nextOpen = (e.currentTarget as HTMLDetailsElement)
+                          .open;
+                        setOpenDiffFiles((prev) =>
+                          prev[file.path] === nextOpen
+                            ? prev
+                            : { ...prev, [file.path]: nextOpen },
+                        );
+                      }}
+                      className="change-card overflow-hidden rounded-xl border border-line bg-bg-subtle/60 shadow-studio-sm"
                     >
-                      <summary className="flex cursor-pointer list-none items-center justify-between gap-2 border-b border-line bg-raised/70 px-3 py-2">
+                      <summary className="flex cursor-pointer list-none items-center justify-between gap-2 border-b border-line bg-raised px-3 py-2">
                         <div className="flex min-w-0 items-center gap-1.5">
-                          <Badge variant="mono" size="xs">
+                          <Badge
+                            variant={
+                              file.status === 'A'
+                                ? 'live'
+                                : file.status === 'D'
+                                  ? 'danger'
+                                  : 'mono'
+                            }
+                            size="xs"
+                          >
                             {file.status}
                           </Badge>
-                          <span
-                            className="diff-file-path truncate font-mono text-xs font-medium text-ink"
+                          <div
+                            className="diff-file-path flex min-w-0 flex-col"
                             title={file.path}
                           >
-                            {file.path}
-                          </span>
+                            <span className="truncate font-mono text-xs font-semibold text-ink">
+                              {filename}
+                            </span>
+                            {dir && (
+                              <span className="truncate font-mono text-[10px] text-faint">
+                                {dir}
+                              </span>
+                            )}
+                          </div>
                         </div>
 
                         <div
                           className="flex shrink-0 items-center gap-1.5"
                           onClick={(e) => e.stopPropagation()}
                         >
+                          <ConsensusBadge findings={findings} />
+
                           <span className="font-mono text-[10.5px] tabular-nums">
                             <span className="text-green">+{file.added}</span>{' '}
                             <span className="text-rose">-{file.removed}</span>
@@ -1070,86 +1507,68 @@ export function InspectorDrawer({
                         </div>
                       </summary>
 
-                      {diffMode === 'split' ? (
-                        <SplitDiffView
-                          diffText={file.diff}
-                          path={file.path}
-                          onLineClick={(payload) => {
-                            setCommentTarget(payload);
-                            setCommentDraft('');
-                          }}
-                        />
-                      ) : (
-                        <UnifiedDiffView
-                          diffText={file.diff}
-                          path={file.path}
-                          onLineClick={(payload) => {
-                            setCommentTarget(payload);
-                            setCommentDraft('');
-                          }}
-                        />
-                      )}
-
-                      {isCommentingFile && commentTarget && (
-                        <div className="inline-comment-box flex flex-wrap items-center gap-1.5 border-t border-accent/40 bg-surface p-2.5">
-                          <Badge variant="accent" size="xs">
-                            {commentTarget.side === 'old'
-                              ? `L${commentTarget.line} (removed)`
-                              : `L${commentTarget.line}`}
-                          </Badge>
-                          <input
-                            autoFocus
-                            type="text"
-                            value={commentDraft}
-                            onChange={(e) => setCommentDraft(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter' && commentDraft.trim()) {
-                                e.preventDefault();
-                                onAddDiffComment({
-                                  path: file.path,
-                                  line: commentTarget.line,
-                                  removed: commentTarget.side === 'old',
-                                  text: commentTarget.text,
-                                  worktree: worktreeName,
-                                  comment: commentDraft.trim(),
-                                });
-                                setCommentTarget(null);
-                                setCommentDraft('');
-                              }
-                            }}
-                            placeholder="Leave inline feedback for agent…"
-                            className="inline-comment-input h-7.5 min-w-[10rem] flex-1 rounded-lg border border-line-strong bg-bg-subtle px-2.5 text-xs text-ink"
-                          />
-                          <Button
-                            variant="primary"
-                            size="xs"
-                            disabled={!commentDraft.trim()}
-                            className="inline-comment-attach"
-                            onClick={() => {
-                              if (!commentDraft.trim()) return;
-                              onAddDiffComment({
-                                path: file.path,
-                                line: commentTarget.line,
-                                removed: commentTarget.side === 'old',
-                                text: commentTarget.text,
-                                worktree: worktreeName,
-                                comment: commentDraft.trim(),
-                              });
-                              setCommentTarget(null);
-                              setCommentDraft('');
-                            }}
-                          >
-                            Attach
-                          </Button>
-                          <Button
-                            variant="ghost"
-                            size="xs"
-                            onClick={() => setCommentTarget(null)}
-                          >
-                            Cancel
-                          </Button>
+                      {/* Consensus Finding Strip if flagged by multi-model review */}
+                      {isOpen && findings.length > 0 && (
+                        <div className="flex flex-col gap-1 border-b border-line bg-surface/80 px-3 py-1.5 text-[11px]">
+                          {findings.map((f, fi) => (
+                            <div
+                              key={fi}
+                              className="flex items-start gap-1.5 text-ink-soft"
+                            >
+                              {f.severity === 'ok' ? (
+                                <CheckCircle2 className="mt-0.5 h-3 w-3 shrink-0 text-green" />
+                              ) : (
+                                <AlertTriangle
+                                  className={cn(
+                                    'mt-0.5 h-3 w-3 shrink-0',
+                                    f.severity === 'critical'
+                                      ? 'text-rose'
+                                      : 'text-amber',
+                                  )}
+                                />
+                              )}
+                              <span>
+                                {f.line ? (
+                                  <strong className="mr-1 font-mono text-ink">
+                                    L{f.line}
+                                  </strong>
+                                ) : null}
+                                {f.summary}
+                              </span>
+                            </div>
+                          ))}
                         </div>
                       )}
+
+                      {/* Lazy-mounted diff body — ZERO DOM nodes for collapsed files */}
+                      {isOpen &&
+                        (diffMode === 'split' ? (
+                          <SplitDiffView
+                            diffText={file.diff}
+                            path={file.path}
+                            activeCommentTarget={commentTarget}
+                            renderInlineComment={() =>
+                              renderInlineCommentBox(file.path)
+                            }
+                            onLineClick={(payload) => {
+                              setCommentTarget(payload);
+                              setCommentDraft('');
+                            }}
+                          />
+                        ) : (
+                          <UnifiedDiffView
+                            diffText={file.diff}
+                            path={file.path}
+                            activeCommentTarget={commentTarget}
+                            renderInlineComment={() =>
+                              renderInlineCommentBox(file.path)
+                            }
+                            onLineClick={(payload) => {
+                              setCommentTarget(payload);
+                              setCommentDraft('');
+                            }}
+                          />
+                        ))}
                     </details>
                   );
                 })}
@@ -1158,84 +1577,27 @@ export function InspectorDrawer({
           </div>
         </TabsContent>
 
-        {/* TAB 4: LIVE SUBAGENTS */}
+        {/* TAB 4: LIVE SUBAGENT EXECUTION DAG & SLOT TELEMETRY */}
         <TabsContent
           id="panel-subagents"
           value="subagents"
           className="mt-0 min-h-0 flex-1 overflow-y-auto p-3"
         >
-          <div id="subagents-list" className="flex flex-col gap-2">
-            {subagents.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-line py-12 text-center text-xs text-muted">
-                No subagents running for this chat.
-              </div>
-            ) : (
-              subagents.map((sa) => {
-                const live = isSubagentLive(sa.status);
-                return (
-                  <div
-                    key={sa.session_id}
-                    className="rounded-xl border border-line bg-bg-subtle/55 p-3"
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5">
-                          <span className="truncate text-xs font-semibold text-ink">
-                            {sa.description}
-                          </span>
-                          {live ? (
-                            <Badge variant="live" size="xs" dot pulse>
-                              Live
-                            </Badge>
-                          ) : (
-                            <Badge variant="neutral" size="xs">
-                              {sa.status}
-                            </Badge>
-                          )}
-                        </div>
-                        <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-[10.5px] text-muted tabular-nums">
-                          {typeof sa.actions === 'number' && (
-                            <span>{sa.actions} actions</span>
-                          )}
-                          {typeof sa.total_tokens === 'number' &&
-                            sa.total_tokens > 0 && (
-                              <span>
-                                {Math.round(sa.total_tokens / 1000)}k tok
-                              </span>
-                            )}
-                        </div>
-                      </div>
-
-                      <div className="flex shrink-0 items-center gap-1">
-                        <Button
-                          variant="secondary"
-                          size="xs"
-                          onClick={() => onInspectSubagent(sa)}
-                        >
-                          Inspect
-                        </Button>
-                        {live && sessionId && !demoMode && (
-                          <Button
-                            variant="danger"
-                            size="xs"
-                            leftIcon={<Square className="h-3 w-3" />}
-                            onClick={() =>
-                              void stopSubagent(
-                                sessionId,
-                                sa.call_id ?? sa.id ?? sa.session_id,
-                              ).catch((err) => pushToast(stopFailed(err)))
-                            }
-                          >
-                            Stop
-                          </Button>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                );
-              })
-            )}
-          </div>
+          <SubagentDagHud
+            subagents={subagents}
+            slots={subagentSlots}
+            sessionId={sessionId}
+            demoMode={demoMode}
+            compact
+            onInspect={onInspectSubagent}
+            onStop={(sa) => {
+              if (!sessionId) return;
+              void stopSubagent(
+                sessionId,
+                sa.call_id ?? sa.id ?? sa.session_id,
+              ).catch((err) => pushToast(stopFailed(err)));
+            }}
+          />
         </TabsContent>
       </Tabs>
 
@@ -1244,7 +1606,7 @@ export function InspectorDrawer({
           <Activity className="h-3 w-3 text-accent" />
           Developer Inspector
         </span>
-        <span className="inline-flex items-center gap-1">
+        <span className="inline-flex items-center gap-1 font-mono">
           <FileDiff className="h-3 w-3" />
           <Bot className="h-3 w-3" />
           {formatShortcut('I')}

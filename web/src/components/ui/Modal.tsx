@@ -49,13 +49,13 @@ export function Modal({
   return (
     <DialogPrimitive.Root open={open} onOpenChange={onOpenChange}>
       <DialogPrimitive.Portal>
-        <DialogPrimitive.Overlay className="studio-overlay fixed inset-0 z-50 bg-backdrop backdrop-blur-[5px]" />
+        <DialogPrimitive.Overlay className="studio-overlay fixed inset-0 z-50 bg-backdrop backdrop-blur-[6px]" />
         <DialogPrimitive.Content
           id={id}
           aria-label={ariaLabel}
           aria-describedby={undefined}
           className={cn(
-            'studio-dialog-content fixed top-1/2 left-1/2 z-50 flex max-h-[88vh] w-[calc(100vw-2rem)] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-2xl border border-line-strong bg-surface text-ink shadow-studio-xl focus:outline-none',
+            'studio-dialog-content fixed top-1/2 left-1/2 z-50 flex max-h-[86vh] w-[calc(100vw-2rem)] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-2xl border border-line-strong bg-surface text-ink shadow-studio-xl focus:outline-none',
             MODAL_WIDTHS[size],
             contentClassName,
           )}
@@ -65,10 +65,10 @@ export function Modal({
               {ariaLabel ?? (typeof title === 'string' ? title : 'Studio Dialog')}
             </DialogPrimitive.Title>
           ) : (
-            <div className="flex shrink-0 items-start justify-between gap-4 border-b border-line bg-bg-subtle/60 px-5 py-4">
+            <div className="sticky top-0 z-10 flex shrink-0 items-start justify-between gap-4 border-b border-line bg-surface/95 px-5 py-3.5 backdrop-blur-sm">
               <div className="flex min-w-0 items-start gap-3">
                 {icon && (
-                  <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-line-strong bg-raised text-accent">
+                  <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-line-strong bg-raised text-accent shadow-studio-sm">
                     {icon}
                   </div>
                 )}
@@ -98,7 +98,7 @@ export function Modal({
 
           <div
             className={cn(
-              'min-h-0 flex-1 overflow-y-auto px-5 py-4',
+              'studio-scroll-fade min-h-0 flex-1 overflow-y-auto px-5 py-4',
               bodyClassName,
             )}
           >
@@ -106,7 +106,7 @@ export function Modal({
           </div>
 
           {footer && (
-            <div className="flex shrink-0 items-center justify-between gap-3 border-t border-line bg-bg-subtle/60 px-5 py-3">
+            <div className="sticky bottom-0 z-10 flex shrink-0 items-center justify-between gap-3 border-t border-line bg-surface/95 px-5 py-3 backdrop-blur-sm">
               {footer}
             </div>
           )}

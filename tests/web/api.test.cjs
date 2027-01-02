@@ -528,7 +528,7 @@ describe('Typed Host API & Server-First Model Discovery (web/src/lib/api.ts)', (
     expect(received).toEqual([{ workspace: '/w1', states: [] }]);
     expect(liveChanges[0]).toBe(true);
 
-    // Advance timer to trigger reconnect backoff
+    // Advance timer to trigger reconnect backoff (150ms jittered min)
     jest.advanceTimersByTime(3500);
     for (let i = 0; i < 6; i += 1) {
       await Promise.resolve();
@@ -536,6 +536,68 @@ describe('Typed Host API & Server-First Model Discovery (web/src/lib/api.ts)', (
     expect(connectionCount).toBe(2);
 
     sub.close();
+
+    // Typed delta SSE frames (`delta`, `run_state`, `transcript_dirty`, `notice`, `subagents`) + Last-Event-ID resume
+    const typedEvents = [];
+    const seenHeaders = [];
+    let typedConn = 0;
+    globalThis.fetch = jest.fn(async (_url, init) => {
+      typedConn += 1;
+      seenHeaders.push(init?.headers ?? {});
+      const frames =
+        typedConn === 1
+          ? [
+              encoder.encode(
+                'id: 41\nevent: delta\ndata: {"seq":41,"session":"s1","run_id":"r1","field":"preview","append":"hi"}\n\n' +
+                  'id: 42\nevent: run_state\ndata: {"seq":42,"session":"s1","run_id":"r1","state":{"phase":"running"}}\n\n' +
+                  'id: 43\nevent: transcript_dirty\ndata: {"seq":43,"session":"s1","transcript_version":3}\n\n' +
+                  'id: 44\nevent: notice\ndata: {"seq":44,"session":"s1","notices":["Running"]}\n\n' +
+                  'id: 45\nevent: subagents\ndata: {"seq":45,"subagents":[]}\n\n',
+              ),
+            ]
+          : [];
+      let i = 0;
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => 'text/event-stream' },
+        body: {
+          getReader: () => ({
+            read: async () =>
+              i < frames.length
+                ? { value: frames[i++], done: false }
+                : { value: undefined, done: true },
+          }),
+        },
+      };
+    });
+
+    const typedSub = api.connectEventStream({
+      onStatus: (s) => typedEvents.push(['status', s]),
+      onDelta: (d) => typedEvents.push(['delta', d]),
+      onRunState: (r) => typedEvents.push(['run_state', r]),
+      onTranscriptDirty: (t) => typedEvents.push(['transcript_dirty', t]),
+      onNotice: (n) => typedEvents.push(['notice', n]),
+      onSubagents: (sa) => typedEvents.push(['subagents', sa]),
+    });
+    for (let i = 0; i < 10; i += 1) {
+      await Promise.resolve();
+    }
+    expect(typedEvents.map((e) => e[0])).toEqual([
+      'delta',
+      'run_state',
+      'transcript_dirty',
+      'notice',
+      'subagents',
+    ]);
+    // Reconnect must send Last-Event-ID: 45
+    jest.advanceTimersByTime(500);
+    for (let i = 0; i < 6; i += 1) {
+      await Promise.resolve();
+    }
+    expect(seenHeaders[1]['Last-Event-ID']).toBe('45');
+    typedSub.close();
+
     jest.useRealTimers();
   });
 });

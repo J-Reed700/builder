@@ -1,5 +1,8 @@
 // Shared jsdom polyfills for React 19, Radix UI primitives, and cmdk.
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+if (typeof jest !== 'undefined' && typeof jest.setTimeout === 'function') {
+  jest.setTimeout(15_000);
+}
 
 if (typeof globalThis.ResizeObserver === 'undefined') {
   globalThis.ResizeObserver = class ResizeObserver {

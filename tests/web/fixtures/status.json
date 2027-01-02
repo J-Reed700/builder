@@ -14,7 +14,7 @@
     "preview": "",
     "preview_limited": false,
     "thinking": "",
-    "transcript_version": 5,
+    "transcript_version": 2,
     "notices": [
       "Model connected",
       "Running shell"
@@ -57,7 +57,7 @@
       "preview": "",
       "preview_limited": false,
       "thinking": "",
-      "transcript_version": 5,
+      "transcript_version": 2,
       "notices": [
         "Model connected",
         "Running shell"

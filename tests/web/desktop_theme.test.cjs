@@ -337,4 +337,168 @@ describe('Tauri 2 Native Desktop Bridge & Studio Theme', () => {
     expect(platformMod.formatShortcut('K', 'linux')).toBe('Ctrl+K');
     expect(typeof platformMod.formatShortcut('K')).toBe('string');
   });
+
+  test('desktop bridge covers new Preview 2.0, haptic, update_skip, and preference commands gracefully', async () => {
+    // No-ops outside desktop page
+    await desktop.pageHaptic('selection');
+    await desktop.updateSkip('0.2.0');
+    await desktop.previewOpenDevtools();
+    expect(await desktop.previewSetViewport('tablet')).toBeNull();
+    expect(await desktop.previewSnapshot()).toBeNull();
+
+    let shouldFail = false;
+    const calls = [];
+    window.buildogDesktop = {
+      token: 'tok',
+      invoke: jest.fn(async (cmd, args) => {
+        calls.push([cmd, args]);
+        if (shouldFail) throw new Error('unsupported');
+        if (cmd === 'preview_set_viewport') {
+          return { preset: args.preset, width: 768, height: 1024 };
+        }
+        if (cmd === 'preview_snapshot') {
+          return 'data:image/png;base64,AAAA';
+        }
+        return null;
+      }),
+    };
+
+    await desktop.startTheme(true, true, 'system');
+    await desktop.pageTheme(false, true, 'system');
+    await desktop.pageActivity(1, false, { working: true, progress: 0.5 });
+    await desktop.pageHaptic('impact');
+    await desktop.updateSkip('0.2.0');
+    await desktop.previewSplit(480, 7);
+    await desktop.previewOpenDevtools();
+    expect(await desktop.previewSetViewport('tablet')).toEqual({
+      preset: 'tablet',
+      width: 768,
+      height: 1024,
+    });
+    expect(await desktop.previewSnapshot()).toBe('data:image/png;base64,AAAA');
+    expect(calls).toContainEqual([
+      'start_theme',
+      { light: true, remember: true, preference: 'system' },
+    ]);
+    expect(calls).toContainEqual([
+      'page_theme',
+      { light: false, chosen: true, preference: 'system' },
+    ]);
+    expect(calls).toContainEqual([
+      'page_activity',
+      { waiting: 1, finished: false, working: true, progress: 0.5 },
+    ]);
+    expect(calls).toContainEqual(['preview_split', { x: 480, seq: 7 }]);
+
+    // Graceful failure fallbacks on older desktop shells
+    shouldFail = true;
+    await desktop.pageHaptic('success');
+    await desktop.updateSkip('0.2.1');
+    await desktop.previewOpenDevtools();
+    expect(await desktop.previewSetViewport('mobile')).toBeNull();
+    expect(await desktop.previewSnapshot()).toBeNull();
+  });
+
+  test('useStudioTheme supports system preference listener, accent materials, and View Transitions wipe', async () => {
+    localStorage.setItem('buildog-studio-accent', 'amber');
+    expect(themeMod.detectInitialAccent()).toBe('amber');
+    localStorage.setItem('buildog-studio-accent', 'invalid');
+    expect(themeMod.detectInitialAccent()).toBe('cobalt');
+
+    let listener = null;
+    let isLight = false;
+    const origMatch = window.matchMedia;
+    window.matchMedia = (q) => ({
+      get matches() {
+        return q.includes('light') ? isLight : false;
+      },
+      addEventListener: (_evt, cb) => {
+        if (q.includes('light')) listener = cb;
+      },
+      removeEventListener: () => {},
+    });
+
+    const animateSpy = jest.fn();
+    document.documentElement.animate = animateSpy;
+    document.startViewTransition = jest.fn((cb) => {
+      cb();
+      return { ready: Promise.resolve() };
+    });
+
+    let current = null;
+    function Probe() {
+      current = themeMod.useStudioTheme();
+      return React.createElement('span', null, `${current.theme}:${current.accent}`);
+    }
+
+    const div = document.createElement('div');
+    document.body.appendChild(div);
+    let root;
+    await act(async () => {
+      root = createRoot(div);
+      root.render(React.createElement(Probe));
+    });
+
+    expect(current.preference).toBe('system');
+    expect(current.theme).toBe('dark');
+
+    // Simulate OS switching to light mode
+    isLight = true;
+    await act(async () => {
+      listener?.();
+    });
+    expect(current.theme).toBe('light');
+
+    // Switch preference via View Transition + update accent
+    await act(async () => {
+      current.setThemePreference('dark', { x: 100, y: 50 });
+      current.setAccent('cyan');
+    });
+    expect(current.theme).toBe('dark');
+    expect(current.accent).toBe('cyan');
+    expect(document.documentElement.getAttribute('data-accent')).toBe('cyan');
+    expect(document.startViewTransition).toHaveBeenCalled();
+
+    // System preference sync with desktop & tauri bridges
+    window.buildogDesktop = { token: 't', invoke: jest.fn(async () => null) };
+    await act(async () => {
+      current.setThemePreference('system');
+    });
+    expect(window.buildogDesktop.invoke).toHaveBeenCalledWith('page_theme', {
+      light: true,
+      chosen: true,
+      preference: 'system',
+    });
+    delete window.buildogDesktop;
+    window.__TAURI_INTERNALS__ = { invoke: jest.fn(async () => null) };
+    await act(async () => {
+      current.setThemePreference('system');
+    });
+    expect(window.__TAURI_INTERNALS__.invoke).toHaveBeenCalledWith(
+      'start_theme',
+      { light: true, remember: true, preference: 'system' },
+    );
+
+    // Storage error tolerance for accent
+    const setSpy = jest.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new Error('blocked');
+    });
+    const getSpy = jest.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+      throw new Error('blocked');
+    });
+    expect(themeMod.detectInitialAccent()).toBe('cobalt');
+    await act(async () => {
+      current.setAccent('violet');
+    });
+    setSpy.mockRestore();
+    getSpy.mockRestore();
+
+    await act(async () => {
+      root.unmount();
+    });
+    delete document.startViewTransition;
+    delete document.documentElement.animate;
+    window.matchMedia = origMatch;
+    document.body.innerHTML = '';
+  });
 });

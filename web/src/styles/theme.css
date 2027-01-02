@@ -1,94 +1,272 @@
 @import "tailwindcss";
+@import "./fonts.css";
 
 /* ============================================================================
- * Buildog Studio — Obsidian Dark & Daylight Light Design System (Tailwind v4)
+ * Buildog Studio — "Anodized Obsidian & Ceramic Paper" Design System
+ * Perceptual OKLCH + Display-P3 + color-mix + @property + @container + Zero-Idle VFX
  * ============================================================================ */
 
-:root {
-  color-scheme: dark;
-  --studio-bg: #090b10;
-  --studio-bg-subtle: #0e1118;
-  --studio-surface: #131722;
-  --studio-raised: #191f2d;
-  --studio-hover: #21283a;
-  --studio-selected: #1b243b;
-  --studio-ink: #eef2ff;
-  --studio-ink-soft: #cfd7e8;
-  --studio-muted: #8b95ad;
-  --studio-faint: #5f6a82;
-  --studio-line: rgba(255, 255, 255, 0.085);
-  --studio-line-strong: rgba(255, 255, 255, 0.16);
-  --studio-accent: #6c8cff;
-  --studio-accent-hover: #839eff;
-  --studio-accent-ink: #070a12;
-  --studio-accent-soft: rgba(108, 140, 255, 0.14);
-  --studio-accent-ring: rgba(108, 140, 255, 0.3);
-  --studio-cyan: #67e8f9;
-  --studio-cyan-soft: rgba(103, 232, 249, 0.13);
-  --studio-cyan-line: rgba(103, 232, 249, 0.3);
-  --studio-green: #34d399;
-  --studio-green-soft: rgba(52, 211, 153, 0.13);
-  --studio-green-line: rgba(52, 211, 153, 0.32);
-  --studio-amber: #fbbf24;
-  --studio-amber-soft: rgba(251, 191, 36, 0.12);
-  --studio-amber-line: rgba(251, 191, 36, 0.32);
-  --studio-rose: #fb7185;
-  --studio-rose-soft: rgba(251, 113, 133, 0.13);
-  --studio-rose-line: rgba(251, 113, 133, 0.34);
-  --studio-violet: #a78bfa;
-  --studio-violet-soft: rgba(167, 139, 250, 0.14);
-  --studio-violet-line: rgba(167, 139, 250, 0.34);
-  --studio-code-bg: #07090e;
-  --studio-backdrop: rgba(4, 6, 11, 0.68);
-  --studio-shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.3), 0 1px 0 rgba(255, 255, 255, 0.03) inset;
-  --studio-shadow-md: 0 10px 28px rgba(0, 0, 0, 0.45), 0 1px 0 rgba(255, 255, 255, 0.05) inset;
-  --studio-shadow-xl: 0 24px 72px rgba(0, 0, 0, 0.64), 0 1px 0 rgba(255, 255, 255, 0.07) inset;
+@property --aura-angle {
+  syntax: "<angle>";
+  initial-value: 0deg;
+  inherits: false;
 }
 
+@property --spotlight-opacity {
+  syntax: "<number>";
+  initial-value: 0;
+  inherits: false;
+}
+
+/* ----------------------------------------------------------------------------
+ * Anodized Obsidian (Dark Default) — 92% machined monochrome + semantic LEDs
+ * ---------------------------------------------------------------------------- */
+:root {
+  color-scheme: dark;
+
+  /* Machined Neutral Ladder (warm-neutral anodized obsidian, zero muddy blue cast) */
+  --studio-bg: oklch(0.142 0.006 260);
+  --studio-bg-subtle: oklch(0.168 0.007 260);
+  --studio-surface: oklch(0.195 0.008 260);
+  --studio-raised: oklch(0.232 0.009 260);
+  --studio-hover: oklch(0.268 0.011 260);
+  --studio-selected: oklch(0.245 0.028 262);
+
+  /* Ink Hierarchy (WCAG AA+ >= 4.5:1 across all tiers including --studio-faint) */
+  --studio-ink: oklch(0.955 0.006 260);
+  --studio-ink-soft: oklch(0.845 0.01 260);
+  --studio-muted: oklch(0.73 0.013 260);
+  --studio-faint: oklch(0.675 0.014 260);
+
+  /* Hairlines & Specular Rim */
+  --studio-line: oklch(1 0 0 / 0.09);
+  --studio-line-strong: oklch(1 0 0 / 0.165);
+  --studio-specular: oklch(1 0 0 / 0.065);
+
+  /* Default Accent Material: Electric Signal Cobalt */
+  --studio-accent-hue: 262;
+  --studio-accent: oklch(0.68 0.185 262);
+  --studio-accent-hover: oklch(0.74 0.175 262);
+  --studio-accent-ink: oklch(0.13 0.015 262);
+  --studio-accent-soft: color-mix(in oklch, var(--studio-accent) 15%, transparent);
+  --studio-accent-ring: color-mix(in oklch, var(--studio-accent) 36%, transparent);
+
+  /* Semantic Status LEDs */
+  --studio-cyan: oklch(0.81 0.13 205);
+  --studio-cyan-soft: color-mix(in oklch, var(--studio-cyan) 14%, transparent);
+  --studio-cyan-line: color-mix(in oklch, var(--studio-cyan) 34%, transparent);
+
+  --studio-green: oklch(0.77 0.16 158);
+  --studio-green-soft: color-mix(in oklch, var(--studio-green) 14%, transparent);
+  --studio-green-line: color-mix(in oklch, var(--studio-green) 34%, transparent);
+
+  --studio-amber: oklch(0.81 0.16 80);
+  --studio-amber-soft: color-mix(in oklch, var(--studio-amber) 13%, transparent);
+  --studio-amber-line: color-mix(in oklch, var(--studio-amber) 34%, transparent);
+
+  --studio-rose: oklch(0.72 0.19 14);
+  --studio-rose-soft: color-mix(in oklch, var(--studio-rose) 14%, transparent);
+  --studio-rose-line: color-mix(in oklch, var(--studio-rose) 36%, transparent);
+
+  --studio-violet: oklch(0.74 0.16 294);
+  --studio-violet-soft: color-mix(in oklch, var(--studio-violet) 14%, transparent);
+  --studio-violet-line: color-mix(in oklch, var(--studio-violet) 34%, transparent);
+
+  /* Code Well & Depth Shadows (machined top 1px specular inset) */
+  --studio-code-bg: oklch(0.118 0.006 260);
+  --studio-backdrop: oklch(0.08 0.006 260 / 0.72);
+  --studio-shadow-sm: 0 1px 2px oklch(0 0 0 / 0.36), 0 1px 0 var(--studio-specular) inset;
+  --studio-shadow-md: 0 8px 24px oklch(0 0 0 / 0.44), 0 1px 0 oklch(1 0 0 / 0.07) inset;
+  --studio-shadow-xl: 0 24px 68px oklch(0 0 0 / 0.65), 0 1px 0 oklch(1 0 0 / 0.09) inset;
+
+  /* Shiki CSS-Variable Syntax Palette (Dark — crisp anodized readability) */
+  --shiki-foreground: oklch(0.91 0.008 260);
+  --shiki-background: transparent;
+  --shiki-token-constant: oklch(0.78 0.14 215);
+  --shiki-token-string: oklch(0.79 0.145 152);
+  --shiki-token-comment: oklch(0.61 0.015 260);
+  --shiki-token-keyword: oklch(0.75 0.165 292);
+  --shiki-token-parameter: oklch(0.84 0.11 65);
+  --shiki-token-function: oklch(0.77 0.15 255);
+  --shiki-token-string-expression: oklch(0.79 0.145 152);
+  --shiki-token-punctuation: oklch(0.72 0.012 260);
+  --shiki-token-link: oklch(0.78 0.14 215);
+
+  /* Accent-specific dynamic selections */
+  --studio-grain-opacity: 0.025;
+}
+
+/* ----------------------------------------------------------------------------
+ * Accent Materials (Dark Mode)
+ * ---------------------------------------------------------------------------- */
+html[data-accent="amber"] {
+  --studio-accent-hue: 56;
+  --studio-accent: oklch(0.76 0.175 56);
+  --studio-accent-hover: oklch(0.81 0.165 56);
+  --studio-accent-ink: oklch(0.14 0.02 56);
+  --studio-selected: oklch(0.24 0.028 56);
+}
+
+html[data-accent="cyan"] {
+  --studio-accent-hue: 196;
+  --studio-accent: oklch(0.79 0.14 196);
+  --studio-accent-hover: oklch(0.84 0.13 196);
+  --studio-accent-ink: oklch(0.14 0.02 196);
+  --studio-selected: oklch(0.235 0.025 196);
+}
+
+html[data-accent="violet"] {
+  --studio-accent-hue: 292;
+  --studio-accent: oklch(0.72 0.18 292);
+  --studio-accent-hover: oklch(0.77 0.17 292);
+  --studio-accent-ink: oklch(0.14 0.02 292);
+  --studio-selected: oklch(0.24 0.03 292);
+}
+
+/* ----------------------------------------------------------------------------
+ * Ceramic Paper (Light Mode) — Elevated surfaces BRIGHTER than canvas!
+ * ---------------------------------------------------------------------------- */
 html[data-theme="light"] {
   color-scheme: light;
-  --studio-bg: #f6f7fb;
-  --studio-bg-subtle: #eff2f8;
-  --studio-surface: #ffffff;
-  --studio-raised: #f2f4fa;
-  --studio-hover: #e7ecf6;
-  --studio-selected: #e8eeff;
-  --studio-ink: #0f172a;
-  --studio-ink-soft: #283147;
-  --studio-muted: #5a667e;
-  --studio-faint: #8490a7;
-  --studio-line: rgba(15, 23, 42, 0.09);
-  --studio-line-strong: rgba(15, 23, 42, 0.17);
-  --studio-accent: #4f46e5;
-  --studio-accent-hover: #4338ca;
-  --studio-accent-ink: #ffffff;
-  --studio-accent-soft: rgba(79, 70, 229, 0.1);
-  --studio-accent-ring: rgba(79, 70, 229, 0.24);
-  --studio-cyan: #0284c7;
-  --studio-cyan-soft: rgba(2, 132, 199, 0.1);
-  --studio-cyan-line: rgba(2, 132, 199, 0.26);
-  --studio-green: #059669;
-  --studio-green-soft: rgba(5, 150, 105, 0.11);
-  --studio-green-line: rgba(5, 150, 105, 0.28);
-  --studio-amber: #b45309;
-  --studio-amber-soft: rgba(217, 119, 6, 0.1);
-  --studio-amber-line: rgba(217, 119, 6, 0.3);
-  --studio-rose: #e11d48;
-  --studio-rose-soft: rgba(225, 29, 72, 0.09);
-  --studio-rose-line: rgba(225, 29, 72, 0.28);
-  --studio-violet: #7c3aed;
-  --studio-violet-soft: rgba(124, 58, 237, 0.1);
-  --studio-violet-line: rgba(124, 58, 237, 0.28);
-  --studio-code-bg: #f1f4fa;
-  --studio-backdrop: rgba(15, 23, 42, 0.36);
-  --studio-shadow-sm: 0 1px 4px rgba(15, 23, 42, 0.06), 0 1px 0 rgba(255, 255, 255, 0.7) inset;
-  --studio-shadow-md: 0 10px 28px rgba(15, 23, 42, 0.11);
-  --studio-shadow-xl: 0 24px 64px rgba(15, 23, 42, 0.18);
+
+  /* True Physical Z-Elevation: bg (warm ceramic) < bg-subtle (recessed) < surface (paper) < raised (pure white) */
+  --studio-bg: oklch(0.962 0.004 250);
+  --studio-bg-subtle: oklch(0.942 0.005 250);
+  --studio-surface: oklch(0.986 0.002 250);
+  --studio-raised: oklch(1 0 0);
+  --studio-hover: oklch(0.935 0.006 250);
+  --studio-selected: oklch(0.935 0.025 262);
+
+  /* Ink Hierarchy — WCAG AA+ (>= 4.5:1 on all surfaces including --studio-faint) */
+  --studio-ink: oklch(0.19 0.018 260);
+  --studio-ink-soft: oklch(0.31 0.018 260);
+  --studio-muted: oklch(0.43 0.018 258);
+  --studio-faint: oklch(0.475 0.018 258);
+
+  /* Crisp Ceramic Hairlines */
+  --studio-line: oklch(0.19 0.018 260 / 0.1);
+  --studio-line-strong: oklch(0.19 0.018 260 / 0.18);
+  --studio-specular: oklch(1 0 0 / 0.85);
+
+  /* Default Light Accent: Electric Signal Cobalt */
+  --studio-accent: oklch(0.51 0.21 264);
+  --studio-accent-hover: oklch(0.45 0.21 264);
+  --studio-accent-ink: oklch(0.99 0 0);
+  --studio-accent-soft: color-mix(in oklch, var(--studio-accent) 11%, transparent);
+  --studio-accent-ring: color-mix(in oklch, var(--studio-accent) 26%, transparent);
+
+  /* Semantic Status LEDs (deepened for ceramic contrast) */
+  --studio-cyan: oklch(0.52 0.14 225);
+  --studio-cyan-soft: color-mix(in oklch, var(--studio-cyan) 10%, transparent);
+  --studio-cyan-line: color-mix(in oklch, var(--studio-cyan) 28%, transparent);
+
+  --studio-green: oklch(0.51 0.145 162);
+  --studio-green-soft: color-mix(in oklch, var(--studio-green) 11%, transparent);
+  --studio-green-line: color-mix(in oklch, var(--studio-green) 30%, transparent);
+
+  --studio-amber: oklch(0.55 0.155 62);
+  --studio-amber-soft: color-mix(in oklch, var(--studio-amber) 11%, transparent);
+  --studio-amber-line: color-mix(in oklch, var(--studio-amber) 32%, transparent);
+
+  --studio-rose: oklch(0.54 0.21 15);
+  --studio-rose-soft: color-mix(in oklch, var(--studio-rose) 10%, transparent);
+  --studio-rose-line: color-mix(in oklch, var(--studio-rose) 30%, transparent);
+
+  --studio-violet: oklch(0.51 0.2 292);
+  --studio-violet-soft: color-mix(in oklch, var(--studio-violet) 10%, transparent);
+  --studio-violet-line: color-mix(in oklch, var(--studio-violet) 30%, transparent);
+
+  /* Code Well & Ambient+Key Shadows */
+  --studio-code-bg: oklch(0.955 0.005 250);
+  --studio-backdrop: oklch(0.18 0.015 260 / 0.34);
+  --studio-shadow-sm: 0 1px 2px oklch(0.18 0.015 260 / 0.06), 0 1px 3px oklch(0.18 0.015 260 / 0.04), 0 1px 0 oklch(1 0 0 / 0.9) inset;
+  --studio-shadow-md: 0 6px 20px oklch(0.18 0.015 260 / 0.09), 0 1px 3px oklch(0.18 0.015 260 / 0.05);
+  --studio-shadow-xl: 0 22px 60px oklch(0.18 0.015 260 / 0.16), 0 2px 8px oklch(0.18 0.015 260 / 0.06);
+
+  /* Shiki CSS-Variable Syntax Palette (Light — crisp editorial contrast) */
+  --shiki-foreground: oklch(0.24 0.018 260);
+  --shiki-background: transparent;
+  --shiki-token-constant: oklch(0.45 0.15 235);
+  --shiki-token-string: oklch(0.44 0.14 155);
+  --shiki-token-comment: oklch(0.52 0.016 258);
+  --shiki-token-keyword: oklch(0.47 0.19 292);
+  --shiki-token-parameter: oklch(0.49 0.14 50);
+  --shiki-token-function: oklch(0.46 0.18 262);
+  --shiki-token-string-expression: oklch(0.44 0.14 155);
+  --shiki-token-punctuation: oklch(0.45 0.015 258);
+  --shiki-token-link: oklch(0.46 0.16 235);
+
+  --studio-grain-opacity: 0;
+}
+
+html[data-theme="light"][data-accent="amber"] {
+  --studio-accent: oklch(0.57 0.18 52);
+  --studio-accent-hover: oklch(0.51 0.18 52);
+  --studio-accent-ink: oklch(0.99 0 0);
+  --studio-selected: oklch(0.945 0.025 56);
+}
+
+html[data-theme="light"][data-accent="cyan"] {
+  --studio-accent: oklch(0.52 0.14 210);
+  --studio-accent-hover: oklch(0.46 0.14 210);
+  --studio-accent-ink: oklch(0.99 0 0);
+  --studio-selected: oklch(0.945 0.022 205);
+}
+
+html[data-theme="light"][data-accent="violet"] {
+  --studio-accent: oklch(0.51 0.21 292);
+  --studio-accent-hover: oklch(0.45 0.21 292);
+  --studio-accent-ink: oklch(0.99 0 0);
+  --studio-selected: oklch(0.94 0.026 292);
+}
+
+/* Pre-JS OS light-mode zero-FOUC protection */
+@media (prefers-color-scheme: light) {
+  html:not([data-theme="dark"]):not([data-theme="light"]) {
+    color-scheme: light;
+    --studio-bg: oklch(0.962 0.004 250);
+    --studio-bg-subtle: oklch(0.942 0.005 250);
+    --studio-surface: oklch(0.986 0.002 250);
+    --studio-raised: oklch(1 0 0);
+    --studio-ink: oklch(0.19 0.018 260);
+  }
+}
+
+/* Display-P3 Wide-Gamut Precision Boost for Pro Display XDR / Retina panels */
+@media (color-gamut: p3) {
+  :root {
+    --studio-accent: oklch(0.69 0.21 262);
+    --studio-green: oklch(0.78 0.185 158);
+    --studio-cyan: oklch(0.82 0.15 205);
+    --studio-amber: oklch(0.82 0.18 78);
+    --studio-rose: oklch(0.73 0.215 14);
+  }
+  html[data-accent="amber"] {
+    --studio-accent: oklch(0.77 0.195 54);
+  }
+  html[data-accent="cyan"] {
+    --studio-accent: oklch(0.80 0.16 196);
+  }
+  html[data-accent="violet"] {
+    --studio-accent: oklch(0.73 0.205 292);
+  }
+  html[data-theme="light"] {
+    --studio-accent: oklch(0.51 0.23 264);
+  }
+  html[data-theme="light"][data-accent="amber"] {
+    --studio-accent: oklch(0.57 0.20 50);
+  }
+  html[data-theme="light"][data-accent="cyan"] {
+    --studio-accent: oklch(0.52 0.16 210);
+  }
+  html[data-theme="light"][data-accent="violet"] {
+    --studio-accent: oklch(0.51 0.23 292);
+  }
 }
 
 @theme {
-  --font-sans: "Inter", ui-sans-serif, -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
-  --font-mono: "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --font-sans: "Inter Variable", "Inter", ui-sans-serif, -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono Variable", "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
   --color-bg: var(--studio-bg);
   --color-bg-subtle: var(--studio-bg-subtle);
@@ -148,12 +326,21 @@ body,
 body {
   font-family: var(--font-sans);
   font-size: 13.5px;
-  line-height: 1.48;
+  line-height: 1.5;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   background-color: var(--studio-bg);
   color: var(--studio-ink);
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
+}
+
+code,
+pre,
+kbd,
+.font-mono {
+  font-family: var(--font-mono);
+  font-feature-settings: "liga" 1, "calt" 1;
 }
 
 button,
@@ -162,7 +349,19 @@ textarea {
   font: inherit;
 }
 
-/* Crisp keyboard-first focus rings (delegating transparent inner inputs to focus-within containers) */
+/* Subtle 2.5% dark-mode film-grain dither (kills OLED banding, zero GPU cost) */
+body::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  pointer-events: none;
+  opacity: var(--studio-grain-opacity);
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+  background-size: 180px 180px;
+}
+
+/* Crisp keyboard-first focus rings */
 :where(button, a, [role="tab"], [role="combobox"], [role="slider"], [role="switch"]):focus-visible,
 :where(input:not(.bg-transparent), textarea:not(.bg-transparent)):focus-visible {
   outline: 2px solid var(--studio-accent);
@@ -171,8 +370,8 @@ textarea {
 
 /* Subtle custom Studio scrollbars */
 ::-webkit-scrollbar {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
 }
 ::-webkit-scrollbar-track {
   background: transparent;
@@ -182,10 +381,298 @@ textarea {
   border-radius: 999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: var(--studio-faint);
+  background: var(--studio-muted);
 }
 
-/* Radix UI & Studio Micro-interaction Animations */
+/* Scroll-edge soft mask fade for modals & drawers */
+.studio-scroll-fade {
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    black 12px,
+    black calc(100% - 14px),
+    transparent 100%
+  );
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    black 12px,
+    black calc(100% - 14px),
+    transparent 100%
+  );
+}
+
+/* macOS Transparent Titlebar Safe Traffic-Light Clearance & Drag Region */
+[data-tauri-drag-region] {
+  -webkit-app-region: drag;
+  user-select: none;
+}
+
+[data-tauri-drag-region] button,
+[data-tauri-drag-region] input,
+[data-tauri-drag-region] a,
+[data-tauri-drag-region] [role="combobox"],
+[data-tauri-drag-region] [role="button"] {
+  -webkit-app-region: no-drag;
+}
+
+html[data-desktop-mac="true"] .mac-titlebar-inset {
+  padding-left: 76px;
+}
+
+html[data-desktop-mac="true"] .mac-sidebar-top-inset {
+  padding-top: 34px;
+}
+
+html[data-desktop-mac="true"][data-sidebar-open="true"] .mac-topbar-inset {
+  padding-left: 12px;
+}
+
+html[data-desktop-mac="true"][data-sidebar-open="false"] .mac-topbar-inset {
+  padding-left: 76px;
+}
+
+/* Container-query Flight Deck Composer */
+.flight-deck-container {
+  container-type: inline-size;
+  container-name: flight-deck;
+}
+
+@container flight-deck (max-width: 640px) {
+  .fd-hide-compact {
+    display: none;
+  }
+}
+
+@container flight-deck (max-width: 520px) {
+  .fd-icon-only-label {
+    display: none;
+  }
+}
+
+/* High-contrast Kbd badge inside primary accent CTA buttons across Dark & Light */
+.studio-primary-kbd {
+  background: oklch(1 0 0 / 0.28);
+  border-color: oklch(0.11 0.015 260 / 0.26);
+  color: var(--studio-accent-ink);
+  opacity: 0.96;
+}
+
+:root[data-theme="light"] .studio-primary-kbd {
+  background: oklch(0 0 0 / 0.2);
+  border-color: oklch(1 0 0 / 0.28);
+  color: var(--studio-accent-ink);
+  opacity: 0.96;
+}
+
+/* Container-responsive Split Diff:
+ * Narrow Inspector drawers (<= 560px) automatically stack cleanly to full-width
+ * unified rows with zero empty left columns or 22-char truncation; widening the
+ * resizable Inspector drawer past 560px seamlessly reveals side-by-side Split! */
+.diff-split-container {
+  container-type: inline-size;
+  container-name: diff-split;
+}
+
+@container diff-split (max-width: 560px) {
+  .diff-split {
+    min-width: 0 !important;
+    width: 100%;
+  }
+
+  .diff-split-row {
+    flex-direction: column;
+  }
+
+  .diff-split-row > * {
+    width: 100% !important;
+    border-left-width: 0 !important;
+  }
+
+  .diff-split-code {
+    min-width: 0;
+    flex: 1;
+    white-space: pre-wrap !important;
+    overflow-wrap: anywhere;
+  }
+
+  .diff-split-cell.diff-empty,
+  .diff-split-cell.diff-ctx-left {
+    display: none !important;
+  }
+}
+
+/* ============================================================================
+ * Game-Grade Zero-Idle-GPU VFX Layer
+ * ============================================================================ */
+
+/* 1. Agent-State Ambient Composer Aura (0% GPU when idle!) */
+.composer-aura-shell {
+  position: relative;
+}
+
+.composer-aura-ring {
+  position: absolute;
+  inset: -1.5px;
+  border-radius: 17px;
+  padding: 1.5px;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 260ms cubic-bezier(0.22, 1, 0.36, 1);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  mask-composite: exclude;
+}
+
+.composer-aura-shell[data-aura="thinking"] .composer-aura-ring {
+  opacity: 0.92;
+  background: conic-gradient(
+    from var(--aura-angle),
+    transparent 0deg,
+    color-mix(in oklch, var(--studio-accent) 95%, white 10%) 65deg,
+    color-mix(in oklch, var(--studio-cyan) 85%, transparent) 135deg,
+    transparent 210deg,
+    transparent 360deg
+  );
+  animation: studio-aura-spin 3.2s linear infinite;
+}
+
+.composer-aura-shell[data-aura="running"] .composer-aura-ring {
+  opacity: 0.95;
+  background: conic-gradient(
+    from var(--aura-angle),
+    transparent 0deg,
+    var(--studio-cyan) 50deg,
+    var(--studio-accent) 120deg,
+    transparent 190deg,
+    transparent 360deg
+  );
+  animation: studio-aura-spin 2.2s linear infinite;
+}
+
+.composer-aura-shell[data-aura="approval"] .composer-aura-ring {
+  opacity: 0.95;
+  background: conic-gradient(
+    from var(--aura-angle),
+    color-mix(in oklch, var(--studio-amber) 35%, transparent) 0deg,
+    var(--studio-amber) 90deg,
+    color-mix(in oklch, var(--studio-amber) 35%, transparent) 180deg,
+    var(--studio-amber) 270deg,
+    color-mix(in oklch, var(--studio-amber) 35%, transparent) 360deg
+  );
+  animation: studio-aura-heartbeat 2.4s ease-in-out infinite;
+}
+
+@keyframes studio-aura-spin {
+  to {
+    --aura-angle: 360deg;
+  }
+}
+
+@keyframes studio-aura-heartbeat {
+  0%, 100% {
+    opacity: 0.55;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+/* Auto-pause aura when tab is hidden */
+html[data-hidden="true"] .composer-aura-ring {
+  animation-play-state: paused !important;
+}
+
+/* 2. Pointer-Tracking Specular Spotlight (0 React re-renders via --mx / --my) */
+.studio-spotlight {
+  position: relative;
+  overflow: hidden;
+}
+
+.studio-spotlight::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  border-radius: inherit;
+  opacity: 0;
+  transition: opacity 180ms ease;
+  background: radial-gradient(
+    220px circle at var(--mx, 50%) var(--my, 50%),
+    color-mix(in oklch, var(--studio-accent) 14%, transparent),
+    transparent 70%
+  );
+}
+
+.studio-spotlight:hover::before {
+  opacity: 1;
+}
+
+/* 3. Tactile 220ms Radial Shockwave Confirm Ring */
+@keyframes studio-shockwave {
+  0% {
+    transform: scale(0.92);
+    opacity: 0.72;
+  }
+  100% {
+    transform: scale(1.22);
+    opacity: 0;
+  }
+}
+
+.studio-shockwave-ring {
+  position: absolute;
+  inset: -2px;
+  border-radius: inherit;
+  border: 2px solid var(--studio-accent);
+  pointer-events: none;
+  animation: studio-shockwave 240ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+/* 4. Launcher Blueprint Radial Backlight */
+.launcher-stage-bg {
+  background-color: var(--studio-bg);
+  background-image:
+    radial-gradient(
+      640px 380px at 50% 18%,
+      color-mix(in oklch, var(--studio-accent) 11%, transparent),
+      transparent 70%
+    ),
+    radial-gradient(
+      circle at 1px 1px,
+      color-mix(in oklch, var(--studio-ink) 5%, transparent) 1px,
+      transparent 0
+    );
+  background-size: 100% 100%, 24px 24px;
+}
+
+/* 5. Subtle Thinking Trace Shimmer */
+@keyframes studio-thinking-pulse {
+  0%, 100% {
+    opacity: 0.55;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.studio-thinking-dot {
+  animation: studio-thinking-pulse 1.8s ease-in-out infinite;
+}
+
+/* 6. View Transitions Radial Theme Wipe */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+
+::view-transition-new(root) {
+  z-index: 9998;
+}
+
+/* 7. Radix UI Overlay, Dialog & Popover Entry (@starting-style enhanced) */
 @keyframes studio-overlay-in {
   from { opacity: 0; }
   to { opacity: 1; }
@@ -199,7 +686,7 @@ textarea {
 @keyframes studio-dialog-in {
   from {
     opacity: 0;
-    transform: translate(-50%, -48.5%) scale(0.975);
+    transform: translate(-50%, -48.2%) scale(0.972);
   }
   to {
     opacity: 1;
@@ -221,7 +708,7 @@ textarea {
 @keyframes studio-popover-in {
   from {
     opacity: 0;
-    transform: translateY(-3px) scale(0.985);
+    transform: translateY(-4px) scale(0.98);
   }
   to {
     opacity: 1;
@@ -232,7 +719,7 @@ textarea {
 @keyframes studio-toast-in {
   from {
     opacity: 0;
-    transform: translateY(10px) scale(0.98);
+    transform: translateY(10px) scale(0.97);
   }
   to {
     opacity: 1;
@@ -244,22 +731,46 @@ textarea {
   animation: studio-overlay-in 150ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 .studio-overlay[data-state="closed"] {
-  animation: studio-overlay-out 120ms ease-in;
+  animation: studio-overlay-out 110ms ease-in;
 }
 
 .studio-dialog-content[data-state="open"] {
-  animation: studio-dialog-in 180ms cubic-bezier(0.16, 1, 0.3, 1);
+  animation: studio-dialog-in 200ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 .studio-dialog-content[data-state="closed"] {
   animation: studio-dialog-out 120ms ease-in;
 }
 
 .studio-popover-content[data-state="open"] {
-  animation: studio-popover-in 140ms cubic-bezier(0.16, 1, 0.3, 1);
+  animation: studio-popover-in 150ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 .studio-toast {
   animation: studio-toast-in 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* Open-Canvas Editorial Prose Measure */
+.editorial-prose {
+  max-width: 68ch;
+}
+
+.editorial-prose mark,
+.fuzzy-mark {
+  background: color-mix(in oklch, var(--studio-accent) 26%, transparent);
+  color: var(--studio-ink);
+  border-radius: 3px;
+  padding: 0 1px;
+}
+
+/* Intra-line Word Diff Highlights */
+.diff-word-add {
+  background: color-mix(in oklch, var(--studio-green) 32%, transparent);
+  border-radius: 2px;
+}
+
+.diff-word-del {
+  background: color-mix(in oklch, var(--studio-rose) 32%, transparent);
+  border-radius: 2px;
 }
 
 /* cmdk selection styling */
@@ -270,9 +781,9 @@ textarea {
 
 [cmdk-group-heading] {
   padding: 6px 10px 4px;
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 600;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.06em;
   text-transform: uppercase;
   color: var(--studio-faint);
   user-select: none;
@@ -292,4 +803,24 @@ textarea {
 [cmdk-item][data-disabled="true"] {
   opacity: 0.42;
   pointer-events: none;
+}
+
+/* ============================================================================
+ * Reduced Motion Accessibility Guardrail (Zero Motion Sickness / 0% Idle VFX)
+ * ============================================================================ */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  .composer-aura-ring,
+  .studio-thinking-dot,
+  .studio-shockwave-ring {
+    animation: none !important;
+  }
 }

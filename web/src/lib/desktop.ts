@@ -1,18 +1,27 @@
 import type {
   DesktopEventDetail,
+  HapticKind,
   LauncherProject,
   PageProjectsResponse,
   PageReadyResponse,
   PreviewDetectPortsResponse,
+  PreviewViewportPreset,
+  PreviewViewportResponse,
 } from './types';
 
 interface BuildogDesktopBridge {
   readonly token: string;
-  invoke: <T = unknown>(command: string, args?: Record<string, unknown>) => Promise<T>;
+  invoke: <T = unknown>(
+    command: string,
+    args?: Record<string, unknown>,
+  ) => Promise<T>;
 }
 
 interface TauriInternalsBridge {
-  invoke: <T = unknown>(command: string, args?: Record<string, unknown>) => Promise<T>;
+  invoke: <T = unknown>(
+    command: string,
+    args?: Record<string, unknown>,
+  ) => Promise<T>;
 }
 
 declare global {
@@ -73,7 +82,10 @@ export async function startOpen(path: string | null): Promise<void> {
   await invokeDesktop<void>('start_open', { path });
 }
 
-export async function startPinProject(path: string, pinned: boolean): Promise<void> {
+export async function startPinProject(
+  path: string,
+  pinned: boolean,
+): Promise<void> {
   await invokeDesktop<void>('start_pin_project', { path, pinned });
 }
 
@@ -88,27 +100,52 @@ export async function startReveal(path: string): Promise<void> {
 export async function startTheme(
   light: boolean,
   remember: boolean,
+  preference?: 'system' | 'dark' | 'light',
 ): Promise<void> {
   if (!isTauriWindow()) return;
-  await invokeDesktop<void>('start_theme', { light, remember });
+  const payload: Record<string, unknown> = { light, remember };
+  if (preference) payload.preference = preference;
+  await invokeDesktop<void>('start_theme', payload);
 }
 
 // ----------------------------------------------------------------------------
-// Main Project Window Commands (`page_*` & `update_install`)
+// Main Project Window Commands (`page_*`, `update_*`, haptics)
 // ----------------------------------------------------------------------------
 
 export async function pageReady(): Promise<PageReadyResponse> {
   return invokeDesktop<PageReadyResponse>('page_ready');
 }
 
-export async function pageTheme(light: boolean, chosen: boolean): Promise<void> {
+export async function pageTheme(
+  light: boolean,
+  chosen: boolean,
+  preference?: 'system' | 'dark' | 'light',
+): Promise<void> {
   if (!isDesktopPage()) return;
-  await invokeDesktop<void>('page_theme', { light, chosen });
+  const payload: Record<string, unknown> = { light, chosen };
+  if (preference) payload.preference = preference;
+  await invokeDesktop<void>('page_theme', payload);
 }
 
-export async function pageActivity(waiting: number, finished: boolean): Promise<void> {
+export async function pageActivity(
+  waiting: number,
+  finished: boolean,
+  extra?: { working?: boolean; progress?: number | null },
+): Promise<void> {
   if (!isDesktopPage()) return;
-  await invokeDesktop<void>('page_activity', { waiting, finished });
+  const payload: Record<string, unknown> = { waiting, finished };
+  if (extra?.working !== undefined) payload.working = extra.working;
+  if (extra?.progress !== undefined) payload.progress = extra.progress;
+  await invokeDesktop<void>('page_activity', payload);
+}
+
+export async function pageHaptic(kind: HapticKind): Promise<void> {
+  if (!isDesktopPage()) return;
+  try {
+    await invokeDesktop<void>('page_haptic', { kind });
+  } catch {
+    // Graceful no-op on hosts without haptic support
+  }
 }
 
 export async function pageProjects(): Promise<PageProjectsResponse> {
@@ -127,8 +164,17 @@ export async function updateInstall(): Promise<void> {
   await invokeDesktop<void>('update_install');
 }
 
+export async function updateSkip(version: string): Promise<void> {
+  if (!isDesktopPage()) return;
+  try {
+    await invokeDesktop<void>('update_skip', { version });
+  } catch {
+    // Graceful no-op if older desktop shell lacks update_skip
+  }
+}
+
 // ----------------------------------------------------------------------------
-// Live Preview Studio Commands (`preview_*`)
+// Live Preview Studio 2.0 Commands (`preview_*`)
 // ----------------------------------------------------------------------------
 
 export async function previewOpen(address: string): Promise<string> {
@@ -147,21 +193,60 @@ export async function previewPick(on: boolean): Promise<void> {
   await invokeDesktop<void>('preview_pick', { on });
 }
 
-export async function previewSplit(x: number): Promise<void> {
-  await invokeDesktop<void>('preview_split', { x });
+export async function previewSplit(x: number, seq?: number): Promise<void> {
+  const payload: Record<string, unknown> =
+    seq !== undefined ? { x, seq } : { x };
+  await invokeDesktop<void>('preview_split', payload);
 }
 
 export async function previewDetectPorts(): Promise<PreviewDetectPortsResponse> {
   if (!isDesktopPage()) return { urls: [] };
   try {
-    return await invokeDesktop<PreviewDetectPortsResponse>('preview_detect_ports');
+    return await invokeDesktop<PreviewDetectPortsResponse>(
+      'preview_detect_ports',
+    );
   } catch {
     return { urls: [] };
   }
 }
 
-export async function previewNavigate(direction: 'back' | 'forward'): Promise<void> {
+export async function previewNavigate(
+  direction: 'back' | 'forward',
+): Promise<void> {
   await invokeDesktop<void>('preview_navigate', { direction });
+}
+
+export async function previewOpenDevtools(): Promise<void> {
+  if (!isDesktopPage()) return;
+  try {
+    await invokeDesktop<void>('preview_open_devtools');
+  } catch {
+    // Graceful no-op if desktop shell lacks devtools command
+  }
+}
+
+export async function previewSetViewport(
+  preset: PreviewViewportPreset,
+  dims?: { width?: number; height?: number },
+): Promise<PreviewViewportResponse | null> {
+  if (!isDesktopPage()) return null;
+  try {
+    return await invokeDesktop<PreviewViewportResponse>(
+      'preview_set_viewport',
+      { preset, ...dims },
+    );
+  } catch {
+    return null;
+  }
+}
+
+export async function previewSnapshot(): Promise<string | null> {
+  if (!isDesktopPage()) return null;
+  try {
+    return await invokeDesktop<string>('preview_snapshot');
+  } catch {
+    return null;
+  }
 }
 
 // ----------------------------------------------------------------------------

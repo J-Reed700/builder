@@ -4,9 +4,36 @@ const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { JSDOM } = require('jsdom');
+const { rolldown } = require('rolldown');
 
 const htmlSource = readFileSync(join(__dirname, '../../remote/web/index.html'), 'utf8');
-const bundleSource = readFileSync(join(__dirname, '../../remote/web/js/app.js'), 'utf8');
+const entryPath = join(__dirname, '../../remote/web/js/app.js');
+let cachedBundleSource = null;
+
+async function loadEvaluatableBundle() {
+  if (cachedBundleSource) return cachedBundleSource;
+  const raw = readFileSync(entryPath, 'utf8');
+  if (
+    !/^\s*import\b/m.test(raw) &&
+    !/\bexport\s*\{/.test(raw) &&
+    !raw.includes('import.meta')
+  ) {
+    cachedBundleSource = raw;
+    return cachedBundleSource;
+  }
+  const built = await rolldown({
+    input: entryPath,
+    transform: { define: { 'import.meta.url': '"http://127.0.0.1:4173/js/app.js"' } },
+    onwarn: () => {},
+  });
+  const { output } = await built.generate({
+    format: 'iife',
+    codeSplitting: false,
+  });
+  await built.close();
+  cachedBundleSource = output[0].code;
+  return cachedBundleSource;
+}
 
 const settle = async (dom, turns = 8) => {
   for (let i = 0; i < turns; i += 1) {
@@ -48,7 +75,7 @@ function createStudioDom(fetchHandler) {
     const path = typeof input === 'string' ? input : input.url;
     return fetchHandler(path, init);
   };
-  window.eval(bundleSource);
+  window.eval(cachedBundleSource);
   return dom;
 }
 
@@ -380,6 +407,7 @@ async function planModeAndMcpApprovals() {
 }
 
 (async () => {
+  await loadEvaluatableBundle();
   await uncertainReply('lost-acknowledgement');
   await uncertainReply('failed-before-commit');
   await queuesMessageDuringCompaction();

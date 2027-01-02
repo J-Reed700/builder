@@ -312,4 +312,69 @@ describe('XSS-Safe Markdown & Diff Engine (web/src/lib/markdown.tsx)', () => {
     });
     expect(writeText).toHaveBeenLastCalledWith('fn main() {}');
   });
+
+  test('MarkdownProse renders GFM tables, blockquotes, task lists, and DiffViews render inline comments below lines', async () => {
+    const gfm = [
+      '| Engine | Status |',
+      '| --- | --- |',
+      '| Shiki JS | Ready |',
+      '',
+      '> Zero innerHTML guarantee.',
+      '',
+      '- [x] Completed task',
+      '- [ ] Pending task',
+    ].join('\n');
+
+    const diff = [
+      '@@ -1,2 +1,2 @@',
+      '-const oldName = 1;',
+      '+const newName = 2;',
+      ' const keep = true;',
+    ].join('\n');
+
+    await act(async () => {
+      root = createRoot(container);
+      root.render(
+        React.createElement(
+          'div',
+          null,
+          React.createElement(md.MarkdownProse, { content: gfm }),
+          React.createElement(md.UnifiedDiffView, {
+            diffText: diff,
+            path: 'src/demo.ts',
+            activeCommentTarget: {
+              path: 'src/demo.ts',
+              line: 1,
+              side: 'new',
+              text: 'const newName = 2;',
+            },
+            renderInlineComment: () =>
+              React.createElement('div', { className: 'test-inline-unified' }, 'Unified note'),
+          }),
+          React.createElement(md.SplitDiffView, {
+            diffText: diff,
+            path: 'src/demo.ts',
+            activeCommentTarget: {
+              path: 'src/demo.ts',
+              line: 1,
+              side: 'old',
+              text: 'const oldName = 1;',
+            },
+            renderInlineComment: () =>
+              React.createElement('div', { className: 'test-inline-split' }, 'Split note'),
+          }),
+        ),
+      );
+    });
+
+    expect(container.querySelector('table thead th').textContent).toBe('Engine');
+    expect(container.querySelector('table tbody td').textContent).toBe('Shiki JS');
+    expect(container.querySelector('blockquote').textContent).toContain('Zero innerHTML');
+    expect(container.textContent).toContain('Completed task');
+    expect(container.textContent).toContain('Pending task');
+    expect(container.querySelector('.test-inline-unified').textContent).toBe('Unified note');
+    expect(container.querySelector('.test-inline-split').textContent).toBe('Split note');
+    expect(container.querySelector('.diff-word-add')).not.toBeNull();
+    expect(container.querySelector('.diff-word-del')).not.toBeNull();
+  });
 });

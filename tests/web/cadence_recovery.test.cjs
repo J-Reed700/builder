@@ -324,5 +324,12 @@ describe('Run Phase & Attached Comment Formatting (web/src/lib/recovery.ts)', ()
     expect(
       recovery.computeEffectivePhaseText({ phase: 'complete', desktop: true }),
     ).toBe('Answer saved');
+    expect(
+      recovery.computeEffectivePhaseText({
+        phase: 'paused',
+        pending: false,
+        desktop: false,
+      }),
+    ).toBe('Ready');
   });
 });
