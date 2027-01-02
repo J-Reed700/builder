@@ -6,7 +6,7 @@ use crate::remote::{
 };
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -32,6 +32,10 @@ pub(crate) fn router() -> Router<Arc<Shared>> {
             post(recover_subagents),
         )
         .route(
+            "/api/sessions/{id}/subagents/{subagent_id}/messages",
+            get(subagent_messages),
+        )
+        .route(
             "/api/sessions/{id}/subagents/{subagent_id}/stop",
             post(stop_subagent),
         )
@@ -39,6 +43,37 @@ pub(crate) fn router() -> Router<Arc<Shared>> {
             "/api/sessions/{id}/subagents/{subagent_id}/message",
             post(message_subagent),
         )
+}
+
+/// Paginated subagent transcript returning enriched history entries (including
+/// full `tool_calls`, `reasoning`, `call_summaries`, and `tool_outcome`) with
+/// optional `before` sequence pagination.
+async fn subagent_messages(
+    State(shared): State<Arc<Shared>>,
+    Path((id, subagent_id)): Path<(String, String)>,
+    Query(query): Query<catalog::HistoryQuery>,
+) -> Response {
+    let result = shared
+        .with_store(move |shared, store| {
+            let parent = catalog::scoped_session(store, &shared.options, &id)?;
+            let child = store
+                .subagent(&subagent_id)?
+                .ok_or_else(|| ApiError::not_found("Subagent session not found"))?;
+            if child.parent_id != parent.id {
+                return Err(ApiError::not_found("Subagent session not found"));
+            }
+            catalog::enriched_history_page(
+                store,
+                &child.session_id,
+                query.before,
+                query.include_archived,
+            )
+        })
+        .await;
+    match result {
+        Ok(page) => Json(page).into_response(),
+        Err(error) => error.into_response(),
+    }
 }
 
 /// Pure read-only listing of a chat's persisted and live subagents.

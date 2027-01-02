@@ -11,24 +11,36 @@ mod diagnostics;
 mod error;
 mod execution;
 mod files;
+mod hub;
 mod mcp_apps;
 mod memory;
 mod schedules;
 mod session;
+mod store_pool;
 mod subagents;
 mod timeline;
 mod worktrees;
 
 use self::auth::{authenticate, headers, load_token};
 use anyhow::{Context, Result, ensure};
-use axum::{Router, extract::DefaultBodyLimit, http::HeaderValue, middleware, routing::get};
+use axum::{
+    Router,
+    extract::DefaultBodyLimit,
+    http::{
+        HeaderMap, HeaderValue, StatusCode,
+        header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE, ETAG, IF_NONE_MATCH, VARY},
+    },
+    middleware,
+    response::{IntoResponse, Response},
+    routing::get,
+};
 use builder_app::agent::{
     ApprovalMode, SubagentManager,
     permissions::{ApprovalChoice, PermissionPolicy},
 };
 use builder_config::{Config, PermissionsConfig, ProfileOverrides, TypedFlags};
 use builder_core::domain::session::SessionLocks;
-use builder_remote_protocol::WEB_CLIENT;
+use builder_remote_protocol::{WEB_ASSETS, WebAsset, accepts_gzip, etag_matches};
 use builder_store::{SessionGuard, Store};
 use builder_tools::extensions::mcp::McpManager;
 use serde::Serialize;
@@ -39,7 +51,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// The host's shared state, read through a poisoned lock: every critical section inserts,
@@ -213,6 +225,54 @@ struct Snapshot {
     cancel: Option<watch::Sender<bool>>,
 }
 
+/// Compact view of a run's non-streaming metadata emitted on `event: run_state`
+/// SSE frames so state transitions never re-serialize 64 KiB `preview`/`thinking` buffers.
+#[derive(Clone, Serialize)]
+pub(super) struct CompactRunState {
+    phase: Phase,
+    task_outcome: Option<builder_app::agent::completion::Outcome>,
+    approval_mode: Option<&'static str>,
+    operation: Option<&'static str>,
+    compacting: bool,
+    run_id: Option<String>,
+    session: Option<String>,
+    preview_limited: bool,
+    transcript_version: u64,
+    todos: Option<builder_core::domain::todo::List>,
+    approval: Option<ApprovalRequest>,
+    usage: SnapshotUsage,
+    context: Option<builder_core::domain::context::ContextAccounting>,
+    error: Option<String>,
+}
+
+impl Snapshot {
+    pub(super) fn compact_state(&self) -> CompactRunState {
+        CompactRunState {
+            phase: self.phase,
+            task_outcome: self.task_outcome,
+            approval_mode: self.approval_mode,
+            operation: self.operation,
+            compacting: self.compacting,
+            run_id: self.run_id.clone(),
+            session: self.session.clone(),
+            preview_limited: self.preview_limited,
+            transcript_version: self.transcript_version,
+            todos: self.todos.clone(),
+            approval: self.approval.clone(),
+            usage: self.usage.clone(),
+            context: self.context,
+            error: self.error.clone(),
+        }
+    }
+}
+
+/// Cached live model discovery outcome for one endpoint.
+pub(crate) struct ModelCatalogCacheEntry {
+    pub(crate) fetched_at: Instant,
+    pub(crate) models: Option<Vec<(String, Option<usize>)>>,
+    pub(crate) error: Option<String>,
+}
+
 const MAX_RUNS: u32 = 4;
 const MAX_RETAINED_CHATS: usize = 64;
 /// Most per-chat permission policies retained in memory at once.
@@ -327,8 +387,15 @@ struct Shared {
     closing: AtomicBool,
     worker: Arc<Semaphore>,
     readers: Arc<Semaphore>,
+    /// Separate concurrency lane for heavy workspace scans (`/api/changes`,
+    /// `/api/files/search`, `/api/worktrees`) so metadata routes never starve.
+    heavy_readers: Arc<Semaphore>,
     /// Memory searches in flight, which may call the embedding endpoint.
     searches: Arc<Semaphore>,
+    /// Pooled warm SQLite WAL reader/writer handles shared across HTTP routes.
+    store_pool: store_pool::StorePool,
+    /// Short-TTL cache for live `/api/models` & `/api/sessions/{id}/routing` discovery.
+    models_cache: Mutex<HashMap<String, ModelCatalogCacheEntry>>,
     /// Background and foreground subagent manager shared across remote chats.
     subagents: Arc<SubagentManager>,
     /// Pending permission requests raised by running subagents, keyed by approval ID.
@@ -341,8 +408,8 @@ struct Shared {
     shutdown_tx: watch::Sender<bool>,
     /// Wakes the background subagent pump immediately after run/subagent changes.
     subagent_wake: Arc<Notify>,
-    /// Monotonic signal bumped whenever live status changes, waking `/api/events` SSE clients.
-    events_tx: watch::Sender<u64>,
+    /// Single-encode typed SSE delta hub with a bounded ring buffer for `Last-Event-ID`.
+    event_hub: hub::EventHub,
     /// Concurrent `/api/events` SSE client limit (separate from short-lived `readers`).
     sse_clients: Arc<Semaphore>,
     /// Lazily initialized MCP manager for sandboxed MCP App widgets.
@@ -352,34 +419,131 @@ struct Shared {
 }
 
 impl Shared {
-    /// Wake any connected `/api/events` SSE listeners with fresh state.
+    /// Broadcast a full `event: status` snapshot once to all connected `/api/events`
+    /// listeners (used for global state changes and backwards-compatible wakeups).
     pub(crate) fn notify_event(&self) {
-        self.events_tx.send_modify(|seq| *seq = seq.wrapping_add(1));
+        let payload = execution::status_payload(self);
+        self.event_hub.publish_status(&payload);
     }
 
-    /// Run read-only store work on the blocking pool with unified error mapping.
+    /// Broadcast a compact `event: run_state` frame for one run.
+    pub(crate) fn publish_run_state(&self, state: CompactRunState) {
+        let session = state.session.clone();
+        let run_id = state.run_id.clone();
+        self.event_hub.publish_json("run_state", |seq| {
+            serde_json::json!({
+                "seq": seq,
+                "session": session,
+                "run_id": run_id,
+                "state": state,
+            })
+        });
+    }
+
+    /// Snapshot and publish a compact `event: run_state` frame for `run`.
+    pub(crate) fn publish_run_state_for(&self, run: &Run) {
+        let compact = locked(&run.snapshot).compact_state();
+        self.publish_run_state(compact);
+    }
+
+    /// Broadcast a tiny `event: delta` frame for streamed preview/thinking chunks or resets.
+    pub(crate) fn publish_delta(
+        &self,
+        session: Option<&str>,
+        run_id: Option<&str>,
+        field: &'static str,
+        append: Option<&str>,
+        reset: bool,
+        limited: bool,
+    ) {
+        self.event_hub.publish_json("delta", |seq| {
+            let mut obj = serde_json::Map::new();
+            obj.insert("seq".into(), serde_json::json!(seq));
+            obj.insert("session".into(), serde_json::json!(session));
+            obj.insert("run_id".into(), serde_json::json!(run_id));
+            obj.insert("field".into(), serde_json::json!(field));
+            if let Some(text) = append {
+                obj.insert("append".into(), serde_json::json!(text));
+            }
+            if reset {
+                obj.insert("reset".into(), serde_json::json!(true));
+            }
+            if limited {
+                obj.insert("limited".into(), serde_json::json!(true));
+            }
+            serde_json::Value::Object(obj)
+        });
+    }
+
+    /// Broadcast an `event: transcript_dirty` frame when durable messages changed.
+    pub(crate) fn publish_transcript_dirty(&self, session: Option<&str>, transcript_version: u64) {
+        self.event_hub.publish_json("transcript_dirty", |seq| {
+            serde_json::json!({
+                "seq": seq,
+                "session": session,
+                "transcript_version": transcript_version,
+            })
+        });
+    }
+
+    /// Broadcast an `event: notice` frame when a run's bounded notices queue changed.
+    pub(crate) fn publish_notice(&self, session: Option<&str>, notices: Vec<String>) {
+        self.event_hub.publish_json("notice", |seq| {
+            serde_json::json!({
+                "seq": seq,
+                "session": session,
+                "notices": notices,
+            })
+        });
+    }
+
+    /// Broadcast an `event: subagents` frame when subagent snapshots or approvals change.
+    pub(crate) fn publish_subagents(&self) {
+        let (subagents, subagent_version, subagent_approvals, subagent_slots, mcp_app_approvals) =
+            execution::subagent_status_parts(self);
+        self.event_hub.publish_json("subagents", |seq| {
+            serde_json::json!({
+                "seq": seq,
+                "subagents": subagents,
+                "subagent_version": subagent_version,
+                "subagent_approvals": subagent_approvals,
+                "subagent_slots": subagent_slots,
+                "mcp_app_approvals": mcp_app_approvals,
+            })
+        });
+    }
+
+    /// Run read-only store work on the blocking pool using a pooled WAL reader handle.
     pub(crate) async fn with_store<T: Send + 'static>(
         self: &Arc<Self>,
         work: impl FnOnce(&Self, &Store) -> Result<T, error::ApiError> + Send + 'static,
     ) -> Result<T, error::ApiError> {
+        let permit = self.store_pool.acquire_reader().await?;
         let shared = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
-            let store = Store::open(&shared.options.home)?;
-            work(&shared, &store)
+            let _permit = permit;
+            let mut guard = shared.store_pool.checkout_reader(&shared.closing)?;
+            let result = work(&shared, guard.get());
+            guard.mark_healthy();
+            result
         })
         .await
         .unwrap_or_else(|_| Err(error::ApiError::internal("Storage worker failed")))
     }
 
-    /// Run mutable store work on the blocking pool with unified error mapping.
+    /// Run mutable store work on the blocking pool using the serialized WAL writer handle.
     pub(crate) async fn with_store_mut<T: Send + 'static>(
         self: &Arc<Self>,
         work: impl FnOnce(&Self, &mut Store) -> Result<T, error::ApiError> + Send + 'static,
     ) -> Result<T, error::ApiError> {
+        let permit = self.store_pool.acquire_writer().await?;
         let shared = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
-            let mut store = Store::open(&shared.options.home)?;
-            work(&shared, &mut store)
+            let _permit = permit;
+            let mut guard = shared.store_pool.checkout_writer(&shared.closing)?;
+            let result = work(&shared, guard.get_mut());
+            guard.mark_healthy();
+            result
         })
         .await
         .unwrap_or_else(|_| Err(error::ApiError::internal("Storage worker failed")))
@@ -489,7 +653,7 @@ impl RemoteControl {
         stack.config().check_run(stack.name(), &resolved.profile)?;
         let token = load_token(&options.home)?;
         let (shutdown_tx, _) = watch::channel(false);
-        let (events_tx, _) = watch::channel(0u64);
+        let store_pool = store_pool::StorePool::new(options.home.clone());
         let shared = Arc::new(Shared {
             paths: error::HostPaths::of(&options),
             options,
@@ -500,14 +664,17 @@ impl RemoteControl {
             closing: AtomicBool::new(false),
             worker: Arc::new(Semaphore::new(MAX_RUNS as usize)),
             readers: Arc::new(Semaphore::new(16)),
+            heavy_readers: Arc::new(Semaphore::new(6)),
             searches: Arc::new(Semaphore::new(memory::MAX_SEARCHES)),
+            store_pool,
+            models_cache: Mutex::new(HashMap::new()),
             subagents: SubagentManager::new(true),
             subagent_approvals: Mutex::new(HashMap::new()),
             delivering: Mutex::new(subagents::DeliverySlots::default()),
             subagent_pump_started: AtomicBool::new(false),
             shutdown_tx,
             subagent_wake: Arc::new(Notify::new()),
-            events_tx,
+            event_hub: hub::EventHub::new(),
             sse_clients: Arc::new(Semaphore::new(16)),
             mcp_manager: tokio::sync::Mutex::new(None),
             mcp_app_approvals: Mutex::new(mcp_apps::McpApprovalStore::default()),
@@ -560,12 +727,15 @@ impl RemoteControl {
         let base = Router::new()
             .merge(api)
             .route("/api/mcp/apps/frame", get(mcp_apps::sandbox_frame));
-        WEB_CLIENT
+        WEB_ASSETS
             .iter()
-            .fold(base, |router, &(path, kind, body)| {
+            .copied()
+            .fold(base, |router, asset| {
                 router.route(
-                    path,
-                    get(move || async move { ([("content-type", kind)], body) }),
+                    asset.path,
+                    get(move |req_headers: HeaderMap| async move {
+                        serve_web_asset(asset, &req_headers)
+                    }),
                 )
             })
             .layer(middleware::from_fn(headers))
@@ -593,6 +763,7 @@ impl RemoteControl {
             }
         };
         let _ = tokio::join!(runs, subagents, mcp);
+        self.shared.store_pool.clear();
     }
     fn cancel(&self) {
         self.shared.closing.store(true, Ordering::Release);
@@ -604,7 +775,50 @@ impl RemoteControl {
                 let _ = cancel.send(true);
             }
         }
+        self.shared.store_pool.clear();
     }
+}
+
+/// Serve one embedded web client asset with `ETag` (`304 Not Modified`) and
+/// pre-compressed `gzip` content negotiation.
+fn serve_web_asset(asset: WebAsset, request_headers: &HeaderMap) -> Response {
+    let etag = HeaderValue::from_static(asset.etag);
+    if request_headers
+        .get(IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| etag_matches(value, asset.etag))
+    {
+        let mut response = StatusCode::NOT_MODIFIED.into_response();
+        response.headers_mut().insert(ETAG, etag);
+        if asset.gzip.is_some() {
+            response
+                .headers_mut()
+                .insert(VARY, HeaderValue::from_static("accept-encoding"));
+        }
+        return response;
+    }
+
+    let use_gzip = asset.gzip.is_some()
+        && request_headers
+            .get(ACCEPT_ENCODING)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(accepts_gzip);
+    let body = if use_gzip {
+        asset.gzip.unwrap_or(asset.body)
+    } else {
+        asset.body
+    };
+    let mut response = (StatusCode::OK, body).into_response();
+    let headers = response.headers_mut();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static(asset.content_type));
+    headers.insert(ETAG, etag);
+    if asset.gzip.is_some() {
+        headers.insert(VARY, HeaderValue::from_static("accept-encoding"));
+    }
+    if use_gzip {
+        headers.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
+    response
 }
 impl Drop for RemoteControl {
     fn drop(&mut self) {
@@ -926,5 +1140,155 @@ mod tests {
         drop(active_handle);
         shared.forget_ungranted("shared-chat");
         assert!(shared.policies.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn store_pool_reuses_warm_connections_and_heavy_lane_never_starves_metadata() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        Config::default().save(home.path()).unwrap();
+        let control = RemoteControl::new(RemoteOptions {
+            home: home.path().into(),
+            config_home: home.path().into(),
+            workspace: workspace.path().into(),
+            profile: None,
+            flags: Default::default(),
+            approval: ApprovalMode::Ask,
+            max_rounds: None,
+            origin: "http://127.0.0.1:1".into(),
+        })
+        .unwrap();
+
+        // 10 sequential read queries reuse a single warm reader connection.
+        for _ in 0..10 {
+            let count = control
+                .shared
+                .with_store(|_shared, store| {
+                    Ok(
+                        builder_core::domain::session::SessionRepository::sessions(store)
+                            .map(|list| list.len())?,
+                    )
+                })
+                .await
+                .unwrap();
+            assert_eq!(count, 0);
+        }
+        assert_eq!(control.shared.store_pool.open_count(), 1);
+
+        // Exhausting the heavy workspace scan lane does not block lightweight routes.
+        let held_heavy = control
+            .shared
+            .heavy_readers
+            .clone()
+            .acquire_many_owned(6)
+            .await
+            .unwrap();
+        let app = control.router();
+        let heavy_req = Request::builder()
+            .method("GET")
+            .uri("/api/changes")
+            .header("x-buildog-token", control.token())
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(heavy_req).await.unwrap().status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        let light_req = Request::builder()
+            .method("GET")
+            .uri("/api/sessions")
+            .header("x-buildog-token", control.token())
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(light_req).await.unwrap().status(),
+            StatusCode::OK
+        );
+        drop(held_heavy);
+
+        // Static assets support ETag -> 304 Not Modified and pre-compressed gzip.
+        let index = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(index.status(), StatusCode::OK);
+        assert_eq!(index.headers()["cache-control"], "no-store");
+        let etag = index.headers()["etag"].to_str().unwrap().to_owned();
+        let not_mod = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/")
+                    .header("if-none-match", &etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
+
+        let js_gz = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/js/app.js")
+                    .header("accept-encoding", "gzip")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(js_gz.status(), StatusCode::OK);
+        assert_eq!(js_gz.headers()["content-encoding"], "gzip");
+
+        // Immutable header middleware applies immutable Cache-Control on 200/304 under /assets/.
+        let immutable_app = Router::new()
+            .route("/assets/chunk-abc.js", get(|| async { "ok" }))
+            .route("/fonts/inter.woff2", get(|| async { "ok" }))
+            .layer(middleware::from_fn(headers));
+        for uri in ["/assets/chunk-abc.js", "/fonts/inter.woff2"] {
+            let resp = immutable_app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(
+                resp.headers()["cache-control"],
+                builder_remote_protocol::CACHE_CONTROL_IMMUTABLE
+            );
+        }
+        let missing_asset = immutable_app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/assets/does-not-exist.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_asset.status(), StatusCode::NOT_FOUND);
+        assert_eq!(missing_asset.headers()["cache-control"], "no-store");
+
+        control.shutdown().await;
     }
 }

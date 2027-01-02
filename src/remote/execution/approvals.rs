@@ -47,7 +47,7 @@ pub(super) fn prompt_browser(
     action: &Action,
     grant: Option<&ShellGrant>,
     cancel: &watch::Receiver<bool>,
-    events: Option<&watch::Sender<u64>>,
+    shared: Option<&Shared>,
 ) -> ApprovalChoice {
     let description = action.description();
     // Never ask a user to authorize a clipped action.
@@ -83,8 +83,8 @@ pub(super) fn prompt_browser(
         state.offered = offer.map(|(_, choice)| choice);
         state.reply = Some(send);
     }
-    if let Some(tx) = events {
-        tx.send_modify(|seq| *seq = seq.wrapping_add(1));
+    if let Some(shared) = shared {
+        shared.publish_run_state_for(run);
     }
     let choice = match tokio::runtime::Handle::try_current() {
         Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
@@ -122,8 +122,8 @@ pub(super) fn prompt_browser(
         state.reply = None;
         state.phase = Phase::Running;
     }
-    if let Some(tx) = events {
-        tx.send_modify(|seq| *seq = seq.wrapping_add(1));
+    if let Some(shared) = shared {
+        shared.publish_run_state_for(run);
     }
     choice
 }

@@ -491,3 +491,88 @@ fn model_on_preserves_slash_model_ids_on_active_profile_and_rejects_cross_profil
     assert_eq!(err.status, StatusCode::BAD_REQUEST);
     assert!(err.message.contains("switch_profile"), "{}", err.message);
 }
+
+#[tokio::test]
+async fn models_discovery_uses_cache_ttl_and_honors_refresh_query() {
+    use axum::{Router, body::Body, http::Request, routing::get};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tower::ServiceExt;
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_route = Arc::clone(&hits);
+    let model_app = Router::new().route(
+        "/v1/models",
+        get(move || {
+            let count = hits_route.fetch_add(1, Ordering::SeqCst) + 1;
+            async move {
+                axum::Json(serde_json::json!({
+                    "data": [{ "id": format!("model-v{count}"), "context_length": 32768 }]
+                }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let model_server = tokio::spawn(async move {
+        axum::serve(listener, model_app).await.unwrap();
+    });
+
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.profiles.get_mut("local").unwrap().base_url = format!("http://{addr}/v1");
+    config.save(home.path()).unwrap();
+
+    let control = RemoteControl::new(RemoteOptions {
+        home: home.path().into(),
+        config_home: home.path().into(),
+        workspace: workspace.path().into(),
+        profile: None,
+        flags: Default::default(),
+        approval: ApprovalMode::Ask,
+        max_rounds: None,
+        origin: "http://127.0.0.1:7432".into(),
+    })
+    .unwrap();
+    let token = control.token().to_owned();
+    let app = control.router();
+
+    let fetch = |uri: &'static str| {
+        let app = app.clone();
+        let token = token.clone();
+        async move {
+            let req = Request::builder()
+                .method("GET")
+                .uri(uri)
+                .header("x-buildog-token", token)
+                .body(Body::empty())
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            serde_json::from_slice::<serde_json::Value>(
+                &axum::body::to_bytes(resp.into_body(), 16384).await.unwrap(),
+            )
+            .unwrap()
+        }
+    };
+
+    let first = fetch("/api/models").await;
+    let second = fetch("/api/models").await;
+    assert_eq!(first["models"][0]["id"], "model-v1");
+    assert_eq!(second["models"][0]["id"], "model-v1");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "second /api/models call within TTL must hit cache"
+    );
+
+    let refreshed = fetch("/api/models?refresh=true").await;
+    assert_eq!(refreshed["models"][0]["id"], "model-v2");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    model_server.abort();
+    control.shutdown().await;
+}

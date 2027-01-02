@@ -17,7 +17,6 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use builder_store::Store;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -36,11 +35,19 @@ struct WorktreesQuery {
 }
 
 async fn list(State(shared): State<Arc<Shared>>, Query(query): Query<WorktreesQuery>) -> Response {
-    respond(shared, move |shared, store| {
-        scoped_session(store, &shared.options, &query.session)?;
-        let worktrees: Vec<Value> = shared
-            .subagents
-            .checkouts(Some(&query.session))
+    let session_id = query.session.clone();
+    if let Err(error) = shared
+        .with_store(move |shared, store| {
+            scoped_session(store, &shared.options, &session_id)?;
+            Ok(())
+        })
+        .await
+    {
+        return error.into_response();
+    }
+    let checkouts = shared.subagents.checkouts(Some(&query.session));
+    let result = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
+        let worktrees: Vec<Value> = checkouts
             .into_iter()
             // One that has just finished has no folder to count.
             .filter_map(|(subagent, checkout)| {
@@ -54,28 +61,39 @@ async fn list(State(shared): State<Arc<Shared>>, Query(query): Query<WorktreesQu
         Ok(json!({ "worktrees": worktrees }))
     })
     .await
+    .unwrap_or_else(|_| Err(ApiError::internal("Worktree worker failed")));
+    match result {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => error.into_response(),
+    }
 }
 
 async fn diff(State(shared): State<Arc<Shared>>, Path(session): Path<String>) -> Response {
-    respond(shared, move |shared, store| {
-        let (subagent, checkout) = shared
-            .subagents
-            .checkouts(None)
-            .into_iter()
-            .find(|(subagent, _)| subagent.session_id == session)
-            .ok_or_else(|| ApiError::not_found("This subagent has no worktree now"))?;
-        scoped_session(store, &shared.options, &subagent.parent_id)?;
+    let Some((subagent, checkout)) = shared
+        .subagents
+        .checkouts(None)
+        .into_iter()
+        .find(|(subagent, _)| subagent.session_id == session)
+    else {
+        return ApiError::not_found("This subagent has no worktree now").into_response();
+    };
+    let parent_id = subagent.parent_id;
+    if let Err(error) = shared
+        .with_store(move |shared, store| {
+            scoped_session(store, &shared.options, &parent_id)?;
+            Ok(())
+        })
+        .await
+    {
+        return error.into_response();
+    }
+    let result = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
         let policy = Policy::for_checkout(&shared.options, &checkout)?;
         Ok(collect_changes(&policy)?)
     })
     .await
-}
-
-async fn respond(
-    shared: Arc<Shared>,
-    work: impl FnOnce(&Shared, &Store) -> Result<Value, ApiError> + Send + 'static,
-) -> Response {
-    match shared.with_store(work).await {
+    .unwrap_or_else(|_| Err(ApiError::internal("Worktree diff worker failed")));
+    match result {
         Ok(value) => Json(value).into_response(),
         Err(error) => error.into_response(),
     }

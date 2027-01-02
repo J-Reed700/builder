@@ -9,14 +9,21 @@ use anyhow::{Context, Result};
 use axum::{
     Router,
     extract::DefaultBodyLimit,
-    http::HeaderName,
+    http::{
+        HeaderMap, HeaderName, HeaderValue, StatusCode,
+        header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE, ETAG, IF_NONE_MATCH, VARY},
+    },
     middleware,
+    response::{IntoResponse, Response},
     routing::{any, get, post},
 };
-use builder_remote_protocol::{GatewayMessage, MAX_REQUEST_BODY, MAX_RUN_REQUEST_BODY, WEB_CLIENT};
+use builder_remote_protocol::{
+    GatewayMessage, MAX_REQUEST_BODY, MAX_RUN_REQUEST_BODY, WEB_ASSETS, WebAsset, accepts_gzip,
+    etag_matches,
+};
 use connection::{HOST_LIMITS, HostLimits, connect_host};
 use pairing::{create_invitation, gateway_status};
-use proxy::proxy;
+use proxy::{events_proxy, proxy};
 use security::{
     DEFAULT_PROXY_SECRET_HEADER, IpNet, health, security_headers, validate_origin,
     validate_proxy_secret,
@@ -24,11 +31,11 @@ use security::{
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::AtomicUsize},
     time::{Duration, Instant},
 };
 use storage::{DeviceRecord, create_private_directory, load_device};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, broadcast, mpsc, oneshot};
 
 /// The gateway's shared state, read through a poisoned lock: every critical section inserts,
 /// removes or replaces whole values, so a panic caught elsewhere leaves
@@ -49,6 +56,8 @@ const RUN_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_INVITATIONS: usize = 32;
 const MAX_PENDING_REQUESTS: usize = 32;
 const MAX_PREAUTH_CONNECTIONS: usize = 32;
+const MAX_SSE_CLIENTS: usize = 16;
+const EVENT_BROADCAST_CAPACITY: usize = 256;
 
 pub struct GatewayOptions {
     pub origin: String,
@@ -84,7 +93,15 @@ struct Shared {
     preauth: Mutex<connection::Preauth>,
     connection: Mutex<Option<Connection>>,
     pending: Mutex<HashMap<String, PendingRequest>>,
+    sse_clients: Arc<Semaphore>,
     host_limits: HostLimits,
+}
+
+#[derive(Clone, Debug)]
+struct RelayedEvent {
+    id: Option<String>,
+    event: String,
+    data: String,
 }
 
 struct Invitation {
@@ -105,6 +122,8 @@ struct Connection {
     owner: String,
     token_hash: String,
     outgoing: mpsc::Sender<GatewayMessage>,
+    events: broadcast::Sender<RelayedEvent>,
+    sse_subscribers: Arc<AtomicUsize>,
 }
 
 struct DeviceResponse {
@@ -155,6 +174,7 @@ impl Gateway {
                 preauth: Mutex::default(),
                 connection: Mutex::new(None),
                 pending: Mutex::new(HashMap::new()),
+                sse_clients: Arc::new(Semaphore::new(MAX_SSE_CLIENTS)),
                 host_limits: HOST_LIMITS,
             }),
         })
@@ -179,6 +199,7 @@ impl Gateway {
             .route("/api/gateway/status", get(gateway_status))
             .route("/api/gateway/invitations", post(create_invitation))
             .route("/api/gateway/connect", get(connect_host))
+            .route("/api/events", get(events_proxy))
             .route(
                 "/api/run",
                 any(proxy).layer(DefaultBodyLimit::max(MAX_RUN_REQUEST_BODY)),
@@ -194,14 +215,58 @@ impl Gateway {
 #[cfg(test)]
 mod tests;
 
-/// The routes of the web client, one per file of [`WEB_CLIENT`].
+/// The routes of the web client, one per file of [`WEB_ASSETS`], with `ETag`
+/// (`304 Not Modified`) and pre-compressed `gzip` negotiation.
 fn web_client<S: Clone + Send + Sync + 'static>() -> Router<S> {
-    WEB_CLIENT
+    WEB_ASSETS
         .iter()
-        .fold(Router::new(), |router, &(path, kind, body)| {
+        .copied()
+        .fold(Router::new(), |router, asset| {
             router.route(
-                path,
-                get(move || async move { ([("content-type", kind)], body) }),
+                asset.path,
+                get(move |req_headers: HeaderMap| async move {
+                    serve_web_asset(asset, &req_headers)
+                }),
             )
         })
+}
+
+fn serve_web_asset(asset: WebAsset, request_headers: &HeaderMap) -> Response {
+    let etag = HeaderValue::from_static(asset.etag);
+    if request_headers
+        .get(IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| etag_matches(value, asset.etag))
+    {
+        let mut response = StatusCode::NOT_MODIFIED.into_response();
+        response.headers_mut().insert(ETAG, etag);
+        if asset.gzip.is_some() {
+            response
+                .headers_mut()
+                .insert(VARY, HeaderValue::from_static("accept-encoding"));
+        }
+        return response;
+    }
+
+    let use_gzip = asset.gzip.is_some()
+        && request_headers
+            .get(ACCEPT_ENCODING)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(accepts_gzip);
+    let body = if use_gzip {
+        asset.gzip.unwrap_or(asset.body)
+    } else {
+        asset.body
+    };
+    let mut response = (StatusCode::OK, body).into_response();
+    let headers = response.headers_mut();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static(asset.content_type));
+    headers.insert(ETAG, etag);
+    if asset.gzip.is_some() {
+        headers.insert(VARY, HeaderValue::from_static("accept-encoding"));
+    }
+    if use_gzip {
+        headers.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
+    response
 }

@@ -1,7 +1,8 @@
 use super::scoping::{folder_name, lies_within, scoped_session};
 use crate::remote::{
-    Shared,
+    ModelCatalogCacheEntry, Shared,
     error::ApiError,
+    locked,
     session::{self, Admitted, ChatProfile},
 };
 use axum::{
@@ -23,10 +24,17 @@ use builder_remote_protocol::{
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 const ROUTING_DISCOVERY_TIMEOUT: Duration = Duration::from_millis(2500);
 const MODELS_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
+const MODELS_CACHE_OK_TTL: Duration = Duration::from_secs(30);
+const MODELS_CACHE_ERR_TTL: Duration = Duration::from_secs(10);
+const MODELS_CACHE_MAX_ENTRIES: usize = 32;
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -77,10 +85,10 @@ pub(super) async fn sessions(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct HistoryQuery {
-    before: Option<i64>,
+pub(crate) struct HistoryQuery {
+    pub(crate) before: Option<i64>,
     #[serde(default)]
-    include_archived: bool,
+    pub(crate) include_archived: bool,
 }
 
 /// Classify a `role = "tool"` message outcome from durable store facts first,
@@ -121,6 +129,64 @@ pub(crate) fn classify_tool_outcome(
     ToolOutcome::Ok
 }
 
+pub(crate) fn enriched_history_page(
+    store: &builder_store::Store,
+    id: &str,
+    before: Option<i64>,
+    include_archived: bool,
+) -> Result<HistoryPageResponse, ApiError> {
+    let page = store.history_page(id, before.unwrap_or(i64::MAX), include_archived)?;
+    let outcomes = store.tool_outcomes(id).unwrap_or_default();
+    let entries = page
+        .entries
+        .into_iter()
+        .map(|entry| {
+            let is_from_user = entry.message.is_from_user();
+            let tool_outcome = if entry.message.role == Role::Tool {
+                let durable = entry
+                    .message
+                    .tool_call_id
+                    .as_deref()
+                    .and_then(|cid| outcomes.get(cid).copied());
+                Some(classify_tool_outcome(
+                    durable,
+                    entry.message.content.as_deref().unwrap_or(""),
+                ))
+            } else {
+                None
+            };
+            let call_summaries = if entry.message.role == Role::Assistant {
+                entry
+                    .message
+                    .tool_calls
+                    .iter()
+                    .map(|call| {
+                        builder_tools::Action::from_call(call)
+                            .map(|action| action.description())
+                            .unwrap_or_else(|_| call.function.name.clone())
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let message = serde_json::to_value(&entry.message)?;
+            Ok(EnrichedHistoryEntry {
+                seq: entry.seq,
+                active: entry.active,
+                message,
+                image_markers: entry.image_markers,
+                is_from_user,
+                tool_outcome,
+                call_summaries,
+            })
+        })
+        .collect::<Result<Vec<_>, ApiError>>()?;
+    Ok(HistoryPageResponse {
+        entries,
+        next_before: page.next_before,
+    })
+}
+
 pub(super) async fn history(
     State(shared): State<Arc<Shared>>,
     Path(id): Path<String>,
@@ -128,60 +194,7 @@ pub(super) async fn history(
 ) -> Response {
     json_store(shared, move |shared, store| {
         scoped_session(store, &shared.options, &id)?;
-        let page = store.history_page(
-            &id,
-            query.before.unwrap_or(i64::MAX),
-            query.include_archived,
-        )?;
-        let outcomes = store.tool_outcomes(&id).unwrap_or_default();
-        let entries = page
-            .entries
-            .into_iter()
-            .map(|entry| {
-                let is_from_user = entry.message.is_from_user();
-                let tool_outcome = if entry.message.role == Role::Tool {
-                    let durable = entry
-                        .message
-                        .tool_call_id
-                        .as_deref()
-                        .and_then(|cid| outcomes.get(cid).copied());
-                    Some(classify_tool_outcome(
-                        durable,
-                        entry.message.content.as_deref().unwrap_or(""),
-                    ))
-                } else {
-                    None
-                };
-                let call_summaries = if entry.message.role == Role::Assistant {
-                    entry
-                        .message
-                        .tool_calls
-                        .iter()
-                        .map(|call| {
-                            builder_tools::Action::from_call(call)
-                                .map(|action| action.description())
-                                .unwrap_or_else(|_| call.function.name.clone())
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                let message = serde_json::to_value(&entry.message)?;
-                Ok(EnrichedHistoryEntry {
-                    seq: entry.seq,
-                    active: entry.active,
-                    message,
-                    image_markers: entry.image_markers,
-                    is_from_user,
-                    tool_outcome,
-                    call_summaries,
-                })
-            })
-            .collect::<Result<Vec<_>, ApiError>>()?;
-        Ok(HistoryPageResponse {
-            entries,
-            next_before: page.next_before,
-        })
+        enriched_history_page(store, &id, query.before, query.include_archived)
     })
     .await
 }
@@ -276,25 +289,21 @@ pub(super) async fn routing(State(shared): State<Arc<Shared>>, Path(id): Path<St
             .entry(profile.endpoint_key())
             .or_insert_with(|| profile.clone());
     }
-    let probes = unique_endpoints
-        .into_iter()
-        .map(|(key, profile)| async move {
-            let discovered = tokio::time::timeout(ROUTING_DISCOVERY_TIMEOUT, async move {
-                let endpoint = Endpoint::new(profile)?;
-                endpoint.discover_models().await
-            })
-            .await;
-            let ids = match discovered {
-                Ok(Ok(catalog)) => catalog
-                    .models
-                    .into_iter()
-                    .map(|entry| entry.id)
-                    .filter(|id| !id.trim().is_empty())
-                    .collect::<Vec<_>>(),
-                _ => Vec::new(),
-            };
+    let probes = unique_endpoints.into_iter().map(|(key, profile)| {
+        let shared = Arc::clone(&shared);
+        async move {
+            let ids =
+                match discover_models_cached(&shared, profile, ROUTING_DISCOVERY_TIMEOUT, false)
+                    .await
+                {
+                    DiscoveryOutcome::Live(models) => {
+                        models.into_iter().map(|(id, _)| id).collect::<Vec<_>>()
+                    }
+                    DiscoveryOutcome::Empty | DiscoveryOutcome::Error(_) => Vec::new(),
+                };
             (key, (!ids.is_empty()).then_some(ids))
-        });
+        }
+    });
     let live_by_endpoint: HashMap<String, Option<Vec<String>>> =
         join_all(probes).await.into_iter().collect();
 
@@ -382,6 +391,118 @@ pub(super) async fn profiles(State(shared): State<Arc<Shared>>) -> Response {
 pub(super) struct ModelsQuery {
     session: Option<String>,
     profile: Option<String>,
+    #[serde(default)]
+    refresh: bool,
+}
+
+enum DiscoveryOutcome {
+    Live(Vec<(String, Option<usize>)>),
+    Empty,
+    Error(String),
+}
+
+fn models_cache_key(profile: &Profile) -> String {
+    format!(
+        "{}|{}",
+        profile.endpoint_key(),
+        profile.api_key_env.as_deref().unwrap_or("")
+    )
+}
+
+async fn discover_models_cached(
+    shared: &Shared,
+    profile: Profile,
+    timeout: Duration,
+    force_refresh: bool,
+) -> DiscoveryOutcome {
+    let key = models_cache_key(&profile);
+    let now = Instant::now();
+    if !force_refresh {
+        let cache = locked(&shared.models_cache);
+        if let Some(entry) = cache.get(&key) {
+            let ttl = if entry.models.as_ref().is_some_and(|m| !m.is_empty()) {
+                MODELS_CACHE_OK_TTL
+            } else {
+                MODELS_CACHE_ERR_TTL
+            };
+            if now.duration_since(entry.fetched_at) < ttl {
+                return match (&entry.models, &entry.error) {
+                    (Some(models), _) if !models.is_empty() => {
+                        DiscoveryOutcome::Live(models.clone())
+                    }
+                    (_, Some(err)) => DiscoveryOutcome::Error(err.clone()),
+                    _ => DiscoveryOutcome::Empty,
+                };
+            }
+        }
+    }
+
+    let catalog = match Endpoint::new(profile) {
+        Ok(endpoint) => match tokio::time::timeout(timeout, endpoint.discover_models()).await {
+            Ok(result) => result,
+            Err(_) => Err(anyhow::anyhow!(
+                "Model discovery timed out after {}s",
+                timeout.as_secs()
+            )),
+        },
+        Err(error) => Err(error),
+    };
+
+    let (outcome, cached) = match catalog {
+        Ok(catalog) => {
+            let live: Vec<(String, Option<usize>)> = catalog
+                .models
+                .into_iter()
+                .filter(|entry| !entry.id.trim().is_empty())
+                .map(|entry| (entry.id, entry.context_tokens))
+                .collect();
+            if live.is_empty() {
+                (
+                    DiscoveryOutcome::Empty,
+                    ModelCatalogCacheEntry {
+                        fetched_at: Instant::now(),
+                        models: Some(Vec::new()),
+                        error: None,
+                    },
+                )
+            } else {
+                (
+                    DiscoveryOutcome::Live(live.clone()),
+                    ModelCatalogCacheEntry {
+                        fetched_at: Instant::now(),
+                        models: Some(live),
+                        error: None,
+                    },
+                )
+            }
+        }
+        Err(error) => {
+            let raw = format!("{error:#}");
+            let redacted = builder_tools::security::redact::redact_secrets(&raw);
+            let scrubbed = shared.paths.scrub(&redacted);
+            (
+                DiscoveryOutcome::Error(scrubbed.clone()),
+                ModelCatalogCacheEntry {
+                    fetched_at: Instant::now(),
+                    models: None,
+                    error: Some(scrubbed),
+                },
+            )
+        }
+    };
+
+    let mut cache = locked(&shared.models_cache);
+    if cache.len() >= MODELS_CACHE_MAX_ENTRIES
+        && !cache.contains_key(&key)
+        && let Some(oldest_key) = cache
+            .iter()
+            .min_by_key(|(_, entry)| entry.fetched_at)
+            .map(|(k, _)| k.clone())
+    {
+        cache.remove(&oldest_key);
+    }
+    cache.insert(key, cached);
+    outcome
 }
 
 struct PreparedModels {
@@ -398,6 +519,7 @@ pub(super) async fn models(
     State(shared): State<Arc<Shared>>,
     Query(query): Query<ModelsQuery>,
 ) -> Response {
+    let refresh = query.refresh;
     let prepared = shared
         .with_store(move |shared, store| {
             let options = &shared.options;
@@ -462,68 +584,47 @@ pub(super) async fn models(
         Ok(prepared) => prepared,
         Err(error) => return error.into_response(),
     };
-    let catalog = match Endpoint::new(profile) {
-        Ok(endpoint) => {
-            match tokio::time::timeout(MODELS_DISCOVERY_TIMEOUT, endpoint.discover_models()).await {
-                Ok(result) => result,
-                Err(_) => Err(anyhow::anyhow!(
-                    "Model discovery timed out after {}s",
-                    MODELS_DISCOVERY_TIMEOUT.as_secs()
-                )),
-            }
-        }
-        Err(error) => Err(error),
-    };
-    match catalog {
-        Ok(catalog) => {
-            let live: Vec<Value> = catalog
-                .models
+    match discover_models_cached(&shared, profile, MODELS_DISCOVERY_TIMEOUT, refresh).await {
+        DiscoveryOutcome::Live(models) => {
+            let live: Vec<Value> = models
                 .into_iter()
-                .filter(|entry| !entry.id.trim().is_empty())
-                .map(|entry| {
+                .map(|(id, context_window)| {
                     json!({
-                        "id": entry.id,
-                        "context_window": entry.context_tokens,
+                        "id": id,
+                        "context_window": context_window,
                     })
                 })
                 .collect();
-            if !live.is_empty() {
-                return Json(json!({
-                    "profile": name,
-                    "source": "server",
-                    "configured_model": configured_model,
-                    "models": live,
-                }))
-                .into_response();
-            }
             Json(json!({
                 "profile": name,
-                "source": "config_fallback",
+                "source": "server",
                 "configured_model": configured_model,
-                "discovery_error": Value::Null,
-                "models": fallback_models
-                    .into_iter()
-                    .map(|id| json!({ "id": id, "context_window": Value::Null }))
-                    .collect::<Vec<_>>(),
+                "models": live,
             }))
             .into_response()
         }
-        Err(error) => {
-            let raw = format!("{error:#}");
-            let redacted = builder_tools::security::redact::redact_secrets(&raw);
-            let scrubbed = shared.paths.scrub(&redacted);
-            Json(json!({
-                "profile": name,
-                "source": "config_fallback",
-                "configured_model": configured_model,
-                "discovery_error": scrubbed,
-                "models": fallback_models
-                    .into_iter()
-                    .map(|id| json!({ "id": id, "context_window": Value::Null }))
-                    .collect::<Vec<_>>(),
-            }))
-            .into_response()
-        }
+        DiscoveryOutcome::Empty => Json(json!({
+            "profile": name,
+            "source": "config_fallback",
+            "configured_model": configured_model,
+            "discovery_error": Value::Null,
+            "models": fallback_models
+                .into_iter()
+                .map(|id| json!({ "id": id, "context_window": Value::Null }))
+                .collect::<Vec<_>>(),
+        }))
+        .into_response(),
+        DiscoveryOutcome::Error(scrubbed) => Json(json!({
+            "profile": name,
+            "source": "config_fallback",
+            "configured_model": configured_model,
+            "discovery_error": scrubbed,
+            "models": fallback_models
+                .into_iter()
+                .map(|id| json!({ "id": id, "context_window": Value::Null }))
+                .collect::<Vec<_>>(),
+        }))
+        .into_response(),
     }
 }
 

@@ -662,3 +662,215 @@ fn remote_session_view_and_snapshot_expose_canonical_context_and_ignore_auxiliar
         "{notices:?}"
     );
 }
+
+#[test]
+fn ephemeral_events_never_bump_transcript_version_while_durable_events_do() {
+    use builder_app::agent::{MacroPhase, SubagentActivity, TransitionReason};
+    use builder_provider::Activity;
+
+    let run = Run {
+        snapshot: Mutex::new(Snapshot {
+            session: Some("s1".into()),
+            run_id: Some("r1".into()),
+            ..Default::default()
+        }),
+        done: AtomicBool::new(false),
+    };
+
+    let ephemeral_events = vec![
+        AgentEvent::ModelLoading {
+            model: "qwen3".into(),
+        },
+        AgentEvent::Model(Event::Activity(Activity::Connected)),
+        AgentEvent::Model(Event::Activity(Activity::Thinking)),
+        AgentEvent::Model(Event::Activity(Activity::PreparingTools)),
+        AgentEvent::Model(Event::Prompt { bytes: 1024 }),
+        AgentEvent::Model(Event::Attempt {
+            number: 2,
+            maximum: 3,
+        }),
+        AgentEvent::Model(Event::Retry {
+            delay_ms: 500,
+            reason: "busy".into(),
+        }),
+        AgentEvent::Model(Event::Delta("hello ".into())),
+        AgentEvent::Model(Event::Reasoning("thinking...".into())),
+        AgentEvent::PromptSize { tokens: 1200 },
+        AgentEvent::ContextTrimmed {
+            before: 9000,
+            after: 6000,
+            superseded_reads: 1,
+            folded_outputs: 2,
+        },
+        AgentEvent::RepetitionNotice {
+            name: "read_file".into(),
+            count: 3,
+            limit: 4,
+        },
+        AgentEvent::SubagentNotice("subagent queued".into()),
+        AgentEvent::SubagentProgress {
+            call_id: "c1".into(),
+            session_id: Some("sub1".into()),
+            description: "worker".into(),
+            model: "qwen3".into(),
+            actions: 1,
+            round: 1,
+            reporting: false,
+            context_used: 100,
+            context_window: Some(32768),
+            total_tokens: 150,
+            elapsed_ms: 50,
+            activity: SubagentActivity::Tool {
+                name: "search".into(),
+                detail: "foo".into(),
+            },
+        },
+        AgentEvent::PhaseRouted {
+            phase: MacroPhase::Plan,
+            profile: "local".into(),
+            model: "qwen3".into(),
+            same_endpoint: true,
+            reason: TransitionReason::PlanningStarted,
+            context_tokens: 32768,
+            effort: None,
+        },
+        AgentEvent::WorkflowStageChanged {
+            stage: "implement".into(),
+            cycle: 1,
+            max_cycles: 3,
+            detail: "working".into(),
+        },
+        AgentEvent::MemoryNotice("saved memory".into()),
+        AgentEvent::Compacting {
+            before: 10_000,
+            context_tokens: 32_768,
+        },
+    ];
+
+    for event in ephemeral_events {
+        let emission = event_update(&run, event);
+        assert!(
+            emission.transcript_dirty.is_none(),
+            "ephemeral event must not emit transcript_dirty"
+        );
+    }
+    assert_eq!(locked(&run.snapshot).transcript_version, 0);
+
+    // Durable transcript transitions DO bump transcript_version and emit transcript_dirty.
+    let e1 = event_update(
+        &run,
+        AgentEvent::ToolStarted {
+            name: "read_file".into(),
+            detail: "src/lib.rs".into(),
+        },
+    );
+    assert_eq!(e1.transcript_dirty, Some(1));
+    assert!(e1.deltas.iter().any(|d| d.field == "preview" && d.reset));
+    assert!(e1.deltas.iter().any(|d| d.field == "thinking" && d.reset));
+
+    let e2 = event_update(
+        &run,
+        AgentEvent::ToolFinished {
+            name: "read_file".into(),
+            detail: "src/lib.rs".into(),
+            note: None,
+            failed: false,
+        },
+    );
+    assert_eq!(e2.transcript_dirty, Some(2));
+
+    let e3 = event_update(
+        &run,
+        AgentEvent::Compacted {
+            before: 10_000,
+            after: 3_000,
+            context_tokens: 32_768,
+        },
+    );
+    assert_eq!(e3.transcript_dirty, Some(3));
+    assert_eq!(locked(&run.snapshot).transcript_version, 3);
+}
+
+#[tokio::test]
+async fn sse_events_emits_typed_deltas_and_resumes_from_last_event_id() {
+    use futures_util::StreamExt;
+    use tower::ServiceExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    Config::default().save(home.path()).unwrap();
+    let control = crate::remote::RemoteControl::new(RemoteOptions {
+        home: home.path().into(),
+        config_home: home.path().into(),
+        workspace: workspace.path().into(),
+        ..options_with_approval(ApprovalMode::Ask)
+    })
+    .unwrap();
+    let token = control.token().to_owned();
+    let router = control.router();
+
+    // Emit typed delta, transcript_dirty, notice, and subagents frames.
+    control.shared.publish_delta(
+        Some("s1"),
+        Some("r1"),
+        "preview",
+        Some("hello"),
+        false,
+        false,
+    );
+    control.shared.publish_transcript_dirty(Some("s1"), 4);
+    control
+        .shared
+        .publish_notice(Some("s1"), vec!["Running search".into()]);
+    control.shared.publish_subagents();
+
+    // Resume from Last-Event-ID: 1 replays frames 2, 3, 4 without a full status dump.
+    let req = axum::http::Request::builder()
+        .method("GET")
+        .uri("/api/events")
+        .header("x-buildog-token", &token)
+        .header("last-event-id", "1")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let resp = router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut stream = resp.into_body().into_data_stream();
+
+    let mut received = String::new();
+    for _ in 0..3 {
+        let chunk = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        received.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    assert!(received.contains("event: transcript_dirty"), "{received}");
+    assert!(received.contains("id: 2"), "{received}");
+    assert!(received.contains("event: notice"), "{received}");
+    assert!(received.contains("id: 3"), "{received}");
+    assert!(received.contains("event: subagents"), "{received}");
+    assert!(received.contains("id: 4"), "{received}");
+    assert!(!received.contains("event: status"), "{received}");
+
+    // Stale/ahead Last-Event-ID falls back cleanly to a full status snapshot.
+    let stale_req = axum::http::Request::builder()
+        .method("GET")
+        .uri("/api/events")
+        .header("x-buildog-token", &token)
+        .header("last-event-id", "999999")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let stale_resp = router.oneshot(stale_req).await.unwrap();
+    let mut stale_stream = stale_resp.into_body().into_data_stream();
+    let first = tokio::time::timeout(Duration::from_secs(2), stale_stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let first_text = String::from_utf8_lossy(&first);
+    assert!(first_text.contains("event: status"), "{first_text}");
+    assert!(first_text.contains("id: 4"), "{first_text}");
+
+    control.cancel();
+}
