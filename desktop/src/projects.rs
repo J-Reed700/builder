@@ -624,9 +624,25 @@ pub fn revive(page: &Webview) {
     let before = locked(&LAST).insert(label.to_owned(), Instant::now());
     if before.is_some_and(|before| before.elapsed() < TOO_SOON) {
         eprintln!("The page {label} ended again at once and is left alone");
-        if let Some(window) = id_of(label).and_then(|id| window_of(page.app_handle(), id)) {
+        let (window, text) = if label == START {
+            (
+                page.app_handle().get_window(START),
+                "The project list keeps stopping. Close and reopen Buildog to try again. Your chats are saved.",
+            )
+        } else if label.starts_with("preview-") {
+            (
+                id_of(label).and_then(|id| window_of(page.app_handle(), id)),
+                "The preview page keeps stopping. Choose View > Reload Preview to try again. Your chats are saved.",
+            )
+        } else {
+            (
+                id_of(label).and_then(|id| window_of(page.app_handle(), id)),
+                "Its page keeps stopping. Choose View > Reload Window to try again. Your chats are saved.",
+            )
+        };
+        if let Some(window) = window {
             page.dialog()
-                .message("Its page keeps stopping. Choose View > Reload Window to try again. Your chats are saved.")
+                .message(text)
                 .title("This window stopped responding")
                 .kind(MessageDialogKind::Error)
                 .parent(&window)
@@ -637,6 +653,13 @@ pub fn revive(page: &Webview) {
     eprintln!("The page {label} ended and is loaded again");
     if let Err(error) = page.reload() {
         eprintln!("Could not load {} again: {error}", page.label());
+    }
+}
+
+/// Reload the project launcher if it is open, so newly imported projects appear.
+pub fn reload_start(app: &AppHandle) {
+    if let Some(page) = app.get_webview(START) {
+        let _ = page.reload();
     }
 }
 

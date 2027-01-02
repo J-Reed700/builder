@@ -89,6 +89,28 @@ test('a saved sign-in and headers stay behind when the address changes servers',
     servers.signInOf(at('https://evil.example/v1', { sign_in: { kind: 'key' } })),
   ).toBe('key');
   expect(servers.signInOf(at('https://models.example.com/v2'))).toBe('saved');
+
+  // Default schemes match the host: local hosts default to http, others to https.
+  expect(
+    servers.movedElsewhere(
+      at('models.example.com/v2', { base_url: 'http://models.example.com/v1' }),
+    ),
+  ).toBe(true);
+  expect(
+    servers.movedElsewhere(
+      at('localhost:8080/v2', { base_url: 'https://localhost:8080/v1' }),
+    ),
+  ).toBe(true);
+  expect(
+    servers.movedElsewhere(
+      at('localhost:8080/v2', { base_url: 'http://localhost:8080/v1' }),
+    ),
+  ).toBe(false);
+  expect(
+    servers.movedElsewhere(
+      at('192.168.1.5:8080/v2', { base_url: 'http://192.168.1.5:8080/v1' }),
+    ),
+  ).toBe(false);
 });
 
 test('a name is suggested from the preset or the host, and is free', () => {

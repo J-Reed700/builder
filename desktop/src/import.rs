@@ -68,14 +68,17 @@ fn run(app: &AppHandle, then: impl FnOnce(&AppHandle) + Send + 'static) {
             tauri::async_runtime::spawn_blocking(move || worker.state::<Desktop>().bring_over())
                 .await;
         let (title, message, kind) = match done {
-            Ok(Ok(report)) => match kept(&report) {
-                Some(kept) => (
-                    "Brought over, with exceptions",
-                    kept,
-                    MessageDialogKind::Info,
-                ),
-                None => return then(&app),
-            },
+            Ok(Ok(report)) => {
+                projects::reload_start(&app);
+                match kept(&report) {
+                    Some(kept) => (
+                        "Brought over, with exceptions",
+                        kept,
+                        MessageDialogKind::Info,
+                    ),
+                    None => return then(&app),
+                }
+            }
             Ok(Err(error)) => (
                 "Could not bring everything over",
                 format!(

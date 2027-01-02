@@ -63,12 +63,53 @@ export function draftFrom(server: ModelServer): ServerDraft {
   };
 }
 
-/** The address as a URL; the scheme may be left out, as the host allows. */
+/** Whether `url`'s host is local, matching `builder_config::host::is_local_url`. */
+function isLocalHost(url: URL): boolean {
+  const host = url.hostname
+    .replace(/^\[|\]$/g, '')
+    .replace(/\.$/, '')
+    .toLowerCase();
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal')
+  ) {
+    return true;
+  }
+  const isLocalOctets = (a: number, b: number, exactZero: boolean) =>
+    exactZero ||
+    a === 10 ||
+    a === 127 ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168);
+  const v4 = host.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+  if (v4) {
+    return isLocalOctets(Number(v4[1]), Number(v4[2]), host === '0.0.0.0');
+  }
+  if (host.includes(':')) {
+    if (host === '::1' || host === '::') return true;
+    const mapped = host.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+    if (mapped) {
+      const hi = parseInt(mapped[1], 16);
+      const lo = parseInt(mapped[2], 16);
+      return isLocalOctets(hi >> 8, hi & 0xff, hi === 0 && lo === 0);
+    }
+    const first = parseInt(host.split(':')[0] || '0', 16);
+    return (first & 0xfe00) === 0xfc00 || (first & 0xffc0) === 0xfe80;
+  }
+  return false;
+}
+
+/** The address as a URL, with the same default scheme as the host. */
 function parsed(address: string): URL | null {
   const typed = address.trim();
   if (!typed) return null;
   try {
-    return new URL(typed.includes('://') ? typed : `https://${typed}`);
+    if (typed.includes('://')) return new URL(typed);
+    const probe = new URL(`http://${typed}`);
+    return isLocalHost(probe) ? probe : new URL(`https://${typed}`);
   } catch {
     return null;
   }
@@ -91,9 +132,7 @@ export function movedElsewhere(draft: ServerDraft): boolean {
   const typed = parsed(draft.address);
   const saved = parsed(editing.base_url);
   if (!typed || !saved) return false;
-  return draft.address.includes('://')
-    ? typed.origin !== saved.origin
-    : typed.host !== saved.host;
+  return typed.origin !== saved.origin;
 }
 
 /** The sign-in in effect: a saved one does not go along to another server. */

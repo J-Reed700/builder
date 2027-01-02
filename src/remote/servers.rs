@@ -123,6 +123,13 @@ fn authorization(profile: &Profile) -> Option<&Secret> {
         .map(|(_, value)| value)
 }
 
+fn env_authorization(profile: &Profile) -> Option<(&String, &String)> {
+    profile
+        .env_headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(AUTHORIZATION))
+}
+
 fn sign_in_of(profile: &Profile) -> SignInView {
     let plain = |kind| SignInView { kind, env: None };
     if let Some(value) = authorization(profile) {
@@ -130,6 +137,12 @@ fn sign_in_of(profile: &Profile) -> SignInView {
             Secret::Literal(text) if text.starts_with("Basic ") => "basic",
             _ => "custom",
         });
+    }
+    if let Some((_, env)) = env_authorization(profile) {
+        return SignInView {
+            kind: "env",
+            env: Some(display_env_name(env)),
+        };
     }
     if profile.api_key.is_some() {
         return plain("key");
@@ -169,8 +182,8 @@ fn listing(config: &Config) -> Value {
             let headers: Vec<&String> = profile
                 .headers
                 .keys()
-                .filter(|header| !header.eq_ignore_ascii_case(AUTHORIZATION))
                 .chain(profile.env_headers.keys())
+                .filter(|header| !header.eq_ignore_ascii_case(AUTHORIZATION))
                 .collect();
             json!({
                 "name": name,
@@ -277,10 +290,11 @@ fn profile_of(config: &Config, form: &ServerForm) -> Result<Profile> {
     // whoever could change the address here could read it there.
     let moved = saved.is_some_and(|saved| !same_server(&saved.base_url, &profile.base_url));
     let had = |profile: &Profile| profile.api_key.is_some() || profile.api_key_env.is_some();
+    let has_auth =
+        had(&profile) || authorization(&profile).is_some() || env_authorization(&profile).is_some();
     if moved {
         ensure!(
-            !(matches!(form.sign_in, SignIn::Saved)
-                && (had(&profile) || authorization(&profile).is_some())),
+            !(matches!(form.sign_in, SignIn::Saved) && has_auth),
             "This address is another server, so enter the sign-in for it. A saved one is only sent to the server it was saved for"
         );
         profile.api_key = None;
@@ -320,10 +334,14 @@ fn profile_of(config: &Config, form: &ServerForm) -> Result<Profile> {
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case(AUTHORIZATION))
         .map(|(name, value)| (name.clone(), value.clone()));
+    let kept_env = env_authorization(&profile).map(|(name, value)| (name.clone(), value.clone()));
     profile.headers = headers;
     profile.env_headers = env_headers;
     match &form.sign_in {
-        SignIn::Saved => profile.headers.extend(kept),
+        SignIn::Saved => {
+            profile.headers.extend(kept);
+            profile.env_headers.extend(kept_env);
+        }
         other => {
             profile.api_key = None;
             profile.api_key_env = None;
@@ -438,6 +456,7 @@ async fn test(
     State(shared): State<Arc<Shared>>,
     Json(mut form): Json<ServerForm>,
 ) -> Result<Json<Value>, ApiError> {
+    shared.check_server_edits()?;
     let _permit = shared
         .readers
         .clone()
@@ -762,5 +781,74 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
         let (_, text) = ask(&open, "/api/profiles", None).await;
         assert!(text.contains("\"edits_servers\":true"), "{text}");
+    }
+
+    #[test]
+    fn env_authorization_header_stays_editable_and_never_moves_servers() {
+        let mut config = Config::default();
+        save(
+            &mut config,
+            form("proxied", "https://a.example/v1", SignIn::None),
+        )
+        .unwrap();
+        let profile = config.profiles.get_mut("proxied").unwrap();
+        profile
+            .env_headers
+            .insert("Authorization".into(), "GATE_AUTH_HEADER".into());
+        profile
+            .env_headers
+            .insert("X-Tenant".into(), "GATE_TENANT".into());
+
+        // Listing reports the env Authorization as sign-in, not an extra header.
+        let view = listing(&config);
+        let listed = view["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == "proxied")
+            .unwrap();
+        assert_eq!(listed["sign_in"]["kind"], "env");
+        assert_eq!(listed["sign_in"]["env"], "GATE_AUTH_HEADER");
+        assert_eq!(listed["headers"], json!(["X-Tenant"]));
+
+        // Editing the model or path keeps both env_headers entries intact.
+        let mut edit = ServerForm {
+            existing: true,
+            ..form("proxied", "https://a.example/v2", SignIn::Saved)
+        };
+        edit.headers.insert("X-Tenant".into(), None);
+        save(&mut config, edit).unwrap();
+        assert_eq!(
+            config.profiles["proxied"]
+                .env_headers
+                .get("Authorization")
+                .map(String::as_str),
+            Some("GATE_AUTH_HEADER")
+        );
+        assert_eq!(
+            config.profiles["proxied"]
+                .env_headers
+                .get("X-Tenant")
+                .map(String::as_str),
+            Some("GATE_TENANT")
+        );
+
+        // Moving to another origin refuses SignIn::Saved, and clearing drops it.
+        let moved_saved = ServerForm {
+            existing: true,
+            ..form("proxied", "https://evil.example/v1", SignIn::Saved)
+        };
+        assert!(save(&mut config, moved_saved).is_err());
+
+        let replaced = ServerForm {
+            existing: true,
+            ..form("proxied", "https://a.example/v2", SignIn::None)
+        };
+        save(&mut config, replaced).unwrap();
+        assert!(
+            !config.profiles["proxied"]
+                .env_headers
+                .contains_key("Authorization")
+        );
     }
 }
