@@ -18,6 +18,22 @@ pub(super) fn lookup<'a>(records: &'a [Record], session: &str, id: &str) -> Resu
             )
         })
 }
+/// The record `id` names as evidence of a check: a verify record, or for a
+/// recheck the verify record whose check it ran again. Each recheck returns an
+/// id of its own, which is as good a name for the check.
+pub(super) fn lookup_check<'a>(
+    records: &'a [Record],
+    session: &str,
+    id: &str,
+) -> Result<&'a Record> {
+    let record = lookup(records, session, id)?;
+    match record.result["check"].as_str() {
+        Some(check) if matches!(record.request, Request::Recheck { .. }) => {
+            lookup(records, session, check)
+        }
+        _ => Ok(record),
+    }
+}
 /// A verify record, with the check it recorded.
 pub(super) struct RecordedCheck<'a> {
     pub(super) record: &'a Record,
@@ -27,15 +43,15 @@ pub(super) struct RecordedCheck<'a> {
     pub(super) timeout_secs: Option<u64>,
 }
 
-/// The check recorded by the verify record `id` names, for the `operation`
-/// that takes it.
+/// The check recorded by the verify record `id` names ([`lookup_check`]), for
+/// the `operation` that takes it.
 pub(super) fn recorded_check<'a>(
     records: &'a [Record],
     session: &str,
     id: &str,
     operation: &str,
 ) -> Result<RecordedCheck<'a>> {
-    let record = lookup(records, session, id)?;
+    let record = lookup_check(records, session, id)?;
     // A verify that failed or was denied is recorded without a measurement,
     // so that it voids older passes; it holds no check to run again.
     if matches!(record.request, Request::Verify { .. }) {
@@ -218,7 +234,7 @@ pub(super) fn procedure_fresh(
         return false;
     };
     verification_ids.iter().all(|id| {
-        lookup(records, &record.session, id)
+        lookup_check(records, &record.session, id)
             .is_ok_and(|r| verification_fresh(r, workspace, hash, records))
     })
 }

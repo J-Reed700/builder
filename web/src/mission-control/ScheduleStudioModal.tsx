@@ -117,6 +117,8 @@ export function ScheduleStudioModal({
   const [modelSource, setModelSource] = useState<ModelSource>('server');
 
   const [schedules, setSchedules] = useState<ScheduleItem[]>([]);
+  // Whether a scheduler is running to start these (the desktop app runs none).
+  const [runnerActive, setRunnerActive] = useState(true);
   const [loadingSchedules, setLoadingSchedules] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -267,6 +269,7 @@ export function ScheduleStudioModal({
     try {
       const res = await getSchedules(workspace);
       setSchedules(res.schedules ?? []);
+      setRunnerActive(res.runner_active !== false);
     } catch (err) {
       pushToast({
         tone: 'error',
@@ -491,6 +494,17 @@ export function ScheduleStudioModal({
       }
     >
       <div className="flex flex-col gap-5">
+        {!runnerActive && (
+          <p
+            id="schedules-runner"
+            role="status"
+            className="m-0 rounded-xl border border-amber-line bg-amber-soft px-3.5 py-2.5 text-xs text-amber"
+          >
+            Nothing runs schedules on this computer now. Start{' '}
+            <code className="font-mono">buildog daemon</code> there; until then
+            schedules, and “Run now”, wait.
+          </p>
+        )}
         <section className="rounded-xl border border-line-strong bg-bg-subtle/65 p-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">

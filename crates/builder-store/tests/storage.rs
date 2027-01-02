@@ -1650,6 +1650,9 @@ fn session_state_round_trips_and_belongs_to_a_session() {
         review_profile: Some("claude".into()),
         role_pending: false,
         stall_handoff: 7,
+        unavailable: vec![("local".into(), "qwen".into())],
+        home_model: Some("other".into()),
+        superseded_model: Some("chosen".into()),
         workflow: Some(WorkflowRecord {
             stage: WorkflowStage::Reviewing { cycle: 2 },
             max_review_cycles: 3,

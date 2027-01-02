@@ -666,6 +666,10 @@ fn open_window(app: &AppHandle, project: &Project, origin: &Url) -> Result<()> {
         .initialization_script(introduction(project, light))
         .background_color(background(light.unwrap_or(false)))
         .auto_resize()
+        // Tauri's own handler keeps a dropped file from the page, which takes
+        // images for the next message. A file dropped elsewhere would replace
+        // the page, and `on_navigation` refuses that.
+        .disable_drag_drop_handler()
         .devtools(cfg!(debug_assertions))
         // Runs report themselves while the window is behind another one.
         .background_throttling(BackgroundThrottlingPolicy::Disabled)

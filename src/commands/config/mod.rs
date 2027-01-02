@@ -14,7 +14,7 @@ pub(crate) use selection::{
 
 use crate::cli::{Cli, ConfigCommand};
 use anyhow::{Context, Result};
-use builder::terminal::ui;
+use builder::terminal::{tui::out, ui};
 use builder_config::{self as config, Config, ConfigBaseline, Profile};
 use std::path::Path;
 
@@ -84,7 +84,7 @@ pub(crate) fn run(
             handlers::model(model, cli, config, baseline, config_home)
         }
         ConfigCommand::Presets => {
-            print_presets("buildog config connect");
+            print_presets("buildog config connect <preset> [--name NAME]");
             Ok(())
         }
         ConfigCommand::Connect {
@@ -133,26 +133,30 @@ pub(crate) fn run(
 }
 
 /// The built-in provider presets `connect` takes, one per line.
+///
+/// `usage` is the whole command line, because the two front ends name the
+/// profile differently: `/connect` positionally, the CLI with `--name`.
 pub(crate) fn print_presets(usage: &str) {
-    println!();
+    let mut lines = vec![String::new()];
     for preset in config::all_presets() {
-        println!(
+        lines.push(format!(
             "  {:<16} {} · {} · {}",
             ui::safe(preset.id),
             preset.api,
             if preset.is_local() { "local" } else { "hosted" },
             ui::safe(preset.model)
-        );
-        println!("  {:<16} {}", "", ui::safe(preset.description));
+        ));
+        lines.push(format!("  {:<16} {}", "", ui::safe(preset.description)));
     }
-    println!("\n  Usage: {usage} <preset> [name]\n");
+    lines.push(format!("\n  Usage: {usage}\n"));
+    out::println(lines.join("\n"));
 }
 
 /// Tell the user that a config save went through but its directory could not
 /// be flushed to disk, the warning [`Config::update`] returns.
 pub(crate) fn report_unflushed(warning: Option<String>) {
     if let Some(warning) = warning {
-        eprintln!("{}", ui::safe(&warning));
+        out::eprintln(ui::safe(&warning));
     }
 }
 

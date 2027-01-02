@@ -74,7 +74,8 @@ A connection with no traffic for 50 seconds counts as lost.
 - An approval request expires after two minutes.
 - A message is never sent twice automatically. If the browser says a result is
   uncertain, look at the chat before sending again.
-- Requests are limited to 128 KiB and responses to 8 MiB.
+- Requests are limited to 128 KiB, a message with its images to 15 MiB, and responses
+  to 8 MiB.
 
 The browser can't open hidden files, ignored files, credentials, or links that lead
 outside the folder.
@@ -102,12 +103,14 @@ All other `/api/*` requests go to the connected computer.
 | --- | --- |
 | `GET /api/status` | Running chats, waiting approvals and token use |
 | `GET /api/events` | The same as a live stream (local only; the gateway doesn't pass it on) |
-| `GET /api/commands`, `/api/profiles`, `/api/models`, `/api/folders` | What the browser can offer |
+| `GET /api/commands`, `/api/profiles`, `/api/models`, `/api/folders`, `/api/override-schema` | What the browser can offer |
 | `POST /api/run` | Send a message: `request_id`, `session`, `operation`, `profile`, `workspace`, `approval`, `model`, `overrides`, `plan_mode`, `auto_execute`, `attachments` |
 | `POST /api/pause` | Pause a run |
 | `POST /api/approval` | Answer an approval: `run_id`, `approval_id`, `allow`, `scope` (`once` or `grant`) |
 | `GET /api/sessions/{id}` | A chat's settings and state |
 | `GET /api/sessions/{id}/messages` | Its messages, in pages |
+| `GET /api/sessions/{id}/timeline` | Its turns, to fork from or go back to |
+| `POST /api/sessions/{id}/fork` | Continue in a copy |
 | `GET /api/sessions/{id}/routing` | Its roles and the models they can use |
 | `POST /api/sessions/{id}` | Change it (see below) |
 | `GET /api/sessions/{id}/subagents` | Its subagents |
@@ -135,10 +138,13 @@ Send the request again with `confirm: true`.
 | Route | Purpose |
 | --- | --- |
 | `GET /api/files`, `/api/files/search`, `/api/file` | List, search and read files (64 KiB at most) |
-| `GET /api/changes` | Uncommitted Git changes |
-| `GET /api/schedules`, `POST /api/schedules` | List or add tasks (read-only tasks; 50 per folder, 200 in all) |
-| `POST /api/schedules/{id}` | `pause`, `resume` or `delete` |
-| `GET /api/memories`, `POST /api/memories` | Show project notes, or `pin`, `unpin`, `forget`, `consolidate`, `remove_stale` |
+| `GET /api/changes`, `POST /api/changes/discard` | Show or discard uncommitted Git changes |
+| `GET /api/worktrees`, `/api/worktrees/{session}/diff` | Subagents' worktrees and their changes |
+| `GET /api/schedules`, `POST /api/schedules` | List or add tasks (read-only tasks; 50 per folder, 200 in all). `runner_active` says whether a daemon is there to run them |
+| `GET /api/schedules/preview` | When a cadence would run |
+| `POST /api/schedules/{id}` | `pause`, `resume`, `delete`, `update` or `run_now` |
+| `GET /api/memories`, `POST /api/memories` | Show project notes, or `remember`, `edit`, `pin`, `unpin`, `forget`, `consolidate`, `remove_stale` |
+| `GET /api/mcp/apps`, `/api/mcp/apps/resource`, `POST /api/mcp/apps/call` | Interactive views from MCP servers |
 | `GET /api/diagnostics` | The checks from `buildog doctor` that don't contact a model |
 
 ## Troubleshooting

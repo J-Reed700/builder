@@ -955,6 +955,7 @@ fn validate_and_compile(config: &HookConfig) -> Result<CompiledMatchers> {
             "PreToolUse hook '{}' command cannot be empty",
             h.name
         );
+        check_tool_names(HookEvent::PreToolUse, &h.name, &h.tools, &mut warnings);
         pre.push(compile_globs(&h.name, &h.path_globs)?);
     }
     let mut post = Vec::with_capacity(config.post_tool_use.len());
@@ -969,6 +970,7 @@ fn validate_and_compile(config: &HookConfig) -> Result<CompiledMatchers> {
             h.name
         );
         check_unknown_fields(HookEvent::PostToolUse, &h.name, &h.unknown, &mut warnings)?;
+        check_tool_names(HookEvent::PostToolUse, &h.name, &h.tools, &mut warnings);
         post.push(compile_globs(&h.name, &h.path_globs)?);
     }
     Ok(CompiledMatchers {
@@ -1022,8 +1024,37 @@ fn build_lifecycle_payload(event: &str, fields: Value) -> Vec<u8> {
     obj.to_string().into_bytes()
 }
 
+/// Whether a hook's `tools` entry covers `tool`: its name, `*`, or the start
+/// of a name before a final `*` (`mcp__github__*`). `shell` covers `shell_bg`,
+/// which runs the same commands, as it does in `[permissions]`.
+fn covers_tool(entry: &str, tool: &str) -> bool {
+    entry == tool
+        || (entry == "shell" && tool == "shell_bg")
+        || entry
+            .strip_suffix('*')
+            .is_some_and(|start| tool.starts_with(start))
+}
+
+/// Warn about a `tools` entry that no tool has, since the hook never runs
+/// for it. MCP tools are not known here.
+fn check_tool_names(event: HookEvent, name: &str, tools: &[String], warnings: &mut Vec<String>) {
+    for entry in tools {
+        if entry.starts_with("mcp__")
+            || crate::TOOL_NAMES
+                .iter()
+                .any(|tool| covers_tool(entry, tool))
+        {
+            continue;
+        }
+        warnings.push(format!(
+            "no tool is called `{entry}`, so {} hook '{name}' never runs for it (tools have names like `shell`, `write_file` or `mcp__server__tool`)",
+            event.display_name()
+        ));
+    }
+}
+
 fn matches_filter(tools: &[String], path_matcher: Option<&GlobSet>, ctx: &HookContext) -> bool {
-    if !tools.is_empty() && !tools.iter().any(|t| t == "*" || t == &ctx.tool_name) {
+    if !tools.is_empty() && !tools.iter().any(|entry| covers_tool(entry, &ctx.tool_name)) {
         return false;
     }
     if let Some(matcher) = path_matcher {
@@ -2117,5 +2148,20 @@ mod tests {
                 .await
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_tools_entry_covers_a_prefix_and_the_background_shell() {
+        assert!(covers_tool("shell", "shell_bg"));
+        assert!(!covers_tool("shell_bg", "shell"));
+        assert!(!covers_tool("shell", "shell_logs"));
+        assert!(covers_tool("mcp__git__*", "mcp__git__push"));
+        assert!(!covers_tool("mcp__git__*", "mcp__gitlab__push"));
+
+        let mut warnings = Vec::new();
+        let names = ["shell", "edit_*", "mcp__x__y", "Bash"].map(str::to_owned);
+        check_tool_names(HookEvent::PreToolUse, "guard", &names, &mut warnings);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("`Bash`"), "{warnings:?}");
     }
 }

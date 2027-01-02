@@ -18,6 +18,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     sync::Arc,
+    time::Instant,
 };
 use tokio::sync::{Mutex, RwLock};
 
@@ -29,8 +30,20 @@ struct McpMetadataCache {
     ui_tools: HashMap<String, BTreeMap<String, String>>,
     info: HashMap<String, McpServerInfo>,
     last_errors: HashMap<String, String>,
-    tool_warnings: HashMap<String, Vec<String>>,
+    tool_warnings: BTreeMap<String, Vec<String>>,
+    /// Servers whose tools could not be listed.
+    unavailable: BTreeMap<String, Unavailable>,
 }
+
+struct Unavailable {
+    error: String,
+    retry_at: Instant,
+}
+
+/// A server that did not answer is asked again once this many times as long
+/// has passed as it took to fail: one that hangs must not hold up every
+/// message, and one that fails at once costs nothing to try again.
+const RETRY_AFTER_FACTOR: u32 = 20;
 
 /// Lazy connection pool and namespaced dispatcher across configured MCP servers.
 pub struct McpManager {
@@ -77,6 +90,12 @@ impl McpManager {
     ) -> Result<Self> {
         let config = McpConfig::load(user_config_dir, workspace_mcp)?;
         Ok(Self::new(workspace_root.to_path_buf(), config).with_sandbox(sandbox))
+    }
+
+    /// Add `servers` to the configured ones, which keep their names: a server
+    /// called like one already here is left out with a warning.
+    pub fn add_servers(&mut self, servers: McpConfig) {
+        self.config.merge_client(servers);
     }
 
     /// Configuration-level warnings recorded while loading MCP configs.
@@ -173,11 +192,26 @@ impl McpManager {
 
     /// List tools for one configured server (lazily connecting it if needed).
     pub async fn list_tools(&self, server_name: &str) -> Result<Vec<McpToolSpec>> {
-        let (listing, ui_links): (McpToolList, BTreeMap<String, String>) = self
+        let started = Instant::now();
+        let listed: Result<(McpToolList, BTreeMap<String, String>)> = self
             .with_connected_client(server_name, |client| Box::pin(client.list_tools_with_ui()))
-            .await?;
-        let McpToolList { tools, warnings } = listing;
+            .await;
         let mut meta = self.metadata.write().await;
+        let (McpToolList { tools, warnings }, ui_links) = match listed {
+            Ok(listed) => listed,
+            Err(error) => {
+                let now = Instant::now();
+                meta.unavailable.insert(
+                    server_name.to_owned(),
+                    Unavailable {
+                        error: format!("{error:#}"),
+                        retry_at: now + (now - started) * RETRY_AFTER_FACTOR,
+                    },
+                );
+                return Err(error);
+            }
+        };
+        meta.unavailable.remove(server_name);
         meta.tool_warnings.insert(server_name.to_owned(), warnings);
         meta.ui_tools.insert(server_name.to_owned(), ui_links);
         meta.tools.insert(server_name.to_owned(), tools.clone());
@@ -339,8 +373,38 @@ impl McpManager {
         .await
     }
 
+    /// What keeps configured tools from being offered, for the user: servers
+    /// left out of the configuration, servers that did not start, and tools
+    /// that were dropped. Each comes with a key that stays the same while the
+    /// problem does.
+    pub async fn problems(&self) -> Vec<(String, String)> {
+        let meta = self.metadata.read().await;
+        let configured = self
+            .config
+            .warnings()
+            .iter()
+            .map(|warning| (warning.clone(), warning.clone()));
+        let unavailable = meta.unavailable.iter().map(|(name, problem)| {
+            (
+                format!("unavailable {name}"),
+                format!(
+                    "The MCP server '{name}' is not available, so its tools are missing: {}",
+                    problem.error
+                ),
+            )
+        });
+        let dropped = meta.tool_warnings.iter().flat_map(|(name, warnings)| {
+            warnings.iter().map(move |warning| {
+                let line = format!("MCP server '{name}': {warning}");
+                (line.clone(), line)
+            })
+        });
+        configured.chain(unavailable).chain(dropped).collect()
+    }
+
     /// Return OpenAI/Builder [`ToolDefinition`] schemas for all enabled servers,
-    /// fetching any uncached servers concurrently.
+    /// fetching any uncached servers concurrently. One that failed is left
+    /// alone for a while ([`RETRY_AFTER_FACTOR`]).
     pub async fn tool_definitions(&self) -> Vec<ToolDefinition> {
         let enabled: Vec<String> = self
             .config
@@ -355,7 +419,11 @@ impl McpManager {
             for name in enabled {
                 if let Some(list) = meta.tools.get(&name) {
                     specs.extend(list.iter().cloned());
-                } else {
+                } else if meta
+                    .unavailable
+                    .get(&name)
+                    .is_none_or(|problem| problem.retry_at <= Instant::now())
+                {
                     missing.push(name);
                 }
             }

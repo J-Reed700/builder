@@ -29,11 +29,12 @@ use builder::{
 use builder_app::{
     agent::{
         Agent, AgentEvent, Approval, ApprovalMode, RunOptions,
+        mcp_bridge::ExtensionRuntime,
         permissions::{ApprovalChoice, ShellGrant, shell_grant},
     },
     session,
 };
-use builder_config::{Config, Gate, Profile, ProfileOverrides, Stack, TypedFlags};
+use builder_config::{Config, Gate, Profile, ProfileOverrides, Secret, Stack, TypedFlags};
 use builder_core::domain::{
     execution::ExecutionRepository,
     protocol::Role,
@@ -44,7 +45,13 @@ use builder_core::domain::{
 };
 use builder_provider::{Endpoint, Event, Provider};
 use builder_store::{SessionGuard, Store};
-use builder_tools::{Action, Workspace, WorkspacePolicy};
+use builder_tools::{
+    Action, Workspace, WorkspacePolicy,
+    extensions::{
+        mcp::{McpConfig, McpManager, McpServerConfig, McpTransportKind},
+        skills::SkillRegistry,
+    },
+};
 use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
@@ -207,6 +214,9 @@ struct ActiveSession<P> {
     agent: Agent<P>,
     state: session::Session,
     store: Store,
+    /// Tool calls shown to the client so far. It tells them apart by id within
+    /// a session, so the count goes on from one prompt to the next.
+    tool_seq: u64,
     _lock: SessionGuard,
 }
 
@@ -262,57 +272,50 @@ impl Client {
         Ok(cancelled == session_id)
     }
 
-    /// Put `tool_call` to the client and asynchronously wait for its answer.
-    /// No answer, because the client left or cancelled the turn, is a cancel.
-    async fn ask_async(
-        &mut self,
-        session_id: &str,
-        tool_call: Value,
-        grant: Option<&ShellGrant>,
-        lasting: bool,
-    ) -> Answer {
+    /// Put `prompt` to the client. The id its answer will carry is returned.
+    fn ask(&mut self, session_id: &str, prompt: &PermissionPrompt) -> Result<Value> {
         self.requests += 1;
         let id = json!(format!("builder-{}", self.requests));
         let option = |id: &str, name: &str, kind: &str| json!({ "optionId": id, "name": name, "kind": kind });
         let mut options = vec![option("yes", "Allow", "allow_once")];
-        if let Some(grant) = grant {
+        if let Some(grant) = &prompt.grant {
             let name = format!("Allow {} for this session", grant.label());
             options.push(option("prefix", &name, "allow_always"));
-        } else if lasting {
+        } else if prompt.lasting {
             options.push(option("always", "Allow for this session", "allow_always"));
         }
         options.push(option("no", "Deny", "reject_once"));
-        let sent = self.send(json!({
+        self.send(json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": "session/request_permission",
-            "params": { "sessionId": session_id, "toolCall": tool_call, "options": options },
-        }));
-        if sent.is_err() {
-            return Answer::Cancelled;
+            "params": {
+                "sessionId": session_id,
+                "toolCall": prompt.tool_call,
+                "options": options,
+            },
+        }))?;
+        Ok(id)
+    }
+}
+
+impl Asked {
+    /// What `line` answers, when it is the answer to this question.
+    fn answer(&self, line: &str) -> Option<Answer> {
+        let message: Value = serde_json::from_str(line).ok()?;
+        if message.get("method").is_some() || message["id"] != self.request {
+            return None;
         }
-        loop {
-            let Some(line) = self.incoming.recv().await else {
-                return Answer::Cancelled;
-            };
-            let message: Value = serde_json::from_str(&line).unwrap_or_default();
-            if message.get("method").is_none() && message["id"] == id {
-                let outcome = &message["result"]["outcome"];
-                return match outcome["optionId"].as_str() {
-                    _ if outcome["outcome"] == "cancelled" => Answer::Cancelled,
-                    Some("yes") => Answer::Choice(ApprovalChoice::Yes),
-                    Some("prefix") if grant.is_some() => Answer::Choice(ApprovalChoice::Prefix),
-                    Some("always") if grant.is_none() && lasting => {
-                        Answer::Choice(ApprovalChoice::Always)
-                    }
-                    _ => Answer::Choice(ApprovalChoice::No),
-                };
+        let outcome = &message["result"]["outcome"];
+        Some(match outcome["optionId"].as_str() {
+            _ if outcome["outcome"] == "cancelled" => Answer::Cancelled,
+            Some("yes") => Answer::Choice(ApprovalChoice::Yes),
+            Some("prefix") if self.prompt.grant.is_some() => Answer::Choice(ApprovalChoice::Prefix),
+            Some("always") if self.prompt.grant.is_none() && self.prompt.lasting => {
+                Answer::Choice(ApprovalChoice::Always)
             }
-            match self.during_turn(line, session_id) {
-                Ok(false) => {}
-                Ok(true) | Err(_) => return Answer::Cancelled,
-            }
-        }
+            _ => Answer::Choice(ApprovalChoice::No),
+        })
     }
 }
 
@@ -449,7 +452,10 @@ async fn handle_messages<F: ProviderFactory>(
             }
             "session/prompt" if id.is_none() => continue,
             "session/prompt" => {
-                Box::pin(handle_session_prompt(factory, &params, sessions, client)).await
+                Box::pin(handle_session_prompt(
+                    cfg, factory, &params, sessions, client,
+                ))
+                .await
             }
             // No prompt is active here; acknowledge if it had an id.
             "session/cancel" => Ok(json!({})),
@@ -462,19 +468,24 @@ async fn handle_messages<F: ProviderFactory>(
             }
         };
         let Some(id) = id else { continue };
-        client.send(match handled {
-            Ok(value) => result(id, value),
-            Err(err) => {
-                let code = if err.downcast_ref::<InvalidParams>().is_some() {
-                    ERR_INVALID_PARAMS
-                } else {
-                    ERR_INTERNAL
-                };
-                error(id, code, &format!("{err:#}"))
-            }
-        })?;
+        client.send(response(id, handled))?;
     }
     Ok(())
+}
+
+/// The answer to request `id`.
+fn response(id: Value, handled: Result<Value>) -> Value {
+    match handled {
+        Ok(value) => result(id, value),
+        Err(err) => {
+            let code = if err.downcast_ref::<InvalidParams>().is_some() {
+                ERR_INVALID_PARAMS
+            } else {
+                ERR_INTERNAL
+            };
+            error(id, code, &format!("{err:#}"))
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -496,6 +507,10 @@ fn initialize_result() -> Value {
             "promptCapabilities": {
                 "embeddedContext": true,
                 "image": false
+            },
+            "mcpCapabilities": {
+                "http": true,
+                "sse": true
             }
         },
         "agentInfo": {
@@ -516,7 +531,14 @@ async fn handle_session_new<F: ProviderFactory>(
         .and_then(Value::as_str)
         .map(PathBuf::from)
         .unwrap_or_else(|| cfg.default_workspace.clone());
-    let (session_id, active) = Box::pin(open_active_session(cfg, factory, &cwd, None)).await?;
+    let (session_id, active) = Box::pin(open_active_session(
+        cfg,
+        factory,
+        &cwd,
+        None,
+        client_servers(params),
+    ))
+    .await?;
     let _ = active.agent.run_session_start_hooks().await;
     sessions.insert(session_id.clone(), active);
     Ok(json!({ "sessionId": session_id }))
@@ -549,6 +571,7 @@ async fn handle_session_load<F: ProviderFactory>(
                 factory,
                 &workspace_dir,
                 Some(saved.id),
+                client_servers(params),
             ))
             .await?;
             let _ = active.agent.run_session_start_hooks().await;
@@ -588,6 +611,7 @@ async fn open_active_session<F: ProviderFactory>(
     factory: &F,
     workspace_dir: &Path,
     existing_id: Option<String>,
+    servers: McpConfig,
 ) -> Result<(String, ActiveSession<F::Provider>)> {
     let mut store = Store::open(&cfg.home)?;
     let gate = Gate::read(workspace_dir, &cfg.config.trusted_workspaces)?;
@@ -622,7 +646,12 @@ async fn open_active_session<F: ProviderFactory>(
                 &cfg.config_home,
                 None,
             );
-            store.create("ACP session", stack.name(), workspace.root(), &system)?
+            store.create(
+                builder_core::domain::session::UNTITLED_ACP,
+                stack.name(),
+                workspace.root(),
+                &system,
+            )?
         }
     };
     let lock = store.lock(&session_id)?;
@@ -649,7 +678,7 @@ async fn open_active_session<F: ProviderFactory>(
         approval.approval.mode,
         cfg.max_rounds,
     );
-    let agent = factory
+    let mut agent = factory
         .equip(
             agent,
             EquipContext {
@@ -663,6 +692,20 @@ async fn open_active_session<F: ProviderFactory>(
             },
         )
         .await?;
+    if !servers.mcp_servers.is_empty() {
+        let root = agent.workspace.root().to_path_buf();
+        let sandbox = agent.workspace.sandbox().clone();
+        agent
+            .extensions
+            .get_or_insert_with(|| {
+                ExtensionRuntime::from_parts(
+                    McpManager::new(root, McpConfig::default()).with_sandbox(sandbox),
+                    SkillRegistry::empty(),
+                )
+            })
+            .mcp_mut()
+            .add_servers(servers);
+    }
 
     let mut state = session::Session::new(
         cfg.home.clone(),
@@ -682,12 +725,20 @@ async fn open_active_session<F: ProviderFactory>(
             agent,
             state,
             store,
+            tool_seq: 0,
             _lock: lock,
         },
     ))
 }
 
+/// A permission the client was asked for and has not answered yet.
+struct Asked {
+    request: Value,
+    prompt: PermissionPrompt,
+}
+
 async fn handle_session_prompt<F: ProviderFactory>(
+    cfg: &AcpConfig,
     factory: &F,
     params: &Value,
     sessions: &mut HashMap<String, ActiveSession<F::Provider>>,
@@ -745,7 +796,7 @@ async fn handle_session_prompt<F: ProviderFactory>(
             let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 runtime.block_on(async {
                     let approval_mode = active.agent.approval;
-                    let mut tool_seq: u64 = 0;
+                    let tool_seq = &mut active.tool_seq;
                     let active_tools = RefCell::new(VecDeque::new());
                     let permissions = RefCell::new(&mut active.state.permissions);
                     let cancelled = Cell::new(false);
@@ -754,7 +805,7 @@ async fn handle_session_prompt<F: ProviderFactory>(
                         permissions.borrow_mut().end_grants_on(&event);
                         let shown = agent_event_to_acp_update(
                             &event,
-                            &mut tool_seq,
+                            tool_seq,
                             &mut active_tools.borrow_mut(),
                         );
                         if let Some(shown) = shown {
@@ -840,41 +891,68 @@ async fn handle_session_prompt<F: ProviderFactory>(
     let _ = start_tx.send(active);
 
     let mut left = false;
+    let mut asked: Option<Asked> = None;
     let mut turn_err: Option<anyhow::Error> = None;
     let outcome = loop {
         tokio::select! {
             biased;
             done = &mut done_rx => break done,
-            Some(prompt) = perm_rx.recv() => {
+            Some(prompt) = perm_rx.recv(), if asked.is_none() => {
                 if *cancel_tx.borrow() || left {
                     let _ = prompt.reply_tx.send(Answer::Cancelled);
                     continue;
                 }
-                let answer = client
-                    .ask_async(
-                        &session_id,
-                        prompt.tool_call,
-                        prompt.grant.as_ref(),
-                        prompt.lasting,
-                    )
-                    .await;
-                if matches!(answer, Answer::Cancelled) {
-                    let _ = cancel_tx.send(true);
+                match client.ask(&session_id, &prompt) {
+                    Ok(request) => asked = Some(Asked { request, prompt }),
+                    Err(_) => {
+                        let _ = cancel_tx.send(true);
+                        let _ = prompt.reply_tx.send(Answer::Cancelled);
+                    }
                 }
-                let _ = prompt.reply_tx.send(answer);
             }
-            line = client.incoming.recv(), if !left => match line {
-                Some(line) => match client.during_turn(line, &session_id) {
-                    Ok(true) => {
+            line = client.incoming.recv(), if !left => {
+                let Some(line) = line else {
+                    left = true;
+                    // Nobody is there to answer.
+                    if let Some(open) = asked.take() {
+                        let _ = cancel_tx.send(true);
+                        let _ = open.prompt.reply_tx.send(Answer::Cancelled);
+                    }
+                    continue;
+                };
+                let answer = asked.as_ref().and_then(|open| open.answer(&line));
+                if let Some(answer) = answer {
+                    if matches!(answer, Answer::Cancelled) {
                         let _ = cancel_tx.send(true);
                     }
-                    Ok(false) => {}
-                    Err(err) => {
+                    if let Some(open) = asked.take() {
+                        let _ = open.prompt.reply_tx.send(answer);
+                    }
+                    continue;
+                }
+                // Another conversation can be opened while this one works.
+                if let Some((id, params)) = new_session_request(&line) {
+                    let opened =
+                        Box::pin(handle_session_new(cfg, factory, &params, sessions)).await;
+                    if let Err(err) = client.send(response(id, opened)) {
                         let _ = cancel_tx.send(true);
                         turn_err = Some(err);
                     }
-                },
-                None => left = true,
+                    continue;
+                }
+                let stop = match client.during_turn(line, &session_id) {
+                    Ok(cancelled) => cancelled,
+                    Err(err) => {
+                        turn_err = Some(err);
+                        true
+                    }
+                };
+                if stop {
+                    let _ = cancel_tx.send(true);
+                    if let Some(open) = asked.take() {
+                        let _ = open.prompt.reply_tx.send(Answer::Cancelled);
+                    }
+                }
             }
         }
     };
@@ -926,6 +1004,87 @@ fn cancel_request(line: &str) -> Option<(String, Option<Value>)> {
     (message["method"] == "session/cancel").then_some(())?;
     let session = message["params"]["sessionId"].as_str()?.to_owned();
     Some((session, message.get("id").cloned()))
+}
+
+/// The id and the parameters of a `session/new` line.
+fn new_session_request(line: &str) -> Option<(Value, Value)> {
+    let message: Value = serde_json::from_str(line).ok()?;
+    (message["method"] == "session/new").then_some(())?;
+    Some((message.get("id")?.clone(), message["params"].clone()))
+}
+
+/// The MCP servers the client wants in the session: `mcpServers` of
+/// `session/new` and `session/load`. One that cannot be used is left out and
+/// said on stderr.
+fn client_servers(params: &Value) -> McpConfig {
+    let pairs = |value: &Value| -> Vec<(String, String)> {
+        value
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|pair| {
+                Some((
+                    pair["name"].as_str()?.to_owned(),
+                    pair["value"].as_str()?.to_owned(),
+                ))
+            })
+            .collect()
+    };
+    let mut servers = McpConfig::default();
+    for given in params["mcpServers"].as_array().into_iter().flatten() {
+        let title = given["name"].as_str().unwrap_or_default();
+        // Names are part of the tools' names, which take fewer characters.
+        let mut name: String = title
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .take(64)
+            .collect();
+        if name.is_empty() {
+            name = "server".to_owned();
+        }
+        let transport = match given["type"].as_str() {
+            None | Some("stdio") => McpTransportKind::Stdio,
+            Some("http") => McpTransportKind::StreamableHttp,
+            Some("sse") => McpTransportKind::Sse,
+            Some(other) => {
+                eprintln!(
+                    "  MCP server '{}' skipped: unknown transport '{}'",
+                    ui::safe(title),
+                    ui::safe(other)
+                );
+                continue;
+            }
+        };
+        let one = McpConfig {
+            mcp_servers: std::iter::once((
+                name.clone(),
+                McpServerConfig {
+                    command: given["command"].as_str().unwrap_or_default().to_owned(),
+                    args: given["args"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|arg| arg.as_str().map(str::to_owned))
+                        .collect(),
+                    env: pairs(&given["env"]).into_iter().collect(),
+                    url: given["url"].as_str().map(str::to_owned),
+                    transport: Some(transport),
+                    headers: pairs(&given["headers"])
+                        .into_iter()
+                        .map(|(name, value)| (name, Secret::Literal(value)))
+                        .collect(),
+                    ..McpServerConfig::default()
+                },
+            ))
+            .collect(),
+            ..McpConfig::default()
+        };
+        match one.validate() {
+            Ok(()) => servers.merge_client(one),
+            Err(err) => eprintln!("  MCP server skipped: {}", ui::safe(&format!("{err:#}"))),
+        }
+    }
+    servers
 }
 
 /// The session a `session/prompt` line names, and its id.

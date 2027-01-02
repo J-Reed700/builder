@@ -39,13 +39,15 @@ impl ProcessGroup {
 
     /// Kill every process still in the group and disarm the guard so [`Drop`]
     /// will not signal a recycled PGID. Call right after the leader is reaped.
-    pub(crate) fn release(&mut self) {
-        if let Some(pgid) = self.0.take() {
-            let _ = nix::sys::signal::killpg(
+    /// Returns whether there was a process left to kill.
+    pub(crate) fn release(&mut self) -> bool {
+        self.0.take().is_some_and(|pgid| {
+            nix::sys::signal::killpg(
                 nix::unistd::Pid::from_raw(pgid as i32),
                 nix::sys::signal::Signal::SIGKILL,
-            );
-        }
+            )
+            .is_ok()
+        })
     }
 
     /// Force-kill `child` and its entire process group, wait up to `grace` to
@@ -161,10 +163,17 @@ impl ManagedChild {
         self.child.wait().await
     }
 
-    /// Kill any remaining descendants in the process group and disarm the guard.
-    pub(crate) fn release_group(&mut self) {
+    /// Kill any remaining descendants in the process group and disarm the
+    /// guard. Returns whether there were any.
+    pub(crate) fn release_group(&mut self) -> bool {
         #[cfg(unix)]
-        self.group.release();
+        {
+            self.group.release()
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
     }
 
     /// Wait for the leader process to exit, releasing the process group once reaped.

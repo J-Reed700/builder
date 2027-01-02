@@ -191,17 +191,6 @@ where
                     .ok()
                     .and_then(|runtime| runtime.as_ref().map(|m| m.embeddings()));
                 let maintenance = async {
-                    let mut code_watch = if profile.pipeline.code_index
-                        && profile.pipeline.code_index_background
-                        && profile.pipeline.code_index_watch
-                    {
-                        start_code_watch(workspace.root(), &worker_index_updates)
-                    } else {
-                        if let Ok(mut state) = worker_index_updates.lock() {
-                            *state = IndexUpdateState::PeriodicOnly;
-                        }
-                        None
-                    };
                     // Separate connections let extraction retry
                     // while a large code-vector queue is still being drained.
                     let memory_work = async {
@@ -256,6 +245,23 @@ where
                         }
                         let Ok(mut code_store) = open_store() else {
                             return;
+                        };
+                        // The system can take seconds to start a watch on a
+                        // busy machine, and this thread also runs the memory
+                        // work and hears the cancellation.
+                        let mut code_watch = if profile.pipeline.code_index_watch {
+                            let root = workspace.root().to_path_buf();
+                            tokio::task::spawn_blocking(move || {
+                                start_code_watch(&root, &worker_index_updates)
+                            })
+                            .await
+                            .ok()
+                            .flatten()
+                        } else {
+                            if let Ok(mut state) = worker_index_updates.lock() {
+                                *state = IndexUpdateState::PeriodicOnly;
+                            }
+                            None
                         };
                         loop {
                             let _ = crate::code_index::maintain(

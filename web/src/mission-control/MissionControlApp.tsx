@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -118,7 +119,14 @@ import {
   subscribeDesktopEvents,
   updateInstall,
 } from '../lib/desktop';
+import {
+  clampApproval,
+  rememberApproval,
+  savedApproval,
+} from '../lib/approvalMemory';
+import { copyText } from '../lib/clipboard';
 import { approvalResult } from '../lib/mcpApps';
+import { parseSlash, rankCommands } from '../lib/slash';
 import { PlanModeSaver } from '../lib/planMode';
 import {
   MarkdownProse,
@@ -226,7 +234,7 @@ function extractTodos(raw?: TodoPayload | null): TodoItem[] {
 function isRuntimeNote(entry: TranscriptEntry): boolean {
   if (entry.message.role !== 'user') return false;
   if (typeof entry.is_from_user === 'boolean') return !entry.is_from_user;
-  return /^\[(Buildog|Builder) runtime/.test(entry.message.content ?? '');
+  return /^\[(Buildog runtime|Builder runtime|Automated workflow)/.test(entry.message.content ?? '');
 }
 
 function isActiveUserTurn(entry: TranscriptEntry): boolean {
@@ -235,6 +243,25 @@ function isActiveUserTurn(entry: TranscriptEntry): boolean {
     entry.message.role === 'user' &&
     !isRuntimeNote(entry)
   );
+}
+
+/** Ends the notice of a lost host; the next good status takes it down. */
+const OFFLINE_NOTE = 'No action is automatically resubmitted.';
+
+/** Commands that act on the open chat. */
+const CHAT_COMMANDS = new Set([
+  '/escalate',
+  '/tasks',
+  '/retry',
+  '/compact',
+  '/clear',
+  '/cancel',
+  '/undo',
+  '/rewind',
+]);
+
+function errorText(error: unknown, fallback: string): string {
+  return error instanceof Error && error.message ? error.message : fallback;
 }
 
 interface InlineSuggestionItem {
@@ -261,6 +288,8 @@ export function MissionControlApp() {
   const [demoMode, setDemoMode] = useState(false);
   const [gatewayMode, setGatewayMode] = useState(false);
   const [gatewayStateText, setGatewayStateText] = useState<string | null>(null);
+  /** Disconnected by hand: do not connect again until asked to. */
+  const [gatewayPaused, setGatewayPaused] = useState(false);
   const [pairingCommand, setPairingCommand] = useState<string | null>(null);
   const [tokenInput, setTokenInput] = useState('');
   const [rememberChecked, setRememberChecked] = useState(true);
@@ -274,9 +303,8 @@ export function MissionControlApp() {
   const [workspacePath, setWorkspacePath] = useState('');
   const [approvalCeiling, setApprovalCeiling] = useState<ApprovalMode>('ask');
   const [approvalMode, setApprovalMode] = useState<ApprovalMode>('ask');
-  const [unlockedApproval, setUnlockedApproval] = useState<
-    ApprovalMode | undefined
-  >(undefined);
+  /** What a chat gets whose mode was never chosen in this browser. */
+  const defaultApprovalRef = useRef<ApprovalMode>('ask');
   const [profiles, setProfiles] = useState<ProfileEntry[]>([]);
   const [defaultProfile, setDefaultProfile] = useState('local');
   const [newChatProfile, setNewChatProfile] = useState('local');
@@ -284,6 +312,15 @@ export function MissionControlApp() {
   const [newModel, setNewModel] = useState('');
   const [models, setModels] = useState<ModelCatalogEntry[]>([]);
   const [modelSource, setModelSource] = useState<ModelSource>('server');
+  /** Settings chosen for a chat that does not exist yet; its first run saves them. */
+  const [newOverrides, setNewOverrides] = useState<Record<string, string>>({});
+  // Connecting reads these before the page has drawn what it just set.
+  const profilesRef = useRef(profiles);
+  profilesRef.current = profiles;
+  const newChatProfileRef = useRef(newChatProfile);
+  newChatProfileRef.current = newChatProfile;
+  const newModelRef = useRef(newModel);
+  newModelRef.current = newModel;
 
   // --------------------------------------------------------------------------
   // Conversations, Transcript, Plan Mode & Timeline State
@@ -304,7 +341,6 @@ export function MissionControlApp() {
   const [entries, setEntries] = useState<TranscriptEntry[]>([]);
   const [nextBeforeSeq, setNextBeforeSeq] = useState<number | null>(null);
   const [planMode, setPlanMode] = useState(false);
-  const [planForSession, setPlanForSession] = useState('');
   const [timelineTurns, setTimelineTurns] = useState<TimelineTurn[]>([]);
   const [selectedTurnIndex, setSelectedTurnIndex] = useState(0);
   const [remoteCommands, setRemoteCommands] = useState<RemoteCommandSpec[]>([]);
@@ -408,6 +444,13 @@ export function MissionControlApp() {
   const menuButtonRef = useRef<HTMLButtonElement | null>(null);
   const drawerRef = useRef<HTMLDivElement | null>(null);
   const conversationRef = useRef<HTMLElement | null>(null);
+  const conversationBodyRef = useRef<HTMLDivElement | null>(null);
+  /** Whether the view follows the end of the chat. */
+  const followEndRef = useRef(true);
+  const lastScrollTopRef = useRef(0);
+  /** Distance to the end to keep while older messages load above. */
+  const keepFromEndRef = useRef<number | null>(null);
+  const [answeringId, setAnsweringId] = useState<string | null>(null);
   const mcpIframeMapRef = useRef<
     Map<string, { iframe: HTMLIFrameElement | null; app: MountedMcpApp }>
   >(new Map());
@@ -439,11 +482,18 @@ export function MissionControlApp() {
         epoch: getConnectionEpoch,
       }),
   );
+  /** How often plan mode was chosen here, to ignore replies asked for before. */
+  const planChoicesRef = useRef(0);
+  /** The mode a run just carried, which the host saves only as it starts. */
+  const planSentRef = useRef({ session: '', on: false, at: 0 });
   /** A new chat has no place to save it until its first run. */
   const choosePlanMode = (on: boolean) => {
+    planChoicesRef.current += 1;
     setPlanMode(on);
     if (selectedSessionId && !demoMode) planSaver.choose(selectedSessionId, on);
   };
+  const approvalCeilingRef = useRef(approvalCeiling);
+  approvalCeilingRef.current = approvalCeiling;
   const includeArchivedRef = useRef(includeArchivedMessages);
   includeArchivedRef.current = includeArchivedMessages;
   const historySyncKeyRef = useRef('');
@@ -487,6 +537,11 @@ export function MissionControlApp() {
   const effectiveApprovalMode: ApprovalMode =
     readOnlyHost || chatLockedReadOnly ? 'read-only' : approvalMode;
 
+  const chooseApprovalMode = (mode: ApprovalMode) => {
+    setApprovalMode(mode);
+    if (selectedSessionId && !demoMode) rememberApproval(selectedSessionId, mode);
+  };
+
   const updateDraftForKey = useCallback((key: string, val: string) => {
     setDraftsByKey((prev) => {
       if (!val) {
@@ -523,17 +578,28 @@ export function MissionControlApp() {
           ? opts.sessionId
           : selectedSessionRef.current;
       const targetProfile = opts?.profileName ?? activeProfile;
-      const profileEntry = profiles.find((p) => p.name === targetProfile);
+      const profileEntry = profilesRef.current.find(
+        (p) => p.name === targetProfile,
+      );
+      // A reply for a chat or profile that was left meanwhile is not shown.
+      const stale = () =>
+        selectedSessionRef.current !== (targetSession ?? null) ||
+        (!targetSession &&
+          opts?.profileName !== undefined &&
+          newChatProfileRef.current !== targetProfile);
 
       try {
         const res = await getModels({
           session: targetSession,
           profile: targetSession ? undefined : targetProfile,
         });
+        if (stale()) return;
         const resolved = resolveServerFirstModels({
           response: res,
           configuredFallback: profileEntry?.model,
-          currentSelection: targetSession ? opts?.pinnedModel : newModel || null,
+          currentSelection: targetSession
+            ? opts?.pinnedModel
+            : newModelRef.current || null,
           pinnedSessionModel: targetSession ? opts?.pinnedModel : null,
         });
         setModels(resolved.models);
@@ -542,10 +608,13 @@ export function MissionControlApp() {
           setNewModel(resolved.selectedModel);
         }
       } catch (err) {
+        if (stale()) return;
         const resolved = resolveServerFirstModels({
           response: null,
           configuredFallback: profileEntry?.model,
-          currentSelection: targetSession ? opts?.pinnedModel : newModel || null,
+          currentSelection: targetSession
+            ? opts?.pinnedModel
+            : newModelRef.current || null,
           pinnedSessionModel: targetSession ? opts?.pinnedModel : null,
           error: err instanceof Error ? err.message : 'Discovery failed',
         });
@@ -556,27 +625,42 @@ export function MissionControlApp() {
         }
       }
     },
-    [demoMode, activeProfile, profiles, newModel],
+    [demoMode, activeProfile],
   );
 
   // --------------------------------------------------------------------------
   // Sessions List, Transcript History, Metadata & Timeline Loaders
   // --------------------------------------------------------------------------
+  const sessionsShownRef = useRef({ list: '', count: 0 });
+  const sessionsAskedRef = useRef(0);
   const refreshSessionsList = useCallback(
     async (more = false) => {
       if (demoMode) return;
-      const offset = more && nextSessionsOffset !== null ? nextSessionsOffset : 0;
-      const page = await getSessions({
-        offset,
-        archived: showArchivedList,
-        search: sessionSearch,
-      });
-      setNextSessionsOffset(page.next_offset ?? null);
-      setSessions((prev) =>
-        more ? [...prev, ...(page.sessions ?? [])] : page.sessions ?? [],
-      );
+      const asked = ++sessionsAskedRef.current;
+      const list = `${showArchivedList}|${sessionSearch}`;
+      const shown =
+        sessionsShownRef.current.list === list
+          ? sessionsShownRef.current.count
+          : 0;
+      // A refresh keeps the pages that were opened with "More conversations".
+      const wanted = more ? shown + 1 : shown;
+      let found: SessionSummaryItem[] = [];
+      let offset: number | null = 0;
+      do {
+        const page = await getSessions({
+          offset,
+          archived: showArchivedList,
+          search: sessionSearch,
+        });
+        found = [...found, ...(page.sessions ?? [])];
+        offset = page.next_offset ?? null;
+      } while (offset !== null && found.length < wanted);
+      if (asked !== sessionsAskedRef.current) return;
+      sessionsShownRef.current = { list, count: found.length };
+      setNextSessionsOffset(offset);
+      setSessions(found);
     },
-    [demoMode, nextSessionsOffset, showArchivedList, sessionSearch],
+    [demoMode, showArchivedList, sessionSearch],
   );
 
   const fetchHistoryAndMeta = useCallback(
@@ -592,6 +676,7 @@ export function MissionControlApp() {
     ) => {
       const includeArch =
         opts?.includeArchived ?? includeArchivedRef.current;
+      const planChoices = planChoicesRef.current;
       const pagePromise = getSessionHistory(sessionId, {
         before: opts?.older ? nextBeforeSeq : null,
         includeArchived: includeArch,
@@ -605,7 +690,7 @@ export function MissionControlApp() {
         metaPromise,
         timelinePromise,
       ]);
-      if (selectedSessionRef.current !== sessionId) return;
+      if (selectedSessionRef.current !== sessionId) return null;
 
       setEntries((prev) => {
         if (!opts?.older) {
@@ -627,15 +712,12 @@ export function MissionControlApp() {
 
       if (info) {
         setSessionInfo(info);
-        if (planForSession !== sessionId) {
-          setPlanForSession(sessionId);
+        // Another tab or the terminal may have changed it.
+        const sent = planSentRef.current;
+        if (sent.session === sessionId && Date.now() - sent.at < 3000) {
+          setPlanMode(sent.on);
+        } else if (planChoices === planChoicesRef.current) {
           setPlanMode(planSaver.pending(sessionId) ?? Boolean(info.plan_mode));
-        }
-        if (info.approval_locked) {
-          setUnlockedApproval((prev) => prev ?? approvalMode);
-        } else if (unlockedApproval !== undefined) {
-          setApprovalMode(unlockedApproval);
-          setUnlockedApproval(undefined);
         }
         if (info.draft) {
           setDraftsByKey((prev) =>
@@ -653,8 +735,9 @@ export function MissionControlApp() {
         setTimelineTurns(tl.turns);
         setSelectedTurnIndex(Math.max(0, tl.turns.length - 1));
       }
+      return info;
     },
-    [nextBeforeSeq, planForSession, approvalMode, unlockedApproval],
+    [nextBeforeSeq],
   );
 
   const loadMcpWidgets = useCallback(async () => {
@@ -719,6 +802,17 @@ export function MissionControlApp() {
         setTimelineTurns([]);
         setSelectedTurnIndex(0);
         setNextBeforeSeq(null);
+        setSelectedWorktreeId(null);
+        setAgentsCcOpen(false);
+        followEndRef.current = true;
+        keepFromEndRef.current = null;
+        setApprovalMode((current) =>
+          clampApproval(
+            (sessionId && savedApproval(sessionId)) ||
+              clampApproval(defaultApprovalRef.current, current),
+            approvalCeilingRef.current,
+          ),
+        );
       }
       historySyncKeyRef.current = '';
       metaSyncKeyRef.current = '';
@@ -726,13 +820,11 @@ export function MissionControlApp() {
       setInlineSuggestions([]);
 
       if (!sessionId) {
-        setPlanMode(false);
-        setPlanForSession('');
-        if (unlockedApproval !== undefined) {
-          setApprovalMode(unlockedApproval);
-          setUnlockedApproval(undefined);
-        }
-        await syncModels({ sessionId: null, profileName: newChatProfile });
+        if (switching) setPlanMode(false);
+        await syncModels({
+          sessionId: null,
+          profileName: newChatProfileRef.current,
+        });
         queueMicrotask(() => promptRef.current?.focus());
         return;
       }
@@ -740,10 +832,11 @@ export function MissionControlApp() {
       if (demoMode) return;
 
       try {
-        await fetchHistoryAndMeta(sessionId, { meta: true, fresh: switching });
-        const info = await getSessionInfo(sessionId);
-        if (selectedSessionRef.current !== sessionId) return;
-        setSessionInfo(info);
+        const info = await fetchHistoryAndMeta(sessionId, {
+          meta: true,
+          fresh: switching,
+        });
+        if (!info || selectedSessionRef.current !== sessionId) return;
         await syncModels({
           sessionId,
           profileName: info.profile,
@@ -755,14 +848,15 @@ export function MissionControlApp() {
       }
     },
     [
-      unlockedApproval,
       syncModels,
-      newChatProfile,
       demoMode,
       fetchHistoryAndMeta,
       loadMcpWidgets,
     ],
   );
+
+  const openSessionRef = useRef(openSession);
+  openSessionRef.current = openSession;
 
   // --------------------------------------------------------------------------
   // Host Status Application (SSE & Poll)
@@ -779,14 +873,9 @@ export function MissionControlApp() {
         (result.approval_locked ? 'read-only' : result.approval_mode) ||
         'ask';
       setApprovalCeiling(ceiling);
-      const rank: Record<ApprovalMode, number> = {
-        'read-only': 0,
-        ask: 1,
-        trust: 2,
-      };
-      setApprovalMode((prev) =>
-        (rank[prev] ?? 0) > (rank[ceiling] ?? 1) ? ceiling : prev,
-      );
+      approvalCeilingRef.current = ceiling;
+      setApprovalMode((prev) => clampApproval(prev, ceiling));
+      setBannerError((prev) => (prev?.endsWith(OFFLINE_NOTE) ? null : prev));
 
       if (desktop) {
         const waiting =
@@ -896,13 +985,19 @@ export function MissionControlApp() {
         }
         setDemoMode(false);
         setGatewayStateText(null);
+        setGatewayPaused(false);
         setProfiles(profilesRes.profiles ?? []);
+        profilesRef.current = profilesRes.profiles ?? [];
         const defProf =
           profilesRes.default_profile ||
           profilesRes.profiles?.[0]?.name ||
           'local';
         setDefaultProfile(defProf);
         setNewChatProfile(defProf);
+        newChatProfileRef.current = defProf;
+        setNewModel('');
+        newModelRef.current = '';
+        setNewOverrides({});
         setRemoteCommands(commandsRes.commands ?? []);
 
         const initialApproval: ApprovalMode = statusRes.approval_locked
@@ -910,19 +1005,18 @@ export function MissionControlApp() {
           : desktop
             ? 'ask'
             : statusRes.approval_mode || 'ask';
+        defaultApprovalRef.current = initialApproval;
         setApprovalMode(initialApproval);
 
         await applyStatusSnapshot(statusRes);
-        const sessPage = await getSessions({
-          offset: 0,
-          archived: false,
-          search: '',
-        });
-        setSessions(sessPage.sessions ?? []);
-        setNextSessionsOffset(sessPage.next_offset ?? null);
+        await refreshSessionsList(false);
 
         setConnected(true);
         const latestSession = statusRes.states?.at(-1)?.session ?? null;
+        const saved = latestSession && savedApproval(latestSession);
+        if (saved) {
+          setApprovalMode(clampApproval(saved, approvalCeilingRef.current));
+        }
         await openSession(latestSession);
       } catch (err) {
         if (epoch !== getConnectionEpoch()) return;
@@ -938,7 +1032,7 @@ export function MissionControlApp() {
         setConnecting(false);
       }
     },
-    [desktop, applyStatusSnapshot, openSession],
+    [desktop, applyStatusSnapshot, openSession, refreshSessionsList],
   );
 
   const handleDisconnect = useCallback(() => {
@@ -960,13 +1054,18 @@ export function MissionControlApp() {
     setCommentsByKey({});
     setAttachments([]);
     setImagesByKey({});
+    setNewOverrides({});
+    setLocalMcpApprovals([]);
+    setSelectedWorktreeId(null);
+    setPlanMode(false);
     workingRunsRef.current = new Set();
     toldWaitingRef.current = null;
     setInspectorOpen(false);
     setMobileDrawerOpen(false);
     setBannerError(null);
     if (gatewayMode) {
-      setGatewayStateText('Buildog is waiting for a computer.');
+      setGatewayPaused(true);
+      setGatewayStateText('Disconnected. Your computer stays paired.');
     }
   }, [gatewayMode]);
 
@@ -1130,7 +1229,7 @@ export function MissionControlApp() {
 
   // Gateway offline polling until host pairs/connects
   useEffect(() => {
-    if (!gatewayMode || connected) return;
+    if (!gatewayMode || connected || gatewayPaused) return;
     const timer = setInterval(async () => {
       if (document.hidden) return;
       try {
@@ -1150,7 +1249,7 @@ export function MissionControlApp() {
       }
     }, 1500);
     return () => clearInterval(timer);
-  }, [gatewayMode, connected, connectWithToken]);
+  }, [gatewayMode, connected, gatewayPaused, connectWithToken]);
 
   // Live SSE `/api/events` stream + polling fallback when SSE drops or is unavailable
   useEffect(() => {
@@ -1170,7 +1269,7 @@ export function MissionControlApp() {
       if (!liveFlag && !document.hidden) {
         void refreshStatus().catch((err) => {
             setBannerError(
-              `${err instanceof Error ? err.message : 'Status check failed'} · No action is automatically resubmitted.`,
+              `${errorText(err, 'Status check failed')} · ${OFFLINE_NOTE}`,
             );
           });
       }
@@ -1201,13 +1300,92 @@ export function MissionControlApp() {
     });
   }, [includeArchivedMessages]);
 
+  // Another tab or the terminal may have renamed or changed the open chat.
+  const syncOnReturnRef = useRef<() => void>(() => {});
+  syncOnReturnRef.current = () => {
+    if (!connected || demoMode || document.hidden) return;
+    const sid = selectedSessionRef.current;
+    if (sid) void fetchHistoryAndMeta(sid, { meta: true }).catch(() => {});
+    void refreshSessionsList(false).catch(() => {});
+  };
+  useEffect(() => {
+    const onVisible = () => syncOnReturnRef.current();
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
+  }, []);
+
+  // --------------------------------------------------------------------------
+  // Conversation Scrolling: follow the end unless the user scrolled up
+  // --------------------------------------------------------------------------
+  const scrollToEnd = useCallback(() => {
+    const view = conversationRef.current;
+    if (!view || !followEndRef.current) return;
+    view.scrollTop = view.scrollHeight;
+    lastScrollTopRef.current = view.scrollTop;
+  }, []);
+
+  const handleConversationScroll = () => {
+    const view = conversationRef.current;
+    if (!view) return;
+    const left = view.scrollHeight - view.clientHeight - view.scrollTop;
+    if (left <= 2) followEndRef.current = true;
+    else if (view.scrollTop < lastScrollTopRef.current) {
+      followEndRef.current = false;
+    } else if (left < 40) followEndRef.current = true;
+    lastScrollTopRef.current = view.scrollTop;
+  };
+
+  // Streamed text, loaded pictures and the approval card all change a height.
+  useEffect(() => {
+    const view = conversationRef.current;
+    const body = conversationBodyRef.current;
+    if (!connected || !view || !body || typeof ResizeObserver !== 'function') {
+      return;
+    }
+    const observer = new ResizeObserver(() => scrollToEnd());
+    observer.observe(view);
+    observer.observe(body);
+    return () => observer.disconnect();
+  }, [connected, scrollToEnd]);
+
+  useLayoutEffect(() => {
+    const view = conversationRef.current;
+    if (view && keepFromEndRef.current !== null) {
+      view.scrollTop = view.scrollHeight - keepFromEndRef.current;
+      keepFromEndRef.current = null;
+      lastScrollTopRef.current = view.scrollTop;
+      return;
+    }
+    scrollToEnd();
+  }, [entries, scrollToEnd]);
+
+  const loadOlderMessages = async () => {
+    const view = conversationRef.current;
+    if (!selectedSessionId) return;
+    followEndRef.current = false;
+    keepFromEndRef.current = view ? view.scrollHeight - view.scrollTop : null;
+    try {
+      await fetchHistoryAndMeta(selectedSessionId, { older: true, meta: false });
+    } catch (err) {
+      keepFromEndRef.current = null;
+      setBannerError(errorText(err, 'Could not load earlier messages'));
+    }
+  };
+
   // --------------------------------------------------------------------------
   // Run Execution, Compaction Queue Auto-Dispatch & Uncertain POST Recovery
   // --------------------------------------------------------------------------
   const executeRun = useCallback(
     async (
       operation: RunOperation,
-      opts?: { autoExecute?: boolean; overridePrompt?: string },
+      opts?: {
+        autoExecute?: boolean;
+        overridePrompt?: string;
+        /** Leave plan mode with this run. */
+        leavePlan?: boolean;
+        /** The composer's text, when the message sent was built from it. */
+        composerText?: string;
+      },
     ) => {
       const sid = selectedSessionRef.current;
       const key = sid || 'new';
@@ -1294,7 +1472,18 @@ export function MissionControlApp() {
         // A change of the chat still on its way would refuse the run.
         await planSaver.flush();
         if (epoch !== getConnectionEpoch()) return;
+        // A saved chat has its plan mode at the host, where another tab may
+        // have changed it: a run carries only what the host does not have yet.
+        // Carrying a plan out leaves plan mode, which this render still has.
+        const planToSend = opts?.autoExecute || opts?.leavePlan
+          ? false
+          : sid
+            ? planSaver.pending(sid)
+            : planMode;
         if (sid) planSaver.sent(sid);
+        const overrides = Object.entries(newOverrides).map(
+          ([name, value]) => `${name}=${value}`,
+        );
         const res = await startRun({
           request_id: requestId,
           session: sid,
@@ -1303,8 +1492,8 @@ export function MissionControlApp() {
           approval: effectiveApprovalMode,
           operation: effectiveOperation,
           ...(!sid && newModel ? { model: newModel } : {}),
-          // Carrying a plan out leaves plan mode, which this render still has.
-          plan_mode: planMode && !opts?.autoExecute,
+          ...(!sid && overrides.length > 0 ? { overrides } : {}),
+          ...(planToSend !== undefined ? { plan_mode: planToSend } : {}),
           ...(opts?.autoExecute ? { auto_execute: true } : {}),
           ...(sendsMessage && attachments.length > 0
             ? { attachments: [...attachments] }
@@ -1323,7 +1512,8 @@ export function MissionControlApp() {
         if (sendsMessage) {
           setDraftsByKey((prev) => {
             // The composer sends its text trimmed.
-            if ((prev[key] ?? '').trim() !== rawSubmitted.trim()) return prev;
+            const sent = opts?.composerText ?? rawSubmitted;
+            if ((prev[key] ?? '').trim() !== sent.trim()) return prev;
             const copy = { ...prev };
             delete copy[key];
             return copy;
@@ -1346,9 +1536,18 @@ export function MissionControlApp() {
           });
         }
 
-        if (!sid && res.session) {
-          setPlanForSession(res.session);
+        if (res.session) {
+          rememberApproval(res.session, approvalMode);
+          if (planToSend !== undefined) {
+            planSentRef.current = {
+              session: res.session,
+              on: planToSend,
+              at: Date.now(),
+            };
+          }
         }
+        if (!sid) setNewOverrides({});
+        followEndRef.current = true;
         if (selectedSessionRef.current === sid && res.session) {
           await openSession(res.session);
         }
@@ -1371,6 +1570,7 @@ export function MissionControlApp() {
             Boolean(snap.states?.some((s) => s.run_id === requestId)),
           );
           if (accepted) await refreshSessionsList(false);
+          else if (opts?.leavePlan) setPlanMode(true);
         } catch {
           // Keep original uncertain error banner visible
         }
@@ -1399,6 +1599,8 @@ export function MissionControlApp() {
       newFolder,
       effectiveApprovalMode,
       newModel,
+      newOverrides,
+      approvalMode,
       planMode,
       attachments,
       inlineImages,
@@ -1529,9 +1731,10 @@ export function MissionControlApp() {
       try {
         const ready = await pageReady();
         if (ready.last_preview) {
-          setPreviewAddressInput(
-            ready.last_preview.replace(/^http:\/\//, '').replace(/\/$/, ''),
-          );
+          const last = ready.last_preview
+            .replace(/^http:\/\//, '')
+            .replace(/\/$/, '');
+          setPreviewAddressInput((typed) => typed || last);
         }
         if (ready.preview) {
           setPreviewBarOpen(true);
@@ -1552,13 +1755,15 @@ export function MissionControlApp() {
     return subscribeDesktopEvents((detail) => {
       switch (detail.type) {
         case 'new-chat':
-          void openSession(null);
+          void openSessionRef.current(null);
           break;
         case 'preview-toggle':
           void togglePreview();
           break;
         case 'preview-reload':
-          void previewReload();
+          void previewReload().catch((err) =>
+            setBannerError(errorText(err, 'Could not reload the preview')),
+          );
           break;
         case 'preview':
           setPickingElement(false);
@@ -1606,13 +1811,13 @@ export function MissionControlApp() {
           break;
       }
     });
-  }, [desktop, connected, openSession, pushToast]);
+  }, [desktop, connected, togglePreview, pushToast]);
 
   useEffect(() => {
     if (!previewBarOpen || !desktop) return;
-    void previewDetectPorts().then((res) => {
-      setDetectedPortUrls(res.urls ?? []);
-    });
+    void previewDetectPorts()
+      .then((res) => setDetectedPortUrls(res.urls ?? []))
+      .catch(() => setDetectedPortUrls([]));
   }, [previewBarOpen, desktop]);
 
   // --------------------------------------------------------------------------
@@ -1775,9 +1980,32 @@ export function MissionControlApp() {
     }
   }, [selectedSessionId, includeArchivedMessages, sessionInfo?.title]);
 
+  const stopRunRef = useRef<() => Promise<void>>(async () => {});
+  /** Set below, once the handlers exist. */
+  const chatActionsRef = useRef({
+    selectModel: (_model: string) => {},
+    switchProfile: (_profile: string) => {},
+    plan: (_on: boolean) => {},
+    executePlan: (_auto: boolean, _extra: string) => {},
+  });
+
   const runSlashCommand = useCallback(
-    (cmd: RemoteCommandSpec) => {
+    (cmd: RemoteCommandSpec, args = '') => {
       const restores = !readOnlyHost && !chatLockedReadOnly;
+      const act = chatActionsRef.current;
+      const onlyInTerminal = (what: string) =>
+        pushToast({
+          tone: 'info',
+          title: `${what} is only available in the terminal.`,
+        });
+      if (!selectedSessionId && CHAT_COMMANDS.has(cmd.name)) {
+        pushToast({
+          tone: 'info',
+          title: 'Start a conversation first',
+          description: `${cmd.name} acts on the open chat.`,
+        });
+        return;
+      }
       switch (cmd.name) {
         case '/status':
         case '/todo':
@@ -1785,15 +2013,44 @@ export function MissionControlApp() {
           setInspectorTab('activity');
           break;
         case '/model':
+          if (/^[^\s-]\S*$/.test(args) && args !== 'reset' && args !== 'save') {
+            act.selectModel(args);
+          } else {
+            setSettingsOpen(true);
+          }
+          break;
         case '/profile':
+          if (profiles.some((p) => p.name === args)) {
+            act.switchProfile(args);
+          } else {
+            if (args) setBannerError(`There is no profile "${args}".`);
+            setSettingsOpen(true);
+          }
+          break;
         case '/routing':
           setSettingsOpen(true);
           break;
-        case '/plan':
-          choosePlanMode(!planMode);
+        case '/plan': {
+          const [word = '', ...rest] = args.split(/\s+/);
+          if (!args) act.plan(!planMode);
+          else if (args === 'on' || args === 'off') act.plan(args === 'on');
+          else if (args === 'status') {
+            pushToast({
+              tone: 'info',
+              title: `Plan mode is ${planMode ? 'on' : 'off'}.`,
+            });
+          } else if (
+            word === 'execute' &&
+            (rest.length === 0 || rest[0] === '--auto') &&
+            rest[1] !== '--max-cycles'
+          ) {
+            act.executePlan(rest[0] === '--auto', rest.slice(1).join(' '));
+          } else onlyInTerminal(`/plan ${args}`);
           break;
+        }
         case '/escalate':
-          if (selectedSessionId) {
+          if (args) onlyInTerminal('Choosing who reviews');
+          else if (selectedSessionId) {
             void manageSession(selectedSessionId, { action: 'escalate' })
               .then(() => openSession(selectedSessionId))
               .catch((e) =>
@@ -1815,7 +2072,13 @@ export function MissionControlApp() {
           if (selectedSessionId) setTasksModalOpen(true);
           break;
         case '/attach':
-          setAttachModalOpen(true);
+          if (args) {
+            setAttachments((prev) =>
+              prev.includes(args) ? prev : [...prev, args],
+            );
+          } else {
+            setAttachModalOpen(true);
+          }
           break;
         case '/retry':
           void executeRun({ action: 'retry' });
@@ -1850,20 +2113,24 @@ export function MissionControlApp() {
             );
           }
           break;
-        case '/undo':
-          if (selectedSessionId) {
-            openManageModal(
-              'undo',
-              restores
-                ? 'Undo the last turn and restore files?'
-                : 'Undo the last turn?',
-              restores
-                ? 'Archive the last turn and restore the files it changed?'
-                : 'Archive the last turn? Read-only: files will not be restored.',
-              'Undo turn',
-            );
+        case '/undo': {
+          if (args && !/^[1-9]\d?$/.test(args)) {
+            setBannerError('Use /undo or /undo N, with N from 1 to 99.');
+            break;
           }
+          const turns = Number(args || 1);
+          const last = turns === 1 ? 'the last turn' : `the last ${turns} turns`;
+          openManageModal(
+            'undo',
+            restores ? `Undo ${last} and restore files?` : `Undo ${last}?`,
+            restores
+              ? `Archive ${last} and restore the changed files?`
+              : `Archive ${last}? Read-only: files will not be restored.`,
+            turns === 1 ? 'Undo turn' : `Undo ${turns} turns`,
+            { turns },
+          );
           break;
+        }
         case '/rewind':
           if (selectedSessionId) {
             openManageModal(
@@ -1879,13 +2146,12 @@ export function MissionControlApp() {
           }
           break;
         default:
-          pushToast({
-            tone: 'info',
-            title: `${cmd.name} is only available in the terminal.`,
-          });
+          onlyInTerminal(cmd.name);
       }
     },
     [
+      planMode,
+      profiles,
       readOnlyHost,
       chatLockedReadOnly,
       selectedSessionId,
@@ -1903,24 +2169,15 @@ export function MissionControlApp() {
     if (!connected) return;
     const slashMatch = promptValue.match(/^\/([^\s]*)$/);
     if (slashMatch) {
-      const q = slashMatch[1].toLowerCase();
-      const matches = remoteCommands
-        .filter(
-          (c) =>
-            !q ||
-            c.name.slice(1).toLowerCase().includes(q) ||
-            c.summary.toLowerCase().includes(q),
-        )
-        .slice(0, 10)
-        .map((c) => ({
-          label: c.usage,
-          detail: c.summary,
-          pick: () => {
-            updateDraftForKey(currentDraftKey, '');
-            setInlineSuggestions([]);
-            runSlashCommand(c);
-          },
-        }));
+      const matches = rankCommands(slashMatch[1], remoteCommands).map((c) => ({
+        label: c.usage,
+        detail: c.summary,
+        pick: () => {
+          updateDraftForKey(currentDraftKey, '');
+          setInlineSuggestions([]);
+          runSlashCommand(c);
+        },
+      }));
       setInlineSuggestions(matches);
       setSuggestionIndex(0);
       return;
@@ -2003,6 +2260,11 @@ export function MissionControlApp() {
         setPaletteOpen(true);
         return;
       }
+      if (mod && event.key === ',') {
+        event.preventDefault();
+        setSettingsOpen(true);
+        return;
+      }
       if (mod && event.key.toLowerCase() === 'b') {
         event.preventDefault();
         setSidebarCollapsed((v) => !v);
@@ -2029,10 +2291,14 @@ export function MissionControlApp() {
           !memoriesOpen &&
           !doctorOpen &&
           !manageDialog.open &&
+          // A dialog or menu that is open takes Escape for itself.
+          !document.querySelector(
+            '[role="dialog"][data-state="open"], [role="menu"][data-state="open"]',
+          ) &&
           activeRunState?.run_id &&
           (isBusy || activeRunState.phase === 'maintaining')
         ) {
-          void pauseRun({ run_id: activeRunState.run_id });
+          void stopRunRef.current();
         }
         return;
       }
@@ -2143,6 +2409,19 @@ export function MissionControlApp() {
 
   /** Send what the composer holds; attachments alone get a line of their own. */
   const submitComposer = () => {
+    const slash = parseSlash(promptValue, remoteCommands);
+    if (slash.kind === 'command') {
+      updateDraftForKey(currentDraftKey, '');
+      setInlineSuggestions([]);
+      runSlashCommand(slash.command, slash.args);
+      return;
+    }
+    if (slash.kind === 'unknown') {
+      setBannerError(
+        `There is no command ${slash.name} here. Type / to see the commands.`,
+      );
+      return;
+    }
     const prompt =
       promptValue.trim() ||
       (currentComments.some((item) => !isElementAttachment(item))
@@ -2151,7 +2430,11 @@ export function MissionControlApp() {
           ? 'Look at the attached page elements.'
           : inlineImages.length > 0
             ? 'Analyze the attached image.'
-            : '');
+            : attachments.length > 0
+              ? attachments.length === 1
+                ? 'Look at the attached file.'
+                : 'Look at the attached files.'
+              : '');
     if (prompt) void executeRun({ action: 'message', prompt });
   };
 
@@ -2220,12 +2503,29 @@ export function MissionControlApp() {
     );
   }, [hostStatus?.mcp_app_approvals, localMcpApprovals, selectedSessionId]);
 
+  // The host's list decides once it has shown an approval: when it drops one,
+  // the approval was answered elsewhere or ran out of time.
+  const listedMcpApprovalsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    const listed = new Set(
+      (hostStatus?.mcp_app_approvals ?? []).map((a) => a.id),
+    );
+    setLocalMcpApprovals((prev) => {
+      const kept = prev.filter(
+        (a) => listed.has(a.id) || !listedMcpApprovalsRef.current.has(a.id),
+      );
+      return kept.length === prev.length ? prev : kept;
+    });
+    for (const id of listed) listedMcpApprovalsRef.current.add(id);
+  }, [hostStatus?.mcp_app_approvals]);
+
   const activeApproval =
     activeRunState?.approval ?? pendingSubagentApproval ?? pendingMcpApproval;
   const isMainRunApproval = Boolean(activeRunState?.approval);
 
   const handleDecision = async (allow: boolean, scope?: 'once' | 'grant') => {
-    if (!activeApproval) return;
+    if (!activeApproval || answeringId === activeApproval.id) return;
+    setAnsweringId(activeApproval.id);
     const tellApp = (
       response: McpAppCallResponse | null,
       failure?: string,
@@ -2255,16 +2555,38 @@ export function MissionControlApp() {
       const message = err instanceof Error ? err.message : 'Approval failed';
       setBannerError(message);
       tellApp(null, message);
+      if (err instanceof ApiError && err.status === 409) {
+        // Answered elsewhere or expired: nothing is left to decide here.
+        mcpApprovalFramesRef.current.delete(activeApproval.id);
+        setLocalMcpApprovals((prev) =>
+          prev.filter((a) => a.id !== activeApproval.id),
+        );
+        await refreshStatus().catch(() => {});
+      }
+    } finally {
+      setAnsweringId(null);
     }
   };
 
   // --------------------------------------------------------------------------
   // Profile, Model & Override Handlers
   // --------------------------------------------------------------------------
+  /** The banner is behind an open dialog, so say it in front of it. */
+  const reportSettingError = (err: unknown, fallback: string) => {
+    const message = errorText(err, fallback);
+    if (settingsOpen) {
+      pushToast({ tone: 'error', title: fallback, description: message });
+    } else {
+      setBannerError(message);
+    }
+  };
+
   const handleSwitchProfile = async (nextProfile: string) => {
     if (!selectedSessionId || demoMode) {
       setNewChatProfile(nextProfile);
+      newChatProfileRef.current = nextProfile;
       setNewModel('');
+      newModelRef.current = '';
       await syncModels({ sessionId: null, profileName: nextProfile });
       return;
     }
@@ -2281,9 +2603,7 @@ export function MissionControlApp() {
         pinnedModel: info.model,
       });
     } catch (err) {
-      setBannerError(
-        err instanceof Error ? err.message : 'Could not switch profile',
-      );
+      reportSettingError(err, 'Could not switch profile');
     }
   };
 
@@ -2300,19 +2620,37 @@ export function MissionControlApp() {
       const info = await getSessionInfo(selectedSessionId);
       setSessionInfo(info);
     } catch (err) {
-      setBannerError(
-        err instanceof Error ? err.message : 'Could not set model',
-      );
+      reportSettingError(err, 'Could not set model');
     }
   };
 
   const sessionOverrides = useMemo(
-    () => normalizeOverridesMap(sessionInfo?.overrides),
-    [sessionInfo?.overrides],
+    () =>
+      selectedSessionId
+        ? normalizeOverridesMap(sessionInfo?.overrides)
+        : newOverrides,
+    [selectedSessionId, sessionInfo?.overrides, newOverrides],
   );
 
-  const handleApplyOverride = async (key: string, value: string | null) => {
-    if (!selectedSessionId || demoMode) return;
+  /** Whether the change was accepted. */
+  const handleApplyOverride = async (
+    key: string,
+    value: string | null,
+  ): Promise<boolean> => {
+    if (demoMode) return true;
+    if (!selectedSessionId) {
+      if (key === 'model') {
+        setNewModel(value ?? '');
+        return true;
+      }
+      setNewOverrides((prev) => {
+        const next = { ...prev };
+        if (value === null) delete next[key];
+        else next[key] = value;
+        return next;
+      });
+      return true;
+    }
     try {
       await manageSession(selectedSessionId, {
         action: 'set_overrides',
@@ -2321,13 +2659,19 @@ export function MissionControlApp() {
       });
       const updated = await getSessionInfo(selectedSessionId);
       setSessionInfo(updated);
+      return true;
     } catch (err) {
-      setBannerError(err instanceof Error ? err.message : 'Override refused');
+      reportSettingError(err, 'Setting refused');
+      return false;
     }
   };
 
   const handleResetAllOverrides = async () => {
-    if (!selectedSessionId || demoMode) return;
+    if (demoMode) return;
+    if (!selectedSessionId) {
+      setNewOverrides({});
+      return;
+    }
     try {
       await manageSession(selectedSessionId, {
         action: 'set_overrides',
@@ -2336,10 +2680,45 @@ export function MissionControlApp() {
       const updated = await getSessionInfo(selectedSessionId);
       setSessionInfo(updated);
     } catch (err) {
-      setBannerError(
-        err instanceof Error ? err.message : 'Could not reset overrides',
-      );
+      reportSettingError(err, 'Could not reset the settings');
     }
+  };
+
+  const executePlan = (auto: boolean, extra: string, composerText?: string) => {
+    const text = extra.trim();
+    const order = 'Execute the approved plan cleanly and verify your changes.';
+    const prompt = text
+      ? `${order}\n\nAdditional instructions: ${text}`
+      : order;
+    setPlanMode(false);
+    void executeRun(
+      { action: 'message', prompt },
+      { autoExecute: auto, leavePlan: true, composerText },
+    );
+  };
+
+  chatActionsRef.current = {
+    selectModel: (model) => void handleSelectModel(model),
+    switchProfile: (profile) => void handleSwitchProfile(profile),
+    plan: choosePlanMode,
+    executePlan,
+  };
+
+  const stopRun = async () => {
+    const runId = activeRunState?.run_id;
+    if (!runId) return;
+    try {
+      await pauseRun({ run_id: runId });
+      await refreshStatus();
+    } catch (err) {
+      setBannerError(errorText(err, 'Could not stop the run'));
+    }
+  };
+  stopRunRef.current = stopRun;
+
+  /** Run a desktop action and show why it failed. */
+  const desktopAction = (action: Promise<unknown>, fallback: string) => {
+    void action.catch((err) => setBannerError(errorText(err, fallback)));
   };
 
   // --------------------------------------------------------------------------
@@ -2385,6 +2764,7 @@ export function MissionControlApp() {
     queuedPrompt,
     posting: isPostingCurrent,
     phase: activeRunState?.phase,
+    pending: sessionInfo?.pending,
     desktop,
   });
 
@@ -2534,6 +2914,19 @@ export function MissionControlApp() {
               >
                 Generate connect command
               </Button>
+              {gatewayPaused && (
+                <Button
+                  id="gateway-reconnect"
+                  variant="secondary"
+                  loading={connecting}
+                  onClick={() => {
+                    setGatewayPaused(false);
+                    setGatewayStateText('Connecting…');
+                  }}
+                >
+                  Connect again
+                </Button>
+              )}
               {pairingCommand && (
                 <div id="invitation" className="flex flex-col gap-2">
                   <span className="text-[11px] text-muted">
@@ -2549,9 +2942,7 @@ export function MissionControlApp() {
                     id="copy-connect"
                     variant="secondary"
                     size="xs"
-                    onClick={() => {
-                      void navigator.clipboard.writeText(pairingCommand);
-                    }}
+                    onClick={() => void copyText(pairingCommand)}
                   >
                     Copy command
                   </Button>
@@ -2956,7 +3347,12 @@ export function MissionControlApp() {
                     <SearchableCombobox
                       size="xs"
                       value={workspacePath}
-                      onValueChange={(path) => void pageOpenProject(path)}
+                      onValueChange={(path) =>
+                        desktopAction(
+                          pageOpenProject(path),
+                          'Could not open the project',
+                        )
+                      }
                       options={projectSwitcherOptions}
                       placeholder={shortenHomePath(workspacePath)}
                       searchPlaceholder="Switch project window…"
@@ -2967,7 +3363,12 @@ export function MissionControlApp() {
                             variant="ghost"
                             size="xs"
                             leftIcon={<FolderPlus className="h-3 w-3" />}
-                            onClick={() => void pageOpenProject(null)}
+                            onClick={() =>
+                              desktopAction(
+                                pageOpenProject(null),
+                                'Could not open a folder',
+                              )
+                            }
                           >
                             Open Folder…
                           </Button>
@@ -2975,7 +3376,12 @@ export function MissionControlApp() {
                             variant="ghost"
                             size="xs"
                             leftIcon={<FolderOpen className="h-3 w-3" />}
-                            onClick={() => void pageReveal(null)}
+                            onClick={() =>
+                              desktopAction(
+                                pageReveal(null),
+                                'Could not show the folder',
+                              )
+                            }
                           >
                             Reveal in Finder
                           </Button>
@@ -3245,7 +3651,12 @@ export function MissionControlApp() {
                   id="app-update"
                   variant="primary"
                   size="xs"
-                  onClick={() => void updateInstall()}
+                  onClick={() =>
+                    desktopAction(
+                      updateInstall(),
+                      'Could not install the update',
+                    )
+                  }
                 >
                   Restart to update
                 </Button>
@@ -3415,9 +3826,12 @@ export function MissionControlApp() {
                           variant="danger"
                           size="xs"
                           onClick={() =>
-                            void stopSubagent(
-                              selectedSessionId,
-                              sa.call_id ?? sa.id ?? sa.session_id,
+                            desktopAction(
+                              stopSubagent(
+                                selectedSessionId,
+                                sa.call_id ?? sa.id ?? sa.session_id,
+                              ),
+                              'Could not stop the subagent',
                             )
                           }
                         >
@@ -3436,8 +3850,12 @@ export function MissionControlApp() {
             ref={conversationRef}
             aria-label="Conversation messages"
             className="conversation min-h-0 flex-1 overflow-y-auto px-4 py-5 sm:px-7"
+            onScroll={handleConversationScroll}
           >
-            <div className="mx-auto flex max-w-3xl flex-col gap-4">
+            <div
+              ref={conversationBodyRef}
+              className="mx-auto flex max-w-3xl flex-col gap-4"
+            >
               {entries.length === 0 && !isBusy && (!selectedSessionId || sessionInfo) && (
                 <div
                   id="empty"
@@ -3466,11 +3884,7 @@ export function MissionControlApp() {
                   size="xs"
                   className="mx-auto"
                   onClick={() =>
-                    selectedSessionId &&
-                    void fetchHistoryAndMeta(selectedSessionId, {
-                      older: true,
-                      meta: false,
-                    })
+                    void loadOlderMessages()
                   }
                 >
                   Load earlier messages
@@ -3540,8 +3954,16 @@ export function MissionControlApp() {
                               <button
                                 type="button"
                                 onClick={() => {
-                                  void navigator.clipboard.writeText(
-                                    m.content || '',
+                                  void copyText(m.content || '').then((ok) =>
+                                    pushToast(
+                                      ok
+                                        ? { tone: 'success', title: 'Copied' }
+                                        : {
+                                            tone: 'warning',
+                                            title:
+                                              'This browser does not allow copying here',
+                                          },
+                                    ),
                                   );
                                 }}
                                 className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border border-line bg-raised px-1.5 text-[11px] text-muted hover:text-ink"
@@ -3721,7 +4143,9 @@ export function MissionControlApp() {
                         <details className="rounded-xl border border-line bg-bg-subtle/60 px-3 py-2 text-xs">
                           <summary className="cursor-pointer font-medium text-muted select-none">
                             {note
-                              ? 'Background subagent report'
+                              ? m.content?.startsWith('[Automated workflow')
+                                ? 'Workflow step'
+                                : 'Background subagent report'
                               : m.role === 'system'
                                 ? 'Workspace instructions'
                                 : 'Tool result'}
@@ -4011,6 +4435,7 @@ export function MissionControlApp() {
                     id="deny"
                     variant="danger"
                     size="sm"
+                    disabled={answeringId === activeApproval.id}
                     onClick={() => void handleDecision(false)}
                   >
                     Deny
@@ -4020,6 +4445,7 @@ export function MissionControlApp() {
                       id="allow-grant"
                       variant="secondary"
                       size="sm"
+                      disabled={answeringId === activeApproval.id}
                       onClick={() => void handleDecision(true, 'grant')}
                     >
                       {`Allow ${activeApproval.grant.label} for this chat`}
@@ -4029,6 +4455,7 @@ export function MissionControlApp() {
                     id="allow"
                     variant="primary"
                     size="sm"
+                    disabled={answeringId === activeApproval.id}
                     leftIcon={<Check className="h-3.5 w-3.5" />}
                     onClick={() => void handleDecision(true, 'once')}
                   >
@@ -4069,11 +4496,7 @@ export function MissionControlApp() {
                       id="pause"
                       variant="secondary"
                       size="xs"
-                      onClick={() =>
-                        void pauseRun({ run_id: activeRunState.run_id! }).then(
-                          () => refreshStatus(),
-                        )
-                      }
+                      onClick={() => void stopRun()}
                     >
                       Pause run
                     </Button>
@@ -4124,17 +4547,7 @@ export function MissionControlApp() {
                       id="auto-execute-plan"
                       variant="secondary"
                       size="xs"
-                      onClick={() => {
-                        setPlanMode(false);
-                        const extra = promptValue.trim();
-                        const execPrompt = extra
-                          ? `Execute the approved plan cleanly and verify your changes.\n\nAdditional instructions: ${extra}`
-                          : 'Execute the approved plan cleanly and verify your changes.';
-                        void executeRun(
-                          { action: 'message', prompt: execPrompt },
-                          { autoExecute: true },
-                        );
-                      }}
+                      onClick={() => executePlan(true, promptValue, promptValue)}
                     >
                       Auto-execute plan
                     </Button>
@@ -4172,7 +4585,7 @@ export function MissionControlApp() {
                     variant="ghost"
                     size="icon-sm"
                     disabled={!previewUrl}
-                    onClick={() => void previewNavigate('back')}
+                    onClick={() => desktopAction(previewNavigate('back'), 'Could not go back')}
                     aria-label="Preview Back"
                   >
                     <ArrowLeft className="h-3.5 w-3.5" />
@@ -4181,7 +4594,7 @@ export function MissionControlApp() {
                     variant="ghost"
                     size="icon-sm"
                     disabled={!previewUrl}
-                    onClick={() => void previewNavigate('forward')}
+                    onClick={() => desktopAction(previewNavigate('forward'), 'Could not go forward')}
                     aria-label="Preview Forward"
                   >
                     <ArrowRight className="h-3.5 w-3.5" />
@@ -4209,8 +4622,14 @@ export function MissionControlApp() {
                         leftIcon={<MousePointerClick className="h-3 w-3" />}
                         onClick={async () => {
                           const next = !pickingElement;
-                          await previewPick(next);
-                          setPickingElement(next);
+                          try {
+                            await previewPick(next);
+                            setPickingElement(next);
+                          } catch (err) {
+                            setBannerError(
+                              errorText(err, 'Could not pick an element'),
+                            );
+                          }
                         }}
                       >
                         {pickingElement ? 'Click an element…' : 'Pick element'}
@@ -4219,7 +4638,12 @@ export function MissionControlApp() {
                         id="app-preview-reload"
                         variant="ghost"
                         size="xs"
-                        onClick={() => void previewReload()}
+                        onClick={() =>
+                          desktopAction(
+                            previewReload(),
+                            'Could not reload the preview',
+                          )
+                        }
                       >
                         Reload
                       </Button>
@@ -4233,8 +4657,11 @@ export function MissionControlApp() {
                         type="button"
                         onClick={async () => {
                           setPreviewAddressInput(shortLabel);
-                          const opened = await previewOpen(url);
-                          setPreviewUrl(opened);
+                          try {
+                            setPreviewUrl(await previewOpen(url));
+                          } catch (err) {
+                            setBannerError(errorText(err, 'Preview failed'));
+                          }
                         }}
                         className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-green-line bg-green-soft px-2 py-0.5 font-mono text-[10.5px] text-green"
                       >
@@ -4534,7 +4961,7 @@ export function MissionControlApp() {
                         disabled={readOnlyHost || chatLockedReadOnly}
                         value={effectiveApprovalMode}
                         onChange={(e) =>
-                          setApprovalMode(e.target.value as ApprovalMode)
+                          chooseApprovalMode(e.target.value as ApprovalMode)
                         }
                         className="sr-only"
                       >
@@ -4549,7 +4976,7 @@ export function MissionControlApp() {
 
                       <SegmentedControl<ApprovalMode>
                         value={effectiveApprovalMode}
-                        onValueChange={setApprovalMode}
+                        onValueChange={chooseApprovalMode}
                         size="xs"
                         ariaLabel="Permission mode"
                         options={[
@@ -4606,15 +5033,7 @@ export function MissionControlApp() {
                         data-mode="stop"
                         className="ml-auto shrink-0 self-end"
                         leftIcon={<Square className="h-3.5 w-3.5" />}
-                        onClick={() => {
-                          if (activeRunState?.run_id) {
-                            void pauseRun({
-                              run_id: activeRunState.run_id,
-                            }).then(() =>
-                              refreshStatus(),
-                            );
-                          }
-                        }}
+                        onClick={() => void stopRun()}
                       >
                         <span id="send-label">Stop</span>
                       </Button>
@@ -4782,7 +5201,12 @@ export function MissionControlApp() {
           onOpenSettings={() => setSettingsOpen(true)}
           onOpenMemories={() => setMemoriesOpen(true)}
           onOpenDoctor={() => setDoctorOpen(true)}
-          onRevealWorkspace={desktop ? () => void pageReveal(null) : undefined}
+          onRevealWorkspace={
+            desktop
+              ? () =>
+                  desktopAction(pageReveal(null), 'Could not show the folder')
+              : undefined
+          }
           onRunSlashCommand={runSlashCommand}
         />
 

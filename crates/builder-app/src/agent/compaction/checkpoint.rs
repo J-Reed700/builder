@@ -145,6 +145,47 @@ pub(super) fn find_tail_boundary(
     boundary
 }
 
+/// Where the newest tool calls start when the model has not answered their
+/// results yet: nothing it wrote comes after them.
+pub(super) fn unread_batch(messages: &[Message]) -> Option<usize> {
+    let asked = messages.iter().rposition(|m| m.role == Role::Assistant)?;
+    (!messages[asked].tool_calls.is_empty()
+        && messages[asked..].iter().any(|m| m.role == Role::Tool))
+    .then_some(asked)
+}
+
+/// In the note that stands where a result too long for the window was cut.
+/// The model saw only the ends of such a result, so it is never pointed back
+/// to it instead of being given the text again.
+pub(in crate::agent) const UNFIT_RESULT: &str = "did not fit the model's context window";
+
+/// `batch`, with its tool results cut to their start and end, all to the same
+/// length, as far as `fits` needs.
+pub(super) fn fit_results(batch: &[Message], fits: impl Fn(&[Message]) -> bool) -> Vec<Message> {
+    const LENGTHS: [usize; 12] = [
+        65536, 49152, 32768, 24576, 16384, 12288, 8192, 6144, 4096, 2048, 1024, 512,
+    ];
+    let mut kept = batch.to_vec();
+    for length in LENGTHS {
+        if fits(&kept) {
+            break;
+        }
+        for (message, whole) in kept.iter_mut().zip(batch) {
+            if message.role == Role::Tool
+                && let Some(text) = whole.content.as_deref()
+                && text.len() > length
+            {
+                let note = format!(
+                    "\n[... the middle of this result ({} bytes in all) {UNFIT_RESULT}; ask for a smaller part of it, such as a line range or a narrower search, if you need more ...]\n",
+                    text.len()
+                );
+                message.content = Some(builder_core::text::excerpt(text, length, &note).into());
+            }
+        }
+    }
+    kept
+}
+
 /// Preserve system messages and safety-critical execution constraints (results
 /// whose stored outcome is `Denied` or `Uncertain`) verbatim outside the lossy
 /// handoff.

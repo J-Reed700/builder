@@ -7,10 +7,11 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 /// High-level execution phase for swap-minimizing multi-model routing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MacroPhase {
     Plan,
+    #[default]
     Implement,
     Review,
 }
@@ -80,7 +81,7 @@ pub struct WorkflowRecord {
 /// What a session's router decided that outlives the process: the phase and
 /// the user's modes. Which model or profile each phase runs is not kept: it is
 /// resolved again from the session's routing when the phase is next entered.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoutingRecord {
     /// The profile whose roles route the session. A routed move to another
     /// endpoint (to the reviewer, say) makes that profile the session's, but
@@ -109,6 +110,19 @@ pub struct RoutingRecord {
     /// to the reviewer; the stall count starts from there.
     pub stall_handoff: usize,
     pub workflow: Option<WorkflowRecord>,
+    /// The profiles and models that kept failing, which the session has left
+    /// for a fallback and does not return to until the user picks a profile.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unavailable: Vec<(String, String)>,
+    /// The model the user chose on the home profile, while the session is on
+    /// another: what it returns to. `None` when that is the configured one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_model: Option<String>,
+    /// The model the user had chosen when a later phase took its own role's
+    /// model instead (`/model`, then `/plan on`). A resumed session whose
+    /// choice is still this one takes the role again, not the choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_model: Option<String>,
 }
 
 /// Where a session's [`RoutingRecord`] is kept.

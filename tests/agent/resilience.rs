@@ -485,7 +485,9 @@ async fn repeated_denials_never_force_a_tool_free_conclusion() {
         .iter()
         .filter_map(|tool| tool["function"]["name"].as_str())
         .collect::<Vec<_>>();
-    assert!(names.contains(&"write_file"), "{names:?}");
+    // Nor is the run offered what it would always refuse.
+    assert!(names.contains(&"search"), "{names:?}");
+    assert!(!names.contains(&"write_file"), "{names:?}");
 }
 
 #[tokio::test]
@@ -2550,10 +2552,10 @@ async fn rewind_excludes_abandoned_turn_and_reserves_its_tool_ids() {
         json!({"tool_calls":[{"index":0,"id":"write_1","type":"function",
         "function":{"name":"write_file","arguments":"{\"path\":\"result.txt\",\"content\":\"overwritten\"}"}}]}),
     );
-    let server = server(vec![(
-        StatusCode::OK,
-        format!("{call}{}", finish("tool_calls")),
-    )])
+    let server = server(vec![
+        (StatusCode::OK, format!("{call}{}", finish("tool_calls"))),
+        text_reply("It has to be read first."),
+    ])
     .await;
     let home = tempfile::tempdir().unwrap();
     let mut store = Store::open(home.path()).unwrap();
@@ -2578,11 +2580,25 @@ async fn rewind_excludes_abandoned_turn_and_reserves_its_tool_ids() {
     assert_eq!(draft, "abandoned task");
     assert_eq!(uncertain, 0);
     agent.submit(&mut store, "revised task").unwrap();
-    let error = agent
+    // A server that numbers each response's calls from the start repeats an
+    // id. The new call gets its own, and the abandoned result is not its answer.
+    agent
         .run(&mut store, &mut |_| {}, &mut |_| true)
         .await
-        .unwrap_err();
-    assert!(error.to_string().contains("reused"));
+        .unwrap();
+    assert_eq!(
+        store.tool_result(&session, "write_1").unwrap().as_deref(),
+        Some("done")
+    );
+    let renamed = store
+        .messages(&session)
+        .unwrap()
+        .into_iter()
+        .find_map(|m| m.tool_calls.into_iter().next())
+        .unwrap()
+        .id;
+    assert_ne!(renamed, "write_1");
+    assert!(store.tool_result(&session, &renamed).unwrap().is_some());
     let requests = server.mock.requests.lock().unwrap();
     let context = requests[0]["messages"].as_array().unwrap();
     assert!(

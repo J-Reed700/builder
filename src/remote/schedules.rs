@@ -192,7 +192,13 @@ async fn list(State(shared): State<Arc<Shared>>, Query(query): Query<ListQuery>)
                 schedules.push(schedule_body(store, options, &schedule)?);
             }
         }
-        Ok(Json(json!({"schedules": schedules})).into_response())
+        // Nothing starts a schedule unless a scheduler runs somewhere; the
+        // client says so, since the desktop app runs none of its own.
+        Ok(Json(json!({
+            "schedules": schedules,
+            "runner_active": store.scheduler_running()?,
+        }))
+        .into_response())
     })
     .await
 }

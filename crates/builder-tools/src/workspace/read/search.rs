@@ -20,6 +20,8 @@ struct SearchPass {
     output: String,
     matches: usize,
     files: usize,
+    /// Source files that could not be searched to their end.
+    unread: Vec<String>,
 }
 
 struct SearchAccum {
@@ -125,12 +127,20 @@ impl Workspace {
             found = self.search_pass(query, Some(pattern), glob, context_lines)?;
         }
         if found.matches == 0 {
-            return Ok(match glob {
+            let mut note = match glob {
                 Some(glob) if found.files == 0 => self.no_files_note(glob),
                 _ => no_matches_note(query, glob, found.files, is_regex, pattern.is_some()),
-            });
+            };
+            if let Some(unread) = unread_note(&found.unread) {
+                note.push(' ');
+                note.push_str(&unread);
+            }
+            return Ok(note);
         }
         let mut output = found.output;
+        if let Some(unread) = unread_note(&found.unread) {
+            output.push_str(&format!("\n[{unread}]"));
+        }
         if pattern.is_some() {
             output.push_str(
                 "\n[not found as literal text; these lines match it as a regular expression. Set regex=true for a pattern]",
@@ -156,21 +166,25 @@ impl Workspace {
         let mut files = 0usize;
         let mut accum = SearchAccum::new(context_lines);
         let mut raw = Vec::new();
+        let mut unread = Vec::new();
 
         for relative in self.walk_files(glob)? {
             files += 1;
-            let Ok(mut file) = OpenedTextFile::open(&self.root.join(&relative), None) else {
-                continue;
-            };
-            search_file(
-                &relative,
-                &mut file,
-                query,
-                matcher,
-                context_lines,
-                &mut raw,
-                &mut accum,
-            );
+            let path = self.root.join(&relative);
+            let searched = OpenedTextFile::open(&path, None).and_then(|mut file| {
+                search_file(
+                    &relative,
+                    &mut file,
+                    query,
+                    matcher,
+                    context_lines,
+                    &mut raw,
+                    &mut accum,
+                )
+            });
+            if searched.is_err() && !is_binary(&path) {
+                unread.push(relative.display().to_string());
+            }
             if accum.hit_spill_cap {
                 accum.all_rows.push(format!(
                     "[capped at {MAX_SEARCH_SPILL_MATCHES} matches; narrow the query or glob]"
@@ -193,6 +207,7 @@ impl Workspace {
                 output: spilled.excerpt,
                 matches: accum.match_count,
                 files,
+                unread,
             });
         }
 
@@ -206,10 +221,41 @@ impl Workspace {
             output: truncate(accum.inline_rows.join("\n"), MAX_SEARCH_OUTPUT),
             matches: accum.match_count,
             files,
+            unread,
         })
     }
 }
 
+/// Whether `path` is a picture, a program or another file nobody expects to
+/// search: it has a NUL byte or an image's signature near its start.
+fn is_binary(path: &Path) -> bool {
+    use std::io::Read as _;
+    let Ok((file, _)) = crate::safe_io::open_regular_file_no_follow(path, None, "") else {
+        return false;
+    };
+    let mut head = Vec::new();
+    file.take(8192).read_to_end(&mut head).is_ok()
+        && (head.contains(&0) || builder_core::domain::image::media_type(&head).is_some())
+}
+
+/// Names the files whose text a search could not read to the end, so that
+/// finding nothing in them is not taken as proof.
+fn unread_note(unread: &[String]) -> Option<String> {
+    const NAMED: usize = 5;
+    if unread.is_empty() {
+        return None;
+    }
+    let mut names = unread[..unread.len().min(NAMED)].join(", ");
+    if unread.len() > NAMED {
+        names.push_str(&format!(" and {} more", unread.len() - NAMED));
+    }
+    Some(format!(
+        "Not fully searched, because they are not valid UTF-8 or could not be opened: {names}."
+    ))
+}
+
+/// Errs when the file could not be read to its end as text; the lines before
+/// that were searched.
 fn search_file(
     relative: &Path,
     file: &mut OpenedTextFile,
@@ -218,7 +264,7 @@ fn search_file(
     context_lines: usize,
     raw: &mut Vec<u8>,
     accum: &mut SearchAccum,
-) {
+) -> Result<()> {
     let rel_disp = relative.display();
     let mut redactor = redact::LineRedactor::default();
     let mut bytes_read = 0u64;
@@ -256,10 +302,10 @@ fn search_file(
     };
 
     loop {
-        let line = match file.next_line(raw, &mut bytes_read, None) {
-            Ok(Some(read_line)) => read_line.text,
-            Ok(None) | Err(_) => break,
+        let Some(read_line) = file.next_line(raw, &mut bytes_read, None)? else {
+            return Ok(());
         };
+        let line = read_line.text;
         // Match against what the model may see: a pattern can neither
         // find text inside a redacted secret nor reveal that it exists.
         let shown = redactor.redact_line(&line);
@@ -282,14 +328,14 @@ fn search_file(
             if accum.match_count >= MAX_SEARCH_SPILL_MATCHES {
                 accum.hit_spill_cap = true;
                 if after_remaining == 0 {
-                    break;
+                    return Ok(());
                 }
             }
         } else if after_remaining > 0 {
             emit(line_idx, &shown, false, accum);
             after_remaining -= 1;
             if accum.hit_spill_cap && after_remaining == 0 {
-                break;
+                return Ok(());
             }
         } else if context_lines > 0 {
             if before.len() == context_lines {

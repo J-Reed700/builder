@@ -165,6 +165,16 @@ impl FileIndex {
     }
 }
 
+/// Buildog's working files in a project's `.buildog`, as opposed to the rules,
+/// commands and settings a person writes there.
+const BUILDOG_STATE: [&str; 5] = [
+    "backups",
+    "write.lock",
+    "git-shadows",
+    "tool-outputs",
+    "worktrees",
+];
+
 /// Walk `root` respecting `.gitignore` while skipping `.git/`, returning
 /// sorted relative POSIX paths.
 pub fn walk_workspace_files(root: &Path) -> Vec<String> {
@@ -179,7 +189,13 @@ pub fn walk_workspace_files(root: &Path) -> Vec<String> {
         .parents(true)
         .filter_entry(|entry| {
             let name = entry.file_name();
-            name != ".git"
+            // What Buildog keeps for itself in a project is not the person's.
+            let own = entry
+                .path()
+                .parent()
+                .is_some_and(|dir| dir.file_name().is_some_and(|dir| dir == ".buildog"))
+                && BUILDOG_STATE.iter().any(|state| name == *state);
+            name != ".git" && !own
         });
 
     let mut files = Vec::new();

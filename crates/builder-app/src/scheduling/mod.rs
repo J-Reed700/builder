@@ -259,6 +259,9 @@ where
         crate::agent::completion::Outcome::Unverified if !assessment.requires_attention(false) => {
             RunStatus::Unverified
         }
+        crate::agent::completion::Outcome::Blocked if assessment.finished_read_only() => {
+            RunStatus::Unverified
+        }
         crate::agent::completion::Outcome::Unverified
         | crate::agent::completion::Outcome::Failed => RunStatus::Failed,
         _ => RunStatus::Blocked,

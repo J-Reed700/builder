@@ -20,7 +20,7 @@ The local model runs on your CPU and works offline.
 ## Commands
 
 Use these as `buildog memory ...` or `/memory ...`. Add `--user` for your preferences
-instead of project notes, and `--json` for JSON.
+instead of project notes, and `--json` for JSON. `remember` always saves a preference.
 
 | Command | Purpose |
 | --- | --- |

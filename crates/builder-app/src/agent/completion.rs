@@ -41,6 +41,10 @@ pub struct Assessment {
     /// and an investigation routes around a dead end with another command.
     /// In call order, each named by its tool and command or path.
     pub failed_calls: Vec<String>,
+    /// Calls a read-only run refused ([`crate::agent::READ_ONLY_REFUSAL`]),
+    /// when they alone make it [`Outcome::Blocked`]: the answer was still
+    /// given, without them.
+    pub refused_read_only: Vec<String>,
 }
 
 impl Assessment {
@@ -53,8 +57,17 @@ impl Assessment {
         self.outcome.requires_attention() || (!attended && !self.failed_calls.is_empty())
     }
 
-    /// One line naming [`Self::failed_work`] and then [`Self::failed_calls`],
-    /// if there are any.
+    /// Whether an unattended read-only run did what it could: nothing failed,
+    /// and only calls that need more than reading were refused. Nobody is
+    /// there to allow them, and the next run would meet the same refusal.
+    pub fn finished_read_only(&self) -> bool {
+        !self.refused_read_only.is_empty()
+            && self.failed_work.is_empty()
+            && self.failed_calls.is_empty()
+    }
+
+    /// One line naming [`Self::failed_work`], [`Self::failed_calls`] and
+    /// [`Self::refused_read_only`], if there are any.
     pub fn note(&self) -> Option<String> {
         let work = named(&self.failed_work).map(|names| match self.failed_work.len() {
             1 => format!("1 edit or check failed and was not redone: {names}"),
@@ -64,10 +77,10 @@ impl Assessment {
             1 => format!("1 call failed and was not rerun successfully: {names}"),
             count => format!("{count} calls failed and were not rerun successfully: {names}"),
         });
-        match (work, calls) {
-            (Some(work), Some(calls)) => Some(format!("{work}. {calls}")),
-            (work, calls) => work.or(calls),
-        }
+        let refused = named(&self.refused_read_only)
+            .map(|names| format!("Not run, because this task is read-only: {names}"));
+        let notes: Vec<String> = [work, calls, refused].into_iter().flatten().collect();
+        (!notes.is_empty()).then(|| notes.join(". "))
     }
 }
 
@@ -127,6 +140,7 @@ struct CallEntry {
 struct TurnLedger {
     latest: HashMap<(String, String), CallEntry>,
     denied: bool,
+    refused_read_only: Vec<String>,
     last_uncertain: Option<usize>,
     last_finish: Option<usize>,
 }
@@ -203,11 +217,14 @@ pub fn assess_in_detail(
     if finished("blocked") || (ledger.last_uncertain.is_some() && !settled) {
         return Ok(empty_assessment(Outcome::Blocked));
     }
-    Ok(summarize_assessment(
-        ledger.latest,
-        verified,
-        ledger.last_finish,
-    ))
+    let mut assessment = summarize_assessment(ledger.latest, verified, ledger.last_finish);
+    if !ledger.refused_read_only.is_empty() {
+        if assessment.outcome != Outcome::Failed {
+            assessment.outcome = Outcome::Blocked;
+        }
+        assessment.refused_read_only = ledger.refused_read_only;
+    }
+    Ok(assessment)
 }
 
 fn empty_assessment(outcome: Outcome) -> Assessment {
@@ -215,13 +232,14 @@ fn empty_assessment(outcome: Outcome) -> Assessment {
         outcome,
         failed_work: Vec::new(),
         failed_calls: Vec::new(),
+        refused_read_only: Vec::new(),
     }
 }
 
 fn active_turn_slice(history: &[Message]) -> &[Message] {
     let start = history
         .iter()
-        .rposition(Message::is_from_user)
+        .rposition(Message::starts_work)
         .map_or(0, |i| i + 1);
     &history[start..]
 }
@@ -249,13 +267,20 @@ fn record_turn_call(
     if is_mechanical_refusal(outcome, result_text) {
         return;
     }
+    let action = Action::from_call(call).ok();
+    let call_label = label(&call.function.name, action.as_ref());
     match outcome {
+        ToolOutcome::Denied
+            if result_text
+                .is_some_and(|text| text.starts_with(crate::agent::READ_ONLY_REFUSAL)) =>
+        {
+            ledger.refused_read_only.push(call_label);
+            return;
+        }
         ToolOutcome::Denied => ledger.denied = true,
         ToolOutcome::Uncertain => ledger.last_uncertain = Some(position),
         _ => {}
     }
-    let action = Action::from_call(call).ok();
-    let call_label = label(&call.function.name, action.as_ref());
     let mut weight = Weight::Other;
 
     if let Some(Action::Research { request }) = &action
@@ -414,6 +439,7 @@ fn summarize_assessment(
         outcome,
         failed_work,
         failed_calls,
+        refused_read_only: Vec::new(),
     }
 }
 

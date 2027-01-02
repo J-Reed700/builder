@@ -249,6 +249,8 @@ fn create(app: &AppHandle, project: &Arc<Project>, url: Url) -> Result<()> {
         .initialization_script(PICK)
         .initialization_script_for_all_frames(LINKS)
         .auto_resize()
+        // The user's app may take dropped files itself.
+        .disable_drag_drop_handler()
         // The user is still in the chat.
         .focused(false)
         .devtools(true)

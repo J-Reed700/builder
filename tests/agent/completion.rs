@@ -413,6 +413,7 @@ fn completion_requires_evidence_and_tracks_recovery_without_prose_heuristics() {
         outcome: Outcome::Unverified,
         failed_work: Vec::new(),
         failed_calls: vec!["cargo test".into()],
+        refused_read_only: Vec::new(),
     };
     assert_eq!(
         assess_in_detail(&store, &session, &workspace, &settings).unwrap(),
@@ -650,6 +651,7 @@ async fn verified_finish_requires_fresh_proof_and_cannot_hide_a_later_failure() 
             outcome: Outcome::Unverified,
             failed_work: Vec::new(),
             failed_calls: vec!["failed final check".into()],
+            refused_read_only: Vec::new(),
         },
         "a failure after the finish keeps it from counting as verified"
     );

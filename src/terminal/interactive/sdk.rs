@@ -250,7 +250,13 @@ pub(crate) struct Failure<'a> {
 impl Failure<'_> {
     pub(crate) fn print(&self, format: OutputFormat) {
         match format {
-            OutputFormat::Text => {}
+            // The answer is still the answer when something on the way to it
+            // failed; what failed is said on stderr.
+            OutputFormat::Text => {
+                if !self.text.trim().is_empty() {
+                    println!("{}", builder::terminal::ui::safe(self.text.trim_end()));
+                }
+            }
             OutputFormat::StreamJson => {
                 NdjsonEmitter::stdout().emit_error(&format!("{:#}", self.error));
             }

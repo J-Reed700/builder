@@ -16,6 +16,7 @@ pub mod menu;
 pub mod model;
 pub mod model_settings;
 pub mod pipeline;
+pub mod plain;
 mod popup;
 pub mod queue;
 mod reverse_search;
@@ -418,10 +419,14 @@ impl Composer {
         }
         print!("buildog › ");
         io::stdout().flush()?;
-        let mut text = String::new();
-        if io::stdin().read_line(&mut text)? == 0 {
-            return Ok(Input::Exit);
-        }
+        let mut text = match plain::read_line()? {
+            plain::PlainLine::Text(text) => text,
+            plain::PlainLine::End => return Ok(Input::Exit),
+            plain::PlainLine::Interrupted => {
+                println!();
+                return Ok(Input::Interrupt);
+            }
+        };
         if text.ends_with('\n') {
             text.pop();
             if text.ends_with('\r') {

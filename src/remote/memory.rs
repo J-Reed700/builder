@@ -147,7 +147,7 @@ async fn list(State(shared): State<Arc<Shared>>, Query(query): Query<ListQuery>)
         };
         let config = Config::load(&options.config_home)?;
         let memory = MemoryRuntime::from_config(&config)?.unwrap_or_else(MemoryRuntime::lexical);
-        let found = runtime.block_on(notes.search(&memory, &query))?;
+        let found = runtime.block_on(notes.search(&memory, Scope::Project, &query))?;
         // A stale lead is still a note the client can pin or forget, so it is listed.
         let ranked: Vec<&str> = found
             .notes

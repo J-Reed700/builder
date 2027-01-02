@@ -470,6 +470,14 @@ fn parse_unified_diff(patch: &str) -> Result<Vec<UnifiedHunk>> {
             continue;
         }
         if current.is_none() {
+            ensure!(
+                !line.starts_with("--- /dev/null"),
+                "apply_patch only changes a file that exists. Create a file with write_file."
+            );
+            ensure!(
+                !line.starts_with("+++ /dev/null"),
+                "apply_patch cannot delete a file. Delete it with the shell tool."
+            );
             // Skip standard diff headers before the first hunk.
             if line.starts_with("--- ")
                 || line.starts_with("+++ ")

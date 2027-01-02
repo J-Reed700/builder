@@ -166,6 +166,30 @@ impl WorkspacePolicy {
     }
 }
 
+/// Remove `dir` when it and every folder in it hold no files. A file or link
+/// anywhere inside leaves everything in place.
+fn remove_empty_tree(dir: &Path) -> Result<()> {
+    fn folders(dir: &Path, found: &mut Vec<PathBuf>) -> Result<()> {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            ensure!(
+                entry.file_type()?.is_dir(),
+                "It holds `{}`",
+                entry.file_name().display()
+            );
+            folders(&entry.path(), found)?;
+        }
+        found.push(dir.to_path_buf());
+        Ok(())
+    }
+    let mut found = Vec::new();
+    folders(dir, &mut found)?;
+    for folder in found {
+        std::fs::remove_dir(folder)?;
+    }
+    Ok(())
+}
+
 impl Workspace {
     /// A view of `root` that can only read: [`Self::execute`] refuses every
     /// mutating action and every shell command, so nothing that holds one can
@@ -437,6 +461,11 @@ impl Workspace {
         ensure!(bytes.len() as u64 <= MAX_FILE, "Restore exceeds 2 MiB");
         let resolved = self.validate_restore_target(relative_path)?;
         let _lock = self.write_lock()?;
+        if std::fs::symlink_metadata(&resolved).is_ok_and(|meta| meta.is_dir()) {
+            remove_empty_tree(&resolved).with_context(|| {
+                format!("`{relative_path}` is now a folder that still holds something")
+            })?;
+        }
         let warning = self
             .atomic_write_file(
                 &resolved,
@@ -770,8 +799,16 @@ impl Workspace {
                 todos.receipt()
             }
             Action::WriteFile { path, content } => {
-                self.mutate_file(path, mutations, |_| Ok(PlannedWrite::direct(content)))
-                    .await?
+                self.mutate_file(path, mutations, |resolved| {
+                    Ok(match edit::with_crlf_of(resolved, content) {
+                        Some(content) => PlannedWrite::with_change_note(
+                            content,
+                            Some("kept the file's CRLF line endings"),
+                        ),
+                        None => PlannedWrite::direct(content),
+                    })
+                })
+                .await?
             }
             Action::EditFile {
                 path,
@@ -1154,5 +1191,20 @@ mod tests {
         );
         let backup_abs = validate_backup_path(workspace.root(), &backup_rel).unwrap();
         assert_eq!(std::fs::read(&backup_abs).unwrap(), b"restored bytes");
+    }
+
+    #[test]
+    fn a_restored_file_replaces_an_empty_folder_but_never_a_used_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = Workspace::unenforced(temp.path()).unwrap();
+        std::fs::create_dir_all(temp.path().join("a/b/c")).unwrap();
+        workspace.restore_file_bytes("a", b"back").unwrap();
+        assert_eq!(std::fs::read(temp.path().join("a")).unwrap(), b"back");
+
+        std::fs::create_dir_all(temp.path().join("d/empty")).unwrap();
+        std::fs::write(temp.path().join("d/mine"), "x").unwrap();
+        assert!(workspace.restore_file_bytes("d", b"back").is_err());
+        assert!(temp.path().join("d/mine").exists());
+        assert!(temp.path().join("d/empty").exists());
     }
 }

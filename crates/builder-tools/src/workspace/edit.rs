@@ -9,10 +9,11 @@ use super::{
     paths::verify_no_symlink_ancestors,
     truncate,
 };
-use crate::safe_io;
+use crate::{safe_io, security::redact::redact_secrets};
 use anyhow::{Result, ensure};
 use fs2::FileExt;
 use std::{
+    borrow::Cow,
     io::Write,
     path::{Path, PathBuf},
 };
@@ -117,7 +118,7 @@ impl Workspace {
         match std::fs::symlink_metadata(path) {
             Ok(meta) => {
                 ensure!(!meta.file_type().is_symlink(), "{SYMLINK_ERR}");
-                ensure!(meta.is_file(), "Not a regular file");
+                safe_io::ensure_regular(&meta)?;
                 ensure!(meta.len() <= MAX_FILE, "{SIZE_ERR}");
                 if meta.len() == content.len() as u64
                     && let Some(existing) =
@@ -160,6 +161,7 @@ impl Workspace {
                     expected.is_some_and(|hash| hash == current_hash),
                     "File changed since it was read (or has not been read in this workspace); refusing to overwrite newer contents. Read the current file and retry."
                 );
+                ensure_no_secret_lost(&current, content)?;
                 before_sha256 = Some(current_hash);
                 backup = Some(backups::create_backup(&self.root, &current)?);
                 true
@@ -288,6 +290,38 @@ impl Workspace {
     }
 }
 
+/// Refuse a write that puts a redaction marker where the file has the secret:
+/// the tools show `[REDACTED:…]` in its place, so a model that writes a file
+/// back from what it read would replace the real value.
+fn ensure_no_secret_lost(current: &[u8], content: &str) -> Result<()> {
+    const MARKER: &str = "[REDACTED:";
+    let markers = |text: &str| text.matches(MARKER).count();
+    let written = markers(content);
+    if written == 0 {
+        return Ok(());
+    }
+    let current = String::from_utf8_lossy(current);
+    let hidden = |text: &str| markers(&redact_secrets(text)).saturating_sub(markers(text));
+    ensure!(
+        written <= markers(&current) || hidden(content) >= hidden(&current),
+        "Refusing to write: `{MARKER}…]` stands for a secret this file contains, and writing it would replace the real value. Change only the other lines, with edit_file or apply_patch, and leave the lines that show `{MARKER}` out of the edit."
+    );
+    Ok(())
+}
+
+/// `content` with the line endings of the file it replaces, when that file
+/// ends every line with CRLF and `content` none: the tools never show a
+/// file's line endings, so the model cannot have meant to change them.
+pub(super) fn with_crlf_of(path: &Path, content: &str) -> Option<String> {
+    if content.contains('\r') || !content.contains('\n') {
+        return None;
+    }
+    let current = read_regular_file_bounded(path, MAX_FILE, "symlink", "size").ok()??;
+    let current = String::from_utf8_lossy(&current);
+    let lines = current.matches('\n').count();
+    (lines > 0 && current.matches("\r\n").count() == lines).then(|| content.replace('\n', "\r\n"))
+}
+
 /// Updated file content plus an optional note when a non-exact fuzzy matching
 /// tier (Tier 2–4) was used so the tool receipt reports it transparently.
 pub(super) struct ReplaceOutcome {
@@ -296,7 +330,7 @@ pub(super) struct ReplaceOutcome {
 }
 
 /// Replace text using a strict, deterministic 4-tier matching cascade:
-/// 1. Exact byte match (unique unless `all`).
+/// 1. Exact byte match (unique unless `all`). New lines take the file's CRLF.
 /// 2. CRLF↔LF normalized match, preserving each untouched line's original line
 ///    ending byte-for-byte even in mixed-EOL files.
 /// 3. Trailing-whitespace-tolerant line-window match (unique unless `all`).
@@ -318,15 +352,21 @@ pub(super) fn replace_with_note(
     );
     // Tier 1: Exact byte match.
     let matches = content.matches(old).count();
+    let bare_lf = |text: &str| text.matches('\n').count() > text.matches("\r\n").count();
+    let written = if bare_lf(new) && !bare_lf(old) && dominant_eol(content) == "\r\n" {
+        Cow::Owned(new.replace("\r\n", "\n").replace('\n', "\r\n"))
+    } else {
+        Cow::Borrowed(new)
+    };
     if all && matches > 0 {
         return Ok(ReplaceOutcome {
-            content: content.replace(old, new),
+            content: content.replace(old, &written),
             match_note: None,
         });
     }
     if matches == 1 {
         return Ok(ReplaceOutcome {
-            content: content.replacen(old, new, 1),
+            content: content.replacen(old, &written, 1),
             match_note: None,
         });
     }
@@ -817,5 +857,30 @@ mod tests {
                     .contains("symlink rejected")
             );
         }
+    }
+
+    #[test]
+    fn writing_a_redaction_marker_over_the_secret_it_hides_is_refused() {
+        let current = "API_KEY=sk-abcdefghijklmnopqrstuvwxyz123456\nDEBUG=1\n";
+        let shown = crate::security::redact::redact_secrets(current).into_owned();
+        assert!(shown.contains("[REDACTED:"), "{shown}");
+        let written = shown.replace("DEBUG=1", "DEBUG=0");
+        assert!(ensure_no_secret_lost(current.as_bytes(), &written).is_err());
+        // The secret kept, or a file about redaction, is an ordinary write.
+        let kept = current.replace("DEBUG=1", "DEBUG=0");
+        ensure_no_secret_lost(current.as_bytes(), &kept).unwrap();
+        ensure_no_secret_lost(b"", "Tools show [REDACTED:key].\n").unwrap();
+        ensure_no_secret_lost(b"See [REDACTED:key].\n", "Now [REDACTED:key]!\n").unwrap();
+    }
+
+    #[test]
+    fn a_rewritten_file_keeps_crlf_only_when_every_line_had_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("a.txt");
+        std::fs::write(&path, "one\r\ntwo\r\n").unwrap();
+        assert_eq!(with_crlf_of(&path, "1\n2\n").as_deref(), Some("1\r\n2\r\n"));
+        assert_eq!(with_crlf_of(&path, "1\r\n2\n"), None);
+        std::fs::write(&path, "one\r\ntwo\n").unwrap();
+        assert_eq!(with_crlf_of(&path, "1\n2\n"), None);
     }
 }

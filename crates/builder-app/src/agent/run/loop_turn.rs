@@ -12,6 +12,7 @@ use crate::agent::{
     allowance::OutputAllowance,
     calibration::{Calibration, RequestSize},
     execution::{ToolRunPolicy, WorkflowHandoffSignal},
+    guard::{MAX_REPEATED_ROUNDS, repeated_rounds},
     instructions::ReportedWarnings,
     pending,
     request::{PreparedRequest, RequestContext},
@@ -55,6 +56,7 @@ pub(super) struct Turn<'t, 'a, P, S> {
 
 impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
     pub(super) async fn run(mut self) -> Result<()> {
+        let mut journal_start = None;
         for round in 0.. {
             if self
                 .access
@@ -86,6 +88,14 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
             }
             let history = self.store.history_messages(&self.access.agent().session)?;
             let outcomes = self.store.tool_outcomes(&self.access.agent().session)?;
+            // Counted from where this run began, so that /retry gets going again.
+            let start = *journal_start.get_or_insert(history.len());
+            let recent = &history[start.min(history.len())..];
+            if repeated_rounds(recent, &outcomes) >= MAX_REPEATED_ROUNDS {
+                bail!(
+                    "Stopped: the last {MAX_REPEATED_ROUNDS} model rounds only repeated earlier calls and got the same results. The work is saved; /retry continues it, and a message can point the model elsewhere."
+                );
+            }
             let (facts, mut round_plan) = Box::pin(self.plan_round(&history, &outcomes)).await?;
 
             let effective_context_tokens = self.access.agent().effective_context().await;

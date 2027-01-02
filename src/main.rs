@@ -15,7 +15,28 @@ use std::io::{self, IsTerminal};
 /// the agent's deep futures overflow in a debug build.
 const MAIN_STACK: usize = 8 * 1024 * 1024;
 
+/// End quietly when what reads the output has closed it, as in
+/// `buildog sessions | head -1`. The standard library panics on that write.
+fn exit_on_closed_pipe() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        let closed = panic
+            .payload()
+            .downcast_ref::<String>()
+            .is_some_and(|said| {
+                said.starts_with("failed printing to std")
+                    && (said.contains("Broken pipe") || said.contains("pipe is being closed"))
+            });
+        if closed {
+            // What a shell shows for a program that SIGPIPE ended.
+            std::process::exit(141);
+        }
+        report(panic);
+    }));
+}
+
 fn main() {
+    exit_on_closed_pipe();
     let main = std::thread::Builder::new()
         .name("main".to_owned())
         .stack_size(MAIN_STACK)
@@ -83,6 +104,7 @@ async fn app(cli: Cli) -> Result<()> {
         );
     }
     let (mut config, mut baseline) = Config::load_with_baseline(&config_home)?;
+    ui::theme::start_with_saved(config.theme.as_deref());
     if let Some(Command::Remote {
         command,
         listen,

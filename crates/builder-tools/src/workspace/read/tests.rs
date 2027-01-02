@@ -276,3 +276,29 @@ fn oversized_single_line_bounds_ram_and_still_hashes_and_validates_full_line() {
     let err = workspace.source_hash("bad_tail.txt").unwrap_err();
     assert!(err.to_string().contains("not text"), "{err}");
 }
+
+#[test]
+fn a_search_names_the_source_files_it_could_not_read_to_the_end() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::write(root.join("ok.c"), "int plain;\n").unwrap();
+    std::fs::write(
+        root.join("latin.c"),
+        b"int first;\n/* caf\xe9 */\nint needle;\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("blob.bin"), b"\x00\x01\xff\xfe").unwrap();
+    let workspace = Workspace::unenforced(root).unwrap();
+    for query in ["needle", "plain"] {
+        let found = workspace
+            .search_files(query, None, false, false, 0)
+            .unwrap();
+        assert!(found.contains("Not fully searched"), "{found}");
+        assert!(found.contains("latin.c"), "{found}");
+        assert!(!found.contains("blob.bin"), "{found}");
+    }
+    let found = workspace
+        .search_files("plain", Some("ok.c"), false, false, 0)
+        .unwrap();
+    assert!(!found.contains("Not fully searched"), "{found}");
+}

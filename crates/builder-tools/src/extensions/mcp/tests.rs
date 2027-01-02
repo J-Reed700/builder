@@ -1152,3 +1152,38 @@ async fn a_sandboxed_server_gets_the_egress_proxy_and_only_what_its_entry_adds()
     });
     assert_eq!(report(&cfg, &policy).await, "proxy=no direct=yes cache=no");
 }
+
+#[test]
+fn one_bad_server_is_skipped_by_name_and_the_others_load() {
+    let raw = r#"{"mcpServers": {
+        "my server!": {"command": "a"},
+        "broken": {"command": "a", "timeout_secs": "soon"},
+        "off": {"command": "a", "disabled": true},
+        "old": {"type": "sse", "url": "https://mcp.example.com/sse", "note": 1},
+        "good": {"command": "a"}
+    }}"#;
+    let config = McpConfig::from_json_valid_servers(raw).unwrap();
+    let names: Vec<_> = config.mcp_servers.keys().map(String::as_str).collect();
+    assert_eq!(names, ["good", "off", "old"]);
+    assert!(!config.mcp_servers["off"].enabled);
+    let warnings = config.warnings().join("\n");
+    for named in ["my server!", "broken", "`note`"] {
+        assert!(warnings.contains(named), "{named}: {warnings}");
+    }
+    assert!(McpConfig::from_json(raw).is_err());
+}
+
+#[tokio::test]
+async fn a_server_that_does_not_start_is_reported_and_not_retried_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let config =
+        McpConfig::from_json(r#"{"mcpServers": {"gone": {"command": "/nonexistent/mcp-server"}}}"#)
+            .unwrap();
+    let manager = McpManager::new(dir.path().to_path_buf(), config);
+    assert!(manager.tool_definitions().await.is_empty());
+    let problems = manager.problems().await;
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].1.contains("gone"), "{problems:?}");
+    assert!(manager.tool_definitions().await.is_empty());
+    assert_eq!(manager.problems().await, problems);
+}

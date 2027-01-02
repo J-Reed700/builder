@@ -63,6 +63,8 @@ pub(super) struct Chat<'a> {
     /// A delivery of subagent reports that failed waits for the person's next
     /// input before it is tried again, rather than failing at every prompt.
     deliveries_held: bool,
+    /// The theme saved for later starts ([`Self::save_theme`]).
+    theme: &'static str,
     /// Session locks acquired for sessions created via `/fork` during this chat.
     fork_locks: Vec<builder_store::SessionGuard>,
     /// Full-screen Ratatui + TachyonFX workspace guard (active whenever `!plain`).
@@ -181,6 +183,7 @@ impl<'a> Chat<'a> {
             editor: Composer::default(),
             plain,
             deliveries_held: false,
+            theme: ui::theme::current_preset().name(),
             fork_locks: Vec::new(),
             tui_session,
         })
@@ -226,6 +229,8 @@ impl<'a> Chat<'a> {
             .wait_until_idle(std::time::Duration::from_secs(5))
             .await;
         maintenance::stop(&mut self.idle_work).await;
+        // A click on the theme's name changes it without a command.
+        self.save_theme();
         let _ = self.agent.run_session_end_hooks().await;
         if let Err(error) = self.state.save_state(self.store, self.agent) {
             report(&error);
@@ -481,7 +486,11 @@ impl<'a> Chat<'a> {
                 SlashCommand::Compact => self.compact().await,
                 SlashCommand::Clear => self.clear().await,
                 // An automated workflow the paused turn was in goes on.
-                SlashCommand::Retry => self.drive().await,
+                SlashCommand::Retry => match self.turn_waits() {
+                    Ok(true) => self.drive().await,
+                    Ok(false) => tui::out::println("There is no paused turn to retry."),
+                    Err(error) => report(&error),
+                },
                 SlashCommand::Schedule(raw) => {
                     use crate::commands::schedules;
                     reported(schedules::parse_slash(raw).and_then(|args| {
@@ -956,9 +965,20 @@ impl<'a> Chat<'a> {
         }
     }
 
+    /// Whether the conversation ends in a turn that is not finished.
+    fn turn_waits(&self) -> Result<bool> {
+        let messages = self.store.messages(&self.agent.session)?;
+        Ok(builder_app::agent::pending(&messages))
+    }
+
     /// `/cancel`: the turn left pending is closed.
     async fn cancel(&mut self) {
         self.pause_upkeep().await;
+        match self.turn_waits() {
+            Ok(true) => {}
+            Ok(false) => return tui::out::println("There is no paused turn to cancel."),
+            Err(error) => return report(&error),
+        }
         let cancelled = self.store.interrupt_turn(&self.agent.session, None);
         if let Ok(uncertain) = &cancelled {
             if tui::is_active() {
@@ -1059,7 +1079,27 @@ impl<'a> Chat<'a> {
         self.send(sent).await;
     }
 
-    fn handle_theme_command(&self, args: &str) {
+    /// Keep the theme chosen here, by `/theme` or by its key, for later starts.
+    fn save_theme(&mut self) {
+        let theme = ui::theme::current_preset().name();
+        if self.theme == theme {
+            return;
+        }
+        self.theme = theme;
+        let saved = self
+            .state
+            .config
+            .update(&self.state.config_home, None, |latest| {
+                latest.theme = Some(theme.to_owned());
+                Ok(())
+            });
+        match saved {
+            Ok(((), warning)) => crate::commands::config::report_unflushed(warning),
+            Err(error) => report(&error.context("The theme is not saved for later starts")),
+        }
+    }
+
+    fn handle_theme_command(&mut self, args: &str) {
         let name = args.trim();
         if name.is_empty() {
             let active = ui::theme::current_preset();
@@ -1094,6 +1134,7 @@ impl<'a> Chat<'a> {
                     preset.label(),
                     preset.name()
                 ));
+                self.save_theme();
             }
             None => {
                 let available = ui::theme::ThemePreset::ALL

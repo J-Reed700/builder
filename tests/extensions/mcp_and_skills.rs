@@ -491,8 +491,9 @@ for line in sys.stdin:
             .filter_map(|t| t["function"]["name"].as_str())
             .collect();
         assert!(offered_names.contains(&"read_skill"), "{offered_names:?}");
+        // Always refused here, so neither offered nor its server started.
         assert!(
-            offered_names.contains(&"mcp__demo__greet"),
+            !offered_names.contains(&"mcp__demo__greet"),
             "{offered_names:?}"
         );
     }

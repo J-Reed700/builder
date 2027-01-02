@@ -8,7 +8,7 @@ use axum::{
     http::{HeaderValue, Method, StatusCode, header::CONTENT_TYPE},
     response::{IntoResponse, Response},
 };
-use builder_remote_protocol::{GatewayMessage, MAX_REQUEST_BODY};
+use builder_remote_protocol::{GatewayMessage, MAX_WIRE_MESSAGE, RUN_PATH, max_request_body};
 use std::sync::Arc;
 use tokio::sync::oneshot;
 use uuid::Uuid;
@@ -26,6 +26,10 @@ impl Drop for PendingResponse<'_> {
         locked(&self.shared.pending).remove(self.request_id);
     }
 }
+
+/// Room in a wire message for what surrounds a request's body: its id, method
+/// and path (at most 2048 bytes, escaped).
+const WIRE_ENVELOPE: usize = 15 * 1024;
 
 pub(super) async fn proxy(State(shared): State<Arc<Shared>>, request: Request) -> Response {
     let owner = match identity(request.headers(), peer_ip(request.extensions()), &shared) {
@@ -55,18 +59,28 @@ pub(super) async fn proxy(State(shared): State<Arc<Shared>>, request: Request) -
     if path.len() > 2048 {
         return problem(StatusCode::URI_TOO_LONG, "Remote API path is too long");
     }
-    let body = match to_bytes(request.into_body(), MAX_REQUEST_BODY).await {
+    let too_large = if request.uri().path() == RUN_PATH {
+        "This message is too large for the gateway. Attach fewer or smaller images."
+    } else {
+        "Remote API body is too large"
+    };
+    let body = match to_bytes(request.into_body(), max_request_body(&path)).await {
         Ok(body) => match String::from_utf8(body.to_vec()) {
             Ok(body) => body,
             Err(_) => return problem(StatusCode::BAD_REQUEST, "Remote API body must be UTF-8"),
         },
         Err(_) => {
-            return problem(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "Remote API body is too large",
-            );
+            return problem(StatusCode::PAYLOAD_TOO_LARGE, too_large);
         }
     };
+    // Escaped in the frame that carries it, text can take several times its
+    // size. A frame over the limit would end the host's connection.
+    let on_wire = |body: &str| serde_json::to_string(body).map_or(usize::MAX, |text| text.len());
+    if body.len() * 6 > MAX_WIRE_MESSAGE - WIRE_ENVELOPE
+        && on_wire(&body) > MAX_WIRE_MESSAGE - WIRE_ENVELOPE
+    {
+        return problem(StatusCode::PAYLOAD_TOO_LARGE, too_large);
+    }
     // Under the device's lock, so a host unpaired or paired anew meanwhile is
     // never sent a request on the connection it had before.
     let connection = {

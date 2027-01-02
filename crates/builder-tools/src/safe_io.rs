@@ -74,6 +74,13 @@ pub(crate) fn read_retry_eintr(reader: &mut impl Read, buf: &mut [u8]) -> io::Re
     }
 }
 
+/// Refuse what is not a regular file, saying so when it is a directory.
+pub(crate) fn ensure_regular(meta: &Metadata) -> Result<()> {
+    ensure!(!meta.is_dir(), "Is a directory, not a file");
+    ensure!(meta.is_file(), "Not a regular file");
+    Ok(())
+}
+
 /// Open `path` with `O_NOFOLLOW` and verify the opened handle still refers to
 /// the exact regular file described by `validated`, within optional `max_bytes`.
 pub(crate) fn open_validated_file(
@@ -90,7 +97,7 @@ pub(crate) fn open_validated_file(
     };
     let opened = file.metadata()?;
     ensure!(same_file(validated, &opened), "{changed_err}");
-    ensure!(opened.is_file(), "Not a regular file");
+    ensure_regular(&opened)?;
     if let Some(limit) = max_bytes {
         ensure!(opened.len() <= limit, "{size_err}");
     }
@@ -105,12 +112,14 @@ pub(crate) fn open_regular_file_no_follow(
     max_bytes: Option<u64>,
     size_err: &str,
 ) -> Result<(File, Metadata)> {
-    let link_meta =
-        std::fs::symlink_metadata(path).map_err(|_| anyhow::anyhow!("Not a regular file"))?;
-    ensure!(
-        !link_meta.file_type().is_symlink() && link_meta.is_file(),
-        "Not a regular file"
-    );
+    let link_meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            bail!("File not found: {}", path.display())
+        }
+        Err(err) => return Err(err).context("Cannot open source file"),
+    };
+    ensure_regular(&link_meta)?;
     if let Some(limit) = max_bytes {
         ensure!(link_meta.len() <= limit, "{size_err}");
     }

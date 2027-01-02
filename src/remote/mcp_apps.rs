@@ -961,6 +961,7 @@ mod tests {
                     role_pending: false,
                     stall_handoff: 0,
                     workflow: None,
+                    ..RoutingRecord::default()
                 },
             )
             .unwrap();
@@ -1128,6 +1129,7 @@ mod tests {
                     role_pending: false,
                     stall_handoff: 0,
                     workflow: None,
+                    ..RoutingRecord::default()
                 };
                 store.save_routing(session, &record).unwrap();
             }),

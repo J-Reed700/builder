@@ -46,7 +46,18 @@ impl MemoryRuntime {
         workspace: &Workspace,
         query: &str,
     ) -> Result<Value> {
-        self.search_with_thresholds(store, workspace, query, 0, 0)
+        self.search_scope(store, workspace, &Self::scope(workspace), query)
+            .await
+    }
+    /// Search the notes kept under `scope`, [`Self::scope`] or `@user`.
+    pub async fn search_scope(
+        &self,
+        store: &dyn MemoryReader,
+        workspace: &Workspace,
+        scope: &str,
+        query: &str,
+    ) -> Result<Value> {
+        self.search_with_thresholds(store, workspace, scope, query, 0, 0)
             .await
     }
     pub async fn search_with_settings(
@@ -59,6 +70,7 @@ impl MemoryRuntime {
         self.search_with_thresholds(
             store,
             workspace,
+            &Self::scope(workspace),
             query,
             settings.memory_min_similarity_percent,
             settings.memory_min_margin_percent,
@@ -69,17 +81,17 @@ impl MemoryRuntime {
         &self,
         store: &dyn MemoryReader,
         workspace: &Workspace,
+        scope: &str,
         query: &str,
         minimum_similarity_percent: usize,
         minimum_margin_percent: usize,
     ) -> Result<Value> {
         ensure!(query.len() <= 4000, "Memory query exceeds 4000 bytes");
-        let scope = Self::scope(workspace);
-        let memories = store.memory_list(&scope)?;
+        let memories = store.memory_list(scope)?;
         let (keywords, vector) = if memories.is_empty() {
             (Vec::new(), None)
         } else {
-            let keywords = store.memory_keywords(&scope, query)?;
+            let keywords = store.memory_keywords(scope, query)?;
             let vector = self.embeddings.embed(query, true).await;
             (keywords, vector)
         };
@@ -88,7 +100,7 @@ impl MemoryRuntime {
             workspace,
             query,
             RankInput {
-                scope: &scope,
+                scope,
                 memories,
                 keywords,
                 vector,
@@ -217,8 +229,10 @@ impl MemoryRuntime {
             if score == 0.0 && has_query {
                 continue;
             }
-            let fresh = Self::fresh(&cached_store, workspace, &memory, &mut hashes);
-            let entry = if fresh {
+            let entry = if scope == "@user" {
+                // The person's own words cite no source that could change.
+                json!({"freshness":"saved by the user","memory":memory})
+            } else if Self::fresh(&cached_store, workspace, &memory, &mut hashes) {
                 json!({"freshness":"source_versions_match; interpretation is model-derived","memory":memory})
             } else {
                 json!({"key":memory.key,"revision":memory.revision,"freshness":"stale_or_rewound: location lead only; re-read before relying on this finding","paths":memory.evidence.iter().map(|e|&e.path).collect::<Vec<_>>()})

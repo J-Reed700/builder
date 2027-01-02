@@ -3,7 +3,10 @@
 //! itself lives in [`builder_app::agent::permissions`].
 
 use builder::terminal::{
-    input::layout,
+    input::{
+        layout,
+        plain::{PlainLine, read_line},
+    },
     tui::{self, events, state::ApprovalModalState},
     ui::{self, diff, theme},
 };
@@ -555,10 +558,13 @@ pub(super) enum Line {
 fn read_line_cooked(prompt: &str) -> Line {
     eprint!("  {} ", theme::muted(prompt));
     let _ = io::stderr().flush();
-    let mut text = String::new();
-    match io::stdin().read_line(&mut text) {
-        Ok(read) if read > 0 => Line::Text(text),
-        _ => Line::Cancelled,
+    match read_line() {
+        Ok(PlainLine::Text(text)) => Line::Text(text),
+        Ok(PlainLine::Interrupted) => {
+            eprintln!();
+            Line::Interrupted
+        }
+        Ok(PlainLine::End) | Err(_) => Line::Cancelled,
     }
 }
 

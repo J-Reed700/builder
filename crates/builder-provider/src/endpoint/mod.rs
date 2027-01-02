@@ -416,6 +416,7 @@ mod tests {
             Endpoint::new(Profile {
                 base_url: url.into(),
                 model: "m".into(),
+                api_key: Some(builder_config::Secret::Literal("test".into())),
                 ..Profile::default()
             })
             .unwrap()

@@ -1,6 +1,9 @@
 //! Shared command surface for shell and interactive clients.
 use anyhow::{Context, Result, ensure};
-use builder::terminal::ui::{self, panel};
+use builder::terminal::{
+    tui::out,
+    ui::{self, panel},
+};
 use builder_config::Config;
 use builder_core::domain::schedule::{
     Access, CadenceInput, Definition, Run, Schedule, ScheduleRepository, ScheduleState,
@@ -20,7 +23,7 @@ pub struct ScheduleArgs {
 }
 #[derive(Debug, Subcommand)]
 pub enum ScheduleCommand {
-    /// Create a scheduled task (runs via `builder daemon`).
+    /// Create a scheduled task (runs via `buildog daemon`).
     Add(Add),
     /// List saved schedules and daemon status.
     List,
@@ -234,9 +237,9 @@ pub fn handle(
         }
     };
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&value)?);
+        out::println(serde_json::to_string_pretty(&value)?);
     } else {
-        println!("{}", render(&value));
+        out::println(render(&value));
     }
     Ok(())
 }

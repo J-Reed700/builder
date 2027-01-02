@@ -48,8 +48,20 @@ const MAX_DISCOVERED_SKILLS: usize = 256;
 const MAX_COMPANION_FILES: usize = 64;
 /// Maximum subdirectory recursion depth inside `scripts/`, `references/`, `examples/`.
 const MAX_COMPANION_DEPTH: usize = 4;
-/// Companion resource subdirectories scanned for a loaded skill.
-const COMPANION_DIRS: &[&str] = &["scripts", "references", "examples"];
+/// Companion resource subdirectories scanned for a loaded skill, beside the
+/// files next to its `SKILL.md`.
+const COMPANION_DIRS: &[&str] = &[
+    "scripts",
+    "references",
+    "reference",
+    "examples",
+    "templates",
+    "assets",
+    "resources",
+];
+/// Longest path shown for a skill: the model runs its scripts by it, so it is
+/// cut only when no real path is that long.
+const MAX_DISPLAY_PATH_BYTES: usize = 4096;
 
 /// Discovery root precedence for a skill (higher variants override lower ones).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -144,7 +156,7 @@ pub fn read_skill_tool_definition() -> Value {
         "type": "function",
         "function": {
             "name": "read_skill",
-            "description": "Load the full SKILL.md instructions for an available skill by name. The result lists companion files (scripts/, references/, examples/); pass one of those paths as `file` to read it.",
+            "description": "Load the full SKILL.md instructions for an available skill by name. The result lists its companion files (beside SKILL.md, or in folders such as scripts/ and references/); pass one of those paths as `file` to read it.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -477,8 +489,12 @@ impl SkillRegistry {
             )
             .into_owned();
 
-            let display_path =
-                catalog_item(&format_display_path(&skill_file, workspace_root, scope));
+            let display_path = clip_marked(
+                &collapse_whitespace(&format_display_path(&skill_file, workspace_root, scope)),
+                MAX_DISPLAY_PATH_BYTES,
+                ELLIPSIS,
+            )
+            .into_owned();
             let metadata = SkillMetadata {
                 name: name.clone(),
                 description: safe_desc,
@@ -621,7 +637,16 @@ fn list_companion_files(skill_dir: &Path) -> Vec<String> {
     let Ok(canonical_skill_dir) = dunce::canonicalize(skill_dir) else {
         return Vec::new();
     };
-    let mut found = Vec::new();
+    let mut found: Vec<String> = std::fs::read_dir(&canonical_skill_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| !name.starts_with('.') && !name.eq_ignore_ascii_case("SKILL.md"))
+        .collect();
+    found.sort();
+    found.truncate(MAX_COMPANION_FILES);
     for subdir_name in COMPANION_DIRS {
         let subdir = canonical_skill_dir.join(subdir_name);
         match std::fs::symlink_metadata(&subdir) {

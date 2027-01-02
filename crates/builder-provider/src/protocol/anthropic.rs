@@ -82,7 +82,10 @@ fn text_block(text: &str) -> Value {
 fn is_ephemeral_runtime_block(block: &Value) -> bool {
     block["type"] == "text"
         && block["text"].as_str().is_some_and(|text| {
-            builder_core::domain::markers::is_runtime_note(text) || text.starts_with("<system>\n")
+            use builder_core::domain::markers::{WORKFLOW_PREFIX, is_runtime_note};
+            // A workflow's notes are saved with the conversation, so they repeat.
+            is_runtime_note(text) && !text.starts_with(WORKFLOW_PREFIX)
+                || text.starts_with("<system>\n")
         })
 }
 

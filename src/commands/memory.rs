@@ -1,6 +1,9 @@
 use crate::cli::{Cli, MemoryCommand};
 use anyhow::{Context, Result};
-use builder::terminal::ui::{self, memory as memory_ui, panel};
+use builder::terminal::{
+    tui::out,
+    ui::{self, memory as memory_ui, panel},
+};
 use builder_app::memory::{
     MemoryRuntime,
     ops::{Memories, MemoryError, Scope, StoreMemories},
@@ -28,9 +31,9 @@ impl Output {
 
     pub(crate) fn print(&self, json: bool) -> Result<()> {
         if json {
-            println!("{}", ui::safe(&serde_json::to_string_pretty(&self.json)?));
+            out::println(ui::safe(&serde_json::to_string_pretty(&self.json)?));
         } else {
-            print!("\n{}", self.panel);
+            out::println(format!("\n{}", self.panel.trim_end_matches('\n')));
         }
         Ok(())
     }
@@ -81,17 +84,19 @@ pub(crate) async fn execute(
                 Err(error) => return Err(error.into()),
             }
         }
-        MemoryCommand::Search { query } => {
+        MemoryCommand::Search { query, user } => {
             let query = query.join(" ");
             let runtime =
                 MemoryRuntime::from_config(config)?.unwrap_or_else(MemoryRuntime::lexical);
-            let result = notes.search(&runtime, &query).await?;
+            let result = notes
+                .search(&runtime, Scope::from_user_flag(*user), &query)
+                .await?;
             Output::new(
                 result.raw.clone(),
                 memory_ui::search(&query, &result, width),
             )
         }
-        MemoryCommand::Remember { key, text } => {
+        MemoryCommand::Remember { key, text, user: _ } => {
             let saved = notes.remember(key, &text.join(" "))?;
             Output::new(
                 serde_json::json!(&saved),
@@ -296,7 +301,7 @@ fn extraction_profile(
 
 pub(crate) async fn setup_local_memory(config: &mut Config, home: &Path) -> Result<()> {
     let directory = home.join("models").join("all-MiniLM-L6-v2");
-    eprintln!("Preparing local embeddings (~91 MB download on first setup)…");
+    out::eprintln("Preparing local embeddings (~91 MB download on first setup)…");
     tokio::time::timeout(
         std::time::Duration::from_secs(300),
         builder_embedding::install(&directory),

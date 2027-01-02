@@ -547,6 +547,7 @@ pub fn set_theme_preset(preset: ThemePreset) {
 pub fn set_approval_modal(modal: Option<ApprovalModalState>) {
     with_active(|active| {
         active.state.modal = modal.map(ModalState::Approval);
+        active.state.composer.popup_rows.clear();
         if active.state.modal.is_none() {
             active.screen.invalidate();
         }
@@ -558,6 +559,7 @@ pub fn set_approval_modal(modal: Option<ApprovalModalState>) {
 pub fn set_ask_user_modal(modal: Option<AskUserModalState>) {
     with_active(|active| {
         active.state.modal = modal.map(ModalState::AskUser);
+        active.state.composer.popup_rows.clear();
         if active.state.modal.is_none() {
             active.screen.invalidate();
         }

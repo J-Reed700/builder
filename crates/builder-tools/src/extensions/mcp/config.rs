@@ -1,10 +1,15 @@
 //! MCP server configuration loading, merging, validation, and tool name namespacing.
 
-use crate::safe_io;
+use crate::{safe_io, security::redact::redact_secrets};
 use anyhow::{Context, Result, bail, ensure};
 use builder_config::{Gated, SandboxConfig, Secret, trust::MCP_FILE};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fmt, path::Path, time::Duration};
+use std::{
+    collections::{BTreeMap, btree_map::Entry},
+    fmt,
+    path::Path,
+    time::Duration,
+};
 use url::Url;
 
 /// Preferred MCP JSON-RPC protocol version advertised during `initialize`.
@@ -286,73 +291,60 @@ pub struct McpConfig {
 
 impl McpConfig {
     /// Parse and validate an `mcp.json` document from a JSON string.
+    ///
+    /// # Errors
+    /// A document that is not one, or any server in it that is not valid.
     pub fn from_json(raw: &str) -> Result<Self> {
-        let config: Self = serde_json::from_str(raw).context("Invalid MCP JSON configuration")?;
-        config.validate()?;
+        let (config, mut invalid) = Self::read(raw)?;
+        match invalid.is_empty() {
+            true => Ok(config),
+            false => Err(invalid.swap_remove(0).1),
+        }
+    }
+
+    /// Like [`Self::from_json`], leaving out a server that is not valid, with a
+    /// warning that names it: the others still work.
+    ///
+    /// # Errors
+    /// A document that is not an `mcp.json` at all.
+    pub fn from_json_valid_servers(raw: &str) -> Result<Self> {
+        let (mut config, invalid) = Self::read(raw)?;
+        for (name, error) in invalid {
+            config.warnings.push(format!(
+                "Skipped the MCP server {name:?}: {}",
+                redact_secrets(&format!("{error:#}"))
+            ));
+        }
         Ok(config)
+    }
+
+    /// The valid servers of a document, and why each of the others is not.
+    fn read(raw: &str) -> Result<(Self, Vec<(String, anyhow::Error)>)> {
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct Document {
+            #[serde(rename = "mcpServers", alias = "mcp_servers")]
+            mcp_servers: BTreeMap<String, serde_json::Value>,
+        }
+        let document: Document =
+            serde_json::from_str(raw).context("Invalid MCP JSON configuration")?;
+        let mut config = Self::default();
+        let mut invalid = Vec::new();
+        for (name, entry) in document.mcp_servers {
+            match read_server(&name, entry, &mut config.warnings) {
+                Ok(server) => {
+                    config.mcp_servers.insert(name, server);
+                }
+                Err(error) => invalid.push((name, error)),
+            }
+        }
+        Ok((config, invalid))
     }
 
     /// Validate all server names, transports, endpoints, headers, and invocations.
     pub fn validate(&self) -> Result<()> {
         for (name, server) in &self.mcp_servers {
-            validate_server_name(name)?;
-            match server.effective_transport() {
-                McpTransportKind::Stdio => {
-                    ensure!(
-                        server.url.is_none(),
-                        "MCP stdio server '{name}' cannot set both stdio transport and 'url'"
-                    );
-                    ensure!(
-                        !server.command.trim().is_empty() && server.command.len() <= 1024,
-                        "MCP server '{name}' command must be non-empty and at most 1024 bytes"
-                    );
-                    ensure!(
-                        server.args.len() <= 64 && server.args.iter().all(|a| a.len() <= 4096),
-                        "MCP server '{name}' arguments exceed bounds"
-                    );
-                    if let Some(sandbox) = &server.sandbox {
-                        ensure!(
-                            sandbox.enabled.is_none(),
-                            "MCP server '{name}' cannot set sandbox.enabled; only [sandbox] in the config turns the sandbox on or off"
-                        );
-                        sandbox.validate().with_context(|| {
-                            format!("MCP server '{name}' has invalid sandbox settings")
-                        })?;
-                    }
-                }
-                McpTransportKind::StreamableHttp | McpTransportKind::Sse => {
-                    ensure!(
-                        server.command.trim().is_empty(),
-                        "MCP remote server '{name}' cannot specify both 'url' and 'command'"
-                    );
-                    ensure!(
-                        server.sandbox.is_none(),
-                        "MCP remote server '{name}' cannot set 'sandbox'; it applies to a server started with 'command'"
-                    );
-                    let Some(url) = server.url.as_deref() else {
-                        bail!(
-                            "MCP remote server '{name}' requires a 'url' for {} transport",
-                            server.effective_transport().as_str()
-                        );
-                    };
-                    validate_http_url(url, &format!("MCP server '{name}' url"))?;
-                    ensure!(
-                        server.headers.len() <= MAX_HEADERS_PER_SERVER,
-                        "MCP server '{name}' exceeds {MAX_HEADERS_PER_SERVER} custom headers"
-                    );
-                    for (header_name, secret) in &server.headers {
-                        validate_header_name(header_name, name)?;
-                        secret.validate().with_context(|| {
-                            format!(
-                                "MCP server '{name}' has invalid header '{header_name}' secret reference"
-                            )
-                        })?;
-                    }
-                    if let Some(oauth) = &server.oauth {
-                        oauth.validate(name)?;
-                    }
-                }
-            }
+            validate_server(name, server)?;
         }
         Ok(())
     }
@@ -370,7 +362,6 @@ impl McpConfig {
     /// recorded in [`Self::warnings`]. So is a workspace server's `sandbox`: a
     /// repository, trusted or not, never loosens the user's sandbox.
     pub fn merge_workspace(&mut self, workspace_cfg: Self) {
-        use std::collections::btree_map::Entry;
         for (name, mut server) in workspace_cfg.mcp_servers {
             match self.mcp_servers.entry(name) {
                 Entry::Occupied(occupied) => {
@@ -391,6 +382,23 @@ impl McpConfig {
             }
         }
         self.warnings.extend(workspace_cfg.warnings);
+    }
+
+    /// Merge the servers a client, such as an editor over ACP, gave for one
+    /// session. They never replace a configured server.
+    pub fn merge_client(&mut self, client: Self) {
+        for (name, server) in client.mcp_servers {
+            match self.mcp_servers.entry(name) {
+                Entry::Occupied(taken) => self.warnings.push(format!(
+                    "Ignored the client's MCP server '{}': one with that name is configured already",
+                    taken.key()
+                )),
+                Entry::Vacant(free) => {
+                    free.insert(server);
+                }
+            }
+        }
+        self.warnings.extend(client.warnings);
     }
 
     /// Non-fatal warnings recorded when loading/merging MCP configuration.
@@ -420,7 +428,7 @@ impl McpConfig {
         }
 
         if let Some(raw) = workspace.text(format_args!("MCP config {MCP_FILE}"))? {
-            let cfg = Self::from_json(raw)
+            let cfg = Self::from_json_valid_servers(raw)
                 .with_context(|| format!("Failed to parse MCP config {MCP_FILE}"))?;
             combined.merge_workspace(cfg);
         }
@@ -441,6 +449,116 @@ impl McpConfig {
     pub fn is_empty(&self) -> bool {
         self.enabled_servers().next().is_none()
     }
+}
+
+/// One server of an `mcp.json`. Other clients' files are read as they are:
+/// `"disabled": true` turns a server off and `"type"` names its transport. A
+/// field that means nothing here is ignored with a warning.
+fn read_server(
+    name: &str,
+    mut entry: serde_json::Value,
+    warnings: &mut Vec<String>,
+) -> Result<McpServerConfig> {
+    const FIELDS: [&str; 10] = [
+        "command",
+        "args",
+        "env",
+        "url",
+        "transport",
+        "headers",
+        "oauth",
+        "sandbox",
+        "timeout_secs",
+        "enabled",
+    ];
+    if let Some(fields) = entry.as_object_mut() {
+        if let Some(disabled) = fields.remove("disabled") {
+            let disabled = disabled.as_bool().with_context(|| {
+                format!("MCP server '{name}' has a 'disabled' that is not true or false")
+            })?;
+            fields.entry("enabled").or_insert((!disabled).into());
+        }
+        if let Some(kind) = fields.remove("type") {
+            fields.entry("transport").or_insert(kind);
+        }
+        let unknown = fields
+            .keys()
+            .filter(|field| !FIELDS.contains(&field.as_str()))
+            .map(|field| format!("`{field}`"))
+            .collect::<Vec<_>>();
+        if !unknown.is_empty() {
+            warnings.push(format!(
+                "Ignored in MCP server '{name}', which has no such setting: {}",
+                unknown.join(", ")
+            ));
+        }
+    }
+    let server: McpServerConfig = serde_json::from_value(entry)
+        .with_context(|| format!("Invalid configuration of MCP server '{name}'"))?;
+    validate_server(name, &server)?;
+    Ok(server)
+}
+
+fn validate_server(name: &str, server: &McpServerConfig) -> Result<()> {
+    validate_server_name(name)?;
+    match server.effective_transport() {
+        McpTransportKind::Stdio => {
+            ensure!(
+                server.url.is_none(),
+                "MCP stdio server '{name}' cannot set both stdio transport and 'url'"
+            );
+            ensure!(
+                !server.command.trim().is_empty() && server.command.len() <= 1024,
+                "MCP server '{name}' command must be non-empty and at most 1024 bytes"
+            );
+            ensure!(
+                server.args.len() <= 64 && server.args.iter().all(|a| a.len() <= 4096),
+                "MCP server '{name}' arguments exceed bounds"
+            );
+            if let Some(sandbox) = &server.sandbox {
+                ensure!(
+                    sandbox.enabled.is_none(),
+                    "MCP server '{name}' cannot set sandbox.enabled; only [sandbox] in the config turns the sandbox on or off"
+                );
+                sandbox
+                    .validate()
+                    .with_context(|| format!("MCP server '{name}' has invalid sandbox settings"))?;
+            }
+        }
+        McpTransportKind::StreamableHttp | McpTransportKind::Sse => {
+            ensure!(
+                server.command.trim().is_empty(),
+                "MCP remote server '{name}' cannot specify both 'url' and 'command'"
+            );
+            ensure!(
+                server.sandbox.is_none(),
+                "MCP remote server '{name}' cannot set 'sandbox'; it applies to a server started with 'command'"
+            );
+            let Some(url) = server.url.as_deref() else {
+                bail!(
+                    "MCP remote server '{name}' requires a 'url' for {} transport",
+                    server.effective_transport().as_str()
+                );
+            };
+            validate_http_url(url, &format!("MCP server '{name}' url"))?;
+            ensure!(
+                server.headers.len() <= MAX_HEADERS_PER_SERVER,
+                "MCP server '{name}' exceeds {MAX_HEADERS_PER_SERVER} custom headers"
+            );
+            for (header_name, secret) in &server.headers {
+                validate_header_name(header_name, name)?;
+                secret.validate().with_context(|| {
+                    format!(
+                        "MCP server '{name}' has invalid header '{header_name}' secret reference"
+                    )
+                })?;
+            }
+            if let Some(oauth) = &server.oauth {
+                oauth.validate(name)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Validate a server name for safe `mcp__<server>__<tool>` namespacing.
@@ -582,7 +700,7 @@ fn read_config_file_if_present(parent_dir: &Path, path: &Path) -> Result<Option<
     else {
         return Ok(None);
     };
-    let cfg = McpConfig::from_json(&raw)
+    let cfg = McpConfig::from_json_valid_servers(&raw)
         .with_context(|| format!("Failed to parse MCP config {}", path.display()))?;
     Ok(Some(cfg))
 }

@@ -423,6 +423,8 @@ export interface RunRequest {
   approval: ApprovalMode;
   operation: RunOperation;
   model?: string;
+  /** `key=value` settings saved with the chat. */
+  overrides?: string[];
   plan_mode?: boolean;
   auto_execute?: boolean;
   attachments?: string[];
@@ -487,6 +489,8 @@ export interface ScheduleItem {
 
 export interface SchedulesListResponse {
   schedules: ScheduleItem[];
+  /** Whether a process that runs schedules is active on the host. */
+  runner_active?: boolean;
 }
 
 export type SchedulePreviewResponse =

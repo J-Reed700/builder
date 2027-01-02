@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   ArrowLeft,
@@ -50,7 +50,8 @@ import {
   describeToolCall,
   type DiffClickPayload,
 } from '../lib/markdown';
-import type { DiffCommentAttachment } from '../lib/recovery';
+import { copyText } from '../lib/clipboard';
+import { isRunActive, type DiffCommentAttachment } from '../lib/recovery';
 import type {
   ChangesResponse,
   ContextAccounting,
@@ -64,7 +65,8 @@ import type {
   TodoPayload,
   TranscriptEntry,
 } from '../lib/types';
-import { isSubagentLive } from './WorkspaceDialogs';
+import { isSubagentLive, stopFailed } from './WorkspaceDialogs';
+import { shortcutLabel } from '../lib/shortcut';
 
 const DEMO_CHANGES: ChangesResponse = {
   is_git: true,
@@ -277,6 +279,17 @@ export function InspectorDrawer({
     if (activeTab === 'files' && !viewedFile) void loadDirectory(currentDir);
   }, [open, activeTab, selectedWorktreeId, loadChanges]);
 
+  // A run that ended may have changed files.
+  const working = isRunActive(runState);
+  const wasWorkingRef = useRef(working);
+  useEffect(() => {
+    const ended = wasWorkingRef.current && !working;
+    wasWorkingRef.current = working;
+    if (!ended || !open) return;
+    if (activeTab === 'changes') void loadChanges();
+    if (activeTab === 'files' && !viewedFile) void loadDirectory(currentDir);
+  }, [working, open, activeTab, loadChanges]);
+
   // Reset file browser when workspace folder / chat changes
   useEffect(() => {
     setViewedFile(null);
@@ -395,7 +408,7 @@ export function InspectorDrawer({
     <aside
       id="inspector"
       aria-label="Developer drawer"
-      className="flex h-full w-[25rem] shrink-0 flex-col border-l border-line bg-surface/95 xl:w-[28rem]"
+      className="fixed inset-0 z-40 flex h-full w-full flex-col border-l border-line bg-surface md:static md:z-auto md:w-[25rem] md:shrink-0 md:bg-surface/95 xl:w-[28rem]"
     >
       <Tabs
         value={activeTab}
@@ -740,14 +753,20 @@ export function InspectorDrawer({
                       size="xs"
                       leftIcon={<Copy className="h-3 w-3" />}
                       onClick={() => {
-                        void navigator.clipboard
-                          .writeText(fileContent)
-                          .then(() =>
-                            pushToast({
-                              tone: 'success',
-                              title: 'Copied file contents',
-                            }),
-                          );
+                        void copyText(fileContent).then((ok) =>
+                          pushToast(
+                            ok
+                              ? {
+                                  tone: 'success',
+                                  title: 'Copied file contents',
+                                }
+                              : {
+                                  tone: 'warning',
+                                  title:
+                                    'This browser does not allow copying here',
+                                },
+                          ),
+                        );
                       }}
                     >
                       Copy
@@ -757,7 +776,16 @@ export function InspectorDrawer({
                         variant="ghost"
                         size="xs"
                         leftIcon={<FolderOpen className="h-3 w-3" />}
-                        onClick={() => void pageReveal(viewedFile.path)}
+                        onClick={() =>
+                          void pageReveal(viewedFile.path).catch((err) =>
+                            pushToast({
+                              tone: 'error',
+                              title: 'Could not show the file',
+                              description:
+                                err instanceof Error ? err.message : undefined,
+                            }),
+                          )
+                        }
                       >
                         Reveal
                       </Button>
@@ -1145,7 +1173,7 @@ export function InspectorDrawer({
                               void stopSubagent(
                                 sessionId,
                                 sa.call_id ?? sa.id ?? sa.session_id,
-                              )
+                              ).catch((err) => pushToast(stopFailed(err)))
                             }
                           >
                             Stop
@@ -1169,7 +1197,7 @@ export function InspectorDrawer({
         <span className="inline-flex items-center gap-1">
           <FileDiff className="h-3 w-3" />
           <Bot className="h-3 w-3" />
-          ⌘I
+          {shortcutLabel('⌘I')}
         </span>
       </div>
     </aside>

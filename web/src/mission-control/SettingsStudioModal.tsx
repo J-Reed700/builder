@@ -54,6 +54,9 @@ function contextMeterWidthClass(tokens: number | null | undefined): string {
   return 'w-1/4';
 }
 
+/** Stands for a setting this chat leaves to its profile. */
+const PROFILE_DEFAULT = 'profile-default';
+
 const DEFAULT_ROLES: Array<{ key: string; title: string; description: string }> = [
   {
     key: 'planner',
@@ -92,8 +95,89 @@ export interface SettingsStudioModalProps {
   demoMode?: boolean;
   onSwitchProfile: (profile: string) => Promise<void> | void;
   onSelectModel: (modelId: string) => Promise<void> | void;
-  onApplyOverride: (key: string, value: string | null) => Promise<void> | void;
+  /** Resolves to whether the host accepted the change. */
+  onApplyOverride: (key: string, value: string | null) => Promise<boolean>;
   onResetAllOverrides: () => Promise<void> | void;
+}
+
+/** A whole number the host accepts only within a range. */
+function NumberField({
+  label,
+  value,
+  min,
+  max,
+  step,
+  onApply,
+}: {
+  label: string;
+  value: string | undefined;
+  min: number | null | undefined;
+  max: number | null | undefined;
+  step: number | null | undefined;
+  onApply: (value: string | null) => Promise<boolean>;
+}) {
+  const [text, setText] = useState(value ?? '');
+  const [problem, setProblem] = useState('');
+  useEffect(() => {
+    setText(value ?? '');
+    setProblem('');
+  }, [value]);
+
+  const commit = async () => {
+    const typed = text.trim();
+    if (typed === (value ?? '')) {
+      setProblem('');
+      return;
+    }
+    if (!typed) {
+      await onApply(null);
+      return;
+    }
+    const number = Number(typed);
+    if (
+      !Number.isInteger(number) ||
+      number < (min ?? 0) ||
+      number > (max ?? Number.MAX_SAFE_INTEGER)
+    ) {
+      setProblem(
+        `Enter a whole number from ${(min ?? 0).toLocaleString()}` +
+          (max ? ` to ${max.toLocaleString()}.` : ' up.'),
+      );
+      return;
+    }
+    setProblem('');
+    if (!(await onApply(String(number)))) setText(value ?? '');
+  };
+
+  return (
+    <div className="flex flex-col gap-1">
+      <input
+        type="number"
+        inputMode="numeric"
+        aria-label={label}
+        aria-invalid={Boolean(problem)}
+        value={text}
+        min={min ?? undefined}
+        max={max ?? undefined}
+        step={step ?? 1}
+        placeholder="Profile default"
+        onChange={(e) => setText(e.target.value)}
+        onBlur={() => void commit()}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            void commit();
+          }
+        }}
+        className="h-8 w-40 rounded-lg border border-line-strong bg-surface px-3 font-mono text-xs text-ink placeholder:text-faint"
+      />
+      {problem && (
+        <span role="alert" className="text-xs text-rose">
+          {problem}
+        </span>
+      )}
+    </div>
+  );
 }
 
 export function SettingsStudioModal({
@@ -127,6 +211,15 @@ export function SettingsStudioModal({
   const [customAssignment, setCustomAssignment] = useState('');
   const [escalating, setEscalating] = useState(false);
   const [sliderDrafts, setSliderDrafts] = useState<Record<string, number>>({});
+  const dropDraft = (key: string) =>
+    setSliderDrafts((prev) => {
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+
+  // A value dragged to in one chat says nothing about another.
+  useEffect(() => setSliderDrafts({}), [open, sessionId]);
 
   useEffect(() => {
     if (!open) return;
@@ -151,9 +244,16 @@ export function SettingsStudioModal({
             }
           }
         } catch {
-          // Routing unavailable without saved session
+          if (!cancelled) setRoutingRoles([]);
         }
       } else if (!cancelled) {
+        setRoutingRoles([]);
+        setEscalateOnStall(
+          sessionOverrides['routing.escalate_on_stall'] === 'true',
+        );
+        setMaxReviewCycles(
+          Number(sessionOverrides['routing.max_review_cycles']) || 3,
+        );
         setRoutingTargets([
           {
             profile: activeProfile || 'local',
@@ -266,8 +366,7 @@ export function SettingsStudioModal({
     }
     const key = raw.slice(0, eq).trim();
     const val = raw.slice(eq + 1).trim();
-    await onApplyOverride(key, val);
-    setCustomAssignment('');
+    if (await onApplyOverride(key, val)) setCustomAssignment('');
   };
 
   const overrideCount = Object.keys(sessionOverrides).length;
@@ -439,7 +538,10 @@ export function SettingsStudioModal({
                 variant="ghost"
                 size="xs"
                 leftIcon={<RotateCcw className="h-3 w-3" />}
-                onClick={() => void onResetAllOverrides()}
+                onClick={() => {
+                  setSliderDrafts({});
+                  void onResetAllOverrides();
+                }}
               >
                 Reset all overrides
               </Button>
@@ -506,14 +608,12 @@ export function SettingsStudioModal({
                         const formatted = Number.isInteger(step)
                           ? String(Math.round(val))
                           : String(Number(val.toFixed(2)));
-                        void onApplyOverride(field.key, formatted);
+                        void onApplyOverride(field.key, formatted).then(() =>
+                          dropDraft(field.key),
+                        );
                       }}
                       onReset={() => {
-                        setSliderDrafts((prev) => {
-                          const next = { ...prev };
-                          delete next[field.key];
-                          return next;
-                        });
+                        dropDraft(field.key);
                         void onApplyOverride(field.key, null);
                       }}
                     />
@@ -522,24 +622,41 @@ export function SettingsStudioModal({
               }
 
               if (field.kind === 'boolean') {
-                const checked = rawOverride ? rawOverride === 'true' : true;
+                // The page does not know what the profile says, so it does not
+                // show a switch in a position nobody put it in.
                 return (
-                  <Switch
+                  <div
                     key={field.key}
-                    label={field.label}
-                    description={field.description}
-                    checked={checked}
-                    overridden={isOverridden}
-                    onCheckedChange={(next) =>
-                      void onApplyOverride(field.key, next ? 'true' : 'false')
-                    }
-                    onReset={() => void onApplyOverride(field.key, null)}
-                  />
+                    className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-bg-subtle/50 px-3.5 py-2.5"
+                  >
+                    <div className="min-w-0">
+                      <span className="text-[13px] font-medium text-ink">
+                        {field.label}
+                      </span>
+                      <p className="m-0 mt-0.5 text-xs text-muted">
+                        {field.description}
+                      </p>
+                    </div>
+                    <SegmentedControl
+                      value={rawOverride ?? PROFILE_DEFAULT}
+                      ariaLabel={field.label}
+                      onValueChange={(next) =>
+                        void onApplyOverride(
+                          field.key,
+                          next === PROFILE_DEFAULT ? null : next,
+                        )
+                      }
+                      options={[
+                        { value: PROFILE_DEFAULT, label: 'Profile default' },
+                        { value: 'true', label: 'On' },
+                        { value: 'false', label: 'Off' },
+                      ]}
+                    />
+                  </div>
                 );
               }
 
               if (field.kind === 'enum' && Array.isArray(field.options)) {
-                const currentEnum = rawOverride ?? field.options[0] ?? 'unset';
                 return (
                   <div
                     key={field.key}
@@ -568,25 +685,35 @@ export function SettingsStudioModal({
                       )}
                     </div>
                     <SegmentedControl
-                      value={currentEnum}
+                      value={rawOverride ?? PROFILE_DEFAULT}
+                      ariaLabel={field.label}
+                      className="flex-wrap"
                       onValueChange={(next) =>
                         void onApplyOverride(
                           field.key,
-                          next === 'unset' ? null : next,
+                          next === PROFILE_DEFAULT ? null : next,
                         )
                       }
-                      options={field.options.map((opt) => ({
-                        value: opt,
-                        label: opt === 'unset' ? 'Auto' : opt,
-                      }))}
+                      options={[
+                        { value: PROFILE_DEFAULT, label: 'Profile default' },
+                        ...field.options
+                          .filter((opt) => opt !== 'unset')
+                          .map((opt) => ({ value: opt, label: opt })),
+                      ]}
                     />
                     <p className="m-0 text-xs text-muted">{field.description}</p>
                   </div>
                 );
               }
 
-              const presets =
-                field.options ?? ['4096', '8192', '16384', '32768'];
+              const presets = (
+                field.options ?? ['4096', '8192', '16384', '32768']
+              ).filter(
+                (preset) =>
+                  preset === 'auto' ||
+                  (Number(preset) >= (field.min ?? 0) &&
+                    Number(preset) <= (field.max ?? Infinity)),
+              );
               return (
                 <div
                   key={field.key}
@@ -615,6 +742,14 @@ export function SettingsStudioModal({
                     )}
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5">
+                    <NumberField
+                      label={field.label}
+                      value={rawOverride}
+                      min={field.min}
+                      max={field.max}
+                      step={1}
+                      onApply={(next) => onApplyOverride(field.key, next)}
+                    />
                     {presets.map((preset) => {
                       const selected =
                         rawOverride === preset ||
@@ -753,7 +888,9 @@ export function SettingsStudioModal({
               void onApplyOverride(
                 'routing.escalate_on_stall',
                 next ? 'true' : 'false',
-              );
+              ).then((ok) => {
+                if (!ok) setEscalateOnStall(!next);
+              });
             }}
           />
 

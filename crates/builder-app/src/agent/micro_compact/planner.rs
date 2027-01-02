@@ -139,10 +139,7 @@ pub(super) fn plan_evictions(
     let read_indices: HashSet<usize> = reads.iter().map(|r| r.msg_idx).collect();
     let (mut superseded, covers) = find_superseded_read_indices(&reads, &mutations);
     let (round_of, total_rounds) = assign_assistant_rounds(messages);
-    let current_turn_start = messages
-        .iter()
-        .rposition(Message::is_from_user)
-        .unwrap_or(0);
+    let current_turn_start = messages.iter().rposition(Message::starts_work).unwrap_or(0);
     // Compaction places hash-verified restored working reads right before the
     // latest user message (`CheckpointParts::assemble`). Protect them verbatim
     // under `PreserveActiveTurnReads` just like active-turn reads so

@@ -2,12 +2,17 @@
 
 use super::permissions::{next_for_modal, one_line};
 use anyhow::{Result, bail};
-use builder::terminal::{tui, ui};
+use builder::terminal::{
+    input::plain::{PlainLine, read_line},
+    tui, ui,
+};
 use builder_app::agent::UserQuestionHandler;
 use builder_tools::{UserQuestion, UserQuestionAnswer};
 use console::style;
 use crossterm::event::{Event, KeyCode, KeyModifiers};
-use std::io::{self, BufRead, IsTerminal, Write};
+#[cfg(test)]
+use std::io::BufRead;
+use std::io::{self, IsTerminal, Write};
 
 /// Terminal implementation of [`UserQuestionHandler`] for interactive REPL sessions.
 pub(crate) struct TerminalQuestionHandler {
@@ -35,7 +40,7 @@ impl UserQuestionHandler for TerminalQuestionHandler {
             return prompt_questions_tui(questions);
         }
         let mut output = io::stderr();
-        prompt_questions(questions, &mut Cooked(io::stdin().lock()), &mut output)
+        prompt_questions(questions, &mut Typed, &mut output)
     }
 }
 
@@ -44,9 +49,29 @@ trait Answers {
     fn line(&mut self, prompt: &str, output: &mut dyn Write) -> Result<String>;
 }
 
-/// Whole lines, as the terminal hands them over.
+/// Lines typed at the terminal.
+struct Typed;
+
+impl Answers for Typed {
+    fn line(&mut self, prompt: &str, output: &mut dyn Write) -> Result<String> {
+        write!(output, "  {prompt} ")?;
+        output.flush()?;
+        match read_line()? {
+            PlainLine::Text(line) => Ok(line),
+            PlainLine::End => bail!("Input closed before answering clarification question"),
+            PlainLine::Interrupted => {
+                writeln!(output)?;
+                Err(QuestionInterrupted.into())
+            }
+        }
+    }
+}
+
+/// Lines from a reader, in place of a terminal's.
+#[cfg(test)]
 struct Cooked<R>(R);
 
+#[cfg(test)]
 impl<R: BufRead> Answers for Cooked<R> {
     fn line(&mut self, prompt: &str, output: &mut dyn Write) -> Result<String> {
         write!(output, "  {prompt} ")?;

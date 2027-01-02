@@ -49,7 +49,7 @@ interface StartDragDetail {
 const DEMO_PROJECTS: LauncherProject[] = [
   {
     name: 'buildog',
-    path: '/Users/joshreed/Code/builder',
+    path: '/Users/demo/Code/builder',
     short_path: '~/Code/builder',
     pinned: true,
     last_opened: Math.floor(Date.now() / 1000) - 120,
@@ -59,7 +59,7 @@ const DEMO_PROJECTS: LauncherProject[] = [
   },
   {
     name: 'linear-design-tokens',
-    path: '/Users/joshreed/Code/linear-design-tokens',
+    path: '/Users/demo/Code/linear-design-tokens',
     short_path: '~/Code/linear-design-tokens',
     pinned: true,
     last_opened: Math.floor(Date.now() / 1000) - 7200,
@@ -69,7 +69,7 @@ const DEMO_PROJECTS: LauncherProject[] = [
   },
   {
     name: 'raycast-rust-extensions',
-    path: '/Users/joshreed/Code/raycast-rust-extensions',
+    path: '/Users/demo/Code/raycast-rust-extensions',
     short_path: '~/Code/raycast-rust-extensions',
     pinned: false,
     last_opened: Math.floor(Date.now() / 1000) - 86400,

@@ -1,7 +1,7 @@
 //! `buildog migrate` — move or copy legacy `builder` config, data, and project
 //! files into Buildog's directories.
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use builder::terminal::ui;
 use builder_config::{
     self as config,
@@ -57,6 +57,14 @@ pub(crate) fn run(
             .clone()
             .unwrap_or_else(|| workspace.to_path_buf())
     });
+
+    if let Some(project) = &project {
+        ensure!(
+            project.is_dir(),
+            "There is no project folder at {}",
+            project.display()
+        );
+    }
 
     let paths = MigrationPaths {
         legacy_config,

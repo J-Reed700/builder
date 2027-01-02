@@ -13,6 +13,21 @@ pub const MAX_RESPONSE_BODY: usize = 8 * 1024 * 1024;
 // A JSON response is carried as a JSON string, which can double quotes and
 // backslashes on the wire while the decoded response remains capped at 8 MiB.
 pub const MAX_WIRE_MESSAGE: usize = MAX_RESPONSE_BODY * 2 + 16 * 1024;
+/// The route that starts a run, the one request that may carry pictures.
+pub const RUN_PATH: &str = "/api/run";
+/// The most a run request may hold. Pictures travel in it as base64, which the
+/// wire's JSON string leaves as it is, so this fits [`MAX_WIRE_MESSAGE`] with
+/// room for the text around them.
+pub const MAX_RUN_BODY: usize = 15 * 1024 * 1024;
+
+/// The most the body of a request for `path` (which may have a query) may hold.
+pub fn max_request_body(path: &str) -> usize {
+    if path.split('?').next() == Some(RUN_PATH) {
+        MAX_RUN_BODY
+    } else {
+        MAX_REQUEST_BODY
+    }
+}
 
 /// Route path serving the sandboxed MCP App iframe shell.
 pub const MCP_FRAME_PATH: &str = "/api/mcp/apps/frame";
@@ -377,5 +392,14 @@ mod tests {
             .collect();
         // On failure the assertion shows the modules along the cycle.
         assert_eq!(cycle(&graph), None);
+    }
+
+    #[test]
+    fn only_a_run_may_carry_pictures() {
+        assert_eq!(max_request_body(RUN_PATH), MAX_RUN_BODY);
+        assert_eq!(max_request_body("/api/runs"), MAX_REQUEST_BODY);
+        assert_eq!(max_request_body("/api/schedules"), MAX_REQUEST_BODY);
+        // Pictures are base64 text, which a wire message carries unescaped.
+        const { assert!(MAX_RUN_BODY + MAX_REQUEST_BODY < MAX_WIRE_MESSAGE) };
     }
 }

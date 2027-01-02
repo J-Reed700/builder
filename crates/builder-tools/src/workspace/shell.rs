@@ -15,6 +15,11 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 const MAX_STREAM_OUTPUT: usize = 12 * 1024;
 /// Per-stream raw buffer cap used for spilling full output to disk (2 MiB each).
 const MAX_FULL_STREAM_BYTES: usize = MAX_SPILL_FILE_BYTES / 2;
+/// How long after the shell exits its output may stay open. A process it left
+/// in the background holds it open for as long as that process lives.
+const BACKGROUND_GRACE: Duration = Duration::from_secs(2);
+const BACKGROUND_STOPPED: &str = "\n[Processes this command left in the background were stopped when it returned. Use shell_bg for a server, a watcher or anything else that has to keep running.]";
+const BACKGROUND_DETACHED: &str = "\n[A process this command started is still holding its output open, so anything it prints from now on is not shown.]";
 
 /// Why a shell command failed, and the bounded output captured before it did.
 /// Callers can downcast the `anyhow::Error` from `Workspace::execute` to this
@@ -65,7 +70,8 @@ impl std::fmt::Display for ShellFailure {
 impl std::error::Error for ShellFailure {}
 
 /// Run until the command exits, or until `timeout_secs` when one is given.
-/// Cancelling the future kills the process group.
+/// Cancelling the future kills the process group, and so does the end of the
+/// command: what it left in the background is stopped, and the output says so.
 ///
 /// Child processes run with a scrubbed environment (never inheriting host
 /// secrets), optionally inside a `bwrap` sandbox when `sandbox` is enabled,
@@ -90,23 +96,37 @@ pub(super) async fn run(
     let mut err = Capture::default();
 
     let work = async {
-        let (status, out_result, err_result) = tokio::join!(
-            child.wait_leader(),
-            capture(stdout, &mut out),
-            capture(stderr, &mut err)
-        );
-        out_result?;
-        err_result?;
-        Ok::<_, anyhow::Error>(status?)
+        let streams =
+            async { tokio::try_join!(capture(stdout, &mut out), capture(stderr, &mut err)) };
+        tokio::pin!(streams);
+        let mut drained = false;
+        let status = loop {
+            tokio::select! {
+                read = &mut streams, if !drained => {
+                    read?;
+                    drained = true;
+                }
+                exited = child.wait_leader() => break exited?,
+            }
+        };
+        if !drained && let Ok(read) = tokio::time::timeout(BACKGROUND_GRACE, &mut streams).await {
+            read?;
+            drained = true;
+        }
+        Ok::<_, anyhow::Error>((status, drained))
     };
     let completed = match timeout_secs {
         Some(secs) => tokio::time::timeout(Duration::from_secs(secs.max(1)), work).await,
         None => Ok(work.await),
     };
     let (status, failure, diagnostic) = match completed {
-        Ok(Ok(status)) => {
-            child.release_group();
-            (Some(status), None, String::new())
+        Ok(Ok((status, drained))) => {
+            let left = match (child.release_group(), drained) {
+                (true, _) => BACKGROUND_STOPPED,
+                (false, false) => BACKGROUND_DETACHED,
+                (false, true) => "",
+            };
+            (Some(status), None, left.to_owned())
         }
         failure => {
             // Do not await inherited pipe handles after the deadline. Detached
@@ -370,5 +390,23 @@ mod tests {
         // Calling release a second time and dropping are both safe no-ops.
         group.release();
         assert!(!group.is_armed());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_command_returns_without_waiting_for_what_it_left_running() {
+        let (temp, workspace) = workspace();
+        let started = std::time::Instant::now();
+        let output = workspace
+            .execute(&shell("(sleep 30; touch late) & echo ready", 25))
+            .await
+            .unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(15));
+        assert!(output.contains("ready"), "{output}");
+        assert!(output.contains("shell_bg"), "{output}");
+        assert!(!temp.path().join("late").exists());
+
+        let output = workspace.execute(&shell("echo plain", 10)).await.unwrap();
+        assert!(!output.contains("background"), "{output}");
     }
 }

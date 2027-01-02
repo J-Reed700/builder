@@ -23,7 +23,12 @@
     {
       "name": "mcp server git",
       "status": "ok",
-      "detail": "program mcp-git · idle · 0 tools"
+      "detail": "program mcp-git · starts with the first message · 0 tools"
+    },
+    {
+      "name": "schedules",
+      "status": "warn",
+      "detail": "1 scheduled task(s) are on, but no scheduler is running to start them. Run `buildog daemon` on the host."
     }
   ]
 }

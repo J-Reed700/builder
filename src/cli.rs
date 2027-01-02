@@ -718,12 +718,18 @@ pub enum MemoryCommand {
     Search {
         #[arg(required = true, num_args = 1..)]
         query: Vec<String>,
+        /// Search your @user preferences instead of project notes.
+        #[arg(long)]
+        user: bool,
     },
     /// Save a @user preference (reusing a key updates it).
     Remember {
         key: String,
         #[arg(required = true, num_args = 1..)]
         text: Vec<String>,
+        /// Accepted for symmetry: what you save here is always a @user preference.
+        #[arg(long, hide = true)]
+        user: bool,
     },
     /// Forget a memory (keeps audit history).
     Forget {

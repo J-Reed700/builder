@@ -135,10 +135,13 @@ export function computeEffectivePhaseText(params: {
   queuedPrompt?: string;
   posting?: boolean;
   phase?: RunPhase | string;
+  /** Whether the chat still has an unfinished turn to continue. */
+  pending?: boolean;
   desktop: boolean;
 }): string {
   if (params.archived) return 'Archived · restore this chat to continue';
   if (params.queuedPrompt) return 'Queued · sends after compaction';
   if (params.posting) return 'Saving your request…';
+  if (params.phase === 'paused' && params.pending === false) return 'Ready';
   return formatPhaseLabel(params.phase, params.desktop);
 }

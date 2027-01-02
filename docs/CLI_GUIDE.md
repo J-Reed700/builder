@@ -45,7 +45,7 @@ Options for any command:
 | `-C, --workspace DIR` | Project directory (default: current) |
 | `--approval MODE` | `ask` (default), `read-only` or `trust` |
 | `--auto` | Same as `--approval trust` |
-| `--max-rounds N` | Stop after this many model calls |
+| `--max-rounds N` | Stop after this many model calls. Without it, a run stops only when 100 in a row repeat earlier tool calls with the same results |
 | `--plain` | Plain line prompt; `NO_COLOR` turns off color |
 | `--home DIR` | Keep configuration and data in this directory (or set `BUILDOG_HOME`) |
 
@@ -57,7 +57,7 @@ Options for any command:
 | Option | Purpose |
 | --- | --- |
 | `--output-format text\|json\|stream-json` | Result format; `stream-json` prints one event per line |
-| `--input-format text\|stream-json` | Read several messages from stdin, one JSON object per line |
+| `--input-format text\|stream-json` | `stream-json` reads several messages from stdin, one JSON object per line; give `-` as the prompt |
 | `--json-schema FILE_OR_JSON` | Require an answer that matches this schema |
 | `--allowed-tools`, `--disallowed-tools` | Limit the tools (comma-separated or repeated) |
 | `--append-system-prompt TEXT` | Add instructions |
@@ -72,6 +72,10 @@ allow specific tools and commands under [Permissions](#permissions).
 
 ### Keys
 
+With `--plain`, only the keys your terminal handles itself work while the model
+answers: `Ctrl+C` pauses the run, and `Esc`, `Ctrl+B`, `Ctrl+T` and `Ctrl+O` do
+nothing.
+
 | Key | Action |
 | --- | --- |
 | `Enter` | Send |
@@ -84,8 +88,8 @@ allow specific tools and commands under [Permissions](#permissions).
 | `Up`, `Down`, `Ctrl+P`, `Ctrl+N` | Previous and next message |
 | `Ctrl+R` | Search earlier messages |
 | `Ctrl+G` | Edit the draft in your editor |
-| `Ctrl+K` | List the commands; during a run with `--plain`, delete the rest of the line |
-| `Ctrl+B` | Show or hide the sidebar; with `--plain`, move a running subagent to the background |
+| `Ctrl+K` | List the commands |
+| `Ctrl+B` | Show or hide the sidebar |
 | `Ctrl+T` | Show or hide the subagents |
 | `Ctrl+O` | Show or hide the tools the last turn ran |
 | `Ctrl+V` | Paste text from the clipboard (macOS) |
@@ -168,6 +172,7 @@ default_profile = "local"
 favorites = ["claude/claude-sonnet-5-5"]     # shown first in the model picker
 review_panel = ["local/qwen3:8b", "claude/claude-sonnet-5-5"]
 image_retention_days = 30
+theme = "tokyo-night"                        # what /theme saves; BUILDOG_THEME overrides it
 
 [aliases]
 fast = "local/qwen3:8b"
@@ -326,7 +331,8 @@ the current profile, then as `profile/model`. Otherwise it is sent as is.
 If a server keeps failing after all attempts, the session moves to the next
 `[[profiles.NAME.fallback]]` entry. That covers timeouts, rate limits, server
 errors and dropped connections, not rejections such as a wrong key. A server that
-failed isn't tried again until you pick it with `/profile`.
+failed isn't tried again until you pick it with `/profile`, also after you close and
+resume the session.
 
 ## Local llama-server
 
@@ -358,6 +364,9 @@ and image support.
   since.
 - Long output is cut, and the full text is saved under `.buildog/tool-outputs/`.
 - Commands have no time limit unless `pipeline.command_timeout_secs` is set.
+- `shell` ends when its command does. Anything the command left running with `&` is
+  stopped then, and the output says so. `shell_bg` starts a server or a watcher that
+  keeps running.
 - `shell_logs` can wait for a background command to finish, up to 10 minutes per call.
 - `web_search` uses DuckDuckGo. To use another service, set `TAVILY_API_KEY`,
   `BRAVE_SEARCH_API_KEY`, `BING_SEARCH_API_KEY` or `SEARXNG_URL`.
@@ -374,7 +383,7 @@ them.
 | Mode | Reading | Editing, commands, `web_fetch`, `lsp` |
 | --- | --- | --- |
 | `ask` (default) | Allowed | Asks |
-| `read-only` | Allowed | Refused |
+| `read-only` | Allowed | Refused, as are MCP tools |
 | `trust`, `--auto` | Allowed | Allowed |
 
 At a prompt, answer with a letter and `Enter`. You can also allow the tool or
@@ -397,6 +406,10 @@ in `ask` mode. Shell rules match whole words, also inside pipes and behind `sudo
 `env` or `sh -c`, so `git push` also matches `git -C . push`. They can't see inside
 scripts. Treat them as protection against mistakes, and use the sandbox for a real
 limit.
+
+`allow_shell_prefixes` is deliberately narrower. It applies only to a single plain
+command: one with a pipe, `&&`, `;` or a redirection still asks, even if each part
+is allowed.
 
 ### Trusting a repository
 
@@ -421,7 +434,9 @@ extra_rw_binds = ["/var/tmp/build"]      # more paths to write
 Commands can then write only to the project and a temporary directory, have no
 network, and can't read credentials such as `~/.ssh` and `~/.aws`. Inside the
 project, `.buildog`, `.git/hooks` and `.git/config` are read-only, so `git config`
-fails. Linux uses `bwrap`, which you need to install, and macOS uses its built-in
+fails. In a linked git worktree, whose git data lies outside the project, `git add`
+and `git commit` fail too. On macOS `mktemp` ignores `$TMPDIR`, so give it a path:
+`mktemp "$TMPDIR/x.XXXXXX"`. Linux uses `bwrap`, which you need to install, and macOS uses its built-in
 `sandbox-exec`. If the sandbox can't start, commands are refused.
 
 ## Instructions and extensions
@@ -484,8 +499,8 @@ description: Steps to take before tagging a release
 1. Run the tests...
 ```
 
-The model can also read files in the skill's `scripts/`, `references/` and
-`examples/` directories.
+The model can also read the other files in the skill's directory, such as
+`FORMS.md` or `scripts/check.sh`.
 
 ### Hooks
 
@@ -505,6 +520,9 @@ tools = ["write_file", "edit_file"]
 command = "cargo check --quiet"
 timeout_secs = 60
 ```
+
+`tools` takes tool names, and a name may end in `*`, as in `mcp__github__*`. `shell`
+also covers `shell_bg`. Buildog warns about a name that matches no tool.
 
 | Hook | Runs | Can block |
 | --- | --- | --- |
@@ -549,9 +567,12 @@ field is ignored with a warning, and `fail_open` changes nothing.
 ```
 
 A server is either a `command` or a `url`. Also available: `env`, `timeout_secs`
-(default 30), `enabled`, `"transport": "sse"` for older servers, and `oauth` with an
+(default 30), `enabled` or `disabled`, `"transport": "sse"` for older servers, and `oauth` with an
 `access_token`, or a `token_url` plus a refresh token or client credentials. Tools
-appear as `mcp__SERVER__TOOL`.
+appear as `mcp__SERVER__TOOL`. A server with a mistake in its settings is skipped
+with a warning, and the others still load. One that doesn't start is named in the
+chat, then tried again later in the session. `buildog doctor` starts each server and
+shows what went wrong.
 
 With the [sandbox](#sandbox) on, a server started with `command` is sandboxed like
 the commands the model runs: it writes only to the project and a temporary

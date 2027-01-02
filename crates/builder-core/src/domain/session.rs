@@ -17,6 +17,46 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// What a session created before its first message is called until that message
+/// names it: one started in the terminal, and one started by an ACP client.
+pub const UNTITLED: &str = "Interactive session";
+pub const UNTITLED_ACP: &str = "ACP session";
+
+/// The title `text` gives a session: on one line, without control characters or
+/// terminal color codes, at most 80 characters. Empty when `text` has nothing
+/// to show.
+pub fn title_from(text: &str) -> String {
+    let text = without_color_codes(text);
+    let words: Vec<&str> = text
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let line: String = words.join(" ").chars().take(80).collect();
+    line.trim_end().to_owned()
+}
+
+/// `text` without terminal control sequences such as `ESC [31m`, whose letters
+/// would stay behind if only the escape character went.
+fn without_color_codes(text: &str) -> String {
+    let mut kept = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("\x1b[") {
+        kept.push_str(&rest[..at]);
+        let sequence = &rest[at + 2..];
+        let end = sequence
+            .find(|c: char| !matches!(c, ' '..='?'))
+            .unwrap_or(sequence.len());
+        let last = sequence[end..].chars().next();
+        // The sequence ends with its first letter or sign.
+        rest = match last {
+            Some(c @ '@'..='~') => &sequence[end + c.len_utf8()..],
+            _ => &sequence[end..],
+        };
+    }
+    kept.push_str(rest);
+    kept
+}
+
 /// How a session treats actions that need approval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

@@ -153,6 +153,11 @@ pub fn migrate(paths: &MigrationPaths, options: MigrationOptions) -> Result<Migr
         migrate_project(project, options, &mut report)?;
     }
 
+    let config = paths.new_config.join("config.toml");
+    if !options.dry_run && report.migrated.iter().any(|(_, to)| *to == config) {
+        repoint_config(&config, paths)?;
+    }
+
     // 4. Clean up migrated originals if `--move` was requested.
     if options.remove_old && !options.dry_run {
         remove_migrated_sources(paths, &mut report);
@@ -377,6 +382,57 @@ fn copy_one_file(
 
     report.migrated.push((src.to_path_buf(), dst.to_path_buf()));
     Ok(())
+}
+
+/// Point the paths in the migrated `config.toml`, such as
+/// `memory.local_model_dir`, at what was copied from the old directories.
+fn repoint_config(config: &Path, paths: &MigrationPaths) -> Result<()> {
+    let text =
+        fs::read_to_string(config).with_context(|| format!("Cannot read {}", config.display()))?;
+    let mut moved: Vec<(&Path, &Path)> = [
+        (paths.legacy_data.as_deref(), paths.new_data.as_path()),
+        (paths.legacy_config.as_deref(), paths.new_config.as_path()),
+    ]
+    .into_iter()
+    .filter_map(|(old, new)| Some((old?, new)))
+    .filter(|(old, new)| old != new)
+    .collect();
+    // The inner of two nested directories is the one a path in it belongs to.
+    moved.sort_by_key(|(old, _)| std::cmp::Reverse(old.as_os_str().len()));
+    let repointed = repoint(&text, &moved);
+    if repointed != text {
+        // Written over in place: the copy is private already.
+        fs::write(config, repointed)
+            .with_context(|| format!("Cannot write {}", config.display()))?;
+    }
+    Ok(())
+}
+
+/// `text` with each quoted path inside an old directory of `moved` changed to
+/// the same path in the new one, where there is something at it.
+fn repoint(text: &str, moved: &[(&Path, &Path)]) -> String {
+    text.split_inclusive('\n')
+        .map(|line| {
+            let Some((key, value)) = line.split_once('=') else {
+                return line.to_owned();
+            };
+            let Ok(toml::Value::String(path)) = value.trim().parse::<toml::Value>() else {
+                return line.to_owned();
+            };
+            let target = moved.iter().find_map(|(old, new)| {
+                let rest = Path::new(&path).strip_prefix(old).ok()?;
+                let target = new.join(rest);
+                target.exists().then_some(target)
+            });
+            match target {
+                Some(target) => {
+                    let quoted = toml::Value::String(target.to_string_lossy().into_owned());
+                    format!("{key}= {quoted}\n")
+                }
+                None => line.to_owned(),
+            }
+        })
+        .collect()
 }
 
 /// The service's environment file with its settings under their new names,

@@ -280,14 +280,17 @@ impl<'a> StoreMemories<'a> {
         ))
     }
 
-    /// Search project notes the way `builder memory search` does.
+    /// Search the notes of `scope` the way `builder memory search` does.
     pub async fn search(
         &self,
         runtime: &MemoryRuntime,
+        scope: Scope,
         query: &str,
     ) -> Result<SearchResult, MemoryError> {
         Ok(SearchResult::parse(
-            runtime.search(self.store, self.workspace, query).await?,
+            runtime
+                .search_scope(self.store, self.workspace, &self.scope_name(scope), query)
+                .await?,
         ))
     }
 
@@ -951,5 +954,29 @@ mod tests {
         let report = fx.ops().consolidate().unwrap();
         assert_eq!(report.scanned, 1);
         assert_eq!(report.total_removed(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_search_covers_the_scope_it_names() {
+        let mut fx = Fixture::new();
+        fx.ops().remember("indent", "use four spaces").unwrap();
+        fx.finding("layout", "spaces separate the columns", &[]);
+        let runtime = MemoryRuntime::lexical();
+        for (scope, expected) in [(Scope::User, "indent"), (Scope::Project, "layout")] {
+            let found = fx.ops().search(&runtime, scope, "spaces").await.unwrap();
+            let keys: Vec<&str> = found
+                .notes
+                .iter()
+                .map(|note| match note {
+                    Found::Fresh(memory) => memory.key.as_str(),
+                    Found::Stale { key, .. } => key.as_str(),
+                })
+                .collect();
+            assert_eq!(keys, [expected]);
+            // A preference cites no file, so it can never be out of date.
+            if scope == Scope::User {
+                assert!(matches!(found.notes[0], Found::Fresh(_)));
+            }
+        }
     }
 }

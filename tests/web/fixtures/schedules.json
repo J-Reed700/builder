@@ -30,5 +30,6 @@
       "last_status": null,
       "recent_runs": []
     }
-  ]
+  ],
+  "runner_active": false
 }

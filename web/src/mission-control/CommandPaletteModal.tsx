@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import { Badge, Kbd } from '../components/ui';
 import type { RemoteCommandSpec, SessionSummaryItem } from '../lib/types';
+import { shortcutLabel } from '../lib/shortcut';
 
 export interface PaletteAction {
   id: string;
@@ -40,7 +41,6 @@ const KEYBOARD_SHORTCUTS: Array<{
     items: [
       { label: 'Open Command Palette', keys: '⌘K' },
       { label: 'Keyboard Shortcuts Cheatsheet', keys: '⌘/' },
-      { label: 'Start New Conversation', keys: '⌘N' },
       { label: 'Toggle Sessions Sidebar', keys: '⌘B' },
       { label: 'Toggle Inspector Drawer', keys: '⌘I' },
       { label: 'Open Studio Settings', keys: '⌘,' },
@@ -114,6 +114,21 @@ export function CommandPaletteModal({
     fn();
   };
 
+  // A browser keeps the new-window shortcut for itself.
+  const shortcuts = isDesktop
+    ? KEYBOARD_SHORTCUTS.map((group, at) =>
+        at === 0
+          ? {
+              ...group,
+              items: [
+                ...group.items,
+                { label: 'Start New Conversation', keys: '⌘N' },
+              ],
+            }
+          : group,
+      )
+    : KEYBOARD_SHORTCUTS;
+
   const studioActions: PaletteAction[] = useMemo(() => {
     const items: PaletteAction[] = [
       {
@@ -121,7 +136,7 @@ export function CommandPaletteModal({
         label: 'New Conversation',
         subtitle: 'Start a fresh chat in the current workspace',
         group: 'Studio',
-        kbd: '⌘N',
+        kbd: isDesktop ? '⌘N' : undefined,
         icon: <MessageSquarePlus className="h-4 w-4 text-accent" />,
         keywords: ['create', 'start'],
         onSelect: () => closeAndRun(onNewChat),
@@ -276,7 +291,7 @@ export function CommandPaletteModal({
               </div>
 
               <div className="grid max-h-[60vh] grid-cols-1 gap-4 overflow-y-auto p-4 sm:grid-cols-2">
-                {KEYBOARD_SHORTCUTS.map((group) => (
+                {shortcuts.map((group) => (
                   <div
                     key={group.section}
                     className="rounded-xl border border-line bg-bg-subtle/50 p-3.5"
@@ -476,7 +491,7 @@ export function CommandPaletteModal({
                   onClick={() => setView('shortcuts')}
                   className="cursor-pointer text-xs font-medium text-accent hover:underline"
                 >
-                  Shortcuts (⌘/)
+                  Shortcuts ({shortcutLabel('⌘/')})
                 </button>
               </div>
             </Command>

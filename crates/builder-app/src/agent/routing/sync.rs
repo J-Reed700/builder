@@ -110,6 +110,8 @@ impl MacroPhaseRouter {
         self.active_profile_name = profile_name;
         self.active_endpoint_key = profile.endpoint_key();
         self.active_model = profile.model;
+        self.chosen_model = None;
+        self.superseded_model = None;
         self.standing = Standing {
             phase: Self::starting_phase(&self.home_profile, self.standing.plan_mode),
             escalated: false,
@@ -129,6 +131,8 @@ impl MacroPhaseRouter {
         self.generation += 1;
         self.resumed = false;
         self.active_model = model.clone();
+        self.chosen_model = Some(model.clone());
+        self.superseded_model = None;
         if self.active_profile_name == self.home_profile_name {
             self.home_profile.model = model;
         }
@@ -141,6 +145,7 @@ impl MacroPhaseRouter {
         self.resumed = false;
         self.stall_handoff = 0;
         self.workflow = None;
+        self.superseded_model.clone_from(&self.chosen_model);
         self.standing = Standing {
             phase: Self::starting_phase(&self.home_profile, self.standing.plan_mode),
             escalated: false,

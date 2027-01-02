@@ -5,7 +5,7 @@ use axum::{
     body::{Body, to_bytes},
     http::{Method, Request},
 };
-use builder_remote_protocol::{HostMessage, MAX_REQUEST_BODY, MAX_RESPONSE_BODY, MAX_WIRE_MESSAGE};
+use builder_remote_protocol::{HostMessage, MAX_RESPONSE_BODY, MAX_WIRE_MESSAGE, max_request_body};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -41,7 +41,7 @@ pub(super) async fn dispatch(
             "Invalid gateway request ID"
         );
         ensure!(
-            request.body.len() <= MAX_REQUEST_BODY,
+            request.body.len() <= max_request_body(&request.path),
             "Gateway request body is too large"
         );
         ensure!(

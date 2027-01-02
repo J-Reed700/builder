@@ -298,6 +298,7 @@ mod tests {
             role_pending: false,
             stall_handoff: 0,
             workflow: None,
+            ..RoutingRecord::default()
         });
         store.save_routing(&editing, &router.record()).unwrap();
         assert_eq!(resumed(&store, &editing), MacroPhase::Plan);
