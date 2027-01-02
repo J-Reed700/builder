@@ -294,6 +294,10 @@ fn write_call() -> Value {
 fn shell_call(command: &str) -> Value {
     json!({"role":"assistant","tool_calls":[{"id":"shell1","type":"function","function":{"name":"shell","arguments":json!({"command":command}).to_string()}}]})
 }
+/// How long to wait for a run to get somewhere. Only a stuck run takes this
+/// long; a busy Windows CI machine can take over ten seconds.
+const PATIENCE: Duration = Duration::from_secs(30);
+
 impl Host {
     async fn new(responses: Vec<Value>, approval: ApprovalMode) -> Self {
         Self::with_project(responses, approval, None).await
@@ -439,7 +443,7 @@ impl Host {
     }
     async fn phase(&self, expected: &[&str]) -> Value {
         let last = Mutex::new(Value::Null);
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(PATIENCE, async {
             loop {
                 let value = self.get("status").await;
                 if expected.contains(&value["state"]["phase"].as_str().unwrap()) {
@@ -875,7 +879,7 @@ async fn concurrent_duplicate_submissions_create_only_one_conversation() {
 
 impl Host {
     async fn chat_phase(&self, id: &str, expected: &[&str]) -> Value {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(PATIENCE, async {
             loop {
                 let status = self.get("status").await;
                 if let Some(state) = status["states"]
@@ -3156,7 +3160,7 @@ impl Host {
     }
     /// The pending approval that is not `after`, once there is one.
     async fn approval(&self, after: Option<&str>) -> Value {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(PATIENCE, async {
             loop {
                 let state = self.get("status").await["state"].clone();
                 if state["phase"] == "awaiting_approval"
