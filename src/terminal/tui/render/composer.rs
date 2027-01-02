@@ -5,9 +5,10 @@
 
 use super::grid::{Ink, TEXT_INSET, TEXT_MARGIN, column, put, put_right};
 use crate::terminal::tui::markdown_lines::{ansi_to_ratatui_line, fit_around, fit_cells};
-use crate::terminal::tui::state::{ClickTarget, HitRegion, TuiState};
+use crate::terminal::tui::state::{ClickTarget, HitRegion, ModalState, TuiState};
 use crate::terminal::ui::{
     format::{SPINNER_FRAMES, format_duration},
+    fx::breathing_color,
     safe,
     theme::Theme,
     viewport::{EditorSegment, PopupRow, SegmentKind},
@@ -171,10 +172,16 @@ impl Dock {
             .as_ref()
             .filter(|_| self.activity)
             .and_then(|activity| activity.render(said_in, state.tick, buf, ink));
-        if activity.is_none() && self.activity && !frame.detail_label.is_empty() {
-            let detail = fit_cells(&safe(&frame.detail_label), usize::from(said_in.width));
-            let line = Line::from(Span::styled(detail, ink.on(ink.muted, ink.canvas)));
-            put_right(buf, said_in, line);
+        if activity.is_none() && self.activity {
+            if let Some(toast) = state.active_toast() {
+                let text = fit_cells(&safe(toast), usize::from(said_in.width));
+                let line = Line::from(Span::styled(text, ink.on(ink.success, ink.canvas)));
+                put_right(buf, said_in, line);
+            } else if !frame.detail_label.is_empty() {
+                let detail = fit_cells(&safe(&frame.detail_label), usize::from(said_in.width));
+                let line = Line::from(Span::styled(detail, ink.on(ink.muted, ink.canvas)));
+                put_right(buf, said_in, line);
+            }
         }
         render_queued(state, queued, buf, ink);
 
@@ -186,7 +193,7 @@ impl Dock {
         };
         let menu_area = Rect::new(col.x, body.y, col.width, menu_end - body.y);
         let menu_open = !frame.palette_open
-            && render_popup(&frame.popup_rows, menu_area, buf, ink)
+            && render_popup(&frame.popup_rows, menu_area, buf, ink, hit_regions)
             && menu_end == top.y;
 
         if self.padded {
@@ -225,9 +232,24 @@ fn region(rect: Rect, target: ClickTarget) -> HitRegion {
 }
 
 /// The colour of the composer's rail: what a message sent now would meet.
-fn rail(state: &TuiState, ink: Ink) -> RColor {
-    if state.meta.plan_mode {
-        ink.accent_secondary
+/// Gently breathes on `Plan` mode or `WaitingApproval` when motion is enabled.
+fn rail(state: &TuiState, theme: Theme, ink: Ink) -> RColor {
+    if matches!(state.modal, Some(ModalState::Approval(_))) {
+        breathing_color(
+            theme.palette.warning.rgb,
+            (255, 224, 130),
+            state.elapsed_ms(),
+            theme.depth,
+            ink.warning,
+        )
+    } else if state.meta.plan_mode {
+        breathing_color(
+            theme.surfaces().accent_secondary.rgb,
+            theme.palette.accent.rgb,
+            state.elapsed_ms(),
+            theme.depth,
+            ink.accent_secondary,
+        )
     } else if state.is_paused() {
         ink.warning
     } else {
@@ -370,8 +392,14 @@ fn render_queued(state: &TuiState, area: Rect, buf: &mut Buffer, ink: Ink) {
 }
 
 /// Draw the rows of a menu so that they end where `area` does. Returns whether
-/// there was anything to draw.
-fn render_popup(rows: &[PopupRow], area: Rect, buf: &mut Buffer, ink: Ink) -> bool {
+/// there was anything to draw, registering clickable `PopupRow` hit regions.
+fn render_popup(
+    rows: &[PopupRow],
+    area: Rect,
+    buf: &mut Buffer,
+    ink: Ink,
+    hit_regions: &mut Vec<HitRegion>,
+) -> bool {
     let room = usize::from(area.height).saturating_sub(1);
     let shown = rows.len().min(MAX_POPUP_ROWS).min(room);
     if shown == 0 {
@@ -384,22 +412,29 @@ fn render_popup(rows: &[PopupRow], area: Rect, buf: &mut Buffer, ink: Ink) -> bo
         ..area
     };
     ink.top_edge(buf, edge, ink.raised, ink.canvas);
-    for (row, y) in window(rows, shown).iter().zip(first_y..) {
+    let (start_idx, slice) = window_with_offset(rows, shown);
+    for (offset, (row, y)) in slice.iter().zip(first_y..).enumerate() {
         let rect = Rect {
             y,
             height: 1,
             ..area
         };
         render_choice(row, rect, buf, ink, ink.raised);
+        hit_regions.push(region(rect, ClickTarget::PopupRow(start_idx + offset)));
     }
     true
 }
 
-/// The `shown` rows that have the selected one among them.
-pub fn window(rows: &[PopupRow], shown: usize) -> &[PopupRow] {
+/// The `shown` rows that have the selected one among them, plus the start index.
+pub fn window_with_offset(rows: &[PopupRow], shown: usize) -> (usize, &[PopupRow]) {
     let selected = rows.iter().position(|row| row.selected).unwrap_or(0);
     let start = (selected + 1).saturating_sub(shown);
-    &rows[start..(start + shown).min(rows.len())]
+    (start, &rows[start..(start + shown).min(rows.len())])
+}
+
+/// The `shown` rows that have the selected one among them.
+pub fn window(rows: &[PopupRow], shown: usize) -> &[PopupRow] {
+    window_with_offset(rows, shown).1
 }
 
 /// One row of a menu. The chosen one has `›` in the mark column and its own
@@ -478,7 +513,10 @@ fn render_editor(
     };
 
     for (index, row) in area.rows().enumerate() {
-        let mut spans = vec![Span::styled("▌ ", ink.on(rail(state, ink), ink.card))];
+        let mut spans = vec![Span::styled(
+            "▌ ",
+            ink.on(rail(state, theme, ink), ink.card),
+        )];
         if let Some((draft, _)) = &draft {
             if index == 0 {
                 spans.push(Span::styled(draft.clone(), ink.on(ink.primary, ink.card)));

@@ -107,6 +107,9 @@ class Endpoint(http.server.BaseHTTPRequestHandler):
                 ("read_file", {"path": "limit.rs"}),
                 ("edit_file", {"path": "limit.rs", "old": "    10", "new": f"    {rest}"}),
             ]
+        if command == "long_edit":
+            body = "\n".join(f"pub const LINE_{n:02}: usize = {n};" for n in range(1, 28)) + "\n"
+            return [("write_file", {"path": "big.rs", "content": body})]
         if command == "script":
             lines = [f"echo line {n:03}" for n in range(1, int(rest))]
             return [("shell", {"command": "\n".join([*lines, "echo the-end > ran.txt"])})]
@@ -136,9 +139,9 @@ def row(n):
 class App:
     """The running app, with a person's hands and eyes."""
 
-    def __init__(self, binary, root, port, args=("--auto",), size=(140, 40), stderr=None):
+    def __init__(self, binary, root, port, args=("--auto",), size=(140, 40), stderr=None, env=None):
         self.terminal = Terminal(binary, root / "home", root / "work", color=True, args=args,
-                                 stderr=stderr)
+                                 stderr=stderr, env=env)
         self.terminal.resize(*size)
         self.screen = Screen(*size)
         self.seen = 0
@@ -211,6 +214,10 @@ class App:
         assert found, f"nothing to click at {text!r}:\n{self.screen.text()}"
         x, y = found[0] + 1, found[1]
         self.press(f"\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m")
+
+    def drag(self, x1, y1, x2, y2):
+        """Press left button at (x1, y1), drag under ?1002h to (x2, y2), and release."""
+        self.press(f"\x1b[<0;{x1};{y1}M\x1b[<32;{x2};{y2}M\x1b[<0;{x2};{y2}m")
 
     def leave(self):
         self.press("/exit\r")
@@ -695,10 +702,118 @@ def slash_commands(start):
         app.shows(expected, 4)
 
 
+def mouse_protocols(start):
+    """?1002h sidebar drag-resize, clickable palette/sidebar rows, copy-on-select OSC 52, OSC 8/9;4, and scrollbar scrub."""
+    app = start(env={"TERM_PROGRAM": "ghostty", "COLORTERM": "truecolor"}).ready()
+    assert 1002 in app.screen.modes, f"expected ?1002h drag tracking: {app.screen.modes}"
+    assert 1003 not in app.screen.modes, "must never enable ?1003h all-motion tracking"
+    assert 2031 in app.screen.modes, f"expected ?2031h theme sync: {app.screen.modes}"
+
+    # 1. Drag-to-resize Mission Control sidebar divider (`▏`).
+    div = app.screen.find("▏")
+    assert div, f"no sidebar divider:\n{app.screen.text()}"
+    div_x, div_y = div
+    app.drag(div_x, div_y + 2, div_x - 10, div_y + 2)
+    app.until("sidebar widened via drag", lambda: (app.screen.find("▏") or (999, 0))[0] < div_x)
+    wider_x = app.screen.find("▏")[0]
+    assert wider_x <= div_x - 6, f"expected divider to move left from {div_x}, got {wider_x}"
+
+    # 2. Clickable Command Palette row.
+    app.press(CTRL_K)
+    app.shows(PALETTE)
+    app.press("se")
+    app.shows("› /se")
+    app.shows("/settings")
+    app.click("/settings")
+    app.shows("› /settings")
+    app.press(ESC)
+    app.hides(PALETTE)
+
+    # 3. Edit a file to populate sidebar Files + inline diff + OSC 8 + OSC 9;4.
+    app.ask("edit 25")
+    app.shows("Edit answered.", 8)
+    app.shows("Ask Buildog")
+    raw = bytes(app.terminal.output)
+    assert b"\x1b]8;;file://" in raw, "expected OSC 8 file:// hyperlink in raw output"
+    assert b"\x1b]9;4;3\x07" in raw and b"\x1b]9;4;0\x07" in raw, "expected OSC 9;4 indeterminate+clear"
+
+    # 4. Copy-on-select mouse drag emits OSC 52 + toast.
+    pos = app.screen.find("Edit answered.")
+    assert pos, f"missing transcript line:\n{app.screen.text()}"
+    app.drag(pos[0], pos[1], pos[0] + 12, pos[1])
+    app.shows("Copied ", 4)
+    assert b"\x1b]52;c;" in bytes(app.terminal.output), "expected OSC 52 clipboard sequence"
+
+    # 5. Clickable sidebar file row attaches @limit.rs into composer.
+    lines = app.screen.lines()
+    sidebar_click = None
+    for row_idx, line in enumerate(lines):
+        sep = line.find("▏")
+        if sep >= 0:
+            found = line.find("limit.rs", sep)
+            if found >= 0:
+                sidebar_click = (found + 2, row_idx + 1)
+                break
+    assert sidebar_click, f"no limit.rs row in sidebar:\n{app.screen.text()}"
+    sx, sy = sidebar_click
+    app.press(f"\x1b[<0;{sx};{sy}M\x1b[<0;{sx};{sy}m")
+    app.until("clicked sidebar file attached @limit.rs", lambda: "@limit.rs" in app.box())
+    app.press(CTRL_U)
+
+    # 6. Interactive scrollbar scrubbing jumps toward the top of a long transcript.
+    app.fill(1, 300)
+    bottom = app.top()
+    sb_x = app.screen.find("▏")[0] - 1
+    app.press(f"\x1b[<0;{sb_x};4M\x1b[<0;{sb_x};4m")
+    app.until("scrollbar click scrolled up", lambda: (app.top() or 9999) < bottom - 20)
+
+    # 7. Clean mode teardown on /exit.
+    app.leave()
+    for mode in (1000, 1002, 1006, 1049, 2004, 2031):
+        app.until(f"mode {mode} off after leaving", lambda m=mode: m not in app.screen.modes)
+
+
+def approving_diff_protocols(start, work):
+    """Clickable approval [y], inline diff expand/collapse, [unified]<->[split] toggle, and DEC 2031 hot-swap."""
+    app = start(args=(), env={"TERM_PROGRAM": "ghostty", "COLORTERM": "truecolor"}).ready()
+    app.ask("long_edit")
+    app.shows("Type a letter, then Enter", 8)
+    assert not (work / "big.rs").exists(), "wrote file before approval"
+    # Click [y] Allow inside the approval modal instead of typing y + Enter.
+    app.click("[y]")
+    app.until("file written after clicking [y]", lambda: (work / "big.rs").exists(), 8)
+    app.shows("Long_edit answered.", 8)
+    app.shows("Ask Buildog")
+
+    # Diff > 16 lines starts truncated with clickable expand footer and [split] on wide terminals.
+    app.shows("click to expand")
+    app.shows("[split]")
+    app.click("click to expand")
+    app.shows("collapse diff")
+    app.shows("LINE_27")
+    app.click("collapse diff")
+    app.shows("click to expand")
+
+    # Toggle side-by-side split vs unified diff mode via click and Ctrl+].
+    app.click("[split]")
+    app.shows("[unified]")
+    app.press("\x1d")  # Ctrl+]
+    app.shows("[split]")
+
+    # Live DEC 2031 OS light/dark reports swap theme without leaking into composer.
+    app.press("\x1b[?997;2n")
+    app.watch(0.15)
+    app.press("\x1b[?997;1n")
+    app.watch(0.15)
+    assert "997" not in app.screen.text(), f"DEC 2031 leaked into screen:\n{app.screen.text()}"
+    app.shows("Ask Buildog")
+
+
 SCENARIOS = {f.__name__: f for f in (
     scroll, streaming, queueing, pausing, broken_mouse, panels, tools, approving,
     approving_logged, approving_once, long_approval,
     dialogs, questions, compacting, resuming, resizing, slash_commands,
+    mouse_protocols, approving_diff_protocols,
 )}
 
 

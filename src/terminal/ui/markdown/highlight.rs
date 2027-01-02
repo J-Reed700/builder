@@ -1,11 +1,419 @@
-//! Lightweight, zero-unsafe, streaming line-oriented syntax highlighter for
-//! fenced code blocks.
+//! AST-accurate (`tree-sitter-highlight`) + zero-unsafe streaming syntax
+//! highlighter for fenced code blocks.
 //!
-//! Operates one already-sanitized line at a time while carrying minimal state
-//! (`in_block_comment`) across lines so output stays 100% invariant to chunk
-//! boundaries and adds zero external crate or compile-time bloat.
+//! Uses `tree-sitter-highlight` reusing the 6 grammars already compiled in
+//! `builder-tools` (`rust`, `python`, `javascript`/`jsx`, `typescript`/`tsx`,
+//! `go`, `java`) with a bounded LRU block cache, and falls back cleanly to the
+//! fast line-oriented highlighter for TOML, YAML, JSON, SQL, CSS, HTML, Shell,
+//! Diff, and C/C++ languages.
 
 use crate::terminal::ui::theme::{Color, Theme};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex, OnceLock};
+use tree_sitter_highlight::{HighlightConfiguration, HighlightEvent, Highlighter};
+
+/// One syntax-highlighted token for direct Ratatui `Span` rendering without
+/// ANSI round-tripping.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StyledToken {
+    pub text: String,
+    pub color: Option<Color>,
+    pub italic: bool,
+}
+
+/// Recognized Tree-sitter highlight capture names, ordered to match
+/// [`capture_token_kind`].
+const HIGHLIGHT_NAMES: [&str; 22] = [
+    "attribute",
+    "comment",
+    "constant",
+    "constant.builtin",
+    "boolean",
+    "constructor",
+    "type",
+    "type.builtin",
+    "escape",
+    "string",
+    "string.special",
+    "function",
+    "function.builtin",
+    "function.method",
+    "function.macro",
+    "keyword",
+    "number",
+    "float",
+    "property",
+    "property.builtin",
+    "tag",
+    "variable.builtin",
+];
+
+fn capture_token_kind(index: usize) -> TokenKind {
+    match index {
+        0 => TokenKind::Attribute,
+        1 => TokenKind::Comment,
+        2..=4 | 21 => TokenKind::Constant,
+        5..=7 => TokenKind::Type,
+        8..=10 => TokenKind::String,
+        11..=14 => TokenKind::Function,
+        15 => TokenKind::Keyword,
+        16 | 17 => TokenKind::Number,
+        18 | 19 => TokenKind::Key,
+        20 => TokenKind::Tag,
+        _ => TokenKind::Plain,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum AstLanguage {
+    Rust,
+    Python,
+    JavaScript,
+    TypeScript,
+    Tsx,
+    Go,
+    Java,
+}
+
+impl AstLanguage {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "rust" | "rs" => Some(Self::Rust),
+            "py" | "python" | "python3" | "pyi" => Some(Self::Python),
+            "js" | "jsx" | "javascript" | "mjs" | "cjs" => Some(Self::JavaScript),
+            "ts" | "typescript" => Some(Self::TypeScript),
+            "tsx" => Some(Self::Tsx),
+            "go" | "golang" => Some(Self::Go),
+            "java" => Some(Self::Java),
+            _ => None,
+        }
+    }
+
+    fn config(self) -> Option<&'static HighlightConfiguration> {
+        match self {
+            Self::Rust => {
+                static CFG: OnceLock<Option<HighlightConfiguration>> = OnceLock::new();
+                CFG.get_or_init(|| {
+                    build_config(
+                        tree_sitter_rust::LANGUAGE.into(),
+                        "rust",
+                        tree_sitter_rust::HIGHLIGHTS_QUERY,
+                        tree_sitter_rust::INJECTIONS_QUERY,
+                        "",
+                    )
+                })
+                .as_ref()
+            }
+            Self::Python => {
+                static CFG: OnceLock<Option<HighlightConfiguration>> = OnceLock::new();
+                CFG.get_or_init(|| {
+                    build_config(
+                        tree_sitter_python::LANGUAGE.into(),
+                        "python",
+                        tree_sitter_python::HIGHLIGHTS_QUERY,
+                        "",
+                        "",
+                    )
+                })
+                .as_ref()
+            }
+            Self::JavaScript => {
+                static CFG: OnceLock<Option<HighlightConfiguration>> = OnceLock::new();
+                CFG.get_or_init(|| {
+                    let combined = format!(
+                        "{}\n{}",
+                        tree_sitter_javascript::HIGHLIGHT_QUERY,
+                        tree_sitter_javascript::JSX_HIGHLIGHT_QUERY
+                    );
+                    build_config(
+                        tree_sitter_javascript::LANGUAGE.into(),
+                        "javascript",
+                        &combined,
+                        tree_sitter_javascript::INJECTIONS_QUERY,
+                        tree_sitter_javascript::LOCALS_QUERY,
+                    )
+                    .or_else(|| {
+                        build_config(
+                            tree_sitter_javascript::LANGUAGE.into(),
+                            "javascript",
+                            tree_sitter_javascript::HIGHLIGHT_QUERY,
+                            "",
+                            "",
+                        )
+                    })
+                })
+                .as_ref()
+            }
+            Self::TypeScript => {
+                static CFG: OnceLock<Option<HighlightConfiguration>> = OnceLock::new();
+                CFG.get_or_init(|| {
+                    let combined = format!(
+                        "{}\n{}",
+                        tree_sitter_javascript::HIGHLIGHT_QUERY,
+                        tree_sitter_typescript::HIGHLIGHTS_QUERY
+                    );
+                    build_config(
+                        tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+                        "typescript",
+                        &combined,
+                        "",
+                        tree_sitter_typescript::LOCALS_QUERY,
+                    )
+                    .or_else(|| {
+                        build_config(
+                            tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+                            "typescript",
+                            tree_sitter_typescript::HIGHLIGHTS_QUERY,
+                            "",
+                            "",
+                        )
+                    })
+                })
+                .as_ref()
+            }
+            Self::Tsx => {
+                static CFG: OnceLock<Option<HighlightConfiguration>> = OnceLock::new();
+                CFG.get_or_init(|| {
+                    let combined = format!(
+                        "{}\n{}\n{}",
+                        tree_sitter_javascript::HIGHLIGHT_QUERY,
+                        tree_sitter_javascript::JSX_HIGHLIGHT_QUERY,
+                        tree_sitter_typescript::HIGHLIGHTS_QUERY
+                    );
+                    build_config(
+                        tree_sitter_typescript::LANGUAGE_TSX.into(),
+                        "tsx",
+                        &combined,
+                        "",
+                        tree_sitter_typescript::LOCALS_QUERY,
+                    )
+                    .or_else(|| {
+                        build_config(
+                            tree_sitter_typescript::LANGUAGE_TSX.into(),
+                            "tsx",
+                            tree_sitter_typescript::HIGHLIGHTS_QUERY,
+                            "",
+                            "",
+                        )
+                    })
+                })
+                .as_ref()
+            }
+            Self::Go => {
+                static CFG: OnceLock<Option<HighlightConfiguration>> = OnceLock::new();
+                CFG.get_or_init(|| {
+                    build_config(
+                        tree_sitter_go::LANGUAGE.into(),
+                        "go",
+                        tree_sitter_go::HIGHLIGHTS_QUERY,
+                        "",
+                        "",
+                    )
+                })
+                .as_ref()
+            }
+            Self::Java => {
+                static CFG: OnceLock<Option<HighlightConfiguration>> = OnceLock::new();
+                CFG.get_or_init(|| {
+                    build_config(
+                        tree_sitter_java::LANGUAGE.into(),
+                        "java",
+                        tree_sitter_java::HIGHLIGHTS_QUERY,
+                        "",
+                        "",
+                    )
+                })
+                .as_ref()
+            }
+        }
+    }
+}
+
+fn build_config(
+    language: tree_sitter::Language,
+    name: &str,
+    highlights: &str,
+    injections: &str,
+    locals: &str,
+) -> Option<HighlightConfiguration> {
+    let mut cfg =
+        HighlightConfiguration::new(language, name, highlights, injections, locals).ok()?;
+    cfg.configure(&HIGHLIGHT_NAMES);
+    Some(cfg)
+}
+
+type CachedTokenLines = Arc<Vec<Vec<(TokenKind, String)>>>;
+
+const MAX_CACHED_CODE_BLOCKS: usize = 256;
+
+#[derive(Default)]
+struct AstBlockCache {
+    map: HashMap<(AstLanguage, u64), (u64, CachedTokenLines)>,
+    clock: u64,
+}
+
+impl AstBlockCache {
+    fn get_or_highlight(&mut self, lang: AstLanguage, code: &str) -> Option<CachedTokenLines> {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        code.hash(&mut hasher);
+        code.len().hash(&mut hasher);
+        let key = (lang, hasher.finish());
+
+        self.clock = self.clock.wrapping_add(1);
+        let stamp = self.clock;
+        if let Some((last_used, lines)) = self.map.get_mut(&key) {
+            *last_used = stamp;
+            return Some(Arc::clone(lines));
+        }
+
+        let highlighted = Arc::new(highlight_ast_tokens(lang, code)?);
+        if self.map.len() >= MAX_CACHED_CODE_BLOCKS
+            && let Some(oldest_key) = self
+                .map
+                .iter()
+                .min_by_key(|(_, (used, _))| *used)
+                .map(|(k, _)| *k)
+        {
+            self.map.remove(&oldest_key);
+        }
+        self.map.insert(key, (stamp, Arc::clone(&highlighted)));
+        Some(highlighted)
+    }
+}
+
+static AST_CACHE: OnceLock<Mutex<AstBlockCache>> = OnceLock::new();
+
+thread_local! {
+    static TS_HIGHLIGHTER: RefCell<Highlighter> = RefCell::new(Highlighter::new());
+}
+
+fn highlight_ast_tokens(lang: AstLanguage, code: &str) -> Option<Vec<Vec<(TokenKind, String)>>> {
+    let config = lang.config()?;
+    let bytes = code.as_bytes();
+    TS_HIGHLIGHTER.with(|cell| {
+        let mut hl = cell.borrow_mut();
+        let events = hl.highlight(config, bytes, None, |_| None).ok()?;
+        let mut lines: Vec<Vec<(TokenKind, String)>> = vec![Vec::new()];
+        let mut stack: Vec<TokenKind> = Vec::new();
+        for event in events {
+            match event.ok()? {
+                HighlightEvent::HighlightStart(h) => {
+                    stack.push(capture_token_kind(h.0));
+                }
+                HighlightEvent::HighlightEnd => {
+                    stack.pop();
+                }
+                HighlightEvent::Source { start, end } => {
+                    let slice = code.get(start..end)?;
+                    let kind = stack.last().copied().unwrap_or(TokenKind::Plain);
+                    for (idx, part) in slice.split('\n').enumerate() {
+                        if idx > 0 {
+                            lines.push(Vec::new());
+                        }
+                        if !part.is_empty() {
+                            let cur = lines.last_mut().expect("at least one line");
+                            if let Some((prev_kind, prev_text)) = cur.last_mut()
+                                && *prev_kind == kind
+                            {
+                                prev_text.push_str(part);
+                            } else {
+                                cur.push((kind, part.to_owned()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Some(lines)
+    })
+}
+
+/// Highlight an entire code block directly into structured per-line tokens
+/// (`Vec<Vec<StyledToken>>`) with zero ANSI serialization overhead.
+///
+/// Uses `tree-sitter-highlight` (cached per code block) for Rust, Python,
+/// JS/JSX, TS/TSX, Go, and Java, falling back cleanly to the fast built-in
+/// highlighter for TOML, YAML, JSON, SQL, CSS, HTML, Shell, Diff, and C/C++.
+pub fn highlight_block_spans(
+    lang: &str,
+    code: &str,
+    theme: Theme,
+    styled: bool,
+) -> Vec<Vec<StyledToken>> {
+    if code.is_empty() {
+        return Vec::new();
+    }
+    if !styled {
+        return code
+            .split('\n')
+            .map(|line| {
+                vec![StyledToken {
+                    text: line.to_owned(),
+                    color: None,
+                    italic: false,
+                }]
+            })
+            .collect();
+    }
+    if let Some(ast_lang) = AstLanguage::parse(lang) {
+        let cached = AST_CACHE
+            .get_or_init(|| Mutex::new(AstBlockCache::default()))
+            .lock()
+            .ok()
+            .and_then(|mut cache| cache.get_or_highlight(ast_lang, code));
+        if let Some(token_lines) = cached {
+            return token_lines
+                .iter()
+                .map(|tokens| {
+                    tokens
+                        .iter()
+                        .map(|(kind, text)| kind.to_styled_token(text, theme))
+                        .collect()
+                })
+                .collect();
+        }
+    }
+
+    // Fast built-in fallback highlighter for TOML/YAML/JSON/SQL/CSS/HTML/Shell/Diff/etc.
+    let mut state = HighlightState::default();
+    let parsed_lang = Language::parse(lang);
+    code.split('\n')
+        .map(|line| match parsed_lang {
+            None => {
+                let body = line.trim_start();
+                if body.is_empty() {
+                    vec![StyledToken {
+                        text: line.to_owned(),
+                        color: None,
+                        italic: false,
+                    }]
+                } else {
+                    let lead = &line[..line.len() - body.len()];
+                    let mut row = Vec::with_capacity(2);
+                    if !lead.is_empty() {
+                        row.push(StyledToken {
+                            text: lead.to_owned(),
+                            color: None,
+                            italic: false,
+                        });
+                    }
+                    row.push(StyledToken {
+                        text: body.to_owned(),
+                        color: Some(theme.palette.code),
+                        italic: false,
+                    });
+                    row
+                }
+            }
+            Some(language) => tokenize_for_language(language, line, &mut state)
+                .into_iter()
+                .map(|(kind, slice)| kind.to_styled_token(slice, theme))
+                .collect(),
+        })
+        .collect()
+}
 
 /// Cross-line tokenizer state for a single fenced code block.
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
@@ -342,6 +750,31 @@ enum TokenKind {
 }
 
 impl TokenKind {
+    fn to_styled_token(self, text: &str, theme: Theme) -> StyledToken {
+        let p = theme.palette;
+        let (color, italic) = match self {
+            Self::Plain => (None, false),
+            Self::Keyword => (Some(p.syn_keyword), false),
+            Self::Type => (Some(p.syn_type), false),
+            Self::String => (Some(p.syn_string), false),
+            Self::Number => (Some(p.syn_number), false),
+            Self::Comment => (Some(p.syn_comment), true),
+            Self::Function => (Some(p.syn_function), false),
+            Self::Attribute => (Some(p.syn_attribute), false),
+            Self::Constant => (Some(p.syn_constant), false),
+            Self::Key => (Some(p.syn_key), false),
+            Self::Tag => (Some(p.syn_tag), false),
+            Self::DiffAdd => (Some(p.diff_add_fg), false),
+            Self::DiffDel => (Some(p.diff_del_fg), false),
+            Self::DiffHunk => (Some(p.diff_hunk), false),
+        };
+        StyledToken {
+            text: text.to_owned(),
+            color,
+            italic,
+        }
+    }
+
     fn paint(self, text: &str, theme: Theme) -> String {
         if text.is_empty() {
             return String::new();
@@ -370,6 +803,22 @@ fn paint_fg(text: &str, color: Color, theme: Theme) -> String {
     format!("\x1b[{}m{text}\x1b[39m", theme.fg_code(color))
 }
 
+fn tokenize_for_language<'a>(
+    language: Language,
+    line: &'a str,
+    state: &mut HighlightState,
+) -> Vec<(TokenKind, &'a str)> {
+    match language {
+        Language::Diff => tokenize_diff(line),
+        Language::Html => tokenize_html(line, state),
+        Language::Css => tokenize_css(line, state),
+        Language::Toml => tokenize_toml(line),
+        Language::Yaml => tokenize_yaml(line),
+        Language::Json => tokenize_json(line),
+        _ => tokenize_code(language, line, state),
+    }
+}
+
 /// Highlight one already-sanitized line of code for `lang`.
 ///
 /// Always preserves the exact visible characters (`strip_ansi(out) == line`).
@@ -391,15 +840,7 @@ pub fn highlight_line(
         let lead = &line[..line.len() - body.len()];
         return format!("{lead}{}", paint_fg(body, theme.palette.code, theme));
     };
-    let tokens = match language {
-        Language::Diff => tokenize_diff(line),
-        Language::Html => tokenize_html(line, state),
-        Language::Css => tokenize_css(line, state),
-        Language::Toml => tokenize_toml(line),
-        Language::Yaml => tokenize_yaml(line),
-        Language::Json => tokenize_json(line),
-        _ => tokenize_code(language, line, state),
-    };
+    let tokens = tokenize_for_language(language, line, state);
     let mut out = String::with_capacity(line.len() + tokens.len() * 16);
     for (kind, slice) in tokens {
         out.push_str(&kind.paint(slice, theme));
@@ -1146,5 +1587,52 @@ mod tests {
             console::strip_ansi_codes(&l2),
             "still comment */ let x = 1;"
         );
+    }
+
+    #[test]
+    fn tree_sitter_ast_highlights_all_six_grammars_and_falls_back_cleanly() {
+        let theme = Theme::dark_truecolor();
+        let ast_samples = [
+            (
+                "rust",
+                "pub fn fib(n: u64) -> u64 {\n    // comment\n    n + 1\n}",
+            ),
+            (
+                "python",
+                "def greet(name: str) -> str:\n    return f'hi {name}'",
+            ),
+            ("js", "export function add(a, b) { return a + b; }"),
+            (
+                "ts",
+                "interface User { id: number; }\nconst u: User = { id: 1 };",
+            ),
+            ("go", "package main\nfunc main() { println(\"hi\") }"),
+            (
+                "java",
+                "public class Main { public static void main(String[] args) {} }",
+            ),
+        ];
+        for (lang, code) in ast_samples {
+            let lines = highlight_block_spans(lang, code, theme, true);
+            let joined = lines
+                .iter()
+                .map(|row| row.iter().map(|t| t.text.as_str()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_eq!(joined, code, "AST text mismatch for {lang}");
+            assert!(
+                lines.iter().flatten().any(|t| t.color.is_some()),
+                "AST produced no colors for {lang}"
+            );
+            // Second call hits the block cache with identical output.
+            let cached = highlight_block_spans(lang, code, theme, true);
+            assert_eq!(cached, lines);
+        }
+
+        // Built-in fallback works seamlessly for TOML / SQL / Diff.
+        let toml = "[profile]\nlimit = 42 # cap";
+        let toml_lines = highlight_block_spans("toml", toml, theme, true);
+        assert_eq!(toml_lines.len(), 2);
+        assert!(toml_lines.iter().flatten().any(|t| t.color.is_some()));
     }
 }

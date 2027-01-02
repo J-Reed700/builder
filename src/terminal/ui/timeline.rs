@@ -4,12 +4,26 @@ use super::dock_list::{DockList, ListRow};
 use super::format::tool_label;
 use super::safe;
 use super::theme::Theme;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{
+    Mutex, OnceLock,
+    atomic::{AtomicU64, Ordering},
+};
 
 /// The most rows of calls an open list shows: the last ones.
 const MAX_ROWS: usize = 8;
 
 static SESSION_TIMELINE: OnceLock<Mutex<ToolTimeline>> = OnceLock::new();
+static TIMELINE_VERSION: AtomicU64 = AtomicU64::new(0);
+
+fn bump_timeline_version() {
+    TIMELINE_VERSION.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Monotonic revision counter bumped whenever session timeline entries or
+/// collapse state change, letting the render loop avoid redundant lock+rebuild.
+pub fn session_version() -> u64 {
+    TIMELINE_VERSION.load(Ordering::Relaxed)
+}
 
 fn session_timeline_slot() -> &'static Mutex<ToolTimeline> {
     SESSION_TIMELINE.get_or_init(|| Mutex::new(ToolTimeline::new()))
@@ -24,6 +38,7 @@ pub fn record_session_entry(
 ) {
     if let Ok(mut tl) = session_timeline_slot().lock() {
         tl.push_entry(batch_id, entry, wall_elapsed_ms, parallel);
+        bump_timeline_version();
     }
 }
 
@@ -31,6 +46,7 @@ pub fn record_session_entry(
 pub fn clear_session_timeline() {
     if let Ok(mut tl) = session_timeline_slot().lock() {
         tl.groups.clear();
+        bump_timeline_version();
     }
 }
 
@@ -38,6 +54,7 @@ pub fn clear_session_timeline() {
 pub fn toggle_session_collapsed() -> bool {
     session_timeline_slot().lock().is_ok_and(|mut tl| {
         tl.collapsed = !tl.collapsed;
+        bump_timeline_version();
         tl.collapsed
     })
 }

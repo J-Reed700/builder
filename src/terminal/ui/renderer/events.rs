@@ -494,7 +494,24 @@ impl Renderer {
                     _ => elapsed,
                 };
                 let rows = self.tool_result_rows(&name, &detail, note.as_deref(), failed, elapsed);
-                self.print_rows(&rows);
+                let is_shell = matches!(name.as_str(), "shell" | "shell_bg" | "shell_logs");
+                if is_shell && self.osc_133 {
+                    let exit_code = if failed {
+                        note.as_deref()
+                            .and_then(|n| n.lines().next())
+                            .and_then(|l| l.strip_prefix("exit "))
+                            .and_then(|c| c.trim().parse::<i32>().ok())
+                            .or(Some(1))
+                    } else {
+                        Some(0)
+                    };
+                    super::emit_osc_133_stderr(super::OSC_133_COMMAND_EXECUTED, true);
+                    self.print_rows(&rows);
+                    let done = super::format_osc_133_finished(exit_code);
+                    super::emit_osc_133_stderr(&done, true);
+                } else {
+                    self.print_rows(&rows);
+                }
             }
         }
         // The rest of a parallel group, often slow subagents, keeps

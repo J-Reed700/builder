@@ -38,6 +38,7 @@ fn comparison(brief: &Brief, entries: &[PanelEntry]) -> Vec<String> {
     }
 
     let analysis = panel::analyze(brief, entries);
+    let total_reviewers = entries.iter().filter(|e| e.report().is_some()).count();
     let mut number = 0;
     if !analysis.consensus.is_empty() {
         heading(
@@ -49,10 +50,10 @@ fn comparison(brief: &Brief, entries: &[PanelEntry]) -> Vec<String> {
         );
         for group in &analysis.consensus {
             number += 1;
-            shared_finding(&mut out, number, &group.members);
+            shared_finding(&mut out, number, &group.members, total_reviewers);
         }
     }
-    let several = entries.iter().filter(|e| e.report().is_some()).count() > 1;
+    let several = total_reviewers > 1;
     if !analysis.unique.is_empty() {
         heading(
             &mut out,
@@ -65,7 +66,8 @@ fn comparison(brief: &Brief, entries: &[PanelEntry]) -> Vec<String> {
         for item in &analysis.unique {
             number += 1;
             let by = several.then_some(item.reviewer_label.as_str());
-            finding(&mut out, number, &item.finding, by);
+            let heat = several.then_some((1, total_reviewers));
+            finding(&mut out, number, &item.finding, by, heat);
         }
     }
     if number == 0 && entries.iter().any(|entry| entry.report().is_some()) {
@@ -134,7 +136,12 @@ fn scoreboard_line(entry: &PanelEntry, names: usize) -> String {
 
 /// One issue several reviewers raised: the strongest account of it in full,
 /// and how each other reviewer put it.
-fn shared_finding(out: &mut Vec<String>, number: usize, members: &[ReviewerFinding]) {
+fn shared_finding(
+    out: &mut Vec<String>,
+    number: usize,
+    members: &[ReviewerFinding],
+    total_reviewers: usize,
+) {
     let Some(lead) = members
         .iter()
         .find(|member| matches!(member.finding.check, Check::Supported(_)))
@@ -142,7 +149,12 @@ fn shared_finding(out: &mut Vec<String>, number: usize, members: &[ReviewerFindi
     else {
         return;
     };
-    finding(out, number, &lead.finding, Some(&lead.reviewer_label));
+    let mut distinct = std::collections::HashSet::new();
+    for m in members {
+        distinct.insert(m.reviewer_index);
+    }
+    let heat = (total_reviewers > 1).then_some((distinct.len(), total_reviewers));
+    finding(out, number, &lead.finding, Some(&lead.reviewer_label), heat);
     for other in members
         .iter()
         .filter(|member| member.reviewer_index != lead.reviewer_index)
@@ -162,7 +174,26 @@ fn shared_finding(out: &mut Vec<String>, number: usize, members: &[ReviewerFindi
     }
 }
 
-fn finding(out: &mut Vec<String>, number: usize, finding: &AcceptedFinding, by: Option<&str>) {
+fn consensus_heatmap_badge(flagged: usize, total: usize) -> String {
+    let filled = "●".repeat(flagged.min(total));
+    let empty = "○".repeat(total.saturating_sub(flagged));
+    let raw = format!("[{flagged}/{total} {filled}{empty}]");
+    if flagged >= total && total > 1 {
+        theme::danger(&raw)
+    } else if flagged > 1 {
+        theme::warning(&raw)
+    } else {
+        theme::muted(&raw)
+    }
+}
+
+fn finding(
+    out: &mut Vec<String>,
+    number: usize,
+    finding: &AcceptedFinding,
+    by: Option<&str>,
+    heat: Option<(usize, usize)>,
+) {
     let severity = finding.severity.label();
     let rest = " ".repeat(7);
     out.push(String::new());
@@ -184,10 +215,13 @@ fn finding(out: &mut Vec<String>, number: usize, finding: &AcceptedFinding, by: 
         ));
     }
     let checked = check_words(&finding.check);
-    let source = match by {
+    let mut source = match by {
         Some(by) => format!("{} · {checked}", ui::safe(by)),
         None => checked.to_owned(),
     };
+    if let Some((flagged, total)) = heat {
+        source.push_str(&format!(" · {}", consensus_heatmap_badge(flagged, total)));
+    }
     out.push(ui::paragraph(&rest, &rest, &source, theme::muted));
     out.push(ui::paragraph(&rest, &rest, &finding.claim, str::to_owned));
 }
@@ -362,8 +396,10 @@ mod tests {
         }
         assert!(text.contains("✓ first   1 major, 1 nit · 2 of 2 confirmed · 1/1 checks"));
         assert!(text.contains("1  Major Marker cleared early"), "{text}");
+        assert!(text.contains("[2/2 ●●]"), "{text}");
         assert!(text.contains("+ second (minor, confirmed): Marker cleared early"));
         assert!(text.contains("2  Nit Help text typo"), "{text}");
+        assert!(text.contains("[1/2 ●○]"), "{text}");
         assert!(text.contains("Checklist items left open (1 of 1)"));
         assert!(text.contains("by second"));
         assert!(text.contains("Failed: no answer"));

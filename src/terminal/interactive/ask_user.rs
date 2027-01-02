@@ -209,7 +209,20 @@ fn read_tui_question_input(
         }
         match event {
             Event::Paste(text) => typed.push_str(&one_line(&text)),
-            Event::Key(key) => {
+            Event::Mouse(mouse) => {
+                if let Some(tui::state::ClickTarget::ModalOption(idx)) = tui::handle_mouse(mouse)
+                    && custom_prompt.is_none()
+                {
+                    if idx < view.options.len() {
+                        *selected_idx = idx;
+                        modal.scroll = None;
+                        return Ok((idx + 1).to_string());
+                    } else if view.q.allow_other && idx == view.options.len() {
+                        return Ok("o".to_owned());
+                    }
+                }
+            }
+            Event::Key(key) if key.kind != crossterm::event::KeyEventKind::Release => {
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                 if ctrl {
                     match key.code {

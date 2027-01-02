@@ -358,7 +358,19 @@ fn run_approval_modal(
             modal.scroll = modal.scroll.saturating_add_signed(lines);
             continue;
         }
+        if let Event::Mouse(mouse) = event {
+            if let Some(tui::state::ClickTarget::ApprovalChoice(ch)) = tui::handle_mouse(mouse) {
+                let text = ch.to_string();
+                if let Some(answer) = parse_answer(&text, offered) {
+                    break answer;
+                }
+            }
+            continue;
+        }
         let Event::Key(key) = event else { continue };
+        if key.kind == KeyEventKind::Release {
+            continue;
+        }
         modal.error_note = None;
         if picker
             .as_mut()

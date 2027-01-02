@@ -427,6 +427,10 @@ pub(super) async fn run_panel_review(
         Ok(())
     } else {
         let markdown = panel::render_markdown(&brief, &entries);
+        let heatmap = build_review_heatmap(&brief, &entries);
+        if !heatmap.is_empty() {
+            builder::terminal::tui::set_review_heatmap(heatmap);
+        }
         if plain {
             tui_println!("\n{markdown}");
         } else {
@@ -675,4 +679,72 @@ pub(super) fn prepare_brief(
     };
     let prompt = brief.prompt(gathered, DIFF_BYTES);
     Ok((brief, prompt))
+}
+
+/// Convert `/review --panel` consensus & unique findings into per-file/line
+/// Consensus Diff Heatmap markers for inline diff cards.
+pub(super) fn build_review_heatmap(
+    brief: &Brief,
+    entries: &[PanelEntry],
+) -> Vec<builder::terminal::tui::state::ReviewHeatMarker> {
+    let total_reviewers = entries.iter().filter(|e| e.report().is_some()).count();
+    if total_reviewers == 0 {
+        return Vec::new();
+    }
+    let analysis = panel::analyze(brief, entries);
+    let mut markers = Vec::new();
+
+    for group in &analysis.consensus {
+        let Some(lead) = group.members.first() else {
+            continue;
+        };
+        let mut distinct = HashSet::new();
+        for m in &group.members {
+            distinct.insert(m.reviewer_index);
+        }
+        if let Some((path, line)) = parse_finding_location(&lead.finding.location) {
+            markers.push(builder::terminal::tui::state::ReviewHeatMarker {
+                path,
+                line,
+                reviewers_flagged: distinct.len(),
+                reviewers_total: total_reviewers,
+                severity: lead.finding.severity.label().to_owned(),
+                summary: lead.finding.title.clone(),
+            });
+        }
+    }
+    for item in &analysis.unique {
+        if let Some((path, line)) = parse_finding_location(&item.finding.location) {
+            markers.push(builder::terminal::tui::state::ReviewHeatMarker {
+                path,
+                line,
+                reviewers_flagged: 1,
+                reviewers_total: total_reviewers,
+                severity: item.finding.severity.label().to_owned(),
+                summary: item.finding.title.clone(),
+            });
+        }
+    }
+    markers
+}
+
+fn parse_finding_location(raw: &str) -> Option<(String, Option<usize>)> {
+    let trimmed = raw.trim().trim_matches('`');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let token = trimmed.split_whitespace().next().unwrap_or(trimmed);
+    let (path, rest) = match token.split_once(':') {
+        Some((p, r)) => (p, Some(r)),
+        None => (token, None),
+    };
+    let path = path.trim_start_matches("./").trim();
+    if path.is_empty() {
+        return None;
+    }
+    let line = rest.and_then(|r| {
+        let digits: String = r.chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits.parse::<usize>().ok()
+    });
+    Some((path.to_owned(), line))
 }

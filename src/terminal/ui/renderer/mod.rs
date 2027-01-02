@@ -13,7 +13,10 @@ use self::format::Retries;
 use self::progress::ModelActivity;
 use self::tool_row::ReadEntry;
 use super::format::{long_duration, short_duration};
-use super::osc_progress::{OscProgressGuard, supports_osc_9_4};
+use super::osc_progress::{
+    OSC_133_COMMAND_EXECUTED, OscProgressGuard, emit_osc_133_stderr, format_osc_133_finished,
+    supports_osc_9_4, supports_osc_133,
+};
 use super::subagent_dock;
 use super::{compact_count, stream, theme};
 use crate::terminal::FrontendMode;
@@ -29,6 +32,7 @@ pub struct Renderer {
     started: bool,
     spinner: Option<indicatif::ProgressBar>,
     osc_progress: OscProgressGuard,
+    osc_133: bool,
     pending: stream::StreamBuffer,
     started_at: std::time::Instant,
     bytes: usize,
@@ -116,6 +120,7 @@ impl Renderer {
             started: false,
             spinner: None,
             osc_progress: OscProgressGuard::new(animated && supports_osc_9_4()),
+            osc_133: animated && supports_osc_133(),
             pending: stream::StreamBuffer::default(),
             started_at: std::time::Instant::now(),
             bytes: 0,

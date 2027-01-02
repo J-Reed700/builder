@@ -8,7 +8,8 @@
 //! edges always meet.
 
 use super::fill_rect_bg;
-use crate::terminal::tui::markdown_lines::rcolor;
+use crate::terminal::tui::markdown_lines::{StyledLine, rcolor};
+use crate::terminal::tui::screen::HyperlinkLayer;
 use crate::terminal::ui::theme::Theme;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -19,6 +20,8 @@ use ratatui::widgets::{Paragraph, Widget};
 /// The narrowest terminal that has room for the sidebar.
 pub const SIDEBAR_MIN_COLS: u16 = 108;
 pub const SIDEBAR_WIDTH: u16 = 36;
+pub const SIDEBAR_MIN_WIDTH: u16 = 24;
+pub const SIDEBAR_MAX_WIDTH: u16 = 64;
 /// Cells from the column's left edge to its text.
 pub const TEXT_INSET: u16 = 2;
 /// Cells between the column's edges that hold no text: the inset, and as much
@@ -30,18 +33,36 @@ pub fn is_tiny(width: u16, height: u16) -> bool {
     width < 24 || height < 7
 }
 
-/// The main pane, and the sidebar when it is open and fits.
+/// Clamp `requested` sidebar width to safe bounds for a terminal of `total_width`.
+pub fn clamp_sidebar_width(total_width: u16, requested: u16) -> u16 {
+    let max_fit = total_width
+        .saturating_sub(52)
+        .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+    requested.clamp(SIDEBAR_MIN_WIDTH, max_fit)
+}
+
+/// The main pane, and the sidebar when it is open and fits (using default width).
 pub fn panes(area: Rect, sidebar_open: bool) -> (Rect, Option<Rect>) {
+    panes_with_width(area, sidebar_open, SIDEBAR_WIDTH)
+}
+
+/// The main pane, and the user-resized sidebar when it is open and fits.
+pub fn panes_with_width(
+    area: Rect,
+    sidebar_open: bool,
+    sidebar_width: u16,
+) -> (Rect, Option<Rect>) {
     if !sidebar_open || area.width < SIDEBAR_MIN_COLS || area.height < 12 {
         return (area, None);
     }
+    let side_w = clamp_sidebar_width(area.width, sidebar_width);
     let main = Rect {
-        width: area.width - SIDEBAR_WIDTH,
+        width: area.width - side_w,
         ..area
     };
     let side = Rect {
         x: main.right(),
-        width: SIDEBAR_WIDTH,
+        width: side_w,
         ..area
     };
     (main, Some(side))
@@ -59,10 +80,21 @@ pub fn column(pane: Rect) -> Rect {
 
 /// Cells of the composer's input on a terminal of this size.
 pub fn editor_width(width: u16, height: u16, sidebar_open: bool) -> usize {
+    editor_width_with_sidebar(width, height, sidebar_open, SIDEBAR_WIDTH)
+}
+
+/// Cells of the composer's input on a terminal of this size with a custom sidebar width.
+pub fn editor_width_with_sidebar(
+    width: u16,
+    height: u16,
+    sidebar_open: bool,
+    sidebar_width: u16,
+) -> usize {
     let cells = if is_tiny(width, height) {
         width.saturating_sub(3)
     } else {
-        let (main, _) = panes(Rect::new(0, 0, width, height), sidebar_open);
+        let (main, _) =
+            panes_with_width(Rect::new(0, 0, width, height), sidebar_open, sidebar_width);
         column(main).width.saturating_sub(TEXT_MARGIN)
     };
     usize::from(cells).max(1)
@@ -215,6 +247,19 @@ impl Ink {
 /// Draw one line at the start of `row`.
 pub fn put(buf: &mut Buffer, row: Rect, line: Line<'_>) {
     Paragraph::new(line).render(Rect { height: 1, ..row }, buf);
+}
+
+/// Draw one [`StyledLine`] at the start of `row`, populating any `OSC 8`
+/// hyperlink spans in `links`.
+pub fn put_styled(buf: &mut Buffer, links: &mut HyperlinkLayer, row: Rect, styled: &StyledLine) {
+    put(buf, row, styled.line.clone());
+    for link in &styled.links {
+        let start = (link.start_col as u16).min(row.width);
+        let end = (link.end_col as u16).min(row.width);
+        if end > start {
+            links.set_span(row.x + start, row.y, end - start, &link.url);
+        }
+    }
 }
 
 /// Draw one line that ends where `row` does, and tell where it starts.

@@ -417,7 +417,15 @@ impl Composer {
                 safe(&self.buffer.content())
             );
         }
-        print!("buildog › ");
+        if crate::terminal::ui::osc_progress::supports_osc_133() {
+            print!(
+                "{}buildog › {}",
+                crate::terminal::ui::osc_progress::OSC_133_PROMPT_START,
+                crate::terminal::ui::osc_progress::OSC_133_COMMAND_START,
+            );
+        } else {
+            print!("buildog › ");
+        }
         io::stdout().flush()?;
         let mut text = match plain::read_line()? {
             plain::PlainLine::Text(text) => text,
@@ -474,9 +482,20 @@ impl Composer {
             )? {
                 self.draw_frame(&mut screen, &current_status, poll.has_pending_completion())?;
             }
-            // Poll briefly so a background operation can refresh the status
-            // line or subagent panel even when the user has not pressed a key.
-            if !events::poll(Duration::from_millis(80))? {
+            // Decouple active 60fps VFX clock from quiet idle wakeups (~0% idle CPU).
+            let tui_active = crate::terminal::tui::is_active();
+            let animating = tui_active && crate::terminal::tui::needs_animation();
+            let poll_timeout = if animating {
+                Duration::from_millis(16)
+            } else if tui_active {
+                Duration::from_millis(250)
+            } else {
+                Duration::from_millis(80)
+            };
+            if !events::poll(poll_timeout)? {
+                if animating {
+                    crate::terminal::tui::tick_vfx();
+                }
                 continue;
             }
             let Some(first) = events::read()? else {
@@ -747,6 +766,22 @@ impl Composer {
                         ClickTarget::TogglePalette => self.toggle_palette(),
                         ClickTarget::ToggleTools => self.toggle_tools(),
                         ClickTarget::ToggleAgents => self.toggle_agents(),
+                        ClickTarget::PopupRow(idx) => {
+                            if self.click_popup_row(idx) == Some(true) {
+                                return Outcome::Submit;
+                            }
+                        }
+                        ClickTarget::SidebarFile(idx) => {
+                            if let Some(path) = crate::terminal::tui::modified_file_path(idx) {
+                                let _ = clipboard::write_osc_52(&path);
+                                if self.palette.is_none() && self.search.is_none() {
+                                    self.insert(&format!("@{path} "));
+                                    crate::terminal::tui::set_toast(format!("✓ Attached @{path}"));
+                                } else {
+                                    crate::terminal::tui::set_toast(format!("✓ Copied {path}"));
+                                }
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -964,6 +999,10 @@ impl Composer {
             'y' => self.buffer.redo(),
             'p' => self.history(true),
             'n' => self.history(false),
+            // Kitty sends `Ctrl+]` directly; legacy terminals send 0x1d which crossterm maps to `Ctrl+5`.
+            ']' | '5' if crate::terminal::tui::is_active() => {
+                crate::terminal::tui::toggle_split_diff()
+            }
             _ => {}
         }
         Outcome::Continue

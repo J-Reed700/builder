@@ -1,8 +1,13 @@
-//! Upgraded `/` command palette with fuzzy matching, dynamic column widths,
-//! 8–10 visible rows, and subcommand/argument completion for key commands.
-use super::fuzzy::fuzzy_score;
+//! Upgraded `/` command palette with `nucleo-matcher` optimal fuzzy matching,
+//! frecency ranking, matched-character highlight indices, dynamic column
+//! widths, 8–10 visible rows, and subcommand/argument completion.
+
+use super::file_picker::FrecencyTable;
+use super::fuzzy::fuzzy_match_indices;
 use crate::presentation::command_table::COMMANDS;
 use crate::terminal::ui::viewport::PopupRow;
+use std::sync::{Mutex, OnceLock};
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 /// Maximum visible rows shown in the composer autocomplete popup.
@@ -10,6 +15,22 @@ pub const MAX_VISIBLE_ROWS: usize = 9;
 /// Minimum and maximum column width for the left command/token column.
 const MIN_COL_WIDTH: usize = 10;
 const MAX_COL_WIDTH: usize = 36;
+
+static COMMAND_FRECENCY: OnceLock<Mutex<FrecencyTable>> = OnceLock::new();
+
+fn command_frecency() -> &'static Mutex<FrecencyTable> {
+    COMMAND_FRECENCY.get_or_init(|| Mutex::new(FrecencyTable::default()))
+}
+
+/// Record a chosen `/` command so frequently/recently used commands float higher.
+pub fn record_command_pick(command: &str) {
+    let key = command.split_whitespace().next().unwrap_or(command).trim();
+    if key.starts_with('/')
+        && let Ok(mut table) = command_frecency().lock()
+    {
+        table.record(key);
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Suggestion {
@@ -19,6 +40,10 @@ pub struct Suggestion {
     pub label: String,
     /// Short description in the right column.
     pub description: &'static str,
+    /// Matched grapheme indices within `label` (or empty if matched only in description).
+    pub label_matches: Vec<usize>,
+    /// Matched grapheme indices within `description` (when matched on summary).
+    pub desc_matches: Vec<usize>,
 }
 
 /// Compute matching `/` command or subcommand completions for `input`.
@@ -41,29 +66,46 @@ pub fn command_suggestions(input: &str) -> Vec<Suggestion> {
                 insert: command.completion(),
                 label: command.name.to_owned(),
                 description: command.summary,
+                label_matches: Vec::new(),
+                desc_matches: Vec::new(),
             })
             .collect();
     }
 
+    let frecency = command_frecency().lock().ok();
     let mut ranked: Vec<(i32, usize, Suggestion)> = COMMANDS
         .iter()
         .enumerate()
         .filter_map(|(idx, command)| {
-            let name_score = fuzzy_score(query, &command.name[1..]);
-            let summary_score = fuzzy_score(query, command.summary).map(|s| s - 35);
-            let score = match (name_score, summary_score) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                (None, None) => None,
-            }?;
+            let name_match = fuzzy_match_indices(query, &command.name[1..]);
+            let summary_match =
+                fuzzy_match_indices(query, command.summary).map(|(s, idxs)| (s - 65, idxs));
+            let (base_score, label_matches, desc_matches) = match (name_match, summary_match) {
+                (Some((a, a_idx)), Some((b, b_idx))) => {
+                    if a >= b {
+                        (a, a_idx.into_iter().map(|i| i + 1).collect(), Vec::new())
+                    } else {
+                        (b, Vec::new(), b_idx)
+                    }
+                }
+                (Some((a, a_idx)), None) => {
+                    (a, a_idx.into_iter().map(|i| i + 1).collect(), Vec::new())
+                }
+                (None, Some((b, b_idx))) => (b, Vec::new(), b_idx),
+                (None, None) => return None,
+            };
+            let bonus = frecency
+                .as_ref()
+                .map_or(0, |table| table.bonus(command.name) / 2);
             Some((
-                score,
+                base_score.saturating_add(bonus),
                 idx,
                 Suggestion {
                     insert: command.completion(),
                     label: command.name.to_owned(),
                     description: command.summary,
+                    label_matches,
+                    desc_matches,
                 },
             ))
         })
@@ -75,6 +117,23 @@ pub fn command_suggestions(input: &str) -> Vec<Suggestion> {
 /// Render up to `max_rows` (capped to [`MAX_VISIBLE_ROWS`]) formatted menu rows
 /// with dynamic column widths aligned to the visible entries.
 pub fn format_menu(suggestions: &[Suggestion], selected: usize, max_rows: usize) -> Vec<String> {
+    format_popup_rows_limited(suggestions, selected, max_rows)
+        .into_iter()
+        .map(|row| row.text)
+        .collect()
+}
+
+/// Format ranked command suggestions as [`PopupRow`]s for the autocomplete menu
+/// and floating Command Palette, carrying grapheme-accurate match highlight indices.
+pub fn format_popup_rows(options: &[Suggestion], selected: usize) -> Vec<PopupRow> {
+    format_popup_rows_limited(options, selected, MAX_VISIBLE_ROWS)
+}
+
+fn format_popup_rows_limited(
+    suggestions: &[Suggestion],
+    selected: usize,
+    max_rows: usize,
+) -> Vec<PopupRow> {
     if suggestions.is_empty() || max_rows == 0 {
         return Vec::new();
     }
@@ -96,13 +155,10 @@ pub fn format_menu(suggestions: &[Suggestion], selected: usize, max_rows: usize)
         .iter()
         .enumerate()
         .map(|(offset, item)| {
-            let marker = if start + offset == selected {
-                "›"
-            } else {
-                " "
-            };
+            let is_selected = start + offset == selected;
+            let marker = if is_selected { "›" } else { " " };
             let pad = col_width.saturating_sub(item.label.width()) + 2;
-            if item.description.is_empty() {
+            let text = if item.description.is_empty() {
                 format!("{marker} {}", item.label)
             } else {
                 format!(
@@ -111,21 +167,20 @@ pub fn format_menu(suggestions: &[Suggestion], selected: usize, max_rows: usize)
                     " ".repeat(pad),
                     item.description
                 )
+            };
+            // Prefix is `"› "` or `"  "` (always 2 graphemes).
+            let mut match_indices: Vec<usize> =
+                item.label_matches.iter().map(|&idx| idx + 2).collect();
+            if !item.desc_matches.is_empty() && !item.description.is_empty() {
+                let desc_offset = 2 + item.label.graphemes(true).count() + pad;
+                match_indices.extend(item.desc_matches.iter().map(|&idx| idx + desc_offset));
             }
-        })
-        .collect()
-}
-
-/// Format ranked command suggestions as [`PopupRow`]s for the autocomplete menu
-/// and floating Command Palette.
-pub fn format_popup_rows(options: &[Suggestion], selected: usize) -> Vec<PopupRow> {
-    format_menu(options, selected, MAX_VISIBLE_ROWS)
-        .into_iter()
-        .map(|text| PopupRow {
-            selected: text.starts_with('›'),
-            text,
-            anchor_hint: None,
-            match_indices: Vec::new(),
+            PopupRow {
+                text,
+                selected: is_selected,
+                anchor_hint: None,
+                match_indices,
+            }
         })
         .collect()
 }
@@ -139,7 +194,9 @@ fn subcommand_suggestions(cmd: &str, rest: &str) -> Vec<Suggestion> {
         return Vec::new();
     }
     let query = rest.trim_start();
-    let make = |spec: &crate::presentation::command_table::SubcommandOption| {
+    let arg_offset = cmd.graphemes(true).count() + 1;
+    let make = |spec: &crate::presentation::command_table::SubcommandOption,
+                arg_matches: Vec<usize>| {
         let mut insert = format!("{cmd} {}", spec.arg);
         if spec.trailing_space {
             insert.push(' ');
@@ -148,17 +205,19 @@ fn subcommand_suggestions(cmd: &str, rest: &str) -> Vec<Suggestion> {
             insert,
             label: format!("{cmd} {}", spec.arg),
             description: spec.description,
+            label_matches: arg_matches.into_iter().map(|i| i + arg_offset).collect(),
+            desc_matches: Vec::new(),
         }
     };
     if query.is_empty() {
-        return specs.iter().map(make).collect();
+        return specs.iter().map(|spec| make(spec, Vec::new())).collect();
     }
     let mut ranked: Vec<(i32, usize, Suggestion)> = specs
         .iter()
         .enumerate()
         .filter_map(|(idx, spec)| {
-            let score = fuzzy_score(query, spec.arg)?;
-            Some((score, idx, make(spec)))
+            let (score, idxs) = fuzzy_match_indices(query, spec.arg)?;
+            Some((score, idx, make(spec, idxs)))
         })
         .collect();
     ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -184,12 +243,21 @@ mod tests {
     }
 
     #[test]
-    fn fuzzy_and_case_insensitive_command_matching_works() {
+    fn fuzzy_and_case_insensitive_command_matching_works_with_highlight_indices() {
         let upper = command_suggestions("/STA");
         assert_eq!(upper[0].label, "/status");
 
         let fuzzy = command_suggestions("/rvw");
         assert_eq!(fuzzy[0].label, "/review");
+        let rows = format_popup_rows(&fuzzy, 0);
+        assert!(!rows[0].match_indices.is_empty(), "{:?}", rows[0]);
+        let graphemes: Vec<&str> = rows[0].text.graphemes(true).collect();
+        let matched: String = rows[0]
+            .match_indices
+            .iter()
+            .map(|&i| graphemes[i])
+            .collect();
+        assert_eq!(matched, "rvw");
 
         let routing = command_suggestions("/rtg");
         assert_eq!(routing[0].label, "/routing");
