@@ -146,7 +146,7 @@ export function SearchableCombobox({
                 title={
                   provenance.source === 'server'
                     ? 'Live from server'
-                    : 'Config fallback'
+                    : 'No model list from the server'
                 }
               />
             )}

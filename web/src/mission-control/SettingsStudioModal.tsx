@@ -8,6 +8,7 @@ import {
   Layers,
   RotateCcw,
   Search,
+  Server,
   Sliders,
   Sparkles,
 } from 'lucide-react';
@@ -35,6 +36,7 @@ import {
   getSessionRouting,
   manageSession,
 } from '../lib/api';
+import type { ServerDraft } from '../lib/servers';
 import type {
   ModelCatalogEntry,
   ModelSource,
@@ -43,6 +45,9 @@ import type {
   RoutingRoleView,
   RoutingTargetProfile,
 } from '../lib/types';
+import { ServersPanel } from './ServersPanel';
+
+export type SettingsTab = 'models' | 'servers' | 'generation' | 'routing';
 
 function contextMeterWidthClass(tokens: number | null | undefined): string {
   if (!tokens || tokens <= 0) return 'w-1/6';
@@ -111,6 +116,8 @@ function tokenPresets(field: OverrideFieldSchema): string[] {
 export interface SettingsStudioModalProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /** The tab to show when opened; without one it opens where it was left. */
+  initialTab?: SettingsTab | null;
   sessionId: string | null;
   activeProfile: string;
   activeModel: string;
@@ -125,6 +132,10 @@ export interface SettingsStudioModalProps {
   onApplyOverride: (key: string, value: string | null) => Promise<boolean>;
   onResetAllOverrides: () => Promise<boolean>;
   onEscalated?: () => Promise<void> | void;
+  defaultProfile?: string;
+  /** Whether this client may change the host's model servers. */
+  editsServers?: boolean;
+  onServersChanged?: () => Promise<void> | void;
 }
 
 /** A whole number the host accepts only within a range. */
@@ -213,6 +224,7 @@ function NumberField({
 export function SettingsStudioModal({
   open,
   onOpenChange,
+  initialTab = null,
   sessionId,
   activeProfile,
   activeModel,
@@ -226,9 +238,17 @@ export function SettingsStudioModal({
   onApplyOverride,
   onResetAllOverrides,
   onEscalated,
+  defaultProfile = '',
+  editsServers = false,
+  onServersChanged,
 }: SettingsStudioModalProps) {
   const { pushToast } = useToast();
-  const [activeTab, setActiveTab] = useState('models');
+  const [activeTab, setActiveTab] = useState<string>('models');
+  useEffect(() => {
+    if (open && initialTab) setActiveTab(initialTab);
+  }, [open, initialTab]);
+  // Half a form outlives a click beside the dialog.
+  const [serverDraft, setServerDraft] = useState<ServerDraft | null>(null);
   const [modelSearch, setModelSearch] = useState('');
   const [schemaFields, setSchemaFields] = useState<OverrideFieldSchema[]>(
     DEFAULT_OVERRIDE_SCHEMA,
@@ -338,7 +358,7 @@ export function SettingsStudioModal({
       { value: 'unset', label: 'Disabled (unset)' },
     ];
     for (const target of routingTargets) {
-      const groupHeading = `${target.profile} · ${target.source === 'config_fallback' ? 'Config fallback' : 'Live from server'}`;
+      const groupHeading = `${target.profile} · ${target.source === 'config_fallback' ? 'No model list' : 'Live from server'}`;
       opts.push({
         value: `${target.profile}/`,
         label: `${target.profile} (profile default)`,
@@ -448,8 +468,8 @@ export function SettingsStudioModal({
       onOpenChange={onOpenChange}
       size="xl"
       icon={<Sliders className="h-4 w-4" />}
-      title="Studio Settings & Model Controls"
-      description="Live server model discovery, sampling sliders, context budgets, and multi-role routing."
+      title="Settings"
+      description="Model servers, models, and how they answer."
       headerRight={
         overrideCount > 0 ? (
           <Badge variant="accent" size="sm">
@@ -459,16 +479,19 @@ export function SettingsStudioModal({
       }
     >
       <Tabs value={activeTab} onValueChange={setActiveTab}>
-        <TabsList className="w-full justify-start">
+        <TabsList className="w-full justify-start overflow-x-auto">
           <TabsTrigger value="models" icon={<Cpu className="h-3.5 w-3.5" />}>
-            Models &amp; Profile
+            Models
+          </TabsTrigger>
+          <TabsTrigger value="servers" icon={<Server className="h-3.5 w-3.5" />}>
+            Servers
           </TabsTrigger>
           <TabsTrigger
             value="generation"
             icon={<Sliders className="h-3.5 w-3.5" />}
             count={overrideCount > 0 ? overrideCount : undefined}
           >
-            Generation Controls
+            Generation
           </TabsTrigger>
           <TabsTrigger value="routing" icon={<GitFork className="h-3.5 w-3.5" />}>
             Role Routing
@@ -480,7 +503,7 @@ export function SettingsStudioModal({
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-bg-subtle/65 p-3.5">
             <div className="flex min-w-0 flex-1 flex-col gap-1">
               <span className="text-xs font-medium text-muted">
-                Endpoint Profile
+                Server
               </span>
               <div className="flex flex-wrap items-center gap-2">
                 <SearchableCombobox
@@ -490,7 +513,15 @@ export function SettingsStudioModal({
                   searchPlaceholder="Filter profiles…"
                   triggerIcon={<Layers className="h-3.5 w-3.5" />}
                   triggerClassName="min-w-[13rem]"
+                  ariaLabel="Server"
                 />
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setActiveTab('servers')}
+                >
+                  {editsServers ? 'Add or edit servers' : 'All servers'}
+                </Button>
                 <ModelProvenanceBadge
                   source={modelSource}
                   count={models.length}
@@ -606,6 +637,21 @@ export function SettingsStudioModal({
               </div>
             )}
           </div>
+        </TabsContent>
+
+        {/* SERVERS */}
+        <TabsContent value="servers">
+          <ServersPanel
+            editable={editsServers && !demoMode}
+            profiles={profiles}
+            defaultProfile={defaultProfile}
+            activeProfile={activeProfile}
+            hasChat={Boolean(sessionId)}
+            draft={serverDraft}
+            onDraftChange={setServerDraft}
+            onChanged={() => onServersChanged?.()}
+            onUse={onSwitchProfile}
+          />
         </TabsContent>
 
         {/* TAB 2: GENERATION CONTROLS */}

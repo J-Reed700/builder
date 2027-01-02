@@ -102,7 +102,7 @@ export function ModelProvenanceBadge({
       title={
         isLive
           ? 'Models discovered live from the active model server endpoint'
-          : 'Server reported no models or is offline; showing config.toml fallback'
+          : 'The server is offline or lists no models, so this shows the ones in your settings'
       }
     >
       {isLive
@@ -110,8 +110,8 @@ export function ModelProvenanceBadge({
           ? 'Live from server'
           : `Live from server${countSuffix}`
         : compact
-          ? 'Config fallback'
-          : 'Config fallback (server reported no models)'}
+          ? 'No model list'
+          : 'No model list from the server'}
     </Badge>
   );
 }

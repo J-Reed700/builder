@@ -106,6 +106,7 @@ All other `/api/*` requests go to the connected computer.
 | `GET /api/status` | Running chats, waiting approvals (runs, subagents, MCP apps) and token use |
 | `GET /api/events` | The same as a live SSE stream (`X-Accel-Buffering: no`; local only, gateway returns `501`) |
 | `GET /api/commands`, `/api/profiles`, `/api/models`, `/api/override-schema`, `/api/folders` | What the browser can offer (including live model discovery with fast config fallback) |
+| `GET /api/servers`, `POST /api/servers`, `POST /api/servers/test` | List, change and try the model servers in `config.toml`. Only the desktop app's own host allows this; any other answers `403`. Saved keys and passwords are never returned |
 | `POST /api/run` | Send a message: `request_id`, `session`, `operation`, `profile`, `workspace`, `approval`, `model`, `overrides`, `plan_mode`, `auto_execute`, `attachments`, `inline_images` |
 | `POST /api/pause` | Pause a run (`run_id`) |
 | `POST /api/approval` | Answer a run, subagent, or MCP app approval: `run_id`, `approval_id`, `allow`, `scope` (`once` or `grant`) |

@@ -1,6 +1,7 @@
 //! The menu bar. Commands about a chat go to the page of the project in front.
 
 use crate::{
+    import,
     projects::{self, Desktop, Project, in_front, locked, open_outside, page_of, tell},
     updates,
 };
@@ -9,6 +10,7 @@ use tauri::{
     AppHandle, Manager,
     menu::{CheckMenuItemBuilder, Menu, MenuBuilder, MenuItemBuilder, SubmenuBuilder},
 };
+use tauri_plugin_dialog::DialogExt;
 use url::Url;
 
 const DOCUMENTATION: &str = "https://github.com/J-Reed700/buildog#readme";
@@ -36,10 +38,14 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         .separator()
         .item(&item("open", "Open Project…", "CmdOrCtrl+O")?)
         .item(&recent)
+        .text("import", "Import from Builder…")
         .separator()
         .close_window();
     #[cfg(not(target_os = "macos"))]
-    let file = file.item(&item("quit", "Quit", "CmdOrCtrl+Q")?);
+    let file = file
+        .separator()
+        .item(&item("settings", "Settings…", "CmdOrCtrl+,")?)
+        .item(&item("quit", "Quit", "CmdOrCtrl+Q")?);
     let view = SubmenuBuilder::new(app, "View")
         .item(&item("preview-toggle", "Preview", "CmdOrCtrl+Shift+P")?)
         .item(&item("preview-reload", "Reload Preview", "CmdOrCtrl+R")?)
@@ -74,6 +80,8 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let menu = menu.item(
         &SubmenuBuilder::new(app, "Buildog")
             .about(None)
+            .separator()
+            .item(&item("settings", "Settings…", "Cmd+,")?)
             .separator()
             .services()
             .separator()
@@ -117,6 +125,7 @@ pub fn chosen(app: &AppHandle, id: &str) {
     match id {
         "open" => return projects::choose(app),
         "quit" => return projects::quit(app),
+        "import" => return import::ask(app),
         "update-check" => return updates::check(app),
         "update-checks" => {
             return app
@@ -128,7 +137,16 @@ pub fn chosen(app: &AppHandle, id: &str) {
         }
         _ => {}
     }
-    let Some(project) = in_front(app) else { return };
+    let Some(project) = in_front(app) else {
+        if id == "settings" {
+            let message = app
+                .dialog()
+                .message("Open a project to see its settings and your model servers.")
+                .title("No project is open");
+            projects::message(app, message, |_| ());
+        }
+        return;
+    };
     match id {
         "zoom-in" => zoom(app, &project, |zoom| (zoom + 0.1).min(2.0)),
         "zoom-out" => zoom(app, &project, |zoom| (zoom - 0.1).max(0.6)),
@@ -138,7 +156,8 @@ pub fn chosen(app: &AppHandle, id: &str) {
                 let _ = page.reload();
             }
         }
-        // `new-chat`, `preview-toggle` and `preview-reload` are the page's to do.
+        // `settings`, `new-chat`, `preview-toggle` and `preview-reload` are the
+        // page's to do.
         _ => tell(app, project.id, json!({ "type": id })),
     }
 }

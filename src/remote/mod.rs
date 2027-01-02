@@ -14,6 +14,7 @@ mod files;
 mod mcp_apps;
 mod memory;
 mod schedules;
+mod servers;
 mod session;
 mod subagents;
 mod timeline;
@@ -349,6 +350,8 @@ struct Shared {
     mcp_manager: tokio::sync::Mutex<Option<Arc<McpManager>>>,
     /// Pending `ApprovalMode::Ask` approvals for MCP App tool calls.
     mcp_app_approvals: Mutex<mcp_apps::McpApprovalStore>,
+    /// Whether a client may change the user's model servers ([`servers`]).
+    server_edits: AtomicBool,
 }
 
 impl Shared {
@@ -511,6 +514,7 @@ impl RemoteControl {
             sse_clients: Arc::new(Semaphore::new(16)),
             mcp_manager: tokio::sync::Mutex::new(None),
             mcp_app_approvals: Mutex::new(mcp_apps::McpApprovalStore::default()),
+            server_edits: AtomicBool::new(false),
         });
         subagents::ensure_background_pump(&shared);
         Ok(Self { shared })
@@ -542,6 +546,7 @@ impl RemoteControl {
             .merge(files::router())
             .merge(mcp_apps::router())
             .merge(schedules::router())
+            .merge(servers::router())
             .merge(subagents::router())
             .merge(timeline::router())
             .merge(worktrees::router())

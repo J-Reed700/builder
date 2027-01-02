@@ -229,7 +229,7 @@ describe('React 19 Studio Dialogs & Rust Wire-Contract Fixtures', () => {
       diagnosticsFixture.checks[0].name,
     );
     expect(document.getElementById('settings-dialog').textContent).toContain(
-      'Models & Profile',
+      'Role Routing',
     );
     expect(document.getElementById('palette-dialog').textContent).toContain(
       commandsFixture.commands[0].usage,
@@ -479,7 +479,7 @@ describe('React 19 Studio Dialogs & Rust Wire-Contract Fixtures', () => {
 
     const dialog = document.getElementById('settings-dialog');
     const genTab = [...dialog.querySelectorAll('[role="tab"]')].find((t) =>
-      t.textContent.includes('Generation Controls'),
+      t.textContent.includes('Generation'),
     );
     await act(async () => {
       genTab.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
@@ -658,7 +658,7 @@ describe('React 19 Studio Dialogs & Rust Wire-Contract Fixtures', () => {
     expect(liveSwitch.getAttribute('data-state')).toBe('unchecked');
 
     const modelsTab = [...dialog.querySelectorAll('[role="tab"]')].find((t) =>
-      t.textContent.includes('Models & Profile'),
+      t.textContent.includes('Models'),
     );
     await act(async () => {
       modelsTab.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));

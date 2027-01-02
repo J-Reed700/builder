@@ -102,9 +102,12 @@ const test = base.extend({
     }
   },
   // Every browser journey also fails on an uncaught production JavaScript error.
-  page: async ({ page }, use) => {
+  // It needs the host so that it ends first: a request that a test routes may
+  // still be on its way when the test is over.
+  page: async ({ page, host: _host }, use) => {
     const errors = []; page.on('pageerror', error => errors.push(error.message));
-    await use(page); expect(errors).toEqual([]);
+    await use(page); await page.unrouteAll({ behavior: 'ignoreErrors' });
+    expect(errors).toEqual([]);
   },
 });
 

@@ -342,6 +342,9 @@ describe('Typed Host API & Server-First Model Discovery (web/src/lib/api.ts)', (
     });
 
     await api.getProfiles();
+    await api.getServers();
+    await api.changeServers({ action: 'remove', name: 'old' });
+    await api.testServer({ name: 'new' });
     await api.getModels({ session: 's1', profile: 'local' });
     await api.getModels();
     await api.getSessionRouting('s/1');
@@ -414,6 +417,8 @@ describe('Typed Host API & Server-First Model Discovery (web/src/lib/api.ts)', (
     await api.getCommands();
 
     const urls = calls.map((c) => c[0]);
+    expect(urls).toContain('/api/servers');
+    expect(urls).toContain('/api/servers/test');
     expect(urls).toContain('/api/models?session=s1&profile=local');
     expect(urls).toContain('/api/sessions/s%2F1/routing');
     expect(urls).toContain(

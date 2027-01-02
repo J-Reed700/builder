@@ -54,7 +54,7 @@ function getKeyboardShortcuts(isDesktop: boolean): Array<{
           : []),
         { label: 'Toggle Sessions Sidebar', keys: mod('B') },
         { label: 'Toggle Inspector Drawer', keys: mod('I') },
-        { label: 'Open Studio Settings', keys: mod(',') },
+        { label: 'Open settings', keys: mod(',') },
       ],
     },
     {
@@ -145,12 +145,12 @@ export function CommandPaletteModal({
       },
       {
         id: 'open-settings',
-        label: 'Studio Settings & Models',
-        subtitle: 'Server-first models, sampling sliders, and role routing',
+        label: 'Settings',
+        subtitle: 'Model servers, models, generation and role routing',
         group: 'Studio',
         kbd: formatShortcut(',', platform),
         icon: <Sliders className="h-4 w-4 text-cyan" />,
-        keywords: ['temperature', 'model', 'profile', 'routing', 'overrides'],
+        keywords: ['server', 'endpoint', 'connect', 'remote', 'temperature', 'model', 'profile', 'routing', 'overrides'],
         onSelect: () => closeAndRun(onOpenSettings),
       },
       {

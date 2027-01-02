@@ -181,7 +181,8 @@ import { DoctorStudioModal } from './DoctorStudioModal';
 import { InspectorDrawer, type InspectorTabName } from './InspectorDrawer';
 import { MemoryStudioModal } from './MemoryStudioModal';
 import { ScheduleStudioModal } from './ScheduleStudioModal';
-import { SettingsStudioModal } from './SettingsStudioModal';
+import { serverProblem } from '../lib/servers';
+import { SettingsStudioModal, type SettingsTab } from './SettingsStudioModal';
 import {
   AttachFilesModal,
   ExportTranscriptModal,
@@ -270,6 +271,15 @@ function errorText(error: unknown, fallback: string): string {
   return error instanceof Error && error.message ? error.message : fallback;
 }
 
+/** A failure that the settings of the model server may be the answer to. */
+const SERVER_FAILURE =
+  /error sending request|connect|\b40[134]\b|api key|unknown profile/i;
+
+/** The advice after the dash is a command, where there are settings instead. */
+function withoutTerminalAdvice(message: string): string {
+  return message.replace(/ — no local model server is listening;.*$/s, '');
+}
+
 interface InlineSuggestionItem {
   label: string;
   detail: string;
@@ -326,9 +336,15 @@ export function MissionControlApp() {
   const [newModel, setNewModel] = useState('');
   const [models, setModels] = useState<ModelCatalogEntry[]>([]);
   const [modelSource, setModelSource] = useState<ModelSource>('server');
+  /** Why the chat's model server did not say which models it has. */
+  const [modelProblem, setModelProblem] = useState<string | null>(null);
+  const [hiddenProblem, setHiddenProblem] = useState<string | null>(null);
+  const [editsServers, setEditsServers] = useState(false);
   /** Settings chosen for a chat that does not exist yet; its first run saves them. */
   const [newOverrides, setNewOverrides] = useState<Record<string, string>>({});
   // Connecting reads these before the page has drawn what it just set.
+  const defaultProfileRef = useRef(defaultProfile);
+  defaultProfileRef.current = defaultProfile;
   const profilesRef = useRef(profiles);
   profilesRef.current = profiles;
   const newChatProfileRef = useRef(newChatProfile);
@@ -410,6 +426,7 @@ export function MissionControlApp() {
   // Modals
   const [schedulesOpen, setSchedulesOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null);
   const [memoriesOpen, setMemoriesOpen] = useState(false);
   const [doctorOpen, setDoctorOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -563,6 +580,21 @@ export function MissionControlApp() {
   }, [hostStatus, selectedSessionId]);
 
   const isBusy = isRunActive(activeRunState);
+  const chatProblem = selectedSessionId ? sessionInfo?.profile_error : null;
+  const serverNotice = chatProblem
+    ? {
+        title: `This chat can’t use its server “${activeProfile}”.`,
+        detail: chatProblem,
+      }
+    : serverProblem(
+        modelProblem,
+        activeProfile,
+        profiles.find((p) => p.name === activeProfile)?.endpoint,
+      );
+  const noticeKey = serverNotice && serverNotice.title + serverNotice.detail;
+  // Not one that answers and only has no list of models.
+  const serverDown =
+    connected && serverProblem(modelProblem, activeProfile, null) !== null;
   const isCompacting = isRunCompacting(activeRunState);
   const readOnlyHost = approvalCeiling === 'read-only';
   const chatLockedReadOnly = Boolean(
@@ -600,6 +632,7 @@ export function MissionControlApp() {
   // --------------------------------------------------------------------------
   // Server-First Model Discovery Sync
   // --------------------------------------------------------------------------
+  const modelsAskedRef = useRef(0);
   const syncModels = useCallback(
     async (opts?: {
       sessionId?: string | null;
@@ -615,8 +648,11 @@ export function MissionControlApp() {
       const profileEntry = profilesRef.current.find(
         (p) => p.name === targetProfile,
       );
-      // A reply for a chat or profile that was left meanwhile is not shown.
+      const asked = ++modelsAskedRef.current;
+      // A reply for a chat or profile that was left meanwhile is not shown, nor
+      // one that a later question has overtaken.
       const stale = () =>
+        asked !== modelsAskedRef.current ||
         selectedSessionRef.current !== (targetSession ?? null) ||
         (!targetSession &&
           opts?.profileName !== undefined &&
@@ -638,7 +674,9 @@ export function MissionControlApp() {
         });
         setModels(resolved.models);
         setModelSource(resolved.source);
-        if (!targetSession && resolved.selectedModel) {
+        setModelProblem(resolved.discoveryError || null);
+        // A model that was chosen stays, also when the server does not list it.
+        if (!targetSession && !newModelRef.current) {
           setNewModel(resolved.selectedModel);
         }
       } catch (err) {
@@ -654,13 +692,59 @@ export function MissionControlApp() {
         });
         setModels(resolved.models);
         setModelSource(resolved.source);
-        if (!targetSession && resolved.selectedModel) {
+        setModelProblem(resolved.discoveryError || null);
+        // A model that was chosen stays, also when the server does not list it.
+        if (!targetSession && !newModelRef.current) {
           setNewModel(resolved.selectedModel);
         }
       }
     },
     [demoMode, activeProfile],
   );
+
+  /** Read the host's servers again, as after one is added or changed. */
+  const refreshServers = useCallback(async () => {
+    if (demoMode) return;
+    const res = await getProfiles();
+    const list = res.profiles ?? [];
+    const before = profilesRef.current;
+    const lastDefault = defaultProfileRef.current;
+    const nextDefault = res.default_profile || list[0]?.name || 'local';
+    setEditsServers(Boolean(res.edits_servers));
+    setProfiles(list);
+    profilesRef.current = list;
+    setDefaultProfile(nextDefault);
+    defaultProfileRef.current = nextDefault;
+
+    // A new chat follows the default it was on, and leaves a server that is
+    // gone. Its model goes too when the server was given another one.
+    const chosen = newChatProfileRef.current;
+    const entry = list.find((p) => p.name === chosen);
+    const next = !entry || chosen === lastDefault ? nextDefault : chosen;
+    if (
+      next !== chosen ||
+      entry?.model !== before.find((p) => p.name === chosen)?.model
+    ) {
+      setNewChatProfile(next);
+      newChatProfileRef.current = next;
+      setNewModel('');
+      newModelRef.current = '';
+    }
+
+    const sid = selectedSessionRef.current;
+    if (!sid) {
+      await syncModels({ sessionId: null, profileName: next });
+      return;
+    }
+    const info = await getSessionInfo(sid);
+    if (selectedSessionRef.current !== sid) return;
+    setSessionInfo(info);
+    await syncModels({
+      sessionId: sid,
+      profileName: info.profile,
+      pinnedModel: info.model,
+    });
+  }, [demoMode, syncModels]);
 
   // --------------------------------------------------------------------------
   // Sessions List, Transcript History, Metadata & Timeline Loaders
@@ -1000,6 +1084,14 @@ export function MissionControlApp() {
   // --------------------------------------------------------------------------
   // Connect / Disconnect / Gateway Lifecycle
   // --------------------------------------------------------------------------
+  const openSettings = (tab: SettingsTab | null = null) => {
+    setMobileDrawerOpen(false);
+    setSettingsTab(tab ?? (serverDown ? 'servers' : null));
+    setSettingsOpen(true);
+  };
+  const openSettingsRef = useRef(openSettings);
+  openSettingsRef.current = openSettings;
+
   const connectWithToken = useCallback(
     async (tokenValue: string, remember: boolean) => {
       const epoch = setAuthToken(tokenValue);
@@ -1019,6 +1111,7 @@ export function MissionControlApp() {
         setDemoMode(false);
         setGatewayStateText(null);
         setGatewayPaused(false);
+        setEditsServers(Boolean(profilesRes.edits_servers));
         setProfiles(profilesRes.profiles ?? []);
         profilesRef.current = profilesRes.profiles ?? [];
         const defProf =
@@ -1346,6 +1439,35 @@ export function MissionControlApp() {
     document.addEventListener('visibilitychange', onVisible);
     return () => document.removeEventListener('visibilitychange', onVisible);
   }, []);
+
+  // The servers may have been changed in the terminal meanwhile.
+  useEffect(() => {
+    if (settingsOpen && connected) void refreshServers().catch(() => {});
+  }, [settingsOpen, connected, refreshServers]);
+
+  // A server that did not answer is asked again until it does.
+  const askServerAgainRef = useRef<() => Promise<void>>(async () => {});
+  askServerAgainRef.current = () =>
+    syncModels({
+      pinnedModel: selectedSessionRef.current ? sessionInfo?.model : null,
+    });
+  useEffect(() => {
+    if (!serverDown) return;
+    let asking = false;
+    const ask = async () => {
+      if (asking || document.hidden) return;
+      asking = true;
+      await askServerAgainRef.current();
+      asking = false;
+    };
+    const timer = setInterval(() => void ask(), 15_000);
+    const onFocus = () => void ask();
+    window.addEventListener('focus', onFocus);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [serverDown]);
 
   // --------------------------------------------------------------------------
   // Conversation Scrolling: follow the end unless the user scrolled up
@@ -1791,6 +1913,9 @@ export function MissionControlApp() {
         case 'new-chat':
           void openSessionRef.current(null);
           break;
+        case 'settings':
+          openSettingsRef.current();
+          break;
         case 'preview-toggle':
           void togglePreview();
           break;
@@ -2058,7 +2183,7 @@ export function MissionControlApp() {
           if (/^[^\s-]\S*$/.test(args) && args !== 'reset' && args !== 'save') {
             act.selectModel(args);
           } else {
-            setSettingsOpen(true);
+            openSettingsRef.current('models');
           }
           break;
         case '/profile':
@@ -2066,11 +2191,11 @@ export function MissionControlApp() {
             act.switchProfile(args);
           } else {
             if (args) setBannerError(`There is no profile "${args}".`);
-            setSettingsOpen(true);
+            openSettingsRef.current('models');
           }
           break;
         case '/routing':
-          setSettingsOpen(true);
+          openSettingsRef.current('routing');
           break;
         case '/plan': {
           const [word = '', ...rest] = args.split(/\s+/);
@@ -2305,7 +2430,7 @@ export function MissionControlApp() {
       }
       if (mod && event.key === ',') {
         event.preventDefault();
-        setSettingsOpen(true);
+        openSettingsRef.current();
         return;
       }
       if (mod && event.key.toLowerCase() === 'b') {
@@ -2897,6 +3022,55 @@ export function MissionControlApp() {
   // ==========================================================================
   // RENDER: UNAUTHENTICATED LOGIN OR GATEWAY PAIRING SCREEN
   // ==========================================================================
+  if (!connected && desktop && !demoMode) {
+    return (
+      <div className="flex min-h-screen w-full flex-col items-center justify-center gap-4 bg-bg px-6 text-center text-ink">
+        <BuildogMark className="h-11 w-11 rounded-xl" />
+        {connecting ? (
+          <p role="status" className="m-0 text-xs text-muted">
+            Opening your project…
+          </p>
+        ) : (
+          <>
+            <div className="flex max-w-md flex-col gap-1.5">
+              <h1 className="m-0 text-base font-semibold">
+                This project could not be opened
+              </h1>
+              <p
+                id="error"
+                role="alert"
+                className="m-0 text-xs text-muted [overflow-wrap:anywhere]"
+              >
+                {bannerError || 'Buildog did not answer.'}
+              </p>
+            </div>
+            <div className="flex gap-2">
+              <Button
+                onClick={() =>
+                  void pageOpenProject(null).catch((err) =>
+                    setBannerError(
+                      errorText(err, 'Could not open another project'),
+                    ),
+                  )
+                }
+              >
+                Open another project…
+              </Button>
+              <Button
+                variant="primary"
+                onClick={() =>
+                  void connectWithToken(getDesktopToken() ?? '', false)
+                }
+              >
+                Try again
+              </Button>
+            </div>
+          </>
+        )}
+      </div>
+    );
+  }
+
   if (!connected) {
     return (
       <div className="flex min-h-screen w-full flex-col items-center justify-center bg-bg px-4 text-ink">
@@ -3217,7 +3391,11 @@ export function MissionControlApp() {
             >
               {sessions.length === 0 ? (
                 <p className="m-0 px-2 py-6 text-center text-xs text-muted">
-                  No matching chats.
+                  {sessionSearch.trim()
+                    ? 'No matching chats.'
+                    : showArchivedList
+                      ? 'No archived chats.'
+                      : 'No chats yet.'}
                 </p>
               ) : (
                 <div className="flex flex-col gap-0.5">
@@ -3287,12 +3465,9 @@ export function MissionControlApp() {
                 variant="ghost"
                 size="xs"
                 leftIcon={<Sliders className="h-3 w-3" />}
-                onClick={() => {
-                  setMobileDrawerOpen(false);
-                  setSettingsOpen(true);
-                }}
+                onClick={() => openSettings()}
               >
-                Model
+                Settings
               </Button>
               <Button
                 id="memory-open"
@@ -3340,16 +3515,19 @@ export function MissionControlApp() {
                     sseLive || demoMode ? 'bg-green' : 'bg-accent',
                   )}
                 />
-                {demoMode ? 'Preview' : sseLive ? 'Live SSE' : 'Connected'}
+                {demoMode ? 'Preview' : 'Connected'}
               </span>
-              <Button
-                id="disconnect"
-                variant="ghost"
-                size="xs"
-                onClick={handleDisconnect}
-              >
-                Disconnect
-              </Button>
+              {/* The app's own window has nothing else to connect to. */}
+              {!desktop && (
+                <Button
+                  id="disconnect"
+                  variant="ghost"
+                  size="xs"
+                  onClick={handleDisconnect}
+                >
+                  Disconnect
+                </Button>
+              )}
             </div>
           </div>
         </aside>
@@ -4241,7 +4419,19 @@ export function MissionControlApp() {
                   role="status"
                   className="m-0 rounded-xl border border-rose-line bg-rose-soft px-3.5 py-2.5 text-xs text-rose"
                 >
-                  {activeRunState.error}
+                  {editsServers
+                    ? withoutTerminalAdvice(activeRunState.error)
+                    : activeRunState.error}
+                  {(modelProblem ||
+                    SERVER_FAILURE.test(activeRunState.error)) && (
+                    <button
+                      type="button"
+                      onClick={() => openSettings('servers')}
+                      className="ml-2 cursor-pointer font-semibold underline underline-offset-2"
+                    >
+                      Server settings
+                    </button>
+                  )}
                 </p>
               )}
 
@@ -4525,6 +4715,45 @@ export function MissionControlApp() {
            * ================================================================= */}
           <footer className="shrink-0 px-4 pt-1 pb-3.5 sm:px-7">
             <div className="mx-auto flex max-w-3xl flex-col gap-2">
+              {serverNotice && noticeKey !== hiddenProblem && !isBusy && (
+                <div
+                  id="server-notice"
+                  role="status"
+                  className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 rounded-xl border border-amber-line bg-amber-soft px-3.5 py-2.5 text-xs"
+                >
+                  <div className="min-w-0 flex-1 basis-64">
+                    <strong className="font-semibold text-ink">
+                      {serverNotice.title}
+                    </strong>
+                    <p className="m-0 mt-0.5 text-ink-soft [overflow-wrap:anywhere]">
+                      {serverNotice.detail}
+                    </p>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <Button
+                      size="xs"
+                      onClick={() => void refreshServers().catch(() => {})}
+                    >
+                      Try again
+                    </Button>
+                    <Button
+                      variant="primary"
+                      size="xs"
+                      onClick={() => openSettings('servers')}
+                    >
+                      Server settings
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      aria-label="Hide this notice"
+                      onClick={() => setHiddenProblem(noticeKey)}
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </Button>
+                  </div>
+                </div>
+              )}
               {/* Status Line (`#phase`, `Pause run`, `Cancel saved turn`, `Retry saved turn`) */}
               <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-xs">
                 <div className="flex items-center gap-2">
@@ -5234,6 +5463,10 @@ export function MissionControlApp() {
         <SettingsStudioModal
           open={settingsOpen}
           onOpenChange={setSettingsOpen}
+          initialTab={settingsTab}
+          defaultProfile={defaultProfile}
+          editsServers={editsServers}
+          onServersChanged={refreshServers}
           sessionId={selectedSessionId}
           activeProfile={activeProfile}
           activeModel={activeModel}
@@ -5281,7 +5514,7 @@ export function MissionControlApp() {
           onToggleInspector={() => setInspectorOpen((v) => !v)}
           onToggleTheme={toggleTheme}
           onOpenSchedules={() => setSchedulesOpen(true)}
-          onOpenSettings={() => setSettingsOpen(true)}
+          onOpenSettings={() => openSettings()}
           onOpenMemories={() => setMemoriesOpen(true)}
           onOpenDoctor={() => setDoctorOpen(true)}
           onRevealWorkspace={

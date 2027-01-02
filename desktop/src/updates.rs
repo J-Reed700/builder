@@ -86,28 +86,26 @@ pub fn check(app: &AppHandle) {
                 error.to_string(),
             ),
         };
-        app.dialog()
-            .message(text)
-            .title(title)
-            .kind(kind)
-            .show(|_| {});
+        let message = app.dialog().message(text).title(title).kind(kind);
+        projects::message(&app, message, |_| {});
     });
 }
 
 fn offer(app: &AppHandle, version: &str) {
     let handle = app.clone();
-    app.dialog()
+    let question = app
+        .dialog()
         .message("Restart Buildog to finish the update.")
         .title(format!("Buildog {version} is ready"))
         .buttons(MessageDialogButtons::OkCancelCustom(
             "Restart".into(),
             "Later".into(),
-        ))
-        .show(move |restart| {
-            if restart {
-                install(&handle);
-            }
-        });
+        ));
+    projects::message(app, question, move |restart| {
+        if restart {
+            install(&handle);
+        }
+    });
 }
 
 /// Install the version that is ready and start it, after asking when a run
@@ -123,12 +121,12 @@ pub fn install(app: &AppHandle) {
                 Ok(()) => handle.request_restart(),
                 Err(error) => {
                     *locked(&handle.state::<Updates>().ready) = Some((update, bytes));
-                    handle
+                    let problem = handle
                         .dialog()
                         .message(error.to_string())
                         .title("Could not install the update")
-                        .kind(MessageDialogKind::Error)
-                        .show(|_| {});
+                        .kind(MessageDialogKind::Error);
+                    projects::message(&handle, problem, |_| {});
                 }
             }
         });
