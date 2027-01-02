@@ -551,8 +551,9 @@ function ServerEditor({
     };
     setTested({ what: connectionOf(next), answer: result });
     const first = result.ok ? (result.models[0]?.id ?? '') : '';
+    // The form may have been left meanwhile, and another server's opened.
     onDraftChange((prev) =>
-      prev
+      prev && connectionOf(prev) === asked
         ? { ...prev, address: next.address, model: prev.model || first }
         : prev,
     );

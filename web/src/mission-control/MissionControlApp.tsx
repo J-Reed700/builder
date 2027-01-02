@@ -592,6 +592,9 @@ export function MissionControlApp() {
         profiles.find((p) => p.name === activeProfile)?.endpoint,
       );
   const noticeKey = serverNotice && serverNotice.title + serverNotice.detail;
+  // Not one that answers and only has no list of models.
+  const serverDown =
+    connected && serverProblem(modelProblem, activeProfile, null) !== null;
   const isCompacting = isRunCompacting(activeRunState);
   const readOnlyHost = approvalCeiling === 'read-only';
   const chatLockedReadOnly = Boolean(
@@ -629,6 +632,7 @@ export function MissionControlApp() {
   // --------------------------------------------------------------------------
   // Server-First Model Discovery Sync
   // --------------------------------------------------------------------------
+  const modelsAskedRef = useRef(0);
   const syncModels = useCallback(
     async (opts?: {
       sessionId?: string | null;
@@ -644,8 +648,11 @@ export function MissionControlApp() {
       const profileEntry = profilesRef.current.find(
         (p) => p.name === targetProfile,
       );
-      // A reply for a chat or profile that was left meanwhile is not shown.
+      const asked = ++modelsAskedRef.current;
+      // A reply for a chat or profile that was left meanwhile is not shown, nor
+      // one that a later question has overtaken.
       const stale = () =>
+        asked !== modelsAskedRef.current ||
         selectedSessionRef.current !== (targetSession ?? null) ||
         (!targetSession &&
           opts?.profileName !== undefined &&
@@ -668,7 +675,8 @@ export function MissionControlApp() {
         setModels(resolved.models);
         setModelSource(resolved.source);
         setModelProblem(resolved.discoveryError || null);
-        if (!targetSession && resolved.selectedModel) {
+        // A model that was chosen stays, also when the server does not list it.
+        if (!targetSession && !newModelRef.current) {
           setNewModel(resolved.selectedModel);
         }
       } catch (err) {
@@ -685,7 +693,8 @@ export function MissionControlApp() {
         setModels(resolved.models);
         setModelSource(resolved.source);
         setModelProblem(resolved.discoveryError || null);
-        if (!targetSession && resolved.selectedModel) {
+        // A model that was chosen stays, also when the server does not list it.
+        if (!targetSession && !newModelRef.current) {
           setNewModel(resolved.selectedModel);
         }
       }
@@ -1077,7 +1086,7 @@ export function MissionControlApp() {
   // --------------------------------------------------------------------------
   const openSettings = (tab: SettingsTab | null = null) => {
     setMobileDrawerOpen(false);
-    setSettingsTab(tab ?? (modelProblem ? 'servers' : null));
+    setSettingsTab(tab ?? (serverDown ? 'servers' : null));
     setSettingsOpen(true);
   };
   const openSettingsRef = useRef(openSettings);
@@ -1442,7 +1451,6 @@ export function MissionControlApp() {
     syncModels({
       pinnedModel: selectedSessionRef.current ? sessionInfo?.model : null,
     });
-  const serverDown = connected && modelProblem !== null;
   useEffect(() => {
     if (!serverDown) return;
     let asking = false;

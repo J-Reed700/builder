@@ -278,11 +278,14 @@ fn profile_of(config: &Config, form: &ServerForm) -> Result<Profile> {
     };
     profile.api = form.api;
     profile.base_url = address(form.api, &form.base_url)?;
-    // An unchanged address is shown without its query, which stays.
-    if let Some(saved) = saved
-        && profile.base_url == shown_address(&saved.base_url)
-    {
-        profile.base_url = saved.base_url.clone();
+    // An address left as it was shown stays as it was saved: one without a path
+    // is not given the usual one, and a query that was not shown is kept.
+    if let Some(saved) = saved {
+        let shown = shown_address(&saved.base_url);
+        let typed = form.base_url.trim().trim_end_matches('/');
+        if !shown.is_empty() && (typed == shown || profile.base_url == shown) {
+            profile.base_url = saved.base_url.clone();
+        }
     }
     form.model.trim().clone_into(&mut profile.model);
 
@@ -611,6 +614,26 @@ mod tests {
         assert_eq!(sign_in_of(&config.profiles["basic"]).kind, "basic");
         assert_eq!(sign_in_of(&config.profiles["local"]).kind, "none");
         assert!(text.contains("X-Tenant"));
+    }
+
+    #[test]
+    fn an_address_that_was_not_changed_is_saved_as_it_was() {
+        let mut config = Config::default();
+        save(&mut config, form("root", "https://a.example", key("k"))).unwrap();
+        let edit = |base_url: &str| ServerForm {
+            existing: true,
+            model: "other".into(),
+            ..form("root", base_url, SignIn::Saved)
+        };
+        for root in ["https://a.example", "https://a.example/"] {
+            config.profiles.get_mut("root").unwrap().base_url = root.into();
+            let shown = shown_address(root);
+            save(&mut config, edit(&shown)).unwrap();
+            assert_eq!(config.profiles["root"].base_url, root);
+            assert_eq!(config.profiles["root"].model, "other");
+        }
+        save(&mut config, edit("https://a.example/v2")).unwrap();
+        assert_eq!(config.profiles["root"].base_url, "https://a.example/v2");
     }
 
     #[test]

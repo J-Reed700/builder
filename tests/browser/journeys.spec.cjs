@@ -549,3 +549,53 @@ test('a server is added from settings, and a page that cannot refresh does not c
   expect(saved).toHaveLength(1);
   expect(saved[0]).toMatchObject({ action: 'save', default: true, server: { name: 'example', model: 'qwen', sign_in: { kind: 'key', key: 'secret' } } });
 });
+
+test('a late answer to a connection test leaves the server opened meanwhile alone', async ({ page, host }) => {
+  const entry = name => ({ name, api: 'openai', base_url: `https://${name}.example/v1`, model: 'qwen', sign_in: { kind: 'none' }, headers: [], default: name === 'local', chat: true, managed: false });
+  let answerTest;
+  const held = new Promise(resolve => { answerTest = resolve; });
+  await asDesktop(page, host);
+  await page.route('**/api/profiles', async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...(await response.json()), edits_servers: true } });
+  });
+  await page.route('**/api/servers', route => route.fulfill({ json: { servers: ['local', 'other'].map(entry), presets: [] } }));
+  await page.route('**/api/servers/test', async route => {
+    await held;
+    await route.fulfill({ json: { ok: true, base_url: 'https://slow.example/v1', models: [{ id: 'slow' }] } });
+  });
+  await page.goto(host.url); await expect(page.locator('#app')).toBeVisible(); await drawer(page);
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  const settings = page.locator('#settings-dialog');
+  await settings.getByRole('tab', { name: 'Servers' }).click();
+  await settings.getByRole('button', { name: 'Add a server' }).click();
+  await settings.getByLabel('Address').fill('slow.example');
+  const answered = page.waitForResponse('**/api/servers/test');
+  await settings.getByRole('button', { name: 'Test connection' }).click();
+  await settings.getByRole('button', { name: 'Back to servers' }).click();
+  await settings.getByRole('button', { name: 'Edit other' }).click();
+  await expect(settings.getByLabel('Address')).toHaveValue('https://other.example/v1');
+  answerTest(); await (await answered).finished();
+  await page.evaluate(() => new Promise(done => setTimeout(done, 100)));
+  await expect(settings.getByLabel('Address')).toHaveValue('https://other.example/v1');
+});
+
+test('a model that the server does not list stays chosen, and a server without a list is not called down', async ({ page, host }) => {
+  let asked = 0;
+  await asDesktop(page, host);
+  await page.route('**/api/models**', async route => {
+    const response = await route.fetch(); asked += 1;
+    await route.fulfill({ response, json: { profile: 'local', source: 'config_fallback', configured_model: 'browser-fixture', models: [{ id: 'browser-fixture' }], discovery_error: 'HTTP status client error (404 Not Found)' } });
+  });
+  await page.goto(host.url); await expect(page.locator('#app')).toBeVisible();
+  await send(page, '/model unlisted-model');
+  const before = asked;
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent('desktop', { detail: { type: 'settings' } })));
+  const settings = page.locator('#settings-dialog');
+  await expect(settings.getByRole('tab', { name: 'Models' })).toHaveAttribute('aria-selected', 'true');
+  await expect.poll(() => asked).toBeGreaterThan(before);
+  await page.keyboard.press('Escape'); await expect(settings).toHaveCount(0);
+  await expect(page.locator('#server-notice')).toHaveCount(0);
+  await send(page, 'hello'); await finished(page);
+  expect(host.requests.at(-1).model).toBe('unlisted-model');
+});
