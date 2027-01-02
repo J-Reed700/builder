@@ -178,7 +178,75 @@ export interface ProfileEntry {
 export interface ProfilesResponse {
   default_profile: string;
   profiles: ProfileEntry[];
+  /** Whether this client may see and change the host's model servers. */
+  edits_servers?: boolean;
 }
+
+export type ServerApi =
+  | 'openai'
+  | 'openai-responses'
+  | 'anthropic'
+  | 'gemini';
+
+/** How a saved server is signed in to. The credential itself is never sent. */
+export interface ServerSignInView {
+  kind: 'none' | 'key' | 'env' | 'basic' | 'custom';
+  env?: string;
+}
+
+export interface ModelServer {
+  name: string;
+  api: ServerApi;
+  base_url: string;
+  model: string;
+  sign_in: ServerSignInView;
+  headers: string[];
+  default: boolean;
+  chat: boolean;
+  /** Buildog runs this one itself. */
+  managed: boolean;
+}
+
+export interface ServerPreset {
+  id: string;
+  name: string;
+  api: ServerApi;
+  base_url: string;
+  model: string;
+  local: boolean;
+}
+
+export interface ServersResponse {
+  servers: ModelServer[];
+  presets: ServerPreset[];
+}
+
+export type ServerSignIn =
+  | { kind: 'saved' }
+  | { kind: 'none' }
+  | { kind: 'key'; key: string }
+  | { kind: 'basic'; user: string; password: string };
+
+export interface ServerForm {
+  name: string;
+  existing?: boolean;
+  preset?: string;
+  api: ServerApi;
+  base_url: string;
+  model: string;
+  sign_in: ServerSignIn;
+  /** Every extra header the server is to have; `null` keeps the saved value. */
+  headers: Record<string, string | null>;
+}
+
+export type ServerChange =
+  | { action: 'save'; server: ServerForm; default?: boolean }
+  | { action: 'remove'; name: string }
+  | { action: 'set_default'; name: string };
+
+export type ServerTestResponse =
+  | { ok: true; base_url: string; models: ModelCatalogEntry[] }
+  | { ok: false; base_url: string; error: string };
 
 export interface RoutingRoleView {
   role: string;
@@ -267,6 +335,8 @@ export interface SessionInfoResponse {
   pending?: boolean;
   draft?: string | null;
   draft_too_large?: boolean;
+  /** Why the chat's server cannot be used, as when it was removed. */
+  profile_error?: string | null;
   session?: {
     id: string;
     title: string;
@@ -753,6 +823,7 @@ export interface PickedElement {
 
 export type DesktopEventDetail =
   | { type: 'new-chat' }
+  | { type: 'settings' }
   | { type: 'preview-toggle' }
   | { type: 'preview-reload' }
   | { type: 'preview'; url: string | null }

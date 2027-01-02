@@ -386,7 +386,7 @@ test('the doctor dialog reports the host checks', async ({ page, host }) => {
 test('the model dialog lists the profile catalog for the open chat', async ({ page, host }) => {
   await needsRoute(test, host, 'models');
   await login(page, host); await send(page, 'hello'); await finished(page);
-  await tool(page, 'Model');
+  await tool(page, 'Settings');
   await expect(page.locator('#models-list .card').first()).toBeVisible();
   await expect(page.locator('#models-meta')).toContainText('active model');
 });
@@ -447,4 +447,105 @@ test('time-travel scrubber forks from an earlier turn and split diff comments re
   await expect(page.locator('#attached-comments')).toContainText('src/example.txt:1: Keep original comment');
   await send(page, 'Review feedback applied'); await finished(page);
   expect(host.requests.at(-1).messages.at(-1).content).toContain('src/example.txt:1: Keep original comment');
+});
+
+// What the desktop app gives its page, with the commands that it would answer.
+async function asDesktop(page, host) {
+  await page.addInitScript(token => {
+    const answers = {
+      page_ready: { preview: null, last_preview: null, update: null },
+      page_projects: { current: '/project', projects: [] },
+      preview_detect_ports: { urls: [] },
+    };
+    Object.defineProperty(window, 'buildogDesktop', {
+      value: { token, invoke: async command => answers[command] ?? null },
+    });
+  }, host.token);
+}
+
+test('a browser sees the model servers and is refused changes to them', async ({ page, host }) => {
+  await login(page, host); await drawer(page);
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  const settings = page.locator('#settings-dialog');
+  await settings.getByRole('tab', { name: 'Servers' }).click();
+  await expect(settings).toContainText('local');
+  await expect(settings).toContainText('buildog config');
+  await expect(settings.getByRole('button', { name: 'Add a server' })).toHaveCount(0);
+  await expect(host.api('servers')).rejects.toThrow('403');
+  await expect(host.api('servers', { action: 'remove', name: 'local' })).rejects.toThrow('403');
+});
+
+test('the desktop app opens its project without a token, has no way to sign out, and opens settings from its menu', async ({ page, host }) => {
+  await asDesktop(page, host); await page.goto(host.url);
+  await expect(page.locator('#app')).toBeVisible();
+  await drawer(page);
+  await expect(page.getByRole('button', { name: 'Settings', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Disconnect', exact: true })).toHaveCount(0);
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent('desktop', { detail: { type: 'settings' } })));
+  await expect(page.locator('#settings-dialog')).toBeVisible();
+});
+
+test('a desktop project that fails to open can be tried again and never asks for a token', async ({ page, host }) => {
+  await asDesktop(page, host);
+  await page.route('**/api/**', route => route.fulfill({ status: 500, json: { error: 'The disk is full' } }));
+  await page.goto(host.url);
+  await expect(page.getByRole('heading', { name: 'This project could not be opened' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Open another project…' })).toBeVisible();
+  await expect(page.getByLabel('Host access token')).toHaveCount(0);
+  await page.unroute('**/api/**');
+  await page.getByRole('button', { name: 'Try again' }).click();
+  await expect(page.locator('#app')).toBeVisible();
+});
+
+test('a model server that is down is named, with a way to its settings', async ({ page, host }) => {
+  await asDesktop(page, host);
+  await page.route('**/api/models**', async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...(await response.json()), discovery_error: 'tcp connect error: Connection refused' } });
+  });
+  await page.goto(host.url);
+  const notice = page.locator('#server-notice');
+  await expect(notice).toContainText('The model server “local” is not answering.');
+  await notice.getByRole('button', { name: 'Server settings' }).click();
+  await expect(page.locator('#settings-dialog').getByRole('tab', { name: 'Servers' })).toHaveAttribute('aria-selected', 'true');
+  await page.keyboard.press('Escape');
+  await page.unroute('**/api/models**');
+  await notice.getByRole('button', { name: 'Try again' }).click();
+  await expect(notice).toHaveCount(0);
+});
+
+test('a server is added from settings, and a page that cannot refresh does not call it refused', async ({ page, host }) => {
+  const saved = [], tested = [];
+  const entry = name => ({ name, api: 'openai', base_url: 'https://models.example.com/v1', model: 'qwen', sign_in: { kind: 'none' }, headers: [], default: name === 'local', chat: true, managed: false });
+  let offline = false;
+  await asDesktop(page, host);
+  await page.route('**/api/profiles', async route => {
+    if (offline) return route.fulfill({ status: 500, json: { error: 'The host is busy' } });
+    const response = await route.fetch();
+    return route.fulfill({ response, json: { ...(await response.json()), edits_servers: true } });
+  });
+  await page.route('**/api/servers/test', route => {
+    tested.push(route.request().postDataJSON());
+    return route.fulfill({ json: { ok: true, base_url: 'https://models.example.com/v1', models: [{ id: 'qwen' }] } });
+  });
+  await page.route('**/api/servers', route => {
+    if (route.request().method() === 'POST') { saved.push(route.request().postDataJSON()); offline = true; }
+    return route.fulfill({ json: { servers: ['local', ...saved.map(change => change.server.name)].map(entry), presets: [] } });
+  });
+  await page.goto(host.url); await expect(page.locator('#app')).toBeVisible(); await drawer(page);
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  const settings = page.locator('#settings-dialog');
+  await settings.getByRole('tab', { name: 'Servers' }).click();
+  await settings.getByRole('button', { name: 'Add a server' }).click();
+  await settings.getByLabel('Address').fill('models.example.com');
+  await settings.getByRole('tab', { name: 'API key' }).click();
+  await settings.getByLabel('API key', { exact: true }).last().fill('secret');
+  await settings.getByRole('button', { name: 'Test connection' }).click();
+  await expect(settings).toContainText('1 model found');
+  await settings.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(settings.locator('#servers-list')).toContainText('example');
+  await expect(page.getByText('The change is saved, but the page could not refresh')).toBeVisible();
+  expect(tested[0].base_url).toBe('models.example.com');
+  expect(saved).toHaveLength(1);
+  expect(saved[0]).toMatchObject({ action: 'save', default: true, server: { name: 'example', model: 'qwen', sign_in: { kind: 'key', key: 'secret' } } });
 });

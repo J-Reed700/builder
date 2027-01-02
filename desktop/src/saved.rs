@@ -20,6 +20,8 @@ pub struct Saved {
     pub light: Option<bool>,
     /// The user does not want the app to look for new versions by itself.
     pub no_update_checks: bool,
+    /// The user did not want Builder's settings and chats brought over.
+    pub declined_import: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +96,16 @@ impl Saved {
         &mut self.projects[0]
     }
 
+    /// Add the projects of `other` that are not listed yet, after those that are.
+    pub fn adopt(&mut self, other: Self) {
+        for project in other.projects {
+            if self.project(&project.path).is_none() {
+                self.projects.push(project);
+            }
+        }
+        self.trim();
+    }
+
     /// Pin or unpin an existing saved project path.
     pub fn set_pinned(&mut self, path: &Path, pinned: bool) -> bool {
         let Some(project) = self
@@ -136,6 +148,21 @@ impl Saved {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn imported_projects_follow_the_ones_already_listed() {
+        let listed = |paths: &[&str]| {
+            let mut saved = Saved::default();
+            for path in paths.iter().rev() {
+                saved.opened_at(Path::new(path), 1);
+            }
+            saved
+        };
+        let mut saved = listed(&["/a", "/b"]);
+        saved.adopt(listed(&["/b", "/c"]));
+        let paths: Vec<_> = saved.projects.iter().map(|p| p.path.as_path()).collect();
+        assert_eq!(paths, [Path::new("/a"), Path::new("/b"), Path::new("/c")]);
+    }
 
     #[test]
     fn the_last_opened_project_is_first_and_keeps_what_was_saved_for_it() {

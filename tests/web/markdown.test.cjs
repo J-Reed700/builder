@@ -312,4 +312,16 @@ describe('XSS-Safe Markdown & Diff Engine (web/src/lib/markdown.tsx)', () => {
     });
     expect(writeText).toHaveBeenLastCalledWith('fn main() {}');
   });
+
+  // An answer is drawn while it is being written, so every beginning of it is
+  // drawn too. An empty list item once never ended and froze the whole app.
+  test('every beginning of an answer is drawn, with empty list items in it', () => {
+    const { renderToStaticMarkup } = require('react-dom/server');
+    const draw = (content) =>
+      renderToStaticMarkup(React.createElement(md.MarkdownProse, { content }));
+    const answer =
+      '# Title\n\n- a\n- \n* \n  - nested\n\n1. x\n2. \n\n```rust\nfn main() {}\n```\n-\t\n- a\rb\n- a\u2028b\n- ';
+    for (let end = 0; end <= answer.length; end += 1) draw(answer.slice(0, end));
+    expect(draw('- a\n- \n- b').match(/<li>/g)).toHaveLength(3);
+  });
 });

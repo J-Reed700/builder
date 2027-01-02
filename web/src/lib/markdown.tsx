@@ -651,7 +651,11 @@ export function MarkdownProse({ content }: { content: string }) {
           const ordered = /^\s*\d+\.\s+/.test(line);
           if (ordered || /^\s*[-*]\s+/.test(line)) {
             flushPara();
-            const itemRx = ordered ? /^\s*\d+\.\s+(.+)$/ : /^\s*[-*]\s+(.+)$/;
+            // Takes every line the test above lets in, empty items too: a line it
+            // left would be looked at again forever.
+            const itemRx = ordered
+              ? /^\s*\d+\.\s+([\s\S]*)$/
+              : /^\s*[-*]\s+([\s\S]*)$/;
             const items: ReactNode[] = [];
             while (i < lines.length && itemRx.test(lines[i])) {
               const m = lines[i].match(itemRx);

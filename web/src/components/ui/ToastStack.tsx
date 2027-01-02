@@ -102,9 +102,10 @@ export function ToastStack({
   if (toasts.length === 0) return null;
 
   return (
+    // At the top, since the composer and its Send button are at the bottom.
     <div
       aria-live="polite"
-      className="pointer-events-none fixed right-4 bottom-4 z-[70] flex w-full max-w-sm flex-col gap-2"
+      className="pointer-events-none fixed inset-x-4 top-14 z-[70] mx-auto flex max-w-sm flex-col gap-2"
     >
       {toasts.map((toast) => (
         <div

@@ -2,12 +2,12 @@
 //! files into Buildog's directories.
 
 use anyhow::{Result, ensure};
-use builder::terminal::ui;
+use builder::{legacy, terminal::ui};
 use builder_config::{
     self as config,
     migrate::{MigrationOptions, MigrationPaths, detect_legacy_env_vars},
 };
-use builder_store::legacy::{ImportOptions, LEGACY_JOURNAL, LegacyImport, import_legacy_journal};
+use builder_store::legacy::LEGACY_JOURNAL;
 use std::path::{Path, PathBuf};
 
 #[derive(clap::Args)]
@@ -79,26 +79,7 @@ pub(crate) fn run(
         force: args.force,
     };
 
-    // The journal goes first: if it is in use, nothing else has moved yet.
-    let journal = match &paths.legacy_data {
-        Some(old) => import_legacy_journal(
-            old,
-            new_data,
-            ImportOptions {
-                dry_run: args.dry_run,
-                force: args.force,
-                remove_old: args.remove_old,
-            },
-        )?,
-        None => LegacyImport::Missing,
-    };
-    let mut report = config::migrate::migrate(&paths, options)?;
-    match journal {
-        LegacyImport::Missing => {}
-        LegacyImport::Symlink(path) => report.skipped_symlinks.insert(0, path),
-        LegacyImport::Kept(path) => report.skipped_existing.insert(0, path),
-        LegacyImport::Imported { from, to } => report.migrated.insert(0, (from, to)),
-    }
+    let mut report = legacy::bring_over(&paths, options)?;
     report.legacy_env_vars =
         detect_legacy_env_vars(std::env::vars_os().filter_map(|(key, _)| key.into_string().ok()));
 
@@ -164,21 +145,7 @@ pub(crate) fn run(
 /// that a renamed variable is set, instead of seeming to have lost them. With
 /// an explicit home (`--home`, `BUILDOG_HOME`) only that home is looked at.
 pub(crate) fn notice(explicit_home: bool, new_data: &Path, new_config: &Path) {
-    let (legacy_config, legacy_data) = if explicit_home || new_data.join(LEGACY_JOURNAL).is_file() {
-        (None, Some(new_data.to_path_buf()))
-    } else {
-        (
-            config::location::legacy_directory().ok(),
-            config::legacy_home().ok(),
-        )
-    };
-    let pending = config::migrate::pending(&MigrationPaths {
-        legacy_config,
-        new_config: new_config.to_path_buf(),
-        legacy_data,
-        new_data: new_data.to_path_buf(),
-        project: None,
-    });
+    let pending = config::migrate::pending(&legacy::paths(explicit_home, new_data, new_config));
     if !pending.is_empty() {
         let dirs: Vec<String> = pending
             .iter()

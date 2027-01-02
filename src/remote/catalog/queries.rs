@@ -371,7 +371,8 @@ pub(super) async fn profiles(State(shared): State<Arc<Shared>>) -> Response {
             .collect();
         Ok(json!({
             "profiles": profiles,
-            "default_profile": options.profile.as_ref().unwrap_or(&config.default_profile)
+            "default_profile": options.profile.as_ref().unwrap_or(&config.default_profile),
+            "edits_servers": shared.edits_servers(),
         }))
     })
     .await

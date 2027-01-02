@@ -41,6 +41,10 @@ import type {
   ScheduleItem,
   SchedulePreviewResponse,
   SchedulesListResponse,
+  ServerChange,
+  ServerForm,
+  ServerTestResponse,
+  ServersResponse,
   SessionInfoResponse,
   SessionsResponse,
   SubagentSnapshot,
@@ -263,6 +267,20 @@ export function getStatus(): Promise<HostStatusResponse> {
 
 export function getProfiles(): Promise<ProfilesResponse> {
   return apiRequest<ProfilesResponse>('profiles');
+}
+
+export function getServers(): Promise<ServersResponse> {
+  return apiRequest<ServersResponse>('servers');
+}
+
+/** Save, remove or choose a server. Answers with the servers there are then. */
+export function changeServers(change: ServerChange): Promise<ServersResponse> {
+  return apiRequest<ServersResponse>('servers', change);
+}
+
+/** Ask a server for its models, with nothing saved. */
+export function testServer(server: ServerForm): Promise<ServerTestResponse> {
+  return apiRequest<ServerTestResponse>('servers/test', server);
 }
 
 export function getModels(params?: {

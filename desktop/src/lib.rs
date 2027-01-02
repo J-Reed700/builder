@@ -4,6 +4,7 @@
 //! lacks: opening projects, menus, the Dock, and a live preview of the user's app.
 
 mod commands;
+mod import;
 mod menu;
 mod preview;
 mod projects;
@@ -19,7 +20,10 @@ use tauri::{AppHandle, Manager, RunEvent};
 
 pub fn run() -> Result<()> {
     let desktop = Desktop::load()?;
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "macos")]
+    let builder = builder.on_web_content_process_terminate(projects::revive);
+    let app = builder
         // First, so a second `buildog-desktop path` hands its path over and quits.
         .plugin(tauri_plugin_single_instance::init(
             |app, args, folder| match requested(args.into_iter().skip(1), Path::new(&folder)) {
@@ -59,7 +63,7 @@ pub fn run() -> Result<()> {
         ])
         .on_window_event(projects::on_window_event)
         .setup(|app| {
-            open_first(app.handle());
+            import::offer(app.handle(), open_first);
             updates::watch(app.handle());
             Ok(())
         })

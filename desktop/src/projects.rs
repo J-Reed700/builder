@@ -4,6 +4,7 @@ use crate::{commands, menu, saved::Saved};
 use anyhow::{Context, Result, bail, ensure};
 use builder::remote::{RemoteControl, RemoteOptions, has_uncommitted_changes};
 use builder_app::agent::ApprovalMode;
+use builder_config::migrate::MigrationPaths;
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
@@ -18,13 +19,15 @@ use std::{
 };
 use tauri::{
     AppHandle, DragDropEvent, LogicalPosition, Manager, Theme, UserAttentionType, Webview,
-    WebviewUrl, Window, WindowEvent,
+    WebviewUrl, Window, WindowEvent, Wry,
     async_runtime::JoinHandle,
     utils::config::BackgroundThrottlingPolicy,
     webview::{DownloadEvent, NewWindowResponse, PageLoadEvent, WebviewBuilder},
     window::{Color, WindowBuilder},
 };
-use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+use tauri_plugin_dialog::{
+    DialogExt, MessageDialogBuilder, MessageDialogButtons, MessageDialogKind,
+};
 use tokio::net::TcpListener;
 use url::Url;
 
@@ -257,6 +260,8 @@ pub fn reveal(path: &Path) -> Result<()> {
 pub struct Desktop {
     home: PathBuf,
     config_home: PathBuf,
+    /// The home was named with `BUILDOG_HOME`.
+    chosen_home: bool,
     saved: Mutex<Saved>,
     projects: Mutex<BTreeMap<u32, Arc<Project>>>,
     /// The project window focused most recently, or `None` when the launcher
@@ -291,6 +296,7 @@ impl Desktop {
         builder_config::ensure_home(&home)?;
         Ok(Self {
             saved: Mutex::new(Saved::load(&home)),
+            chosen_home: chosen.is_some(),
             home,
             config_home,
             projects: Mutex::default(),
@@ -431,6 +437,22 @@ impl Desktop {
         !locked(&self.saved).no_update_checks
     }
 
+    pub fn declined_import(&self) -> bool {
+        locked(&self.saved).declined_import
+    }
+
+    /// Where Builder's files are, and where they would go.
+    pub fn legacy(&self) -> MigrationPaths {
+        builder::legacy::paths(self.chosen_home, &self.home, &self.config_home)
+    }
+
+    /// List the projects Builder's app had open too.
+    pub fn adopt_projects(&self) {
+        if let Some(old) = self.legacy().legacy_data {
+            self.save(|saved| saved.adopt(Saved::load(&old)));
+        }
+    }
+
     pub fn save(&self, change: impl FnOnce(&mut Saved)) {
         let mut saved = locked(&self.saved);
         change(&mut saved);
@@ -448,7 +470,7 @@ impl Desktop {
         {
             builder_app::bootstrap::startup::expire_images(&mut store, &config);
         }
-        RemoteControl::new(RemoteOptions {
+        let control = RemoteControl::new(RemoteOptions {
             home: self.home.clone(),
             config_home: self.config_home.clone(),
             workspace,
@@ -458,7 +480,10 @@ impl Desktop {
             approval: ApprovalMode::Trust,
             max_rounds: None,
             origin,
-        })
+        })?;
+        // Its only client is this app's own window, on the user's computer.
+        control.allow_server_edits();
+        Ok(control)
     }
 }
 
@@ -560,6 +585,61 @@ pub fn focus_any(app: &AppHandle) {
     }
 }
 
+/// A message that belongs to the window in front, or to the list of projects
+/// when none is open. Without a window macOS draws it apart from the app, where
+/// it can end up behind other windows while the app seems to do nothing.
+pub fn message(
+    app: &AppHandle,
+    message: MessageDialogBuilder<Wry>,
+    then: impl FnOnce(bool) + Send + 'static,
+) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let project = in_front(&app).or_else(|| app.state::<Desktop>().all().pop());
+        let window = match project.and_then(|project| window_of(&app, project.id)) {
+            Some(window) => Some(window),
+            None => start_window(&app).await,
+        };
+        match window {
+            Some(window) => message.parent(&window).show(then),
+            None => message.show(then),
+        }
+    });
+}
+
+pub fn any_open(app: &AppHandle) -> bool {
+    !app.state::<Desktop>().all().is_empty()
+}
+
+/// The system ended the process that draws a page, as it may when memory runs
+/// out. What is left is a dead window that answers nothing, so load it again.
+/// Runs go on in the host, and the page picks them up.
+#[cfg(target_os = "macos")]
+pub fn revive(page: &Webview) {
+    use std::time::Instant;
+    /// A page that ends again this soon would only go on doing so.
+    const TOO_SOON: Duration = Duration::from_secs(10);
+    static LAST: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
+    let label = page.label();
+    let before = locked(&LAST).insert(label.to_owned(), Instant::now());
+    if before.is_some_and(|before| before.elapsed() < TOO_SOON) {
+        eprintln!("The page {label} ended again at once and is left alone");
+        if let Some(window) = id_of(label).and_then(|id| window_of(page.app_handle(), id)) {
+            page.dialog()
+                .message("Its page keeps stopping. Choose View > Reload Window to try again. Your chats are saved.")
+                .title("This window stopped responding")
+                .kind(MessageDialogKind::Error)
+                .parent(&window)
+                .show(|_| {});
+        }
+        return;
+    }
+    eprintln!("The page {label} ended and is loaded again");
+    if let Err(error) = page.reload() {
+        eprintln!("Could not load {} again: {error}", page.label());
+    }
+}
+
 /// The window that lists the projects opened before.
 pub fn show_start(app: &AppHandle) {
     let app = app.clone();
@@ -628,20 +708,12 @@ pub fn open(app: &AppHandle, path: PathBuf) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         if let Err(error) = open_project(&app, &path).await {
-            let project = in_front(&app).or_else(|| app.state::<Desktop>().all().pop());
-            let window = match project {
-                Some(project) => window_of(&app, project.id),
-                None => start_window(&app).await,
-            };
-            let mut message = app
+            let problem = app
                 .dialog()
                 .message(format!("{error:#}"))
                 .title("Could not open the project")
                 .kind(MessageDialogKind::Error);
-            if let Some(window) = window {
-                message = message.parent(&window);
-            }
-            message.show(|_| {});
+            message(&app, problem, |_| {});
         }
     });
 }

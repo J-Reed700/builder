@@ -136,6 +136,8 @@ buildog migrate --project            # also migrate .builder.toml and .builder/ 
 buildog migrate --move               # move files and remove empty legacy folders
 ```
 
+The desktop app offers the same when it starts, and under **File > Import from Builder…**.
+
 Close Builder before using `--move`. Buildog reminds you at startup until you have
 migrated. A sandbox turned on with `BUILDER_SANDBOX` stays on, and Buildog names
 any other `BUILDER_*` setting that needs its new name.
@@ -153,6 +155,10 @@ Use a preset (`buildog config presets` lists them):
 buildog config connect ollama --default
 buildog config connect anthropic --default    # reads ANTHROPIC_API_KEY
 ```
+
+In the desktop app, open **Settings > Servers** (`Cmd+,` on a Mac) and choose **Add a
+server**. Type the address of a server of your own or pick a provider, add the API key or
+the user name and password, and test the connection before you save.
 
 Or let Buildog run `llama-server` for a `.gguf` file:
 
