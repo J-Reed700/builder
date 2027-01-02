@@ -21,7 +21,8 @@ use super::{
     health::Health,
 };
 use anyhow::anyhow;
-use builder_remote_protocol::{GatewayMessage, MAX_WIRE_MESSAGE};
+use axum::{body::Body, http::Request as HttpRequest};
+use builder_remote_protocol::{GatewayMessage, HostMessage, MAX_WIRE_MESSAGE};
 use futures_util::{SinkExt, StreamExt, stream::SplitSink};
 use std::{sync::Arc, time::Duration};
 use tokio::{
@@ -29,6 +30,7 @@ use tokio::{
     time::Instant,
 };
 use tokio_tungstenite::tungstenite::Message;
+use tower::ServiceExt;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct LinkLimits {
@@ -60,8 +62,9 @@ pub(super) async fn run(
     health: &Health,
 ) -> Failure {
     let (sink, mut stream) = socket.split();
-    let (outbound, queue) = mpsc::channel(limits.concurrent_requests + 8);
+    let (outbound, queue) = mpsc::channel(limits.concurrent_requests + 64);
     let mut writer = WriterTask(tokio::spawn(write(sink, queue, limits.write)));
+    let mut event_forwarder: Option<EventForwarderTask> = None;
     let requests = Arc::new(Semaphore::new(limits.concurrent_requests));
     let mut last_frame = Instant::now();
     let mut heartbeat = tokio::time::interval_at(last_frame + limits.heartbeat, limits.heartbeat);
@@ -117,6 +120,17 @@ pub(super) async fn run(
                     GatewayMessage::Request { request_id, method, path, body } => {
                         let request = Relayed { request_id, method, path, body };
                         start(&requests, &outbound, &router, &authority, request);
+                    }
+                    GatewayMessage::EventSubscribe { last_event_id } => {
+                        event_forwarder = Some(EventForwarderTask(tokio::spawn(forward_events(
+                            router.clone(),
+                            authority.clone(),
+                            outbound.clone(),
+                            last_event_id,
+                        ))));
+                    }
+                    GatewayMessage::EventUnsubscribe => {
+                        event_forwarder.take();
                     }
                     GatewayMessage::Error { message } => {
                         return Failure::rejected(anyhow!("Gateway closed the connection: {message}"));
@@ -183,6 +197,124 @@ impl Drop for WriterTask {
     fn drop(&mut self) {
         self.0.abort();
     }
+}
+
+/// Owns the active local `/api/events` SSE-to-WebSocket forwarder task.
+struct EventForwarderTask(tokio::task::JoinHandle<()>);
+
+impl Drop for EventForwarderTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Forward local `/api/events` SSE frames as `HostMessage::Event` over the
+/// gateway WebSocket. Uses `try_send` so event bursts never block RPC answers;
+/// if the outbound queue is momentarily full, re-opens `/api/events` without
+/// `last-event-id` so listeners receive a clean full `event: status` resync
+/// instead of silently losing delta frames.
+async fn forward_events(
+    router: axum::Router,
+    authority: Authority,
+    outbound: mpsc::Sender<Message>,
+    mut last_event_id: Option<String>,
+) {
+    loop {
+        if outbound.is_closed() {
+            return;
+        }
+        let mut builder = HttpRequest::builder()
+            .method("GET")
+            .uri("/api/events")
+            .header("x-buildog-token", &authority.token);
+        if let Some(id) =
+            last_event_id.take().as_deref().map(str::trim).filter(|id| {
+                !id.is_empty() && id.len() <= 32 && id.bytes().all(|b| b.is_ascii_digit())
+            })
+        {
+            builder = builder.header("last-event-id", id);
+        }
+        let Ok(request) = builder.body(Body::empty()) else {
+            return;
+        };
+        let response = router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("infallible router response");
+        if !response.status().is_success() {
+            return;
+        }
+        let mut stream = response.into_body().into_data_stream();
+        let mut buffer = String::new();
+        let mut resync = false;
+        while let Some(Ok(chunk)) = stream.next().await {
+            let Ok(text) = std::str::from_utf8(&chunk) else {
+                return;
+            };
+            buffer.push_str(&text.replace("\r\n", "\n"));
+            while let Some(boundary) = buffer.find("\n\n") {
+                let block = buffer[..boundary].to_owned();
+                buffer.drain(..boundary + 2);
+                if let Some(message) = parse_sse_block(&block) {
+                    let encoded = encode(&message);
+                    if !encoded.is_empty() {
+                        match outbound.try_send(Message::Text(encoded.into())) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Closed(_)) => return,
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                tokio::time::sleep(Duration::from_millis(25)).await;
+                                if outbound.is_closed() {
+                                    return;
+                                }
+                                resync = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if resync {
+                break;
+            }
+            if buffer.len() > MAX_WIRE_MESSAGE {
+                return;
+            }
+        }
+        if !resync {
+            return;
+        }
+    }
+}
+
+fn parse_sse_block(block: &str) -> Option<HostMessage> {
+    let mut id: Option<String> = None;
+    let mut event: Option<String> = None;
+    let mut data_lines: Vec<&str> = Vec::new();
+    let mut saw_comment = false;
+    for line in block.split('\n') {
+        if line.starts_with(':') {
+            saw_comment = true;
+        } else if let Some(val) = line.strip_prefix("id:") {
+            id = Some(val.trim_start().to_owned());
+        } else if let Some(val) = line.strip_prefix("event:") {
+            event = Some(val.trim_start().to_owned());
+        } else if let Some(val) = line.strip_prefix("data:") {
+            data_lines.push(val.trim_start());
+        }
+    }
+    if data_lines.is_empty() {
+        return saw_comment.then(|| HostMessage::Event {
+            id: None,
+            event: "ping".into(),
+            data: String::new(),
+        });
+    }
+    Some(HostMessage::Event {
+        id,
+        event: event.unwrap_or_else(|| "status".into()),
+        data: data_lines.join("\n"),
+    })
 }
 
 #[cfg(test)]
@@ -455,5 +587,146 @@ mod tests {
         )
         .await;
         assert_eq!(failure.disposition, Disposition::Rejected);
+    }
+
+    #[tokio::test]
+    async fn event_subscribe_forwards_sse_frames_and_unsubscribe_stops_forwarding() {
+        use axum::response::sse::{Event as SseEvent, Sse};
+        use futures_util::stream;
+        use std::convert::Infallible;
+
+        let sse_router = axum::Router::new().route(
+            "/api/events",
+            get(|headers: axum::http::HeaderMap| async move {
+                let resumed = headers
+                    .get("last-event-id")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("none")
+                    .to_owned();
+                let items = vec![Ok::<SseEvent, Infallible>(
+                    SseEvent::default()
+                        .id("12")
+                        .event("delta")
+                        .data(format!(r#"{{"resumed":"{resumed}"}}"#)),
+                )];
+                Sse::new(stream::iter(items).chain(stream::pending()))
+            }),
+        );
+        let (host, mut gateway) = pair().await;
+        let link = tokio::spawn(async move {
+            run(
+                host,
+                sse_router,
+                authority(),
+                QUICK,
+                &Health::from_environment(),
+            )
+            .await
+        });
+
+        let sub = serde_json::to_string(&GatewayMessage::EventSubscribe {
+            last_event_id: Some("11".into()),
+        })
+        .unwrap();
+        gateway.send(Message::Text(sub.into())).await.unwrap();
+
+        let forwarded = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(Ok(Message::Text(text))) = gateway.next().await {
+                    break serde_json::from_str::<HostMessage>(&text).unwrap();
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            forwarded,
+            HostMessage::Event {
+                id: Some(ref id),
+                ref event,
+                ref data,
+            } if id == "12" && event == "delta" && data == r#"{"resumed":"11"}"#
+        ));
+
+        let unsub = serde_json::to_string(&GatewayMessage::EventUnsubscribe).unwrap();
+        gateway.send(Message::Text(unsub.into())).await.unwrap();
+        assert!(!link.is_finished());
+        link.abort();
+    }
+
+    #[tokio::test]
+    async fn full_outbound_queue_triggers_clean_full_status_resync_instead_of_silent_gap() {
+        use axum::response::sse::{Event as SseEvent, Sse};
+        use futures_util::stream;
+        use std::{
+            convert::Infallible,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+
+        let opens = Arc::new(AtomicUsize::new(0));
+        let opens_route = Arc::clone(&opens);
+        let sse_router = axum::Router::new().route(
+            "/api/events",
+            get(move |headers: axum::http::HeaderMap| {
+                let attempt = opens_route.fetch_add(1, Ordering::SeqCst);
+                let has_last_id = headers.contains_key("last-event-id");
+                async move {
+                    let frame = if attempt == 0 {
+                        assert!(has_last_id, "initial open should pass last-event-id");
+                        SseEvent::default()
+                            .id("12")
+                            .event("delta")
+                            .data(r#"{"seq":12,"append":"dropped"}"#)
+                    } else {
+                        assert!(
+                            !has_last_id,
+                            "resync after queue congestion must omit last-event-id"
+                        );
+                        SseEvent::default()
+                            .id("12")
+                            .event("status")
+                            .data(r#"{"resynced":true}"#)
+                    };
+                    Sse::new(
+                        stream::iter(vec![Ok::<SseEvent, Infallible>(frame)])
+                            .chain(stream::pending()),
+                    )
+                }
+            }),
+        );
+
+        let (outbound, mut queue) = mpsc::channel(1);
+        // Pre-fill the 1-slot outbound queue so the first delta hits TrySendError::Full.
+        outbound.try_send(Message::Ping(Vec::new().into())).unwrap();
+
+        let task = tokio::spawn(forward_events(
+            sse_router,
+            authority(),
+            outbound,
+            Some("11".into()),
+        ));
+
+        // Give the forwarder a moment to hit TrySendError::Full, then drain the placeholder.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let _ = queue.recv().await.unwrap();
+
+        let resynced = tokio::time::timeout(Duration::from_secs(2), async {
+            let Message::Text(text) = queue.recv().await.unwrap() else {
+                panic!("expected text frame");
+            };
+            serde_json::from_str::<HostMessage>(&text).unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            resynced,
+            HostMessage::Event {
+                id: Some(ref id),
+                ref event,
+                ref data,
+            } if id == "12" && event == "status" && data == r#"{"resynced":true}"#
+        ));
+        assert!(opens.load(Ordering::SeqCst) >= 2);
+        task.abort();
     }
 }

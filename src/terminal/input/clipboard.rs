@@ -1,11 +1,55 @@
-//! Read clipboard text and macOS clipboard images directly, plus validate
+//! Read clipboard text and macOS clipboard images directly, write to the
+//! system clipboard over `OSC 52` (with tmux DCS passthrough), and validate
 //! pasted/dropped image file paths for immediate chip rendering in the composer.
+use base64::Engine as _;
 use builder_core::domain::image::{check_size, dimensions, has_image_extension, read_image};
 use std::{
     fs::File,
-    io,
+    io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
 };
+
+/// Upper bound on text copied via `OSC 52` to stay within terminal limits.
+const MAX_OSC52_BYTES: usize = 100 * 1024;
+
+/// Format an `OSC 52` clipboard write sequence (`\x1b]52;c;<base64>\x07`),
+/// wrapped in tmux DCS passthrough (`\x1bPtmux;...\x1b\\`) when `in_tmux` is true.
+pub fn format_osc_52(text: &str, in_tmux: bool) -> Option<String> {
+    if text.is_empty() {
+        return None;
+    }
+    let slice = if text.len() > MAX_OSC52_BYTES {
+        let mut end = MAX_OSC52_BYTES;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        &text[..end]
+    } else {
+        text
+    };
+    let encoded = base64::engine::general_purpose::STANDARD.encode(slice.as_bytes());
+    if in_tmux {
+        Some(format!("\x1bPtmux;\x1b\x1b]52;c;{encoded}\x07\x1b\\"))
+    } else {
+        Some(format!("\x1b]52;c;{encoded}\x07"))
+    }
+}
+
+/// Write `text` to the host terminal clipboard via `OSC 52` (with automatic
+/// tmux DCS passthrough when `$TMUX` is set). Returns `Ok(true)` if emitted.
+pub fn write_osc_52(text: &str) -> io::Result<bool> {
+    if !io::stdout().is_terminal() {
+        return Ok(false);
+    }
+    let in_tmux = std::env::var_os("TMUX").is_some();
+    let Some(seq) = format_osc_52(text, in_tmux) else {
+        return Ok(false);
+    };
+    let mut out = io::stdout().lock();
+    out.write_all(seq.as_bytes())?;
+    out.flush()?;
+    Ok(true)
+}
 #[cfg(any(target_os = "macos", all(test, unix)))]
 use std::{process::Stdio, time::Duration};
 #[cfg(any(target_os = "macos", all(test, unix)))]
@@ -451,5 +495,16 @@ mod tests {
         // Non-image or mixed prose stays plain text paste.
         assert!(detect_pasted_images(&fake.display().to_string(), dir.path(), None).is_none());
         assert!(detect_pasted_images("look at My\\ Shot.png", dir.path(), None).is_none());
+    }
+
+    #[test]
+    fn formats_osc_52_clipboard_with_and_without_tmux_dcs_passthrough() {
+        let plain = format_osc_52("hello world", false).unwrap();
+        assert_eq!(plain, "\x1b]52;c;aGVsbG8gd29ybGQ=\x07");
+
+        let tmux = format_osc_52("hello world", true).unwrap();
+        assert_eq!(tmux, "\x1bPtmux;\x1b\x1b]52;c;aGVsbG8gd29ybGQ=\x07\x1b\\");
+
+        assert_eq!(format_osc_52("", false), None);
     }
 }

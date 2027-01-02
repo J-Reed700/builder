@@ -126,7 +126,7 @@ pub(super) fn encode(message: &HostMessage) -> String {
                     502,
                     "Remote API response exceeded the gateway limit",
                 ),
-                HostMessage::Hello { .. } => return String::new(),
+                HostMessage::Hello { .. } | HostMessage::Event { .. } => return String::new(),
             };
             serde_json::to_string(&fallback).unwrap_or_default()
         }

@@ -43,6 +43,11 @@ import type {
   SchedulesListResponse,
   SessionInfoResponse,
   SessionsResponse,
+  SseDeltaEvent,
+  SseNoticeEvent,
+  SseRunStateEvent,
+  SseSubagentsEvent,
+  SseTranscriptDirtyEvent,
   SubagentSnapshot,
   TimelineResponse,
   WorktreeSummary,
@@ -51,8 +56,8 @@ import type {
 const TOKEN_STORAGE_KEY = 'buildog-remote-token';
 const REQUEST_TIMEOUT_MS = 12_000;
 const SSE_SILENCE_MS = 40_000;
-const SSE_RETRY_MIN_MS = 3_000;
-const SSE_RETRY_MAX_MS = 60_000;
+const SSE_RETRY_MIN_MS = 150;
+const SSE_RETRY_MAX_MS = 30_000;
 
 let activeToken = '';
 let connectionEpoch = 0;
@@ -761,23 +766,33 @@ export function getCommands(): Promise<CommandsResponse> {
 }
 
 // ----------------------------------------------------------------------------
-// Live SSE Stream (`/api/events`) with Watchdog & Reconnect Backoff
+// Live Typed Delta SSE Stream (`/api/events`) with Last-Event-ID & Backoff
 // ----------------------------------------------------------------------------
 
 export interface EventStreamSubscription {
   close: () => void;
 }
 
-export function connectEventStream(handlers: {
+export interface EventStreamHandlers {
   onStatus: (status: HostStatusResponse) => void;
+  onDelta?: (delta: SseDeltaEvent) => void;
+  onRunState?: (update: SseRunStateEvent) => void;
+  onTranscriptDirty?: (dirty: SseTranscriptDirtyEvent) => void;
+  onNotice?: (notice: SseNoticeEvent) => void;
+  onSubagents?: (subagents: SseSubagentsEvent) => void;
   onStreamStateChange?: (live: boolean) => void;
-}): EventStreamSubscription {
+}
+
+export function connectEventStream(
+  handlers: EventStreamHandlers,
+): EventStreamSubscription {
   let disposed = false;
   let controller: AbortController | null = null;
   let watchdogTimer: ReturnType<typeof setTimeout> | null = null;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let retryDelay = SSE_RETRY_MIN_MS;
   let everConnected = false;
+  let lastEventId = '';
 
   const clearTimers = () => {
     if (watchdogTimer) {
@@ -790,11 +805,32 @@ export function connectEventStream(handlers: {
     }
   };
 
+  const dispatchFrame = (eventName: string, payload: unknown) => {
+    switch (eventName) {
+      case 'delta':
+        handlers.onDelta?.(payload as SseDeltaEvent);
+        return;
+      case 'run_state':
+        handlers.onRunState?.(payload as SseRunStateEvent);
+        return;
+      case 'transcript_dirty':
+        handlers.onTranscriptDirty?.(payload as SseTranscriptDirtyEvent);
+        return;
+      case 'notice':
+        handlers.onNotice?.(payload as SseNoticeEvent);
+        return;
+      case 'subagents':
+        handlers.onSubagents?.(payload as SseSubagentsEvent);
+        return;
+      default:
+        handlers.onStatus(payload as HostStatusResponse);
+    }
+  };
+
   const openStream = async () => {
     if (
       disposed ||
       !activeToken ||
-      activeToken === 'gateway' ||
       typeof AbortController !== 'function'
     ) {
       return;
@@ -813,12 +849,17 @@ export function connectEventStream(handlers: {
 
     let answered = false;
     try {
+      const headers: Record<string, string> = {
+        'X-Buildog-Token': activeToken,
+        Accept: 'text/event-stream',
+      };
+      if (lastEventId) {
+        headers['Last-Event-ID'] = lastEventId;
+      }
+
       const response = await fetch('/api/events', {
         method: 'GET',
-        headers: {
-          'X-Buildog-Token': activeToken,
-          Accept: 'text/event-stream',
-        },
+        headers,
         signal: currentController.signal,
         cache: 'no-store',
       });
@@ -853,17 +894,24 @@ export function connectEventStream(handlers: {
         while (boundary !== -1) {
           const frame = buffer.slice(0, boundary);
           buffer = buffer.slice(boundary + 2);
-          const dataLines = frame
-            .split('\n')
-            .filter((line) => line.startsWith('data:'))
-            .map((line) => line.slice(5).trimStart());
+          let eventName = 'status';
+          const dataLines: string[] = [];
+
+          for (const line of frame.split('\n')) {
+            if (line.startsWith('event:')) {
+              eventName = line.slice(6).trim();
+            } else if (line.startsWith('id:')) {
+              const idVal = line.slice(3).trim();
+              if (idVal) lastEventId = idVal;
+            } else if (line.startsWith('data:')) {
+              dataLines.push(line.slice(5).trimStart());
+            }
+          }
 
           if (dataLines.length > 0) {
             try {
-              const snapshot = JSON.parse(
-                dataLines.join('\n'),
-              ) as HostStatusResponse;
-              handlers.onStatus(snapshot);
+              const parsed = JSON.parse(dataLines.join('\n')) as unknown;
+              dispatchFrame(eventName, parsed);
             } catch {
               // Ignore malformed SSE frame
             }
@@ -885,9 +933,11 @@ export function connectEventStream(handlers: {
     handlers.onStreamStateChange?.(false);
     if (answered && !everConnected) return;
 
+    // Jittered exponential backoff starting at 150ms
+    const jitter = Math.round(retryDelay * (0.85 + Math.random() * 0.3));
     retryTimer = setTimeout(() => {
       void openStream();
-    }, retryDelay);
+    }, jitter);
     retryDelay = Math.min(SSE_RETRY_MAX_MS, retryDelay * 2);
   };
 

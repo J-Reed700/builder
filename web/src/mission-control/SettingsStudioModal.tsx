@@ -6,10 +6,12 @@ import {
   Cpu,
   GitFork,
   Layers,
+  Palette,
   RotateCcw,
   Search,
   Sliders,
   Sparkles,
+  Volume2,
 } from 'lucide-react';
 import {
   Badge,
@@ -30,11 +32,18 @@ import {
   type ComboboxOption,
 } from '../components/ui';
 import {
+  isStudioSoundEnabled,
+  playStudioSound,
+  setStudioSoundEnabled,
+} from '../engine/soundscape';
+import { handleSpotlightPointerMove } from '../engine/spotlight';
+import {
   DEFAULT_OVERRIDE_SCHEMA,
   getOverrideSchema,
   getSessionRouting,
   manageSession,
 } from '../lib/api';
+import type { StudioAccent, StudioThemePreference } from '../lib/theme';
 import type {
   ModelCatalogEntry,
   ModelSource,
@@ -119,6 +128,10 @@ export interface SettingsStudioModalProps {
   modelSource: ModelSource;
   sessionOverrides: Record<string, string>;
   demoMode?: boolean;
+  themePreference?: StudioThemePreference;
+  accent?: StudioAccent;
+  onChangeThemePreference?: (pref: StudioThemePreference) => void;
+  onChangeAccent?: (accent: StudioAccent) => void;
   onSwitchProfile: (profile: string) => Promise<void> | void;
   onSelectModel: (modelId: string) => Promise<void> | void;
   /** Resolves to whether the host accepted the change. */
@@ -221,6 +234,10 @@ export function SettingsStudioModal({
   modelSource,
   sessionOverrides,
   demoMode = false,
+  themePreference = 'system',
+  accent = 'cobalt',
+  onChangeThemePreference,
+  onChangeAccent,
   onSwitchProfile,
   onSelectModel,
   onApplyOverride,
@@ -241,6 +258,7 @@ export function SettingsStudioModal({
   const [maxReviewCycles, setMaxReviewCycles] = useState(3);
   const [customAssignment, setCustomAssignment] = useState('');
   const [escalating, setEscalating] = useState(false);
+  const [soundEnabled, setSoundEnabled] = useState(() => isStudioSoundEnabled());
   const [sliderDrafts, setSliderDrafts] = useState<Record<string, number>>({});
   const dropDraft = (key: string) =>
     setSliderDrafts((prev) => {
@@ -473,6 +491,9 @@ export function SettingsStudioModal({
           <TabsTrigger value="routing" icon={<GitFork className="h-3.5 w-3.5" />}>
             Role Routing
           </TabsTrigger>
+          <TabsTrigger value="feel" icon={<Palette className="h-3.5 w-3.5" />}>
+            Studio Feel
+          </TabsTrigger>
         </TabsList>
 
         {/* TAB 1: MODELS & PROFILE */}
@@ -555,9 +576,10 @@ export function SettingsStudioModal({
                 <button
                   key={entry.id}
                   type="button"
+                  onPointerMove={handleSpotlightPointerMove}
                   onClick={() => void onSelectModel(entry.id)}
                   className={cn(
-                    'card flex cursor-pointer flex-col justify-between gap-2.5 rounded-xl border p-3 text-left transition-all',
+                    'card studio-spotlight flex cursor-pointer flex-col justify-between gap-2.5 rounded-xl border p-3 text-left transition-all',
                     isCurrent
                       ? 'border-accent bg-selected shadow-studio-sm'
                       : 'border-line bg-bg-subtle/45 hover:border-line-strong hover:bg-hover/60',
@@ -1170,6 +1192,115 @@ export function SettingsStudioModal({
               }}
             />
           </div>
+        </TabsContent>
+
+        {/* TAB 4: STUDIO FEEL (APPEARANCE, ACCENT MATERIAL & PROCEDURAL SOUNDSCAPE) */}
+        <TabsContent value="feel" className="flex flex-col gap-4">
+          <div className="rounded-xl border border-line bg-bg-subtle/50 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <div className="text-[13px] font-semibold text-ink">
+                  Theme Appearance
+                </div>
+                <p className="m-0 mt-0.5 text-xs text-muted">
+                  Sync automatically with your OS or pin Anodized Obsidian / Ceramic Paper.
+                </p>
+              </div>
+              <SegmentedControl<StudioThemePreference>
+                ariaLabel="Theme appearance"
+                size="sm"
+                value={themePreference}
+                onValueChange={(next) => onChangeThemePreference?.(next)}
+                options={[
+                  { value: 'system', label: 'System' },
+                  { value: 'dark', label: 'Obsidian' },
+                  { value: 'light', label: 'Ceramic' },
+                ]}
+              />
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-line bg-bg-subtle/50 p-4">
+            <div className="mb-3">
+              <div className="text-[13px] font-semibold text-ink">
+                Accent Material
+              </div>
+              <p className="m-0 mt-0.5 text-xs text-muted">
+                Chrome stays 92% machined monochrome so your chosen signal hue and live status LEDs stand out cleanly.
+              </p>
+            </div>
+            <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+              {(
+                [
+                  {
+                    id: 'cobalt',
+                    label: 'Electric Cobalt',
+                    swatch: 'bg-[oklch(0.68_0.185_262)]',
+                  },
+                  {
+                    id: 'amber',
+                    label: 'Signal Amber',
+                    swatch: 'bg-[oklch(0.76_0.175_56)]',
+                  },
+                  {
+                    id: 'cyan',
+                    label: 'Phosphor Cyan',
+                    swatch: 'bg-[oklch(0.79_0.14_196)]',
+                  },
+                  {
+                    id: 'violet',
+                    label: 'Obsidian Violet',
+                    swatch: 'bg-[oklch(0.72_0.18_292)]',
+                  },
+                ] as const
+              ).map((mat) => {
+                const selected = accent === mat.id;
+                return (
+                  <button
+                    key={mat.id}
+                    type="button"
+                    aria-pressed={selected}
+                    onClick={() => {
+                      onChangeAccent?.(mat.id);
+                      playStudioSound('tick');
+                    }}
+                    className={cn(
+                      'flex cursor-pointer items-center gap-2.5 rounded-xl border p-2.5 text-left transition-all',
+                      selected
+                        ? 'border-accent bg-selected shadow-studio-sm'
+                        : 'border-line bg-surface hover:border-line-strong hover:bg-hover/60',
+                    )}
+                  >
+                    <span
+                      className={cn(
+                        'h-4 w-4 shrink-0 rounded-full ring-2 ring-white/15',
+                        mat.swatch,
+                      )}
+                    />
+                    <span className="truncate text-xs font-medium text-ink">
+                      {mat.label}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <Switch
+            label={
+              <span className="inline-flex items-center gap-1.5">
+                <Volume2 className="h-3.5 w-3.5 text-accent" />
+                <span>Tactile Micro-Click Soundscape</span>
+              </span>
+            }
+            description="Subtle opt-in Web Audio ticks on sends, approvals, and snap detents (0 KB assets, respects reduced motion)."
+            checked={soundEnabled}
+            onCheckedChange={(next) => {
+              setSoundEnabled(next);
+              setStudioSoundEnabled(next);
+              if (next) playStudioSound('confirm');
+            }}
+          />
         </TabsContent>
       </Tabs>
     </Modal>

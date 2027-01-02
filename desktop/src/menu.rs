@@ -1,33 +1,65 @@
 //! The menu bar. Commands about a chat go to the page of the project in front.
+//! Recent project entries and Preview Reload shortcut state are updated in-place
+//! without tearing down and rebuilding the entire application menu.
 
 use crate::{
+    preview,
     projects::{self, Desktop, Project, in_front, locked, open_outside, page_of, tell},
-    updates,
+    tray, updates,
 };
 use serde_json::json;
+use std::{
+    path::PathBuf,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 use tauri::{
     AppHandle, Manager,
-    menu::{CheckMenuItemBuilder, Menu, MenuBuilder, MenuItemBuilder, SubmenuBuilder},
+    menu::{
+        CheckMenuItemBuilder, Menu, MenuBuilder, MenuItem, MenuItemBuilder, Submenu, SubmenuBuilder,
+    },
 };
 use url::Url;
 
 const DOCUMENTATION: &str = "https://github.com/J-Reed700/buildog#readme";
 const RECENT: &str = "recent:";
 
+/// Live handles to dynamic menu items so we can mutate them in-place without
+/// unnecessary full menu rebuild churn.
+#[derive(Default)]
+pub struct MenuState {
+    recent_submenu: Mutex<Option<Submenu<tauri::Wry>>>,
+    recent_paths: Mutex<Vec<PathBuf>>,
+    preview_reload: Mutex<Option<MenuItem<tauri::Wry>>>,
+    preview_reload_enabled: AtomicBool,
+}
+
+fn build_item(
+    app: &AppHandle,
+    id: &str,
+    text: &str,
+    keys: Option<&str>,
+) -> tauri::Result<MenuItem<tauri::Wry>> {
+    let mut builder = MenuItemBuilder::with_id(id, text);
+    if let Some(keys) = keys {
+        builder = builder.accelerator(keys);
+    }
+    builder.build(app)
+}
+
 pub fn build(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
-    let item = |id: &str, text: &str, keys: &str| {
-        MenuItemBuilder::with_id(id, text)
-            .accelerator(keys)
-            .build(app)
-    };
-    let mut recent = SubmenuBuilder::new(app, "Open Recent");
+    let item = |id: &str, text: &str, keys: &str| build_item(app, id, text, Some(keys));
+
     let paths = app
         .try_state::<Desktop>()
         .map(|desktop| desktop.recent())
         .unwrap_or_default();
+    let mut recent = SubmenuBuilder::new(app, "Open Recent");
     for path in &paths {
-        let path = path.display().to_string();
-        recent = recent.text(format!("{RECENT}{path}"), path);
+        let display = path.display().to_string();
+        recent = recent.text(format!("{RECENT}{display}"), display);
     }
     let recent = recent.enabled(!paths.is_empty()).build()?;
 
@@ -40,21 +72,42 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         .close_window();
     #[cfg(not(target_os = "macos"))]
     let file = file.item(&item("quit", "Quit", "CmdOrCtrl+Q")?);
+
+    // Disabled without Cmd+R when preview is closed so Cmd+R is never stolen.
+    let preview_reload = MenuItemBuilder::with_id("preview-reload", "Reload Preview")
+        .enabled(false)
+        .build(app)?;
+    let zoom_in_plus = MenuItemBuilder::with_id("zoom-in-plus", "Zoom In (+)")
+        .accelerator("CmdOrCtrl+Shift+=")
+        .build(app)?;
+    let zoom_in_numpad = MenuItemBuilder::with_id("zoom-in-numpad", "Zoom In (Numpad +)")
+        .accelerator("CmdOrCtrl+NumpadAdd")
+        .build(app)?;
+
     let view = SubmenuBuilder::new(app, "View")
         .item(&item("preview-toggle", "Preview", "CmdOrCtrl+Shift+P")?)
-        .item(&item("preview-reload", "Reload Preview", "CmdOrCtrl+R")?)
+        .item(&preview_reload)
+        .item(&item(
+            "preview-devtools",
+            "Inspect Preview",
+            "CmdOrCtrl+Alt+I",
+        )?)
         .separator()
         .item(&item("zoom-in", "Zoom In", "CmdOrCtrl+=")?)
+        .item(&zoom_in_plus)
+        .item(&zoom_in_numpad)
         .item(&item("zoom-out", "Zoom Out", "CmdOrCtrl+-")?)
         .item(&item("zoom-reset", "Actual Size", "CmdOrCtrl+0")?)
         .separator()
         .item(&item("reload", "Reload Window", "CmdOrCtrl+Shift+R")?)
         .fullscreen()
         .build()?;
+
     let window = SubmenuBuilder::new(app, "Window")
         .minimize()
         .maximize()
         .build()?;
+
     let checks = app
         .try_state::<Desktop>()
         .is_none_or(|desktop| desktop.checks_for_updates());
@@ -68,6 +121,13 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
                 .build(app)?,
         )
         .build()?;
+
+    if let Some(state) = app.try_state::<MenuState>() {
+        *locked(&state.recent_submenu) = Some(recent);
+        *locked(&state.recent_paths) = paths;
+        *locked(&state.preview_reload) = Some(preview_reload);
+        state.preview_reload_enabled.store(false, Ordering::Relaxed);
+    }
 
     let menu = MenuBuilder::new(app);
     #[cfg(target_os = "macos")]
@@ -103,14 +163,64 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     menu.items(&[&view, &window, &help]).build()
 }
 
-/// Rebuild the menu after the list of projects changed.
+/// Update the "Open Recent" submenu in-place only when the list of recent
+/// projects actually changed, avoiding full menu rebuild churn.
 pub fn refresh(app: &AppHandle) {
-    if let Err(error) = build(app).and_then(|menu| app.set_menu(menu)) {
-        eprintln!("Could not update the menu: {error}");
+    tray::refresh(app);
+    let Some(state) = app.try_state::<MenuState>() else {
+        return;
+    };
+    let paths = app
+        .try_state::<Desktop>()
+        .map(|desktop| desktop.recent())
+        .unwrap_or_default();
+    {
+        let mut previous = locked(&state.recent_paths);
+        if *previous == paths {
+            return;
+        }
+        *previous = paths.clone();
+    }
+    let Some(submenu) = locked(&state.recent_submenu).clone() else {
+        return;
+    };
+    if let Ok(existing) = submenu.items() {
+        for item in existing {
+            let _ = submenu.remove(&item);
+        }
+    }
+    for path in &paths {
+        let display = path.display().to_string();
+        if let Ok(entry) =
+            MenuItemBuilder::with_id(format!("{RECENT}{display}"), display).build(app)
+        {
+            let _ = submenu.append(&entry);
+        }
+    }
+    let _ = submenu.set_enabled(!paths.is_empty());
+}
+
+/// Enable or disable the `Reload Preview` (`CmdOrCtrl+R`) menu accelerator to
+/// match whether the front project currently has an open preview.
+pub fn sync_preview_state(app: &AppHandle) {
+    let Some(state) = app.try_state::<MenuState>() else {
+        return;
+    };
+    let open = in_front(app).is_some_and(|project| preview::is_open(app, project.id));
+    let previous = state.preview_reload_enabled.swap(open, Ordering::AcqRel);
+    if previous == open {
+        return;
+    }
+    if let Some(item) = locked(&state.preview_reload).clone() {
+        let _ = item.set_enabled(open);
+        let _ = item.set_accelerator(open.then_some("CmdOrCtrl+R"));
     }
 }
 
 pub fn chosen(app: &AppHandle, id: &str) {
+    if tray::handle_menu_event(app, id) {
+        return;
+    }
     if let Some(path) = id.strip_prefix(RECENT) {
         return projects::open(app, path.into());
     }
@@ -130,7 +240,9 @@ pub fn chosen(app: &AppHandle, id: &str) {
     }
     let Some(project) = in_front(app) else { return };
     match id {
-        "zoom-in" => zoom(app, &project, |zoom| (zoom + 0.1).min(2.0)),
+        "zoom-in" | "zoom-in-plus" | "zoom-in-numpad" => {
+            zoom(app, &project, |zoom| (zoom + 0.1).min(2.0));
+        }
         "zoom-out" => zoom(app, &project, |zoom| (zoom - 0.1).max(0.6)),
         "zoom-reset" => zoom(app, &project, |_| 1.0),
         "reload" => {
@@ -138,7 +250,16 @@ pub fn chosen(app: &AppHandle, id: &str) {
                 let _ = page.reload();
             }
         }
-        // `new-chat`, `preview-toggle` and `preview-reload` are the page's to do.
+        "preview-devtools" => {
+            let _ = preview::open_devtools(app, &project);
+        }
+        "preview-reload" => {
+            // Never fire a stale preview reload when preview is closed.
+            if preview::is_open(app, project.id) {
+                tell(app, project.id, json!({ "type": id }));
+            }
+        }
+        // `new-chat` and `preview-toggle` are the page's to do.
         _ => tell(app, project.id, json!({ "type": id })),
     }
 }

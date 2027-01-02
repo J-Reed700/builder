@@ -1,10 +1,13 @@
 import {
   forwardRef,
+  useId,
   type ComponentPropsWithoutRef,
   type ElementRef,
   type ReactNode,
 } from 'react';
 import * as TabsPrimitive from '@radix-ui/react-tabs';
+import { m } from 'motion/react';
+import { springSnappy } from '../../engine/motionPresets';
 import { cn } from './cn';
 
 export const Tabs = TabsPrimitive.Root;
@@ -36,7 +39,7 @@ export const TabsTrigger = forwardRef<
     <TabsPrimitive.Trigger
       ref={ref}
       className={cn(
-        'inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-transparent px-3 py-1.5 text-xs font-medium whitespace-nowrap text-muted transition-all duration-150 select-none hover:text-ink data-[state=active]:border-line-strong data-[state=active]:bg-raised data-[state=active]:text-ink data-[state=active]:shadow-studio-sm disabled:pointer-events-none disabled:opacity-40',
+        'relative inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-transparent px-3 py-1.5 text-xs font-medium whitespace-nowrap text-muted transition-[color,background-color,border-color,box-shadow] duration-150 select-none hover:text-ink data-[state=active]:border-line-strong data-[state=active]:bg-raised data-[state=active]:text-ink data-[state=active]:shadow-studio-sm disabled:pointer-events-none disabled:opacity-40',
         className,
       )}
       {...props}
@@ -99,6 +102,8 @@ export function SegmentedControl<T extends string>({
   className,
   ariaLabel,
 }: SegmentedControlProps<T>) {
+  const pillId = useId();
+
   return (
     <TabsPrimitive.Root
       value={value}
@@ -108,32 +113,43 @@ export function SegmentedControl<T extends string>({
       <TabsPrimitive.List
         aria-label={ariaLabel}
         className={cn(
-          'inline-flex items-center gap-0.5 rounded-xl border border-line bg-bg-subtle p-0.5',
+          'relative inline-flex items-center gap-0.5 rounded-xl border border-line bg-bg-subtle p-0.5',
           fullWidth && 'w-full',
           className,
         )}
       >
-        {options.map((opt) => (
-          <TabsPrimitive.Trigger
-            key={opt.value}
-            value={opt.value}
-            disabled={opt.disabled}
-            title={opt.title}
-            className={cn(
-              'inline-flex cursor-pointer items-center justify-center border border-transparent font-medium whitespace-nowrap text-muted transition-all duration-150 select-none hover:text-ink data-[state=active]:border-line-strong data-[state=active]:bg-raised data-[state=active]:text-ink data-[state=active]:shadow-studio-sm disabled:pointer-events-none disabled:opacity-40',
-              SEGMENT_TRIGGER_SIZES[size],
-              fullWidth && 'flex-1',
-            )}
-          >
-            {opt.icon && <span className="shrink-0">{opt.icon}</span>}
-            <span>{opt.label}</span>
-            {typeof opt.count === 'number' && (
-              <span className="rounded bg-surface/90 px-1 font-mono text-[10px] text-muted tabular-nums">
-                {opt.count}
-              </span>
-            )}
-          </TabsPrimitive.Trigger>
-        ))}
+        {options.map((opt) => {
+          const active = opt.value === value;
+          return (
+            <TabsPrimitive.Trigger
+              key={opt.value}
+              value={opt.value}
+              disabled={opt.disabled}
+              title={opt.title}
+              className={cn(
+                'relative z-10 inline-flex cursor-pointer items-center justify-center border border-transparent font-medium whitespace-nowrap text-muted transition-colors duration-140 select-none hover:text-ink data-[state=active]:text-ink disabled:pointer-events-none disabled:opacity-40',
+                SEGMENT_TRIGGER_SIZES[size],
+                fullWidth && 'flex-1',
+              )}
+            >
+              {active && (
+                <m.span
+                  layoutId={`seg-pill-${pillId}`}
+                  transition={springSnappy}
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-0 -z-10 rounded-[inherit] border border-line-strong bg-raised shadow-studio-sm"
+                />
+              )}
+              {opt.icon && <span className="shrink-0">{opt.icon}</span>}
+              <span>{opt.label}</span>
+              {typeof opt.count === 'number' && (
+                <span className="rounded bg-surface/90 px-1 font-mono text-[10px] text-muted tabular-nums">
+                  {opt.count}
+                </span>
+              )}
+            </TabsPrimitive.Trigger>
+          );
+        })}
       </TabsPrimitive.List>
     </TabsPrimitive.Root>
   );

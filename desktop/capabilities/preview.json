@@ -1,8 +1,22 @@
 {
   "identifier": "preview",
-  "description": "The user's own app. It may only say which element was picked.",
+  "description": "The user's own app. It may report picked elements and captured errors using session nonces.",
   "webviews": ["preview-*"],
   "local": false,
-  "remote": { "urls": ["http://localhost:*", "https://localhost:*", "http://127.0.0.1:*", "https://127.0.0.1:*"] },
-  "permissions": ["allow-preview-picked", "allow-preview-pick-ended"]
+  "remote": {
+    "urls": [
+      "http://localhost:*",
+      "https://localhost:*",
+      "http://127.0.0.1:*",
+      "https://127.0.0.1:*",
+      "http://[\\:\\:1]:*",
+      "https://[\\:\\:1]:*"
+    ]
+  },
+  "permissions": [
+    "allow-preview-picked",
+    "allow-preview-pick-ended",
+    "allow-preview-report-console",
+    "allow-preview-report-network-error"
+  ]
 }

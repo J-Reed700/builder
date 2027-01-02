@@ -7,16 +7,16 @@
 //! plain text when `styled == false` or `NO_COLOR` is active.
 
 use super::{
-    ansi, reveal,
+    ansi,
+    format::{DiffCardLine, DiffLineKind},
+    reveal,
     theme::{Color, Theme},
 };
 use builder_tools::{Action, FileEdit};
+use imara_diff::{Algorithm, Diff as ImaraDiff, InternedInput};
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
-
-/// Bound the dynamic-programming LCS table so huge files never blow memory.
-const MAX_LCS_CELLS: usize = 250_000;
 
 /// Options controlling how a diff is windowed, wrapped, and painted.
 #[derive(Clone, Copy, Debug)]
@@ -330,8 +330,9 @@ fn split_lines(text: &str) -> Vec<&str> {
     text.split('\n').collect()
 }
 
-/// Compute line-level diff operations using common prefix/suffix trimming plus
-/// bounded LCS dynamic programming.
+/// Compute line-level diff operations using `imara-diff` (`Algorithm::Histogram`
+/// with automatic Myers fallback and human-readable hunk post-processing).
+/// Handles arbitrarily large files in O(N log N) without any quadratic DP cliff.
 fn compute_ops<'a>(old: &[&'a str], new: &[&'a str], start_line: usize) -> Vec<DiffOp<'a>> {
     let mut prefix = 0usize;
     while prefix < old.len() && prefix < new.len() && old[prefix] == new[prefix] {
@@ -364,11 +365,59 @@ fn compute_ops<'a>(old: &[&'a str], new: &[&'a str], start_line: usize) -> Vec<D
     let mid_old = &old[prefix..old.len() - suffix];
     let mid_new = &new[prefix..new.len() - suffix];
 
-    if mid_old.len().saturating_mul(mid_new.len()) <= MAX_LCS_CELLS
-        && !mid_old.is_empty()
-        && !mid_new.is_empty()
-    {
-        lcs_diff(mid_old, mid_new, &mut old_ln, &mut new_ln, &mut ops);
+    if !mid_old.is_empty() && !mid_new.is_empty() {
+        let mut input: InternedInput<&str> = InternedInput::default();
+        input.update_before(mid_old.iter().copied());
+        input.update_after(mid_new.iter().copied());
+        let mut diff = ImaraDiff::compute(Algorithm::Histogram, &input);
+        diff.postprocess_lines(&input);
+
+        let mut prev_before = 0usize;
+        for hunk in diff.hunks() {
+            let b_start = hunk.before.start as usize;
+            let b_end = hunk.before.end as usize;
+            let a_start = hunk.after.start as usize;
+            let a_end = hunk.after.end as usize;
+            for line in &mid_old[prev_before..b_start] {
+                ops.push(DiffOp {
+                    kind: OpKind::Context,
+                    old_line: Some(old_ln),
+                    new_line: Some(new_ln),
+                    text: line,
+                });
+                old_ln += 1;
+                new_ln += 1;
+            }
+            for line in &mid_old[b_start..b_end] {
+                ops.push(DiffOp {
+                    kind: OpKind::Delete,
+                    old_line: Some(old_ln),
+                    new_line: None,
+                    text: line,
+                });
+                old_ln += 1;
+            }
+            for line in &mid_new[a_start..a_end] {
+                ops.push(DiffOp {
+                    kind: OpKind::Insert,
+                    old_line: None,
+                    new_line: Some(new_ln),
+                    text: line,
+                });
+                new_ln += 1;
+            }
+            prev_before = b_end;
+        }
+        for line in &mid_old[prev_before..] {
+            ops.push(DiffOp {
+                kind: OpKind::Context,
+                old_line: Some(old_ln),
+                new_line: Some(new_ln),
+                text: line,
+            });
+            old_ln += 1;
+            new_ln += 1;
+        }
     } else {
         for line in mid_old {
             ops.push(DiffOp {
@@ -404,84 +453,6 @@ fn compute_ops<'a>(old: &[&'a str], new: &[&'a str], start_line: usize) -> Vec<D
     ops
 }
 
-fn lcs_diff<'a>(
-    a: &[&'a str],
-    b: &[&'a str],
-    old_ln: &mut usize,
-    new_ln: &mut usize,
-    out: &mut Vec<DiffOp<'a>>,
-) {
-    let n = a.len();
-    let m = b.len();
-    let stride = m + 1;
-    let mut dp = vec![0u32; (n + 1) * stride];
-
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            dp[i * stride + j] = if a[i] == b[j] {
-                dp[(i + 1) * stride + (j + 1)] + 1
-            } else {
-                dp[(i + 1) * stride + j].max(dp[i * stride + (j + 1)])
-            };
-        }
-    }
-
-    let mut i = 0;
-    let mut j = 0;
-    while i < n && j < m {
-        if a[i] == b[j] {
-            out.push(DiffOp {
-                kind: OpKind::Context,
-                old_line: Some(*old_ln),
-                new_line: Some(*new_ln),
-                text: a[i],
-            });
-            *old_ln += 1;
-            *new_ln += 1;
-            i += 1;
-            j += 1;
-        } else if dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)] {
-            out.push(DiffOp {
-                kind: OpKind::Delete,
-                old_line: Some(*old_ln),
-                new_line: None,
-                text: a[i],
-            });
-            *old_ln += 1;
-            i += 1;
-        } else {
-            out.push(DiffOp {
-                kind: OpKind::Insert,
-                old_line: None,
-                new_line: Some(*new_ln),
-                text: b[j],
-            });
-            *new_ln += 1;
-            j += 1;
-        }
-    }
-    while i < n {
-        out.push(DiffOp {
-            kind: OpKind::Delete,
-            old_line: Some(*old_ln),
-            new_line: None,
-            text: a[i],
-        });
-        *old_ln += 1;
-        i += 1;
-    }
-    while j < m {
-        out.push(DiffOp {
-            kind: OpKind::Insert,
-            old_line: None,
-            new_line: Some(*new_ln),
-            text: b[j],
-        });
-        *new_ln += 1;
-        j += 1;
-    }
-}
-
 fn render_ops(ops: &[DiffOp<'_>], opts: &DiffOptions) -> DiffRender {
     let mut render = DiffRender::default();
     let hunks = build_hunks(ops, opts.context_lines);
@@ -514,12 +485,12 @@ fn number_width(max_line: usize) -> usize {
 fn paint_ops(ops: &[DiffOp<'_>], num_width: usize, opts: &DiffOptions, render: &mut DiffRender) {
     // Gutter: "<old> <new> │ <sign> "
     let body_width = opts.width.saturating_sub(num_width * 2 + 6).max(16);
-    for (op, emph) in ops.iter().zip(compute_intraline_spans(ops)) {
+    for (op, emphs) in ops.iter().zip(compute_intraline_word_spans(ops)) {
         render.added += usize::from(op.kind == OpKind::Insert);
         render.removed += usize::from(op.kind == OpKind::Delete);
         render
             .lines
-            .extend(format_diff_line(op, emph, num_width, body_width, opts));
+            .extend(format_diff_line(op, &emphs, num_width, body_width, opts));
     }
 }
 
@@ -554,7 +525,7 @@ fn format_hunk_header(slice: &[DiffOp<'_>]) -> String {
     format!("@@ -{old_start},{old_count} +{new_start},{new_count} @@")
 }
 
-fn compute_intraline_spans(slice: &[DiffOp<'_>]) -> Vec<Option<(usize, usize)>> {
+fn compute_intraline_word_spans(slice: &[DiffOp<'_>]) -> Vec<Vec<(usize, usize)>> {
     let lines: Vec<_> = slice
         .iter()
         .map(|op| {
@@ -566,14 +537,15 @@ fn compute_intraline_spans(slice: &[DiffOp<'_>]) -> Vec<Option<(usize, usize)>> 
             (sign, shown(op.text))
         })
         .collect();
-    changed_spans(&lines)
+    changed_word_spans(&lines)
 }
 
-/// The bytes of each line that changed. The lines of a run of `-` are compared
-/// with those of the run of `+` after it, the first with the first; lines with
-/// little in common are left alone, since all of them changed.
-pub fn changed_spans<S: AsRef<str>>(lines: &[(char, S)]) -> Vec<Option<(usize, usize)>> {
-    let mut spans = vec![None; lines.len()];
+/// Token/word-level multi-span intraline change ranges for each diff line.
+/// Pairs runs of `-` against runs of `+` using `imara-diff` over word tokens so
+/// multiple modified identifiers or values on one line each get their own crisp
+/// highlight span.
+pub fn changed_word_spans<S: AsRef<str>>(lines: &[(char, S)]) -> Vec<Vec<(usize, usize)>> {
+    let mut spans: Vec<Vec<(usize, usize)>> = vec![Vec::new(); lines.len()];
     let run = |from: usize, sign: char| {
         let same = lines[from..].iter().take_while(|line| line.0 == sign);
         from + same.count()
@@ -587,10 +559,11 @@ pub fn changed_spans<S: AsRef<str>>(lines: &[(char, S)]) -> Vec<Option<(usize, u
         }
         let end = run(added, '+');
         for (old, new) in (at..added).zip(added..end) {
-            let bounds = intraline_change_bounds(lines[old].1.as_ref(), lines[new].1.as_ref());
-            if let Some((in_old, in_new)) = bounds {
-                spans[old] = Some(in_old);
-                spans[new] = Some(in_new);
+            if let Some((in_old, in_new)) =
+                intraline_word_change_spans(lines[old].1.as_ref(), lines[new].1.as_ref())
+            {
+                spans[old] = in_old;
+                spans[new] = in_new;
             }
         }
         at = end;
@@ -598,54 +571,250 @@ pub fn changed_spans<S: AsRef<str>>(lines: &[(char, S)]) -> Vec<Option<(usize, u
     spans
 }
 
-fn intraline_change_bounds(a: &str, b: &str) -> Option<((usize, usize), (usize, usize))> {
+/// Bounding changed byte range per line (compatibility wrapper over
+/// [`changed_word_spans`]).
+pub fn changed_spans<S: AsRef<str>>(lines: &[(char, S)]) -> Vec<Option<(usize, usize)>> {
+    changed_word_spans(lines)
+        .into_iter()
+        .map(|multi| {
+            let first = multi.first()?.0;
+            let last = multi.last()?.1;
+            (first < last).then_some((first, last))
+        })
+        .collect()
+}
+
+/// Split `s` into word/number/punctuation/whitespace tokens with byte spans.
+/// Underscores separate identifier parts so `old_name` vs `new_name` highlights
+/// only `old` / `new`.
+fn tokenize_intraline(s: &str) -> Vec<(usize, usize, &str)> {
+    let mut tokens = Vec::new();
+    let mut chars = s.char_indices().peekable();
+    while let Some(&(start, ch)) = chars.peek() {
+        if ch.is_alphanumeric() {
+            let mut end = start + ch.len_utf8();
+            chars.next();
+            while let Some(&(idx, next)) = chars.peek() {
+                if next.is_alphanumeric() {
+                    end = idx + next.len_utf8();
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            tokens.push((start, end, &s[start..end]));
+        } else if ch.is_whitespace() {
+            let mut end = start + ch.len_utf8();
+            chars.next();
+            while let Some(&(idx, next)) = chars.peek() {
+                if next.is_whitespace() {
+                    end = idx + next.len_utf8();
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            tokens.push((start, end, &s[start..end]));
+        } else {
+            let end = start + ch.len_utf8();
+            chars.next();
+            tokens.push((start, end, &s[start..end]));
+        }
+    }
+    tokens
+}
+
+type ByteSpanPair = (Vec<(usize, usize)>, Vec<(usize, usize)>);
+
+fn intraline_word_change_spans(a: &str, b: &str) -> Option<ByteSpanPair> {
     if a == b || a.is_empty() || b.is_empty() {
         return None;
     }
-    let a_chars: Vec<(usize, char)> = a.char_indices().collect();
-    let b_chars: Vec<(usize, char)> = b.char_indices().collect();
+    let a_toks = tokenize_intraline(a);
+    let b_toks = tokenize_intraline(b);
 
-    let mut prefix = 0usize;
-    while prefix < a_chars.len() && prefix < b_chars.len() && a_chars[prefix].1 == b_chars[prefix].1
-    {
-        prefix += 1;
+    let mut input: InternedInput<&str> = InternedInput::default();
+    input.update_before(a_toks.iter().map(|t| t.2));
+    input.update_after(b_toks.iter().map(|t| t.2));
+    let diff = ImaraDiff::compute(Algorithm::Histogram, &input);
+
+    let mut a_spans: Vec<(usize, usize)> = Vec::new();
+    let mut b_spans: Vec<(usize, usize)> = Vec::new();
+    let mut shared_solid = 0usize;
+    let mut shared_nonws_tokens = 0usize;
+    let a_solid: usize = a.chars().filter(|c| !c.is_whitespace()).count();
+    let b_solid: usize = b.chars().filter(|c| !c.is_whitespace()).count();
+    let a_nonws_tokens = a_toks
+        .iter()
+        .filter(|t| !t.2.chars().all(char::is_whitespace))
+        .count();
+    let b_nonws_tokens = b_toks
+        .iter()
+        .filter(|t| !t.2.chars().all(char::is_whitespace))
+        .count();
+
+    for (idx, &(start, end, text)) in a_toks.iter().enumerate() {
+        if diff.is_removed(idx as u32) {
+            push_coalesced(&mut a_spans, start, end);
+        } else {
+            let solid = text.chars().filter(|c| !c.is_whitespace()).count();
+            shared_solid += solid;
+            if solid > 0 {
+                shared_nonws_tokens += 1;
+            }
+        }
+    }
+    for (idx, &(start, end, _)) in b_toks.iter().enumerate() {
+        if diff.is_added(idx as u32) {
+            push_coalesced(&mut b_spans, start, end);
+        }
     }
 
-    let mut suffix = 0usize;
-    while suffix + prefix < a_chars.len()
-        && suffix + prefix < b_chars.len()
-        && a_chars[a_chars.len() - 1 - suffix].1 == b_chars[b_chars.len() - 1 - suffix].1
-    {
-        suffix += 1;
-    }
-
-    // At least half of the shorter line is in both.
-    let solid = |chars: &[(usize, char)]| chars.iter().filter(|c| !c.1.is_whitespace()).count();
-    let shared = solid(&a_chars[..prefix]) + solid(&a_chars[a_chars.len() - suffix..]);
-    if shared * 2 < solid(&a_chars).min(solid(&b_chars)) || shared == 0 {
+    // Require strong structural similarity so rewritten lines stay clean while
+    // genuine multi-token edits (like `let alpha = 10;` -> `let beta = 20;`)
+    // still get crisp per-token highlights.
+    let max_solid = a_solid.max(b_solid);
+    let max_tokens = a_nonws_tokens.max(b_nonws_tokens);
+    let similar_chars = shared_solid * 2 >= max_solid;
+    let similar_structure = shared_nonws_tokens * 2 >= max_tokens && shared_solid * 3 >= max_solid;
+    if shared_solid == 0 || (!similar_chars && !similar_structure) {
         return None;
     }
+    if a_spans.is_empty() && b_spans.is_empty() {
+        return None;
+    }
+    Some((a_spans, b_spans))
+}
 
-    let a_start = a_chars.get(prefix).map_or(a.len(), |(idx, _)| *idx);
-    let a_end = if suffix == 0 {
-        a.len()
+fn push_coalesced(spans: &mut Vec<(usize, usize)>, start: usize, end: usize) {
+    if start >= end {
+        return;
+    }
+    if let Some(last) = spans.last_mut()
+        && last.1 == start
+    {
+        last.1 = end;
     } else {
-        a_chars[a_chars.len() - suffix].0
-    };
-    let b_start = b_chars.get(prefix).map_or(b.len(), |(idx, _)| *idx);
-    let b_end = if suffix == 0 {
-        b.len()
-    } else {
-        b_chars[b_chars.len() - suffix].0
-    };
+        spans.push((start, end));
+    }
+}
 
-    Some(((a_start, a_end), (b_start, b_end)))
+/// One half of a side-by-side split diff row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SplitSide {
+    pub kind: DiffLineKind,
+    pub text: String,
+    /// Multi-span intraline emphasis byte ranges (relative to `text`, sign included).
+    pub emphasis: Vec<(usize, usize)>,
+}
+
+/// One row of a side-by-side split diff layout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SplitDiffRow {
+    pub hunk_header: Option<String>,
+    pub left: Option<SplitSide>,
+    pub right: Option<SplitSide>,
+}
+
+/// Pair unified inline [`DiffCardLine`]s into side-by-side split diff rows with
+/// token-level multi-span intraline emphasis on both sides.
+pub fn pair_diff_lines_for_split(lines: &[DiffCardLine]) -> Vec<SplitDiffRow> {
+    let without_sign: Vec<(char, &str)> = lines
+        .iter()
+        .map(|line| match line.kind {
+            DiffLineKind::Del => ('-', line.text.get(1..).unwrap_or("")),
+            DiffLineKind::Add => ('+', line.text.get(1..).unwrap_or("")),
+            _ => (' ', ""),
+        })
+        .collect();
+    let all_emph: Vec<Vec<(usize, usize)>> = changed_word_spans(&without_sign)
+        .into_iter()
+        .map(|spans| spans.into_iter().map(|(s, e)| (s + 1, e + 1)).collect())
+        .collect();
+
+    let mut rows = Vec::with_capacity(lines.len());
+    let mut i = 0;
+    while i < lines.len() {
+        match lines[i].kind {
+            DiffLineKind::Hunk => {
+                rows.push(SplitDiffRow {
+                    hunk_header: Some(lines[i].text.clone()),
+                    left: None,
+                    right: None,
+                });
+                i += 1;
+            }
+            DiffLineKind::Context => {
+                let side = SplitSide {
+                    kind: DiffLineKind::Context,
+                    text: lines[i].text.clone(),
+                    emphasis: Vec::new(),
+                };
+                rows.push(SplitDiffRow {
+                    hunk_header: None,
+                    left: Some(side.clone()),
+                    right: Some(side),
+                });
+                i += 1;
+            }
+            DiffLineKind::Del => {
+                let del_start = i;
+                while i < lines.len() && lines[i].kind == DiffLineKind::Del {
+                    i += 1;
+                }
+                let add_start = i;
+                while i < lines.len() && lines[i].kind == DiffLineKind::Add {
+                    i += 1;
+                }
+                let dels = del_start..add_start;
+                let adds = add_start..i;
+                let count = dels.len().max(adds.len());
+                for offset in 0..count {
+                    let left = (offset < dels.len()).then(|| {
+                        let idx = dels.start + offset;
+                        SplitSide {
+                            kind: DiffLineKind::Del,
+                            text: lines[idx].text.clone(),
+                            emphasis: all_emph[idx].clone(),
+                        }
+                    });
+                    let right = (offset < adds.len()).then(|| {
+                        let idx = adds.start + offset;
+                        SplitSide {
+                            kind: DiffLineKind::Add,
+                            text: lines[idx].text.clone(),
+                            emphasis: all_emph[idx].clone(),
+                        }
+                    });
+                    rows.push(SplitDiffRow {
+                        hunk_header: None,
+                        left,
+                        right,
+                    });
+                }
+            }
+            DiffLineKind::Add => {
+                let right = SplitSide {
+                    kind: DiffLineKind::Add,
+                    text: lines[i].text.clone(),
+                    emphasis: all_emph[i].clone(),
+                };
+                rows.push(SplitDiffRow {
+                    hunk_header: None,
+                    left: None,
+                    right: Some(right),
+                });
+                i += 1;
+            }
+        }
+    }
+    rows
 }
 
 /// One line of the diff, wrapped to as many rows as it takes.
 fn format_diff_line(
     op: &DiffOp<'_>,
-    emph: Option<(usize, usize)>,
+    emphs: &[(usize, usize)],
     num_width: usize,
     body_width: usize,
     opts: &DiffOptions,
@@ -670,10 +839,14 @@ fn format_diff_line(
                 ),
                 opts.styled,
             );
-            let emph = emph.and_then(|(start, end)| {
-                let (start, end) = (start.max(range.start), end.min(range.end));
-                (start < end).then(|| (start - range.start, end - range.start))
-            });
+            let row_emphs: Vec<(usize, usize)> = emphs
+                .iter()
+                .filter_map(|&(start, end)| {
+                    let s = start.max(range.start);
+                    let e = end.min(range.end);
+                    (s < e).then(|| (s - range.start, e - range.start))
+                })
+                .collect();
             let body = &text[range];
             let (sign, tone) = match op.kind {
                 OpKind::Context => {
@@ -697,7 +870,10 @@ fn format_diff_line(
                 ),
             };
             let sign = if first { sign } else { "  " };
-            format!("{gutter} {}", paint_diff_body(sign, body, emph, tone, opts))
+            format!(
+                "{gutter} {}",
+                paint_diff_body_multi(sign, body, &row_emphs, tone, opts)
+            )
         })
         .collect()
 }
@@ -731,10 +907,10 @@ struct DiffTone {
     emph_bg: Color,
 }
 
-fn paint_diff_body(
+fn paint_diff_body_multi(
     sign: &str,
     text: &str,
-    emph: Option<(usize, usize)>,
+    emphs: &[(usize, usize)],
     tone: DiffTone,
     opts: &DiffOptions,
 ) -> String {
@@ -745,20 +921,35 @@ fn paint_diff_body(
     let bg_sgr = opts.theme.bg_code(tone.bg);
     let emph_sgr = opts.theme.bg_code(tone.emph_bg);
 
-    if let Some((start, end)) = emph
-        && start < end
-        && end <= text.len()
-        && text.is_char_boundary(start)
-        && text.is_char_boundary(end)
-    {
-        let before = &text[..start];
-        let mid = &text[start..end];
-        let after = &text[end..];
-        return format!(
-            "\x1b[{fg_sgr};{bg_sgr}m{sign}{before}\x1b[1;{emph_sgr}m{mid}\x1b[22;{bg_sgr}m{after}\x1b[0m"
-        );
+    if emphs.is_empty() {
+        return format!("\x1b[{fg_sgr};{bg_sgr}m{sign}{text}\x1b[0m");
     }
-    format!("\x1b[{fg_sgr};{bg_sgr}m{sign}{text}\x1b[0m")
+
+    let mut out = format!("\x1b[{fg_sgr};{bg_sgr}m{sign}");
+    let mut cursor = 0usize;
+    for &(start, end) in emphs {
+        if start < cursor
+            || start >= end
+            || end > text.len()
+            || !text.is_char_boundary(start)
+            || !text.is_char_boundary(end)
+        {
+            continue;
+        }
+        if start > cursor {
+            out.push_str(&text[cursor..start]);
+        }
+        out.push_str(&format!(
+            "\x1b[1;{emph_sgr}m{}\x1b[22;{bg_sgr}m",
+            &text[start..end]
+        ));
+        cursor = end;
+    }
+    if cursor < text.len() {
+        out.push_str(&text[cursor..]);
+    }
+    out.push_str("\x1b[0m");
+    out
 }
 
 /// Split a file-mutating [`Action`] into reviewable [`DiffHunk`] items.
@@ -1348,5 +1539,50 @@ mod tests {
             let plain = console::strip_ansi_codes(line);
             assert!(plain.width() <= 28, "overflowed 28 cols: {plain:?}");
         }
+    }
+
+    #[test]
+    fn imara_diff_handles_large_files_and_multi_span_word_highlights_and_split_rows() {
+        // 1,200 x 1,200 lines exceeds old 250k-cell LCS DP limit (1.44M cells) cleanly!
+        let old_big: String = (0..1200)
+            .map(|i| format!("let line_{i} = {i};"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let new_big = old_big.replace("let line_600 = 600;", "let line_600 = 999;");
+        assert_eq!(diff_counts(&old_big, &new_big), (1, 1));
+
+        // Multiple changed words on one line produce separate intraline spans.
+        let lines = [
+            ('-', "let alpha = compute(old_val, 10);"),
+            ('+', "let beta = compute(new_val, 20);"),
+        ];
+        let multi = changed_word_spans(&lines);
+        assert!(multi[0].len() >= 3, "expected 3+ spans, got {:?}", multi[0]);
+        let del_pieces: Vec<&str> = multi[0].iter().map(|&(s, e)| &lines[0].1[s..e]).collect();
+        assert_eq!(del_pieces, vec!["alpha", "old", "10"]);
+        let add_pieces: Vec<&str> = multi[1].iter().map(|&(s, e)| &lines[1].1[s..e]).collect();
+        assert_eq!(add_pieces, vec!["beta", "new", "20"]);
+
+        // Side-by-side split pairing matches deletions alongside insertions.
+        let card_lines = vec![
+            DiffCardLine {
+                kind: DiffLineKind::Hunk,
+                text: "@@ -1,2 +1,2 @@".into(),
+            },
+            DiffCardLine {
+                kind: DiffLineKind::Del,
+                text: "-let alpha = 10;".into(),
+            },
+            DiffCardLine {
+                kind: DiffLineKind::Add,
+                text: "+let beta = 20;".into(),
+            },
+        ];
+        let split = pair_diff_lines_for_split(&card_lines);
+        assert_eq!(split.len(), 2);
+        assert!(split[0].hunk_header.is_some());
+        assert!(split[1].left.is_some() && split[1].right.is_some());
+        assert!(!split[1].left.as_ref().unwrap().emphasis.is_empty());
+        assert!(!split[1].right.as_ref().unwrap().emphasis.is_empty());
     }
 }

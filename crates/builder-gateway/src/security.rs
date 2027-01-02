@@ -167,12 +167,21 @@ pub(super) fn constant_time_equal(left: &str, right: &str) -> bool {
 }
 
 pub(super) async fn security_headers(request: Request, next: Next) -> Response {
-    let is_mcp_frame = request.uri().path() == builder_remote_protocol::MCP_FRAME_PATH;
+    let path = request.uri().path().to_owned();
+    let is_mcp_frame = path == builder_remote_protocol::MCP_FRAME_PATH;
+    let is_immutable_asset = builder_remote_protocol::is_immutable_asset_path(&path);
     let mut response = next.run(request).await;
     for &(key, value) in builder_remote_protocol::COMMON_SECURITY_HEADERS {
         response
             .headers_mut()
             .insert(key, HeaderValue::from_static(value));
+    }
+    if is_immutable_asset && matches!(response.status(), StatusCode::OK | StatusCode::NOT_MODIFIED)
+    {
+        response.headers_mut().insert(
+            "cache-control",
+            HeaderValue::from_static(builder_remote_protocol::CACHE_CONTROL_IMMUTABLE),
+        );
     }
     let specific = if is_mcp_frame {
         builder_remote_protocol::MCP_FRAME_SECURITY_HEADERS

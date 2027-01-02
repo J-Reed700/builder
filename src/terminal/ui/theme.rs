@@ -8,7 +8,7 @@
 
 use std::sync::{
     OnceLock,
-    atomic::{AtomicU8, Ordering},
+    atomic::{AtomicBool, AtomicU8, Ordering},
 };
 
 /// Named curated theme presets supported by Buildog's terminal UI.
@@ -786,8 +786,16 @@ pub fn supports_hyperlinks_from_env(
 static DETECTED: OnceLock<Theme> = OnceLock::new();
 /// `u8::MAX` means "use environment-detected preset"; otherwise a `ThemePreset` discriminant.
 static OVERRIDE_PRESET: AtomicU8 = AtomicU8::new(u8::MAX);
+/// Remembers the user's preferred dark preset so `DEC 2031` Light → Dark
+/// hot-swap restores `TokyoNight` / `Catppuccin` / `Nord` instead of forcing `Obsidian`.
+static PREFERRED_DARK_PRESET: AtomicU8 = AtomicU8::new(ThemePreset::Obsidian as u8);
+/// Tracks whether the user explicitly locked a theme via `BUILDOG_THEME` or `/theme`.
+static USER_LOCKED_THEME: AtomicBool = AtomicBool::new(false);
+/// Ensures the startup `OSC 11` probe runs at most once per process.
+static OSC11_PROBED: AtomicBool = AtomicBool::new(false);
 
-/// The active adaptive theme for this process (honoring live `/theme` switches).
+/// The active adaptive theme for this process (honoring live `/theme` switches
+/// and `OSC 11` / `DEC 2031` OS polarity updates).
 pub fn current() -> Theme {
     let base = *DETECTED.get_or_init(Theme::detect);
     let override_raw = OVERRIDE_PRESET.load(Ordering::Relaxed);
@@ -800,7 +808,185 @@ pub fn current() -> Theme {
 
 /// Switch the live process theme preset (e.g. via `/theme catppuccin`).
 pub fn set_preset(preset: ThemePreset) {
+    if preset.polarity() == Polarity::Dark {
+        PREFERRED_DARK_PRESET.store(preset as u8, Ordering::Relaxed);
+    }
     OVERRIDE_PRESET.store(preset as u8, Ordering::Relaxed);
+    USER_LOCKED_THEME.store(true, Ordering::Relaxed);
+}
+
+/// Apply an OS-reported dark/light polarity (from `OSC 11` startup luminance
+/// detection or live `DEC 2031` notifications). Returns `true` when the active
+/// preset changed.
+///
+/// Honors explicit `BUILDOG_THEME` environment lock, and when switching back to
+/// dark mode restores the user's preferred dark preset (default `Obsidian`).
+pub fn apply_os_polarity(polarity: Polarity) -> bool {
+    if std::env::var("BUILDOG_THEME").is_ok_and(|raw| ThemePreset::parse(&raw).is_some()) {
+        return false;
+    }
+    let next = match polarity {
+        Polarity::Light => ThemePreset::Daylight,
+        Polarity::Dark => ThemePreset::from_u8(PREFERRED_DARK_PRESET.load(Ordering::Relaxed)),
+    };
+    let prev = current_preset();
+    if prev == next {
+        return false;
+    }
+    OVERRIDE_PRESET.store(next as u8, Ordering::Relaxed);
+    true
+}
+
+/// Parse an `OSC 11` background color reply (`\x1b]11;rgb:RRRR/GGGG/BBBB\x07` or
+/// `ST`, or bare `11;rgb:...`) into 8-bit `(r, g, b)`.
+pub fn parse_osc_11_response(raw: &str) -> Option<(u8, u8, u8)> {
+    let body = raw
+        .strip_prefix("\x1b]")
+        .unwrap_or(raw)
+        .trim_end_matches('\x07')
+        .trim_end_matches("\x1b\\")
+        .trim();
+    let rgb_part = body.strip_prefix("11;rgb:")?;
+    let mut channels = rgb_part.split('/');
+    let r = parse_xcolor_channel(channels.next()?)?;
+    let g = parse_xcolor_channel(channels.next()?)?;
+    let b = parse_xcolor_channel(channels.next()?)?;
+    if channels.next().is_some() {
+        return None;
+    }
+    Some((r, g, b))
+}
+
+/// Scale 1-, 2-, 3-, or 4-hex-digit XParseColor channels into `0..=255`.
+fn parse_xcolor_channel(hex: &str) -> Option<u8> {
+    if hex.is_empty() || hex.len() > 4 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let val = u32::from_str_radix(hex, 16).ok()?;
+    let max = (1u32 << (hex.len() * 4)) - 1;
+    Some(((val * 255 + max / 2) / max) as u8)
+}
+
+/// Relative luminance in `[0.0, 1.0]` using sRGB luma coefficients.
+pub fn relative_luminance(r: u8, g: u8, b: u8) -> f32 {
+    (0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b)) / 255.0
+}
+
+/// Classify an `OSC 11` terminal background RGB triple as dark or light.
+pub fn polarity_from_rgb(r: u8, g: u8, b: u8) -> Polarity {
+    if relative_luminance(r, g, b) >= 0.5 {
+        Polarity::Light
+    } else {
+        Polarity::Dark
+    }
+}
+
+/// Parse a `DEC 2031` unsolicited color-scheme report (`CSI ? 997 ; 1 n` = Dark,
+/// `CSI ? 997 ; 2 n` = Light).
+pub fn parse_dec_2031_report(raw: &str) -> Option<Polarity> {
+    let body = raw
+        .strip_prefix("\x1b[")
+        .or_else(|| raw.strip_prefix('['))
+        .unwrap_or(raw);
+    match body {
+        "?997;1n" => Some(Polarity::Dark),
+        "?997;2n" => Some(Polarity::Light),
+        _ => None,
+    }
+}
+
+/// Perform a single bounded 50ms `OSC 11` background luminance query when
+/// entering the full-screen TUI on a real color TTY with no explicit theme
+/// override. Any unrelated user keystrokes that arrive during the 50ms window
+/// are pushed back via [`crate::terminal::tui::events::unread`] so nothing is lost.
+pub fn probe_osc_11_if_needed() {
+    use std::io::{IsTerminal, Write as _};
+    use std::time::{Duration, Instant};
+
+    if OSC11_PROBED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    if USER_LOCKED_THEME.load(Ordering::Relaxed)
+        || !colors_on()
+        || !std::io::stdin().is_terminal()
+        || !std::io::stdout().is_terminal()
+        || std::env::var("TERM").is_ok_and(|t| t == "dumb")
+        || std::env::var_os("NO_COLOR").is_some()
+        || std::env::var("BUILDOG_THEME").is_ok_and(|raw| ThemePreset::parse(&raw).is_some())
+        || std::env::var_os("COLORFGBG").is_some()
+    {
+        return;
+    }
+
+    {
+        let mut out = std::io::stdout().lock();
+        if out.write_all(b"\x1b]11;?\x1b\\").is_err() || out.flush().is_err() {
+            return;
+        }
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(50);
+    let mut stashed = Vec::new();
+    let mut osc_buf: Option<String> = None;
+
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        if remaining.is_zero() {
+            break;
+        }
+        match crossterm::event::poll(remaining) {
+            Ok(true) => {}
+            _ => break,
+        }
+        let Ok(ev) = crossterm::event::read() else {
+            break;
+        };
+        if let Some(buf) = osc_buf.as_mut() {
+            match &ev {
+                crossterm::event::Event::Key(k)
+                    if k.kind != crossterm::event::KeyEventKind::Release =>
+                {
+                    let alt = k.modifiers.contains(crossterm::event::KeyModifiers::ALT);
+                    let ctrl = k
+                        .modifiers
+                        .contains(crossterm::event::KeyModifiers::CONTROL);
+                    if (alt && k.code == crossterm::event::KeyCode::Char('\\'))
+                        || (ctrl && matches!(k.code, crossterm::event::KeyCode::Char('g' | 'G')))
+                    {
+                        if let Some((r, g, b)) = parse_osc_11_response(buf) {
+                            apply_os_polarity(polarity_from_rgb(r, g, b));
+                        }
+                        break;
+                    }
+                    if let crossterm::event::KeyCode::Char(c) = k.code
+                        && !ctrl
+                        && !alt
+                        && buf.len() < 64
+                    {
+                        buf.push(c);
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            // Unexpected event inside OSC reply: abort and keep event.
+            stashed.push(ev);
+            break;
+        }
+        // Crossterm 0.29 delivers `ESC ]` as `Alt+]`.
+        if let crossterm::event::Event::Key(k) = &ev
+            && k.kind != crossterm::event::KeyEventKind::Release
+            && k.modifiers.contains(crossterm::event::KeyModifiers::ALT)
+            && k.code == crossterm::event::KeyCode::Char(']')
+        {
+            osc_buf = Some(String::with_capacity(32));
+            continue;
+        }
+        stashed.push(ev);
+    }
+
+    if !stashed.is_empty() {
+        crate::terminal::tui::events::unread(stashed.into_iter());
+    }
 }
 
 /// Start with the theme saved by an earlier `/theme`, unless `BUILDOG_THEME`
@@ -1019,5 +1205,29 @@ mod tests {
             true,
             env(&[("TERM", "xterm")])
         ));
+    }
+
+    #[test]
+    fn parses_osc_11_luminance_and_dec_2031_polarity_reports() {
+        assert_eq!(
+            parse_osc_11_response("\x1b]11;rgb:ffff/ffff/ffff\x1b\\"),
+            Some((255, 255, 255))
+        );
+        assert_eq!(
+            parse_osc_11_response("\x1b]11;rgb:0909/0c0c/1212\x07"),
+            Some((9, 12, 18))
+        );
+        assert_eq!(
+            parse_osc_11_response("11;rgb:f5/f7/fa"),
+            Some((0xf5, 0xf7, 0xfa))
+        );
+        assert_eq!(parse_osc_11_response("11;rgb:nothex/00/00"), None);
+        assert_eq!(polarity_from_rgb(245, 247, 250), Polarity::Light);
+        assert_eq!(polarity_from_rgb(9, 12, 18), Polarity::Dark);
+
+        assert_eq!(parse_dec_2031_report("\x1b[?997;1n"), Some(Polarity::Dark));
+        assert_eq!(parse_dec_2031_report("\x1b[?997;2n"), Some(Polarity::Light));
+        assert_eq!(parse_dec_2031_report("?997;1n"), Some(Polarity::Dark));
+        assert_eq!(parse_dec_2031_report("?997;9n"), None);
     }
 }

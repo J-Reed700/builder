@@ -7,8 +7,51 @@ use super::theme::{Color, Theme};
 use super::{compact_count, safe};
 use crate::terminal::input::subagents::{AgentRow, AgentRowStatus, SlotSummaryRow, format_context};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{
+    Mutex, OnceLock,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
 use std::time::Instant;
+
+/// Unicode braille sparkline glyph ramp from quiet floor (`⠀`) to full peak (`⣿`).
+const BRAILLE_RAMP: [char; 8] = ['⠀', '⣀', '⣄', '⣤', '⣦', '⣶', '⣷', '⣿'];
+
+/// Render a compact Unicode braille sparkline (`⣀⣤⣶⣿`) over `samples`,
+/// keeping the most recent `width` values scaled to their window max.
+pub fn braille_sparkline(samples: &[f64], width: usize) -> String {
+    if samples.is_empty() || width == 0 {
+        return String::new();
+    }
+    let slice = if samples.len() > width {
+        &samples[samples.len() - width..]
+    } else {
+        samples
+    };
+    let peak = slice
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .fold(0.0_f64, f64::max);
+    if peak <= 0.0 {
+        return "⠀".repeat(slice.len());
+    }
+    let mut out = String::with_capacity(slice.len() * 3);
+    for &val in slice {
+        let ratio = (val.max(0.0) / peak).clamp(0.0, 1.0);
+        let idx = ((ratio * 7.0).round() as usize).min(7);
+        out.push(BRAILLE_RAMP[idx]);
+    }
+    out
+}
+
+/// Render a compact slot utilization bar (`█░`) of `width` cells.
+pub fn slot_utilization_bar(in_use: usize, limit: usize, width: usize) -> String {
+    if limit == 0 || width == 0 {
+        return String::new();
+    }
+    let filled = (in_use.min(limit) * width).div_ceil(limit).min(width);
+    format!("{}{}", "█".repeat(filled), "░".repeat(width - filled))
+}
 
 pub const RESEARCH_TOOL: &str = "research";
 const MAX_MONITOR_ENTRIES: usize = 16;
@@ -930,10 +973,16 @@ fn format_header_summary(
     let total_limit: usize = slots.iter().map(|s| s.limit).sum();
     let total_queued: usize = slots.iter().map(|s| s.queued).sum();
 
+    let mut slot_bar: Option<String> = None;
     if working + waiting == 0 {
         // Nothing holds a slot; how it went is what there is to say.
     } else if total_limit > 0 {
         parts.push(format!("{total_in_use}/{total_limit} slots busy"));
+        slot_bar = Some(slot_utilization_bar(
+            total_in_use,
+            total_limit,
+            total_limit.clamp(4, 8),
+        ));
         let w = waiting.max(total_queued);
         if w > 0 {
             parts.push(format!("{w} waiting"));
@@ -944,6 +993,7 @@ fn format_header_summary(
         .filter(|&(_, l)| l > 0)
     {
         parts.push(format!("{in_use}/{limit} slots busy"));
+        slot_bar = Some(slot_utilization_bar(in_use, limit, limit.clamp(4, 8)));
         if waiting > 0 {
             parts.push(format!("{waiting} waiting"));
         }
@@ -963,6 +1013,9 @@ fn format_header_summary(
     }
     if total_tokens > 0 {
         parts.push(format!("{} tok", compact_count(total_tokens)));
+    }
+    if let Some(bar) = slot_bar {
+        parts.push(bar);
     }
     parts.join(" · ")
 }
@@ -1022,6 +1075,24 @@ fn format_elapsed_ms(ms: u64) -> String {
 }
 
 static SESSION_MONITOR: OnceLock<Mutex<SubagentMonitor>> = OnceLock::new();
+static MONITOR_VERSION: AtomicU64 = AtomicU64::new(0);
+static HAS_ACTIVE_ENTRIES: AtomicBool = AtomicBool::new(false);
+
+fn sync_monitor_flags(mon: &SubagentMonitor) {
+    let active = mon.entries.iter().any(|e| e.state.is_active());
+    HAS_ACTIVE_ENTRIES.store(active, Ordering::Relaxed);
+    MONITOR_VERSION.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Lock-free monotonic version counter for avoiding redundant dock rebuilds.
+pub fn session_version() -> u64 {
+    MONITOR_VERSION.load(Ordering::Relaxed)
+}
+
+/// Lock-free check for whether any subagent or research task is actively running.
+pub fn has_active_entries() -> bool {
+    HAS_ACTIVE_ENTRIES.load(Ordering::Relaxed)
+}
 
 fn session_monitor_slot() -> &'static Mutex<SubagentMonitor> {
     SESSION_MONITOR.get_or_init(|| Mutex::new(SubagentMonitor::new()))
@@ -1030,12 +1101,14 @@ fn session_monitor_slot() -> &'static Mutex<SubagentMonitor> {
 pub fn record_tool_started(name: &str, detail: &str) {
     if let Ok(mut mon) = session_monitor_slot().lock() {
         mon.record_tool_started(name, detail);
+        sync_monitor_flags(&mon);
     }
 }
 
 pub fn record_subagent_progress(input: SubagentProgressInput<'_>) {
     if let Ok(mut mon) = session_monitor_slot().lock() {
         mon.record_subagent_progress(input);
+        sync_monitor_flags(&mon);
     }
 }
 
@@ -1048,24 +1121,29 @@ pub fn record_tool_finished(
 ) {
     if let Ok(mut mon) = session_monitor_slot().lock() {
         mon.record_tool_finished(name, detail, note, failed, elapsed_ms);
+        sync_monitor_flags(&mon);
     }
 }
 
 pub fn sync_panel_rows(rows: &[AgentRow]) {
     if let Ok(mut mon) = session_monitor_slot().lock() {
         mon.sync_panel_rows(rows);
+        sync_monitor_flags(&mon);
     }
 }
 
 pub fn sync_slot_summary(slots: &[SlotSummaryRow]) {
     if let Ok(mut mon) = session_monitor_slot().lock() {
         mon.sync_slot_summary(slots);
+        sync_monitor_flags(&mon);
     }
 }
 
 pub fn toggle_session_collapsed() -> bool {
     if let Ok(mut mon) = session_monitor_slot().lock() {
-        mon.toggle_collapsed()
+        let collapsed = mon.toggle_collapsed();
+        sync_monitor_flags(&mon);
+        collapsed
     } else {
         false
     }
@@ -1082,6 +1160,7 @@ pub fn has_session_entries() -> bool {
 pub fn end_calls() {
     if let Ok(mut mon) = session_monitor_slot().lock() {
         mon.end_calls();
+        sync_monitor_flags(&mon);
     }
 }
 
@@ -1089,12 +1168,14 @@ pub fn end_calls() {
 pub fn drop_finished() {
     if let Ok(mut mon) = session_monitor_slot().lock() {
         mon.drop_finished();
+        sync_monitor_flags(&mon);
     }
 }
 
 pub fn clear_session_monitor() {
     if let Ok(mut mon) = session_monitor_slot().lock() {
         mon.clear();
+        sync_monitor_flags(&mon);
     }
 }
 

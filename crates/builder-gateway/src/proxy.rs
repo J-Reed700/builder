@@ -2,18 +2,34 @@
 use super::security::{
     check_optional_origin, constant_time_equal, identity, peer_ip, problem, require_origin,
 };
-use super::{MAX_PENDING_REQUESTS, PendingRequest, REQUEST_TIMEOUT, RUN_REQUEST_TIMEOUT, Shared};
+use super::{
+    Connection, MAX_PENDING_REQUESTS, PendingRequest, REQUEST_TIMEOUT, RUN_REQUEST_TIMEOUT,
+    RelayedEvent, Shared,
+};
 use crate::locked;
 use axum::{
     body::{Body, to_bytes},
     extract::{Request, State},
     http::{HeaderValue, Method, StatusCode, header::CONTENT_TYPE},
-    response::{IntoResponse, Response},
+    response::{
+        IntoResponse, Response,
+        sse::{Event as SseEvent, KeepAlive, Sse},
+    },
 };
 use builder_remote_protocol::{GatewayMessage, MAX_WIRE_MESSAGE, RUN_PATH, request_body_limit};
-use std::sync::Arc;
-use tokio::sync::oneshot;
+use futures_util::stream;
+use std::{
+    convert::Infallible,
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
+use tokio::sync::{OwnedSemaphorePermit, broadcast, oneshot};
 use uuid::Uuid;
+
+/// Maximum time to wait for a host to emit the first event frame after
+/// `GatewayMessage::EventSubscribe`. Legacy hosts that ignore additive frames
+/// fall back to `501 Not Implemented` cleanly so browsers use polling.
+const EVENT_SUBSCRIBE_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// Own a registry slot for exactly the lifetime of its response future.
 /// Dropping the future releases capacity; a dispatched host action is never
@@ -27,6 +43,158 @@ impl Drop for PendingResponse<'_> {
     fn drop(&mut self) {
         locked(&self.shared.pending).remove(self.request_id);
     }
+}
+
+/// Resolve the active verified host connection for `owner`, under `device -> connection`.
+fn active_connection(shared: &Shared, owner: &str) -> Option<Connection> {
+    let device = locked(&shared.device);
+    let connection = locked(&shared.connection);
+    connection
+        .as_ref()
+        .filter(|connection| {
+            connection.owner == owner
+                && device.as_ref().is_some_and(|device| {
+                    device.id == connection.device_id
+                        && device.owner == owner
+                        && constant_time_equal(&device.token_hash, &connection.token_hash)
+                })
+        })
+        .cloned()
+}
+
+struct SseSubscriberGuard {
+    connection: Connection,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Drop for SseSubscriberGuard {
+    fn drop(&mut self) {
+        if self
+            .connection
+            .sse_subscribers
+            .fetch_sub(1, Ordering::AcqRel)
+            == 1
+        {
+            let _ = self
+                .connection
+                .outgoing
+                .try_send(GatewayMessage::EventUnsubscribe);
+        }
+    }
+}
+
+fn relayed_to_sse(frame: RelayedEvent) -> SseEvent {
+    if frame.event == "ping" && frame.data.is_empty() {
+        return SseEvent::default().comment("ok");
+    }
+    let mut ev = SseEvent::default().event(frame.event).data(frame.data);
+    if let Some(id) = frame.id {
+        ev = ev.id(id);
+    }
+    ev
+}
+
+/// Live SSE relay (`GET /api/events`) multiplexed over the host WebSocket.
+/// Falls back cleanly to `501 Not Implemented` if connected to an older host
+/// that does not understand `GatewayMessage::EventSubscribe`.
+pub(super) async fn events_proxy(State(shared): State<Arc<Shared>>, request: Request) -> Response {
+    let owner = match identity(request.headers(), peer_ip(request.extensions()), &shared) {
+        Ok(owner) => owner,
+        Err(response) => return *response,
+    };
+    if let Err(response) = check_optional_origin(request.headers(), &shared) {
+        return *response;
+    }
+    let Some(connection) = active_connection(&shared, &owner) else {
+        return problem(StatusCode::SERVICE_UNAVAILABLE, "Buildog host is offline");
+    };
+    let Ok(permit) = shared.sse_clients.clone().try_acquire_owned() else {
+        return problem(StatusCode::TOO_MANY_REQUESTS, "Too many live event streams");
+    };
+    let last_event_id = request
+        .headers()
+        .get("last-event-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| {
+            !value.is_empty() && value.len() <= 32 && value.bytes().all(|b| b.is_ascii_digit())
+        })
+        .map(str::to_owned);
+
+    let mut rx = connection.events.subscribe();
+    let prev_subscribers = connection.sse_subscribers.fetch_add(1, Ordering::AcqRel);
+    let guard = SseSubscriberGuard {
+        connection: connection.clone(),
+        _permit: permit,
+    };
+
+    // Only the first active subscriber passes `last_event_id`; any additional
+    // tab joining an existing stream requests a fresh full `event: status`
+    // snapshot so already-connected tabs never miss frames.
+    let subscribe_last_id = if prev_subscribers == 0 {
+        last_event_id
+    } else {
+        None
+    };
+    if connection
+        .outgoing
+        .try_send(GatewayMessage::EventSubscribe {
+            last_event_id: subscribe_last_id,
+        })
+        .is_err()
+    {
+        return problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Buildog host connection is busy",
+        );
+    }
+
+    let first = match tokio::time::timeout(EVENT_SUBSCRIBE_TIMEOUT, rx.recv()).await {
+        Ok(Ok(frame)) => frame,
+        Ok(Err(broadcast::error::RecvError::Closed)) => {
+            return problem(
+                StatusCode::BAD_GATEWAY,
+                "Connection to the Buildog host was lost",
+            );
+        }
+        Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
+            return problem(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Live event stream is busy; reconnect shortly",
+            );
+        }
+        Err(_) => {
+            return problem(
+                StatusCode::NOT_IMPLEMENTED,
+                "Live event streaming is not supported by this Buildog host",
+            );
+        }
+    };
+
+    struct RelaySseState {
+        first: Option<RelayedEvent>,
+        rx: broadcast::Receiver<RelayedEvent>,
+        _guard: SseSubscriberGuard,
+    }
+    let state = RelaySseState {
+        first: Some(first),
+        rx,
+        _guard: guard,
+    };
+    let stream = stream::unfold(state, |mut state| async move {
+        if let Some(first) = state.first.take() {
+            return Some((Ok::<SseEvent, Infallible>(relayed_to_sse(first)), state));
+        }
+        match state.rx.recv().await {
+            Ok(frame) => Some((Ok::<SseEvent, Infallible>(relayed_to_sse(frame)), state)),
+            Err(_) => None,
+        }
+    });
+    (
+        [("x-accel-buffering", "no")],
+        Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))),
+    )
+        .into_response()
 }
 
 pub(super) async fn proxy(State(shared): State<Arc<Shared>>, request: Request) -> Response {
@@ -79,22 +247,7 @@ pub(super) async fn proxy(State(shared): State<Arc<Shared>>, request: Request) -
     };
     // Under the device's lock, so a host unpaired or paired anew meanwhile is
     // never sent a request on the connection it had before.
-    let connection = {
-        let device = locked(&shared.device);
-        let connection = locked(&shared.connection);
-        connection
-            .as_ref()
-            .filter(|connection| {
-                connection.owner == owner
-                    && device.as_ref().is_some_and(|device| {
-                        device.id == connection.device_id
-                            && device.owner == owner
-                            && constant_time_equal(&device.token_hash, &connection.token_hash)
-                    })
-            })
-            .cloned()
-    };
-    let Some(connection) = connection else {
+    let Some(connection) = active_connection(&shared, &owner) else {
         return problem(StatusCode::SERVICE_UNAVAILABLE, "Buildog host is offline");
     };
     let request_id = Uuid::new_v4().to_string();

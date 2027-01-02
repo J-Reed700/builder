@@ -64,12 +64,21 @@ pub(super) fn load_token(home: &Path) -> Result<String> {
 }
 
 pub(super) async fn headers(request: Request, next: Next) -> Response {
-    let is_mcp_frame = request.uri().path() == builder_remote_protocol::MCP_FRAME_PATH;
+    let path = request.uri().path().to_owned();
+    let is_mcp_frame = path == builder_remote_protocol::MCP_FRAME_PATH;
+    let is_immutable_asset = builder_remote_protocol::is_immutable_asset_path(&path);
     let mut response = next.run(request).await;
     for &(key, value) in builder_remote_protocol::COMMON_SECURITY_HEADERS {
         response
             .headers_mut()
             .insert(key, HeaderValue::from_static(value));
+    }
+    if is_immutable_asset && matches!(response.status(), StatusCode::OK | StatusCode::NOT_MODIFIED)
+    {
+        response.headers_mut().insert(
+            "cache-control",
+            HeaderValue::from_static(builder_remote_protocol::CACHE_CONTROL_IMMUTABLE),
+        );
     }
     let specific = if is_mcp_frame {
         builder_remote_protocol::MCP_FRAME_SECURITY_HEADERS
@@ -82,6 +91,15 @@ pub(super) async fn headers(request: Request, next: Next) -> Response {
             .insert(key, HeaderValue::from_static(value));
     }
     response
+}
+
+/// Whether `path` performs potentially heavy workspace git/filesystem scanning
+/// that should be isolated from lightweight metadata and approval routes.
+fn is_heavy_workspace_route(path: &str) -> bool {
+    path == "/api/changes"
+        || path == "/api/files/search"
+        || path == "/api/worktrees"
+        || path.starts_with("/api/worktrees/")
 }
 
 /// Default wall-clock limit for authenticated API requests (below the gateway's 12s limit).
@@ -122,7 +140,12 @@ pub(super) async fn authenticate(
             "Browser origin differs from buildog remote --origin",
         );
     }
-    let Ok(_permit) = shared.readers.clone().try_acquire_owned() else {
+    let lane = if is_heavy_workspace_route(request.uri().path()) {
+        &shared.heavy_readers
+    } else {
+        &shared.readers
+    };
+    let Ok(_permit) = lane.clone().try_acquire_owned() else {
         return problem(StatusCode::TOO_MANY_REQUESTS, "Too many requests");
     };
     let timeout =

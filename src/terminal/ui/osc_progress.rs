@@ -173,6 +173,62 @@ impl Drop for OscProgressGuard {
     }
 }
 
+// ---------------------------------------------------------------------------
+// OSC 133 — FinalTerm / Shell Integration Semantic Prompt & Output Marks
+// ---------------------------------------------------------------------------
+
+/// `OSC 133;A` — mark start of prompt.
+pub const OSC_133_PROMPT_START: &str = "\x1b]133;A\x07";
+/// `OSC 133;B` — mark end of prompt / start of user command input.
+pub const OSC_133_COMMAND_START: &str = "\x1b]133;B\x07";
+/// `OSC 133;C` — mark start of command / embedded shell output.
+pub const OSC_133_COMMAND_EXECUTED: &str = "\x1b]133;C\x07";
+
+/// `OSC 133;D[;exit_code]` — mark end of command / embedded shell output.
+pub fn format_osc_133_finished(exit_code: Option<i32>) -> String {
+    match exit_code {
+        Some(code) => format!("\x1b]133;D;{code}\x07"),
+        None => "\x1b]133;D\x07".to_owned(),
+    }
+}
+
+/// Whether stdout is connected to a terminal supporting `OSC 133` shell marks.
+pub fn supports_osc_133() -> bool {
+    supports_osc_133_from_env(io::stdout().is_terminal(), |key| std::env::var(key).ok())
+}
+
+/// Pure `OSC 133` capability check for deterministic tests.
+pub fn supports_osc_133_from_env(is_terminal: bool, get: impl Fn(&str) -> Option<String>) -> bool {
+    if !is_terminal {
+        return false;
+    }
+    if get("TERM").is_some_and(|term| term == "dumb") || get("NO_COLOR").is_some() {
+        return false;
+    }
+    get("GHOSTTY_RESOURCES_DIR").is_some()
+        || get("WT_SESSION").is_some()
+        || get("WEZTERM_EXECUTABLE").is_some()
+        || get("KITTY_WINDOW_ID").is_some()
+        || get("VTE_VERSION").is_some()
+        || get("TERM_PROGRAM").is_some_and(|program| {
+            matches!(
+                program.as_str(),
+                "ghostty" | "WezTerm" | "iTerm.app" | "vscode" | "WarpTerminal" | "kitty"
+            )
+        })
+}
+
+/// Emit an `OSC 133` semantic mark to stderr (where inline tool rows stream)
+/// when `enabled` is true.
+pub fn emit_osc_133_stderr(seq: &str, enabled: bool) {
+    if !enabled {
+        return;
+    }
+    let mut err = io::stderr().lock();
+    let _ = err.write_all(seq.as_bytes());
+    let _ = err.flush();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,5 +352,32 @@ mod tests {
             disabled.clear();
         }
         assert!(disabled_log.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn formats_and_gates_osc_133_shell_integration_marks() {
+        assert_eq!(OSC_133_PROMPT_START, "\x1b]133;A\x07");
+        assert_eq!(OSC_133_COMMAND_START, "\x1b]133;B\x07");
+        assert_eq!(OSC_133_COMMAND_EXECUTED, "\x1b]133;C\x07");
+        assert_eq!(format_osc_133_finished(Some(0)), "\x1b]133;D;0\x07");
+        assert_eq!(format_osc_133_finished(Some(127)), "\x1b]133;D;127\x07");
+        assert_eq!(format_osc_133_finished(None), "\x1b]133;D\x07");
+
+        assert!(supports_osc_133_from_env(
+            true,
+            env(&[("TERM_PROGRAM", "ghostty")])
+        ));
+        assert!(supports_osc_133_from_env(
+            true,
+            env(&[("TERM_PROGRAM", "vscode")])
+        ));
+        assert!(!supports_osc_133_from_env(
+            false,
+            env(&[("TERM_PROGRAM", "ghostty")])
+        ));
+        assert!(!supports_osc_133_from_env(
+            true,
+            env(&[("NO_COLOR", "1"), ("TERM_PROGRAM", "ghostty")])
+        ));
     }
 }

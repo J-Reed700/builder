@@ -8,6 +8,7 @@ use crate::remote::{
     MAX_RETAINED_CHATS, MAX_RUNS, Phase, Run, Shared, Snapshot,
     auth::{failure, problem},
     error::ApiError,
+    hub::{HubFrame, ResumePlan},
     locked,
     session::{self, OverrideEdit},
     subagents,
@@ -15,7 +16,7 @@ use crate::remote::{
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{
         IntoResponse, Response,
         sse::{Event as SseEvent, KeepAlive, Sse},
@@ -28,6 +29,7 @@ use futures_util::stream;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     convert::Infallible,
     sync::{
         Arc, Mutex,
@@ -35,7 +37,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 
 /// The most a run's message may hold, in bytes.
@@ -45,9 +47,6 @@ pub(crate) const MAX_PROMPT_BYTES: usize = 64 * 1024;
 /// All other API routes keep the 128 KiB default limit.
 const RUN_BODY_LIMIT: usize =
     (builder_core::domain::image::MAX_MESSAGE_IMAGE_BYTES as usize).div_ceil(3) * 4 + 1024 * 1024;
-/// Minimum coalescing window between rapid SSE status pushes so token bursts
-/// stay smooth without flooding the browser.
-const SSE_COALESCE: Duration = Duration::from_millis(30);
 /// How long `POST /api/run` waits for the message to be saved, before it
 /// answers `504`. Kept below the host's 18s `RUN_REQUEST_TIMEOUT` and the
 /// gateway's 20s `RUN_REQUEST_TIMEOUT`, so that the answer can say what
@@ -79,20 +78,11 @@ async fn approval_dispatch(
     approval(State(shared), Json(reply)).await
 }
 
-/// Build the pure read-only status snapshot shared by `GET /api/status` and
-/// `GET /api/events`.
-pub(super) fn status_payload(shared: &Shared) -> StatusResponse {
-    let registry = locked(&shared.registry);
-    let states: Vec<Value> = registry
-        .order
-        .iter()
-        .filter_map(|id| registry.runs.get(id))
-        .map(|run| serde_json::to_value(&*locked(&run.snapshot)).unwrap())
-        .collect();
-    let latest = states
-        .last()
-        .cloned()
-        .unwrap_or_else(|| json!(Snapshot::default()));
+/// Subagent and MCP approval components shared by full `status_payload` and
+/// compact `event: subagents` SSE delta frames.
+pub(crate) fn subagent_status_parts(
+    shared: &Shared,
+) -> (Vec<Value>, u64, Vec<Value>, Vec<Value>, Vec<Value>) {
     let subagents = shared
         .subagents
         .panel_snapshots(None)
@@ -125,6 +115,32 @@ pub(super) fn status_payload(shared: &Shared) -> StatusResponse {
         .map(|slot| serde_json::to_value(slot).unwrap())
         .collect();
     let mcp_app_approvals = crate::remote::mcp_apps::pending_approvals(shared);
+    (
+        subagents,
+        subagent_version,
+        subagent_approvals,
+        subagent_slots,
+        mcp_app_approvals,
+    )
+}
+
+/// Build the pure read-only status snapshot shared by `GET /api/status` and
+/// `GET /api/events`.
+pub(crate) fn status_payload(shared: &Shared) -> StatusResponse {
+    let registry = locked(&shared.registry);
+    let states: Vec<Value> = registry
+        .order
+        .iter()
+        .filter_map(|id| registry.runs.get(id))
+        .map(|run| serde_json::to_value(&*locked(&run.snapshot)).unwrap())
+        .collect();
+    drop(registry);
+    let latest = states
+        .last()
+        .cloned()
+        .unwrap_or_else(|| json!(Snapshot::default()));
+    let (subagents, subagent_version, subagent_approvals, subagent_slots, mcp_app_approvals) =
+        subagent_status_parts(shared);
     StatusResponse {
         workspace: shared.options.workspace.to_string_lossy().into_owned(),
         approval_mode: shared.options.approval.name().to_owned(),
@@ -148,58 +164,126 @@ async fn status(State(shared): State<Arc<Shared>>) -> Response {
     Json(status_payload(&shared)).into_response()
 }
 
-/// Live Server-Sent Events stream emitting `status` snapshots whenever runs,
-/// previews, thinking, approvals, or subagents change.
-async fn events(State(shared): State<Arc<Shared>>) -> Response {
+fn parse_last_event_id(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get("last-event-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .and_then(|value| value.parse::<u64>().ok())
+}
+
+fn sse_frame(seq: u64, event: &'static str, data: &str) -> SseEvent {
+    SseEvent::default()
+        .id(seq.to_string())
+        .event(event)
+        .data(data)
+}
+
+/// Live Server-Sent Events stream emitting an initial `status` snapshot (or
+/// replaying missed frames from the 512-event ring buffer when `Last-Event-ID`
+/// is recent), followed by single-encoded typed delta frames (`delta`,
+/// `run_state`, `transcript_dirty`, `notice`, `subagents`, or `status`).
+async fn events(State(shared): State<Arc<Shared>>, req_headers: HeaderMap) -> Response {
     if shared.closing.load(Ordering::Acquire) {
         return stopping();
     }
     let Ok(permit) = shared.sse_clients.clone().try_acquire_owned() else {
         return problem(StatusCode::TOO_MANY_REQUESTS, "Too many live event streams");
     };
-    let events_rx = shared.events_tx.subscribe();
+    let last_event_id = parse_last_event_id(&req_headers);
+    let plan = shared.event_hub.subscribe(last_event_id);
     let shutdown_rx = shared.shutdown_tx.subscribe();
+
+    let (backlog, send_sync_comment, last_sent_seq, rx) = match plan {
+        ResumePlan::Replay {
+            frames,
+            last_seq,
+            rx,
+        } => {
+            let empty = frames.is_empty();
+            (VecDeque::from(frames), empty, last_seq, rx)
+        }
+        ResumePlan::FullSnapshot { seq, rx } => {
+            let data: Arc<str> = serde_json::to_string(&status_payload(&shared))
+                .unwrap_or_default()
+                .into();
+            let mut initial = VecDeque::with_capacity(1);
+            initial.push_back(HubFrame {
+                seq,
+                event: "status",
+                data,
+            });
+            (initial, false, seq, rx)
+        }
+    };
+
     struct SseState {
         shared: Arc<Shared>,
-        events_rx: watch::Receiver<u64>,
+        backlog: VecDeque<HubFrame>,
+        send_sync_comment: bool,
+        last_sent_seq: u64,
+        rx: broadcast::Receiver<HubFrame>,
         shutdown_rx: watch::Receiver<bool>,
-        sent_initial: bool,
         _permit: tokio::sync::OwnedSemaphorePermit,
     }
     let initial = SseState {
         shared,
-        events_rx,
+        backlog,
+        send_sync_comment,
+        last_sent_seq,
+        rx,
         shutdown_rx,
-        sent_initial: false,
         _permit: permit,
     };
     let stream = stream::unfold(initial, |mut state| async move {
-        if !state.sent_initial {
-            state.sent_initial = true;
-            let _ = state.events_rx.borrow_and_update();
-            let data = serde_json::to_string(&status_payload(&state.shared)).unwrap_or_default();
+        if let Some(frame) = state.backlog.pop_front() {
+            state.last_sent_seq = state.last_sent_seq.max(frame.seq);
             return Some((
-                Ok::<SseEvent, Infallible>(SseEvent::default().event("status").data(data)),
+                Ok::<SseEvent, Infallible>(sse_frame(frame.seq, frame.event, &frame.data)),
                 state,
             ));
         }
-        if state.shared.closing.load(Ordering::Acquire) || *state.shutdown_rx.borrow() {
-            return None;
+        if state.send_sync_comment {
+            state.send_sync_comment = false;
+            return Some((
+                Ok::<SseEvent, Infallible>(SseEvent::default().comment("ok")),
+                state,
+            ));
         }
-        tokio::select! {
-            biased;
-            _ = super::worker::cancelled(&mut state.shutdown_rx) => None,
-            changed = state.events_rx.changed() => {
-                if changed.is_err() || state.shared.closing.load(Ordering::Acquire) {
-                    return None;
+        loop {
+            if state.shared.closing.load(Ordering::Acquire) || *state.shutdown_rx.borrow() {
+                return None;
+            }
+            tokio::select! {
+                biased;
+                _ = super::worker::cancelled(&mut state.shutdown_rx) => return None,
+                received = state.rx.recv() => match received {
+                    Ok(frame) => {
+                        if frame.seq <= state.last_sent_seq {
+                            continue;
+                        }
+                        state.last_sent_seq = frame.seq;
+                        return Some((
+                            Ok::<SseEvent, Infallible>(sse_frame(frame.seq, frame.event, &frame.data)),
+                            state,
+                        ));
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        if state.shared.closing.load(Ordering::Acquire) {
+                            return None;
+                        }
+                        let seq = state.shared.event_hub.current_seq();
+                        state.last_sent_seq = seq;
+                        let data = serde_json::to_string(&status_payload(&state.shared))
+                            .unwrap_or_default();
+                        return Some((
+                            Ok::<SseEvent, Infallible>(sse_frame(seq, "status", &data)),
+                            state,
+                        ));
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return None,
                 }
-                tokio::time::sleep(SSE_COALESCE).await;
-                let _ = state.events_rx.borrow_and_update();
-                let data = serde_json::to_string(&status_payload(&state.shared)).unwrap_or_default();
-                Some((
-                    Ok::<SseEvent, Infallible>(SseEvent::default().event("status").data(data)),
-                    state,
-                ))
             }
         }
     });
@@ -432,7 +516,7 @@ async fn start_run_within(
             state.phase = Phase::Failed;
             state.error = Some("Could not start host worker".into());
         }
-        shared.notify_event();
+        shared.publish_run_state_for(&run);
         return Err(failure(error.into()));
     }
     match tokio::time::timeout_at(deadline, ready).await {
@@ -592,7 +676,7 @@ fn register(
     registry.order.push_back(session.to_owned());
     registry.runs.insert(session.to_owned(), run.clone());
     drop(registry);
-    shared.notify_event();
+    shared.publish_run_state_for(&run);
     run
 }
 

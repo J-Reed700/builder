@@ -1,7 +1,10 @@
 //! Host WebSocket lifecycle, heartbeats, and connection generation ownership.
 use super::pairing::authenticate_host;
 use super::security::constant_time_equal;
-use super::{Connection, DeviceResponse, MAX_PENDING_REQUESTS, MAX_PREAUTH_CONNECTIONS, Shared};
+use super::{
+    Connection, DeviceResponse, EVENT_BROADCAST_CAPACITY, MAX_PENDING_REQUESTS,
+    MAX_PREAUTH_CONNECTIONS, RelayedEvent, Shared,
+};
 use crate::locked;
 use anyhow::{Result, ensure};
 use axum::{
@@ -15,9 +18,13 @@ use builder_remote_protocol::{
     GatewayMessage, HostMessage, MAX_RESPONSE_BODY, MAX_WIRE_MESSAGE, PROTOCOL_VERSION,
 };
 use futures_util::SinkExt;
-use std::{collections::VecDeque, sync::Arc, time::Duration};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, atomic::AtomicUsize},
+    time::Duration,
+};
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{broadcast, mpsc, oneshot},
     time::Instant,
 };
 use uuid::Uuid;
@@ -162,6 +169,8 @@ async fn host_socket(shared: Arc<Shared>, mut socket: WebSocket, mut slot: Preau
 
     let generation = Uuid::new_v4().to_string();
     let (outgoing, mut requests) = mpsc::channel(MAX_PENDING_REQUESTS);
+    let (events, _) = broadcast::channel(EVENT_BROADCAST_CAPACITY);
+    let sse_subscribers = Arc::new(AtomicUsize::new(0));
     if !install_connection(
         &shared,
         Connection {
@@ -170,6 +179,8 @@ async fn host_socket(shared: Arc<Shared>, mut socket: WebSocket, mut slot: Preau
             owner: authenticated.owner,
             token_hash: authenticated.token_hash,
             outgoing,
+            events: events.clone(),
+            sse_subscribers,
         },
     ) {
         return;
@@ -211,7 +222,18 @@ async fn host_socket(shared: Arc<Shared>, mut socket: WebSocket, mut slot: Preau
                                     });
                                 }
                             }
-                            Ok(HostMessage::Response { .. } | HostMessage::Hello { .. }) => break,
+                            Ok(HostMessage::Event { id, event, data })
+                                if event.len() <= 64
+                                    && data.len() <= MAX_RESPONSE_BODY
+                                    && id.as_ref().is_none_or(|val| val.len() <= 64) =>
+                            {
+                                let _ = events.send(RelayedEvent { id, event, data });
+                            }
+                            Ok(
+                                HostMessage::Response { .. }
+                                | HostMessage::Hello { .. }
+                                | HostMessage::Event { .. },
+                            ) => break,
                             // Ignore additive wire frames introduced by newer hosts while still
                             // rejecting malformed or non-JSON frames. A response this gateway
                             // cannot read ends its request now rather than at the timeout.

@@ -3,11 +3,14 @@
 
 use super::{
     Composer, clipboard,
-    commands::{MAX_VISIBLE_ROWS, Suggestion, command_suggestions, format_popup_rows},
+    commands::{
+        MAX_VISIBLE_ROWS, Suggestion, command_suggestions, format_popup_rows, record_command_pick,
+    },
     file_picker::FileMatch,
     reverse_search::{draft_text, single_line_preview},
 };
 use crate::terminal::ui::{safe, viewport::PopupRow};
+use unicode_segmentation::UnicodeSegmentation;
 
 pub(super) enum ActivePopup {
     None,
@@ -68,10 +71,11 @@ impl Composer {
                         let is_selected = start + offset == selected;
                         let prefix = if is_selected { "› @" } else { "  @" };
                         let text = format!("{prefix}{}", m.path);
+                        let prefix_graphemes = prefix.graphemes(true).count();
                         let match_indices = m
                             .match_indices
                             .iter()
-                            .map(|&idx| idx + prefix.chars().count())
+                            .map(|&idx| idx + prefix_graphemes)
                             .collect();
                         PopupRow {
                             text,
@@ -103,6 +107,8 @@ impl Composer {
                             insert: String::new(),
                             label: single,
                             description: "",
+                            label_matches: Vec::new(),
+                            desc_matches: Vec::new(),
                         }
                     })
                     .collect();
@@ -188,6 +194,7 @@ impl Composer {
         match self.active_popup() {
             ActivePopup::Commands(options) => {
                 let command = options[self.completion % options.len()].insert.clone();
+                record_command_pick(&command);
                 self.buffer.clear();
                 self.insert(&command);
                 self.completion = 0;
@@ -197,6 +204,7 @@ impl Composer {
                 let chosen = &matches[self.completion % matches.len()];
                 let path = chosen.path.clone();
                 let token = chosen.display_token();
+                self.file_index.record_pick(&path);
                 self.completion = 0;
                 self.menu_dismissed = false;
                 let cwd = self.workspace_dir();
@@ -247,4 +255,66 @@ impl Composer {
             (self.completion + count - 1) % count
         };
     }
+
+    /// Activate the `visible_index`-th row currently rendered in the active
+    /// popup / Command Palette. Returns `Some(true)` if the row should submit
+    /// immediately (clicking an already-completed command), `Some(false)` if it
+    /// completed into the draft, or `None` if no popup row matched.
+    pub(super) fn click_popup_row(&mut self, visible_index: usize) -> Option<bool> {
+        match self.active_popup() {
+            ActivePopup::Commands(options) if !options.is_empty() => {
+                let selected = self.completion % options.len();
+                let start = popup_window_start(options.len(), selected);
+                let idx = start + visible_index;
+                if idx >= options.len() {
+                    return None;
+                }
+                let already_exact = self.buffer.content() == options[idx].insert;
+                self.completion = idx;
+                if already_exact {
+                    Some(true)
+                } else {
+                    self.complete();
+                    Some(false)
+                }
+            }
+            ActivePopup::Files { matches, .. } if !matches.is_empty() => {
+                let selected = self.completion % matches.len();
+                let start = popup_window_start(matches.len(), selected);
+                let idx = start + visible_index;
+                if idx >= matches.len() {
+                    return None;
+                }
+                self.completion = idx;
+                self.complete();
+                Some(false)
+            }
+            ActivePopup::ReverseSearch(matches) if !matches.is_empty() => {
+                let selected = self
+                    .search
+                    .as_ref()
+                    .map(|s| s.match_offset % matches.len())
+                    .unwrap_or(0);
+                let start = popup_window_start(matches.len(), selected);
+                let idx = start + visible_index;
+                if idx >= matches.len() {
+                    return None;
+                }
+                if let Some(search) = &mut self.search {
+                    search.match_offset = idx;
+                }
+                self.preview_reverse_search();
+                Some(false)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn popup_window_start(total: usize, selected: usize) -> usize {
+    let visible = MAX_VISIBLE_ROWS.min(total);
+    let half = visible / 2;
+    selected
+        .saturating_sub(half)
+        .min(total.saturating_sub(visible))
 }

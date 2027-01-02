@@ -4,6 +4,7 @@ export {
   type BadgeProps,
   type BadgeVariant,
 } from './Badge';
+export { BuildogMark } from './BuildogMark';
 export {
   Button,
   Kbd,
@@ -12,14 +13,15 @@ export {
   type ButtonVariant,
 } from './Button';
 export {
-  BuildogMark,
   cn,
   formatBytes,
   formatContextWindow,
   formatDateTime,
+  formatElapsedMs,
   formatRelativeTime,
   shortenHomePath,
 } from './cn';
+export { CopyButton } from './CopyButton';
 export {
   DropdownMenu,
   DropdownMenuContent,
@@ -31,6 +33,7 @@ export {
   DropdownMenuTrigger,
 } from './DropdownMenu';
 export { Modal, type ModalProps, type ModalSize } from './Modal';
+export { NumberTicker, Sparkline } from './NumberTicker';
 export {
   Popover,
   PopoverAnchor,

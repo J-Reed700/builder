@@ -1,5 +1,5 @@
 //! Terminal adapter facade. Streaming, panels, diffs, and input prompts stay separate.
-mod ansi;
+pub(crate) mod ansi;
 pub mod diff;
 mod dock_list;
 pub mod format;

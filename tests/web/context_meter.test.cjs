@@ -82,4 +82,78 @@ describe('context meter', () => {
     expect(formatTokens(999)).toBe('999');
     expect(formatTokens(72000)).toBe('72.0k');
   });
+
+  test('contextXRay breaks down segments, cached tokens, and headroom; estimatePreFlight classifies local/hybrid/cloud', async () => {
+    const mod = await import('../../web/src/lib/context.ts');
+    expect(mod.contextXRay({ model: 'm', models: [] })).toBeNull();
+
+    const saved = counted({
+      conversation: 20000,
+      images: 2000,
+      overhead: 4000,
+      reserved_output: 6000,
+      window: 64000,
+    });
+    const full = mod.contextXRay({
+      saved,
+      run: { phase: 'complete', usage: { cached_tokens: 12000 } },
+      model: 'm',
+      models: [],
+    });
+    expect(full.used).toBe(32000);
+    expect(full.cachedTokens).toBe(12000);
+    expect(full.freeTokens).toBe(32000);
+    expect(full.segments).toHaveLength(4);
+
+    // Legacy host without context accounting falls back to single conversation segment
+    const legacy = mod.contextXRay({
+      run: { phase: 'running', usage: { prompt_tokens: 400 } },
+      model: 'm',
+      models: [{ id: 'm', context_window: 1000 }],
+    });
+    expect(legacy.segments).toHaveLength(1);
+    expect(legacy.calibrated).toBe(false);
+
+    expect(
+      mod.estimatePreFlight({
+        profile: { name: 'local', model: 'qwen', endpoint: 'http://127.0.0.1:8080' },
+        model: 'qwen',
+        hasRoutedRoles: false,
+        xray: full,
+      }),
+    ).toEqual({
+      tier: 'local',
+      label: 'Local',
+      costLabel: '$0',
+      headroomTokens: 32000,
+    });
+
+    expect(
+      mod.estimatePreFlight({
+        profile: { name: 'cloud', model: 'sonnet', endpoint: 'https://api.anthropic.com' },
+        model: 'sonnet',
+        hasRoutedRoles: true,
+        xray: null,
+      }),
+    ).toEqual({
+      tier: 'hybrid',
+      label: 'Hybrid',
+      costLabel: 'Routed',
+      headroomTokens: null,
+    });
+
+    expect(
+      mod.estimatePreFlight({
+        profile: { name: 'cloud', model: 'sonnet', endpoint: 'https://api.anthropic.com' },
+        model: 'sonnet',
+        hasRoutedRoles: false,
+        xray: full,
+      }),
+    ).toEqual({
+      tier: 'cloud',
+      label: 'Cloud',
+      costLabel: 'API',
+      headroomTokens: 32000,
+    });
+  });
 });

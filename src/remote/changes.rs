@@ -17,7 +17,6 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use builder_store::Store;
 use builder_tools::security::redact::redact_secrets;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -413,17 +412,25 @@ async fn discard(
     if let Err(refused) = admit(shared.options.approval, Mutation::DiscardChanges) {
         return refused.into_response();
     }
+    let workspace = request.workspace;
+    let folder = match shared
+        .with_store(move |shared, store| {
+            resolve_chat_folder(store, &shared.options, workspace.as_deref()).map_err(|error| {
+                match error {
+                    FolderError::Invalid(message) => ApiError::bad_request(message),
+                    FolderError::Forbidden(message) => ApiError::forbidden(message),
+                }
+            })
+        })
+        .await
+    {
+        Ok(folder) => folder,
+        Err(error) => return error.into_response(),
+    };
+    let path = request.path;
     let result = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
-        let options = &shared.options;
-        let store = Store::open(&options.home)?;
-        let folder = resolve_chat_folder(&store, options, request.workspace.as_deref()).map_err(
-            |error| match error {
-                FolderError::Invalid(message) => ApiError::bad_request(message),
-                FolderError::Forbidden(message) => ApiError::forbidden(message),
-            },
-        )?;
-        let policy = Policy::new(options, &folder)?;
-        discard_change(&policy, &request.path)
+        let policy = Policy::new(&shared.options, &folder)?;
+        discard_change(&policy, &path)
     })
     .await;
     match result {

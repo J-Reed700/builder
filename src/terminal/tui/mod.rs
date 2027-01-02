@@ -12,8 +12,12 @@ pub mod render;
 pub mod screen;
 pub mod state;
 
+use crate::terminal::input::clipboard;
 use crate::terminal::ui::{
-    self, subagent_dock,
+    self,
+    fx::reduced_motion,
+    osc_progress::{OscProgressGuard, supports_osc_9_4},
+    subagent_dock,
     theme::{self, ThemePreset},
     timeline,
     viewport::ViewportFrame,
@@ -23,10 +27,10 @@ use builder_provider::Event as ModelEvent;
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use screen::TuiScreen;
+use screen::{HyperlinkLayer, TuiScreen};
 use state::{
-    ApprovalModalState, AskUserModalState, ClickTarget, ModalState, SessionMeta, SystemTone,
-    TuiState,
+    ApprovalModalState, AskUserModalState, ClickTarget, DragKind, ModalState, ReviewHeatMarker,
+    SessionMeta, SystemTone, TextSelection, TuiState,
 };
 use std::backtrace::{Backtrace, BacktraceStatus};
 use std::io;
@@ -34,14 +38,44 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
-/// Streamed text arriving faster than this shares a repaint.
+/// Streamed text and 60fps VFX frame budget (~60fps).
 const FRAME: Duration = Duration::from_millis(16);
+/// Spinner glyph step cadence (keeps braille spinner smooth rather than frantic at 60fps).
+const SPINNER_CADENCE: Duration = Duration::from_millis(80);
 
 struct ActiveTui {
     state: TuiState,
     screen: TuiScreen,
+    osc_progress: OscProgressGuard,
+    links: HyperlinkLayer,
+    last_buf: Buffer,
     painted_at: Instant,
+    last_spinner_at: Instant,
     last_dock_height: u16,
+    last_subagent_ver: u64,
+    last_timeline_ver: u64,
+    last_dock_width: usize,
+    last_dock_sync_at: Instant,
+}
+
+impl ActiveTui {
+    fn new(state: TuiState, screen: TuiScreen) -> Self {
+        let now = Instant::now();
+        Self {
+            state,
+            screen,
+            osc_progress: OscProgressGuard::new(console::colors_enabled() && supports_osc_9_4()),
+            links: HyperlinkLayer::default(),
+            last_buf: Buffer::empty(Rect::default()),
+            painted_at: now,
+            last_spinner_at: now,
+            last_dock_height: 0,
+            last_subagent_ver: u64::MAX,
+            last_timeline_ver: u64::MAX,
+            last_dock_width: 0,
+            last_dock_sync_at: now,
+        }
+    }
 }
 
 static ACTIVE: OnceLock<Mutex<Option<ActiveTui>>> = OnceLock::new();
@@ -94,12 +128,7 @@ impl TuiSession {
         let state = TuiState::new(meta);
         let previous = {
             let mut guard = slot().lock().unwrap_or_else(|e| e.into_inner());
-            guard.replace(ActiveTui {
-                state,
-                screen,
-                painted_at: Instant::now(),
-                last_dock_height: 0,
-            })
+            guard.replace(ActiveTui::new(state, screen))
         };
         drop(previous);
         let session = Self { active: true };
@@ -156,9 +185,10 @@ impl Drop for ExternalGuard {
 pub fn suspend_for_external() -> ExternalGuard {
     let detached_screen = {
         let mut guard = slot().lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .as_mut()
-            .and_then(|active| active.screen.suspend_for_external())
+        guard.as_mut().and_then(|active| {
+            active.osc_progress.suspend();
+            active.screen.suspend_for_external()
+        })
     };
     let was_active = detached_screen.is_some();
     drop(detached_screen);
@@ -243,12 +273,93 @@ pub fn start_working_task(label: impl Into<String>) -> WorkingTaskGuard {
 /// Advance the working spinner and repaint (used while awaiting network/gate work).
 pub fn tick_working() {
     with_active(|active| {
-        if active.state.working.is_some()
-            && active.painted_at.elapsed() >= Duration::from_millis(60)
-        {
-            active.state.tick = active.state.tick.wrapping_add(1);
+        let min_step = if reduced_motion() {
+            SPINNER_CADENCE
+        } else {
+            FRAME
+        };
+        if active.state.working.is_some() && active.painted_at.elapsed() >= min_step {
+            if active.last_spinner_at.elapsed() >= SPINNER_CADENCE {
+                active.state.tick = active.state.tick.wrapping_add(1);
+                active.last_spinner_at = Instant::now();
+            }
             flush_locked(active);
         }
+    });
+}
+
+/// Whether the active TUI needs 60fps animation frames right now (returns
+/// `false` at quiet idle so idle CPU stays near 0%).
+pub fn needs_animation() -> bool {
+    let guard = slot().lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .as_ref()
+        .is_some_and(|active| active.state.needs_animation())
+}
+
+/// Advance active 60fps VFX / reveal / breathing / toast expiry frames without
+/// rebuilding composer buffers when nothing animated is running.
+pub fn tick_vfx() {
+    with_active(|active| {
+        let expired = active.state.expire_toast();
+        let animating = active.state.needs_animation();
+        if !expired && !animating {
+            return;
+        }
+        let min_step = if reduced_motion() {
+            SPINNER_CADENCE
+        } else {
+            FRAME
+        };
+        if !expired && active.painted_at.elapsed() < min_step {
+            return;
+        }
+        if active.last_spinner_at.elapsed() >= SPINNER_CADENCE {
+            active.state.tick = active.state.tick.wrapping_add(1);
+            active.last_spinner_at = Instant::now();
+        }
+        sync_live_subagent_dock(active);
+        flush_locked(active);
+    });
+}
+
+/// Toggle side-by-side split vs unified inline diff mode and repaint.
+pub fn toggle_split_diff() {
+    with_active(|active| {
+        active.state.toggle_split_diff();
+        let mode = if active.state.split_diff {
+            "Split diff enabled"
+        } else {
+            "Unified diff enabled"
+        };
+        active.state.set_toast(mode);
+        flush_locked(active);
+    });
+}
+
+/// Publish `/review --panel` consensus diff heatmap findings into the workspace.
+pub fn set_review_heatmap(markers: Vec<ReviewHeatMarker>) {
+    with_active(|active| {
+        active.state.set_review_heatmap(markers);
+        flush_locked(active);
+    });
+}
+
+/// Look up the modified file path for a clickable sidebar file row index.
+pub fn modified_file_path(index: usize) -> Option<String> {
+    let guard = slot().lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .as_ref()
+        .and_then(|active| active.state.modified_files.get(index))
+        .map(|f| f.path.clone())
+}
+
+/// Show a transient subtle toast in the workspace (e.g. clipboard copy feedback).
+pub fn set_toast(message: impl Into<String>) {
+    let message = message.into();
+    with_active(|active| {
+        active.state.set_toast(message);
+        flush_locked(active);
     });
 }
 
@@ -383,10 +494,13 @@ fn load_typeahead(state: &mut TuiState) {
     state.composer.queued_prompts = crate::terminal::input::peek_queued_prompts();
 }
 
-/// Advance spinner / TachyonFX animation clock and refresh live subagent dock during a turn.
+/// Advance spinner / TachyonFX 60fps animation clock and refresh live subagent dock during a turn.
 pub fn tick_turn() {
     with_active(|active| {
-        active.state.tick = active.state.tick.wrapping_add(1);
+        if active.last_spinner_at.elapsed() >= SPINNER_CADENCE {
+            active.state.tick = active.state.tick.wrapping_add(1);
+            active.last_spinner_at = Instant::now();
+        }
         sync_live_subagent_dock(active);
         flush_locked(active);
     });
@@ -426,9 +540,19 @@ pub fn set_composer_active(flag: bool) {
 /// Update the pinned composer frame and repaint the entire full-screen workspace.
 pub fn draw_composer(frame: ViewportFrame) {
     with_active(|active| {
+        let was_palette = active.state.composer.palette_open;
+        let now_palette = frame.palette_open;
         active.state.composer = frame;
         active.state.composer_active = true;
-        active.state.tick = active.state.tick.wrapping_add(1);
+        if !was_palette && now_palette {
+            active.state.modal_opened_at = Some(Instant::now());
+        } else if was_palette && !now_palette && active.state.modal.is_none() {
+            active.state.modal_opened_at = None;
+        }
+        if active.last_spinner_at.elapsed() >= SPINNER_CADENCE {
+            active.state.tick = active.state.tick.wrapping_add(1);
+            active.last_spinner_at = Instant::now();
+        }
         flush_locked(active);
     });
 }
@@ -493,9 +617,9 @@ pub fn scroll_to_bottom() {
     });
 }
 
-/// Handle a mouse wheel or click event on the full-screen workspace. The
-/// caller repaints: a trackpad sends far more events than there are frames,
-/// and painting each one leaves the view trailing behind the fingers.
+/// Handle mouse wheel, click, drag-to-resize sidebar, interactive scrollbar
+/// scrubbing, clickable popup/palette/modal/sidebar/diff rows, and
+/// copy-on-select (`OSC 52` + toast) under `?1002h` drag tracking.
 pub fn handle_mouse(ev: MouseEvent) -> Option<ClickTarget> {
     let mut clicked = None;
     with_active(|active| match ev.kind {
@@ -506,22 +630,42 @@ pub fn handle_mouse(ev: MouseEvent) -> Option<ClickTarget> {
             active.state.scroll_down(3);
         }
         MouseEventKind::Down(MouseButton::Left) => {
+            // Iterate in reverse so floating modals & specific buttons beat broad containers.
             let target = active
                 .state
                 .hit_regions
                 .iter()
+                .rev()
                 .find(|r| r.contains(ev.column, ev.row))
                 .map(|r| r.target);
             if let Some(target) = target {
+                active.state.selection = None;
                 clicked = Some(target);
                 match target {
                     ClickTarget::ToggleSidebar => {
                         active.state.toggle_sidebar();
                         active.screen.invalidate();
                     }
+                    ClickTarget::SidebarDivider => {
+                        active.state.drag = Some(DragKind::SidebarResize);
+                    }
+                    ClickTarget::Scrollbar => {
+                        active.state.drag = Some(DragKind::Scrollbar);
+                        scrub_scrollbar(&mut active.state, ev.row);
+                    }
+                    ClickTarget::ToggleDiff(entry_id, seg_id) => {
+                        active.state.toggle_diff_expanded(entry_id, seg_id);
+                    }
+                    ClickTarget::ToggleSplitDiff => {
+                        active.state.toggle_split_diff();
+                    }
                     ClickTarget::TogglePalette
                     | ClickTarget::ToggleTools
-                    | ClickTarget::ToggleAgents => {}
+                    | ClickTarget::ToggleAgents
+                    | ClickTarget::SidebarFile(_)
+                    | ClickTarget::PopupRow(_)
+                    | ClickTarget::ModalOption(_)
+                    | ClickTarget::ApprovalChoice(_) => {}
                     ClickTarget::JumpLatest => active.state.scroll_to_bottom(),
                     ClickTarget::CycleTheme => {
                         let cur = theme::current_preset();
@@ -530,11 +674,119 @@ pub fn handle_mouse(ev: MouseEvent) -> Option<ClickTarget> {
                         active.screen.invalidate();
                     }
                 }
+            } else if active.state.modal.is_none()
+                && !active.state.composer.palette_open
+                && rect_contains(active.state.transcript_area, ev.column, ev.row)
+            {
+                active.state.drag = Some(DragKind::TextSelect);
+                active.state.selection = Some(TextSelection {
+                    anchor: (ev.column, ev.row),
+                    focus: (ev.column, ev.row),
+                    active: true,
+                });
+            } else {
+                active.state.selection = None;
+                active.state.drag = None;
             }
+        }
+        MouseEventKind::Drag(MouseButton::Left) => match active.state.drag {
+            Some(DragKind::SidebarResize) => {
+                let (w, _) = active.screen.size();
+                let desired = w.saturating_sub(ev.column);
+                let next_w = render::grid::clamp_sidebar_width(w, desired);
+                if next_w != active.state.sidebar_width {
+                    active.state.sidebar_width = next_w;
+                    active.screen.invalidate();
+                }
+            }
+            Some(DragKind::Scrollbar) => {
+                scrub_scrollbar(&mut active.state, ev.row);
+            }
+            Some(DragKind::TextSelect) => {
+                if let Some(sel) = active.state.selection.as_mut() {
+                    sel.focus = (ev.column, ev.row);
+                }
+            }
+            None => {}
+        },
+        MouseEventKind::Up(MouseButton::Left) => {
+            if active.state.drag == Some(DragKind::TextSelect)
+                && let Some(sel) = active.state.selection.take()
+                && sel.is_non_empty()
+            {
+                let copied =
+                    extract_selected_text(&active.last_buf, active.state.transcript_area, sel);
+                if !copied.is_empty() {
+                    let _ = clipboard::write_osc_52(&copied);
+                    let chars = copied.chars().count();
+                    active
+                        .state
+                        .set_toast(format!("✓ Copied {chars} chars to clipboard"));
+                }
+            }
+            active.state.drag = None;
         }
         _ => {}
     });
     clicked
+}
+
+fn rect_contains(rect: Rect, col: u16, row: u16) -> bool {
+    col >= rect.left() && col < rect.right() && row >= rect.top() && row < rect.bottom()
+}
+
+fn scrub_scrollbar(state: &mut TuiState, row: u16) {
+    let area = state.transcript_area;
+    let total = state.last_view.total_lines;
+    let viewport_h = state.last_view.height.max(1);
+    let max_scroll = total.saturating_sub(viewport_h);
+    if max_scroll == 0 || area.height <= 1 {
+        state.scroll_to_bottom();
+        return;
+    }
+    let rel = usize::from(row.saturating_sub(area.top()).min(area.height - 1));
+    let top_index = rel * max_scroll / usize::from(area.height - 1);
+    state.snap_to_entry_top = None;
+    state.scroll_from_bottom = max_scroll.saturating_sub(top_index);
+}
+
+fn extract_selected_text(buf: &Buffer, bounds: Rect, sel: TextSelection) -> String {
+    let ((sx, sy), (ex, ey)) = sel.ordered();
+    let clipped = buf.area().intersection(bounds);
+    if clipped.is_empty() {
+        return String::new();
+    }
+    let mut lines = Vec::new();
+    for y in sy.max(clipped.top())..=ey.min(clipped.bottom().saturating_sub(1)) {
+        let row_start = if y == sy {
+            sx.max(clipped.left())
+        } else {
+            clipped.left()
+        };
+        let row_end = if y == ey {
+            ex.min(clipped.right().saturating_sub(1))
+        } else {
+            clipped.right().saturating_sub(1)
+        };
+        let mut row = String::new();
+        let mut skip_cols = 0usize;
+        for x in row_start..=row_end {
+            if skip_cols > 0 {
+                skip_cols -= 1;
+                continue;
+            }
+            if let Some(cell) = buf.cell((x, y))
+                && cell.diff_option != ratatui::buffer::CellDiffOption::Skip
+            {
+                let sym = cell.symbol();
+                row.push_str(sym);
+                let w = unicode_width::UnicodeWidthStr::width(sym);
+                skip_cols = w.saturating_sub(1);
+            }
+        }
+        lines.push(row.trim_end().to_owned());
+    }
+    lines.join("\n").trim().to_owned()
 }
 
 /// Switch active terminal theme preset and immediately redraw the workspace.
@@ -546,9 +798,13 @@ pub fn set_theme_preset(preset: ThemePreset) {
 /// Open or update the floating Permission Approval modal and repaint.
 pub fn set_approval_modal(modal: Option<ApprovalModalState>) {
     with_active(|active| {
+        let was_open = active.state.modal.is_some();
         active.state.modal = modal.map(ModalState::Approval);
         active.state.composer.popup_rows.clear();
-        if active.state.modal.is_none() {
+        if !was_open && active.state.modal.is_some() {
+            active.state.modal_opened_at = Some(Instant::now());
+        } else if active.state.modal.is_none() {
+            active.state.modal_opened_at = None;
             active.screen.invalidate();
         }
         flush_locked(active);
@@ -558,9 +814,13 @@ pub fn set_approval_modal(modal: Option<ApprovalModalState>) {
 /// Open or update the floating `ask_user` modal and repaint.
 pub fn set_ask_user_modal(modal: Option<AskUserModalState>) {
     with_active(|active| {
+        let was_open = active.state.modal.is_some();
         active.state.modal = modal.map(ModalState::AskUser);
         active.state.composer.popup_rows.clear();
-        if active.state.modal.is_none() {
+        if !was_open && active.state.modal.is_some() {
+            active.state.modal_opened_at = Some(Instant::now());
+        } else if active.state.modal.is_none() {
+            active.state.modal_opened_at = None;
             active.screen.invalidate();
         }
         flush_locked(active);
@@ -585,11 +845,19 @@ pub fn panel_width() -> usize {
 /// Cells of one line of the composer's input.
 pub fn editor_width() -> usize {
     let guard = slot().lock().unwrap_or_else(|e| e.into_inner());
-    let (width, height, sidebar) = guard.as_ref().map_or((100, 32, false), |active| {
-        let (width, height) = active.screen.size();
-        (width, height, active.state.sidebar_open)
-    });
-    render::grid::editor_width(width, height, sidebar)
+    let (width, height, sidebar, sidebar_w) =
+        guard
+            .as_ref()
+            .map_or((100, 32, false, render::grid::SIDEBAR_WIDTH), |active| {
+                let (width, height) = active.screen.size();
+                (
+                    width,
+                    height,
+                    active.state.sidebar_open,
+                    active.state.sidebar_width,
+                )
+            });
+    render::grid::editor_width_with_sidebar(width, height, sidebar, sidebar_w)
 }
 
 /// Current terminal width for formatting cards/panels inside TUI mode.
@@ -609,30 +877,82 @@ fn with_active(f: impl FnOnce(&mut ActiveTui)) {
 
 fn sync_live_subagent_dock(active: &mut ActiveTui) {
     let (width, height) = active.screen.size();
-    let width = render::grid::editor_width(width, height, active.state.sidebar_open)
-        + usize::from(render::grid::TEXT_MARGIN);
+    let col_width = render::grid::editor_width_with_sidebar(
+        width,
+        height,
+        active.state.sidebar_open,
+        active.state.sidebar_width,
+    ) + usize::from(render::grid::TEXT_MARGIN);
+    let sub_ver = subagent_dock::session_version();
+    let tl_ver = timeline::session_version();
+    let active_tick = subagent_dock::has_active_entries()
+        && active.last_dock_sync_at.elapsed() >= Duration::from_millis(250);
+    if sub_ver == active.last_subagent_ver
+        && tl_ver == active.last_timeline_ver
+        && col_width == active.last_dock_width
+        && !active_tick
+    {
+        return;
+    }
+    active.last_subagent_ver = sub_ver;
+    active.last_timeline_ver = tl_ver;
+    active.last_dock_width = col_width;
+    active.last_dock_sync_at = Instant::now();
+
     let theme = active.state.theme();
     let styled = console::colors_enabled();
     let composer = &mut active.state.composer;
     composer.subagent_dock_lines =
-        subagent_dock::render_session_dock_lines_in_workspace(width, theme, styled, None);
+        subagent_dock::render_session_dock_lines_in_workspace(col_width, theme, styled, None);
     composer.agents_label = subagent_dock::session_label();
-    composer.panel_lines = timeline::session_timeline_lines(width, theme, styled);
+    composer.panel_lines = timeline::session_timeline_lines(col_width, theme, styled);
     composer.tools_label = timeline::session_timeline_label();
 }
 
+/// Synchronize native `OSC 9;4` terminal taskbar/tab progress bar with `TuiState`.
+fn sync_osc_progress(state: &TuiState, guard: &mut OscProgressGuard) {
+    if matches!(state.modal, Some(ModalState::Approval(_))) || state.is_paused() {
+        guard.set_paused(None);
+        return;
+    }
+    if let Some(work) = &state.working {
+        if let Some(frac) = work.progress_fraction {
+            let pct = (frac.clamp(0.0, 1.0) * 100.0).round() as u8;
+            guard.set_normal(pct);
+        } else {
+            guard.set_indeterminate();
+        }
+        return;
+    }
+    if state.turn_started_at().is_some() {
+        guard.set_indeterminate();
+        return;
+    }
+    if state.last_turn_failed {
+        guard.set_error(None);
+        return;
+    }
+    guard.clear();
+}
+
 fn flush_locked(active: &mut ActiveTui) {
+    sync_osc_progress(&active.state, &mut active.osc_progress);
     let (width, height) = active.screen.size();
     let area = Rect::new(0, 0, width, height);
     let mut buf = Buffer::empty(area);
     let styled = console::colors_enabled();
-    let out = render::render_workspace(&active.state, &mut buf, styled);
+    let out =
+        render::render_workspace_with_links(&active.state, &mut buf, &mut active.links, styled);
     active.last_dock_height = out.dock_height;
     active.state.last_view = out.transcript;
+    active.state.transcript_area = out.transcript_area;
     active.state.scroll_from_bottom = out.transcript.scroll_from_bottom;
     active.state.snap_to_entry_top = None;
     active.state.hit_regions = out.hit_regions;
-    let _ = active.screen.flush(&buf, out.cursor, styled);
+    let _ = active
+        .screen
+        .flush_with_links(&buf, Some(&active.links), out.cursor, styled);
+    active.last_buf = buf;
     active.painted_at = Instant::now();
 }
 
@@ -862,7 +1182,7 @@ mod tests {
         use super::{ActiveTui, TuiScreen, TuiSession, is_active, slot, suspend_for_external};
         use crate::terminal::input::menu;
         use std::sync::mpsc;
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
 
         let (done_tx, done_rx) = mpsc::channel();
         std::thread::spawn(move || {
@@ -872,12 +1192,10 @@ mod tests {
                 let _overlay = menu::Screen::synthetic_for_test();
                 {
                     let mut guard = slot().lock().unwrap_or_else(|e| e.into_inner());
-                    *guard = Some(ActiveTui {
-                        state: TuiState::new(sample_meta()),
-                        screen: TuiScreen::synthetic_for_test(outer),
-                        painted_at: Instant::now(),
-                        last_dock_height: 0,
-                    });
+                    *guard = Some(ActiveTui::new(
+                        TuiState::new(sample_meta()),
+                        TuiScreen::synthetic_for_test(outer),
+                    ));
                 }
                 let ext = suspend_for_external();
                 assert!(ext.was_active);
@@ -906,12 +1224,10 @@ mod tests {
                 let _overlay = menu::Screen::synthetic_for_test();
                 {
                     let mut guard = slot().lock().unwrap_or_else(|e| e.into_inner());
-                    *guard = Some(ActiveTui {
-                        state: TuiState::new(sample_meta()),
-                        screen: TuiScreen::synthetic_for_test(outer),
-                        painted_at: Instant::now(),
-                        last_dock_height: 0,
-                    });
+                    *guard = Some(ActiveTui::new(
+                        TuiState::new(sample_meta()),
+                        TuiScreen::synthetic_for_test(outer),
+                    ));
                 }
                 let mut session = TuiSession { active: true };
                 session.close_inner();
@@ -922,6 +1238,121 @@ mod tests {
 
         done_rx.recv_timeout(Duration::from_secs(3)).expect(
             "TUI close_inner / suspend_for_external deadlocked on ACTIVE lock with menu DEPTH == 2",
+        );
+    }
+
+    #[test]
+    fn osc_9_4_progress_transitions_across_tui_states() {
+        use crate::terminal::ui::osc_progress::OscProgressGuard;
+        use std::sync::{Arc, Mutex};
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut guard = OscProgressGuard::with_recorder(true, Arc::clone(&log));
+        let mut state = TuiState::new(sample_meta());
+
+        // Idle -> no progress emitted.
+        super::sync_osc_progress(&state, &mut guard);
+        assert!(log.lock().unwrap().is_empty());
+
+        // Start turn -> Indeterminate.
+        state.start_turn();
+        super::sync_osc_progress(&state, &mut guard);
+        // Compaction progress -> Normal(45%).
+        state.set_compaction(Some(("condensing".into(), 0.45)));
+        super::sync_osc_progress(&state, &mut guard);
+        // Approval modal -> Paused.
+        state.modal = Some(super::state::ModalState::Approval(ApprovalModalState {
+            title: "Approve".into(),
+            subtitle: None,
+            body_lines: Arc::default(),
+            scroll: 0,
+            choices: Vec::new(),
+            hunk_status: None,
+            prompt: String::new(),
+            typed: String::new(),
+            error_note: None,
+        }));
+        super::sync_osc_progress(&state, &mut guard);
+        // Failed turn finished -> Error.
+        state.modal = None;
+        state.working = None;
+        state.last_turn_failed = true;
+        state.finish_turn(false);
+        super::sync_osc_progress(&state, &mut guard);
+        // Recovered idle -> Clear.
+        state.last_turn_failed = false;
+        super::sync_osc_progress(&state, &mut guard);
+
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                "\x1b]9;4;3\x07",
+                "\x1b]9;4;1;45\x07",
+                "\x1b]9;4;4\x07",
+                "\x1b]9;4;2\x07",
+                "\x1b]9;4;0\x07",
+            ]
+        );
+    }
+
+    #[test]
+    fn sidebar_context_anatomy_telemetry_hud_and_review_heatmap_render_cleanly() {
+        use builder_core::domain::context::ContextAccounting;
+
+        let mut meta = sample_meta();
+        meta.set_context(ContextAccounting {
+            conversation: 32_000,
+            images: 4_000,
+            overhead: 8_000,
+            reserved_output: 6_000,
+            window: 100_000,
+            compact_at_percent: 80,
+            calibrated: true,
+        });
+        let mut state = TuiState::new(meta);
+        state.push_tok_per_sec(120.0);
+        state.push_tok_per_sec(240.0);
+        state.push_tok_per_sec(360.0);
+        state.set_review_heatmap(vec![super::state::ReviewHeatMarker {
+            path: "src/auth.rs".into(),
+            line: Some(12),
+            reviewers_flagged: 2,
+            reviewers_total: 3,
+            severity: "Major".into(),
+            summary: "Boundary check off-by-one".into(),
+        }]);
+        state.push_user_message("fix auth");
+        state.start_turn();
+        state.apply_agent_event(AgentEvent::ToolFinished {
+            name: "edit_file".into(),
+            detail: "src/auth.rs".into(),
+            note: Some("+1 -1\n-    age > TOKEN_TTL\n+    age >= TOKEN_TTL".into()),
+            failed: false,
+        });
+        state.finish_turn(false);
+
+        let mut buf = Buffer::empty(Rect::new(0, 0, 150, 44));
+        let mut links = super::screen::HyperlinkLayer::new(*buf.area());
+        let out = super::render::render_workspace_with_links(&state, &mut buf, &mut links, true);
+        let text = buffer_plain_text(&buf);
+        assert!(text.contains("Sys"), "context legend missing:\n{text}");
+        assert!(text.contains("360 tok/s"), "telemetry HUD missing:\n{text}");
+        assert!(
+            text.contains("2/3 review"),
+            "heatmap badge missing:\n{text}"
+        );
+        assert!(
+            text.contains("[split]"),
+            "split diff badge missing:\n{text}"
+        );
+        assert!(
+            links.has_links(),
+            "expected OSC 8 file links in HyperlinkLayer"
+        );
+        assert!(
+            out.hit_regions
+                .iter()
+                .any(|r| r.target == super::state::ClickTarget::SidebarDivider)
         );
     }
 }

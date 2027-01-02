@@ -12,6 +12,7 @@ use super::Shared;
 use axum::{Router, routing::get};
 use std::sync::Arc;
 
+pub(super) use queries::{HistoryQuery, enriched_history_page};
 pub(super) use scoping::{
     FolderError, chat_folder, folder_name, lies_within, resolve_chat_folder, scoped_session,
 };

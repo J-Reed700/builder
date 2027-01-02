@@ -379,14 +379,11 @@ export function MemoryStudioModal({
 
   const handleTogglePin = async (item: MemoryItem) => {
     const nextPinned = !item.pinned;
-    if (demoMode) {
-      setMemories((prev) =>
-        prev.map((m) =>
-          m.key === item.key ? { ...m, pinned: nextPinned } : m,
-        ),
-      );
-      return;
-    }
+    // Optimistic UI update for instant tactile responsiveness
+    setMemories((prev) =>
+      prev.map((m) => (m.key === item.key ? { ...m, pinned: nextPinned } : m)),
+    );
+    if (demoMode) return;
     try {
       await mutateMemory({
         action: nextPinned ? 'pin' : 'unpin',
@@ -395,6 +392,10 @@ export function MemoryStudioModal({
       });
       await loadMemories(searchQuery);
     } catch (err) {
+      // Rollback on failure
+      setMemories((prev) =>
+        prev.map((m) => (m.key === item.key ? { ...m, pinned: item.pinned } : m)),
+      );
       pushToast({
         tone: 'error',
         title: 'Could not update pin state',
@@ -404,16 +405,15 @@ export function MemoryStudioModal({
   };
 
   const handleForget = async (key: string) => {
-    if (demoMode) {
-      setMemories((prev) => prev.filter((m) => m.key !== key));
-      setConfirmForgetKey(null);
-      return;
-    }
+    const backup = memories;
+    setMemories((prev) => prev.filter((m) => m.key !== key));
+    setConfirmForgetKey(null);
+    if (demoMode) return;
     try {
       await mutateMemory({ action: 'forget', key, workspace });
-      setConfirmForgetKey(null);
       await loadMemories(searchQuery);
     } catch (err) {
+      setMemories(backup);
       pushToast({
         tone: 'error',
         title: 'Could not delete memory',
@@ -785,6 +785,11 @@ export function MemoryStudioModal({
           ) : (
             visibleMemories.map((item) => {
               const conf = formatConfidence(item.confidence);
+              const pct = Math.round(
+                item.confidence <= 1 ? item.confidence * 100 : item.confidence,
+              );
+              const ringCircumference = 2 * Math.PI * 7;
+              const ringDash = (Math.max(5, Math.min(100, pct)) / 100) * ringCircumference;
               const confirming = confirmForgetKey === item.key;
 
               return (
@@ -793,38 +798,68 @@ export function MemoryStudioModal({
                   className="card rounded-xl border border-line bg-bg-subtle/50 p-3.5 transition-colors hover:border-line-strong"
                 >
                   <div className="flex flex-wrap items-start justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="font-mono text-xs font-semibold text-ink">
-                        {item.key}
+                    {/* Max 2 focal badges + clean SVG confidence ring (decluttered from 7 boxes!) */}
+                    <div className="flex min-w-0 flex-wrap items-center gap-2">
+                      <span
+                        title={`${conf.label}${item.evidence ? ` · ${item.evidence}` : ''}`}
+                        className="inline-flex items-center gap-1.5"
+                      >
+                        <svg
+                          width="18"
+                          height="18"
+                          viewBox="0 0 18 18"
+                          aria-label={conf.label}
+                          className="shrink-0 -rotate-90"
+                        >
+                          <circle
+                            cx="9"
+                            cy="9"
+                            r="7"
+                            fill="none"
+                            stroke="var(--studio-line-strong)"
+                            strokeWidth="2"
+                          />
+                          <circle
+                            cx="9"
+                            cy="9"
+                            r="7"
+                            fill="none"
+                            stroke={
+                              conf.variant === 'success'
+                                ? 'var(--studio-green)'
+                                : conf.variant === 'cyan'
+                                  ? 'var(--studio-cyan)'
+                                  : 'var(--studio-amber)'
+                            }
+                            strokeWidth="2"
+                            strokeDasharray={`${ringDash.toFixed(1)} ${ringCircumference.toFixed(1)}`}
+                            strokeLinecap="round"
+                          />
+                        </svg>
+                        <span className="font-mono text-xs font-semibold text-ink">
+                          {item.key}
+                        </span>
                       </span>
+
                       <Badge
-                        variant={item.kind === 'finding' ? 'cyan' : 'violet'}
+                        variant={item.kind === 'finding' ? 'cyan' : 'neutral'}
                         size="xs"
                       >
                         {item.kind}
                       </Badge>
-                      {item.pinned && (
-                        <Badge variant="accent" size="xs">
-                          Pinned
-                        </Badge>
-                      )}
-                      <Badge variant={conf.variant} size="xs">
-                        {conf.label}
-                      </Badge>
-                      {item.evidence && (
-                        <Badge variant="mono" size="xs">
-                          {item.evidence}
-                        </Badge>
-                      )}
-                      {item.stale && (
+                      {item.stale ? (
                         <Badge
                           variant="warning"
                           size="xs"
                           icon={<AlertTriangle className="h-3 w-3" />}
                         >
-                          Stale citation
+                          Stale
                         </Badge>
-                      )}
+                      ) : item.pinned ? (
+                        <Badge variant="accent" size="xs">
+                          Pinned
+                        </Badge>
+                      ) : null}
                     </div>
 
                     {!readOnlyHost && (
@@ -880,8 +915,12 @@ export function MemoryStudioModal({
                     {item.text}
                   </p>
 
-                  <div className="mt-2 text-[11px] text-faint">
-                    Recorded {formatRelativeTime(item.created_at)}
+                  <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-faint">
+                    <span>Recorded {formatRelativeTime(item.created_at)}</span>
+                    <span className="font-mono tabular-nums">· {pct}% confidence</span>
+                    {item.evidence && (
+                      <span className="font-mono">· {item.evidence}</span>
+                    )}
                   </div>
                 </div>
               );

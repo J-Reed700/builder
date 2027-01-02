@@ -2,12 +2,20 @@
 //! `ask_user`'s questions. The full-screen menus paint theirs with the same
 //! [`frame`].
 
-use super::composer::{render_choice, window};
+use super::composer::{render_choice, window_with_offset};
 use super::dim_backdrop;
 use super::grid::{Ink, put, put_right};
 use crate::terminal::tui::markdown_lines::{ansi_to_ratatui_line, fit_cells, fit_tail};
-use crate::terminal::tui::state::{ApprovalModalState, AskUserModalState, ModalState, TuiState};
-use crate::terminal::ui::{safe, theme::Theme, viewport::PopupRow};
+use crate::terminal::tui::screen::HyperlinkLayer;
+use crate::terminal::tui::state::{
+    ApprovalModalState, AskUserModalState, ClickTarget, HitRegion, ModalState, TuiState,
+};
+use crate::terminal::ui::{
+    fx::{apply_modal_reveal, breathing_color},
+    safe,
+    theme::{ColorDepth, Theme},
+    viewport::PopupRow,
+};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color as RColor, Style as RStyle};
@@ -127,28 +135,49 @@ impl Rows<'_> {
 }
 
 /// Paint the open dialog, if there is one. Returns where the cursor is when it
-/// takes text.
+/// takes text. Clears underlying hyperlinks and registers clickable modal rows.
 pub fn render_active_modal(
     state: &TuiState,
     area: Rect,
     buf: &mut Buffer,
+    links: &mut HyperlinkLayer,
     theme: Theme,
     ink: Ink,
+    hit_regions: &mut Vec<HitRegion>,
 ) -> Option<(u16, u16)> {
     if state.modal.is_none() && !state.composer.palette_open {
         return None;
     }
+    // Underlying workspace hit regions and hyperlinks should not intercept clicks
+    // while a modal covers the screen.
+    hit_regions.clear();
+    links.clear_rect(area);
     if ink.styled {
         dim_backdrop(buf, area, theme);
     }
-    match &state.modal {
-        Some(ModalState::Approval(approval)) => render_approval(approval, area, buf, ink),
-        Some(ModalState::AskUser(ask)) => render_ask_user(ask, area, buf, ink),
-        None => render_palette(state, area, buf, ink),
+    let modal_elapsed = state.modal_opened_at.map_or(u32::MAX, |at| {
+        at.elapsed().as_millis().min(u128::from(u32::MAX)) as u32
+    });
+    let (cursor, modal_rect) = match &state.modal {
+        Some(ModalState::Approval(approval)) => {
+            render_approval(state, approval, area, buf, theme, ink, hit_regions)
+        }
+        Some(ModalState::AskUser(ask)) => render_ask_user(ask, area, buf, ink, hit_regions),
+        None => render_palette(state, area, buf, ink, hit_regions),
+    };
+    if ink.styled && theme.depth == ColorDepth::TrueColor {
+        apply_modal_reveal(buf, modal_rect, ink.canvas, modal_elapsed);
     }
+    cursor
 }
 
-fn render_palette(state: &TuiState, area: Rect, buf: &mut Buffer, ink: Ink) -> Option<(u16, u16)> {
+fn render_palette(
+    state: &TuiState,
+    area: Rect,
+    buf: &mut Buffer,
+    ink: Ink,
+    hit_regions: &mut Vec<HitRegion>,
+) -> (Option<(u16, u16)>, Rect) {
     let composer = &state.composer;
     // The title, the filter, the hint and the space between them.
     const AROUND: u16 = 7;
@@ -164,7 +193,7 @@ fn render_palette(state: &TuiState, area: Rect, buf: &mut Buffer, ink: Ink) -> O
     };
     let inner = frame(buf, rect, area, ink, &title);
     if inner.height < 3 {
-        return None;
+        return (None, rect);
     }
     let line_at = |y| Rect {
         y,
@@ -207,14 +236,22 @@ fn render_palette(state: &TuiState, area: Rect, buf: &mut Buffer, ink: Ink) -> O
         let none = row("No matching commands", ink.on(ink.muted, ink.card));
         put(buf, list, none);
     }
-    let shown = window(&composer.popup_rows, usize::from(list.height));
-    for (y, choice) in (list.y..).zip(shown) {
+    let (start_idx, shown) = window_with_offset(&composer.popup_rows, usize::from(list.height));
+    for (offset, (y, choice)) in (list.y..).zip(shown).enumerate() {
         let category = command_category(&choice.text);
         let choice = PopupRow {
             anchor_hint: (!category.is_empty()).then(|| category.to_owned()),
             ..choice.clone()
         };
-        render_choice(&choice, line_at(y), buf, ink, ink.card);
+        let row_rect = line_at(y);
+        render_choice(&choice, row_rect, buf, ink, ink.card);
+        hit_regions.push(HitRegion {
+            x: row_rect.x,
+            y: row_rect.y,
+            width: row_rect.width,
+            height: 1,
+            target: ClickTarget::PopupRow(start_idx + offset),
+        });
     }
 
     let hint = fit_cells(footer_hint, usize::from(inner.width).saturating_sub(3));
@@ -222,7 +259,7 @@ fn render_palette(state: &TuiState, area: Rect, buf: &mut Buffer, ink: Ink) -> O
     put(buf, line_at(inner.bottom() - 1), hint);
 
     let x = filter.x + 2 + cursor_col as u16;
-    Some((x.min(filter.right() - 1), filter.y))
+    (Some((x.min(filter.right() - 1), filter.y)), rect)
 }
 
 fn command_category(row_text: &str) -> &'static str {
@@ -237,11 +274,14 @@ fn command_category(row_text: &str) -> &'static str {
 }
 
 fn render_approval(
+    state: &TuiState,
     approval: &ApprovalModalState,
     area: Rect,
     buf: &mut Buffer,
+    theme: Theme,
     ink: Ink,
-) -> Option<(u16, u16)> {
+    hit_regions: &mut Vec<HitRegion>,
+) -> (Option<(u16, u16)>, Rect) {
     let screen = (area.width, area.height);
     let width = ApprovalModalState::inner_width(area.width);
     let subtitle = approval.subtitle_rows(width);
@@ -257,9 +297,16 @@ fn render_approval(
         + usize::from(approval.error_note.is_some());
     let height = height.min(usize::from(area.height)) as u16;
     let rect = centered_rect(area, width as u16 + 2, height);
+    let breath_tone = breathing_color(
+        theme.palette.warning.rgb,
+        (255, 224, 130),
+        state.elapsed_ms(),
+        theme.depth,
+        ink.warning,
+    );
     let title = Title {
         mark: "◆",
-        tone: ink.warning,
+        tone: breath_tone,
         text: &approval.title,
         aside: "esc deny · ^C pause",
     };
@@ -299,15 +346,49 @@ fn render_approval(
     rows.blank();
     let base = ink.on(ink.secondary, ink.card);
     for choices in &approval.choices {
+        let row_y = rows.left.y;
+        let row_x = rows.left.x;
         let mut line = ansi_to_ratatui_line(choices, base, ink.styled);
         line.spans.insert(0, Span::styled("  ", base));
+        // Register clickable `[y]`/`[a]`/`[n]`/`[r]` choice segments along the row.
+        register_approval_choice_hits(choices, row_x + 2, row_y, hit_regions);
         rows.push(line, ink.card);
     }
     if let Some(error) = &approval.error_note {
         let text = fit_cells(error, width.saturating_sub(3));
         rows.push(row(text, ink.on(ink.danger, ink.card)), ink.card);
     }
-    Some(answer(&approval.prompt, &approval.typed, input, buf, ink))
+    (
+        Some(answer(&approval.prompt, &approval.typed, input, buf, ink)),
+        rect,
+    )
+}
+
+fn register_approval_choice_hits(
+    raw_choices: &str,
+    start_x: u16,
+    y: u16,
+    hit_regions: &mut Vec<HitRegion>,
+) {
+    let plain = console::strip_ansi_codes(raw_choices);
+    let mut col = 0usize;
+    for part in plain.split('·') {
+        let trimmed = part.trim();
+        let lead = part.len() - part.trim_start().len();
+        if let Some(after_l) = trimmed.strip_prefix('[')
+            && let Some(ch) = after_l.chars().next()
+            && after_l[ch.len_utf8()..].starts_with(']')
+        {
+            hit_regions.push(HitRegion {
+                x: start_x + (col + lead) as u16,
+                y,
+                width: trimmed.width() as u16,
+                height: 1,
+                target: ClickTarget::ApprovalChoice(ch.to_ascii_lowercase()),
+            });
+        }
+        col += part.width() + 1;
+    }
 }
 
 fn render_ask_user(
@@ -315,7 +396,8 @@ fn render_ask_user(
     area: Rect,
     buf: &mut Buffer,
     ink: Ink,
-) -> Option<(u16, u16)> {
+    hit_regions: &mut Vec<HitRegion>,
+) -> (Option<(u16, u16)>, Rect) {
     let width = AskUserModalState::inner_width(area.width);
     let lines = ask.rows(width);
     let (start, visible) = ask.window(&lines, area.height);
@@ -356,6 +438,9 @@ fn render_ask_user(
             rows.push(row(&line.text, ink.bold(ink.primary, ink.card)), ink.card);
             continue;
         };
+        let row_y = rows.left.y;
+        let row_x = rows.left.x;
+        let row_w = rows.left.width;
         let own = option == ask.options.len();
         let selected = option == ask.selected_idx && ask.typed.is_empty() && !own;
         let (fg, bg) = match (selected, own) {
@@ -379,6 +464,13 @@ fn render_ask_user(
             Span::styled(line.text.clone(), text_style),
         ];
         rows.push(Line::from(spans), bg);
+        hit_regions.push(HitRegion {
+            x: row_x,
+            y: row_y,
+            width: row_w,
+            height: 1,
+            target: ClickTarget::ModalOption(option),
+        });
     }
     if visible < lines.len() {
         let (text, fg) = more_rows(start, visible, lines.len(), ink.accent, ink.muted);
@@ -392,7 +484,7 @@ fn render_ask_user(
 
     let label = ask.custom_prompt.as_deref().unwrap_or(&ask.hint);
     let label = fit_cells(label, width / 2);
-    Some(answer(&label, &ask.typed, input, buf, ink))
+    (Some(answer(&label, &ask.typed, input, buf, ink)), rect)
 }
 
 /// What to say below a part of a longer list, and in which colour: that there

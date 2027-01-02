@@ -70,7 +70,7 @@ pub(crate) fn ensure_background_pump(shared: &Arc<Shared>) {
             let version = shared.subagents.version();
             if approvals_changed || version != last_version {
                 last_version = version;
-                shared.notify_event();
+                shared.publish_subagents();
             }
             // Reports waiting for their chat need no faster turn: a run that
             // ends wakes this loop, and any other wait has its own delay.
@@ -118,7 +118,7 @@ pub(crate) fn try_answer_approval(
         let mut map = locked(&shared.subagent_approvals);
         map.remove(approval_id)?
     };
-    shared.notify_event();
+    shared.publish_subagents();
     Some(if pending.request.respond(allow) {
         Json(ApprovalAcceptedResponse {
             accepted: true,

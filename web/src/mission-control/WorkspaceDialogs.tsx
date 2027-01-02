@@ -30,7 +30,12 @@ import {
   stopSubagent,
 } from '../lib/api';
 import { copyText } from '../lib/clipboard';
-import { MarkdownProse } from '../lib/markdown';
+import {
+  MarkdownProse,
+  UnifiedDiffView,
+  describeToolCall,
+  diffFromToolCall,
+} from '../lib/markdown';
 import type {
   FileEntry,
   FileSearchMatch,
@@ -954,17 +959,92 @@ export function SubagentTranscriptModal({
             No messages recorded yet.
           </div>
         ) : (
-          entries.map((entry) => (
-            <div
-              key={entry.seq}
-              className="rounded-xl border border-line bg-bg-subtle/55 p-3 text-xs"
-            >
-              <div className="mb-1 text-[10.5px] font-semibold tracking-wider text-faint uppercase">
-                {entry.message.role}
+          entries.map((entry) => {
+            const msg = entry.message;
+            return (
+              <div
+                key={entry.seq}
+                className="rounded-xl border border-line bg-bg-subtle/55 p-3 text-xs"
+              >
+                <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <span className="text-[10.5px] font-semibold tracking-wider text-faint uppercase">
+                    {msg.role}
+                  </span>
+                  {entry.tool_outcome && (
+                    <Badge
+                      variant={
+                        entry.tool_outcome === 'ok' ? 'success' : 'danger'
+                      }
+                      size="xs"
+                    >
+                      {entry.tool_outcome}
+                    </Badge>
+                  )}
+                </div>
+
+                {msg.reasoning && (
+                  <details className="mb-2 border-l-2 border-line-strong bg-surface/60 py-1 pr-2.5 pl-2.5 text-muted">
+                    <summary className="cursor-pointer font-medium select-none">
+                      Reasoning
+                    </summary>
+                    <pre className="m-0 mt-1.5 whitespace-pre-wrap font-mono text-[11px] [overflow-wrap:anywhere]">
+                      {msg.reasoning}
+                    </pre>
+                  </details>
+                )}
+
+                {msg.content && <MarkdownProse content={msg.content} />}
+
+                {msg.tool_calls && msg.tool_calls.length > 0 && (
+                  <div className="mt-2 flex flex-col gap-1.5">
+                    {msg.tool_calls.map((call, idx) => {
+                      const desc = describeToolCall(call);
+                      const diffInfo = diffFromToolCall(desc.name, desc.args);
+                      return (
+                        <details
+                          key={call.id ?? idx}
+                          className="overflow-hidden rounded-lg border border-line bg-surface"
+                        >
+                          <summary className="flex cursor-pointer items-center justify-between gap-2 px-2.5 py-1.5 select-none">
+                            <span className="flex min-w-0 items-center gap-1.5">
+                              <Badge variant="mono" size="xs">
+                                {desc.verb}
+                              </Badge>
+                              <span className="truncate font-mono text-ink-soft">
+                                {desc.target || desc.name}
+                              </span>
+                            </span>
+                            {diffInfo && (
+                              <span className="shrink-0 font-mono text-[10.5px] tabular-nums">
+                                <span className="text-green">
+                                  +{diffInfo.added}
+                                </span>{' '}
+                                <span className="text-rose">
+                                  -{diffInfo.removed}
+                                </span>
+                              </span>
+                            )}
+                          </summary>
+                          <div className="border-t border-line bg-code-bg p-2">
+                            {diffInfo ? (
+                              <UnifiedDiffView
+                                diffText={diffInfo.diff}
+                                path={diffInfo.path}
+                              />
+                            ) : (
+                              <pre className="m-0 overflow-x-auto font-mono text-[11px] text-muted">
+                                {call.function.arguments || '{}'}
+                              </pre>
+                            )}
+                          </div>
+                        </details>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
-              <MarkdownProse content={entry.message.content ?? ''} />
-            </div>
-          ))
+            );
+          })
         )}
       </div>
     </Modal>

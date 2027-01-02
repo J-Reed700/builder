@@ -264,7 +264,13 @@ async fn drive_with_options(
                             interrupted = true;
                             break Err(Paused.into());
                         }
-                        if last_tui_tick.elapsed() >= std::time::Duration::from_millis(80) {
+                        let tick_cadence =
+                            if ui::fx::reduced_motion() || !console::colors_enabled() {
+                                std::time::Duration::from_millis(80)
+                            } else {
+                                std::time::Duration::from_millis(16)
+                            };
+                        if last_tui_tick.elapsed() >= tick_cadence {
                             last_tui_tick = std::time::Instant::now();
                             tui::tick_turn();
                         }
@@ -390,6 +396,12 @@ fn poll_tui_turn_events() -> TuiTurnPoll {
                         tui::state::ClickTarget::ToggleAgents => {
                             out.toggle_panel = true;
                         }
+                        tui::state::ClickTarget::SidebarFile(idx) => {
+                            if let Some(path) = tui::modified_file_path(idx) {
+                                let _ = builder::terminal::input::clipboard::write_osc_52(&path);
+                                tui::set_toast(format!("✓ Copied {path}"));
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -434,6 +446,9 @@ fn poll_tui_turn_events() -> TuiTurnPoll {
                     KeyCode::Char('o' | 'O') if ctrl => {
                         ui::timeline::toggle_session_collapsed();
                         tui::tick_turn();
+                    }
+                    KeyCode::Char(']' | '5') if ctrl => {
+                        tui::toggle_split_diff();
                     }
                     _ => {
                         out.typeahead_changed = true;

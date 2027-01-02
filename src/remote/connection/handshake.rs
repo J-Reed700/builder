@@ -82,7 +82,9 @@ pub(super) async fn authenticate(
         GatewayMessage::Error { message } => Err(Failure::rejected(anyhow!(
             "Gateway rejected this computer: {message}"
         ))),
-        GatewayMessage::Request { .. } => Err(Failure::fatal(anyhow!(
+        GatewayMessage::Request { .. }
+        | GatewayMessage::EventSubscribe { .. }
+        | GatewayMessage::EventUnsubscribe => Err(Failure::fatal(anyhow!(
             "Gateway sent a request before completing authentication"
         ))),
     }

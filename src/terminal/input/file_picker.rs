@@ -6,10 +6,14 @@
 use super::fuzzy::fuzzy_path_match;
 use ignore::WalkBuilder;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     fs::{self, File},
     io::Read,
     path::{Path, PathBuf},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -77,32 +81,107 @@ fn parse_anchor_range(anchor: &str) -> Option<(usize, usize)> {
     }
 }
 
+/// Frecency (frequency + recency decay) scorer used to boost recently selected
+/// files and commands in autocomplete pickers.
+#[derive(Debug, Default, Clone)]
+pub struct FrecencyTable {
+    entries: HashMap<String, (u32, Instant)>,
+}
+
+impl FrecencyTable {
+    /// Record that `key` was selected by the user right now.
+    pub fn record(&mut self, key: &str) {
+        let now = Instant::now();
+        self.entries
+            .entry(key.to_owned())
+            .and_modify(|(count, last)| {
+                *count = count.saturating_add(1);
+                *last = now;
+            })
+            .or_insert((1, now));
+        if self.entries.len() > 256
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest);
+        }
+    }
+
+    /// Compute an integer frecency boost for `key` (0 if never picked).
+    pub fn bonus(&self, key: &str) -> i32 {
+        let Some(&(count, last)) = self.entries.get(key) else {
+            return 0;
+        };
+        let age_secs = last.elapsed().as_secs();
+        let recency = if age_secs < 300 {
+            70
+        } else if age_secs < 3600 {
+            40
+        } else if age_secs < 86_400 {
+            20
+        } else {
+            10
+        };
+        let freq = ((count as f32 + 1.0).log2() * 14.0).round() as i32;
+        recency + freq.min(50)
+    }
+}
+
 #[derive(Debug, Default)]
+struct SharedFileList {
+    files: Arc<Vec<String>>,
+    refreshed_at: Option<Instant>,
+    ready: bool,
+}
+
+#[derive(Debug)]
 pub struct FileIndex {
     root: Option<PathBuf>,
-    files: Vec<String>,
-    refreshed_at: Option<Instant>,
+    shared: Arc<(Mutex<SharedFileList>, Condvar)>,
+    scanning: Arc<AtomicBool>,
+    frecency: FrecencyTable,
+}
+
+impl Default for FileIndex {
+    fn default() -> Self {
+        Self {
+            root: None,
+            shared: Arc::new((Mutex::new(SharedFileList::default()), Condvar::new())),
+            scanning: Arc::new(AtomicBool::new(false)),
+            frecency: FrecencyTable::default(),
+        }
+    }
 }
 
 impl FileIndex {
     pub fn new(root: PathBuf) -> Self {
-        Self {
+        let index = Self {
             root: Some(root),
-            files: Vec::new(),
-            refreshed_at: None,
-        }
+            ..Self::default()
+        };
+        index.spawn_refresh();
+        index
     }
 
     pub fn set_root(&mut self, root: PathBuf) {
         if self.root.as_ref() != Some(&root) {
             self.root = Some(root);
-            self.files.clear();
-            self.refreshed_at = None;
+            self.shared = Arc::new((Mutex::new(SharedFileList::default()), Condvar::new()));
+            self.scanning = Arc::new(AtomicBool::new(false));
+            self.spawn_refresh();
         }
     }
 
     pub fn root(&self) -> Option<&Path> {
         self.root.as_deref()
+    }
+
+    /// Record a selected file path so future `@file` searches rank it higher.
+    pub fn record_pick(&mut self, path: &str) {
+        self.frecency.record(path);
     }
 
     /// Return up to `limit` workspace-relative POSIX paths matching `query`.
@@ -114,36 +193,39 @@ impl FileIndex {
     }
 
     /// Return up to `limit` ranked matches with optional `#start-end` anchor
-    /// hints and character match highlight indices.
+    /// hints, frecency boost, and grapheme-aligned match highlight indices.
     pub fn search_matches(&mut self, query: &str, limit: usize) -> Vec<FileMatch> {
-        self.ensure_fresh();
-        if self.files.is_empty() || limit == 0 {
+        let files = self.snapshot_files();
+        if files.is_empty() || limit == 0 {
             return Vec::new();
         }
         let (path_query, anchor) = parse_query_anchor(query);
         if path_query.is_empty() {
-            return self
-                .files
+            let mut items: Vec<FileMatch> = files
                 .iter()
-                .take(limit)
                 .map(|path| FileMatch {
+                    score: self.frecency.bonus(path),
                     path: path.clone(),
                     line_anchor: anchor.clone(),
                     match_indices: Vec::new(),
-                    score: 0,
                 })
                 .collect();
+            if items.iter().any(|m| m.score > 0) {
+                items.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.path.cmp(&b.path)));
+            }
+            items.truncate(limit);
+            return items;
         }
-        let mut scored: Vec<FileMatch> = self
-            .files
+        let mut scored: Vec<FileMatch> = files
             .iter()
             .filter_map(|path| {
                 let (score, match_indices) = fuzzy_path_match(path_query, path)?;
+                let boosted = score.saturating_add(self.frecency.bonus(path));
                 Some(FileMatch {
                     path: path.clone(),
                     line_anchor: anchor.clone(),
                     match_indices,
-                    score,
+                    score: boosted,
                 })
             })
             .collect();
@@ -152,16 +234,63 @@ impl FileIndex {
         scored
     }
 
-    fn ensure_fresh(&mut self) {
-        let stale = self.refreshed_at.is_none_or(|at| at.elapsed() >= INDEX_TTL);
-        if !stale {
-            return;
+    /// Obtain the latest file snapshot without stalling the UI thread on
+    /// periodic TTL refreshes. On a brand-new unpopulated index, waits briefly
+    /// (up to 150ms) for the initial background walk to land.
+    fn snapshot_files(&mut self) -> Arc<Vec<String>> {
+        if self.root.is_none() {
+            return Arc::new(Vec::new());
         }
-        let Some(root) = self.root.as_deref() else {
+        let (lock, cvar) = &*self.shared;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let stale = guard
+            .refreshed_at
+            .is_none_or(|at| at.elapsed() >= INDEX_TTL);
+        if stale {
+            drop(guard);
+            self.spawn_refresh();
+            guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        }
+        if !guard.ready {
+            let wait_result =
+                cvar.wait_timeout_while(guard, Duration::from_millis(150), |state| !state.ready);
+            guard = wait_result
+                .map(|(g, _)| g)
+                .unwrap_or_else(|e| e.into_inner().0);
+        }
+        Arc::clone(&guard.files)
+    }
+
+    fn spawn_refresh(&self) {
+        let Some(root) = self.root.clone() else {
             return;
         };
-        self.files = walk_workspace_files(root);
-        self.refreshed_at = Some(Instant::now());
+        if self
+            .scanning
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let shared = Arc::clone(&self.shared);
+        let scanning_bg = Arc::clone(&self.scanning);
+        let spawned = std::thread::Builder::new()
+            .name("buildog-file-index".into())
+            .spawn(move || {
+                let files = walk_workspace_files(&root);
+                let (lock, cvar) = &*shared;
+                {
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.files = Arc::new(files);
+                    guard.refreshed_at = Some(Instant::now());
+                    guard.ready = true;
+                }
+                cvar.notify_all();
+                scanning_bg.store(false, Ordering::Release);
+            });
+        if spawned.is_err() {
+            self.scanning.store(false, Ordering::Release);
+        }
     }
 }
 

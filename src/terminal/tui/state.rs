@@ -19,10 +19,15 @@ use builder_app::agent::{AgentEvent, ApprovalMode, SubagentActivity};
 use builder_core::domain::{context::ContextAccounting, todo::List as TodoList};
 use builder_provider::{Activity, Event as ModelEvent};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// Rolling history cap for `tok/s` sparkline samples in the Telemetry HUD.
+const MAX_TPS_HISTORY: usize = 16;
+/// Toast visibility duration (e.g. copy-on-select `"✓ Copied N chars"`).
+const TOAST_TTL: Duration = Duration::from_millis(2200);
 
 /// Maximum characters kept in the live single-line thinking preview.
 const THINKING_PREVIEW_CAP: usize = 200;
@@ -372,6 +377,50 @@ pub enum ModalState {
     AskUser(AskUserModalState),
 }
 
+/// Consensus review finding mapped to a file/line for the Diff Heatmap gutter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewHeatMarker {
+    pub path: String,
+    pub line: Option<usize>,
+    pub reviewers_flagged: usize,
+    pub reviewers_total: usize,
+    pub severity: String,
+    pub summary: String,
+}
+
+/// Active mouse text selection across the workspace buffer (copy-on-select).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextSelection {
+    pub anchor: (u16, u16),
+    pub focus: (u16, u16),
+    pub active: bool,
+}
+
+impl TextSelection {
+    /// Normalized `(start, end)` cell coordinates in reading order (`(row, col)`).
+    pub fn ordered(self) -> ((u16, u16), (u16, u16)) {
+        let a = (self.anchor.1, self.anchor.0);
+        let b = (self.focus.1, self.focus.0);
+        if a <= b {
+            (self.anchor, self.focus)
+        } else {
+            (self.focus, self.anchor)
+        }
+    }
+
+    pub fn is_non_empty(self) -> bool {
+        self.anchor != self.focus
+    }
+}
+
+/// Active pointer drag operation under `?1002h` drag tracking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DragKind {
+    SidebarResize,
+    Scrollbar,
+    TextSelect,
+}
+
 /// Interactive clickable hit region computed during the latest frame layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClickTarget {
@@ -381,6 +430,14 @@ pub enum ClickTarget {
     ToggleAgents,
     JumpLatest,
     CycleTheme,
+    SidebarDivider,
+    Scrollbar,
+    ToggleDiff(u64, u64),
+    ToggleSplitDiff,
+    SidebarFile(usize),
+    PopupRow(usize),
+    ModalOption(usize),
+    ApprovalChoice(char),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -473,6 +530,31 @@ pub struct TuiState {
     pub composer_active: bool,
     pub modal: Option<ModalState>,
     pub sidebar_open: bool,
+    /// User-resizable sidebar column width (clamped 24..=64, default 36).
+    pub sidebar_width: u16,
+    /// Whether wide terminals (`>= 120` cols) render inline diffs side-by-side.
+    pub split_diff: bool,
+    /// Truncated inline diffs expanded in place, keyed by `(entry_id, segment_id)`.
+    pub expanded_diffs: HashSet<(u64, u64)>,
+    /// Multi-model `/review --panel` consensus heatmap findings keyed by normalized path.
+    pub review_heatmap: HashMap<String, Vec<ReviewHeatMarker>>,
+    pub heatmap_rev: u64,
+    /// Rolling `tok/s` telemetry history for Unicode braille sparklines.
+    pub tok_per_sec_history: VecDeque<f64>,
+    /// Active mouse drag state (`?1002h`).
+    pub drag: Option<DragKind>,
+    /// Active text selection for copy-on-select (`OSC 52`).
+    pub selection: Option<TextSelection>,
+    /// Transient subtle toast (e.g. `"✓ Copied 48 chars"`).
+    pub toast: Option<(String, Instant)>,
+    /// Timestamp when the active modal or Command Palette opened (for 140ms reveal).
+    pub modal_opened_at: Option<Instant>,
+    /// Timestamp when the welcome view mounted (for 150ms coalesce reveal).
+    pub welcome_started_at: Instant,
+    /// Whether the most recent turn or tool finished with a failure (for `OSC 9;4`).
+    pub last_turn_failed: bool,
+    /// Latest rendered transcript rectangle (for mouse selection & scrollbar scrubbing).
+    pub transcript_area: ratatui::layout::Rect,
     /// Lines scrolled upward from the bottom (`0` = auto-follow latest).
     pub scroll_from_bottom: usize,
     /// When a tall system card (`/status`, `/help`, `/history`) is pushed,
@@ -501,6 +583,7 @@ impl Default for TuiState {
 
 impl TuiState {
     pub fn new(meta: SessionMeta) -> Self {
+        let now = Instant::now();
         Self {
             meta,
             transcript: Vec::new(),
@@ -516,6 +599,19 @@ impl TuiState {
             composer_active: true,
             modal: None,
             sidebar_open: true,
+            sidebar_width: super::render::grid::SIDEBAR_WIDTH,
+            split_diff: true,
+            expanded_diffs: HashSet::new(),
+            review_heatmap: HashMap::new(),
+            heatmap_rev: 0,
+            tok_per_sec_history: VecDeque::with_capacity(MAX_TPS_HISTORY),
+            drag: None,
+            selection: None,
+            toast: None,
+            modal_opened_at: None,
+            welcome_started_at: now,
+            last_turn_failed: false,
+            transcript_area: ratatui::layout::Rect::default(),
             scroll_from_bottom: 0,
             snap_to_entry_top: None,
             last_view: TranscriptView {
@@ -523,7 +619,7 @@ impl TuiState {
                 ..TranscriptView::default()
             },
             rendered: RefCell::default(),
-            started_at: Instant::now(),
+            started_at: now,
             tick: 0,
             hit_regions: Vec::new(),
             live_turn_input: String::new(),
@@ -535,6 +631,132 @@ impl TuiState {
 
     pub fn theme(&self) -> Theme {
         theme::current()
+    }
+
+    /// Show a transient subtle toast in the footer/activity strip.
+    pub fn set_toast(&mut self, text: impl Into<String>) {
+        self.toast = Some((text.into(), Instant::now()));
+    }
+
+    /// Return the active toast text if it has not expired yet.
+    pub fn active_toast(&self) -> Option<&str> {
+        self.toast
+            .as_ref()
+            .filter(|(_, at)| at.elapsed() < TOAST_TTL)
+            .map(|(text, _)| text.as_str())
+    }
+
+    /// Clear an expired toast, returning `true` if one just disappeared so the
+    /// caller repaints once and then drops back to 0% idle CPU.
+    pub fn expire_toast(&mut self) -> bool {
+        if self
+            .toast
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() >= TOAST_TTL)
+        {
+            self.toast = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Toggle in-place expansion for a truncated inline diff block and bump its
+    /// cache revision so only that block re-renders.
+    pub fn toggle_diff_expanded(&mut self, entry_id: u64, seg_id: u64) {
+        let key = (entry_id, seg_id);
+        if !self.expanded_diffs.remove(&key) {
+            self.expanded_diffs.insert(key);
+        }
+        for item in &mut self.transcript {
+            if item.id == entry_id
+                && let TranscriptEntry::Assistant(block) = &mut item.entry
+                && let Some(seg) = block.segments.iter_mut().find(|s| s.id == seg_id)
+            {
+                seg.revision = seg.revision.wrapping_add(1);
+                break;
+            }
+        }
+    }
+
+    /// Toggle side-by-side split vs unified inline diff mode.
+    pub fn toggle_split_diff(&mut self) {
+        self.split_diff = !self.split_diff;
+    }
+
+    /// Record multi-model `/review --panel` consensus heatmap findings.
+    pub fn set_review_heatmap(&mut self, markers: Vec<ReviewHeatMarker>) {
+        self.review_heatmap.clear();
+        for marker in markers {
+            let key = normalize_heatmap_path(&marker.path);
+            self.review_heatmap.entry(key).or_default().push(marker);
+        }
+        self.heatmap_rev = self.heatmap_rev.wrapping_add(1);
+    }
+
+    /// Look up review consensus heatmap findings matching `raw_path`.
+    pub fn heatmap_for_path(&self, raw_path: &str) -> Option<&[ReviewHeatMarker]> {
+        if self.review_heatmap.is_empty() {
+            return None;
+        }
+        let clean = raw_path
+            .split_once(" · ")
+            .map_or(raw_path, |(p, _)| p)
+            .trim();
+        let norm = normalize_heatmap_path(clean);
+        if let Some(found) = self.review_heatmap.get(&norm) {
+            return Some(found.as_slice());
+        }
+        self.review_heatmap
+            .iter()
+            .find(|(k, _)| norm.ends_with(k.as_str()) || k.ends_with(norm.as_str()))
+            .map(|(_, v)| v.as_slice())
+    }
+
+    /// Record a `tok/s` sample into the rolling sparkline history.
+    pub fn push_tok_per_sec(&mut self, tps: f64) {
+        if !tps.is_finite() || tps <= 0.0 {
+            return;
+        }
+        if self.tok_per_sec_history.len() >= MAX_TPS_HISTORY {
+            self.tok_per_sec_history.pop_front();
+        }
+        self.tok_per_sec_history.push_back(tps);
+    }
+
+    /// Whether the active workspace currently needs a high-refresh animation
+    /// frame (`16–33ms`). Returns `false` at quiet idle so idle CPU stays ~0%.
+    pub fn needs_animation(&self) -> bool {
+        if self.working.is_some() || self.active_turn.is_some() {
+            return true;
+        }
+        if !self.composer.background_status.is_empty() {
+            return true;
+        }
+        if self.toast.is_some() {
+            return true;
+        }
+        if subagent_dock::has_active_entries() {
+            return true;
+        }
+        if crate::terminal::ui::fx::reduced_motion() {
+            return false;
+        }
+        if self
+            .modal_opened_at
+            .is_some_and(|at| at.elapsed() < Duration::from_millis(160))
+        {
+            return true;
+        }
+        if self.transcript.is_empty()
+            && self.welcome_started_at.elapsed() < Duration::from_millis(170)
+        {
+            return true;
+        }
+        if matches!(self.modal, Some(ModalState::Approval(_))) || self.meta.plan_mode {
+            return true;
+        }
+        false
     }
 
     /// Whether a paused turn waits for the person, and nothing else is running.
@@ -808,6 +1030,7 @@ impl TuiState {
     }
 
     pub fn start_turn(&mut self) {
+        self.last_turn_failed = false;
         self.active_turn = Some(ActiveTurn::default());
         self.working = Some(WorkingBanner::new("Starting turn…", false));
         let model = self.meta.model.clone();
@@ -1395,6 +1618,13 @@ impl TuiState {
                         }
                     }
                 }
+                if let Some(tps) = self
+                    .active_turn
+                    .as_ref()
+                    .and_then(|turn| turn.last_tok_per_sec)
+                {
+                    self.push_tok_per_sec(tps);
+                }
                 // A summary request carries a part of the history, not the
                 // conversation the gauge measures.
                 let summarizing = self.active_turn.as_ref().is_some_and(|t| t.compacting);
@@ -1549,6 +1779,9 @@ impl TuiState {
             skipped,
             elapsed_secs,
         };
+        if card.failed && !card.skipped {
+            self.last_turn_failed = true;
+        }
         self.push_segment_to_last(AssistantSegment::Tool(card));
     }
 
@@ -1649,6 +1882,14 @@ impl TuiState {
             self.push_system_card(None, tone, vec![format!("{icon} {text}")]);
         }
     }
+}
+
+fn normalize_heatmap_path(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches("./")
+        .trim_start_matches("a/")
+        .trim_start_matches("b/")
+        .replace('\\', "/")
 }
 
 fn active_assistant_mut(transcript: &mut [TranscriptItem]) -> Option<&mut AssistantBlock> {

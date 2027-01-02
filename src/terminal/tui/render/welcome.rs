@@ -3,7 +3,10 @@
 
 use super::grid::{Ink, column, put};
 use super::lerp_rgb;
-use crate::terminal::ui::theme::{ColorDepth, Theme};
+use crate::terminal::ui::{
+    fx::apply_welcome_coalesce,
+    theme::{ColorDepth, Theme},
+};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Color as RColor;
@@ -26,7 +29,13 @@ const STARTS: [(&str, &str); 5] = [
 ];
 const KEY_WIDTH: usize = 11;
 
-pub fn render_welcome(area: Rect, buf: &mut Buffer, theme: Theme, ink: Ink) {
+pub fn render_welcome(
+    area: Rect,
+    buf: &mut Buffer,
+    theme: Theme,
+    ink: Ink,
+    welcome_elapsed_ms: u32,
+) {
     let col = column(area);
     let mark_width = WORDMARK[0].width() as u16;
     let rows = usize::from(area.height);
@@ -67,6 +76,16 @@ pub fn render_welcome(area: Rect, buf: &mut Buffer, theme: Theme, ink: Ink) {
     }));
     for (line, row) in lines.into_iter().zip(block.rows()) {
         put(buf, row, line);
+    }
+    // Crisp 150ms `coalesce` reveal on the ASCII wordmark art (gated behind truecolor & reduced motion).
+    if wordmark && ink.styled && theme.depth == ColorDepth::TrueColor {
+        let wordmark_rect = Rect::new(
+            block.x,
+            block.y,
+            mark_width.min(block.width),
+            WORDMARK.len() as u16,
+        );
+        apply_welcome_coalesce(buf, wordmark_rect, welcome_elapsed_ms);
     }
 }
 

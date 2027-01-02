@@ -52,19 +52,26 @@ struct SearchQuery {
     limit: Option<usize>,
 }
 
-/// Run `work` on the blocking pool against the policy of the folder `workspace`.
+/// Resolve `workspace` briefly via the SQLite pool, release the pooled reader
+/// immediately, and run filesystem/git `work` on the blocking pool so heavy
+/// scans never hold a SQLite reader slot.
 pub(crate) async fn with_policy<T: Send + 'static>(
     shared: Arc<Shared>,
     workspace: Option<String>,
     work: impl FnOnce(&Policy) -> Result<T, FileError> + Send + 'static,
 ) -> Result<T, ApiError> {
-    shared
+    let folder = shared
         .with_store(move |shared, store| {
-            let options = &shared.options;
-            let folder = resolve_chat_folder(store, options, workspace.as_deref())?;
-            Ok(work(&Policy::new(options, &folder)?)?)
+            Ok(resolve_chat_folder(
+                store,
+                &shared.options,
+                workspace.as_deref(),
+            )?)
         })
+        .await?;
+    tokio::task::spawn_blocking(move || Ok(work(&Policy::new(&shared.options, &folder)?)?))
         .await
+        .unwrap_or_else(|_| Err(ApiError::internal("Workspace worker failed")))
 }
 
 async fn list(State(shared): State<Arc<Shared>>, Query(query): Query<FilesQuery>) -> Response {

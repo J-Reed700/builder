@@ -219,6 +219,8 @@ pub struct Sgr {
     /// (`38;5;75`, `38;2;1;2;3`, `31`).
     foreground: Option<String>,
     background: Option<String>,
+    /// Extended underline colour (`58;5;N` or `58;2;R;G;B`).
+    underline_color: Option<String>,
     /// Active OSC-8 hyperlink destination URL, if any.
     hyperlink: Option<String>,
 }
@@ -260,8 +262,10 @@ impl Sgr {
                 "29" => self.strike = false,
                 "39" => self.foreground = None,
                 "49" => self.background = None,
+                "59" => self.underline_color = None,
                 "38" => self.foreground = Self::colour(code, &mut codes),
                 "48" => self.background = Self::colour(code, &mut codes),
+                "58" => self.underline_color = Self::colour(code, &mut codes),
                 _ => match code.parse::<u8>() {
                     Ok(30..=37 | 90..=97) => self.foreground = Some(code.to_owned()),
                     Ok(40..=47 | 100..=107) => self.background = Some(code.to_owned()),
@@ -280,7 +284,7 @@ impl Sgr {
         }
     }
 
-    /// An extended colour: `5;N` (palette) or `2;R;G;B`, after `38` or `48`.
+    /// An extended colour: `5;N` (palette) or `2;R;G;B`, after `38`, `48`, or `58`.
     /// Its parameters are not attributes, so they are read here and not as
     /// codes of their own.
     fn colour<'a>(set: &str, codes: &mut impl Iterator<Item = &'a str>) -> Option<String> {
@@ -306,6 +310,7 @@ impl Sgr {
             || self.strike
             || self.foreground.is_some()
             || self.background.is_some()
+            || self.underline_color.is_some()
     }
 
     /// Write the escapes that close whatever attributes and hyperlink are open.
@@ -339,7 +344,10 @@ impl Sgr {
                 out.push_str(code);
             }
         }
-        for colour in [&self.foreground, &self.background].into_iter().flatten() {
+        for colour in [&self.foreground, &self.background, &self.underline_color]
+            .into_iter()
+            .flatten()
+        {
             out.push_str("\x1b[");
             out.push_str(colour);
             out.push('m');

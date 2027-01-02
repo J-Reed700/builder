@@ -435,4 +435,137 @@ mod tests {
         slots.forget_all_but(&[]);
         assert!(slots.begin("chat", now), "its reports were taken since");
     }
+
+    #[tokio::test]
+    async fn subagent_messages_route_returns_tool_calls_reasoning_and_paginates() {
+        use axum::{body::Body, http::Request};
+        use builder_core::domain::{
+            protocol::{Function, Message, Role, ToolCall},
+            session::JournalRepository,
+        };
+        use tower::ServiceExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let control = RemoteControl::new(RemoteOptions {
+            home: home.path().into(),
+            config_home: home.path().into(),
+            workspace: workspace.path().into(),
+            profile: None,
+            flags: Default::default(),
+            approval: ApprovalMode::Ask,
+            max_rounds: None,
+            origin: "http://127.0.0.1:7432".into(),
+        })
+        .unwrap();
+        let token = control.token().to_owned();
+        let app = control.router();
+
+        let mut store = Store::open(home.path()).unwrap();
+        let parent = store
+            .create("parent", "local", workspace.path(), "system")
+            .unwrap();
+        let other_parent = store
+            .create("other", "local", workspace.path(), "system")
+            .unwrap();
+        let child = store
+            .create_subagent(&parent, "call-1", "inspect code", "system")
+            .unwrap();
+        store
+            .append(&child, &Message::text(Role::User, "Check src/lib.rs"))
+            .unwrap();
+        store
+            .append(
+                &child,
+                &Message {
+                    role: Role::Assistant,
+                    content: Some("Reading now".into()),
+                    reasoning: Some("Inspecting lib.rs first".into()),
+                    tool_calls: vec![ToolCall {
+                        id: "tc-1".into(),
+                        kind: "function".into(),
+                        function: Function {
+                            name: "read_file".into(),
+                            arguments: r#"{"path":"src/lib.rs"}"#.into(),
+                        },
+                    }],
+                    tool_call_id: None,
+                    provider_state: None,
+                    images: vec![],
+                },
+            )
+            .unwrap();
+        store
+            .append(&child, &Message::tool("tc-1", "pub fn main() {}".into()))
+            .unwrap();
+
+        let req = Request::builder()
+            .method("GET")
+            .uri(format!("/api/sessions/{parent}/subagents/{child}/messages"))
+            .header("x-buildog-token", &token)
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 65536).await.unwrap())
+                .unwrap();
+        let entries = body["entries"].as_array().unwrap();
+        let assistant = entries
+            .iter()
+            .find(|e| e["message"]["role"] == "assistant")
+            .unwrap();
+        assert_eq!(assistant["message"]["reasoning"], "Inspecting lib.rs first");
+        assert_eq!(
+            assistant["message"]["tool_calls"][0]["function"]["name"],
+            "read_file"
+        );
+        assert!(!assistant["call_summaries"].as_array().unwrap().is_empty());
+        let tool = entries
+            .iter()
+            .find(|e| e["message"]["role"] == "tool")
+            .unwrap();
+        assert_eq!(tool["tool_outcome"], "ok");
+
+        // Optional `before` pagination returns strictly older entries.
+        let tool_seq = tool["seq"].as_i64().unwrap();
+        let paged_req = Request::builder()
+            .method("GET")
+            .uri(format!(
+                "/api/sessions/{parent}/subagents/{child}/messages?before={tool_seq}"
+            ))
+            .header("x-buildog-token", &token)
+            .body(Body::empty())
+            .unwrap();
+        let paged_resp = app.clone().oneshot(paged_req).await.unwrap();
+        assert_eq!(paged_resp.status(), StatusCode::OK);
+        let paged_body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(paged_resp.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            paged_body["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|e| e["seq"].as_i64().unwrap() < tool_seq)
+        );
+
+        // Cross-parent access is denied with 404.
+        let wrong_parent = Request::builder()
+            .method("GET")
+            .uri(format!(
+                "/api/sessions/{other_parent}/subagents/{child}/messages"
+            ))
+            .header("x-buildog-token", &token)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.oneshot(wrong_parent).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+        control.shutdown().await;
+    }
 }

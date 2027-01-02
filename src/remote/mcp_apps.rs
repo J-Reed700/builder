@@ -114,20 +114,49 @@ const SANDBOX_FRAME_HTML: &str = r#"<!doctype html>
 <style>
   :root {
     color-scheme: dark;
+    --mcp-bg: #090b10;
+    --mcp-surface: #141822;
+    --mcp-raised: #1a202e;
+    --mcp-hover: #22293a;
+    --mcp-ink: #eef2ff;
+    --mcp-muted: #8b95ad;
+    --mcp-border: rgba(255,255,255,0.12);
+    --mcp-border-subtle: rgba(255,255,255,0.09);
+    --mcp-accent: #6c8cff;
+    --mcp-code-bg: #0c0f16;
     font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
-    background: #0b0d12;
-    color: #eef2ff;
+    background: var(--mcp-bg);
+    color: var(--mcp-ink);
+  }
+  :root[data-theme="light"] {
+    color-scheme: light;
+    --mcp-bg: #f8f9fc;
+    --mcp-surface: #ffffff;
+    --mcp-raised: #ffffff;
+    --mcp-hover: #eef2fa;
+    --mcp-ink: #111827;
+    --mcp-muted: #4b5563;
+    --mcp-border: rgba(15,23,42,0.14);
+    --mcp-border-subtle: rgba(15,23,42,0.09);
+    --mcp-accent: #2563eb;
+    --mcp-code-bg: #f1f5f9;
   }
   * { box-sizing: border-box; }
-  body { margin: 0; padding: 10px; background: #0b0d12; color: #eef2ff; font-size: 12.5px; line-height: 1.5; }
+  body { margin: 0; padding: 10px; background: var(--mcp-bg); color: var(--mcp-ink); font-size: 12.5px; line-height: 1.5; }
   #app-root { width: 100%; }
   button {
-    cursor: pointer; border: 1px solid rgba(255,255,255,0.14); border-radius: 8px;
-    background: #1a202e; color: #eef2ff; padding: 5px 10px; font: inherit;
+    cursor: pointer; border: 1px solid var(--mcp-border); border-radius: 8px;
+    background: var(--mcp-raised); color: var(--mcp-ink); padding: 5px 10px; font: inherit;
   }
-  button:hover { background: #22293a; border-color: #6c8cff; }
-  pre { margin: 6px 0 0; padding: 8px; border-radius: 8px; background: #090b10; overflow: auto; font-size: 11.5px; }
-  .muted { color: #8b95ad; }
+  button:hover { background: var(--mcp-hover); border-color: var(--mcp-accent); }
+  pre { margin: 6px 0 0; padding: 8px; border-radius: 8px; background: var(--mcp-code-bg); overflow: auto; font-size: 11.5px; }
+  .muted { color: var(--mcp-muted); }
+  .mcp-row {
+    display: flex; justify-content: space-between; align-items: center;
+    gap: 8px; margin-top: 6px; padding: 6px 8px;
+    border: 1px solid var(--mcp-border-subtle); border-radius: 8px;
+    background: var(--mcp-surface);
+  }
 </style>
 </head>
 <body>
@@ -137,11 +166,53 @@ const SANDBOX_FRAME_HTML: &str = r#"<!doctype html>
   var root = document.getElementById('app-root');
   var currentApp = null;
   var innerFrame = null;
+  var lastReportedHeight = 0;
+
+  function applyTheme(theme) {
+    if (theme !== 'light' && theme !== 'dark') return;
+    document.documentElement.setAttribute('data-theme', theme);
+    if (innerFrame && innerFrame.contentWindow) {
+      innerFrame.contentWindow.postMessage({ type: 'mcp_app_theme', theme: theme }, '*');
+    }
+  }
+
+  try {
+    var params = new URLSearchParams(window.location.search);
+    var initialTheme = params.get('theme');
+    if (initialTheme === 'light' || initialTheme === 'dark') {
+      applyTheme(initialTheme);
+    }
+  } catch (e) {}
+
   function sendToHost(payload) {
     if (window.parent && window.parent !== window) {
       window.parent.postMessage(payload, '*');
     }
   }
+
+  function reportHeight() {
+    var height = Math.max(
+      document.documentElement ? document.documentElement.scrollHeight : 0,
+      document.body ? document.body.scrollHeight : 0,
+      root ? Math.ceil(root.getBoundingClientRect().height) + 20 : 0
+    );
+    height = Math.max(40, Math.min(2000, Math.ceil(height)));
+    if (height === lastReportedHeight) return;
+    lastReportedHeight = height;
+    sendToHost({
+      type: 'mcp_app_resize',
+      server: currentApp && currentApp.server,
+      uri: currentApp && currentApp.uri,
+      height: height,
+    });
+  }
+
+  if (typeof ResizeObserver === 'function') {
+    var observer = new ResizeObserver(function () { reportHeight(); });
+    observer.observe(document.documentElement);
+    if (root) observer.observe(root);
+  }
+
   function clearNode(node) {
     while (node.firstChild) node.removeChild(node.firstChild);
   }
@@ -162,15 +233,7 @@ const SANDBOX_FRAME_HTML: &str = r#"<!doctype html>
     for (var i = 0; i < rows.length; i++) {
       var row = rows[i];
       var item = document.createElement('div');
-      item.style.display = 'flex';
-      item.style.justifyContent = 'space-between';
-      item.style.alignItems = 'center';
-      item.style.gap = '8px';
-      item.style.marginTop = '6px';
-      item.style.padding = '6px 8px';
-      item.style.border = '1px solid rgba(255,255,255,0.09)';
-      item.style.borderRadius = '8px';
-      item.style.background = '#141822';
+      item.className = 'mcp-row';
       var label = document.createElement('span');
       label.textContent = String(row.label || row.name || 'Item');
       item.appendChild(label);
@@ -203,11 +266,19 @@ const SANDBOX_FRAME_HTML: &str = r#"<!doctype html>
       pre.textContent = String(payload.text);
       root.appendChild(pre);
     }
+    reportHeight();
   }
   window.addEventListener('message', function (event) {
     if (innerFrame && event.source === innerFrame.contentWindow) {
       var innerMsg = event.data;
-      if (!innerMsg || typeof innerMsg !== 'object' || innerMsg.type !== 'mcp_app_action') return;
+      if (!innerMsg || typeof innerMsg !== 'object') return;
+      if (innerMsg.type === 'mcp_app_resize' && typeof innerMsg.height === 'number' && isFinite(innerMsg.height)) {
+        var clamped = Math.max(40, Math.min(2000, Math.ceil(innerMsg.height)));
+        innerFrame.style.height = clamped + 'px';
+        reportHeight();
+        return;
+      }
+      if (innerMsg.type !== 'mcp_app_action') return;
       var innerArgs = innerMsg.arguments && typeof innerMsg.arguments === 'object' && !Array.isArray(innerMsg.arguments)
         ? innerMsg.arguments
         : {};
@@ -225,7 +296,12 @@ const SANDBOX_FRAME_HTML: &str = r#"<!doctype html>
     if (event.source !== window.parent) return;
     var msg = event.data;
     if (!msg || typeof msg !== 'object') return;
+    if (msg.type === 'mcp_app_theme') {
+      applyTheme(msg.theme);
+      return;
+    }
     if (msg.type === 'mcp_app_render') {
+      if (msg.theme) applyTheme(msg.theme);
       currentApp = { server: msg.server || '', uri: msg.uri || '', defaultTool: msg.defaultTool || '' };
       innerFrame = null;
       if (msg.kind === 'json' && msg.data && typeof msg.data === 'object') {
@@ -238,15 +314,24 @@ const SANDBOX_FRAME_HTML: &str = r#"<!doctype html>
         frame.style.minHeight = '140px';
         frame.style.border = '0';
         frame.srcdoc = msg.html;
+        frame.onload = function () {
+          var currentTheme = document.documentElement.getAttribute('data-theme') || 'dark';
+          if (frame.contentWindow) {
+            frame.contentWindow.postMessage({ type: 'mcp_app_theme', theme: currentTheme }, '*');
+          }
+          reportHeight();
+        };
         clearNode(root);
         root.appendChild(frame);
         innerFrame = frame;
+        reportHeight();
       } else {
         clearNode(root);
         root.className = '';
         var pre = document.createElement('pre');
         pre.textContent = String(msg.text || '');
         root.appendChild(pre);
+        reportHeight();
       }
     } else if (msg.type === 'mcp_app_result') {
       var resultText = String(msg.text || (msg.ok ? 'Done' : 'Failed'));
@@ -264,9 +349,11 @@ const SANDBOX_FRAME_HTML: &str = r#"<!doctype html>
         root.appendChild(existing);
       }
       existing.textContent = resultText;
+      reportHeight();
     }
   });
   sendToHost({ type: 'mcp_app_ready' });
+  reportHeight();
 })();
 </script>
 </body>
@@ -523,19 +610,19 @@ enum StaticDecision {
 }
 
 /// Evaluate workspace permissions, persisted session lock/plan_mode, and
-/// canonical `[permissions]` rules for a widget's tool call.
+/// canonical `[permissions]` rules for a widget's tool call using a pooled store.
 fn static_decide(
     shared: &Shared,
+    store: &Store,
     session: Option<&str>,
     mode: ApprovalMode,
     client_plan_mode: bool,
     action: &Action,
 ) -> Result<StaticDecision, ApiError> {
-    let store = Store::open(&shared.options.home)?;
     let mut workspace = shared.options.workspace.clone();
     let mut persisted_plan_mode = false;
     if let Some(id) = session {
-        workspace = scoped_session(&store, &shared.options, id)?.workspace;
+        workspace = scoped_session(store, &shared.options, id)?.workspace;
         if store.approval(id)?.is_some_and(|saved| saved.locked) {
             return Ok(StaticDecision::Deny);
         }
@@ -607,7 +694,7 @@ fn evaluate_policy(
     }
 }
 
-/// [`static_decide`] off the async threads.
+/// [`static_decide`] off the async threads using the shared SQLite pool.
 async fn static_decision(
     shared: &Arc<Shared>,
     session: Option<String>,
@@ -615,12 +702,18 @@ async fn static_decision(
     client_plan_mode: bool,
     action: Action,
 ) -> Result<StaticDecision, ApiError> {
-    let shared = Arc::clone(shared);
-    tokio::task::spawn_blocking(move || {
-        static_decide(&shared, session.as_deref(), mode, client_plan_mode, &action)
-    })
-    .await
-    .map_err(|_| ApiError::internal("Policy check failed"))?
+    shared
+        .with_store(move |shared, store| {
+            static_decide(
+                shared,
+                store,
+                session.as_deref(),
+                mode,
+                client_plan_mode,
+                &action,
+            )
+        })
+        .await
 }
 
 /// Full decision pipeline for a widget's MCP tool call: canonical workspace
@@ -1346,5 +1439,17 @@ mod tests {
             "expired MCP approval must not fall through to run lookup: {text}"
         );
         control.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn sandbox_frame_supports_light_dark_theme_and_resize_observer() {
+        let resp = sandbox_frame().await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+        let html = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(html.contains(r#":root[data-theme="light"]"#));
+        assert!(html.contains("mcp_app_theme"));
+        assert!(html.contains("ResizeObserver"));
+        assert!(html.contains("mcp_app_resize"));
     }
 }

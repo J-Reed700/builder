@@ -1,31 +1,36 @@
 //! The open projects: a window and a host for each.
 
-use crate::{commands, menu, saved::Saved};
+use crate::{
+    commands, menu,
+    preview::{self, ViewportState},
+    saved::{Saved, ThemePreference, WindowBounds},
+    tray,
+};
 use anyhow::{Context, Result, bail, ensure};
 use builder::remote::{RemoteControl, RemoteOptions, has_uncommitted_changes};
 use builder_app::agent::ApprovalMode;
 use serde::Serialize;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap, VecDeque},
     net::Ipv4Addr,
     path::{Path, PathBuf},
     process::Command,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tauri::{
-    AppHandle, DragDropEvent, LogicalPosition, Manager, Theme, UserAttentionType, Webview,
-    WebviewUrl, Window, WindowEvent,
+    AppHandle, DragDropEvent, Emitter, EventTarget, LogicalPosition, LogicalSize, Manager, Theme,
+    UserAttentionType, Webview, WebviewUrl, Window, WindowEvent,
     async_runtime::JoinHandle,
     utils::config::BackgroundThrottlingPolicy,
     webview::{DownloadEvent, NewWindowResponse, PageLoadEvent, WebviewBuilder},
     window::{Color, WindowBuilder},
 };
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, sync::Semaphore};
 use url::Url;
 
 const START: &str = "start";
@@ -33,15 +38,92 @@ const START_SIZE: (f64, f64) = (680.0, 580.0);
 const START_SMALLEST: (f64, f64) = (540.0, 460.0);
 const DEFAULT_SIZE: (f64, f64) = (1280.0, 840.0);
 pub const SMALLEST: (f64, f64) = (560.0, 480.0);
-const GIT_STATUS_TIMEOUT: Duration = Duration::from_millis(350);
+const GIT_CACHE_TTL: Duration = Duration::from_secs(15);
+const MAX_CONCURRENT_GIT_PROBES: usize = 4;
 const SHOW_FALLBACK_TIMEOUT: Duration = Duration::from_secs(2);
-/// The page's own background in each theme, which the title bar and an empty
-/// window share with it.
-const DARK: Color = Color(0x0b, 0x0d, 0x12, 0xff);
+const TELEMETRY_WINDOW: Duration = Duration::from_secs(2);
+const TELEMETRY_MAX_PER_WINDOW: usize = 30;
+const MACOS_TABBING_ID: &str = "dev.buildog.project";
+
+/// The page's own background in each theme, matched directly to `--studio-bg`
+/// so the title bar, launcher, project window, and preview share zero-flash paint.
+const DARK: Color = Color(0x09, 0x0b, 0x10, 0xff);
 const LIGHT: Color = Color(0xf6, 0xf7, 0xfb, 0xff);
 
 pub fn background(light: bool) -> Color {
     if light { LIGHT } else { DARK }
+}
+
+/// Build cross-platform subtle native window vibrancy effects:
+/// - macOS: `NSVisualEffectMaterial::UnderWindowBackground`
+/// - Windows: Mica (dark/light aware)
+/// - Linux: empty (safe no-op)
+pub fn vibrancy_effects(
+    preference: ThemePreference,
+    is_light: bool,
+) -> Option<tauri::utils::config::WindowEffectsConfig> {
+    #[cfg(target_os = "macos")]
+    {
+        use tauri::window::{Effect, EffectState, EffectsBuilder};
+        let _ = (preference, is_light);
+        Some(
+            EffectsBuilder::new()
+                .effect(Effect::UnderWindowBackground)
+                .state(EffectState::FollowsWindowActiveState)
+                .build(),
+        )
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use tauri::window::{Effect, EffectsBuilder};
+        let effect = match preference {
+            ThemePreference::Dark => Effect::MicaDark,
+            ThemePreference::Light => Effect::MicaLight,
+            ThemePreference::System => {
+                if is_light {
+                    Effect::MicaLight
+                } else {
+                    Effect::MicaDark
+                }
+            }
+        };
+        Some(EffectsBuilder::new().effect(effect).build())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (preference, is_light);
+        None
+    }
+}
+
+pub fn apply_window_theme(window: &Window, preference: ThemePreference, is_light: bool) {
+    let tauri_theme = match preference {
+        ThemePreference::System => None,
+        ThemePreference::Dark => Some(Theme::Dark),
+        ThemePreference::Light => Some(Theme::Light),
+    };
+    let _ = window.set_theme(tauri_theme);
+    let _ = window.set_background_color(Some(background(is_light)));
+    if let Some(effects) = vibrancy_effects(preference, is_light) {
+        let _ = window.set_effects(effects);
+    }
+}
+
+pub fn apply_webview_window_theme(
+    window: &tauri::WebviewWindow,
+    preference: ThemePreference,
+    is_light: bool,
+) {
+    let tauri_theme = match preference {
+        ThemePreference::System => None,
+        ThemePreference::Dark => Some(Theme::Dark),
+        ThemePreference::Light => Some(Theme::Light),
+    };
+    let _ = window.set_theme(tauri_theme);
+    let _ = window.set_background_color(Some(background(is_light)));
+    if let Some(effects) = vibrancy_effects(preference, is_light) {
+        let _ = window.set_effects(effects);
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -56,12 +138,87 @@ pub struct ListedProject {
     pub open: bool,
 }
 
-pub fn set_picking_flag(picking: &AtomicBool, on: bool) {
-    picking.store(on, Ordering::SeqCst);
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MonitorRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
 }
 
-pub fn consume_pick_flag(picking: &AtomicBool) -> bool {
-    picking.swap(false, Ordering::SeqCst)
+/// Validate saved window bounds against available monitors so a window never
+/// restores off-screen (e.g. after disconnecting an external monitor).
+pub fn validate_window_bounds(
+    bounds: WindowBounds,
+    monitors: &[MonitorRect],
+    min_size: (f64, f64),
+) -> Option<WindowBounds> {
+    if !(bounds.x.is_finite()
+        && bounds.y.is_finite()
+        && bounds.width.is_finite()
+        && bounds.height.is_finite())
+    {
+        return None;
+    }
+    let width = bounds.width.max(min_size.0);
+    let height = bounds.height.max(min_size.1);
+    if monitors.is_empty() {
+        return Some(WindowBounds {
+            x: bounds.x,
+            y: bounds.y,
+            width,
+            height,
+        });
+    }
+    // Check that at least a 120×40 logical-px titlebar grab region overlaps a live monitor.
+    let matched = monitors.iter().find(|mon| {
+        let overlap_x = (bounds.x + width).min(mon.x + mon.width) - bounds.x.max(mon.x);
+        let title_bottom = bounds.y + 60.0_f64.min(height);
+        let overlap_y = title_bottom.min(mon.y + mon.height) - bounds.y.max(mon.y);
+        overlap_x >= 120.0 && overlap_y >= 24.0
+    })?;
+
+    let clamped_w = width.min(matched.width).max(min_size.0.min(matched.width));
+    let clamped_h = height
+        .min(matched.height)
+        .max(min_size.1.min(matched.height));
+    let max_x = matched.x + matched.width - 120.0_f64.min(clamped_w);
+    let min_x = matched.x - clamped_w + 120.0_f64.min(clamped_w);
+    let max_y = matched.y + matched.height - 60.0_f64.min(clamped_h);
+    let clamped_x = bounds.x.clamp(min_x, max_x.max(min_x));
+    let clamped_y = bounds.y.clamp(matched.y, max_y.max(matched.y));
+    Some(WindowBounds {
+        x: clamped_x,
+        y: clamped_y,
+        width: clamped_w,
+        height: clamped_h,
+    })
+}
+
+pub fn accept_split_seq(last: &AtomicU64, seq: u64) -> bool {
+    let mut current = last.load(Ordering::Acquire);
+    loop {
+        if seq <= current {
+            return false;
+        }
+        match last.compare_exchange_weak(current, seq, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(observed) => current = observed,
+        }
+    }
+}
+
+pub fn consume_pick_nonce(slot: &Mutex<Option<String>>, nonce: &str) -> bool {
+    if nonce.is_empty() {
+        return false;
+    }
+    let mut guard = locked(slot);
+    if guard.as_deref() == Some(nonce) {
+        *guard = None;
+        true
+    } else {
+        false
+    }
 }
 
 pub struct Project {
@@ -71,10 +228,22 @@ pub struct Project {
     pub zoom: Mutex<f64>,
     /// The chat's share of the window while the preview is open.
     pub share: Mutex<f64>,
-    /// True while the user has started element picking in the preview.
-    pub picking: AtomicBool,
+    /// Active preview device viewport preset.
+    pub viewport: Mutex<ViewportState>,
+    /// Monotonic sequence guard for `preview_split` IPC calls.
+    pub split_seq: AtomicU64,
+    /// Per-pick cryptographic nonce while element picking is armed.
+    pick_nonce: Mutex<Option<String>>,
+    /// Per-preview-session cryptographic nonce authorizing console/network capture.
+    telemetry_nonce: Mutex<Option<String>>,
+    /// Sliding window timestamps for rate-limiting preview telemetry events.
+    telemetry_times: Mutex<VecDeque<Instant>>,
+    /// Latest rendered theme polarity for this window (`true` = light).
+    light_theme: AtomicBool,
     /// Requests that wait for the user's approval.
     waiting: AtomicUsize,
+    /// Whether the page reported an active run (combined with `control.is_working()`).
+    working_reported: AtomicBool,
     server: JoinHandle<()>,
 }
 
@@ -83,12 +252,64 @@ impl Project {
         folder_name(&self.workspace)
     }
 
-    pub fn set_picking(&self, on: bool) {
-        set_picking_flag(&self.picking, on);
+    pub fn arm_pick(&self, nonce: String) {
+        *locked(&self.pick_nonce) = Some(nonce);
     }
 
-    pub fn consume_pick(&self) -> bool {
-        consume_pick_flag(&self.picking)
+    pub fn clear_pick(&self) -> bool {
+        locked(&self.pick_nonce).take().is_some()
+    }
+
+    pub fn consume_pick_nonce(&self, nonce: &str) -> bool {
+        consume_pick_nonce(&self.pick_nonce, nonce)
+    }
+
+    pub fn set_telemetry_nonce(&self, nonce: Option<String>) {
+        *locked(&self.telemetry_nonce) = nonce;
+        locked(&self.telemetry_times).clear();
+    }
+
+    pub fn authorize_telemetry(&self, nonce: &str) -> bool {
+        if nonce.is_empty() {
+            return false;
+        }
+        let valid = locked(&self.telemetry_nonce).as_deref() == Some(nonce);
+        if !valid {
+            return false;
+        }
+        let now = Instant::now();
+        let mut times = locked(&self.telemetry_times);
+        while times
+            .front()
+            .is_some_and(|t| now.duration_since(*t) > TELEMETRY_WINDOW)
+        {
+            times.pop_front();
+        }
+        if times.len() >= TELEMETRY_MAX_PER_WINDOW {
+            return false;
+        }
+        times.push_back(now);
+        true
+    }
+
+    pub fn accept_split_seq(&self, seq: u64) -> bool {
+        accept_split_seq(&self.split_seq, seq)
+    }
+
+    pub fn is_light(&self) -> bool {
+        self.light_theme.load(Ordering::Relaxed)
+    }
+
+    pub fn set_light(&self, light: bool) {
+        self.light_theme.store(light, Ordering::Relaxed);
+    }
+
+    pub fn set_working_reported(&self, working: bool) {
+        self.working_reported.store(working, Ordering::Relaxed);
+    }
+
+    pub fn is_actively_working(&self) -> bool {
+        self.control.is_working() || self.working_reported.load(Ordering::Relaxed)
     }
 
     /// Stop what runs, let it save, and close the port.
@@ -254,11 +475,24 @@ pub fn reveal(path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Debug)]
+struct CachedGitStatus {
+    branch: Option<String>,
+    dirty: bool,
+    updated_at: Instant,
+}
+
 pub struct Desktop {
     home: PathBuf,
     config_home: PathBuf,
-    saved: Mutex<Saved>,
+    pub saved: Mutex<Saved>,
     projects: Mutex<BTreeMap<u32, Arc<Project>>>,
+    /// Non-blocking TTL cache for git dirty status so the Launcher paints instantly
+    /// without spawning dozens of synchronous git subprocesses.
+    git_cache: Arc<Mutex<HashMap<PathBuf, CachedGitStatus>>>,
+    git_probe_limiter: Arc<Semaphore>,
+    /// Ensures background `expire_images` runs once per process off the project-open path.
+    images_expired: AtomicBool,
     /// The project window focused most recently, or `None` when the launcher
     /// was focused last or that project closed.
     last_focused: Mutex<Option<u32>>,
@@ -294,6 +528,9 @@ impl Desktop {
             home,
             config_home,
             projects: Mutex::default(),
+            git_cache: Arc::new(Mutex::new(HashMap::new())),
+            git_probe_limiter: Arc::new(Semaphore::new(MAX_CONCURRENT_GIT_PROBES)),
+            images_expired: AtomicBool::new(false),
             last_focused: Mutex::default(),
             closing: Mutex::default(),
             next: AtomicU32::new(1),
@@ -301,8 +538,28 @@ impl Desktop {
         })
     }
 
+    /// Run `expire_images` asynchronously off the synchronous project-open critical path.
+    pub fn schedule_image_expiry(&self) {
+        if self.images_expired.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let home = self.home.clone();
+        let config_home = self.config_home.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            if let Ok(config) = builder_config::Config::load(&config_home)
+                && let Ok(mut store) = builder_store::Store::open(&home)
+            {
+                builder_app::bootstrap::startup::expire_images(&mut store, &config);
+            }
+        });
+    }
+
     pub fn project(&self, id: u32) -> Option<Arc<Project>> {
         locked(&self.projects).get(&id).cloned()
+    }
+
+    pub fn open_projects(&self) -> Vec<Arc<Project>> {
+        self.all()
     }
 
     fn all(&self) -> Vec<Arc<Project>> {
@@ -334,8 +591,23 @@ impl Desktop {
         paths.into_iter().filter(|path| path.is_dir()).collect()
     }
 
+    pub fn theme_preference(&self) -> ThemePreference {
+        locked(&self.saved).theme_preference()
+    }
+
+    pub fn skipped_update_version(&self) -> Option<String> {
+        locked(&self.saved).skipped_update_version.clone()
+    }
+
     /// Projects with full launcher metadata, pinned entries first.
-    pub async fn listed_projects(&self, include_unsaved_open: bool) -> Vec<ListedProject> {
+    /// Returns immediately without blocking on git subprocesses: `.git/HEAD` is
+    /// read directly in microseconds and stale dirty-state entries refresh in a
+    /// bounded background pool (notifying `start` when done).
+    pub async fn listed_projects(
+        &self,
+        app: Option<&AppHandle>,
+        include_unsaved_open: bool,
+    ) -> Vec<ListedProject> {
         let open_workspaces: Vec<PathBuf> = self
             .all()
             .into_iter()
@@ -365,7 +637,10 @@ impl Desktop {
         raw_entries.sort_by_key(|(_, pinned, _)| !*pinned);
 
         let home = user_home();
-        let mut tasks = Vec::with_capacity(raw_entries.len());
+        let now = Instant::now();
+        let mut listed = Vec::with_capacity(raw_entries.len());
+        let mut to_refresh = Vec::new();
+
         for (path, pinned, last_opened) in raw_entries {
             let is_open = open_workspaces.contains(&path)
                 || dunce::canonicalize(&path)
@@ -373,18 +648,19 @@ impl Desktop {
                     .is_some_and(|canonical| open_workspaces.contains(&canonical));
             let short_path = shorten_path(&path, home.as_deref());
             let name = folder_name(&path);
-            let probe_path = path.clone();
-            let handle = tauri::async_runtime::spawn_blocking(move || git_info(&probe_path));
-            tasks.push((name, path, short_path, pinned, last_opened, is_open, handle));
-        }
 
-        let mut listed = Vec::with_capacity(tasks.len());
-        for (name, path, short_path, pinned, last_opened, open, handle) in tasks {
-            let (git_branch, git_dirty) =
-                match tokio::time::timeout(GIT_STATUS_TIMEOUT, handle).await {
-                    Ok(Ok(info)) => info,
-                    _ => (git_branch_of(&path), false),
-                };
+            let cached = locked(&self.git_cache).get(&path).cloned();
+            let (git_branch, git_dirty, stale) = match cached {
+                Some(entry) if now.duration_since(entry.updated_at) <= GIT_CACHE_TTL => {
+                    (entry.branch, entry.dirty, false)
+                }
+                Some(entry) => (git_branch_of(&path).or(entry.branch), entry.dirty, true),
+                None => (git_branch_of(&path), false, true),
+            };
+            if stale && git_branch.is_some() {
+                to_refresh.push(path.clone());
+            }
+
             listed.push(ListedProject {
                 name,
                 path: path.to_string_lossy().into_owned(),
@@ -393,9 +669,58 @@ impl Desktop {
                 last_opened,
                 git_branch,
                 git_dirty,
-                open,
+                open: is_open,
             });
         }
+
+        if !to_refresh.is_empty() {
+            let cache = self.git_cache.clone();
+            let limiter = self.git_probe_limiter.clone();
+            let notify_app = app.cloned();
+            for probe_path in to_refresh {
+                let cache = cache.clone();
+                let limiter = limiter.clone();
+                let notify_app = notify_app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let Ok(_permit) = limiter.acquire_owned().await else {
+                        return;
+                    };
+                    let path_for_probe = probe_path.clone();
+                    let Ok((branch, dirty)) =
+                        tauri::async_runtime::spawn_blocking(move || git_info(&path_for_probe))
+                            .await
+                    else {
+                        return;
+                    };
+                    let changed = {
+                        let mut map = locked(&cache);
+                        let prev = map.get(&probe_path);
+                        let changed = prev.is_none_or(|p| p.branch != branch || p.dirty != dirty);
+                        map.insert(
+                            probe_path.clone(),
+                            CachedGitStatus {
+                                branch: branch.clone(),
+                                dirty,
+                                updated_at: Instant::now(),
+                            },
+                        );
+                        changed
+                    };
+                    if changed && let Some(app) = notify_app {
+                        let _ = app.emit_to(
+                            EventTarget::labeled(START),
+                            "start-projects-updated",
+                            serde_json::json!({
+                                "path": probe_path.to_string_lossy(),
+                                "git_branch": branch,
+                                "git_dirty": dirty,
+                            }),
+                        );
+                    }
+                });
+            }
+        }
+
         listed
     }
 
@@ -443,11 +768,8 @@ impl Desktop {
     }
 
     fn host(&self, workspace: PathBuf, origin: String) -> Result<RemoteControl> {
-        if let Ok(config) = builder_config::Config::load(&self.config_home)
-            && let Ok(mut store) = builder_store::Store::open(&self.home)
-        {
-            builder_app::bootstrap::startup::expire_images(&mut store, &config);
-        }
+        // Off the synchronous open critical path: expire old images once in background.
+        self.schedule_image_expiry();
         RemoteControl::new(RemoteOptions {
             home: self.home.clone(),
             config_home: self.config_home.clone(),
@@ -479,13 +801,13 @@ pub fn page_of(app: &AppHandle, id: u32) -> Option<Webview> {
     app.get_webview(&format!("page-{id}"))
 }
 
-/// Tell a project's page that something happened; `areas/desktop.js` listens.
+/// Tell a project's page that something happened via Tauri's structured `Emitter`
+/// (bridged cleanly to `window.dispatchEvent(new CustomEvent('desktop', ...))`
+/// inside `introduction()`).
 pub fn tell(app: &AppHandle, id: u32, message: serde_json::Value) {
-    if let Some(page) = page_of(app, id) {
-        // JSON is JavaScript, so the message needs no further quoting.
-        let _ = page.eval(format!(
-            "window.dispatchEvent(new CustomEvent('desktop', {{ detail: {message} }}))"
-        ));
+    let label = format!("page-{id}");
+    if app.get_webview(&label).is_some() {
+        let _ = app.emit_to(EventTarget::webview(label), "desktop", message);
     }
 }
 
@@ -566,6 +888,54 @@ pub fn show_start(app: &AppHandle) {
     tauri::async_runtime::spawn(async move { start_window(&app).await });
 }
 
+fn start_init_script(preference: ThemePreference) -> String {
+    let mut script = String::from(
+        "(() => {\n\
+           const internals = window.__TAURI_INTERNALS__;\n\
+           if (internals && typeof internals.transformCallback === 'function') {\n\
+             const active = [];\n\
+             let tornDown = false;\n\
+             for (const ev of ['start-drag', 'start-projects-updated']) {\n\
+               const cb = internals.transformCallback(e => {\n\
+                 if (e && e.payload !== undefined) {\n\
+                   window.dispatchEvent(new CustomEvent(ev, { detail: e.payload }));\n\
+                 }\n\
+               });\n\
+               const entry = { ev, cb, id: null };\n\
+               active.push(entry);\n\
+               internals.invoke('plugin:event|listen', {\n\
+                 event: ev,\n\
+                 target: { kind: 'AnyLabel', label: 'start' },\n\
+                 handler: cb,\n\
+               }).then(eventId => {\n\
+                 if (tornDown) {\n\
+                   internals.invoke('plugin:event|unlisten', { event: ev, eventId }).catch(() => {});\n\
+                 } else {\n\
+                   entry.id = eventId;\n\
+                 }\n\
+               }).catch(() => {});\n\
+             }\n\
+             window.addEventListener('pagehide', () => {\n\
+               if (tornDown) return;\n\
+               tornDown = true;\n\
+               for (const entry of active) {\n\
+                 if (entry.id !== null) {\n\
+                   internals.invoke('plugin:event|unlisten', { event: entry.ev, eventId: entry.id }).catch(() => {});\n\
+                   entry.id = null;\n\
+                 }\n\
+                 internals.unregisterCallback?.(entry.cb);\n\
+               }\n\
+             }, { once: true });\n\
+           }\n\
+         })();",
+    );
+    if let Some(theme_script) = start_theme_script(preference.explicit_light()) {
+        script.push('\n');
+        script.push_str(&theme_script);
+    }
+    script
+}
+
 fn start_theme_script(light: Option<bool>) -> Option<String> {
     let light = light?;
     let theme = if light { "light" } else { "dark" };
@@ -585,29 +955,73 @@ fn start_theme_script(light: Option<bool>) -> Option<String> {
 }
 
 async fn start_window(app: &AppHandle) -> Option<Window> {
-    if app.get_window(START).is_none() {
-        let light = locked(&app.state::<Desktop>().saved).light;
-        let mut builder = tauri::WebviewWindowBuilder::new(app, START, WebviewUrl::default())
-            .title("Buildog")
-            .inner_size(START_SIZE.0, START_SIZE.1)
-            .min_inner_size(START_SMALLEST.0, START_SMALLEST.1)
-            .resizable(true)
-            .background_color(background(light.unwrap_or(false)))
-            .center();
-        if let Some(light) = light {
-            builder = builder.theme(Some(if light { Theme::Light } else { Theme::Dark }));
+    if let Some(existing) = app.get_window(START) {
+        app.state::<Desktop>().set_last_focused(None);
+        focus(&existing);
+        menu::sync_preview_state(app);
+        return Some(existing);
+    }
+
+    let preference = app.state::<Desktop>().theme_preference();
+    let is_light = preference.explicit_light().unwrap_or(false);
+    let revealed = Arc::new(AtomicBool::new(false));
+    let revealed_on_load = revealed.clone();
+    let app_for_load = app.clone();
+
+    let mut builder = tauri::WebviewWindowBuilder::new(app, START, WebviewUrl::default())
+        .title("Buildog")
+        .inner_size(START_SIZE.0, START_SIZE.1)
+        .min_inner_size(START_SMALLEST.0, START_SMALLEST.1)
+        .resizable(true)
+        .background_color(background(is_light))
+        // Hidden until first paint finishes so there is zero cold-start flash.
+        .visible(false)
+        .center()
+        .initialization_script(start_init_script(preference))
+        .on_page_load(move |window, load| {
+            if load.event() == PageLoadEvent::Finished
+                && !revealed_on_load.swap(true, Ordering::AcqRel)
+            {
+                app_for_load.state::<Desktop>().set_last_focused(None);
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+                menu::sync_preview_state(&app_for_load);
+            }
+        });
+    if let Some(light) = preference.explicit_light() {
+        builder = builder.theme(Some(if light { Theme::Light } else { Theme::Dark }));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder
+            .title_bar_style(tauri::TitleBarStyle::Transparent)
+            .hidden_title(true);
+    }
+    if let Some(effects) = vibrancy_effects(preference, is_light) {
+        builder = builder.effects(effects);
+    }
+
+    match builder.build() {
+        Ok(webview_window) => {
+            let fallback_window = webview_window.clone();
+            let app_for_fallback = app.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(SHOW_FALLBACK_TIMEOUT).await;
+                if !revealed.swap(true, Ordering::AcqRel) {
+                    app_for_fallback.state::<Desktop>().set_last_focused(None);
+                    let _ = fallback_window.show();
+                    let _ = fallback_window.set_focus();
+                }
+            });
         }
-        if let Some(script) = start_theme_script(light) {
-            builder = builder.initialization_script(script);
-        }
-        if let Err(error) = builder.build() {
+        Err(error) => {
             eprintln!("Could not open the window: {error}");
         }
     }
-    let window = app.get_window(START)?;
     app.state::<Desktop>().set_last_focused(None);
-    focus(&window);
-    Some(window)
+    menu::sync_preview_state(app);
+    app.get_window(START)
 }
 
 /// Ask for a folder and open it.
@@ -670,15 +1084,30 @@ async fn open_project(app: &AppHandle, path: &Path) -> Result<()> {
             saved.opened(&workspace);
         });
         menu::refresh(app);
+        menu::sync_preview_state(app);
         if let Some(start) = app.get_window(START) {
             let _ = start.close();
         }
         return Ok(());
     }
 
-    let port = locked(&desktop.saved)
-        .project(&workspace)
-        .and_then(|project| project.port);
+    let (port, saved_share, saved_preview_restore, preference) = {
+        let saved = locked(&desktop.saved);
+        let proj = saved.project(&workspace);
+        let restore = proj
+            .filter(|p| p.preview_open)
+            .and_then(|p| p.preview.clone());
+        let share = proj
+            .and_then(|p| p.share)
+            .unwrap_or(0.5)
+            .clamp(*preview::SHARES.start(), *preview::SHARES.end());
+        (
+            proj.and_then(|p| p.port),
+            share,
+            restore,
+            saved.theme_preference(),
+        )
+    };
     let listener = listen(port).await?;
     let port = listener.local_addr()?.port();
     let origin = Url::parse(&format!("http://{}:{port}/", Ipv4Addr::LOCALHOST))?;
@@ -692,9 +1121,15 @@ async fn open_project(app: &AppHandle, path: &Path) -> Result<()> {
         workspace: workspace.clone(),
         control,
         zoom: Mutex::new(1.0),
-        share: Mutex::new(0.5),
-        picking: AtomicBool::new(false),
+        share: Mutex::new(saved_share),
+        viewport: Mutex::new(ViewportState::default()),
+        split_seq: AtomicU64::new(0),
+        pick_nonce: Mutex::new(None),
+        telemetry_nonce: Mutex::new(None),
+        telemetry_times: Mutex::new(VecDeque::new()),
+        light_theme: AtomicBool::new(preference.explicit_light().unwrap_or(false)),
         waiting: AtomicUsize::new(0),
+        working_reported: AtomicBool::new(false),
         server: tauri::async_runtime::spawn(async move {
             let outcome = axum::serve(listener, router).await;
             if server_app.state::<Desktop>().project(id).is_none() {
@@ -733,9 +1168,24 @@ async fn open_project(app: &AppHandle, path: &Path) -> Result<()> {
     }
     desktop.save(|saved| saved.opened(&workspace).port = Some(port));
     menu::refresh(app);
+    menu::sync_preview_state(app);
     if let Some(start) = app.get_window(START) {
         let _ = start.close();
     }
+
+    // Quietly restore the preview pane if it was open last time and its local server is alive.
+    if let Some(saved_url) = saved_preview_restore {
+        let restore_app = app.clone();
+        let restore_project = project.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Ok(parsed) = preview::address(&saved_url)
+                && preview::is_reachable(&parsed).await
+            {
+                let _ = preview::open(&restore_app, &restore_project, parsed.as_str()).await;
+            }
+        });
+    }
+
     Ok(())
 }
 
@@ -751,33 +1201,80 @@ async fn listen(port: Option<u16>) -> Result<TcpListener> {
         .context("Could not open a local port")
 }
 
+fn available_monitor_rects(window: &Window) -> Vec<MonitorRect> {
+    window
+        .available_monitors()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|mon| {
+            let scale = mon.scale_factor();
+            let pos = mon.position().to_logical::<f64>(scale);
+            let size = mon.size().to_logical::<f64>(scale);
+            MonitorRect {
+                x: pos.x,
+                y: pos.y,
+                width: size.width,
+                height: size.height,
+            }
+        })
+        .collect()
+}
+
 fn open_window(app: &AppHandle, project: &Project, origin: &Url) -> Result<()> {
     let id = project.id;
-    let (size, light) = {
+    let (saved_bounds, fallback_size, preference) = {
         let desktop = app.state::<Desktop>();
         let saved = locked(&desktop.saved);
-        (saved.window.unwrap_or(DEFAULT_SIZE), saved.light)
+        (
+            saved.project(&project.workspace).and_then(|p| p.bounds),
+            saved.window.unwrap_or(DEFAULT_SIZE),
+            saved.theme_preference(),
+        )
     };
+    let is_light = preference.explicit_light().unwrap_or(false);
+    let initial_size = saved_bounds
+        .map(|b| (b.width.max(SMALLEST.0), b.height.max(SMALLEST.1)))
+        .unwrap_or(fallback_size);
+
     let mut builder = WindowBuilder::new(app, format!("project-{id}"))
         .title(project.name())
-        .inner_size(size.0, size.1)
+        .inner_size(initial_size.0, initial_size.1)
         .min_inner_size(SMALLEST.0, SMALLEST.1)
-        .background_color(background(light.unwrap_or(false)))
+        .background_color(background(is_light))
         // Shown once the page is there, so that no blank window flashes.
         .visible(false);
-    if let Some(light) = light {
+    if let Some(light) = preference.explicit_light() {
         builder = builder.theme(Some(if light { Theme::Light } else { Theme::Dark }));
     }
     #[cfg(target_os = "macos")]
-    let builder = builder.title_bar_style(tauri::TitleBarStyle::Transparent);
+    {
+        builder = builder
+            .title_bar_style(tauri::TitleBarStyle::Transparent)
+            .hidden_title(true);
+    }
+    if let Some(effects) = vibrancy_effects(preference, is_light) {
+        builder = builder.effects(effects);
+    }
     let window = builder.build()?;
+
+    // Validate and apply persisted per-project window bounds against live monitors.
+    if let Some(bounds) = saved_bounds {
+        let monitors = available_monitor_rects(&window);
+        if let Some(valid) = validate_window_bounds(bounds, &monitors, SMALLEST) {
+            let _ = window.set_size(LogicalSize::new(valid.width, valid.height));
+            let _ = window.set_position(LogicalPosition::new(valid.x, valid.y));
+        }
+    }
+
+    // Enable native macOS window tabbing (`NSWindow.tabbingMode = preferred`).
+    buildog_desktop_platform::configure_native_tabbing(&window, MACOS_TABBING_ID);
 
     let (own, downloads, shown) = (origin.clone(), app.clone(), window.clone());
     let revealed = Arc::new(AtomicBool::new(false));
     let revealed_on_load = revealed.clone();
     let page = WebviewBuilder::new(format!("page-{id}"), WebviewUrl::External(origin.clone()))
-        .initialization_script(introduction(project, light))
-        .background_color(background(light.unwrap_or(false)))
+        .initialization_script(introduction(project, preference))
+        .background_color(background(is_light))
         .auto_resize()
         // Tauri's own handler keeps a dropped file from the page, which takes
         // images for the next message. A file dropped elsewhere would replace
@@ -831,22 +1328,57 @@ fn open_window(app: &AppHandle, project: &Project, origin: &Url) -> Result<()> {
 }
 
 /// What the page knows before it starts. The presence of `buildogDesktop` is
-/// how it knows that it runs in this app.
-fn introduction(project: &Project, light: Option<bool>) -> String {
+/// how it knows that it runs in this app. Bridges Tauri's structured `Emitter`
+/// `"desktop"` events onto `window.dispatchEvent(new CustomEvent('desktop', ...))`
+/// so `web/src/lib/desktop.ts` remains 100% compatible without raw JSON-in-`eval`.
+fn introduction(project: &Project, preference: ThemePreference) -> String {
     let token = serde_json::json!(project.control.token());
+    let label = serde_json::json!(format!("page-{}", project.id));
     let mut script = format!(
         "Object.defineProperty(window, 'buildogDesktop', {{ value: Object.freeze({{ \
            token: {token}, \
-           invoke: (command, args) => window.__TAURI_INTERNALS__.invoke(command, args) }}) }});"
+           invoke: (command, args) => window.__TAURI_INTERNALS__.invoke(command, args) }}) }});\n\
+         (() => {{\n\
+           const internals = window.__TAURI_INTERNALS__;\n\
+           if (internals && typeof internals.transformCallback === 'function') {{\n\
+             const cb = internals.transformCallback(event => {{\n\
+               if (event && event.payload) {{\n\
+                 window.dispatchEvent(new CustomEvent('desktop', {{ detail: event.payload }}));\n\
+               }}\n\
+             }});\n\
+             let listenerId = null;\n\
+             let tornDown = false;\n\
+             internals.invoke('plugin:event|listen', {{\n\
+               event: 'desktop',\n\
+               target: {{ kind: 'Webview', label: {label} }},\n\
+               handler: cb,\n\
+             }}).then(eventId => {{\n\
+               if (tornDown) {{\n\
+                 internals.invoke('plugin:event|unlisten', {{ event: 'desktop', eventId }}).catch(() => {{}});\n\
+               }} else {{\n\
+                 listenerId = eventId;\n\
+               }}\n\
+             }}).catch(() => {{}});\n\
+             window.addEventListener('pagehide', () => {{\n\
+               if (tornDown) return;\n\
+               tornDown = true;\n\
+               if (listenerId !== null) {{\n\
+                 internals.invoke('plugin:event|unlisten', {{ event: 'desktop', eventId: listenerId }}).catch(() => {{}});\n\
+                 listenerId = null;\n\
+               }}\n\
+               internals.unregisterCallback?.(cb);\n\
+             }}, {{ once: true }});\n\
+           }}\n\
+         }})();"
     );
-    if let Some(light) = light {
+    if let Some(light) = preference.explicit_light() {
         // The page keeps its theme by address, and each project has its own. A
         // window starts with the theme chosen last in any of them.
         let theme = if light { "light" } else { "dark" };
         script.push_str(&format!(
-            "if (!sessionStorage.getItem('themed')) {{ \
+            "\nif (!sessionStorage.getItem('themed')) {{ \
                sessionStorage.setItem('themed', '1'); \
-               localStorage.setItem('buildog-remote-theme', '{theme}'); }}"
+               try {{ localStorage.setItem('buildog-remote-theme', '{theme}'); }} catch {{}} }}"
         ));
     }
     script
@@ -862,9 +1394,9 @@ pub fn open_outside(url: &Url) {
 }
 
 fn forward_start_drag(app: &AppHandle, drag: &DragDropEvent) {
-    let Some(start) = app.get_webview(START) else {
+    if app.get_webview(START).is_none() {
         return;
-    };
+    }
     let detail = match drag {
         DragDropEvent::Enter { paths, .. } => {
             let list: Vec<_> = paths.iter().map(|p| p.to_string_lossy()).collect();
@@ -878,9 +1410,33 @@ fn forward_start_drag(app: &AppHandle, drag: &DragDropEvent) {
         DragDropEvent::Leave => serde_json::json!({ "type": "leave" }),
         _ => return,
     };
-    let _ = start.eval(format!(
-        "window.dispatchEvent(new CustomEvent('start-drag', {{ detail: {detail} }}))"
-    ));
+    let _ = app.emit_to(EventTarget::labeled(START), "start-drag", detail);
+}
+
+fn record_window_bounds(desktop: &Desktop, project: &Project, window: &Window) {
+    if window.is_fullscreen().unwrap_or(false) || window.is_minimized().unwrap_or(false) {
+        return;
+    }
+    let (Ok(size), Ok(scale)) = (window.inner_size(), window.scale_factor()) else {
+        return;
+    };
+    let logical_size = size.to_logical::<f64>(scale);
+    if logical_size.width < SMALLEST.0 || logical_size.height < SMALLEST.1 {
+        return;
+    }
+    let mut saved = locked(&desktop.saved);
+    saved.window = Some((logical_size.width, logical_size.height));
+    if let Ok(pos) = window.outer_position() {
+        let logical_pos = pos.to_logical::<f64>(scale);
+        if let Some(entry) = saved.project_mut(&project.workspace) {
+            entry.bounds = Some(WindowBounds {
+                x: logical_pos.x,
+                y: logical_pos.y,
+                width: logical_size.width,
+                height: logical_size.height,
+            });
+        }
+    }
 }
 
 pub fn on_window_event(window: &Window, event: &WindowEvent) {
@@ -888,7 +1444,10 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
     if label == START {
         match event {
             WindowEvent::DragDrop(drag) => forward_start_drag(app, drag),
-            WindowEvent::Focused(true) => app.state::<Desktop>().set_last_focused(None),
+            WindowEvent::Focused(true) => {
+                app.state::<Desktop>().set_last_focused(None);
+                menu::sync_preview_state(app);
+            }
             _ => {}
         }
         return;
@@ -900,15 +1459,14 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
     match event {
         WindowEvent::Focused(true) => {
             desktop.set_last_focused(Some(project.id));
+            menu::sync_preview_state(app);
         }
         WindowEvent::Resized(_) => {
-            if let (Ok(size), Ok(scale)) = (window.inner_size(), window.scale_factor())
-                && !window.is_fullscreen().unwrap_or(false)
-                && !window.is_minimized().unwrap_or(false)
-            {
-                let size = size.to_logical::<f64>(scale);
-                locked(&desktop.saved).window = Some((size.width, size.height));
-            }
+            record_window_bounds(&desktop, &project, window);
+            preview::relayout(app, &project);
+        }
+        WindowEvent::Moved(_) => {
+            record_window_bounds(&desktop, &project, window);
         }
         WindowEvent::CloseRequested { api, .. } if project.control.is_working() => {
             api.prevent_close();
@@ -924,6 +1482,8 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
             locked(&desktop.projects).remove(&project.id);
             desktop.clear_last_focused_if(project.id);
             desktop.save(|_| ());
+            menu::sync_preview_state(app);
+            tray::refresh(app);
             let stopping = tauri::async_runtime::spawn(async move { project.stop().await });
             desktop.record_closing(stopping);
         }
@@ -1016,6 +1576,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dark_background_matches_studio_bg_token() {
+        assert_eq!(background(false), Color(0x09, 0x0b, 0x10, 0xff));
+        assert_eq!(background(true), Color(0xf6, 0xf7, 0xfb, 0xff));
+    }
+
+    #[test]
     fn a_label_names_its_project() {
         assert_eq!(id_of("project-3"), Some(3));
         assert_eq!(id_of("page-12"), Some(12));
@@ -1023,6 +1589,75 @@ mod tests {
         assert_eq!(id_of("start"), None);
         assert_eq!(id_of("other-1"), None);
         assert_eq!(id_of("page-x"), None);
+    }
+
+    #[test]
+    fn window_bounds_validation_clamps_and_rejects_offscreen_monitors() {
+        let primary = MonitorRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1512.0,
+            height: 982.0,
+        };
+        let valid = WindowBounds {
+            x: 100.0,
+            y: 80.0,
+            width: 1280.0,
+            height: 840.0,
+        };
+        assert_eq!(
+            validate_window_bounds(valid, &[primary], SMALLEST),
+            Some(valid)
+        );
+
+        // Disconnected external monitor at x = 2560 is rejected cleanly.
+        let offscreen = WindowBounds {
+            x: 2560.0,
+            y: 100.0,
+            width: 1280.0,
+            height: 840.0,
+        };
+        assert_eq!(
+            validate_window_bounds(offscreen, &[primary], SMALLEST),
+            None
+        );
+
+        // Oversized window gets clamped to monitor dimensions.
+        let huge = WindowBounds {
+            x: 0.0,
+            y: 0.0,
+            width: 3000.0,
+            height: 2000.0,
+        };
+        let clamped = validate_window_bounds(huge, &[primary], SMALLEST).unwrap();
+        assert_eq!(clamped.width, 1512.0);
+        assert_eq!(clamped.height, 982.0);
+    }
+
+    #[test]
+    fn split_seq_guard_drops_stale_or_duplicate_frames() {
+        let last = AtomicU64::new(0);
+        assert!(accept_split_seq(&last, 1));
+        assert!(!accept_split_seq(&last, 1));
+        assert!(accept_split_seq(&last, 5));
+        assert!(!accept_split_seq(&last, 3));
+        assert!(!accept_split_seq(&last, 5));
+        assert!(accept_split_seq(&last, 6));
+    }
+
+    #[test]
+    fn pick_nonce_gates_preview_picked_and_rejects_wrong_or_replayed_nonces() {
+        let slot = Mutex::new(None);
+        assert!(!consume_pick_nonce(&slot, "abc"));
+        assert!(!consume_pick_nonce(&slot, ""));
+
+        *locked(&slot) = Some("nonce-123".to_owned());
+        assert!(!consume_pick_nonce(&slot, "wrong"));
+        assert!(!consume_pick_nonce(&slot, ""));
+        // Wrong nonce did not disarm the valid nonce.
+        assert!(consume_pick_nonce(&slot, "nonce-123"));
+        // Replay fails once consumed.
+        assert!(!consume_pick_nonce(&slot, "nonce-123"));
     }
 
     #[test]
@@ -1034,8 +1669,6 @@ mod tests {
             assert_ne!(second.local_addr().unwrap().port(), port);
             drop(second);
             drop(first);
-            // A program another test is starting can hold the closed socket for
-            // a moment, so the port may not be free at once.
             let mut again = listen(Some(port)).await.unwrap();
             for _ in 0..100 {
                 if again.local_addr().unwrap().port() == port {
@@ -1070,11 +1703,8 @@ mod tests {
     #[test]
     fn git_branch_detection_reads_standard_heads_worktrees_and_detached_commits() {
         let root = tempfile::tempdir().unwrap();
-
-        // Non-git folder
         assert_eq!(git_branch_of(root.path()), None);
 
-        // Standard .git/HEAD with nested branch name
         let repo = root.path().join("repo");
         std::fs::create_dir_all(repo.join(".git")).unwrap();
         std::fs::write(
@@ -1087,7 +1717,6 @@ mod tests {
             Some("swarm/desktop-native".to_owned())
         );
 
-        // Subdirectory inside a repo resolves its enclosing .git
         let nested = repo.join("crates/core");
         std::fs::create_dir_all(&nested).unwrap();
         assert_eq!(
@@ -1095,7 +1724,6 @@ mod tests {
             Some("swarm/desktop-native".to_owned())
         );
 
-        // Detached HEAD commit SHA
         std::fs::write(
             repo.join(".git/HEAD"),
             "70d205c2aabbccddeeff00112233445566778899\n",
@@ -1103,7 +1731,6 @@ mod tests {
         .unwrap();
         assert_eq!(git_branch_of(&repo), Some("70d205c".to_owned()));
 
-        // Worktree .git file pointing to a separate gitdir
         let gitdir = root.path().join("worktree-gitdir");
         let worktree = root.path().join("worktree");
         std::fs::create_dir_all(&gitdir).unwrap();
@@ -1159,34 +1786,16 @@ mod tests {
             dunce::canonicalize(workspace.join("src/lib.rs")).unwrap()
         );
 
-        // Parent traversal and outside absolute paths are rejected.
         assert!(resolve_reveal_target(&workspace, Some("../secret.txt")).is_err());
         assert!(resolve_reveal_target(&workspace, Some(&outside.to_string_lossy())).is_err());
         assert!(resolve_reveal_target(&workspace, Some("src/missing.rs")).is_err());
 
-        // Symlink inside workspace pointing outside workspace is rejected.
         #[cfg(unix)]
         {
             let link = workspace.join("src/escape_link.txt");
             std::os::unix::fs::symlink(&outside, &link).unwrap();
             assert!(resolve_reveal_target(&workspace, Some("src/escape_link.txt")).is_err());
         }
-    }
-
-    #[test]
-    fn pick_flag_gates_preview_picked_until_explicitly_enabled() {
-        let picking = AtomicBool::new(false);
-        assert!(!consume_pick_flag(&picking));
-
-        set_picking_flag(&picking, true);
-        assert!(consume_pick_flag(&picking));
-        // A second unprompted pick is ignored once consumed.
-        assert!(!consume_pick_flag(&picking));
-
-        // Cancelling or navigating clears the flag so subsequent picks are ignored.
-        set_picking_flag(&picking, true);
-        set_picking_flag(&picking, false);
-        assert!(!consume_pick_flag(&picking));
     }
 
     #[test]
@@ -1214,32 +1823,24 @@ mod tests {
 
     #[test]
     fn front_project_tracks_multi_window_focus_and_blocks_launcher_bleed() {
-        // Launcher focused blocks shortcuts even with one background project.
         assert_eq!(resolve_front_project(true, true, None, None, &[1]), None);
         assert_eq!(
             resolve_front_project(true, true, Some(1), Some(1), &[1]),
             None
         );
-
-        // Launcher open and focused last: menu steals focus -> still None.
         assert_eq!(resolve_front_project(true, false, None, None, &[1]), None);
-
-        // Two projects open, menu bar steals live focus -> falls back to last_focused.
         assert_eq!(
             resolve_front_project(false, false, None, Some(2), &[1, 2]),
             Some(2)
         );
-        // Live focus overrides stale last_focused.
         assert_eq!(
             resolve_front_project(false, false, Some(1), Some(2), &[1, 2]),
             Some(1)
         );
-        // Destroyed last_focused is ignored.
         assert_eq!(
             resolve_front_project(false, false, None, Some(99), &[1, 2]),
             None
         );
-        // Single project without launcher still resolves before first focus event.
         assert_eq!(
             resolve_front_project(false, false, None, None, &[7]),
             Some(7)
@@ -1255,5 +1856,47 @@ mod tests {
         let dark = start_theme_script(Some(false)).unwrap();
         assert!(dark.contains("buildog-remote-theme', 'dark'"));
         assert!(dark.contains("setAttribute('data-theme', 'dark')"));
+    }
+
+    #[test]
+    fn event_target_json_matches_init_script_contract() {
+        let target = serde_json::to_value(EventTarget::webview("page-7")).unwrap();
+        assert_eq!(
+            target,
+            serde_json::json!({ "kind": "Webview", "label": "page-7" })
+        );
+        let start_target = serde_json::to_value(EventTarget::labeled(START)).unwrap();
+        assert_eq!(
+            start_target,
+            serde_json::json!({ "kind": "AnyLabel", "label": "start" })
+        );
+    }
+
+    #[test]
+    fn start_init_script_cleans_up_event_listeners_on_pagehide() {
+        let script = start_init_script(ThemePreference::System);
+        assert!(script.contains("plugin:event|listen"));
+        assert!(script.contains("plugin:event|unlisten"));
+        assert!(script.contains("pagehide"));
+    }
+
+    #[test]
+    fn capabilities_grant_transparent_titlebar_drag_and_maximize() {
+        for raw in [
+            include_str!("../capabilities/start.json"),
+            include_str!("../capabilities/page.json"),
+        ] {
+            let cap: serde_json::Value = serde_json::from_str(raw).unwrap();
+            let perms: Vec<&str> = cap["permissions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect();
+            assert!(perms.contains(&"core:window:allow-start-dragging"));
+            assert!(perms.contains(&"core:window:allow-internal-toggle-maximize"));
+            assert!(perms.contains(&"core:event:allow-listen"));
+            assert!(perms.contains(&"core:event:allow-unlisten"));
+        }
     }
 }

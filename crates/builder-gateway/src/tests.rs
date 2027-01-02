@@ -39,6 +39,8 @@ async fn cancelled_proxy_releases_capacity_without_replaying_the_request() {
         owner: "user".into(),
         token_hash,
         outgoing,
+        events: broadcast::channel(16).0,
+        sse_subscribers: Arc::new(AtomicUsize::new(0)),
     });
 
     // More cancellations than the registry capacity must leave room for a
@@ -817,6 +819,8 @@ async fn proxy_rejects_connection_whose_device_id_does_not_match_enrolled_device
         owner: "user".into(),
         token_hash: token_hash.clone(),
         outgoing,
+        events: broadcast::channel(16).0,
+        sse_subscribers: Arc::new(AtomicUsize::new(0)),
     });
     let request = Request::builder()
         .method("GET")
@@ -836,6 +840,8 @@ async fn proxy_rejects_connection_whose_device_id_does_not_match_enrolled_device
         owner: "user".into(),
         token_hash: security::hash(&security::secret()),
         outgoing: outgoing_rotated,
+        events: broadcast::channel(16).0,
+        sse_subscribers: Arc::new(AtomicUsize::new(0)),
     });
     let request = Request::builder()
         .method("GET")
@@ -892,6 +898,8 @@ async fn install_connection_fails_only_older_generations_and_keeps_active_genera
             owner: "owner".into(),
             token_hash: token_hash.clone(),
             outgoing: tx1,
+            events: broadcast::channel(16).0,
+            sse_subscribers: Arc::new(AtomicUsize::new(0)),
         },
     ));
     shared.pending.lock().unwrap().insert(
@@ -916,6 +924,8 @@ async fn install_connection_fails_only_older_generations_and_keeps_active_genera
             owner: "owner".into(),
             token_hash: token_hash.clone(),
             outgoing: tx2,
+            events: broadcast::channel(16).0,
+            sse_subscribers: Arc::new(AtomicUsize::new(0)),
         },
     ));
     // A stale host with a rotated token hash or different device_id is refused
@@ -928,6 +938,8 @@ async fn install_connection_fails_only_older_generations_and_keeps_active_genera
             owner: "owner".into(),
             token_hash: security::hash(&security::secret()),
             outgoing: tx_stale,
+            events: broadcast::channel(16).0,
+            sse_subscribers: Arc::new(AtomicUsize::new(0)),
         },
     ));
     assert!(rx_old.try_recv().is_err());
@@ -1711,5 +1723,275 @@ async fn gateway_get_requests_reject_foreign_and_duplicate_origin_headers() {
         );
     }
 
+    server.abort();
+}
+
+#[tokio::test]
+async fn gateway_serves_web_assets_with_etag_304_gzip_and_cache_policy() {
+    let (_data, origin, server) = start().await;
+    let client = Client::new();
+
+    let index = client.get(&origin).send().await.unwrap();
+    assert_eq!(index.status(), StatusCode::OK);
+    assert_eq!(index.headers()["cache-control"], "no-store");
+    let etag = index.headers()["etag"].to_str().unwrap().to_owned();
+    assert!(etag.starts_with('"') && etag.ends_with('"'));
+
+    let not_modified = client
+        .get(&origin)
+        .header("if-none-match", &etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(not_modified.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(not_modified.headers()["cache-control"], "no-store");
+
+    let js_gz = client
+        .get(format!("{origin}/js/app.js"))
+        .header("accept-encoding", "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(js_gz.status(), StatusCode::OK);
+    assert_eq!(js_gz.headers()["content-encoding"], "gzip");
+    assert_eq!(js_gz.headers()["vary"], "accept-encoding");
+    let compressed = js_gz.bytes().await.unwrap();
+    assert_eq!(&compressed[..3], &[0x1f, 0x8b, 0x08]);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn gateway_relays_live_sse_events_and_falls_back_501_for_legacy_hosts() {
+    let (_data, origin, server) = start().await;
+    let client = Client::new();
+    let code = invitation(&client, &origin).await;
+    let socket_url = origin.replace("http://", "ws://") + "/api/gateway/connect";
+    let (mut host, _) = connect_async(&socket_url).await.unwrap();
+    host.send(ClientMessage::Text(
+        serde_json::to_string(&HostMessage::Hello {
+            protocol: PROTOCOL_VERSION,
+            device_id: Uuid::new_v4().to_string(),
+            device_name: "stream host".into(),
+            credential: Credential::Enroll { code },
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let _ = host.next().await.unwrap().unwrap();
+
+    // 1. Live streaming host answers EventSubscribe with status + delta frames.
+    let sse_client = client.clone();
+    let sse_origin = origin.clone();
+    let browser = tokio::spawn(async move {
+        sse_client
+            .get(format!("{sse_origin}/api/events"))
+            .header("Remote-User", "owner")
+            .header("Last-Event-ID", "10")
+            .send()
+            .await
+            .unwrap()
+    });
+    let sub: GatewayMessage = serde_json::from_str(
+        host.next()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap()
+            .as_str(),
+    )
+    .unwrap();
+    assert!(matches!(
+        sub,
+        GatewayMessage::EventSubscribe {
+            last_event_id: Some(ref id),
+        } if id == "10"
+    ));
+    host.send(ClientMessage::Text(
+        serde_json::to_string(&HostMessage::Event {
+            id: Some("11".into()),
+            event: "delta".into(),
+            data: r#"{"seq":11,"field":"preview","append":"hi"}"#.into(),
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    let mut resp = browser.await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["x-accel-buffering"], "no");
+    assert!(
+        resp.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/event-stream")
+    );
+    let chunk = tokio::time::timeout(Duration::from_secs(2), resp.chunk())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let text = String::from_utf8_lossy(&chunk);
+    assert!(text.contains("event: delta"), "{text}");
+    assert!(text.contains("id: 11"), "{text}");
+    assert!(text.contains("\"append\":\"hi\""), "{text}");
+
+    // Dropping the last browser SSE client sends EventUnsubscribe to the host.
+    drop(resp);
+    let unsub: GatewayMessage = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(Ok(ClientMessage::Text(text))) = host.next().await {
+                break serde_json::from_str(&text).unwrap();
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(unsub, GatewayMessage::EventUnsubscribe));
+
+    // 2. Multi-tab join: a second subscriber joining an active stream sends
+    //    `last_event_id: None` so existing tabs stay in sync and unsubscribe
+    //    fires only after the last tab disconnects.
+    let tab1_req = tokio::spawn({
+        let client = client.clone();
+        let origin = origin.clone();
+        async move {
+            client
+                .get(format!("{origin}/api/events"))
+                .header("Remote-User", "owner")
+                .header("Last-Event-ID", "10")
+                .send()
+                .await
+                .unwrap()
+        }
+    });
+    let sub1: GatewayMessage = serde_json::from_str(
+        host.next()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap()
+            .as_str(),
+    )
+    .unwrap();
+    assert!(matches!(
+        sub1,
+        GatewayMessage::EventSubscribe {
+            last_event_id: Some(ref id),
+        } if id == "10"
+    ));
+    host.send(ClientMessage::Text(
+        serde_json::to_string(&HostMessage::Event {
+            id: Some("11".into()),
+            event: "status".into(),
+            data: r#"{"workspace":"w"}"#.into(),
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let mut tab1 = tab1_req.await.unwrap();
+    assert_eq!(tab1.status(), StatusCode::OK);
+    let _ = tab1.chunk().await.unwrap().unwrap();
+
+    let tab2_req = tokio::spawn({
+        let client = client.clone();
+        let origin = origin.clone();
+        async move {
+            client
+                .get(format!("{origin}/api/events"))
+                .header("Remote-User", "owner")
+                .header("Last-Event-ID", "99")
+                .send()
+                .await
+                .unwrap()
+        }
+    });
+    let sub2: GatewayMessage = serde_json::from_str(
+        host.next()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap()
+            .as_str(),
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            sub2,
+            GatewayMessage::EventSubscribe {
+                last_event_id: None
+            }
+        ),
+        "second subscriber must request full status resync, got {sub2:?}"
+    );
+    host.send(ClientMessage::Text(
+        serde_json::to_string(&HostMessage::Event {
+            id: Some("12".into()),
+            event: "status".into(),
+            data: r#"{"workspace":"w","synced":true}"#.into(),
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let mut tab2 = tab2_req.await.unwrap();
+    assert_eq!(tab2.status(), StatusCode::OK);
+    let tab1_sync = String::from_utf8_lossy(&tab1.chunk().await.unwrap().unwrap()).into_owned();
+    let tab2_sync = String::from_utf8_lossy(&tab2.chunk().await.unwrap().unwrap()).into_owned();
+    assert!(tab1_sync.contains("\"synced\":true"), "{tab1_sync}");
+    assert!(tab2_sync.contains("\"synced\":true"), "{tab2_sync}");
+
+    // Dropping Tab 1 while Tab 2 remains open must NOT unsubscribe the host.
+    drop(tab1);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(120), host.next())
+            .await
+            .is_err(),
+        "must not send EventUnsubscribe while another subscriber is still connected"
+    );
+    // Dropping Tab 2 (the last subscriber) sends EventUnsubscribe.
+    drop(tab2);
+    let final_unsub: GatewayMessage = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(Ok(ClientMessage::Text(text))) = host.next().await {
+                break serde_json::from_str(&text).unwrap();
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(final_unsub, GatewayMessage::EventUnsubscribe));
+
+    // 3. Legacy host that ignores EventSubscribe yields a clean 501 fallback.
+    let legacy_req = tokio::spawn({
+        let client = client.clone();
+        let origin = origin.clone();
+        async move {
+            client
+                .get(format!("{origin}/api/events"))
+                .header("Remote-User", "owner")
+                .send()
+                .await
+                .unwrap()
+        }
+    });
+    let _ = host.next().await.unwrap().unwrap();
+    let legacy_resp = tokio::time::timeout(Duration::from_secs(4), legacy_req)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(legacy_resp.status(), StatusCode::NOT_IMPLEMENTED);
+
+    drop(host);
     server.abort();
 }

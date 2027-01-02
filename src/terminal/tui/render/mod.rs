@@ -1,5 +1,6 @@
 //! Lays out the full-screen workspace: one column with the header, the
-//! conversation, the composer and the footer, and a sidebar beside all of it.
+//! conversation, the composer and the footer, and a drag-resizable sidebar
+//! beside all of it, paired with an interned `OSC 8` [`HyperlinkLayer`].
 
 pub mod cache;
 pub mod composer;
@@ -10,14 +11,17 @@ pub mod transcript;
 pub mod welcome;
 
 use super::markdown_lines::fit_cells;
-use super::state::{HitRegion, TuiState};
-use crate::terminal::ui::theme::{ColorDepth, Polarity, Theme};
+use super::screen::HyperlinkLayer;
+use super::state::{HitRegion, TextSelection, TuiState};
+use crate::terminal::ui::{
+    fx::apply_traveling_shimmer,
+    theme::{ColorDepth, Polarity, Theme},
+};
 use grid::{Ink, put, put_right};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color as RColor, Modifier, Style as RStyle};
 use ratatui::text::{Line, Span};
-use tachyonfx::{Duration as FxDuration, EffectRenderer, Interpolation, fx};
 use transcript::TranscriptView;
 
 /// Output of a full-screen render pass.
@@ -25,13 +29,27 @@ use transcript::TranscriptView;
 pub struct FrameOutput {
     pub cursor: Option<(u16, u16)>,
     pub transcript: TranscriptView,
+    pub transcript_area: Rect,
     pub hit_regions: Vec<HitRegion>,
     pub dock_height: u16,
 }
 
-/// Render the entire full-screen workspace into `buf`.
+/// Render the entire full-screen workspace into `buf` (discarding links).
 pub fn render_workspace(state: &TuiState, buf: &mut Buffer, styled: bool) -> FrameOutput {
+    let mut links = HyperlinkLayer::new(*buf.area());
+    render_workspace_with_links(state, buf, &mut links, styled)
+}
+
+/// Render the entire full-screen workspace into `buf` and populate `links`
+/// with interned `OSC 8` hyperlink spans.
+pub fn render_workspace_with_links(
+    state: &TuiState,
+    buf: &mut Buffer,
+    links: &mut HyperlinkLayer,
+    styled: bool,
+) -> FrameOutput {
     let area = *buf.area();
+    links.reset(area);
     if area.width == 0 || area.height == 0 {
         return FrameOutput::default();
     }
@@ -45,19 +63,22 @@ pub fn render_workspace(state: &TuiState, buf: &mut Buffer, styled: bool) -> Fra
     if grid::is_tiny(area.width, area.height) {
         let cursor = composer::render_compact(state, area, buf, ink);
         // A question is never asked unseen.
-        let cursor = modals::render_active_modal(state, area, buf, theme, ink).or(cursor);
+        let cursor =
+            modals::render_active_modal(state, area, buf, links, theme, ink, &mut hit_regions)
+                .or(cursor);
         return FrameOutput {
             cursor,
             transcript: TranscriptView {
                 height: 1,
                 ..TranscriptView::default()
             },
+            transcript_area: Rect::default(),
             hit_regions,
             dock_height: area.height,
         };
     }
 
-    let (main, side) = grid::panes(area, state.sidebar_open);
+    let (main, side) = grid::panes_with_width(area, state.sidebar_open, state.sidebar_width);
     let header_rows = grid::header_rows(area.height);
     let below_header = Rect {
         y: main.y + header_rows,
@@ -74,16 +95,21 @@ pub fn render_workspace(state: &TuiState, buf: &mut Buffer, styled: bool) -> Fra
     render_header(state, title_row, side.is_none(), buf, ink);
 
     let transcript = if state.transcript.is_empty() {
-        welcome::render_welcome(body, buf, theme, ink);
+        let welcome_ms = state
+            .welcome_started_at
+            .elapsed()
+            .as_millis()
+            .min(u128::from(u32::MAX)) as u32;
+        welcome::render_welcome(body, buf, theme, ink, welcome_ms);
         TranscriptView {
             height: usize::from(body.height).max(1),
             ..TranscriptView::default()
         }
     } else {
-        transcript::render_transcript(state, body, buf, theme, ink)
+        transcript::render_transcript(state, body, buf, links, theme, ink, &mut hit_regions)
     };
     if let Some(side) = side {
-        sidebar::render_sidebar(state, side, title_row.y, buf, ink);
+        sidebar::render_sidebar(state, side, title_row.y, buf, links, ink, &mut hit_regions);
     }
 
     let dock_area = Rect {
@@ -98,12 +124,48 @@ pub fn render_workspace(state: &TuiState, buf: &mut Buffer, styled: bool) -> Fra
         shimmer(state, buf, live, theme);
     }
 
-    let modal_cursor = modals::render_active_modal(state, area, buf, theme, ink);
+    if let Some(sel) = state.selection
+        && sel.active
+        && sel.is_non_empty()
+    {
+        paint_selection_overlay(buf, body, sel, ink);
+    }
+
+    let modal_cursor =
+        modals::render_active_modal(state, area, buf, links, theme, ink, &mut hit_regions);
     FrameOutput {
         cursor: modal_cursor.or(cursor),
         transcript,
+        transcript_area: body,
         hit_regions,
         dock_height: dock.height(),
+    }
+}
+
+fn paint_selection_overlay(buf: &mut Buffer, bounds: Rect, sel: TextSelection, ink: Ink) {
+    let ((sx, sy), (ex, ey)) = sel.ordered();
+    let clipped = buf.area().intersection(bounds);
+    for y in sy.max(clipped.top())..=ey.min(clipped.bottom().saturating_sub(1)) {
+        let row_start = if y == sy {
+            sx.max(clipped.left())
+        } else {
+            clipped.left()
+        };
+        let row_end = if y == ey {
+            ex.min(clipped.right().saturating_sub(1))
+        } else {
+            clipped.right().saturating_sub(1)
+        };
+        for x in row_start..=row_end {
+            if let Some(cell) = buf.cell_mut((x, y)) {
+                if ink.styled {
+                    cell.set_bg(ink.selected_bg);
+                    cell.set_fg(ink.selected);
+                } else {
+                    cell.set_style(cell.style().add_modifier(Modifier::REVERSED));
+                }
+            }
+        }
     }
 }
 
@@ -203,19 +265,18 @@ fn render_header(state: &TuiState, row: Rect, meter: bool, buf: &mut Buffer, ink
     put_right(buf, row, right);
 }
 
-/// A slow wave of light over the word that says what is being done.
+/// Directional per-cell traveling shimmer wave sweeping across the working label.
 fn shimmer(state: &TuiState, buf: &mut Buffer, label: Rect, theme: Theme) {
     if theme.depth != ColorDepth::TrueColor {
         return;
     }
-    let shift = if theme.polarity == Polarity::Dark {
-        [12.0, 8.0, 10.0]
-    } else {
-        [8.0, 6.0, -6.0]
-    };
-    let mut effect = fx::hsl_shift_fg(shift, (800, Interpolation::SineInOut));
-    let phase = FxDuration::from_millis(state.elapsed_ms() % 800);
-    buf.render_effect(&mut effect, label, phase);
+    apply_traveling_shimmer(
+        buf,
+        label,
+        state.elapsed_ms(),
+        theme.palette.accent.rgb,
+        theme.polarity == Polarity::Dark,
+    );
 }
 
 /// Fill every cell inside `rect` with background `bg` (clearing symbols to space).

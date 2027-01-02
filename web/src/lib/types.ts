@@ -735,10 +735,36 @@ export interface PageReadyResponse {
   preview?: string | null;
   last_preview?: string | null;
   update?: string | null;
+  update_body?: string | null;
+  theme?: 'system' | 'dark' | 'light' | null;
+}
+
+export interface PreviewServiceInfo {
+  url: string;
+  port: number;
+  title: string | null;
 }
 
 export interface PreviewDetectPortsResponse {
   urls: string[];
+  services?: PreviewServiceInfo[];
+}
+
+export type PreviewViewportPreset = 'responsive' | 'desktop' | 'tablet' | 'mobile';
+
+export interface PreviewViewportResponse {
+  preset: PreviewViewportPreset;
+  width: number | null;
+  height: number | null;
+}
+
+export type HapticKind = 'selection' | 'impact' | 'success';
+
+export interface PickedElementBoxModel {
+  margin?: [number, number, number, number] | number[] | string;
+  border?: [number, number, number, number] | number[] | string;
+  padding?: [number, number, number, number] | number[] | string;
+  content?: [number, number] | number[] | string;
 }
 
 export interface PickedElement {
@@ -746,9 +772,41 @@ export interface PickedElement {
   tag?: string;
   text?: string;
   component?: string;
+  component_chain?: string[];
+  box_model?: PickedElementBoxModel;
   source?: string;
   size?: string;
   file?: string | null;
+}
+
+export interface PreviewConsoleEvent {
+  type: 'preview-console';
+  kind?: 'preview-console';
+  level: 'error' | 'warn';
+  message: string;
+  stack?: string | null;
+  url: string;
+  timestamp: number;
+}
+
+export interface PreviewNetworkErrorEvent {
+  type: 'preview-network-error';
+  kind?: 'preview-network-error';
+  url: string;
+  status: number;
+  method: string;
+  message?: string | null;
+  timestamp: number;
+}
+
+export interface UpdateProgressEvent {
+  type: 'update-progress';
+  version: string;
+  body?: string | null;
+  downloaded: number;
+  total: number | null;
+  phase: 'downloading' | 'ready' | 'error';
+  error?: string | null;
 }
 
 export type DesktopEventDetail =
@@ -756,7 +814,66 @@ export type DesktopEventDetail =
   | { type: 'preview-toggle' }
   | { type: 'preview-reload' }
   | { type: 'preview'; url: string | null }
-  | { type: 'picked'; url: string; element: PickedElement }
+  | {
+      type: 'picked';
+      url: string;
+      element: PickedElement;
+      elements?: PickedElement[];
+    }
   | { type: 'pick-ended' }
   | { type: 'notice'; text: string }
-  | { type: 'update'; version: string | null };
+  | { type: 'update'; version: string | null; body?: string | null }
+  | PreviewConsoleEvent
+  | PreviewNetworkErrorEvent
+  | UpdateProgressEvent;
+
+// ----------------------------------------------------------------------------
+// Typed Delta SSE Frames (`/api/events`)
+// ----------------------------------------------------------------------------
+
+export interface SseDeltaEvent {
+  seq: number;
+  session: string;
+  run_id: string;
+  field: 'preview' | 'thinking';
+  append?: string;
+  reset?: boolean;
+  limited?: boolean;
+}
+
+export interface SseRunStateEvent {
+  seq: number;
+  session: string;
+  run_id: string;
+  state: Partial<RunSnapshot>;
+}
+
+export interface SseTranscriptDirtyEvent {
+  seq: number;
+  session: string;
+  transcript_version: number;
+}
+
+export interface SseNoticeEvent {
+  seq: number;
+  session: string;
+  notices: string[];
+}
+
+export interface SseSubagentsEvent {
+  seq: number;
+  subagents: SubagentSnapshot[];
+  subagent_version?: number;
+  subagent_approvals?: SubagentApprovalView[];
+  subagent_slots?: SubagentSlotSummary[];
+  mcp_app_approvals?: McpAppApprovalView[];
+}
+
+export interface ConsensusFinding {
+  path: string;
+  line?: number;
+  severity: 'ok' | 'warn' | 'critical';
+  agreeCount: number;
+  totalModels: number;
+  summary: string;
+}

@@ -46,8 +46,7 @@ pub(super) fn spawn_worker(
             let finish = FinishRun(run.clone());
             let _permit = permit;
             let wake = Arc::clone(&shared.subagent_wake);
-            let events_tx = shared.events_tx.clone();
-            let paths_shared = Arc::clone(&shared);
+            let publish_shared = Arc::clone(&shared);
             let result =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
                     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -71,17 +70,22 @@ pub(super) fn spawn_worker(
                     "Host worker stopped unexpectedly; inspect the saved session before retrying"
                 ))
             }) {
-                let mut state = locked(&run.snapshot);
-                state.phase = Phase::Failed;
-                state.error = Some(
-                    paths_shared
-                        .paths
-                        .scrub(&redact_secrets(&format!("{error:#}"))),
-                );
-                state.approval = None;
-                state.reply = None;
+                {
+                    let mut state = locked(&run.snapshot);
+                    state.phase = Phase::Failed;
+                    state.error = Some(
+                        publish_shared
+                            .paths
+                            .scrub(&redact_secrets(&format!("{error:#}"))),
+                    );
+                    state.approval = None;
+                    state.reply = None;
+                    state.preview.clear();
+                    state.preview_limited = false;
+                    state.thinking.clear();
+                }
+                publish_shared.publish_run_state_for(&run);
             }
-            events_tx.send_modify(|seq| *seq = seq.wrapping_add(1));
             wake.notify_one();
         })
         .map(drop)
@@ -211,14 +215,19 @@ async fn drive_run(
     drop(store);
     drop(guard);
     run.done.store(true, Ordering::Release);
-    {
+    let (compact, notices) = {
         let mut state = locked(&run.snapshot);
         state.phase = ending.phase;
         state.error = ending
             .error
             .map(|msg| shared.paths.scrub(&redact_secrets(&msg)));
+        let notices = (!state.notices.is_empty()).then(|| state.notices.iter().cloned().collect());
+        (state.compact_state(), notices)
+    };
+    shared.publish_run_state(compact);
+    if let Some(notices) = notices {
+        shared.publish_notice(Some(&session), notices);
     }
-    shared.notify_event();
     Ok(())
 }
 
@@ -269,14 +278,25 @@ async fn drive_opened(
         state.save_state(store, agent)?;
         return Err(error);
     }
+    let (initial_version, run_id) = {
+        let mut snap = locked(&run.snapshot);
+        if matches!(request.operation, RunAction::Message { .. }) {
+            snap.transcript_version += 1;
+        }
+        (snap.transcript_version, snap.run_id.clone())
+    };
     if let Ok(messages) = store.messages(session) {
         let window = agent.effective_context().await;
         locked(&run.snapshot).context = Some(agent.context_accounting(&*store, &messages, window));
     }
+    shared.publish_run_state_for(run);
+    if matches!(request.operation, RunAction::Message { .. }) {
+        shared.publish_transcript_dirty(Some(session), initial_version);
+    }
     let mut emit = |event: AgentEvent| {
         locked(policy).end_grants_on(&event);
-        event_update(run, event);
-        shared.notify_event();
+        let emission = event_update(run, event);
+        emission.publish(shared, Some(session), run_id.as_deref());
     };
     let approval_cancel = cancel.clone();
     let switches_before = state.router.profile_switches();
@@ -299,7 +319,7 @@ async fn drive_opened(
             asked.action,
             grant.as_ref(),
             &approval_cancel,
-            Some(&shared.events_tx),
+            Some(shared),
         );
         let mut choice = Some(choice);
         locked(policy).ask_with(asked.action, |_, _| {
@@ -350,8 +370,33 @@ async fn drive_opened(
         };
     let ending = Ending::of(result, assessment.as_ref());
     let maintenance = ending.phase == Phase::Complete && agent.memory.is_some();
-    ending.show(run, assessment.as_ref(), maintenance);
-    shared.notify_event();
+    let (had_preview, had_thinking, finished_version, notices) =
+        ending.show(run, assessment.as_ref(), maintenance);
+    if had_preview {
+        shared.publish_delta(
+            Some(session),
+            run_id.as_deref(),
+            "preview",
+            None,
+            true,
+            false,
+        );
+    }
+    if had_thinking {
+        shared.publish_delta(
+            Some(session),
+            run_id.as_deref(),
+            "thinking",
+            None,
+            true,
+            false,
+        );
+    }
+    shared.publish_transcript_dirty(Some(session), finished_version);
+    if let Some(notices) = notices {
+        shared.publish_notice(Some(session), notices);
+    }
+    shared.publish_run_state_for(run);
     if maintenance {
         // A completed run stays complete when its upkeep cannot start; the
         // chat says why, as the terminal's status does.
@@ -516,22 +561,29 @@ impl Ending {
         run: &Run,
         assessment: Option<&builder_app::agent::completion::Assessment>,
         maintenance: bool,
-    ) {
+    ) -> (bool, bool, u64, Option<Vec<String>>) {
         let mut state = locked(&run.snapshot);
         state.task_outcome = self.task_outcome;
+        let mut added_notice = false;
         if let Some(note) = assessment.and_then(|assessment| assessment.note()) {
             push_notice(&mut state, note);
+            added_notice = true;
         }
         state.approval = None;
         state.reply = None;
         state.compacting = false;
         // A preview is never represented as a committed answer.
+        let had_preview = !state.preview.is_empty() || state.preview_limited;
+        let had_thinking = !state.thinking.is_empty();
         state.preview.clear();
         state.preview_limited = false;
         state.thinking.clear();
+        state.transcript_version += 1;
         if maintenance {
             state.phase = Phase::Maintaining;
         }
+        let notices = added_notice.then(|| state.notices.iter().cloned().collect());
+        (had_preview, had_thinking, state.transcript_version, notices)
     }
 }
 
